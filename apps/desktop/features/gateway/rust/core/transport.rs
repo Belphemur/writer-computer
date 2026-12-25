@@ -214,11 +214,13 @@ pub trait GatewayTransport: Send + Sync {
     /// The pending SAS emoji, if a device verification is in progress.
     fn pending_sas(&self) -> Option<SasInfo>;
 
-    /// Confirm the bot side of the SAS (`gateway.verification.accept`).
-    fn accept_verification(&self) -> Result<(), TransportError>;
+    /// Confirm the bot side of the SAS for `flow` (`gateway.verification.accept`); a flow that
+    /// is not the pending one is refused.
+    fn accept_verification(&self, flow: &str) -> Result<(), TransportError>;
 
-    /// Cancel/mismatch the pending verification (`gateway.verification.reject`).
-    fn reject_verification(&self) -> Result<(), TransportError>;
+    /// Cancel/mismatch the pending verification for `flow` (`gateway.verification.reject`); a
+    /// flow that is not the pending one is refused.
+    fn reject_verification(&self, flow: &str) -> Result<(), TransportError>;
 }
 
 #[cfg(test)]

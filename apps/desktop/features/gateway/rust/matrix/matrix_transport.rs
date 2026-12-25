@@ -21,7 +21,7 @@ use crate::features::gateway::core::transport::{
     TransportErrorKind, TransportEvent, TransportStatus,
 };
 use matrix_sdk::authentication::matrix::MatrixSession;
-use matrix_sdk::config::{SyncSettings, SyncToken};
+use matrix_sdk::config::{RequestConfig, SyncSettings, SyncToken};
 use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
@@ -29,6 +29,7 @@ use matrix_sdk::encryption::verification::{
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
+use matrix_sdk::ruma::api::error::ErrorKind as RumaErrorKind;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{MessageType, SyncRoomMessageEvent};
@@ -53,6 +54,23 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// scope's 5 s stop join ([`crate::close::STEP_LIMIT`]), so a stalled homeserver never keeps
 /// the worker thread alive past the join.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long one login attempt may take (password or token): a stalled homeserver never holds
+/// the login lock for later attempts.
+#[cfg(not(test))]
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const LOGIN_TIMEOUT: Duration = Duration::from_millis(300);
+/// How long a caller waits for an in-flight login before answering that one is already running.
+#[cfg(not(test))]
+pub(crate) const LOGIN_LOCK_WAIT: Duration = Duration::from_secs(35);
+#[cfg(test)]
+pub(crate) const LOGIN_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// The SDK client's request limits: one bounded timeout and a single retry (never the SDK
+/// default's unlimited retries, and never `max_retry_time`, which only caps a single delay).
+fn request_config() -> RequestConfig {
+    RequestConfig::new().timeout(REQUEST_TIMEOUT).retry_limit(1)
+}
 
 /// Run one request future on `rt` with a hard wall-clock bound; a timeout is a class-only
 /// `Network` error.
@@ -131,14 +149,24 @@ fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
     TransportError::new(kind, detail)
 }
 
+/// The one place Matrix errors are classified (issue #121 G7/M1): only a token error is `Auth`
+/// and logs the bot out; a room-level 403 `M_FORBIDDEN` (an unlisted user's invite, a send the
+/// room refuses) is `Refused` and never ends the session.
 fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
     if matches!(e, matrix_sdk::Error::AuthenticationRequired) {
         return err(TransportErrorKind::Auth, "authentication required");
     }
     if let Some(api) = e.as_client_api_error() {
         let code = api.status_code.as_u16();
+        let kind = api.error_kind();
+        let token_error = matches!(
+            kind,
+            Some(RumaErrorKind::UnknownToken(_)) | Some(RumaErrorKind::MissingToken)
+        );
         return match code {
-            401 | 403 => err(TransportErrorKind::Auth, "authentication refused"),
+            401 | 403 if token_error => err(TransportErrorKind::Auth, "token refused"),
+            401 => err(TransportErrorKind::Auth, "authentication refused"),
+            403 => err(TransportErrorKind::Refused, "forbidden"),
             429 => err(TransportErrorKind::RateLimited, "rate limited"),
             400..=499 => err(TransportErrorKind::Refused, "request refused"),
             _ => err(TransportErrorKind::Network, "homeserver error"),
@@ -151,6 +179,35 @@ fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
             err(TransportErrorKind::Unconfigured, "invalid homeserver url")
         }
         _ => err(TransportErrorKind::Internal, "sdk error"),
+    }
+}
+
+/// Login's own refusal (a wrong password is 403 `M_FORBIDDEN` too) is always an `Auth` class
+/// answer; only the session's normal calls distinguish token errors from room refusals.
+fn map_login_sdk(e: &matrix_sdk::Error) -> TransportError {
+    if let Some(api) = e.as_client_api_error() {
+        if matches!(api.status_code.as_u16(), 401 | 403) {
+            return err(TransportErrorKind::Auth, "login refused");
+        }
+    }
+    map_sdk(e)
+}
+
+/// A leave's outcome (M7): a room that is already gone (404), one the bot may not leave (403 —
+/// the SDK already treats Forbidden as left) or an unknown room counts as done; every transient
+/// error is returned so the engine's retry runs.
+fn leave_outcome(result: Result<(), matrix_sdk::Error>) -> Result<(), TransportError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Some(api) = e.as_client_api_error() {
+                let code = api.status_code.as_u16();
+                if code == 404 || code == 403 {
+                    return Ok(());
+                }
+            }
+            Err(map_sdk(&e))
+        }
     }
 }
 
@@ -222,6 +279,7 @@ async fn build_client_at(store: &Path, homeserver: &str) -> Result<Client, Trans
     Client::builder()
         .homeserver_url(homeserver)
         .sqlite_store(store, Some(STORE_PASSPHRASE))
+        .request_config(request_config())
         .build()
         .await
         .map_err(|_| {
@@ -457,6 +515,7 @@ fn shape_sas(inner: &Inner) {
                 decimals,
                 Some(sas.other_user_id().to_string()),
                 Some(sas.other_device().device_id().to_string()),
+                v.flow.clone(),
             ));
         }
     } else {
@@ -776,14 +835,19 @@ impl GatewayTransport for MatrixTransport {
                         .send()
                         .await
                         .map(|_| ())
-                        .map_err(|e| map_sdk(&e))?;
+                        .map_err(|e| map_login_sdk(&e))?;
                 } else if let Some(token) = &request.access_token {
                     // access-token login needs the device id: ask the homeserver's whoami
                     let url = format!(
                         "{}/_matrix/client/v3/account/whoami",
                         homeserver.trim_end_matches('/')
                     );
-                    let response = reqwest::Client::new()
+                    let http = reqwest::Client::builder()
+                        .timeout(REQUEST_TIMEOUT)
+                        .connect_timeout(REQUEST_TIMEOUT)
+                        .build()
+                        .map_err(|_| err(TransportErrorKind::Internal, "whoami client"))?;
+                    let response = http
                         .get(url)
                         .bearer_auth(token)
                         .send()
@@ -845,8 +909,10 @@ impl GatewayTransport for MatrixTransport {
                     .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
                 drop(client);
                 Ok::<_, TransportError>((session, user_id, device_id))
-            }
-            .await;
+            };
+            let login = tokio::time::timeout(LOGIN_TIMEOUT, login)
+                .await
+                .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
             let (session, user_id, device_id) = match login {
                 Ok(v) => v,
                 Err(e) => {
@@ -1086,7 +1152,10 @@ impl GatewayTransport for MatrixTransport {
                 return Ok(());
             };
             if room.state() == RoomState::Joined || room.state() == RoomState::Invited {
-                let _ = room.leave().await;
+                if let Err(e) = leave_outcome(room.leave().await) {
+                    record_error(&inner, &e);
+                    return Err(e);
+                }
             }
             let _ = room.forget().await;
             Ok(())
@@ -1181,29 +1250,51 @@ impl GatewayTransport for MatrixTransport {
         self.inner.verification.lock().info.clone()
     }
 
-    fn accept_verification(&self) -> Result<(), TransportError> {
-        let (flow, sas) = {
+    fn accept_verification(&self, flow: &str) -> Result<(), TransportError> {
+        let (current, sas) = {
             let v = self.inner.verification.lock();
             match (v.flow.clone(), v.sas.clone()) {
-                (Some(flow), Some(sas)) => (flow, sas),
-                _ => return Ok(()),
+                (Some(current), sas) => {
+                    if current != flow {
+                        return Err(err(
+                            TransportErrorKind::Refused,
+                            "verification flow mismatch",
+                        ));
+                    }
+                    match sas {
+                        Some(sas) => (current, sas),
+                        None => return Ok(()),
+                    }
+                }
+                (None, _) => return Ok(()),
             }
         };
         self.bounded(async move { sas.confirm().await.map_err(|e| map_sdk(&e)) })?;
-        clear_flow_if(&mut self.inner.verification.lock(), &flow);
+        clear_flow_if(&mut self.inner.verification.lock(), &current);
         Ok(())
     }
 
-    fn reject_verification(&self) -> Result<(), TransportError> {
-        let (flow, sas) = {
+    fn reject_verification(&self, flow: &str) -> Result<(), TransportError> {
+        let (current, sas) = {
             let v = self.inner.verification.lock();
             match (v.flow.clone(), v.sas.clone()) {
-                (Some(flow), Some(sas)) => (flow, sas),
-                _ => return Ok(()),
+                (Some(current), sas) => {
+                    if current != flow {
+                        return Err(err(
+                            TransportErrorKind::Refused,
+                            "verification flow mismatch",
+                        ));
+                    }
+                    match sas {
+                        Some(sas) => (current, sas),
+                        None => return Ok(()),
+                    }
+                }
+                (None, _) => return Ok(()),
             }
         };
         let _ = self.bounded(async move { sas.cancel().await.map_err(|e| map_sdk(&e)) });
-        clear_flow_if(&mut self.inner.verification.lock(), &flow);
+        clear_flow_if(&mut self.inner.verification.lock(), &current);
         Ok(())
     }
 }
@@ -1285,8 +1376,8 @@ mod tests {
         assert!(t.pending_sas().is_none());
         t.set_mode(ConnectionMode::Idle).unwrap();
         assert!(t.sync_once().unwrap().is_empty());
-        assert!(t.accept_verification().is_ok());
-        assert!(t.reject_verification().is_ok());
+        assert!(t.accept_verification("flow-none").is_ok());
+        assert!(t.reject_verification("flow-none").is_ok());
     }
 
     fn sample_message(room: &str) -> TransportEvent {
@@ -1465,6 +1556,7 @@ mod tests {
                 description_line: String::new(),
                 user_id: Some("@alice:m.example".into()),
                 device_id: Some("DEV".into()),
+                flow_id: Some("flow-a".into()),
             }),
             ..Default::default()
         };
@@ -1564,5 +1656,128 @@ mod tests {
         t.inner.invite_ok.lock().insert("!r".into(), true);
         t.decline_invite("!r").unwrap();
         assert!(t.inner.invite_ok.lock().is_empty());
+    }
+
+    fn api_error(status: u16, body: &str) -> matrix_sdk::Error {
+        use matrix_sdk::ruma::api::error::{
+            Error as RumaError, ErrorBody, FromHttpResponseError, StandardErrorBody,
+        };
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        let kind =
+            serde_json::from_value(serde_json::json!({"errcode": value["errcode"]})).unwrap();
+        let message = value["error"].as_str().unwrap_or("x").to_string();
+        let api = RumaError::new(
+            matrix_sdk::ruma::exports::http::StatusCode::from_u16(status).unwrap(),
+            ErrorBody::Standard(StandardErrorBody::new(kind, message)),
+        );
+        let wrapped: matrix_sdk::RumaApiError = api.into();
+        matrix_sdk::Error::Http(Box::new(matrix_sdk::HttpError::Api(Box::new(
+            FromHttpResponseError::Server(wrapped),
+        ))))
+    }
+
+    #[test]
+    fn a_room_403_is_refused_and_never_logs_the_gateway_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        t.inner.status.lock().logged_in = true;
+        let e = map_sdk(&api_error(403, r#"{"errcode":"M_FORBIDDEN","error":"x"}"#));
+        assert_eq!(e.kind, TransportErrorKind::Refused);
+        record_error(&t.inner, &e);
+        assert!(t.status().logged_in, "a room 403 ended the session");
+        let e = map_sdk(&api_error(
+            401,
+            r#"{"errcode":"M_UNKNOWN_TOKEN","error":"x"}"#,
+        ));
+        assert_eq!(e.kind, TransportErrorKind::Auth);
+        record_error(&t.inner, &e);
+        assert!(!t.status().logged_in);
+        // login's own 403 (wrong password) stays an auth failure
+        let e = map_login_sdk(&api_error(
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"Invalid password"}"#,
+        ));
+        assert_eq!(e.kind, TransportErrorKind::Auth);
+    }
+
+    #[test]
+    fn leave_outcome_ignores_a_gone_room_and_returns_transient_errors() {
+        assert!(leave_outcome(Ok(())).is_ok());
+        assert!(leave_outcome(Err(api_error(
+            404,
+            r#"{"errcode":"M_NOT_FOUND","error":"x"}"#
+        )))
+        .is_ok());
+        assert!(leave_outcome(Err(api_error(
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"x"}"#
+        )))
+        .is_ok());
+        let e = leave_outcome(Err(api_error(
+            500,
+            r#"{"errcode":"M_UNKNOWN","error":"boom"}"#,
+        )))
+        .unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Network);
+    }
+
+    #[test]
+    fn token_login_against_a_stalled_server_is_bounded() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = std::sync::Arc::clone(&stop);
+        let _t = std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        std::thread::sleep(Duration::from_secs(5));
+                        drop(stream);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let m = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let started = std::time::Instant::now();
+        let e = m
+            .login(LoginRequest {
+                homeserver: format!("http://{addr}"),
+                user: "@bot:m.example".into(),
+                password: None,
+                access_token: Some("tok".into()),
+            })
+            .unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Network);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn verification_accept_and_reject_require_the_pending_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        t.inner.verification.lock().flow = Some("flow-a".into());
+        let e = t.accept_verification("flow-b").unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Refused);
+        let e = t.reject_verification("flow-b").unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Refused);
+        assert!(t.accept_verification("flow-a").is_ok());
+        assert!(t.reject_verification("flow-a").is_ok());
+        assert_eq!(
+            t.inner.verification.lock().flow.as_deref(),
+            Some("flow-a"),
+            "a mismatched flow never clears the pending one"
+        );
     }
 }

@@ -97,6 +97,49 @@ pub fn resolve_level(env: Option<&str>, setting: Option<&str>) -> LevelFilter {
         .unwrap_or(DEFAULT_LEVEL)
 }
 
+/// The one target filter: matrix-sdk's tracing spans and events carry Matrix user, room and
+/// device ids and request URIs, so those crates are silenced entirely (issue #121 M6); Writer's
+/// own lines pass under the level filter.
+#[derive(Clone, Copy, Debug)]
+struct LogFilter {
+    level: LevelFilter,
+}
+
+const SILENCED_TARGETS: [&str; 3] = ["matrix_sdk", "ruma", "vodozemac"];
+
+fn silenced_target(target: &str) -> bool {
+    SILENCED_TARGETS.iter().any(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('_'))
+    })
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogFilter {
+    fn register_callsite(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if !silenced_target(meta.target()) && self.level >= *meta.level() {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !silenced_target(meta.target()) && self.level >= *meta.level()
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(self.level)
+    }
+}
+
 type LevelSetter = Box<dyn Fn(LevelFilter) + Send + Sync>;
 static LEVEL_SETTER: OnceLock<LevelSetter> = OnceLock::new();
 static ENV_OVERRIDE: AtomicBool = AtomicBool::new(false);
@@ -401,7 +444,7 @@ pub fn build(dir: &Path, prefix: &str, level: LevelFilter) -> io::Result<Built> 
             inner: appender,
             pid: std::process::id(),
         });
-    let (filter, handle) = reload::Layer::<LevelFilter, Registry>::new(level);
+    let (filter, handle) = reload::Layer::<LogFilter, Registry>::new(LogFilter { level });
     let fmt = tracing_subscriber::fmt::layer()
         .json()
         .with_ansi(false)
@@ -411,7 +454,7 @@ pub fn build(dir: &Path, prefix: &str, level: LevelFilter) -> io::Result<Built> 
         dispatch: tracing::Dispatch::new(subscriber),
         guard,
         set_level: Box::new(move |l| {
-            let _ = handle.modify(|f| *f = l);
+            let _ = handle.modify(|f| *f = LogFilter { level: l });
         }),
     })
 }
@@ -1196,6 +1239,24 @@ mod tests {
         assert!(lines[0].contains("log warn via ~/x"), "{}", lines[0]);
         assert!(!lines[0].contains("abc12345"));
         assert!(lines[0].contains("plugin_proc"));
+    }
+
+    #[test]
+    fn matrix_sdk_targets_are_never_written_to_the_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = build(tmp.path(), "writer", LevelFilter::INFO).unwrap();
+        tracing::dispatcher::with_default(&built.dispatch, || {
+            tracing::info!(target: "matrix_sdk::authentication", "Logging in user: @bot:old.example");
+            tracing::warn!(target: "ruma_common::api", "room !secret:m.example");
+            tracing::info!(target: "vodozemac::olm", "device DEVICEID");
+            tracing::info!(target: "gateway", "gateway: counts ignored=1");
+        });
+        let lines = wait_lines(tmp.path(), 1);
+        drop(built);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("counts ignored=1"), "{}", lines[0]);
+        assert!(!lines[0].contains("old.example"));
+        assert!(!lines[0].contains("room"));
     }
 
     #[test]

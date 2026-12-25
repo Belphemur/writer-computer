@@ -1180,6 +1180,7 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
         host: host.clone_host(),
         spawner: Spawner::detached(),
         pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
         reconcile_pending: AtomicBool::new(false),
@@ -1334,6 +1335,7 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         host: host.clone_host(),
         spawner: Spawner::detached(),
         pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
         reconcile_pending: AtomicBool::new(false),
@@ -1895,7 +1897,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
                 &host2,
                 Some(rt2),
                 "gateway.verification.accept",
-                &ControlArgs::Json(serde_json::json!({})),
+                &ControlArgs::Json(serde_json::json!({"flowId": "flow-1"})),
             );
             let _ = tx.send(verify.is_some_and(|r| r.is_ok()));
         });
@@ -1974,6 +1976,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         host: host.clone_host(),
         spawner: Spawner::detached(),
         pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
         reconcile_pending: AtomicBool::new(false),
@@ -2150,7 +2153,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
             &host2,
             Some(rt2),
             "gateway.verification.accept",
-            &ControlArgs::Json(serde_json::json!({})),
+            &ControlArgs::Json(serde_json::json!({"flowId": "flow-1"})),
         )
     });
     gate.wait_entered();
@@ -2414,6 +2417,7 @@ fn a_permission_card_uses_the_post_sync_clock() {
         host: host.clone_host(),
         spawner: Spawner::detached(),
         pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
         reconcile_pending: AtomicBool::new(false),
@@ -2539,6 +2543,7 @@ fn a_leaving_worker_never_clears_a_replacement_worker() {
         host: host.clone_host(),
         spawner: Spawner::detached(),
         pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
         reconcile_pending: AtomicBool::new(false),
@@ -2653,4 +2658,104 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
     ] {
         assert!(!joined.contains(forbidden), "{forbidden}: {joined}");
     }
+}
+
+/// M5/M8: a stopped runtime executes no further queued action, and a second login while one is
+/// in progress fails with a bounded answer instead of waiting forever.
+#[test]
+fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport};
+    use super::core::transport::{InviteEvent, TransportEvent};
+    use super::{pump_engine, GatewayRuntime, RuntimeInner};
+    use crate::control::protocol::{ControlArgs, LoginArgs, SecretWire};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig::default(),
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    engine.handle_transport_event(
+        TransportEvent::Invite(InviteEvent {
+            room_id: "!gone".into(),
+            sender: "@u:m.example".into(),
+            encrypted: false,
+            is_direct: false,
+        }),
+        1,
+    );
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        queue: Arc::new(Mutex::new(VecDeque::new())),
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(super::now_ms),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    rt.cancelled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    pump_engine(&engine, &rt.pump_lock, &|| rt.stopped(), 1);
+    assert!(
+        transport.declined().is_empty(),
+        "a stopped runtime ran a queued action"
+    );
+    rt.cancelled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    pump_engine(&engine, &rt.pump_lock, &|| rt.stopped(), 1);
+    assert_eq!(transport.declined(), vec!["!gone".to_string()]);
+
+    // a second login while one is in progress waits at most the bounded lock window
+    let _held = rt.login_lock.lock();
+    let res = super::handle_control_with(
+        &host,
+        Some(Arc::clone(&rt)),
+        "gateway.login",
+        &ControlArgs::Login(LoginArgs {
+            homeserver: "https://m.example".into(),
+            user: "@bot:m.example".into(),
+            password: Some(SecretWire::new("pw")),
+            access_token: None,
+        }),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(res.message.contains("in progress"), "{}", res.message);
 }

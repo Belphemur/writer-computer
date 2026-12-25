@@ -1258,24 +1258,40 @@ pub struct GatewayOkReply {
     pub ok: bool,
 }
 
+/// The flow-bound verification args (issue #121 M9): the SAS flow the desktop showed must be
+/// named, so a confirmation can never answer a flow the user did not see.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GatewayFlowArgs {
+    pub flow_id: String,
+}
+
 pub struct GatewayVerificationCmd {
     pub name: &'static str,
 }
 
 impl Rpc for GatewayVerificationCmd {
-    type Args = NoArgs;
+    type Args = GatewayFlowArgs;
     type Reply = GatewayOkReply;
 
     fn name(&self) -> &'static str {
         self.name
     }
 
-    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+    fn call(
+        &self,
+        ctx: Call,
+        args: GatewayFlowArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         let command = self.name;
         Box::pin(async move {
             let host = ctx.host.clone();
             blocking(move || {
-                let v = gateway_call(&*host, command, &ControlArgs::Json(serde_json::json!({})))?;
+                let v = gateway_call(
+                    &*host,
+                    command,
+                    &ControlArgs::Json(serde_json::json!({ "flowId": args.flow_id })),
+                )?;
                 serde_json::from_value(v).map_err(|_| {
                     IpcError::new(
                         ErrorCode::Internal,

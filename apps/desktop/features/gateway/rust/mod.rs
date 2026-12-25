@@ -58,6 +58,8 @@ pub struct GatewayRuntime {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// One pumper drains and applies the engine outbox at a time, preserving FIFO order.
     pump_lock: Mutex<()>,
+    /// Set by shutdown: stops draining queued actions and starting new worker passes.
+    cancelled: AtomicBool,
     /// `gateway.login` is single-flight: concurrent logins wait for the one in progress.
     login_lock: Mutex<()>,
     #[cfg(test)]
@@ -75,22 +77,33 @@ fn now_ms() -> u64 {
 /// Execute the engine's queued I/O actions with the engine lock released around each transport,
 /// agent and settings call, then apply each result under a short lock in order. The caller holds
 /// `pump_lock` (one pumper at a time), so results always apply in queue order.
-fn drain_engine(engine: &Arc<Mutex<Engine>>, now: u64) {
+fn drain_engine(engine: &Arc<Mutex<Engine>>, stop: &dyn Fn() -> bool, now: u64) {
     let io = { engine.lock().io() };
     loop {
+        if stop() {
+            break;
+        }
         let action = { engine.lock().pop_action() };
         let Some(action) = action else {
             break;
         };
         let result = io.execute(&action);
+        if stop() {
+            break;
+        }
         engine.lock().apply_action(action, result, now);
     }
 }
 
 /// Waits for the current pumper (if any) to finish, then drains the outbox FIFO.
-fn pump_engine(engine: &Arc<Mutex<Engine>>, pump_lock: &Mutex<()>, now: u64) {
+fn pump_engine(
+    engine: &Arc<Mutex<Engine>>,
+    pump_lock: &Mutex<()>,
+    stop: &dyn Fn() -> bool,
+    now: u64,
+) {
     let _guard = pump_lock.lock();
-    drain_engine(engine, now);
+    drain_engine(engine, stop, now);
 }
 
 fn runtime(host: &dyn Host) -> Option<Arc<GatewayRuntime>> {
@@ -112,6 +125,7 @@ impl GatewayRuntime {
             reconcile_pending: AtomicBool::new(false),
             clock: Arc::new(now_ms),
             pump_lock: Mutex::new(()),
+            cancelled: AtomicBool::new(false),
             login_lock: Mutex::new(()),
             #[cfg(test)]
             worker_starts: AtomicU64::new(0),
@@ -159,14 +173,9 @@ impl GatewayRuntime {
                 inner.init_error = Some(e);
             }
         }
-        if let Some(engine) = self.engine() {
-            let now = (self.clock)();
-            {
-                let mut eng = engine.lock();
-                eng.reconcile_chats(now);
-            }
-            self.pump(&engine, now);
-        }
+        // the open hook runs before the control listener binds: never pump network I/O here,
+        // let the worker pass reconcile and drain the outbox (issue #121 M5)
+        self.reconcile_pending.store(true, Ordering::Release);
         self.ensure_worker();
     }
 
@@ -174,15 +183,19 @@ impl GatewayRuntime {
         self.inner.lock().engine.clone()
     }
 
+    fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     fn pump(&self, engine: &Arc<Mutex<Engine>>, now: u64) {
-        pump_engine(engine, &self.pump_lock, now);
+        pump_engine(engine, &self.pump_lock, &|| self.stopped(), now);
     }
 
     /// Drain if no other pumper is active; a busy pumper drains what we queued on its next loop
     /// (so a control reply never waits on a parked transport call).
     fn pump_if_idle(&self, engine: &Arc<Mutex<Engine>>, now: u64) {
         if let Some(_guard) = self.pump_lock.try_lock() {
-            drain_engine(engine, now);
+            drain_engine(engine, &|| self.stopped(), now);
         }
     }
 
@@ -306,6 +319,21 @@ impl GatewayRuntime {
     /// One worker pass: transport sync outside the engine lock, then apply the events, drain the
     /// agent notification queue and run the time-driven work under the lock.
     fn sync_pass(&self, engine: &Arc<Mutex<Engine>>, now: u64) -> bool {
+        self.sync_pass_checked(engine, None, now)
+    }
+
+    fn sync_pass_checked(
+        &self,
+        engine: &Arc<Mutex<Engine>>,
+        token: Option<&crate::features::scope::CancelToken>,
+        now: u64,
+    ) -> bool {
+        let cancelled = |t: Option<&crate::features::scope::CancelToken>| {
+            self.stopped() || t.is_some_and(|t| t.is_cancelled())
+        };
+        if cancelled(token) {
+            return false;
+        }
         let (do_sync, transport) = {
             let mut eng = engine.lock();
             (eng.prepare_sync(now), eng.transport())
@@ -315,6 +343,9 @@ impl GatewayRuntime {
         } else {
             None
         };
+        if cancelled(token) {
+            return false;
+        }
         let items: Vec<(String, AgentNotification)> = {
             let mut q = self.queue.lock();
             q.drain(..).collect()
@@ -363,7 +394,7 @@ impl GatewayRuntime {
                 break;
             }
             let now = (self.clock)();
-            let synced = self.sync_pass(&engine, now);
+            let synced = self.sync_pass_checked(&engine, Some(&token), now);
             let keep = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
@@ -471,6 +502,7 @@ impl GatewayRuntime {
     }
 
     fn shutdown(&self) {
+        self.cancelled.store(true, Ordering::Release);
         let (agent, engine) = {
             let mut inner = self.inner.lock();
             inner.stopped = true;
@@ -610,7 +642,17 @@ fn handle_control_with(
         }
         "gateway.login" => (|| -> Result<Value, IpcError> {
             let engine = control_engine(live.as_ref())?;
-            let _login_guard = live.as_ref().map(|rt| rt.login_lock.lock());
+            // single-flight with a bound: a stalled login never holds later attempts forever
+            let _login_guard = match live.as_ref() {
+                Some(rt) => Some(
+                    rt.login_lock
+                        .try_lock_for(
+                            crate::features::gateway::matrix::matrix_transport::LOGIN_LOCK_WAIT,
+                        )
+                        .ok_or_else(|| unavailable("another login is in progress"))?,
+                ),
+                None => None,
+            };
             let login = match args {
                 ControlArgs::Login(login) => login,
                 ControlArgs::Json(_) | ControlArgs::Config(_) => {
@@ -659,10 +701,27 @@ fn handle_control_with(
             }
             Ok(core::control::pairing_reply(&issued))
         })(),
-        "gateway.verification.accept" => match control_engine(live.as_ref()) {
-            Ok(engine) => {
+        "gateway.verification.accept" | "gateway.verification.reject" => {
+            let accept = command == "gateway.verification.accept";
+            (|| -> Result<Value, IpcError> {
+                let flow = match args {
+                    ControlArgs::Json(v) => v
+                        .get("flowId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    _ => None,
+                }
+                .ok_or_else(|| invalid("flowId is required"))?;
+                let engine = control_engine(live.as_ref())?;
                 let transport = { engine.lock().transport() };
-                match transport.accept_verification() {
+                let result = if accept {
+                    transport.accept_verification(&flow)
+                } else {
+                    transport.reject_verification(&flow)
+                };
+                match result {
                     Ok(()) => Ok(core::control::ok_reply()),
                     Err(e) => {
                         let class = e.kind.class().to_string();
@@ -670,23 +729,8 @@ fn handle_control_with(
                         Err(unavailable(format!("verification failed: {class}")))
                     }
                 }
-            }
-            Err(e) => Err(e),
-        },
-        "gateway.verification.reject" => match control_engine(live.as_ref()) {
-            Ok(engine) => {
-                let transport = { engine.lock().transport() };
-                match transport.reject_verification() {
-                    Ok(()) => Ok(core::control::ok_reply()),
-                    Err(e) => {
-                        let class = e.kind.class().to_string();
-                        engine.lock().record_error_class(&class);
-                        Err(unavailable(format!("verification failed: {class}")))
-                    }
-                }
-            }
-            Err(e) => Err(e),
-        },
+            })()
+        }
         _ => Err(invalid(format!("unknown gateway command: {command}"))),
     };
     Some(result)

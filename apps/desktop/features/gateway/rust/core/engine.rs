@@ -433,8 +433,9 @@ fn execute_deliver(transport: &dyn GatewayTransport, room: &str, text: &str) -> 
                     break;
                 }
                 Err(e) => {
+                    let refused = e.kind == super::transport::TransportErrorKind::Refused;
                     last = Some(e);
-                    if attempt < 2 {
+                    if attempt < 2 && !refused {
                         continue;
                     }
                 }

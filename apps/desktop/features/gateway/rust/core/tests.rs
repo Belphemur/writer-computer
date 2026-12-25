@@ -2000,10 +2000,15 @@ fn secrets_only_ever_name_the_secret_and_sas_status_is_surfaced() {
     let status = h.engine.status(T + 3);
     assert_eq!(status.sas.unwrap().emojis[0].symbol, "🐶");
     let transport = h.engine.transport();
-    transport.accept_verification().unwrap();
+    // a flow id that is not the pending one is refused and clears nothing
+    assert!(transport.accept_verification("flow-other").is_err());
+    assert_eq!(h.transport.verification(), (0, 0));
+    h.transport.set_sas(Some(sample_sas()));
+    transport.accept_verification("flow-1").unwrap();
     assert_eq!(h.transport.verification(), (1, 0));
     h.transport.set_sas(Some(sample_sas()));
-    transport.reject_verification().unwrap();
+    assert!(transport.reject_verification("flow-other").is_err());
+    transport.reject_verification("flow-1").unwrap();
     assert_eq!(h.transport.verification(), (1, 1));
 }
 

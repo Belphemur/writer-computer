@@ -249,6 +249,9 @@ pub struct SasInfo {
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
+    /// The verification flow this SAS belongs to: accept/reject must name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
 }
 
 /// The `gateway.status` facts.

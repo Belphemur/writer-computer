@@ -225,6 +225,8 @@ export type SasInfo = {
 	/**  The user and device this verification flow is with (never logged). */
 	userId?: string | null,
 	deviceId?: string | null,
+	/**  The verification flow this SAS belongs to: accept/reject must name it. */
+	flowId?: string | null,
 };
 
 export type ServerDevice = {

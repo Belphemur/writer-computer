@@ -387,6 +387,7 @@ mod tests {
                 description_line: "Dog".into(),
                 user_id: Some("@alice:m.example".into()),
                 device_id: Some("USERDEV".into()),
+                flow_id: Some("flow-1".into()),
             }),
             allowlist: vec!["@a:m.example".into()],
             rooms: 2,

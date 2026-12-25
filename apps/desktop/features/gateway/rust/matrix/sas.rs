@@ -11,6 +11,7 @@ pub fn sas_info(
     decimals: (u16, u16, u16),
     user_id: Option<String>,
     device_id: Option<String>,
+    flow_id: Option<String>,
 ) -> SasInfo {
     let formatted = format_emojis(emojis.clone());
     let mut lines = formatted.lines();
@@ -29,6 +30,7 @@ pub fn sas_info(
         description_line,
         user_id,
         device_id,
+        flow_id,
     }
 }
 
@@ -59,6 +61,7 @@ mod tests {
             (1234, 5678, 9012),
             Some("@alice:m.example".into()),
             Some("DEVICE1".into()),
+            Some("flow-1".into()),
         );
         assert_eq!(info.emojis.len(), 7);
         assert_eq!(info.emojis[0].symbol, "🐶");
@@ -68,5 +71,6 @@ mod tests {
         assert!(info.description_line.contains("Elephant"));
         assert_eq!(info.user_id.as_deref(), Some("@alice:m.example"));
         assert_eq!(info.device_id.as_deref(), Some("DEVICE1"));
+        assert_eq!(info.flow_id.as_deref(), Some("flow-1"));
     }
 }

@@ -425,17 +425,33 @@ impl GatewayTransport for FakeTransport {
         self.inner.lock().allowlist = users.to_vec();
     }
 
-    fn accept_verification(&self) -> Result<(), TransportError> {
+    fn accept_verification(&self, flow: &str) -> Result<(), TransportError> {
         self.park_op(BlockedOp::AcceptVerification);
         let mut g = self.inner.lock();
+        if let Some(sas) = &g.pending_sas {
+            if sas.flow_id.as_deref() != Some(flow) {
+                return Err(TransportError::new(
+                    TransportErrorKind::Refused,
+                    "verification flow mismatch",
+                ));
+            }
+        }
         g.verification_accepted += 1;
         g.pending_sas = None;
         Ok(())
     }
 
-    fn reject_verification(&self) -> Result<(), TransportError> {
+    fn reject_verification(&self, flow: &str) -> Result<(), TransportError> {
         self.park_op(BlockedOp::RejectVerification);
         let mut g = self.inner.lock();
+        if let Some(sas) = &g.pending_sas {
+            if sas.flow_id.as_deref() != Some(flow) {
+                return Err(TransportError::new(
+                    TransportErrorKind::Refused,
+                    "verification flow mismatch",
+                ));
+            }
+        }
         g.verification_rejected += 1;
         g.pending_sas = None;
         Ok(())
@@ -883,6 +899,7 @@ pub fn sample_sas() -> SasInfo {
         description_line: "Dog".into(),
         user_id: Some("@alice:m.example".into()),
         device_id: Some("USERDEV".into()),
+        flow_id: Some("flow-1".into()),
     }
 }
 
