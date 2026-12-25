@@ -977,3 +977,45 @@ pub fn sample_question() -> Question {
         ],
     }
 }
+
+/// A bare host with the feature registry installed and the vault open (no gateway feature
+/// started): the host port the runtime tests drive.
+pub fn bare_host(data: &std::path::Path, root: &std::path::Path) -> crate::serve::ServeHost {
+    bare_host_with(data, root, &[])
+}
+
+pub fn bare_host_with(
+    data: &std::path::Path,
+    root: &std::path::Path,
+    extra: &[(&str, crate::config::ConfigValue)],
+) -> crate::serve::ServeHost {
+    let mut settings = crate::config::Settings::new_with_schema(
+        data.to_path_buf(),
+        crate::features::HostKind::Host,
+    )
+    .unwrap();
+    settings
+        .set_global(
+            "workspace.device-name",
+            crate::config::ConfigValue::String("writer-server".into()),
+        )
+        .unwrap();
+    for (key, value) in extra {
+        settings.set_global(key, value.clone()).unwrap();
+    }
+    let host =
+        crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
+    let features = Arc::new(crate::features::Features::new(
+        crate::features::Boot::none(),
+        crate::features::registry().to_vec(),
+        crate::features::HostKind::Host,
+    ));
+    host.set_features(Arc::clone(&features));
+    host.with_settings(|s| {
+        crate::features::apply_settings_host(s);
+        crate::features::install_roots(&host, &features, s);
+    })
+    .unwrap();
+    crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, root).unwrap();
+    host
+}

@@ -60,7 +60,7 @@ pub struct GatewayRuntime {
     pump_lock: Mutex<()>,
     /// Set by shutdown: stops draining queued actions and starting new worker passes.
     cancelled: AtomicBool,
-    /// `gateway.login` is single-flight: concurrent logins wait for the one in progress.
+    /// `gateway.login` is single-flight: a concurrent login fails fast while one is running.
     login_lock: Mutex<()>,
     #[cfg(test)]
     worker_starts: AtomicU64,
@@ -699,13 +699,11 @@ fn handle_control_with(
         }
         "gateway.login" => (|| -> Result<Value, IpcError> {
             let engine = control_engine(live.as_ref())?;
-            // single-flight with a bound: a stalled login never holds later attempts forever
+            // single-flight: a concurrent login fails fast instead of queuing behind a slow one
             let _login_guard = match live.as_ref() {
                 Some(rt) => Some(
                     rt.login_lock
-                        .try_lock_for(
-                            crate::features::gateway::matrix::matrix_transport::LOGIN_LOCK_WAIT,
-                        )
+                        .try_lock()
                         .ok_or_else(|| unavailable("another login is in progress"))?,
                 ),
                 None => None,

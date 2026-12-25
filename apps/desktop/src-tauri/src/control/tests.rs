@@ -1630,6 +1630,12 @@ fn control_descriptors_cover_their_handlers_internal_bounds() {
     }
     assert!(timeout("credentials.put") > commands::DEFAULT_CALL_TIMEOUT);
     assert!(timeout("host.info") >= commands::DEFAULT_CALL_TIMEOUT);
+    let login_timeout =
+        crate::features::gateway::matrix::matrix_transport::LOGIN_TIMEOUT_BOUND;
+    assert!(
+        timeout("gateway.login") >= login_timeout + Duration::from_secs(5),
+        "gateway.login deadline must cover the transport login timeout"
+    );
 }
 
 /// A slow `opencode auth import` (past the old 10 s default deadline, under the handler's own

@@ -3,7 +3,7 @@
 
 use super::core::agent::AgentNotification;
 use super::core::render::{ApprovalOutcome, ChangeEntry};
-use super::core::test_support::{sample_question, Harness};
+use super::core::test_support::{bare_host, sample_question, Harness};
 use super::core::transport::{ConnectionMode, MessageEvent};
 use crate::agent::chat_store;
 use crate::agent::events::{PermissionDecision, QuestionAnswer};
@@ -1073,48 +1073,6 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     crate::features::lifecycle::exit_until(&host, until);
 }
 
-/// A bare host with the feature registry installed and the vault open (no gateway feature
-/// started): the host port the runtime tests drive.
-fn bare_host(data: &std::path::Path, root: &std::path::Path) -> crate::serve::ServeHost {
-    bare_host_with(data, root, &[])
-}
-
-fn bare_host_with(
-    data: &std::path::Path,
-    root: &std::path::Path,
-    extra: &[(&str, crate::config::ConfigValue)],
-) -> crate::serve::ServeHost {
-    let mut settings = crate::config::Settings::new_with_schema(
-        data.to_path_buf(),
-        crate::features::HostKind::Host,
-    )
-    .unwrap();
-    settings
-        .set_global(
-            "workspace.device-name",
-            crate::config::ConfigValue::String("writer-server".into()),
-        )
-        .unwrap();
-    for (key, value) in extra {
-        settings.set_global(key, value.clone()).unwrap();
-    }
-    let host =
-        crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
-    let features = Arc::new(crate::features::Features::new(
-        crate::features::Boot::none(),
-        crate::features::registry().to_vec(),
-        crate::features::HostKind::Host,
-    ));
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|s| {
-        crate::features::apply_settings_host(s);
-        crate::features::install_roots(&host, &features, s);
-    })
-    .unwrap();
-    crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, root).unwrap();
-    host
-}
-
 #[test]
 fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
     use super::core::config::GatewayConfig;
@@ -2117,7 +2075,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     use super::core::test_support::{
         sample_question, BlockedOp, FakeAgent, FakeTransport, Harness as FakeHarness,
     };
-    use super::core::transport::LoginRequest;
+    use super::core::transport::{GatewayTransport, LoginRequest};
     use super::{GatewayRuntime, RuntimeInner};
     use crate::control::protocol::{ControlArgs, LoginArgs, SecretWire};
     use crate::features::host::Host;
@@ -2489,7 +2447,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     assert_eq!(transport.verification(), before_verify);
     transport.set_sas(None);
 
-    // gateway.login is single-flight: a second login waits for the first to finish
+    // gateway.login is single-flight: a concurrent login fails fast while the first runs
     let before_logins = transport.login_requests().len();
     let gate = transport.block_op(BlockedOp::Login);
     let rt2 = Arc::clone(&rt);
@@ -2509,31 +2467,72 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     });
     gate.wait_entered();
     assert_eq!(transport.login_requests().len(), before_logins + 1);
-    let rt3 = Arc::clone(&rt);
-    let host3 = host.clone();
-    let second = std::thread::spawn(move || {
+    let before_homeserver = host.global_setting("gateway.homeserver");
+    let before_bot = host.global_setting("gateway.bot-user");
+    let before_config = engine.lock().config().clone();
+    let err = super::handle_control_with(
+        &host,
+        Some(Arc::clone(&rt)),
+        "gateway.login",
+        &ControlArgs::Login(LoginArgs {
+            homeserver: "https://other.example".into(),
+            user: "@other:m.example".into(),
+            password: Some(SecretWire::new("pw")),
+            access_token: None,
+        }),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Unavailable);
+    assert!(err.message.contains("in progress"), "{}", err.message);
+    assert_eq!(
+        transport.login_requests().len(),
+        before_logins + 1,
+        "the concurrent login never reached the transport"
+    );
+    assert_eq!(
+        host.global_setting("gateway.homeserver"),
+        before_homeserver,
+        "the refused concurrent login changed no setting"
+    );
+    assert_eq!(host.global_setting("gateway.bot-user"), before_bot);
+    assert_eq!(engine.lock().config(), &before_config);
+    gate.release();
+    assert!(first.join().unwrap().is_some_and(|r| r.is_ok()));
+    assert_eq!(transport.login_requests().len(), before_logins + 1);
+
+    // a slow login that fails answers its error class and leaves settings/config/session alone
+    let before_error_homeserver = host.global_setting("gateway.homeserver");
+    let before_error_bot = host.global_setting("gateway.bot-user");
+    let before_error_config = engine.lock().config().clone();
+    let before_error_logged_in = transport.status().logged_in;
+    transport.set_login_fail(true);
+    let gate = transport.block_op(BlockedOp::Login);
+    let rt2 = Arc::clone(&rt);
+    let host2 = host.clone();
+    let failing = std::thread::spawn(move || {
         super::handle_control_with(
-            &host3,
-            Some(rt3),
+            &host2,
+            Some(rt2),
             "gateway.login",
             &ControlArgs::Login(LoginArgs {
-                homeserver: "https://m.example".into(),
-                user: "@bot:m.example".into(),
+                homeserver: "https://fail.example".into(),
+                user: "@fail:m.example".into(),
                 password: Some(SecretWire::new("pw")),
                 access_token: None,
             }),
         )
     });
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        transport.login_requests().len(),
-        before_logins + 1,
-        "the second login waited for the first"
-    );
+    gate.wait_entered();
     gate.release();
-    assert!(first.join().unwrap().is_some_and(|r| r.is_ok()));
-    assert!(second.join().unwrap().is_some_and(|r| r.is_ok()));
-    assert_eq!(transport.login_requests().len(), before_logins + 2);
+    let err = failing.join().unwrap().unwrap().unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Unavailable);
+    assert!(err.message.contains("login failed: auth"), "{}", err.message);
+    assert_eq!(host.global_setting("gateway.homeserver"), before_error_homeserver);
+    assert_eq!(host.global_setting("gateway.bot-user"), before_error_bot);
+    assert_eq!(engine.lock().config(), &before_error_config);
+    assert_eq!(transport.status().logged_in, before_error_logged_in);
+    transport.set_login_fail(false);
 
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
@@ -3069,7 +3068,7 @@ fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
     pump_engine(&engine, &rt.pump_lock, &|| rt.stopped(), 1);
     assert_eq!(transport.declined(), vec!["!gone".to_string()]);
 
-    // a second login while one is in progress waits at most the bounded lock window
+    // a concurrent login while one is in progress fails fast
     let _held = rt.login_lock.lock();
     let res = super::handle_control_with(
         &host,

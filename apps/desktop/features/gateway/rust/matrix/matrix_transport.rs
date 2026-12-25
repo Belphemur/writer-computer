@@ -55,17 +55,13 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// scope's 5 s stop join ([`crate::close::STEP_LIMIT`]), so a stalled homeserver never keeps
 /// the worker thread alive past the join.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-/// How long one login attempt may take (password or token): a stalled homeserver never holds
-/// the login lock for later attempts.
+/// How long one login attempt may take (password or token) in production: a stalled
+/// homeserver never holds the login lock for later attempts.
+pub(crate) const LOGIN_TIMEOUT_BOUND: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const LOGIN_TIMEOUT: Duration = LOGIN_TIMEOUT_BOUND;
 #[cfg(test)]
 const LOGIN_TIMEOUT: Duration = Duration::from_millis(300);
-/// How long a caller waits for an in-flight login before answering that one is already running.
-#[cfg(not(test))]
-pub(crate) const LOGIN_LOCK_WAIT: Duration = Duration::from_secs(35);
-#[cfg(test)]
-pub(crate) const LOGIN_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// The SDK client's request limits: one bounded timeout and a single retry (never the SDK
 /// default's unlimited retries, and never `max_retry_time`, which only caps a single delay).

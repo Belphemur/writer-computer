@@ -1170,7 +1170,7 @@ static GATEWAY_LOGIN: Adapted<GatewayLoginCmd> = Adapted::new(
     GatewayLoginCmd,
     CommandDescriptor {
         vault: VaultRule::Optional,
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(40),
         feature: None,
         tools: &[],
     },

@@ -36,10 +36,18 @@ pub const RECONCILE_INTERVAL_MS: u64 = 30_000;
 const SEND_FAILURE_LINE: &str = "That message could not be sent.";
 /// How long an Error notification waits for its TurnFinished before it is posted on its own (G4).
 const ERROR_FLUSH_MS: u64 = 150;
-/// Retry cap and base backoff for pending archive/delete notices (G13).
+/// Retry cap and base backoff for pending archive/delete notices and pairing-room leaves
+/// (G13).
 const NOTICE_RETRY_MAX: u32 = 8;
 const NOTICE_BACKOFF_MS: u64 = 400;
 const NOTICE_BACKOFF_CAP_MS: u64 = 30_000;
+
+fn retry_backoff_ms(attempt: u32) -> u64 {
+    let shift = attempt.saturating_sub(1).min(6);
+    NOTICE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(NOTICE_BACKOFF_CAP_MS)
+}
 
 /// The short class-level line kept for `gateway.status` (never a Matrix body, path or secret).
 fn short_error(detail: &str) -> String {
@@ -149,6 +157,16 @@ struct PendingNotice {
     in_flight: bool,
     attempts: u32,
     next_at: u64,
+}
+
+/// A pairing room the bot must leave: persisted in state until the leave succeeds and retried
+/// with the notice backoff (G21).
+#[derive(Debug, Clone)]
+struct PendingPairingLeave {
+    room: String,
+    attempts: u32,
+    next_at: u64,
+    in_flight: bool,
 }
 
 /// What a delivery's result means for the engine state (the one action type for every send).
@@ -545,6 +563,7 @@ pub struct Engine {
     state: GatewayState,
     mode: ConnectionMode,
     pairing_live: Option<LivePairingRoom>,
+    pairing_leave: Option<PendingPairingLeave>,
     /// A `/pair` setting write is queued; a second `/pair` message in the same batch is ignored
     /// until it applies.
     pairing_pending: bool,
@@ -608,18 +627,23 @@ impl Engine {
     ) -> Result<Self, String> {
         let gateway_dir = data_dir.join("gateway");
         store::ensure_gateway_dir(&gateway_dir)?;
-        let mut state = GatewayState::load(&gateway_dir)?;
+        let state = GatewayState::load(&gateway_dir)?;
         transport.set_allowlist(&config.allowlist);
         let mut outbox = VecDeque::new();
-        let orphan_pairing_room = state.pairing_room.take();
-        if let Some(room) = &orphan_pairing_room {
-            // a restart mid-pairing leaves the bot in the old pairing room: leave it now (G21)
+        // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21)
+        let pairing_leave = state.pairing_room.clone().map(|room| {
             outbox.push_back(EngineAction::LeaveRoom {
                 room: room.clone(),
                 notice: None,
             });
-        }
-        let mut engine = Self {
+            PendingPairingLeave {
+                room,
+                attempts: 1,
+                next_at: 0,
+                in_flight: true,
+            }
+        });
+        let engine = Self {
             config,
             gateway_dir,
             root,
@@ -634,6 +658,7 @@ impl Engine {
             state,
             mode: ConnectionMode::Idle,
             pairing_live: None,
+            pairing_leave,
             pairing_pending: false,
             pair_attempts: WindowCounter::default(),
             pair_joins: WindowCounter::default(),
@@ -664,9 +689,6 @@ impl Engine {
             #[cfg(test)]
             reconcile_calls: 0,
         };
-        if orphan_pairing_room.is_some() {
-            engine.save_state();
-        }
         Ok(engine)
     }
 
@@ -709,6 +731,7 @@ impl Engine {
         let logged = self.transport.status().logged_in;
         (logged && (self.mode != ConnectionMode::Idle || desired != ConnectionMode::Idle))
             || self.has_live_state()
+            || !self.outbox.is_empty()
     }
 
     /// The one masked failure: only the class goes to status and logs, never a Matrix body,
@@ -803,8 +826,8 @@ impl Engine {
                     self.fail(e);
                 }
                 self.pairing_live = None;
-                self.state.pairing_room = None;
                 if is_direct {
+                    self.state.pairing_room = None;
                     self.state.bind_control(&sender, &room_id);
                     self.outbox.push_back(EngineAction::SetRoomTag {
                         room: room_id.clone(),
@@ -816,7 +839,7 @@ impl Engine {
                 self.deliver(&room_id, "Paired.");
                 if !is_direct {
                     // only a direct room becomes the control room; the group pairing room is left
-                    self.queue_leave(&room_id);
+                    self.request_pairing_leave(&room_id);
                 }
                 let _ = self.sync_mode(now);
             }
@@ -909,6 +932,22 @@ impl Engine {
             room: room.to_string(),
             notice: None,
         });
+    }
+
+    /// Leave a pairing room while keeping it in persisted state until the leave succeeds, with the
+    /// notice backoff retry (G21).
+    fn request_pairing_leave(&mut self, room: &str) {
+        if self.state.pairing_room.as_deref() != Some(room) {
+            self.state.pairing_room = Some(room.to_string());
+            self.save_state();
+        }
+        self.pairing_leave = Some(PendingPairingLeave {
+            room: room.to_string(),
+            attempts: 1,
+            next_at: 0,
+            in_flight: true,
+        });
+        self.queue_leave(room);
     }
 
     fn queue_notice_leave(&mut self, chat_id: &str, room: &str) {
@@ -1123,8 +1162,47 @@ impl Engine {
                     }
                     (None, Ok(())) => {
                         self.counters.rooms_left += 1;
+                        if self
+                            .pairing_leave
+                            .as_ref()
+                            .is_some_and(|p| p.room == room)
+                        {
+                            self.pairing_leave = None;
+                            if self.state.pairing_room.as_deref() == Some(room.as_str()) {
+                                self.state.pairing_room = None;
+                                self.save_state();
+                            }
+                        }
                     }
-                    (None, Err(_)) => {}
+                    (None, Err(e)) => {
+                        if self
+                            .pairing_leave
+                            .as_ref()
+                            .is_some_and(|p| p.room == room)
+                        {
+                            self.last_error = Some(e.kind.class().to_string());
+                            log::warn!(
+                                target: "gateway",
+                                "gateway: pairing room leave failed ({})",
+                                e.kind.class()
+                            );
+                            let exhausted = self
+                                .pairing_leave
+                                .as_ref()
+                                .is_some_and(|p| p.attempts >= NOTICE_RETRY_MAX);
+                            if exhausted {
+                                // the persisted room id stays for the next start
+                                self.pairing_leave = None;
+                                log::warn!(
+                                    target: "gateway",
+                                    "gateway: pairing room leave retries exhausted"
+                                );
+                            } else if let Some(p) = self.pairing_leave.as_mut() {
+                                p.in_flight = false;
+                                p.next_at = now.saturating_add(retry_backoff_ms(p.attempts));
+                            }
+                        }
+                    }
                 }
             }
             (EngineAction::DeclineInvite { .. }, _) | (EngineAction::SetRoomTag { .. }, _) => {}
@@ -1592,9 +1670,7 @@ impl Engine {
                     }
                     if wrong && self.pairing_live.is_some() {
                         self.pairing_live = None;
-                        self.state.pairing_room = None;
-                        self.save_state();
-                        self.queue_leave(&room_id);
+                        self.request_pairing_leave(&room_id);
                         let _ = self.sync_mode(now);
                     }
                 }
@@ -1943,6 +2019,7 @@ impl Engine {
     /// flush, and the note reconcile (archive/delete).
     pub fn tick(&mut self, now: u64) {
         let _ = self.sync_mode(now);
+        self.retry_pairing_leave(now);
         self.retry_pending_notices(now);
         // an Error that no TurnFinished followed is posted on its own (G4)
         let errors: Vec<(String, String)> = self
@@ -1965,9 +2042,7 @@ impl Engine {
             if expired {
                 let room = live.room_id.clone();
                 self.pairing_live = None;
-                self.state.pairing_room = None;
-                self.save_state();
-                self.queue_leave(&room);
+                self.request_pairing_leave(&room);
             }
         }
         // approval timeouts resolve as Deny
@@ -2150,9 +2225,7 @@ impl Engine {
         if matches!(self.try_pair(m, &code, now), PairOutcome::Wrong) {
             // wrong or expired code: leave the room, allowlist unchanged, no reply
             if let Some(live) = self.pairing_live.take() {
-                self.state.pairing_room = None;
-                self.save_state();
-                self.queue_leave(&live.room_id);
+                self.request_pairing_leave(&live.room_id);
                 let _ = self.sync_mode(now);
             }
         }
@@ -2786,6 +2859,26 @@ impl Engine {
         self.save_state();
     }
 
+    fn retry_pairing_leave(&mut self, now: u64) {
+        let Some(p) = self.pairing_leave.as_ref() else {
+            return;
+        };
+        if p.in_flight || p.attempts >= NOTICE_RETRY_MAX || now < p.next_at {
+            return;
+        }
+        let room = p.room.clone();
+        let attempt = p.attempts.saturating_add(1);
+        if let Some(record) = self.pairing_leave.as_mut() {
+            record.attempts = attempt;
+            record.in_flight = true;
+            record.next_at = now.saturating_add(retry_backoff_ms(attempt));
+        }
+        self.outbox.push_back(EngineAction::LeaveRoom {
+            room,
+            notice: None,
+        });
+    }
+
     fn retry_pending_notices(&mut self, now: u64) {
         if !self.transport.status().logged_in {
             return;
@@ -2823,12 +2916,7 @@ impl Engine {
                 continue;
             }
             p.attempts += 1;
-            let shift = p.attempts.saturating_sub(1).min(6);
-            p.next_at = now.saturating_add(
-                NOTICE_BACKOFF_MS
-                    .saturating_mul(1u64 << shift)
-                    .min(NOTICE_BACKOFF_CAP_MS),
-            );
+            p.next_at = now.saturating_add(retry_backoff_ms(p.attempts));
             p.in_flight = true;
             match stage {
                 NoticeStage::Deliver => {
@@ -3689,6 +3777,7 @@ impl Engine {
     /// feature glue to decide whether the worker must keep ticking.
     pub fn has_live_state(&self) -> bool {
         self.pairing_live.is_some()
+            || self.pairing_leave.is_some()
             || !self.pending_turns.is_empty()
             || !self.pending_approvals.is_empty()
             || !self.pending_questions.is_empty()

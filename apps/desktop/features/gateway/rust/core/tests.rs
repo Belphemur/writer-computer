@@ -3263,45 +3263,145 @@ fn an_archived_chat_is_not_driven() {
 fn a_persisted_pairing_room_is_left_on_the_next_start() {
     use super::config::GatewayConfig;
     use super::engine::Engine;
-    use super::test_support::{FakeAgent, FakeTransport};
+    use super::test_support::{bare_host, FakeAgent, FakeTransport};
+    use super::transport::GatewayTransport;
+    use crate::features::gateway::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
     let _g = crate::device::lock_globals();
-    let data = tempfile::tempdir().unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    let root = vault.path().canonicalize().unwrap();
-    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
-    std::fs::write(
-        data.path().join("gateway/state.json"),
-        serde_json::json!({
-            "chats": {},
-            "users": {},
-            "rooms": {},
-            "pairing_room": "!orphan"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let transport = std::sync::Arc::new(FakeTransport::new());
-    let mut engine = Engine::new(
-        GatewayConfig {
-            homeserver: "https://m.example".into(),
-            bot_user: "@bot:m.example".into(),
-            ..Default::default()
-        },
-        data.path(),
-        root,
-        "serve".into(),
-        "dev-1".into(),
-        "writer-server".into(),
-        transport.clone(),
-        std::sync::Arc::new(FakeAgent::new()),
-        None,
-        std::sync::Arc::new(|_| {}),
-        std::sync::Arc::new(|_, _| {}),
-    )
-    .unwrap();
-    engine.pump_local(1);
-    assert!(transport.left().contains(&"!orphan".to_string()));
-    assert!(engine.state().pairing_room.is_none());
+    let run = |fail_first_leave: bool| {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+        std::fs::write(
+            data.path().join("gateway/state.json"),
+            serde_json::json!({
+                "chats": {},
+                "users": {},
+                "rooms": {},
+                "pairing_room": "!orphan"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let host = bare_host(data.path(), &root);
+        let transport = std::sync::Arc::new(FakeTransport::new());
+        if fail_first_leave {
+            transport.fail_next_leaves(1);
+        }
+        let queue: std::sync::Arc<Mutex<VecDeque<(String, super::agent::AgentNotification)>>> =
+            std::sync::Arc::new(Mutex::new(VecDeque::new()));
+        let q2 = std::sync::Arc::clone(&queue);
+        let notify = std::sync::Arc::new(
+            move |chat: String, n: super::agent::AgentNotification| {
+                q2.lock().push_back((chat, n));
+            },
+        );
+        let mut engine = Engine::new(
+            GatewayConfig {
+                homeserver: "https://m.example".into(),
+                bot_user: "@bot:m.example".into(),
+                ..Default::default()
+            },
+            data.path(),
+            root.clone(),
+            crate::serve::SERVE_LABEL.to_string(),
+            "dev-1".into(),
+            "writer-server".into(),
+            transport.clone(),
+            std::sync::Arc::new(FakeAgent::new()),
+            None,
+            std::sync::Arc::new(|_| {}),
+            notify,
+        )
+        .unwrap();
+        assert!(!transport.status().logged_in, "the session is unlogged");
+        assert_eq!(
+            engine.state().pairing_room.as_deref(),
+            Some("!orphan"),
+            "the persisted room stays until the leave succeeds"
+        );
+        assert!(
+            engine.wants_worker(1_000),
+            "the pending startup leave makes the engine want a worker while Idle"
+        );
+        let engine = std::sync::Arc::new(Mutex::new(engine));
+        let clock_val = std::sync::Arc::new(AtomicU64::new(1_000));
+        let clock = std::sync::Arc::clone(&clock_val);
+        let rt = std::sync::Arc::new(GatewayRuntime {
+            host: host.clone_host(),
+            spawner: Spawner::detached(),
+            queue,
+            reconcile_pending: AtomicBool::new(false),
+            clock: std::sync::Arc::new(move || clock.load(Ordering::SeqCst)),
+            pump_lock: Mutex::new(()),
+            cancelled: AtomicBool::new(false),
+            login_lock: Mutex::new(()),
+            worker_starts: AtomicU64::new(0),
+            inner: Mutex::new(RuntimeInner {
+                label: crate::serve::SERVE_LABEL.to_string(),
+                root: Some(root.clone()),
+                engine: Some(std::sync::Arc::clone(&engine)),
+                host_agent: None,
+                worker_running: false,
+                worker_generation: 0,
+                stopped: false,
+                init_error: None,
+            }),
+        });
+        rt.sync_pass(&engine, 1_000);
+        if fail_first_leave {
+            assert!(transport.left().is_empty(), "the first leave failed");
+            assert_eq!(
+                engine.lock().state().pairing_room.as_deref(),
+                Some("!orphan"),
+                "a failed leave keeps the room persisted"
+            );
+            let saved: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(data.path().join("gateway/state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["pairing_room"], "!orphan");
+            assert!(
+                engine.lock().wants_worker(1_000),
+                "the pending retry keeps the worker wanted"
+            );
+            clock_val.store(1_500, Ordering::SeqCst);
+            rt.sync_pass(&engine, 1_500);
+        }
+        assert_eq!(
+            transport.left(),
+            vec!["!orphan".to_string()],
+            "the orphan leave ran with an Idle/unlogged session"
+        );
+        assert!(engine.lock().state().pairing_room.is_none());
+        assert!(
+            super::store::GatewayState::load(&data.path().join("gateway"))
+                .unwrap()
+                .pairing_room
+                .is_none()
+        );
+        assert!(
+            !engine.lock().wants_worker(1_500),
+            "nothing else keeps the worker alive once the leave succeeded"
+        );
+        rt.shutdown();
+        let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+        crate::workspace::close_host(
+            &host,
+            crate::serve::SERVE_LABEL,
+            &root,
+            crate::close::Limit::until(until),
+        );
+        crate::features::lifecycle::exit_until(&host, until);
+    };
+    run(false);
+    run(true);
 }
 
 #[test]
