@@ -141,13 +141,26 @@ impl GatewayRuntime {
         let host_name = self.host_name();
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
         let transport = Arc::new(MatrixTransport::new(&data_dir, host_name.clone())?);
-        let host_agent: Arc<dyn AgentPort> = {
+        let host_agent = {
             let inner = self.inner.lock();
             inner
                 .host_agent
                 .clone()
                 .ok_or_else(|| "the gateway agent is not available".to_string())?
         };
+        // one chat-note writer per vault: the host chats' turns persist to the vault notes
+        let writer = Arc::new(
+            crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
+                self.spawner.clone(),
+                root.to_path_buf(),
+                Duration::from_millis(500),
+                host_agent::host_writes_for(host.clone_host()),
+                Arc::new(crate::agent::chat_store::now_ms),
+                Some(device_id.clone()),
+            ),
+        );
+        host_agent.set_note_writer(writer);
+        let host_agent: Arc<dyn AgentPort> = host_agent;
         let settings = Arc::new(HostSettingsWriter {
             host: host.clone_host(),
         });

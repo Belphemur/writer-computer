@@ -60,11 +60,12 @@ fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
     h.push(Harness::invite("!x", BOB, true), T);
     assert!(h.transport.joined().is_empty());
     assert!(sent_in(&h, "!x").is_empty());
-    // unencrypted invite is refused
+    assert!(h.transport.left().contains(&"!x".to_string()));
+    // unencrypted invite is refused and declined
     let code = h.engine.issue_pairing_code(T).unwrap().code;
     h.push(Harness::invite("!plain", BOB, false), T);
     assert!(h.transport.joined().is_empty());
-    assert!(!h.transport.left().contains(&"!plain".to_string()));
+    assert!(h.transport.left().contains(&"!plain".to_string()));
     // unlisted message in an unknown room is ignored
     h.push(
         TransportEvent::Message(MessageEvent {
@@ -80,6 +81,116 @@ fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
     );
     assert!(h.transport.sent().is_empty());
     let _ = code;
+}
+
+#[test]
+fn a_pending_invite_pairs_after_a_code_is_issued_and_a_join_failure_retries() {
+    let mut h = Harness::configured();
+    h.login();
+    // an encrypted invite seen before any code is declined; once a code is live the adapter's
+    // next sync re-emits the still-pending invite and it joins and pairs
+    h.push(Harness::invite("!pre", ALICE, true), T);
+    assert!(h.transport.left().contains(&"!pre".to_string()));
+    let issued = h.engine.issue_pairing_code(T + 1).unwrap();
+    let msg = MessageEvent {
+        room_id: "!pre".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    h.transport.set_join_messages("!pre", vec![msg]);
+    h.push(Harness::invite("!pre", ALICE, true), T + 2);
+    assert_eq!(h.transport.joined(), vec!["!pre"]);
+    assert_eq!(sent_in(&h, "!pre"), vec!["Paired.".to_string()]);
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+
+    // a join failure declines the invite and clears the bookkeeping; a later invite/sync retries
+    let mut h = Harness::configured();
+    h.login();
+    let issued = h.engine.issue_pairing_code(T).unwrap();
+    let msg = MessageEvent {
+        room_id: "!retry".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    h.transport.set_join_messages("!retry", vec![msg]);
+    h.transport.fail_next_joins(1);
+    h.push(Harness::invite("!retry", ALICE, true), T + 1);
+    assert!(h.transport.joined().is_empty());
+    assert!(h.transport.declined().contains(&"!retry".to_string()));
+    assert!(h.engine.pairing_live_room().is_none());
+    assert!(h.engine.config().allowlist.is_empty());
+    // the next invite/sync joins and pairs
+    h.push(Harness::invite("!retry", ALICE, true), T + 2);
+    assert_eq!(h.transport.joined(), vec!["!retry"]);
+    assert_eq!(sent_in(&h, "!retry"), vec!["Paired.".to_string()]);
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+}
+
+#[test]
+fn a_burst_of_unlisted_invites_declines_every_room() {
+    let mut h = Harness::configured();
+    h.login();
+    for i in 0..6 {
+        h.push(Harness::invite(&format!("!burst{i}"), BOB, true), T + i);
+    }
+    assert!(h.transport.joined().is_empty());
+    assert!(h.transport.sent().is_empty());
+    for i in 0..6 {
+        assert!(
+            h.transport.left().contains(&format!("!burst{i}")),
+            "room {i} was declined"
+        );
+    }
+}
+
+#[test]
+fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
+    let mut h = Harness::configured();
+    h.login();
+    let issued = h.engine.issue_pairing_code(T).unwrap();
+    let msg = MessageEvent {
+        room_id: "!group".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    h.transport.set_join_messages("!group", vec![msg]);
+    h.push(Harness::invite_direct("!group", ALICE, true, false), T + 1);
+    assert_eq!(sent_in(&h, "!group"), vec!["Paired.".to_string()]);
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+    assert!(h.engine.state().control_room_of(ALICE).is_none());
+    // the group room is not a control room: /chats and /new are refused there
+    h.push(Harness::bound_message("!group", ALICE, "/chats"), T + 2);
+    h.push(Harness::bound_message("!group", ALICE, "/new"), T + 3);
+    assert!(h.transport.created().is_empty());
+    assert_eq!(sent_in(&h, "!group").len(), 1);
+    // a direct pairing room binds the control room
+    let mut h = Harness::configured();
+    h.login();
+    let issued = h.engine.issue_pairing_code(T).unwrap();
+    let msg = MessageEvent {
+        room_id: "!dm".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    h.transport.set_join_messages("!dm", vec![msg]);
+    h.push(Harness::invite_direct("!dm", ALICE, true, true), T + 1);
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!dm"));
 }
 
 #[test]

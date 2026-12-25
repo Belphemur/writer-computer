@@ -2061,15 +2061,26 @@ impl TInner {
             args: d["metadata"].get("input"),
         };
         let covered = kept || self.policy.auto_allow(&ask);
-        if let (ShellCall::Typed(typed), Some(gate)) = (self.policy.shell_call(&ask), &st.gate) {
-            return Step::Gate(Box::new(GateStep {
-                id: id.to_string(),
-                call: call.map(String::from),
-                gate: gate.clone(),
-                typed,
-                resources,
-                covered,
-            }));
+        let shell_call = self.policy.shell_call(&ask);
+        if let Some(gate) = &st.gate {
+            // A gateway policy asks or refuses every shell call itself: a request whose command
+            // the app has not seen still goes through the gate (approvals off: refused with no
+            // process or card; on: carded).
+            let typed = match shell_call {
+                ShellCall::Typed(typed) => Some(typed),
+                ShellCall::Unseen if gate.is_gateway() => Some(String::new()),
+                _ => None,
+            };
+            if let Some(typed) = typed {
+                return Step::Gate(Box::new(GateStep {
+                    id: id.to_string(),
+                    call: call.map(String::from),
+                    gate: gate.clone(),
+                    typed,
+                    resources,
+                    covered,
+                }));
+            }
         }
         if covered {
             Step::Reply(Reply::Once(id.to_string()))
@@ -2097,6 +2108,7 @@ impl TInner {
                     resources,
                     covered,
                 } = *g;
+                let gateway = gate.is_gateway();
                 let asked =
                     tokio::task::spawn_blocking(move || gate.answer_ask(&typed, &resources))
                         .await
@@ -2118,7 +2130,13 @@ impl TInner {
                                 }
                             }
                         }
-                        covered.then_some(Reply::Once(id))
+                        // a gateway policy never lets a mode, the chat's rules or a read-only
+                        // command answer its card itself: every shell call asks the user
+                        if gateway {
+                            None
+                        } else {
+                            covered.then_some(Reply::Once(id))
+                        }
                     }
                 }
             }

@@ -10,7 +10,7 @@
 //! `EncryptionInfo.sender`/`sender_device` and `encryption().get_device(...).is_verified()`
 //! agree (never `verification_state`, which stayed Unverified after SAS in the phase-6 spike).
 
-use super::gate::{invite_encrypted, invite_sender, require_encrypted};
+use super::gate::{invite_encrypted, invite_is_direct, invite_sender, require_encrypted};
 use super::sas::sas_info;
 use crate::features::gateway::core::store::write_private;
 use crate::features::gateway::core::transport::{
@@ -67,7 +67,6 @@ struct Inner {
     events: Mutex<VecDeque<TransportEvent>>,
     mode: Mutex<ConnectionMode>,
     invite_ok: Mutex<HashMap<String, bool>>,
-    invite_seen: Mutex<HashSet<String>>,
     pairing_room: Mutex<Option<String>>,
     verification: Mutex<VerificationState>,
 }
@@ -163,15 +162,24 @@ async fn room_is_encrypted(room: &Room) -> bool {
     }
 }
 
+/// The sender and device an event claims: the decrypted `EncryptionInfo` when present, else the
+/// fallback sender with no device (which fails closed: unverified).
+fn attribution_fields(
+    fallback_sender: &UserId,
+    info: Option<&EncryptionInfo>,
+) -> (OwnedUserId, Option<OwnedDeviceId>) {
+    match info {
+        Some(info) => (info.sender.clone(), info.sender_device.clone()),
+        None => (fallback_sender.to_owned(), None),
+    }
+}
+
 async fn attribution(
     client: &Client,
     fallback_sender: &UserId,
     info: Option<&EncryptionInfo>,
 ) -> (String, Option<String>, bool) {
-    let (sender, device) = match info {
-        Some(info) => (info.sender.clone(), info.sender_device.clone()),
-        None => (fallback_sender.to_owned(), None),
-    };
+    let (sender, device) = attribution_fields(fallback_sender, info);
     let verified = match &device {
         Some(device) => client
             .encryption()
@@ -431,6 +439,23 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
     shape_sas(inner);
 }
 
+/// The invite event an invited room's stripped state describes, if it names a sender.
+fn invite_from_stripped(
+    bot: &str,
+    room_id: &str,
+    events: &[matrix_sdk::ruma::serde::Raw<AnyStrippedStateEvent>],
+) -> Option<InviteEvent> {
+    let encrypted = invite_encrypted(events);
+    let sender = invite_sender(events, bot)?;
+    let is_direct = invite_is_direct(events, bot, &sender);
+    Some(InviteEvent {
+        room_id: room_id.to_string(),
+        sender,
+        encrypted,
+        is_direct,
+    })
+}
+
 async fn scan_invites(
     inner: &Arc<Inner>,
     client: &Client,
@@ -440,25 +465,17 @@ async fn scan_invites(
     for (room_id, invited) in &response.rooms.invited {
         let events: &[matrix_sdk::ruma::serde::Raw<AnyStrippedStateEvent>] =
             &invited.invite_state.events;
-        let encrypted = invite_encrypted(events);
-        let sender = invite_sender(events, &bot);
+        let Some(event) = invite_from_stripped(&bot, &room_id.to_string(), events) else {
+            continue;
+        };
         inner
             .invite_ok
             .lock()
-            .insert(room_id.to_string(), encrypted);
-        let fresh = inner.invite_seen.lock().insert(room_id.to_string());
-        if fresh {
-            if let Some(sender) = sender {
-                inner
-                    .events
-                    .lock()
-                    .push_back(TransportEvent::Invite(InviteEvent {
-                        room_id: room_id.to_string(),
-                        sender,
-                        encrypted,
-                    }));
-            }
-        }
+            .insert(event.room_id.clone(), event.encrypted);
+        // every sync re-notifies a still-pending invite: the engine's own guards (pairing room
+        // live, allowlist, join cap) decide, and a declined invite is left/forgotten so it leaves
+        // the next sync's invited rooms.
+        inner.events.lock().push_back(TransportEvent::Invite(event));
     }
 }
 
@@ -533,7 +550,6 @@ impl MatrixTransport {
             events: Mutex::new(VecDeque::new()),
             mode: Mutex::new(ConnectionMode::Idle),
             invite_ok: Mutex::new(HashMap::new()),
-            invite_seen: Mutex::new(HashSet::new()),
             pairing_room: Mutex::new(None),
             verification: Mutex::new(VerificationState::default()),
         });
@@ -737,12 +753,7 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         self.rt.block_on(async move {
-            let allowed = inner
-                .invite_ok
-                .lock()
-                .get(&room_id)
-                .copied()
-                .unwrap_or(false);
+            let allowed = inner.invite_ok.lock().remove(&room_id).unwrap_or(false);
             if !allowed {
                 return Err(err(
                     TransportErrorKind::Refused,
@@ -796,7 +807,6 @@ impl GatewayTransport for MatrixTransport {
         if inner.pairing_room.lock().as_deref() == Some(room_id) {
             *inner.pairing_room.lock() = None;
         }
-        inner.invite_seen.lock().remove(room_id);
         inner.invite_ok.lock().remove(room_id);
         let room_id = room_id.to_string();
         self.rt.block_on(async move {
@@ -817,6 +827,11 @@ impl GatewayTransport for MatrixTransport {
             let _ = room.forget().await;
             Ok(())
         })
+    }
+
+    fn decline_invite(&self, room_id: &str) -> Result<(), TransportError> {
+        // leave + forget (idempotent, NotFound ignored) and clear the invite bookkeeping
+        self.leave_room(room_id)
     }
 
     fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
@@ -975,5 +990,14 @@ mod tests {
         assert!(t.sync_once().unwrap().is_empty());
         assert!(t.accept_verification().is_ok());
         assert!(t.reject_verification().is_ok());
+    }
+
+    #[test]
+    fn declining_an_invite_clears_the_invite_bookkeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        t.inner.invite_ok.lock().insert("!r".into(), true);
+        t.decline_invite("!r").unwrap();
+        assert!(t.inner.invite_ok.lock().is_empty());
     }
 }

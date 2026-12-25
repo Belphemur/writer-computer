@@ -357,37 +357,77 @@ impl<'b> std::ops::Deref for Cx<'_, 'b> {
     }
 }
 
+/// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
+/// the gateway policy: an unattended shell call must not change them.
+fn names_vault_config(command: &str) -> bool {
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '&' | '|' | '(' | ')' | '<' | '>' | '"' | '\'' | '='
+                )
+        })
+        .any(|word| {
+            word.split('/')
+                .any(|part| part == ".obsidian" || part == ".git")
+        })
+}
+
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
-/// text.
+/// text. The origin policy is composed on top of the normal gate: a hard `Deny` always wins,
+/// a gateway call only turns what the normal gate allows or asks into an approval card.
 pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
-    match ctx.policy {
-        ShellPolicy::Normal => {}
-        ShellPolicy::Gateway { command_approvals } => {
-            if command_approvals {
-                return Decision::Ask;
-            }
-            return Decision::Deny {
-                reason: "Shell commands are disabled for unattended chats; run it on the desktop"
-                    .into(),
-                redirect: None,
-            };
-        }
-    }
     let cx = Cx {
         ctx,
         pinned: home_pinned(command, ctx),
     };
     let v = judge(command, &cx, &ctx.cwd, 0);
-    if !matches!(v.decision, Decision::Allow | Decision::Ask) {
+    let normal = v.decision;
+    let decision = match ctx.policy {
+        ShellPolicy::Normal => normal,
+        ShellPolicy::Gateway {
+            command_approvals: false,
+        } => Decision::Deny {
+            reason: "Shell commands are disabled for unattended chats; run it on the desktop"
+                .into(),
+            redirect: None,
+        },
+        ShellPolicy::Gateway {
+            command_approvals: true,
+        } => match normal {
+            // hard rules stay hard: the policy never turns a deny into an approvable card
+            odd @ Decision::Deny { .. } => odd,
+            // a rewrite is still shown on the card, and every shell call asks
+            Decision::Rewrite { command, note, .. } => Decision::Rewrite {
+                command,
+                note,
+                rest: Rest::Ask,
+            },
+            _ if !shell_readonly::is_read_only_with_home(
+                command,
+                Some(&ctx.root),
+                ctx.home.as_deref(),
+            ) && names_vault_config(command) =>
+            {
+                Decision::deny(
+                    "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop",
+                    None,
+                )
+            }
+            _ => Decision::Ask,
+        },
+    };
+    if !matches!(decision, Decision::Allow | Decision::Ask) {
         log::info!(
             target: "agent",
             "shell gate: {} by rule {} (program {})",
-            v.decision.kind(),
+            decision.kind(),
             v.rule,
             v.program.as_deref().unwrap_or("-")
         );
     }
-    v.decision
+    decision
 }
 
 /// What the gate needs from the app, read at each call: a listing is a directory scan, cheap, and
@@ -556,9 +596,14 @@ impl ShellGate {
     ///   decides as it would alone: read-only runs (the run is the app's own card), anything else
     ///   is the card, over the rewritten line, unless a saved rule covers that line.
     pub fn answer_ask(&self, typed: &str, resources: &[String]) -> Asked {
+        let gateway = self.is_gateway();
         match self.decide(typed) {
             Decision::Deny { reason, .. } => Asked::Reject(reason),
+            // the gateway policy puts every shell call on a card when approvals are on: a mode
+            // or a saved rule never answers it
+            Decision::Allow if gateway => Asked::Card { command: None },
             Decision::Allow => Asked::Once,
+            Decision::Ask if gateway => Asked::Card { command: None },
             Decision::Ask => {
                 if self.saved_rule_covers(typed, false) {
                     Asked::Once
@@ -570,6 +615,10 @@ impl ShellGate {
                 let applied = rewritten_resources_ok(&command, resources);
                 if !applied {
                     Asked::Reject(NOT_REWRITTEN.to_string())
+                } else if gateway {
+                    Asked::Card {
+                        command: Some(command),
+                    }
                 } else if rest == Rest::Allow || self.saved_rule_covers(&command, true) {
                     Asked::Once
                 } else {
@@ -634,6 +683,16 @@ impl ShellGate {
             ShellPolicy::Gateway {
                 command_approvals: true
             }
+        )
+    }
+
+    /// Is this gate a host chat's gateway policy (either approval setting)? A gateway gate asks
+    /// for the card on every shell call when approvals are on and refuses them all when off; a
+    /// mode, the chat's rules or a saved rule never answers a shell call on its behalf.
+    pub fn is_gateway(&self) -> bool {
+        matches!(
+            self.source.data(&self.root).policy,
+            ShellPolicy::Gateway { .. }
         )
     }
 
@@ -3501,20 +3560,34 @@ mod tests {
 
     struct PolicySource {
         approvals: bool,
+        host: bool,
     }
 
     impl GateSource for PolicySource {
         fn data(&self, _root: &Path) -> GateData {
-            GateData {
-                gateway_command_approvals: self.approvals,
-                ..GateData::default()
+            if self.host {
+                GateData {
+                    data_dir: Some(PathBuf::from("/data/writer")),
+                    home: Some(PathBuf::from("/data/agents/home")),
+                    protected_data_dir: true,
+                    gateway_command_approvals: self.approvals,
+                    ..GateData::default()
+                }
+            } else {
+                GateData {
+                    gateway_command_approvals: self.approvals,
+                    ..GateData::default()
+                }
             }
         }
     }
 
     fn policy_gate(origin: crate::agent::session::SessionOrigin, approvals: bool) -> ShellGate {
         let source = std::sync::Arc::new(OriginGateSource {
-            inner: std::sync::Arc::new(PolicySource { approvals }),
+            inner: std::sync::Arc::new(PolicySource {
+                approvals,
+                host: false,
+            }),
             origin,
         });
         ShellGate::new(
@@ -3522,6 +3595,25 @@ mod tests {
             PathBuf::from("/vault"),
             PathBuf::from("/vault"),
             false,
+            Vec::new(),
+        )
+    }
+
+    /// A host-chat gate over the host data dir facts (`/data/writer` protected, child HOME
+    /// `/data/agents/home`).
+    fn host_policy_gate(approvals: bool) -> ShellGate {
+        let source = std::sync::Arc::new(OriginGateSource {
+            inner: std::sync::Arc::new(PolicySource {
+                approvals,
+                host: true,
+            }),
+            origin: crate::agent::session::SessionOrigin::HostGateway,
+        });
+        ShellGate::new(
+            source,
+            PathBuf::from("/data/vault"),
+            PathBuf::from("/data/vault"),
+            true,
             Vec::new(),
         )
     }
@@ -3578,7 +3670,27 @@ mod tests {
         use crate::agent::session::SessionOrigin;
         let gate = policy_gate(SessionOrigin::Desktop, true);
         assert!(!gate.forces_ask());
+        assert!(!gate.is_gateway());
         assert_eq!(gate.decide("ls"), Decision::Allow);
         assert_eq!(gate.decide("rm a.md"), Decision::Ask);
+    }
+
+    #[test]
+    fn gateway_approvals_never_turn_a_hard_deny_into_an_approvable_card() {
+        let gate = host_policy_gate(true);
+        assert!(gate.is_gateway());
+        assert!(gate.forces_ask());
+        for command in [
+            "cat /data/writer/secrets.json",
+            "cd /data && cat writer/secrets.json",
+            "pip install x",
+            "printf x > .obsidian/app.json",
+        ] {
+            assert!(
+                matches!(gate.decide(command), Decision::Deny { .. }),
+                "{command} must stay denied under gateway approvals on"
+            );
+        }
+        assert_eq!(gate.decide("ls"), Decision::Ask);
     }
 }

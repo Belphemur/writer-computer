@@ -6,6 +6,9 @@
 
 use super::core::agent::{notification_from_event, AgentOpen, AgentPort, AgentSink};
 use crate::agent::backend::AgentModel;
+use crate::agent::chat_fold::{self, BuildChat, SentMessage, SessionFacts};
+use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
+use crate::agent::chat_store::{self, Writes};
 use crate::agent::events::{
     AgentMemory, AgentPermissionMode, AgentSettings, Effort, PermissionDecision, QuestionAnswer,
     StartSessionRequest,
@@ -35,6 +38,38 @@ pub struct HostAgent {
     sessions: Mutex<Option<Arc<AgentSessions>>>,
     opens: Mutex<HashMap<String, AgentOpen>>,
     sinks: Mutex<HashMap<String, AgentSink>>,
+    /// The vault's chat-note writer (one per vault, one slot per chat), installed when the
+    /// workspace opens. `None` until then (and in tests that drive the port without notes).
+    writer: Mutex<Option<Arc<ChatNoteWriter>>>,
+}
+
+/// The own-write marks for the host's window label: the watcher records the gateway's note
+/// writes as Writer's own, so they are not echoed back as outside changes.
+pub fn host_writes_for(host: Arc<dyn Host>) -> WritesFor {
+    Arc::new(move |label: &str| {
+        let w: Arc<dyn Writes + Send + Sync> = Arc::new(HostWrites {
+            host: Arc::clone(&host),
+            label: label.to_string(),
+        });
+        w
+    })
+}
+
+struct HostWrites {
+    host: Arc<dyn Host>,
+    label: String,
+}
+
+impl Writes for HostWrites {
+    fn wrote(&self, path: &Path) {
+        if let Some(state) = self.host.workspace_state(&self.label) {
+            crate::watcher::record_write(&state, path);
+        }
+    }
+
+    fn window(&self) -> &str {
+        &self.label
+    }
 }
 
 impl HostAgent {
@@ -46,7 +81,56 @@ impl HostAgent {
             sessions: Mutex::new(None),
             opens: Mutex::new(HashMap::new()),
             sinks: Mutex::new(HashMap::new()),
+            writer: Mutex::new(None),
         }
+    }
+
+    /// Install the vault's chat-note writer (one per vault; the runtime builds it when the
+    /// workspace opens). Replaces any previous vault's writer after flushing it.
+    pub fn set_note_writer(&self, writer: Arc<ChatNoteWriter>) {
+        if let Some(old) = self.writer.lock().replace(writer) {
+            old.shutdown();
+        }
+    }
+
+    fn writer(&self) -> Option<Arc<ChatNoteWriter>> {
+        self.writer.lock().clone()
+    }
+
+    /// Open the chat's writer slot from the note on disk (lazy: the first send or session start
+    /// of a chat). A missing or unreadable note leaves the slot closed (nothing to write).
+    fn ensure_writer_slot(&self, open: &AgentOpen) {
+        let Some(writer) = self.writer() else {
+            return;
+        };
+        if writer.note(&open.chat_id).is_some() {
+            return;
+        }
+        let Ok((_, text)) = chat_store::load(&open.root, &open.chat_id) else {
+            return;
+        };
+        let Ok(note) = chat_fold::parse_note(&text) else {
+            return;
+        };
+        let meta = note.meta.clone();
+        let chat = BuildChat {
+            title: meta.title.clone(),
+            project_path: open
+                .project_path
+                .clone()
+                .or_else(|| meta.project_path.clone()),
+            backend_id: open.backend.clone().or_else(|| meta.backend.clone()),
+            session: meta.session_id.as_ref().map(|id| SessionFacts {
+                session_id: id.clone(),
+                cli_version: meta.cli_version.clone(),
+                model: meta.model.clone(),
+            }),
+            resume_session_id: meta.session_id.clone(),
+            reported_model: None,
+        };
+        let owner = meta.owner.clone();
+        let epoch = meta.owner_epoch;
+        writer.open(&open.chat_id, &open.label, chat, note, owner, epoch);
     }
 
     fn sessions(&self) -> Result<Arc<AgentSessions>, String> {
@@ -92,7 +176,8 @@ impl HostAgent {
             .unwrap_or_else(|| crate::serve::SERVE_LABEL.to_string())
     }
 
-    /// Stop every chat's process and the agent threads (feature stop / exit).
+    /// Stop every chat's process and the agent threads (feature stop / exit), flushing the note
+    /// writer first.
     pub fn shutdown(&self) {
         if let Some(sessions) = self.sessions.lock().take() {
             sessions.kill_all();
@@ -100,12 +185,27 @@ impl HostAgent {
         }
         self.opens.lock().clear();
         self.sinks.lock().clear();
+        if let Some(writer) = self.writer.lock().take() {
+            writer.shutdown();
+        }
     }
 
-    /// The window or vault closed: kill its chats' processes.
+    /// The window or vault closed: kill its chats' processes and flush/close their note slots.
     pub fn kill_window(&self, label: &str) {
         if let Some(sessions) = self.sessions.lock().clone() {
             sessions.kill_window(label);
+        }
+        if let Some(writer) = self.writer() {
+            let chats: Vec<String> = self
+                .opens
+                .lock()
+                .iter()
+                .filter(|(_, o)| o.label == label)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for chat_id in chats {
+                writer.close(&chat_id);
+            }
         }
     }
 
@@ -119,7 +219,13 @@ impl HostAgent {
         let sessions_for_sink = Arc::clone(sessions);
         let chat_for_sink = open.chat_id.clone();
         let mapped = Arc::clone(&sink);
+        let writer_for_sink = self.writer();
         let event_sink: crate::agent::session::Sink = Arc::new(move |env| {
+            // the chat note's fold sees every event (session id, messages, turns) before the
+            // gateway's notification mapping
+            if let Some(writer) = &writer_for_sink {
+                writer.event(&chat_for_sink, &env.event, chat_store::now_ms(), None);
+            }
             let is_shell = |tool: &str| {
                 sessions_for_sink
                     .by_chat(&chat_for_sink)
@@ -133,10 +239,15 @@ impl HostAgent {
         if let Some(model) = open.model.as_deref().filter(|m| !m.trim().is_empty()) {
             settings.model = Some(model.to_string());
         }
+        // resume the CLI session the note records, if any (a fresh note starts fresh)
+        let resume_session_id = chat_store::load(&open.root, &open.chat_id)
+            .ok()
+            .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten())
+            .and_then(|meta| meta.session_id);
         let request = StartSessionRequest {
             chat_id: open.chat_id.clone(),
             project_path: open.project_path.clone(),
-            resume_session_id: None,
+            resume_session_id,
             settings,
             append_system_prompt: None,
             backend: open.backend.clone(),
@@ -214,14 +325,40 @@ impl AgentPort for HostAgent {
             .get(chat_id)
             .cloned()
             .ok_or_else(|| "chat is not open".to_string())?;
+        self.ensure_writer_slot(&open);
+        let message_id = uuid::Uuid::new_v4().to_string();
+        // record the accepted send in the chat note first (marked unsent), then clear the mark
+        // when the backend takes it
+        let writer = self.writer();
+        if let Some(writer) = &writer {
+            writer.send(
+                chat_id,
+                &SentMessage {
+                    message_id: message_id.clone(),
+                    text: text.to_string(),
+                    context: Vec::new(),
+                    ts: chat_store::now_ms(),
+                },
+            );
+        }
         if sessions.by_chat(chat_id).is_none() {
             self.start_chat(&sessions, &open)?;
         }
-        let message_id = uuid::Uuid::new_v4().to_string();
         sessions
             .send(&open.label, chat_id, &message_id, text.to_string(), &[])
             .map_err(|e| e.0)?;
+        if let Some(writer) = &writer {
+            writer.mark_delivered(chat_id, &message_id);
+        }
         Ok(())
+    }
+
+    fn close_chat(&self, chat_id: &str) {
+        if let Some(writer) = self.writer() {
+            writer.close(chat_id);
+        }
+        self.opens.lock().remove(chat_id);
+        self.sinks.lock().remove(chat_id);
     }
 
     fn cancel(&self, chat_id: &str) -> Result<(), String> {

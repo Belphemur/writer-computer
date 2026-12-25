@@ -199,6 +199,10 @@ pub trait AgentPort: Send + Sync {
     /// Record a chat's launch parameters and its event sink; no process starts yet.
     fn open(&self, request: AgentOpen, sink: AgentSink);
 
+    /// The chat was archived or deleted: flush and drop its note writer slot (the default does
+    /// nothing for a port without one).
+    fn close_chat(&self, _chat_id: &str) {}
+
     /// Send a user message (queued during a running turn, never an implicit steer). Starting the
     /// session lazily on the first message is the port's job.
     fn send(&self, chat_id: &str, text: &str) -> Result<(), String>;

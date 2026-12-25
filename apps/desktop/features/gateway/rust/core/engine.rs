@@ -97,6 +97,17 @@ struct LivePairingRoom {
     room_id: RoomId,
     user_id: String,
     timeout_at: u64,
+    /// Only a direct (one-to-one) pairing room becomes the user's control room.
+    is_direct: bool,
+}
+
+/// What one `/pair` attempt did.
+enum PairOutcome {
+    Paired,
+    /// Wrong or expired code: the caller leaves the pairing room (once per batch).
+    Wrong,
+    /// Over the per-sender throttle: dropped with no leave and no reply.
+    Throttled,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -530,40 +541,15 @@ impl Engine {
         if text.is_empty() {
             return true;
         }
-        let parts = render::split_message(text, MAX_MESSAGE_BYTES);
-        for part in parts {
-            let mut sent = false;
-            let mut last = None;
-            for attempt in 0..3 {
-                match self.transport.send_message(room_id, &part) {
-                    Ok(_) => {
-                        sent = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last = Some(e);
-                        if attempt < 2 {
-                            continue;
-                        }
-                    }
-                }
-            }
-            if !sent {
-                if let Some(e) = last {
-                    log::warn!(target: "gateway", "gateway: send failed ({})", e.kind.class());
-                    self.last_error = Some(e.kind.class().to_string());
-                }
-                self.counters.sends_failed += 1;
-                let _ = self
-                    .transport
-                    .send_message(room_id, "That message could not be sent.");
-                return false;
-            }
-        }
-        true
+        self.deliver_parts(room_id, text).is_some()
     }
 
+    /// The one delivery implementation: split, retry each part twice, then post one failure line.
+    /// Returns the first part's event id, `None` when a part could not be sent (or text is empty).
     fn deliver_parts(&mut self, room_id: &str, text: &str) -> Option<EventId> {
+        if text.is_empty() {
+            return None;
+        }
         let parts = render::split_message(text, MAX_MESSAGE_BYTES);
         let mut first = None;
         for part in parts {
@@ -710,22 +696,28 @@ impl Engine {
             self.counters.ignored += 1;
             return;
         };
-        self.try_pair(m, &code, now);
+        if matches!(self.try_pair(m, &code, now), PairOutcome::Wrong) {
+            // wrong or expired code: leave the room, allowlist unchanged, no reply
+            if let Some(live) = self.pairing_live.take() {
+                let _ = self.transport.leave_room(&live.room_id);
+                let _ = self.sync_mode(now);
+            }
+        }
     }
 
-    fn try_pair(&mut self, m: &MessageEvent, code: &str, now: u64) {
+    fn try_pair(&mut self, m: &MessageEvent, code: &str, now: u64) -> PairOutcome {
         let Some(live) = self.pairing_live.clone() else {
-            return;
+            return PairOutcome::Throttled;
         };
         if live.user_id != m.sender || live.room_id != m.room_id {
-            return;
+            return PairOutcome::Throttled;
         }
         if !self
             .pair_attempts
             .allow(&m.sender, now, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS)
         {
             self.counters.ignored += 1;
-            return;
+            return PairOutcome::Throttled;
         }
         let paired = match store::consume_pairing(&self.gateway_dir, code, now) {
             Ok(v) => v,
@@ -736,45 +728,50 @@ impl Engine {
         };
         if !paired {
             self.counters.pairing_refused += 1;
-            // wrong or expired code: leave the room, allowlist unchanged, no reply
-            self.pairing_live = None;
-            let _ = self.transport.leave_room(&live.room_id);
-            let _ = self.sync_mode(now);
-            return;
+            return PairOutcome::Wrong;
         }
         self.counters.pairing_paired += 1;
         self.config.allow_once(&m.sender);
         let allowlist = self.config.allowlist.clone();
         self.set_setting_list("gateway.allowlist", &allowlist);
         self.pairing_live = None;
-        // the DM pairing room becomes that user's control room
-        self.state.bind_control(&m.sender, &live.room_id);
-        self.save_state();
-        let _ = self
-            .transport
-            .set_room_tag(&live.room_id, "writer.control", true);
+        // only a direct (DM) pairing room becomes that user's control room
+        if live.is_direct {
+            self.state.bind_control(&m.sender, &live.room_id);
+            self.save_state();
+            let _ = self
+                .transport
+                .set_room_tag(&live.room_id, "writer.control", true);
+        }
         self.deliver(&live.room_id, "Paired.");
         let _ = self.sync_mode(now);
+        PairOutcome::Paired
     }
 
     fn handle_invite(&mut self, invite: InviteEvent, now: u64) {
         if !invite.encrypted {
             self.counters.refused_unencrypted += 1;
             self.counters.ignored += 1;
+            let _ = self.transport.decline_invite(&invite.room_id);
             return;
         }
         if self.config.allowed(&invite.sender) {
-            // an allowlisted user's encrypted room: the bot joins as their control room when
-            // they have none yet
-            if self.state.control_room_of(&invite.sender).is_none() {
-                match self.transport.join_room(&invite.room_id) {
-                    Ok(_) => {
+            // an allowlisted user's encrypted DM: the bot joins as their control room when they
+            // have none yet; any other invite is declined
+            if self.state.control_room_of(&invite.sender).is_some() {
+                let _ = self.transport.decline_invite(&invite.room_id);
+                return;
+            }
+            match self.transport.join_room(&invite.room_id) {
+                Ok(_) => {
+                    if invite.is_direct {
                         self.state.bind_control(&invite.sender, &invite.room_id);
                         self.save_state();
                     }
-                    Err(e) => {
-                        self.last_error = Some(e.kind.class().to_string());
-                    }
+                }
+                Err(e) => {
+                    self.last_error = Some(e.kind.class().to_string());
+                    let _ = self.transport.decline_invite(&invite.room_id);
                 }
             }
             return;
@@ -789,11 +786,13 @@ impl Engine {
         };
         let Some(code) = pairing else {
             self.counters.ignored += 1;
+            let _ = self.transport.decline_invite(&invite.room_id);
             return;
         };
         if self.pairing_live.is_some() {
             // one live pairing room per outstanding code
             self.counters.ignored += 1;
+            let _ = self.transport.decline_invite(&invite.room_id);
             return;
         }
         if !self.pair_joins.allow(
@@ -803,6 +802,7 @@ impl Engine {
             PAIR_JOIN_WINDOW_MS,
         ) {
             self.counters.ignored += 1;
+            let _ = self.transport.decline_invite(&invite.room_id);
             return;
         }
         let messages = match self.transport.join_room(&invite.room_id) {
@@ -810,6 +810,7 @@ impl Engine {
             Err(e) => {
                 self.last_error = Some(e.kind.class().to_string());
                 self.counters.ignored += 1;
+                let _ = self.transport.decline_invite(&invite.room_id);
                 return;
             }
         };
@@ -820,19 +821,28 @@ impl Engine {
             room_id: invite.room_id.clone(),
             user_id: invite.sender.clone(),
             timeout_at,
+            is_direct: invite.is_direct,
         });
-        // only the room's newest events after the join, only `/pair`, nothing else
+        // only the room's newest events after the join, only `/pair`, nothing else; a wrong code
+        // leaves the room once after the batch (attempts past the throttle are dropped)
+        let mut wrong = false;
         for msg in messages.into_iter().take(10) {
-            if self.pairing_live.is_none() {
-                break;
-            }
             if msg.sender != invite.sender || msg.room_id != invite.room_id || !msg.encrypted {
                 continue;
             }
             let Parsed::Command(Ok(Command::Pair { code })) = commands::parse(&msg.body) else {
                 continue;
             };
-            self.try_pair(&msg, &code, now);
+            match self.try_pair(&msg, &code, now) {
+                PairOutcome::Paired => break,
+                PairOutcome::Wrong => wrong = true,
+                PairOutcome::Throttled => {}
+            }
+        }
+        if wrong && self.pairing_live.is_some() {
+            self.pairing_live = None;
+            let _ = self.transport.leave_room(&invite.room_id);
+            let _ = self.sync_mode(now);
         }
     }
 
@@ -1171,6 +1181,7 @@ impl Engine {
         self.state.archive_active_room(chat_id);
         self.save_state();
         self.clear_chat_cards(chat_id);
+        self.agent.close_chat(chat_id);
         self.opened.remove(chat_id);
         self.pending_turns.remove(chat_id);
         self.turn_text.remove(chat_id);
@@ -1183,6 +1194,7 @@ impl Engine {
         self.state.remove_chat(chat_id);
         self.save_state();
         self.clear_chat_cards(chat_id);
+        self.agent.close_chat(chat_id);
         self.opened.remove(chat_id);
         self.pending_turns.remove(chat_id);
         self.turn_text.remove(chat_id);

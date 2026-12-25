@@ -54,6 +54,8 @@ pub struct InviteEvent {
     pub sender: String,
     /// The stripped invite state carried `m.room.encryption` with a supported algorithm.
     pub encrypted: bool,
+    /// The invite is a direct (one-to-one) room: the only kind that may become a control room.
+    pub is_direct: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +206,10 @@ pub trait GatewayTransport: Send + Sync {
 
     /// Leave a room the bot is in (idempotent).
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError>;
+
+    /// Decline an invite: leave and forget the room (idempotent, NotFound ignored) and clear the
+    /// invite bookkeeping so a later invite can pair.
+    fn decline_invite(&self, room_id: &str) -> Result<(), TransportError>;
 
     /// Send a message into an encrypted-room-gated room; returns the event id.
     fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError>;

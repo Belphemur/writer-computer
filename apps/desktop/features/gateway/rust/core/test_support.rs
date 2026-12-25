@@ -24,6 +24,8 @@ struct FakeTransportState {
     edits: Vec<(String, String, String)>,
     joined: Vec<String>,
     left: Vec<String>,
+    declined: Vec<String>,
+    fail_joins: usize,
     created: Vec<(String, String)>,
     join_messages: HashMap<String, Vec<MessageEvent>>,
     next_room: u64,
@@ -104,6 +106,15 @@ impl FakeTransport {
         self.inner.lock().left.clone()
     }
 
+    pub fn declined(&self) -> Vec<String> {
+        self.inner.lock().declined.clone()
+    }
+
+    /// Make the next `n` joins fail (a transient network error).
+    pub fn fail_next_joins(&self, n: usize) {
+        self.inner.lock().fail_joins = n;
+    }
+
     pub fn created(&self) -> Vec<(String, String)> {
         self.inner.lock().created.clone()
     }
@@ -181,12 +192,26 @@ impl GatewayTransport for FakeTransport {
 
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
         let mut g = self.inner.lock();
+        if g.fail_joins > 0 {
+            g.fail_joins -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "join failed",
+            ));
+        }
         g.joined.push(room_id.to_string());
         Ok(g.join_messages.remove(room_id).unwrap_or_default())
     }
 
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError> {
         self.inner.lock().left.push(room_id.to_string());
+        Ok(())
+    }
+
+    fn decline_invite(&self, room_id: &str) -> Result<(), TransportError> {
+        let mut g = self.inner.lock();
+        g.declined.push(room_id.to_string());
+        g.left.push(room_id.to_string());
         Ok(())
     }
 
@@ -564,10 +589,20 @@ impl Harness {
     }
 
     pub fn invite(room: &str, sender: &str, encrypted: bool) -> TransportEvent {
+        Self::invite_direct(room, sender, encrypted, true)
+    }
+
+    pub fn invite_direct(
+        room: &str,
+        sender: &str,
+        encrypted: bool,
+        is_direct: bool,
+    ) -> TransportEvent {
         TransportEvent::Invite(InviteEvent {
             room_id: room.into(),
             sender: sender.into(),
             encrypted,
+            is_direct,
         })
     }
 }

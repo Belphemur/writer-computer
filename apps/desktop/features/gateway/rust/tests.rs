@@ -267,6 +267,235 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
 }
 
 #[test]
+fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
+    use super::core::agent::{AgentOpen, AgentPort, AgentSink};
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeTransport, Harness as FakeHarness};
+    use super::core::transport::{LoginRequest, MessageEvent};
+    use super::host_agent::HostAgent;
+    use crate::agent::chat_note_writer::ChatNoteWriter;
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    if !std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("skipped: node not installed");
+        return;
+    }
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
+        .canonicalize()
+        .unwrap();
+    let log = data.path().join("fake-claude.log");
+    let fake_home = data.path().join("fake-claude-home");
+    let wrapper = data.path().join("fake-claude.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexec node '{}' \"$@\"\n",
+            log.display(),
+            fake_home.display(),
+            fake.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut settings = crate::config::Settings::new_with_schema(
+        data.path().to_path_buf(),
+        crate::features::HostKind::Host,
+    )
+    .unwrap();
+    settings
+        .set_global(
+            "workspace.device-name",
+            crate::config::ConfigValue::String("writer-server".into()),
+        )
+        .unwrap();
+    settings
+        .set_global(
+            "agent.binary-path",
+            crate::config::ConfigValue::String(wrapper.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+    let host =
+        crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let features = Arc::new(crate::features::Features::new(
+        crate::features::Boot::none(),
+        crate::features::registry().to_vec(),
+        crate::features::HostKind::Host,
+    ));
+    host.set_features(Arc::clone(&features));
+    host.with_settings(|s| {
+        crate::features::apply_settings_host(s);
+        crate::features::install_roots(&host, &features, s);
+    })
+    .unwrap();
+    crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
+    let device_id = crate::device::existing_id(data.path()).unwrap();
+    let points = host.points().unwrap();
+    let host_agent = Arc::new(HostAgent::new(
+        host.clone_host(),
+        Spawner::detached(),
+        points.clone(),
+    ));
+    let writer = Arc::new(ChatNoteWriter::with_spawner(
+        Spawner::detached(),
+        root.clone(),
+        Duration::from_millis(20),
+        super::host_agent::host_writes_for(host.clone_host()),
+        Arc::new(crate::agent::chat_store::now_ms),
+        Some(device_id.clone()),
+    ));
+    host_agent.set_note_writer(writer);
+    let transport = Arc::new(FakeTransport::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(move |chat: String, n: AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let on_write: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        device_id.clone(),
+        "writer-server".into(),
+        transport.clone(),
+        host_agent.clone(),
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let issued = engine.issue_pairing_code(2).unwrap();
+    let pair_msg = MessageEvent {
+        room_id: "!ctrl".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    transport.set_join_messages("!ctrl", vec![pair_msg]);
+    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    assert_eq!(engine.config().allowlist, vec![ALICE]);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    let chat_id = engine
+        .state()
+        .chats
+        .keys()
+        .next()
+        .cloned()
+        .expect("chat created");
+    let room = engine.state().active_room_of(&chat_id).unwrap().to_string();
+    engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "hello"), 5);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut text = String::new();
+    loop {
+        if let Ok((_, t)) = chat_store::load(&root, &chat_id) {
+            text = t;
+        }
+        if text.contains("hello") && text.contains("FAKE-CLAUDE-REPLY: hello") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "note never got the turn: {text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert!(meta.updated_at > 0);
+    assert_eq!(meta.session_id.as_deref(), Some(chat_id.as_str()));
+    assert!(text.contains("hello"));
+    assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
+
+    // a second HostAgent over the same vault resumes the session recorded in the note
+    let host_agent2 = Arc::new(HostAgent::new(
+        host.clone_host(),
+        Spawner::detached(),
+        points,
+    ));
+    let sink: AgentSink = Arc::new(|_| {});
+    host_agent2.open(
+        AgentOpen {
+            root: root.clone(),
+            label: crate::serve::SERVE_LABEL.to_string(),
+            chat_id: chat_id.clone(),
+            project_path: None,
+            backend: Some("claude".into()),
+            model: None,
+        },
+        sink,
+    );
+    host_agent2.send(&chat_id, "again").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let raw = std::fs::read_to_string(&log).unwrap_or_default();
+        let resumed = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|v| {
+                v["ev"] == "spawn"
+                    && v["argv"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "--resume"))
+            });
+        if resumed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second host agent did not resume: {raw}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    host_agent2.shutdown();
+    host_agent.shutdown();
+    let until = Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
 fn card_helpers_and_unknown_commands_are_scoped() {
     assert!(matches!(
         super::core::render::approval_card(
