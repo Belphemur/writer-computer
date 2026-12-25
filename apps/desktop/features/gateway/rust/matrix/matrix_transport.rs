@@ -333,11 +333,19 @@ fn write_homeserver(inner: &Inner, homeserver: &str) -> Result<(), TransportErro
     })
 }
 
+/// Decision 8 (issue #121): share room keys only with devices trusted by their user identity
+/// (never the SDK default that shares with every unverified device of a room member). The SDK
+/// does not re-export the strategy type, so it is decoded through its own serde representation.
+fn trusted_devices_strategy<T: serde::de::DeserializeOwned>() -> T {
+    serde_json::from_str("\"OnlyTrustedDevices\"").expect("the SDK parses its own strategy")
+}
+
 async fn build_client_at(store: &Path, homeserver: &str) -> Result<Client, TransportError> {
     Client::builder()
         .homeserver_url(homeserver)
         .sqlite_store(store, Some(STORE_PASSPHRASE))
         .request_config(request_config())
+        .with_room_key_recipient_strategy(trusted_devices_strategy())
         .build()
         .await
         .map_err(|_| {
