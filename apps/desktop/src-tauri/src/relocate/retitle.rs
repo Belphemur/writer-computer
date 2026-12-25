@@ -122,6 +122,7 @@ pub fn plan(
         edits: Vec::new(),
         skipped: 0,
         unreadable: Vec::new(),
+        foreign: Vec::new(),
     };
     if old == new {
         return Ok(Retitle { plan, old, new });

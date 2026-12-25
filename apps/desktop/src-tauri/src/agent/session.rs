@@ -1079,7 +1079,11 @@ impl AgentSessions {
         // pane sent (its local session is the old owner's), giving the new owner a fresh
         // NoSession start whose seed is the handoff summary.
         if p.request.resume_session_id.is_some()
-            && self.shared.ports.chats().handoff_pending(&p.root, &p.request.chat_id)
+            && self
+                .shared
+                .ports
+                .chats()
+                .handoff_pending(&p.root, &p.request.chat_id)
         {
             p.request.resume_session_id = None;
         }
@@ -1917,7 +1921,7 @@ mod tests {
             sources: None,
             sink: Arc::new(|_| {}),
             origin: SessionOrigin::Desktop,
-                    note_exists: None,
+            note_exists: None,
         };
         let claude = crate::agent::backend::claude();
         let (claude_config, _) = sessions

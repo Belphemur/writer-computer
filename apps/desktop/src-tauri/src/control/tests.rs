@@ -880,8 +880,7 @@ async fn setup_with_live_features(
     )));
     // Hermetic discovery (B19): every control test host searches its own temp identity dirs,
     // never the developer's real CLIs or HOME.
-    let spawn_identity =
-        crate::spawn_identity::tests_support::identity_for_current_user(&data_dir);
+    let spawn_identity = crate::spawn_identity::tests_support::identity_for_current_user(&data_dir);
     crate::spawn_identity::tests_support::host_identity_dirs(&spawn_identity).unwrap();
     let test_host = Arc::new(TestHost {
         version: version.to_string(),
@@ -2473,8 +2472,7 @@ fn server_limits_failed_pairing_attempts_but_never_locks_out_a_paired_device() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected Welcome");
         };
         setup.shutdown().await;
@@ -2905,8 +2903,7 @@ fn the_fifth_failed_pairing_is_counted_before_the_refusal_is_read() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected Welcome");
         };
         drop(stream);
@@ -2972,8 +2969,7 @@ fn a_non_hello_first_frame_is_refused_without_tripping_the_pairing_throttle() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PairIssued");
         };
         let error = ControlClient::connect(
@@ -3021,8 +3017,7 @@ fn a_malformed_hello_credential_shape_does_not_trip_the_pairing_throttle() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PairIssued");
         };
         setup.shutdown().await;
@@ -3407,8 +3402,7 @@ fn idle_tcp_connections_do_not_starve_a_paired_device() {
             Duration::from_secs(3),
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected Welcome");
         };
         drop(idle);
@@ -3518,7 +3512,10 @@ fn an_unread_large_reply_releases_the_slot_within_the_write_deadline_and_on_revo
                 Err(_) => break false,
             }
         };
-        assert!(connected, "the unread reply kept the only session slot after revoke");
+        assert!(
+            connected,
+            "the unread reply kept the only session slot after revoke"
+        );
         drop(blocked);
         setup.shutdown().await;
     });

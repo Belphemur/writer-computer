@@ -1118,7 +1118,10 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
         .map(|f| f.manifest().unwrap().id)
         .collect();
     declared.sort();
-    assert_eq!(declared, ["agent", "opencode", "python", "skills"]);
+    assert_eq!(
+        declared,
+        ["agent", "gateway", "opencode", "python", "skills"]
+    );
 }
 
 /// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an

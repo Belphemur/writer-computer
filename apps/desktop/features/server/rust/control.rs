@@ -292,7 +292,11 @@ pub fn pair(
                 let connected = connect_any(&addrs, pin, hello, deadline)
                     .await
                     .map_err(error_text)?;
-                let Connected::PairIssued { client: _client, issued } = connected else {
+                let Connected::PairIssued {
+                    client: _client,
+                    issued,
+                } = connected
+                else {
                     return Err("the host did not answer the pairing code".to_string());
                 };
                 Ok(Paired {

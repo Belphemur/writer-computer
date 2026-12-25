@@ -337,8 +337,12 @@ fn link_into_bin_dir(
     std::fs::create_dir_all(&identity.bin_dir)
         .map_err(|e| format!("the agents bin folder could not be created ({})", e.kind()))?;
     match std::fs::symlink_metadata(&target) {
-        Ok(_) => std::fs::remove_file(&target)
-            .map_err(|e| format!("the old agents bin link could not be replaced ({})", e.kind()))?,
+        Ok(_) => std::fs::remove_file(&target).map_err(|e| {
+            format!(
+                "the old agents bin link could not be replaced ({})",
+                e.kind()
+            )
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!(
@@ -937,14 +941,7 @@ SCRIPT
                 "2.1.326 (Claude Code)",
                 "2.1.326",
             ),
-            (
-                "opencode",
-                "opencode",
-                "upgrade",
-                "2.6.4",
-                "2.6.5",
-                "2.6.5",
-            ),
+            ("opencode", "opencode", "upgrade", "2.6.4", "2.6.5", "2.6.5"),
         ] {
             // no-op: the updater exits 0 without touching the binary
             let tmp = host_test_tempdir();

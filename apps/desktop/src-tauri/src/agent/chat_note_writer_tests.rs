@@ -614,7 +614,9 @@ fn close_refuses_new_sends_while_closing_and_flushes_every_accepted_one() {
         "the first save to enter the own-write mark",
     );
     let w2 = Arc::clone(&writer);
-    let closer = std::thread::spawn(move || { let _ = w2.close(ID); });
+    let closer = std::thread::spawn(move || {
+        let _ = w2.close(ID);
+    });
     let mut accepted = Vec::new();
     let refused = probe_until_refused(&writer, &mut accepted);
     release_blocking_write(&blocking);

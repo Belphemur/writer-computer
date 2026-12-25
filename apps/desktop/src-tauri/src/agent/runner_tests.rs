@@ -2619,7 +2619,10 @@ fn a_handoff_note_ignores_a_resume_id_so_the_new_owner_gets_the_summary() {
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let argv = h.lines("argv.log");
     assert!(!argv[0].contains("--resume"), "{argv:?}");
-    assert!(argv[0].contains(&format!("--session-id {CHAT}")), "{argv:?}");
+    assert!(
+        argv[0].contains(&format!("--session-id {CHAT}")),
+        "{argv:?}"
+    );
     let stdin = h.log("stdin.log");
     assert!(
         stdin.contains(

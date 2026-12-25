@@ -41,6 +41,8 @@ Required: `id`, `name`, `version`, `description`, `enabledByDefault`, `memory: {
 
 `host` (optional bool): the feature runs on the headless `writer serve` host (desktop unaffected). `hostOnly` (optional bool): implies `host: true`; the desktop never loads, lists or shows settings for it. A feature runs on a host kind only if its own flag fits that host **and its parent chain does too** (`HostKind::runs_feature`, `src-tauri/src/features/host.rs`; a `host: true` child under a non-`host` parent is skipped on the host with one info log — the shipped `python` under non-host `agent` is today's example; SPECs/server-mode-spec.md 2.2).
 
+`spawnsAgentChildren` (bool, required explicitly on every `host: true` manifest; omitted reads default to `true` — the safe side): the feature's children are agent CLIs or sandboxes and receive the host spawn identity (`writer-agent` uid/gid on the container, capability sets cleared). Host-owned features (`code-files`, `git`) state `false`; `agent`, `opencode`, `python`, `skills` and `gateway` state `true`. `check_host_flags` refuses a `host: true` manifest that omits it, so a new host feature can never silently run its children as the host user, and `lifecycle_tests::host_spawn_identity_is_attached_only_to_agent_child_features` pins the shipped set.
+
 `rust`: `commands` (must equal the `#[tauri::command]` fns, contract test), `events` (`<id>:<name>`, never a dot), `hooks` (`setup`, `onWorkspaceOpen`, `onWorkspaceClose`, `onExit`), `skills`, `cliCommands`, `indexDdl`.
 
 `contributes` (every contributed id starts with `<id>.`):

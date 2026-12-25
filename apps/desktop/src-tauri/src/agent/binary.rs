@@ -907,12 +907,16 @@ mod tests {
     #[test]
     fn test_discovery_never_searches_the_developers_real_install_dirs() {
         let home = tempfile::tempdir().unwrap();
-        let id = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&home.path().join("writer"));
+        let id =
+            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&home.path().join("writer"));
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         let spawner = Spawner::for_host(std::sync::Arc::new(id));
         let (found, searched) = locate_with(&spawner, &CLAUDE, None);
         let searched_all: Vec<String> = searched.clone();
-        assert!(found.is_none(), "no claude in the temp host identity: {found:?}");
+        assert!(
+            found.is_none(),
+            "no claude in the temp host identity: {found:?}"
+        );
         for d in searched_all {
             assert!(
                 !d.starts_with("/usr/local/bin") && !d.starts_with("/opt/homebrew/bin"),
@@ -920,5 +924,4 @@ mod tests {
             );
         }
     }
-
 }

@@ -385,9 +385,10 @@ fn serve_never_names_a_feature_id_literally() {
             path.display()
         );
         // and the wider module scan: `crate::features::<id>::` is a feature module import
-        for id in crate::features::registry().iter().filter_map(|f| {
-            f.manifest().ok().map(|m| m.id)
-        }) {
+        for id in crate::features::registry()
+            .iter()
+            .filter_map(|f| f.manifest().ok().map(|m| m.id))
+        {
             let needle = format!("crate::features::{id}::");
             assert!(
                 !source.contains(&needle),
@@ -1192,7 +1193,6 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
     ));
     assert_eq!(gate.decide("cat ~/notes/x.md"), Decision::Allow);
     assert_eq!(gate.decide("writer help"), Decision::Allow);
-
 }
 
 #[test]

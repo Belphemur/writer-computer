@@ -109,8 +109,9 @@ pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>
 /// Live-session watches: a revocation closes the device's authenticated sessions promptly, even
 /// one that stopped reading (the write deadline bounds it too).
 type WatchKey = (PathBuf, String);
-static WATCHERS: std::sync::OnceLock<Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>>> =
-    std::sync::OnceLock::new();
+static WATCHERS: std::sync::OnceLock<
+    Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>>,
+> = std::sync::OnceLock::new();
 static NEXT_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn watchers() -> &'static Mutex<HashMap<WatchKey, Vec<(u64, tokio::sync::watch::Sender<bool>)>>> {
@@ -265,8 +266,14 @@ mod tests {
             authenticate(dir.path(), &token).unwrap().unwrap().device_id,
             "d1"
         );
-        assert!(list(dir.path()).unwrap().iter().any(|r| r.device_id == "d1"));
-        assert!(!list(dir.path()).unwrap().iter().any(|r| r.device_id == "nope"));
+        assert!(list(dir.path())
+            .unwrap()
+            .iter()
+            .any(|r| r.device_id == "d1"));
+        assert!(!list(dir.path())
+            .unwrap()
+            .iter()
+            .any(|r| r.device_id == "nope"));
         let hash = token_hash(&token);
         assert!(device_matches(dir.path(), "d1", &hash).unwrap());
         assert!(!device_matches(dir.path(), "d1", &token_hash("other")).unwrap());

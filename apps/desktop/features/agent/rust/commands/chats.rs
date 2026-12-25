@@ -107,13 +107,7 @@ pub(crate) fn save_chat_in(
         )));
     }
     let summary = chat_store::save_with_device(
-        root,
-        chat_id,
-        markdown,
-        title_hint,
-        expected,
-        device,
-        on_write,
+        root, chat_id, markdown, title_hint, expected, device, on_write,
     )
     .map_err(store_err)?;
     // a new (or legacy) note is claimed for this device on its first save (spec 3.1): the
@@ -295,11 +289,7 @@ pub struct LoadedChat {
     pub read_only: bool,
 }
 
-fn loaded_chat(
-    summary: ChatSummary,
-    markdown: String,
-    device: Option<&str>,
-) -> LoadedChat {
+fn loaded_chat(summary: ChatSummary, markdown: String, device: Option<&str>) -> LoadedChat {
     let read_only = match chat_store::meta_from_text(&markdown) {
         Ok(Some(meta)) => chat_store::owner_allows(&meta, device).is_err(),
         _ => true,
@@ -1491,7 +1481,10 @@ mod tests {
             chat_store::chat_missing_message().to_string(),
         ));
         assert!(matches!(missing, AppError::NotFound(_)));
-        assert!(missing.to_string().contains(expected_missing), "{missing:?}");
+        assert!(
+            missing.to_string().contains(expected_missing),
+            "{missing:?}"
+        );
     }
 
     #[test]
@@ -1512,9 +1505,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
-        assert!(err
-            .to_string()
-            .contains(chat_store::chat_missing_message()));
+        assert!(err.to_string().contains(chat_store::chat_missing_message()));
         assert!(!err
             .to_string()
             .contains(chat_store::ownership_refused_message()));
@@ -2040,5 +2031,4 @@ mod tests {
         let (summary, markdown) = chat_store::load(&root, ID).unwrap();
         assert!(loaded_chat(summary, markdown, Some("dev-other")).read_only);
     }
-
 }

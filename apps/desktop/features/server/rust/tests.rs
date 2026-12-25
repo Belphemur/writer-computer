@@ -222,8 +222,12 @@ fn host_address_defaults_locally_and_is_required_for_a_remote_context() {
     assert!(control::parse_addr("::1").is_err());
     assert!(commands::resolve_host_address(false, Some("not an address"), 8443).is_err());
     // locality comes from the context endpoint, never its name (B10)
-    assert!(commands::is_local_endpoint(Some("unix:///var/run/docker.sock")));
-    assert!(commands::is_local_endpoint(Some("npipe:////./pipe/docker_engine")));
+    assert!(commands::is_local_endpoint(Some(
+        "unix:///var/run/docker.sock"
+    )));
+    assert!(commands::is_local_endpoint(Some(
+        "npipe:////./pipe/docker_engine"
+    )));
     assert!(!commands::is_local_endpoint(Some("ssh://user@host")));
     assert!(!commands::is_local_endpoint(Some("tcp://10.0.0.5:2375")));
     assert!(!commands::is_local_endpoint(None));
@@ -331,7 +335,11 @@ fn host_record_save_and_trim_fold_the_default_context_alias() {
     let mut host = record_with("host-trim", Some("writer-server"), None);
     host.context = Some(" default ".into());
     commands::trim_record(&mut host);
-    assert_eq!(host.context.as_deref(), Some("default"), "default stays pinned as a real context");
+    assert_eq!(
+        host.context.as_deref(),
+        Some("default"),
+        "default stays pinned as a real context"
+    );
     host.context = Some("  ssh://builder  ".into());
     commands::trim_record(&mut host);
     assert_eq!(host.context.as_deref(), Some("ssh://builder"));
@@ -1298,7 +1306,17 @@ fn vault_target_keeps_a_bind_path_and_names_a_volume_for_a_blank_path() {
     assert!(commands::vault_target(None, Some("-bad".into())).is_err());
     // B5: /, system roots and home roots are refused; a normal folder (even under /home/x/...)
     // is allowed
-    for bad in ["/", "/etc", "/usr", "/var", "/home", "/Users", "/home/alice", "/Users/alice", "/root"] {
+    for bad in [
+        "/",
+        "/etc",
+        "/usr",
+        "/var",
+        "/home",
+        "/Users",
+        "/home/alice",
+        "/Users/alice",
+        "/root",
+    ] {
         assert!(
             commands::vault_target(Some(bad.into()), None).is_err(),
             "{bad} must be refused as a vault folder"
@@ -3249,7 +3267,10 @@ fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued()
             .await
             .unwrap()
             .unwrap();
-            assert!(matches!(frame, crate::control::protocol::ControlFrame::Hello(_)));
+            assert!(matches!(
+                frame,
+                crate::control::protocol::ControlFrame::Hello(_)
+            ));
             crate::control::protocol::write_frame(
                 &mut tls,
                 &crate::control::protocol::ControlFrame::PairIssued(
@@ -3326,10 +3347,18 @@ fn every_docker_operation_pins_the_stored_context_including_default() {
     let lines: Vec<&str> = logged.lines().collect();
     assert!(!lines.is_empty());
     assert!(
-        lines.iter().any(|l| l.starts_with("--context desk-local stop")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("--context desk-local stop")),
         "{logged}"
     );
-    for line in lines.iter().filter(|l| l.contains("writer-server-2") || l.contains("writer-data")) {
-        assert!(line.starts_with("--context default "), "{line:?} in {logged}");
+    for line in lines
+        .iter()
+        .filter(|l| l.contains("writer-server-2") || l.contains("writer-data"))
+    {
+        assert!(
+            line.starts_with("--context default "),
+            "{line:?} in {logged}"
+        );
     }
 }

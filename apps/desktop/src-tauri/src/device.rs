@@ -170,10 +170,7 @@ fn read_id_file(app_dir: &Path) -> std::io::Result<Option<(Identity, String)>> {
         return Ok(None);
     }
     let host = lines.next().unwrap_or_default().to_string();
-    let previous: Vec<String> = lines
-        .filter(|p| valid_id(p))
-        .map(str::to_string)
-        .collect();
+    let previous: Vec<String> = lines.filter(|p| valid_id(p)).map(str::to_string).collect();
     Ok(Some((Identity { id, previous }, host)))
 }
 
@@ -209,7 +206,10 @@ pub(crate) fn is_own_replaced_id(current: &str, owner: &str) -> bool {
 
 /// This device's identity if it has one made, without making it (a read that must not write).
 pub fn existing_identity(app_dir: &Path) -> Option<Identity> {
-    let found = read_id_file(app_dir).ok().flatten().map(|(identity, _)| identity);
+    let found = read_id_file(app_dir)
+        .ok()
+        .flatten()
+        .map(|(identity, _)| identity);
     if let Some(identity) = &found {
         register(identity);
     }
@@ -247,21 +247,13 @@ pub fn identity_pinned_on(app_dir: &Path, host: &str) -> std::io::Result<Identit
     identity_with(app_dir, Some(host), true)
 }
 
-fn identity_with(
-    app_dir: &Path,
-    host: Option<&str>,
-    pinned: bool,
-) -> std::io::Result<Identity> {
+fn identity_with(app_dir: &Path, host: Option<&str>, pinned: bool) -> std::io::Result<Identity> {
     let pinned = pinned || host_mode();
     let old = read_id_file(app_dir)?;
     if let Some((identity, made_on)) = &old {
         // pinned host, unknown host name, or the stored host name matching (an empty stored
         // host name means "made before a host name was known"): keep the id, never rotate
-        if pinned
-            || host.is_none()
-            || made_on.is_empty()
-            || host.is_some_and(|h| made_on == h)
-        {
+        if pinned || host.is_none() || made_on.is_empty() || host.is_some_and(|h| made_on == h) {
             register(identity);
             return Ok(identity.clone());
         }

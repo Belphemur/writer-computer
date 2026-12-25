@@ -180,9 +180,10 @@ pub fn start_feature(
 /// host spawn identity on its scope)? The property lives in the manifest (`spawnsAgentChildren`),
 /// never as a hardcoded id list in core.
 pub(crate) fn spawns_agent_children(f: &dyn Feature) -> bool {
-    f.manifest()
-        .map(|manifest| manifest.spawns_agent_children)
-        .unwrap_or(false)
+    match f.manifest() {
+        Ok(manifest) => manifest.spawns_agent_children.unwrap_or(manifest.host),
+        Err(_) => true,
+    }
 }
 
 fn start_locked(

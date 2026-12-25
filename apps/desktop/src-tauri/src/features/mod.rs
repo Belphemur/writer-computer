@@ -265,9 +265,10 @@ pub struct Manifest {
     #[serde(default)]
     pub host_only: bool,
     /// The feature's children are agent CLIs or sandboxes and therefore run with the host spawn
-    /// identity (`writer-agent`); host-owned features such as `git` leave it off.
+    /// identity (`writer-agent`); host-owned features such as `git` set it to `false`.
+    /// A `host: true` manifest must state it explicitly (safe by default when omitted).
     #[serde(default)]
-    pub spawns_agent_children: bool,
+    pub spawns_agent_children: Option<bool>,
 }
 
 /// `hostOnly` implies `host` (SPECs/server-mode-spec.md 2.2); a manifest that breaks the rule is
@@ -275,6 +276,12 @@ pub struct Manifest {
 pub fn check_host_flags(manifest: &Manifest) -> Result<(), String> {
     if manifest.host_only && !manifest.host {
         return Err(format!("{}: hostOnly requires host: true", manifest.id));
+    }
+    if manifest.host && manifest.spawns_agent_children.is_none() {
+        return Err(format!(
+            "{}: a host feature must state spawnsAgentChildren (true or false)",
+            manifest.id
+        ));
     }
     Ok(())
 }
@@ -1497,21 +1504,15 @@ pub fn running_ipc_commands<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static IpcC
 /// A socket command of feature `id` panicked: the feature is failed for the session, like at any
 /// other boundary.
 pub fn fail_ipc_command<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    fail_for_test_inner(app, id, "ipc", true);
+    if let Some(host) = TauriHost::from_app(app) {
+        fail_ipc_command_host(&host, id);
+    }
 }
 
 /// [`fail_ipc_command`] on any host (the headless host's `ipc::Host`).
 pub fn fail_ipc_command_host(host: &dyn Host, id: &str) {
     if let Some(features) = host.features() {
         fail_with(&features, host, id, "ipc", true);
-    }
-}
-
-fn fail_for_test_inner<R: Runtime>(app: &AppHandle<R>, id: &str, boundary: &str, log: bool) {
-    if let Some(host) = TauriHost::from_app(app) {
-        if let Some(features) = host.features() {
-            fail_with(&features, &host, id, boundary, log);
-        }
     }
 }
 
@@ -1998,6 +1999,11 @@ mod tests {
         assert!(check_host_flags(&bad)
             .unwrap_err()
             .contains("hostOnly requires host: true"));
+        let missing: Manifest =
+            serde_json::from_str(r#"{"id":"missing","name":"Missing","host":true}"#).unwrap();
+        assert!(check_host_flags(&missing)
+            .unwrap_err()
+            .contains("must state spawnsAgentChildren"));
         for f in registry().iter().copied().chain(fixture::registry()) {
             let m = f.manifest().unwrap();
             assert_eq!(check_host_flags(&m), Ok(()), "{}: bad host flags", m.id);

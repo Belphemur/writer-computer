@@ -276,6 +276,12 @@ fn relocate(
             plan.skipped
         ));
     }
+    if !plan.foreign.is_empty() {
+        ctx.warn(format!(
+            "{} chat note(s) owned by another device still hold links to the old name (read-only here)",
+            plan.foreign.len()
+        ));
+    }
     if !dry {
         crate::relocate::apply(&plan).map_err(|e| CliError::fail(e.to_string()))?;
     }
@@ -285,6 +291,7 @@ fn relocate(
         let v = serde_json::json!({
             "from": plan.from, "to": plan.to, "dryRun": dry, "links": links, "files": files,
             "skipped": plan.skipped,
+            "foreign": plan.foreign,
             "edits": plan.edits.iter().map(|e| serde_json::json!({"path": e.rel, "links": e.links})).collect::<Vec<_>>(),
         });
         return Ok(format!(
@@ -434,6 +441,12 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
     for u in &r.plan.unreadable {
         ctx.warn(format!("{u} is not UTF-8 text; its links were not checked"));
     }
+    if !r.plan.foreign.is_empty() {
+        ctx.warn(format!(
+            "{} chat note(s) owned by another device still show the old link text (read-only here)",
+            r.plan.foreign.len()
+        ));
+    }
     if !dry && !r.plan.edits.is_empty() {
         crate::relocate::apply(&r.plan).map_err(|e| CliError::fail(e.to_string()))?;
     }
@@ -442,6 +455,7 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
         let v = serde_json::json!({
             "path": r.plan.from, "old": r.old, "new": r.new, "dryRun": dry,
             "links": links, "files": notes,
+            "foreign": r.plan.foreign,
             "edits": r.plan.edits.iter().filter(|e| e.links > 0)
                 .map(|e| serde_json::json!({"path": e.rel, "links": e.links})).collect::<Vec<_>>(),
         });

@@ -871,6 +871,10 @@ fn moving_an_own_or_legacy_chat_note_succeeds_and_relinks_own_and_legacy_referre
         foreign_referrer,
         "a foreign chat-note referrer is untouched"
     );
+    assert_eq!(
+        moved.foreign, 1,
+        "the foreign chat-note referrer is reported, not silently clean"
+    );
 
     // a legacy/unowned chat note may be moved too
     let legacy = ".writer/chats/2026-01-01-legacy-33333333.md";

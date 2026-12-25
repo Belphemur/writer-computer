@@ -993,17 +993,13 @@ fn capture_program(program: &Path, args: &[&str], timeout: Duration) -> Result<S
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let opts = crate::process_run::RunOptions::new(timeout).max_out(256 * 1024);
-    let out = crate::process_run::run(
-        &crate::features::scope::Spawner::detached(),
-        cmd,
-        &opts,
-    )
-    .map_err(|e| match e {
-        crate::process_run::RunError::Absent => "the program was not found".to_string(),
-        crate::process_run::RunError::Timeout => "the login command timed out".to_string(),
-        crate::process_run::RunError::Cancelled => "the login command was stopped".to_string(),
-        crate::process_run::RunError::Io(_) => "the login command could not start".to_string(),
-    })?;
+    let out = crate::process_run::run(&crate::features::scope::Spawner::detached(), cmd, &opts)
+        .map_err(|e| match e {
+            crate::process_run::RunError::Absent => "the program was not found".to_string(),
+            crate::process_run::RunError::Timeout => "the login command timed out".to_string(),
+            crate::process_run::RunError::Cancelled => "the login command was stopped".to_string(),
+            crate::process_run::RunError::Io(_) => "the login command could not start".to_string(),
+        })?;
     if !out.ok() {
         return Err("the login command did not finish".into());
     }
@@ -1388,8 +1384,8 @@ pub(crate) fn context_is_local(context: &str) -> bool {
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
-    let opts = crate::process_run::RunOptions::new(docker_timeout(Duration::from_secs(10)))
-        .max_out(4096);
+    let opts =
+        crate::process_run::RunOptions::new(docker_timeout(Duration::from_secs(10))).max_out(4096);
     match crate::process_run::run_to_end(
         &crate::features::scope::Spawner::detached(),
         cmd,
@@ -1550,9 +1546,28 @@ pub async fn server_docker_info() -> Result<DockerInfo, AppError> {
 pub(crate) fn protected_vault_path(path: &str) -> bool {
     let p = std::path::Path::new(path);
     let exact: &[&str] = &[
-        "/", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/usr", "/etc", "/boot", "/dev",
-        "/proc", "/sys", "/run", "/var", "/opt", "/private", "/System", "/Library",
-        "/Applications", "/Users", "/home", "/root",
+        "/",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/usr",
+        "/etc",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/var",
+        "/opt",
+        "/private",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/Users",
+        "/home",
+        "/root",
     ];
     if exact.iter().any(|e| p == std::path::Path::new(e)) {
         return true;
@@ -1704,10 +1719,7 @@ pub async fn server_start_and_pair<R: Runtime>(
         if bind.parse::<std::net::IpAddr>().is_err() {
             return Err(AppError::Refused("the bind address is invalid".into()));
         }
-        let local = context
-            .as_deref()
-            .map(context_is_local)
-            .unwrap_or(true);
+        let local = context.as_deref().map(context_is_local).unwrap_or(true);
         let address = resolve_host_address(local, input.address.as_deref(), port)
             .map_err(AppError::Refused)?;
         let image = input

@@ -1894,9 +1894,7 @@ pub fn reclaim_replaced_owner(
     let Some(owner) = meta.owner.as_deref() else {
         return Ok(None);
     };
-    if owner == device_id
-        || !crate::device::is_own_replaced_id(device_id, owner)
-    {
+    if owner == device_id || !crate::device::is_own_replaced_id(device_id, owner) {
         return Ok(None);
     }
     reclaim_meta(root, &abs, &meta, device_id, now, on_write)?;
@@ -2577,9 +2575,7 @@ pub fn save_with_device(
             // note error, never an ownership handoff (spec 3.1); only an unowned expectation
             // may create one (the pane's "save as new note")
             if expected.owner.is_some() || expected.epoch.is_some() {
-                return Err(ChatStoreError::NotFound(
-                    chat_missing_message().to_string(),
-                ));
+                return Err(ChatStoreError::NotFound(chat_missing_message().to_string()));
             }
             let mut t = markdown.clone();
             let title = prop_str(&incoming, K_TITLE)

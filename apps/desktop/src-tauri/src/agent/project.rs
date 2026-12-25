@@ -2419,22 +2419,21 @@ custom: value\n---\nfree notes\n";
             2000,
         )
         .unwrap();
-        assert!(std::fs::read_to_string(root.join("Real/Demo").join(PROJECT_FILE))
-            .unwrap()
-            .contains("Updated"));
+        assert!(
+            std::fs::read_to_string(root.join("Real/Demo").join(PROJECT_FILE))
+                .unwrap()
+                .contains("Updated")
+        );
         // archive still refuses the path through the link and changes nothing
-        let err = archive(
-            &root,
-            None,
-            "Projects/Demo",
-            true,
-            "Archive",
-            3000,
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ProjectError::Invalid(ref m) if m.contains("link")), "{err:?}");
-        assert!(root.join("Projects/Demo").symlink_metadata().unwrap().is_symlink());
+        let err = archive(&root, None, "Projects/Demo", true, "Archive", 3000, None).unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Invalid(ref m) if m.contains("link")),
+            "{err:?}"
+        );
+        assert!(root
+            .join("Projects/Demo")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink());
     }
-
 }

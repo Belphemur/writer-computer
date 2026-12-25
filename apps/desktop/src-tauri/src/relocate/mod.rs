@@ -52,6 +52,9 @@ pub struct Plan {
     pub skipped: usize,
     /// Files that could not be read as UTF-8 text and were left alone.
     pub unreadable: Vec<String>,
+    /// Chat-note referrers owned by another device: read-only here, so their links stay broken
+    /// and the move reports it rather than claiming the vault is clean (D4).
+    pub foreign: Vec<String>,
 }
 
 impl Plan {
@@ -335,6 +338,7 @@ fn plan_with(
         edits: Vec::new(),
         skipped: 0,
         unreadable: Vec::new(),
+        foreign: Vec::new(),
     };
     // Code files are not link targets: renaming `run.py` rewrites no note.
     let Some(index) = index.filter(|_| {
@@ -429,6 +433,7 @@ fn plan_with(
                 LinkEdits::ExceptChatNotes => None,
             };
             if !chat_note_allows(&text, device) {
+                plan.foreign.push(s);
                 continue;
             }
         }
@@ -774,6 +779,8 @@ pub struct Moved {
     /// Files that hold links to what moved but that their kind could not read: left as they are
     /// (their links are not updated).
     pub unreadable: usize,
+    /// Chat-note referrers owned by another device (read-only here, links left broken).
+    pub foreign: usize,
     /// False when the move was done alone (no index, or it was still building): a partial link
     /// graph would miss referrers, so no link was touched.
     pub links_updated: bool,
@@ -837,11 +844,18 @@ pub fn move_path_filtered(
             plan.unreadable.len()
         );
     }
+    if !plan.foreign.is_empty() {
+        log::warn!(
+            "rename: {} link(s) in chat notes owned by another device were not rewritten",
+            plan.foreign.len()
+        );
+    }
     Ok(Moved {
         links: plan.links(),
         files: plan.edits.len(),
         skipped: plan.skipped,
         unreadable: plan.unreadable.len(),
+        foreign: plan.foreign.len(),
         links_updated: plan.linked,
     })
 }

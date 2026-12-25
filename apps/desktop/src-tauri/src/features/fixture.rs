@@ -108,7 +108,8 @@ pub const OFF_MANIFEST: &str = r#"{
   "version": "0.0.0",
   "description": "Test-only default-off feature. Never shipped.",
   "enabledByDefault": false,
-  "host": true
+  "host": true,
+  "spawnsAgentChildren": false
 }"#;
 
 pub struct FixtureOff;
@@ -128,6 +129,7 @@ pub const HOST_ONLY_MANIFEST: &str = r#"{
   "description": "Test-only host-only feature. Never shipped.",
   "enabledByDefault": true,
   "host": true,
+  "spawnsAgentChildren": false,
   "hostOnly": true,
   "contributes": {
     "secrets": [
@@ -162,6 +164,7 @@ pub const HOST_CHILD_MANIFEST: &str = r#"{
   "description": "Test-only host child behind a non-host parent. Never shipped.",
   "enabledByDefault": true,
   "host": true,
+  "spawnsAgentChildren": false,
   "parent": "fixture-hello"
 }"#;
 
@@ -182,6 +185,7 @@ pub const HOST_ONLY_PARENT_MANIFEST: &str = r#"{
   "description": "Test-only host-only parent. Never shipped.",
   "enabledByDefault": true,
   "host": true,
+  "spawnsAgentChildren": false,
   "hostOnly": true
 }"#;
 

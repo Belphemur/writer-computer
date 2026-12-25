@@ -1093,6 +1093,9 @@ pub struct RelocateResult {
     pub skipped: usize,
     /// Files whose kind could not read them (a damaged drawing): kept as they are, links not updated.
     pub unreadable: usize,
+    /// Chat notes owned by another device whose links to the file were not rewritten (read-only
+    /// on this device; reported so a rename never looks clean while such links stay broken).
+    pub foreign: usize,
     /// False when the vault index was still building: the file was moved but
     /// links were not updated (a partial link graph would miss referrers).
     pub links_updated: bool,
@@ -1148,7 +1151,9 @@ pub(crate) fn relocate_in_filtered(
     new_path: &str,
     edits: crate::relocate::LinkEdits<'_>,
 ) -> Result<RelocateResult, AppError> {
-    let root = &root.canonicalize().map_err(|e| AppError::Io(e.to_string()))?;
+    let root = &root
+        .canonicalize()
+        .map_err(|e| AppError::Io(e.to_string()))?;
     for p in [old_path, new_path] {
         let lexical = crate::vault_ops::lexical_rel(root, p).map_err(vault_err)?;
         let resolved = crate::vault_ops::confine_unprotected(root, p).map_err(vault_err)?;
@@ -1171,6 +1176,7 @@ pub(crate) fn relocate_in_filtered(
         files: moved.files,
         skipped: moved.skipped,
         unreadable: moved.unreadable,
+        foreign: moved.foreign,
         links_updated: moved.links_updated,
     })
 }

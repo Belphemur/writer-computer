@@ -15,8 +15,8 @@ use super::devices;
 use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
-    write_frame_within, Call, ControlError, ControlErrorCode, ControlFrame, PairIssued, Ping,
-    Pong, Reply, ReplyTo, Subscribe, Welcome,
+    write_frame_within, Call, ControlError, ControlErrorCode, ControlFrame, PairIssued, Ping, Pong,
+    Reply, ReplyTo, Subscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::ipc::host::Host as IpcHost;
@@ -228,11 +228,7 @@ impl ControlServer {
         // connections cannot starve paired desktops.
         let session_permits = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
         let pre_auth_permits = Arc::new(Semaphore::new(
-            self.limits
-                .max_connections
-                .max(1)
-                .saturating_mul(4)
-                .max(4),
+            self.limits.max_connections.max(1).saturating_mul(4).max(4),
         ));
         let throttle = Arc::new(Mutex::new(Throttle::default()));
         let mut tasks: JoinSet<()> = JoinSet::new();
@@ -673,13 +669,8 @@ async fn session(
         match paired {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
-                let _ = send_error(
-                    &mut stream,
-                    0,
-                    ControlError::unauthorized(),
-                    write_timeout,
-                )
-                .await;
+                let _ =
+                    send_error(&mut stream, 0, ControlError::unauthorized(), write_timeout).await;
                 shutdown_bounded(&mut stream, write_timeout).await;
                 break;
             }

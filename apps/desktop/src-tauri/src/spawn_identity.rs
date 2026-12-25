@@ -685,7 +685,10 @@ mod tests {
             assert!(!status.success(), "{pid} was not killed through the helper");
         }
         let err = send_signal(None, i32::MAX, libc::SIGKILL).unwrap_err();
-        assert!(err.contains("No such process") || err.contains("os error"), "{err}");
+        assert!(
+            err.contains("No such process") || err.contains("os error"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]

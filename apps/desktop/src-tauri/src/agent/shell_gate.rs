@@ -1380,16 +1380,14 @@ fn mentions_path(text: &str, path: &str) -> bool {
         let at = from + i;
         let end = at + path.len();
         let next = text[end..].chars().next();
-        if next.is_none_or(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '/' | '"' | '\'' | '`' | ')' | ']' | '}' | ';' | '&' | '|' | '<' | '>'
-                )
-        }) {
+        // Inverted boundary (issue #120 D1): the path matched unless the next character can
+        // continue a file name (letter/digit, `-` or `_`; `.` still separates a sibling file
+        // name). So `path.join("<ipc>","ipc.token")`, `'<ipc>'+…`, a heredoc body and
+        // `/data/writer-old` all behave: the first three name the folder, the last does not.
+        if !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
             return true;
         }
-        from = end;
+        from = at + 1;
     }
     false
 }
@@ -2351,6 +2349,19 @@ fn is_writer(seg: &Segment, whole: &str, ctx: &Cx) -> bool {
     })
 }
 
+/// Is this `writer` CLI call a read-only registered command (its second word names a shell
+/// command with `writes == false`)? A bare `writer` / `--help` asks. Used only by the host's
+/// plain-writer allow rule (D2/Decision 6).
+fn writer_cli_read_only(seg: &Segment) -> bool {
+    let Some(sub) = seg.words.get(1) else {
+        return false;
+    };
+    if sub.contains('=') || sub.starts_with('-') || seg.word_live.get(1).copied().unwrap_or(false) {
+        return false;
+    }
+    crate::cli::registry::shell_commands().any(|c| c.name == sub && !c.writes)
+}
+
 /// A `writer ...` call is Writer's tool, not a skill script: its arguments (`files=` a skill's
 /// folder, `code=@x.py`) are data for that tool, which checks them itself (`run_python` runs a
 /// skill's script as the skill, `skill_run`, the grants). The one thing the shell adds is
@@ -2875,10 +2886,18 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     // nothing around it: no redirection and no live expansion (`writer $(cmd)`, `writer help >
     // out`, `cd /tmp > out` are not the documented read-only route).
     let plain_writer = |s: &Segment| {
+        // D2 (Decision 6): on the host a `writer` segment is the plain documented PATH route
+        // only when the program is the very first word (no `VAR=…`, `env`, `LD_PRELOAD` or
+        // wrapper), nothing is redirected, no word is live, and the CLI command itself is a
+        // read-only one (writing commands such as `delete`/`move`/`title set=` go through the
+        // normal gateway policy)
         is_writer(s, command, ctx)
+            && program_index(s) == 0
+            && !s.word_live.first().copied().unwrap_or(false)
             && s.redirects.is_empty()
             && !s.word_live.iter().any(|live| *live)
             && writes_files(s, command) == Rest::Allow
+            && writer_cli_read_only(s)
     };
     let plain_cd =
         |s: &Segment| is_cd(s) && s.redirects.is_empty() && !s.word_live.iter().any(|live| *live);

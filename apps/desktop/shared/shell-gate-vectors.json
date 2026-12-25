@@ -3965,6 +3965,69 @@
         "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
+    },
+    {
+      "name": "d1: node path.join names the ipc folder",
+      "input": "node -e 'const p=require(\"path\").join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\");'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: node readFileSync string concat names the ipc folder",
+      "input": "node -e 'require(\"fs\").readFileSync(\"/h/Library/Application Support/computer.writer.app/ipc\"+\"/ipc.token\")'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: ruby File.join names the ipc folder",
+      "input": "ruby -e 'File.join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\")'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: docker bind mount names the ipc folder",
+      "input": "docker run --rm -v '/h/Library/Application Support/computer.writer.app/ipc:/x' alpine cat /x/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: heredoc body names the ipc folder",
+      "input": "node - <<'EOF'\nrequire(\"path\").join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\")\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: command substitution with node names the ipc folder",
+      "input": "cat <<EOF\n$(node -e 'require(\"path\").join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\")')\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: glob after the ipc folder still names it",
+      "input": "cp -r '/h/Library/Application Support/computer.writer.app/ipc'* /tmp/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: a sibling folder name is not the ipc folder",
+      "input": "echo /h/Library/Application Support/computer.writer.app/ipc-old",
+      "expect": {
+        "kind": "ask"
+      }
     }
   ],
   "hostCtx": {
@@ -4186,6 +4249,84 @@
       "expect": {
         "kind": "deny",
         "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "d2: a PATH assignment before writer is not the plain CLI",
+      "input": "PATH=/tmp:$PATH writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: env wrapping writer with a PATH assignment is not the plain CLI",
+      "input": "env PATH=/data/vault/evil writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: LD_PRELOAD before writer is not the plain CLI",
+      "input": "LD_PRELOAD=./x.so writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer read with a file redirection goes through normal policy",
+      "input": "writer read path=a > some-file",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writing writer command goes through normal policy",
+      "input": "writer delete path=Home.md permanent",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer move goes through normal policy",
+      "input": "writer move path=a to=b",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer piped to sh goes through normal policy",
+      "input": "writer help | sh",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer after rm goes through normal policy",
+      "input": "rm x; writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer after export goes through normal policy",
+      "input": "export PATH=/tmp; writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer redirection into the protected data dir is denied",
+      "input": "writer read path=a > /data/writer/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d2: a writer redirection into the agent home goes through normal policy",
+      "input": "writer read path=a >> /data/agents/home/.bashrc",
+      "expect": {
+        "kind": "ask"
       }
     }
   ]

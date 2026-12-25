@@ -6,6 +6,7 @@
   "enabledByDefault": false,
   "host": true,
   "hostOnly": true,
+  "spawnsAgentChildren": true,
   "activation": ["onStartup"],
   "memory": {
     "level": "medium",

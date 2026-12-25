@@ -523,12 +523,13 @@ mod tests {
         reporter.start();
         let handle = reporter.handle();
         let path = health_path(dir.path());
-        let record: HealthRecord =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(!record.vault_open, "start is closed until bootstrap succeeds");
+        let record: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            !record.vault_open,
+            "start is closed until bootstrap succeeds"
+        );
         handle.set_vault_open(true);
-        let record: HealthRecord =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let record: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(record.vault_open);
         std::fs::remove_dir_all(&vault).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -548,9 +549,7 @@ mod tests {
         let late = reporter.handle();
         reporter.close();
         late.set_vault_open(true);
-        let record: HealthRecord =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let record: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(!record.vault_open);
     }
-
 }
