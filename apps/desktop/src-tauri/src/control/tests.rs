@@ -672,7 +672,8 @@ struct TestHost {
     secrets: Option<PluginSecrets>,
     live_features: Vec<String>,
     spawn_identity: std::sync::Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
-    pending_secrets: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// (name, chat_id, request_id, project) pending agent secret targets.
+    pending_secrets: std::sync::Mutex<Vec<(String, String, String, String)>>,
     answered_secrets: std::sync::Mutex<Vec<String>>,
 }
 
@@ -685,17 +686,42 @@ impl TestHost {
     }
 
     fn set_pending_secret(&self, name: &str, project: &str) {
+        let mut pending = self
+            .pending_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|(n, _, _, _)| n != name);
+        pending.push((
+            name.to_string(),
+            "chat-a".into(),
+            "req-a".into(),
+            project.to_string(),
+        ));
+    }
+
+    fn set_pending_secret_target(
+        &self,
+        name: &str,
+        chat_id: &str,
+        request_id: &str,
+        project: &str,
+    ) {
         self.pending_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), project.to_string());
+            .push((
+                name.to_string(),
+                chat_id.to_string(),
+                request_id.to_string(),
+                project.to_string(),
+            ));
     }
 
     fn clear_pending_secret(&self, name: &str) {
         self.pending_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+            .retain(|(n, _, _, _)| n != name);
     }
 
     fn answered_secrets(&self) -> Vec<String> {
@@ -750,20 +776,28 @@ impl IpcHost for TestHost {
     }
 
     fn pending_secret_names(&self) -> Vec<String> {
-        self.pending_secrets
+        let pending = self
+            .pending_secrets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = pending.iter().map(|(n, _, _, _)| n.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
-    fn pending_secret_project(&self, name: &str) -> Option<String> {
-        self.pending_secrets
+    fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
+        let pending = self
+            .pending_secrets
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut targets: Vec<_> = pending
+            .iter()
+            .filter(|(n, _, _, _)| n == name)
+            .map(|(_, chat, req, project)| (chat.clone(), req.clone(), Some(project.clone())))
+            .collect();
+        targets.sort();
+        targets
     }
 
     fn answer_agent_secret(&self, name: &str) -> bool {
@@ -771,7 +805,9 @@ impl IpcHost for TestHost {
             .pending_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let had = pending.remove(name).is_some();
+        let before = pending.len();
+        pending.retain(|(n, _, _, _)| n != name);
+        let had = pending.len() != before;
         if had {
             self.answered_secrets
                 .lock()
@@ -847,7 +883,7 @@ async fn setup_with_live_features(
         secrets: Some(store),
         live_features,
         spawn_identity: std::sync::Mutex::new(None),
-        pending_secrets: std::sync::Mutex::new(std::collections::HashMap::new()),
+        pending_secrets: std::sync::Mutex::new(Vec::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
     });
     let host = Arc::new(ControlHost::new(
@@ -1824,6 +1860,65 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
                 None => assert!(row["versionIssue"].is_null(), "{row}"),
             }
         }
+    });
+}
+
+#[test]
+fn secrets_put_answers_every_waiting_chat_and_unions_the_project_scopes() {
+    rt().block_on(async {
+        let setup = setup().await;
+        setup
+            .test_host
+            .set_pending_secret_target("GITHUB_TOKEN", "chat-a", "req-a", "/vault/A");
+        setup
+            .test_host
+            .set_pending_secret_target("GITHUB_TOKEN", "chat-b", "req-b", "/vault/B");
+        let sentinel = "sentinel-github-Zq93-value";
+        let args = map_args(vec![
+            ("name", rmpv::Value::String("GITHUB_TOKEN".into())),
+            ("value", rmpv::Value::String(sentinel.into())),
+        ]);
+        dispatch_endpoint(
+            commands::find("secrets.put").unwrap(),
+            &setup.host,
+            "desk-1",
+            args,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let host_secrets = IpcHost::secrets(setup.host.as_ref()).unwrap();
+        for project in ["/vault/A", "/vault/B"] {
+            let lookup = host_secrets
+                .values_for(
+                    &crate::pysandbox::secrets::CONSUMER,
+                    Some(project),
+                    &["GITHUB_TOKEN".into()],
+                )
+                .unwrap();
+            assert_eq!(
+                lookup.values.0.get("GITHUB_TOKEN").map(String::as_str),
+                Some(sentinel),
+                "{project}"
+            );
+        }
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(raw["secrets:v2"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            doc["agent_projects"]["GITHUB_TOKEN"],
+            serde_json::json!(["/vault/A", "/vault/B"])
+        );
+        assert_eq!(setup.test_host.answered_secrets(), vec!["GITHUB_TOKEN"]);
+        assert!(setup
+            .test_host
+            .pending_secret_targets("GITHUB_TOKEN")
+            .is_empty());
+        setup.shutdown().await;
     });
 }
 

@@ -917,28 +917,37 @@ impl Engine {
         names
     }
 
-    /// The canonical project of the open chat whose pending request asked for `name`, when one
-    /// is waiting.
-    pub fn pending_secret_project(&self, name: &str) -> Option<String> {
-        self.pending_secrets
+    /// Every pending request of a chat that asked for `name`: `(chat_id, request_id, project)`
+    /// in deterministic order (sorted by chat id then request id). All of them must be answered
+    /// by the one host secret entry.
+    pub fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
+        let mut targets: Vec<(String, String, Option<String>)> = self
+            .pending_secrets
             .values()
-            .find(|p| p.names.iter().any(|n| n == name))
-            .map(|p| p.project.clone())
+            .filter(|p| p.names.iter().any(|n| n == name))
+            .map(|p| {
+                (
+                    p.chat_id.clone(),
+                    p.request_id.clone(),
+                    Some(p.project.clone()),
+                )
+            })
+            .collect();
+        targets.sort();
+        targets.dedup();
+        targets
     }
 
-    /// Queue the answer of one pending secret row (`name`): true when a pending request asked
-    /// for it. The caller stores the value first, then pumps the action.
+    /// Queue the answer of every pending secret row for `name`: true when at least one pending
+    /// request asked for it. The caller stores the value first, then pumps the actions.
     pub fn request_answer_secret(&mut self, name: &str) -> bool {
-        let found = self.pending_secrets.values().find_map(|p| {
-            p.names
-                .iter()
-                .any(|n| n == name)
-                .then(|| (p.chat_id.clone(), p.request_id.clone()))
-        });
-        let Some((chat_id, request_id)) = found else {
+        let targets = self.pending_secret_targets(name);
+        if targets.is_empty() {
             return false;
-        };
-        self.queue_finish_secret_row(&chat_id, &request_id, name, SecretOutcome::Saved);
+        }
+        for (chat_id, request_id, _) in targets {
+            self.queue_finish_secret_row(&chat_id, &request_id, name, SecretOutcome::Saved);
+        }
         true
     }
 
@@ -3045,6 +3054,13 @@ impl Engine {
                 if self.pending_approvals.contains_key(&request_id) {
                     return;
                 }
+                // The shell gate normally denies these before any request is raised; if one
+                // reaches the engine with approvals off it is denied with no card.
+                if shell && !self.config.command_approvals {
+                    self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
+                    self.counters.approvals_denied += 1;
+                    return;
+                }
                 if policy::touches_vault_config(&input) {
                     self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
                     self.counters.approvals_denied += 1;
@@ -3158,6 +3174,15 @@ impl Engine {
     }
 
     fn flush_turn(&mut self, chat_id: &str) {
+        // A finished turn waiting for its changes excerpt is never flushed early: the Excerpt
+        // apply clears the flag and flushes it (the tick skips it too).
+        if self
+            .pending_turns
+            .get(chat_id)
+            .is_none_or(|turn| turn.excerpt_pending)
+        {
+            return;
+        }
         let Some(turn) = self.pending_turns.remove(chat_id) else {
             return;
         };

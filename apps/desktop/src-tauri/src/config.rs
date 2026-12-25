@@ -358,6 +358,20 @@ pub fn settings_schema_with(host_kind: crate::features::HostKind) -> Vec<Setting
     load_schema(host_kind)
 }
 
+/// The schema default of one setting from the merged feature schema (the desktop view carries
+/// every registered feature fragment): what a host reader uses for a feature setting while the
+/// feature is not host-runnable, from the one settings schema rather than a second parser.
+pub fn schema_default(key: &str) -> Option<ConfigValue> {
+    static DEFAULTS: std::sync::LazyLock<HashMap<String, ConfigValue>> =
+        std::sync::LazyLock::new(|| {
+            settings_schema_with(crate::features::HostKind::Desktop)
+                .into_iter()
+                .map(|d| (d.key, d.default))
+                .collect()
+        });
+    DEFAULTS.get(key).cloned()
+}
+
 /// One boolean of the global `config` file in `global_config_dir`, read without a [`Settings`]
 /// (no migration, nothing written): what the `writer` CLI needs to honour a feature's kill
 /// switch. `None` when the file or the key is absent, or the value is not a boolean.
@@ -1033,6 +1047,32 @@ mod tests {
             desktop.len()
         );
         assert_eq!(default_settings_with(HostKind::Host).len(), host.len());
+    }
+
+    #[test]
+    fn schema_default_covers_each_agent_setting_type() {
+        assert_eq!(
+            schema_default("agent.orchestrate"),
+            Some(ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            schema_default("agent.memory"),
+            Some(ConfigValue::String("vault".into()))
+        );
+        assert_eq!(
+            schema_default("agent.max-concurrent-chats"),
+            Some(ConfigValue::Number(4.0))
+        );
+        assert_eq!(
+            schema_default("agent.effort"),
+            Some(ConfigValue::String("default".into()))
+        );
+        let tools = schema_default("agent.allowed-tools").unwrap();
+        let ConfigValue::List(tools) = tools else {
+            panic!("agent.allowed-tools is a list");
+        };
+        assert!(tools.contains(&"Bash(writer bases)".to_string()));
+        assert_eq!(schema_default("agent.not-a-setting"), None);
     }
 
     #[test]

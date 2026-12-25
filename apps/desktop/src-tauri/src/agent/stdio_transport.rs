@@ -155,6 +155,9 @@ struct State {
     failed_gen: Option<u64>,
     mapper: ClaudeStreamMapper,
     stderr: Vec<u8>,
+    /// The last mapped error result named a missing session (the CLI's result-shaped resume
+    /// failure), surfaced with the next exit.
+    session_missing: bool,
     /// Reads the process's stderr for the policy warning, once per process.
     policy: PolicyWatch,
     /// The keys of the process this state belongs to (ADR 2026-12-02): what the socket checks a
@@ -287,6 +290,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             failed_gen: None,
             mapper: ClaudeStreamMapper::new(),
             stderr: Vec::new(),
+            session_missing: false,
             policy: PolicyWatch::default(),
             keys: None,
             in_band: None,
@@ -712,6 +716,14 @@ impl StdioTransport {
                 self.on_control_response(&mut st, gen, line, &mut events);
             }
             let out = st.mapper.map_line(line);
+            if out.events.iter().any(|ev| match ev {
+                AgentEvent::Error { message, .. } => {
+                    crate::agent::chat_store::is_session_missing(message)
+                }
+                _ => false,
+            }) {
+                st.session_missing = true;
+            }
             // who made each call: before a hook for it can be asked (the lines come in order)
             for s in &out.tasks {
                 st.authors.on_task(s);
@@ -997,7 +1009,9 @@ impl StdioTransport {
             st.cancel_waits.clear();
             st.model_request = None;
             st.mode_request = None;
-            stderr.contains("no conversation found")
+            let missing = stderr.contains("no conversation found") || st.session_missing;
+            st.session_missing = false;
+            missing
         };
         self.proc_cell.store(0, Ordering::SeqCst);
         self.push(
@@ -1105,6 +1119,7 @@ impl StdioTransport {
             st.mapper = ClaudeStreamMapper::new();
             st.authors = super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table());
             st.stderr.clear();
+            st.session_missing = false;
             st.policy = PolicyWatch::default();
             st.in_band = in_band.clone();
             st.withheld = withheld;

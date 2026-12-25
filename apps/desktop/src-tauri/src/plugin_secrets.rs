@@ -1204,7 +1204,31 @@ impl PluginSecrets {
         value: &str,
         project: Option<&str>,
     ) -> Result<(), String> {
-        self.user_save_granted(id, value, &crate::pysandbox::secrets::CONSUMER, project)
+        check_plugin_id(id)?;
+        check_id(id)?;
+        let consumer = &crate::pysandbox::secrets::CONSUMER;
+        (consumer.check)(id, value)?;
+        self.put_with(id, value, Who::User, |st| {
+            let already_agent = st
+                .access
+                .get(id)
+                .is_some_and(|list| list.iter().any(|c| c == consumer.id));
+            // a secret already granted to Agent for every project keeps that scope; a fresh or
+            // differently-granted one starts scoped to the asking project
+            let all_projects = already_agent && !st.agent_projects.contains_key(id);
+            st.access
+                .insert(id.to_string(), vec![consumer.id.to_string()]);
+            if consumer.scoped_by_project && !all_projects {
+                if let Some(p) = project {
+                    let list = st.agent_projects.entry(id.to_string()).or_default();
+                    if !list.iter().any(|q| q == p) {
+                        list.push(p.to_string());
+                        list.sort();
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Non-feature secrets granted to the agent consumer (the names a resolved agent request left

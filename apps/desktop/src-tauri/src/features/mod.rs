@@ -451,10 +451,14 @@ pub trait Feature: Send + Sync {
         Vec::new()
     }
 
-    /// The canonical project path of the open chat whose pending request asked for `name`, when
-    /// one is waiting (the agent consumer's grant scope; names only, never values).
-    fn pending_secret_project(&self, _host: &dyn Host, _name: &str) -> Option<String> {
-        None
+    /// Every pending host-agent secret request for `name` as `(chat_id, request_id, project)`
+    /// in deterministic order (the agent consumer's grant scope; names only, never values).
+    fn pending_secret_targets(
+        &self,
+        _host: &dyn Host,
+        _name: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        Vec::new()
     }
 
     /// Store a host-agent secret value and answer the pending request of that name through the
@@ -1385,19 +1389,23 @@ pub fn pending_secret_names(host: &dyn Host) -> Vec<String> {
     names
 }
 
-/// The canonical project path of the live chat whose pending host-agent secret request asked for
-/// `name`, when one is waiting.
-pub fn pending_secret_project(host: &dyn Host, name: &str) -> Option<String> {
+/// Every pending host-agent secret request for `name` across the live host features, sorted
+/// deterministically.
+pub fn pending_secret_targets(
+    host: &dyn Host,
+    name: &str,
+) -> Vec<(String, String, Option<String>)> {
+    let mut targets = Vec::new();
     for f in registry() {
         let id = f.manifest().map(|m| m.id).unwrap_or_default();
         if !is_live_host(host, &id) {
             continue;
         }
-        if let Some(project) = f.pending_secret_project(host, name) {
-            return Some(project);
-        }
+        targets.extend(f.pending_secret_targets(host, name));
     }
-    None
+    targets.sort();
+    targets.dedup();
+    targets
 }
 
 /// Answer the pending host-agent secret request `name` through the owning live feature.

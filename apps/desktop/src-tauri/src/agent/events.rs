@@ -6,53 +6,9 @@
 //! kebab-case strings. Nothing here is claude-specific; `claude_stream.rs` maps the claude CLI
 //! to these types.
 
-use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-/// One default from the agent feature's settings schema (`features/agent/settings.schema.json`):
-/// the one source for hosts that read agent settings without a settings layer (the gateway's
-/// host agent).
-pub fn agent_schema_default(key: &str) -> Option<ConfigValue> {
-    static DEFAULTS: std::sync::LazyLock<std::collections::HashMap<String, ConfigValue>> =
-        std::sync::LazyLock::new(|| {
-            let raw: Value =
-                serde_json::from_str(include_str!("../../../features/agent/settings.schema.json"))
-                    .unwrap_or(Value::Null);
-            let mut map = std::collections::HashMap::new();
-            if let Some(settings) = raw.get("settings").and_then(|s| s.as_array()) {
-                for setting in settings {
-                    let (Some(key), Some(default)) = (
-                        setting.get("key").and_then(|k| k.as_str()),
-                        setting.get("default"),
-                    ) else {
-                        continue;
-                    };
-                    let Some(value) = json_config_value(default) else {
-                        continue;
-                    };
-                    map.insert(key.to_string(), value);
-                }
-            }
-            map
-        });
-    DEFAULTS.get(key).cloned()
-}
-
-fn json_config_value(value: &Value) -> Option<ConfigValue> {
-    match value {
-        Value::Bool(b) => Some(ConfigValue::Bool(*b)),
-        Value::Number(n) => n.as_f64().map(ConfigValue::Number),
-        Value::String(s) => Some(ConfigValue::String(s.clone())),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_string))
-            .collect::<Option<Vec<_>>>()
-            .map(ConfigValue::List),
-        _ => None,
-    }
-}
 
 pub type ChatId = String;
 pub type MessageId = String;

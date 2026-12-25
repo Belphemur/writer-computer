@@ -543,8 +543,8 @@ impl IpcHost for ServeHost {
         crate::features::pending_secret_names(self)
     }
 
-    fn pending_secret_project(&self, name: &str) -> Option<String> {
-        crate::features::pending_secret_project(self, name)
+    fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
+        crate::features::pending_secret_targets(self, name)
     }
 
     fn answer_agent_secret(&self, name: &str) -> bool {

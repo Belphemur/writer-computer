@@ -440,10 +440,12 @@ impl GatewayRuntime {
             .unwrap_or_default()
     }
 
-    /// The canonical project path of the open chat whose pending request asked for `name`.
-    fn pending_secret_project(&self, name: &str) -> Option<String> {
+    /// Every pending host-agent secret request for `name` (chat, request, project), sorted.
+    fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
         let engine = { self.inner.lock().engine.clone() };
-        engine.and_then(|e| e.lock().pending_secret_project(name))
+        engine
+            .map(|e| e.lock().pending_secret_targets(name))
+            .unwrap_or_default()
     }
 
     /// Answer the pending agent secret request `name` (the value is already in the host secret
@@ -770,8 +772,14 @@ impl Feature for Gateway {
             .unwrap_or_default()
     }
 
-    fn pending_secret_project(&self, host: &dyn Host, name: &str) -> Option<String> {
-        runtime(host).and_then(|rt| rt.pending_secret_project(name))
+    fn pending_secret_targets(
+        &self,
+        host: &dyn Host,
+        name: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        runtime(host)
+            .map(|rt| rt.pending_secret_targets(name))
+            .unwrap_or_default()
     }
 
     fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {

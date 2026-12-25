@@ -1434,6 +1434,94 @@ fn open_while_an_archive_notice_is_pending_binds_a_new_room_and_keeps_it() {
 }
 
 #[test]
+fn a_finished_turns_changes_excerpt_is_never_flushed_early_by_the_next_turns_text() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.agent
+        .set_excerpt(&chat_id, vec!["+added".into(), "-removed".into()]);
+    // queue the notifications so the next turn's Text lands before the queued FetchExcerpt
+    // runs: the finished turn must still wait for its excerpt
+    h.agent
+        .notify(&chat_id, AgentNotification::Text { text: "a".into() });
+    h.agent.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+        },
+    );
+    h.agent.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "turn-early".into(),
+            files: vec![ChangeEntry {
+                path: "Notes/a.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        },
+    );
+    h.agent
+        .notify(&chat_id, AgentNotification::Text { text: "b".into() });
+    h.drain(T + 1);
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("Changed 1 notes"), "{:?}", sent[0]);
+    assert!(sent[0].contains("```diff"), "{:?}", sent[0]);
+    assert!(sent[0].contains("+added"), "{:?}", sent[0]);
+    assert!(sent[0].contains("-removed"), "{:?}", sent[0]);
+    assert_eq!(h.agent.excerpt_calls(), ["turn-early"]);
+}
+
+#[test]
+fn a_shell_request_is_denied_without_a_card_when_command_approvals_are_off() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    assert!(!h.engine.config().command_approvals);
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "shell-off".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "echo hi"}),
+            description: None,
+            shell: true,
+        },
+        T + 1,
+    );
+    assert!(
+        sent_in(&h, &room).is_empty(),
+        "no card for a denied shell call"
+    );
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(
+            chat_id.clone(),
+            "shell-off".to_string(),
+            PermissionDecision::Deny
+        )]
+    );
+    // with command approvals on the same request gets an approvable card
+    let mut cfg = h.engine.config().clone();
+    cfg.command_approvals = true;
+    h.engine.set_config(cfg, T + 2);
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "shell-on".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "echo hi"}),
+            description: None,
+            shell: true,
+        },
+        T + 3,
+    );
+    assert_eq!(sent_in(&h, &room).len(), 1);
+    assert!(sent_in(&h, &room)[0].contains("Permission: Bash"));
+}
+
+#[test]
 fn agent_turns_send_final_text_once_with_changes_and_errors() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
@@ -1617,6 +1705,11 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
 fn approval_cards_take_the_first_verified_reaction_and_timeout_denies() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
+    // shell requests only reach the card path when command approvals are on (the shell gate
+    // denies them otherwise); this exercises the too-long-shell card guard
+    let mut cfg = h.engine.config().clone();
+    cfg.command_approvals = true;
+    h.engine.set_config(cfg, T);
     let input = serde_json::json!({"file_path": "a.md"});
     h.notify(
         &chat_id,
@@ -2196,6 +2289,49 @@ fn secret_requests_are_answered_through_the_agent_secret_path_and_cleared_on_sto
     h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 5);
     assert!(h.engine.pending_secret_names().is_empty());
     assert!(!h.engine.request_answer_secret("other-token"));
+}
+
+#[test]
+fn pending_secret_targets_are_sorted_and_one_answer_answers_all_chats() {
+    let mut h = pair_and_ready();
+    h.make_project("Projects/A", "A");
+    h.make_project("Projects/B", "B");
+    let (chat_a, _) = new_chat(&mut h, T, "A");
+    let (chat_b, _) = new_chat(&mut h, T + 1, "B");
+    for (chat, request_id) in [(&chat_a, "s-a"), (&chat_b, "s-b")] {
+        h.notify(
+            chat,
+            AgentNotification::SecretRequest {
+                request_id: request_id.into(),
+                names: vec!["GITHUB_TOKEN".into()],
+            },
+            T + 2,
+        );
+    }
+    let targets = h.engine.pending_secret_targets("GITHUB_TOKEN");
+    assert_eq!(targets.len(), 2);
+    let mut sorted = targets.clone();
+    sorted.sort();
+    assert_eq!(targets, sorted, "targets are in deterministic order");
+    assert!(targets.iter().all(|(_, _, project)| project.is_some()));
+    assert!(h.engine.request_answer_secret("GITHUB_TOKEN"));
+    h.pump(T + 3);
+    let mut answered: Vec<String> = h
+        .agent
+        .secret_rows()
+        .into_iter()
+        .map(|(chat, _, name, outcome)| {
+            assert_eq!(name, "GITHUB_TOKEN");
+            assert_eq!(outcome, crate::agent::events::SecretOutcome::Saved);
+            chat
+        })
+        .collect();
+    answered.sort();
+    let mut expected = vec![chat_a, chat_b];
+    expected.sort();
+    assert_eq!(answered, expected);
+    assert!(h.engine.pending_secret_targets("GITHUB_TOKEN").is_empty());
+    assert!(h.engine.pending_secret_names().is_empty());
 }
 
 #[test]

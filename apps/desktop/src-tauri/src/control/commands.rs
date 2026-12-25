@@ -163,8 +163,8 @@ impl IpcHost for ControlHost {
         self.inner.pending_secret_names()
     }
 
-    fn pending_secret_project(&self, name: &str) -> Option<String> {
-        self.inner.pending_secret_project(name)
+    fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
+        self.inner.pending_secret_targets(name)
     }
 
     fn answer_agent_secret(&self, name: &str) -> bool {
@@ -695,12 +695,19 @@ impl Rpc for SecretsPutCmd {
                     })?;
                 }
                 if kinds.pending {
-                    let project = host.pending_secret_project(&name).ok_or_else(|| {
-                        IpcError::new(ErrorCode::Internal, "the request is no longer pending")
-                    })?;
-                    secrets
-                        .host_agent_set(&name, value.expose(), Some(project.as_str()))
-                        .map_err(secret_write_error)?;
+                    let targets = host.pending_secret_targets(&name);
+                    if targets.is_empty() {
+                        return Err(IpcError::new(
+                            ErrorCode::Internal,
+                            "the request is no longer pending",
+                        ));
+                    }
+                    // grant every waiting chat's project scope for the one stored value
+                    for (_chat_id, _request_id, project) in &targets {
+                        secrets
+                            .host_agent_set(&name, value.expose(), project.as_deref())
+                            .map_err(secret_write_error)?;
+                    }
                     if !host.answer_agent_secret(&name) {
                         return Err(IpcError::new(
                             ErrorCode::Internal,

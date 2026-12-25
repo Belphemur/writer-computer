@@ -49,6 +49,25 @@ use std::time::Duration;
 const STORE_PASSPHRASE: &str = "writer-gateway-store-v1";
 /// How long one sync pass long-polls; the gateway worker ticks every couple of hundred ms.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+/// The bound on every non-sync SDK call made from the gateway worker: below the feature
+/// scope's 5 s stop join ([`crate::close::STEP_LIMIT`]), so a stalled homeserver never keeps
+/// the worker thread alive past the join.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Run one request future on `rt` with a hard wall-clock bound; a timeout is a class-only
+/// `Network` error.
+fn bounded_call<T>(
+    rt: &tokio::runtime::Runtime,
+    timeout: Duration,
+    future: impl std::future::Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    rt.block_on(async move {
+        match tokio::time::timeout(timeout, future).await {
+            Ok(result) => result,
+            Err(_) => Err(err(TransportErrorKind::Network, "request timed out")),
+        }
+    })
+}
 
 #[derive(Default)]
 struct VerificationState {
@@ -384,12 +403,21 @@ async fn ensure_client(inner: &Arc<Inner>) -> Result<Client, TransportError> {
     }
     let homeserver = read_homeserver(inner)
         .ok_or_else(|| err(TransportErrorKind::Unconfigured, "no homeserver configured"))?;
-    let client = build_client(inner, &homeserver).await?;
+    let client = build_client(inner, &homeserver).await.map_err(|e| {
+        record_error(inner, &e);
+        e
+    })?;
     if inner.session_file.exists() {
-        let bytes = std::fs::read(&inner.session_file)
-            .map_err(|_| err(TransportErrorKind::Auth, "session could not be read"))?;
-        let session: MatrixSession = serde_json::from_slice(&bytes)
-            .map_err(|_| err(TransportErrorKind::Auth, "session is corrupt"))?;
+        let bytes = std::fs::read(&inner.session_file).map_err(|_| {
+            let e = err(TransportErrorKind::Auth, "session could not be read");
+            record_error(inner, &e);
+            e
+        })?;
+        let session: MatrixSession = serde_json::from_slice(&bytes).map_err(|_| {
+            let e = err(TransportErrorKind::Auth, "session is corrupt");
+            record_error(inner, &e);
+            e
+        })?;
         client.restore_session(session).await.map_err(|e| {
             let mapped = map_sdk(&e);
             record_error(inner, &mapped);
@@ -649,9 +677,22 @@ impl MatrixTransport {
         }
         // restore a persisted session eagerly, if any (no network): status reports logged-in
         if inner.session_file.exists() && read_homeserver(&inner).is_some() {
-            let _ = rt.block_on(ensure_client(&inner));
+            if let Err(e) = rt.block_on(ensure_client(&inner)) {
+                log::warn!(
+                    target: "gateway",
+                    "gateway: matrix session restore failed ({})",
+                    e.kind.class()
+                );
+            }
         }
         Ok(Self { inner, rt })
+    }
+
+    fn bounded<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, TransportError> {
+        bounded_call(&self.rt, REQUEST_TIMEOUT, future)
     }
 
     fn room(&self, room_id: &str) -> Result<Room, TransportError> {
@@ -912,7 +953,7 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         let invite = invite.to_string();
-        self.rt.block_on(async move {
+        self.bounded(async move {
             let client = ensure_client(&inner).await?;
             let invite_user: OwnedUserId = invite
                 .parse()
@@ -945,7 +986,7 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         let user_id = user_id.to_string();
-        self.rt.block_on(async move {
+        self.bounded(async move {
             let client = ensure_client(&inner).await?;
             let rid: OwnedRoomId = room_id
                 .parse()
@@ -968,7 +1009,7 @@ impl GatewayTransport for MatrixTransport {
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
-        self.rt.block_on(async move {
+        self.bounded(async move {
             let allowed = inner.invite_ok.lock().remove(&room_id).unwrap_or(false);
             if !allowed {
                 return Err(err(
@@ -1033,7 +1074,7 @@ impl GatewayTransport for MatrixTransport {
         }
         inner.invite_ok.lock().remove(room_id);
         let room_id = room_id.to_string();
-        self.rt.block_on(async move {
+        self.bounded(async move {
             let client = match inner.client.lock().clone() {
                 Some(c) => c,
                 None => return Ok(()),
@@ -1062,7 +1103,7 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         let body = body.to_string();
-        self.rt.block_on(async move {
+        self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let sent = room
                 .send(
@@ -1090,7 +1131,7 @@ impl GatewayTransport for MatrixTransport {
         let room_id = room_id.to_string();
         let event_id = event_id.to_string();
         let body = body.to_string();
-        self.rt.block_on(async move {
+        self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let eid: OwnedEventId = event_id
                 .parse()
@@ -1114,7 +1155,7 @@ impl GatewayTransport for MatrixTransport {
     }
 
     fn set_room_tag(&self, room_id: &str, tag: &str, on: bool) -> Result<(), TransportError> {
-        let result: Result<(), TransportError> = self.rt.block_on(async move {
+        let result: Result<(), TransportError> = self.bounded(async move {
             let room = self.require_room(room_id).await?;
             let user_tag: matrix_sdk::ruma::events::tag::UserTagName =
                 format!("u.{tag}")
@@ -1149,9 +1190,7 @@ impl GatewayTransport for MatrixTransport {
                 _ => return Ok(()),
             }
         };
-        self.rt
-            .block_on(async move { sas.confirm().await })
-            .map_err(|e| map_sdk(&e))?;
+        self.bounded(async move { sas.confirm().await.map_err(|e| map_sdk(&e)) })?;
         clear_flow_if(&mut self.inner.verification.lock(), &flow);
         Ok(())
     }
@@ -1164,7 +1203,7 @@ impl GatewayTransport for MatrixTransport {
                 _ => return Ok(()),
             }
         };
-        let _ = self.rt.block_on(async move { sas.cancel().await });
+        let _ = self.bounded(async move { sas.cancel().await.map_err(|e| map_sdk(&e)) });
         clear_flow_if(&mut self.inner.verification.lock(), &flow);
         Ok(())
     }
@@ -1173,6 +1212,39 @@ impl GatewayTransport for MatrixTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_corrupt_persisted_session_surfaces_an_auth_error_in_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let matrix = dir.path().join("gateway").join("matrix");
+        std::fs::create_dir_all(&matrix).unwrap();
+        std::fs::write(matrix.join("homeserver"), b"https://m.example").unwrap();
+        std::fs::write(matrix.join("session.json"), b"{bad").unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        assert!(!t.status().logged_in);
+        assert_eq!(t.status().last_error.as_deref(), Some("auth"));
+    }
+
+    #[test]
+    fn bounded_call_times_out_to_a_network_error_and_passes_answers_through() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let e = bounded_call(&rt, Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok::<(), TransportError>(())
+        })
+        .unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Network);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ok = bounded_call(&rt, Duration::from_millis(50), async {
+            Ok::<u8, TransportError>(7)
+        })
+        .unwrap();
+        assert_eq!(ok, 7);
+    }
 
     #[test]
     fn member_is_joined_only_for_an_explicit_join() {

@@ -122,10 +122,10 @@ pub trait Host: Send + Sync + 'static {
     fn pending_secret_names(&self) -> Vec<String> {
         Vec::new()
     }
-    /// The canonical project path of the pending host agent secret request `name`'s chat, when
-    /// one is waiting (the agent grant's scope).
-    fn pending_secret_project(&self, _name: &str) -> Option<String> {
-        None
+    /// Every pending host agent secret request for `name`: `(chat_id, request_id, project)`
+    /// sorted (the agent grant's scope for each waiting chat).
+    fn pending_secret_targets(&self, _name: &str) -> Vec<(String, String, Option<String>)> {
+        Vec::new()
     }
     /// Answer the pending host agent secret request `name` (the value was already stored).
     fn answer_agent_secret(&self, _name: &str) -> bool {

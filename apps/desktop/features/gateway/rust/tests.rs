@@ -46,6 +46,11 @@ fn new_chat(h: &mut Harness, now: u64) -> (String, String) {
 #[test]
 fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     let mut h = Harness::configured();
+    // shell requests reach the card path only with command approvals on (the too-long-shell
+    // guard below is exercised there)
+    let mut cfg = h.engine.config().clone();
+    cfg.command_approvals = true;
+    h.engine.set_config(cfg, T);
     h.login();
     // §6.3: an encrypted invite from an unlisted user with no outstanding code is declined
     // without joining and the allowlist stays empty; unlisted messages are ignored and counted.
@@ -296,10 +301,10 @@ fn a_secret_request_carries_its_chats_canonical_project() {
         .to_string_lossy()
         .into_owned();
     assert_eq!(
-        h.engine.pending_secret_project("GITHUB_TOKEN"),
-        Some(expected)
+        h.engine.pending_secret_targets("GITHUB_TOKEN"),
+        vec![(chat_id.clone(), "s1".to_string(), Some(expected))]
     );
-    assert_eq!(h.engine.pending_secret_project("OTHER_TOKEN"), None);
+    assert!(h.engine.pending_secret_targets("OTHER_TOKEN").is_empty());
     // a vault-root chat resolves to the canonical vault root
     h.push(Harness::bound_message("!ctrl", ALICE, "/new"), 1_004);
     let root_chat = h.agent.opened().last().unwrap().chat_id.clone();
@@ -312,8 +317,12 @@ fn a_secret_request_carries_its_chats_canonical_project() {
         1_005,
     );
     assert_eq!(
-        h.engine.pending_secret_project("API_KEY"),
-        Some(h.root.to_string_lossy().into_owned())
+        h.engine.pending_secret_targets("API_KEY"),
+        vec![(
+            root_chat.clone(),
+            "s2".to_string(),
+            Some(h.root.to_string_lossy().into_owned())
+        )]
     );
 }
 
@@ -383,7 +392,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexec node '{}' \"$@\"\n",
+            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_RESUME_MISSING=result\nexec node '{}' \"$@\"\n",
             log.display(),
             fake_home.display(),
             fake.display()
@@ -653,12 +662,23 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         Some(Some(crate::agent::events::Effort::High))
     );
 
-    // a second HostAgent over the same vault resumes the session recorded in the note
+    // a second HostAgent over the same vault finds the note's session missing (the fake
+    // answers FAKE_CLAUDE_RESUME_MISSING=result): it replaces the session id and seeds the new
+    // session from the chat note
     let host_agent2 = Arc::new(HostAgent::new(
         host.clone_host(),
         Spawner::detached(),
         points,
     ));
+    let writer2 = Arc::new(ChatNoteWriter::with_spawner(
+        Spawner::detached(),
+        root.clone(),
+        Duration::from_millis(20),
+        super::host_agent::host_writes_for(host.clone_host()),
+        Arc::new(crate::agent::chat_store::now_ms),
+        Some(device_id.clone()),
+    ));
+    host_agent2.set_note_writer(writer2);
     let sink: AgentSink = Arc::new(|_| {});
     host_agent2.open(
         AgentOpen {
@@ -671,28 +691,69 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         },
         sink,
     );
+    // forget the fake CLI's saved session for this chat: `--resume` now answers with the result
+    // error, and the runner replaces it with a fresh session id + replay seed
+    let _ = std::fs::remove_file(fake_home.join(format!("{chat_id}.json")));
     host_agent2.send(&chat_id, "again").unwrap();
+    let spawn_argv = |raw: &str| -> Vec<Vec<String>> {
+        raw.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["ev"] == "spawn")
+            .filter_map(|v| {
+                v["argv"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let new_session = loop {
+        let raw = std::fs::read_to_string(&log).unwrap_or_default();
+        let spawns = spawn_argv(&raw);
+        let resumed = spawns
+            .iter()
+            .any(|a| a.windows(2).any(|w| w[0] == "--resume" && w[1] == chat_id));
+        let found = spawns
+            .iter()
+            .filter_map(|a| {
+                a.windows(2)
+                    .find(|w| w[0] == "--session-id" && w[1] != chat_id)
+                    .map(|w| w[1].clone())
+            })
+            .next_back()
+            .unwrap_or_default();
+        if resumed && !found.is_empty() {
+            break found;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing-session replacement never spawned (new={found}): {raw}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // the new session's first message is seeded from the chat note
+    host_agent2.send(&chat_id, "after-replace").unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let raw = std::fs::read_to_string(&log).unwrap_or_default();
-        let resumed = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .any(|v| {
-                v["ev"] == "spawn"
-                    && v["argv"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|x| x == "--resume"))
-            });
-        if resumed {
+        let note = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        let meta = chat_store::meta_from_text(&note).unwrap().unwrap();
+        if meta.session_id.as_deref() == Some(new_session.as_str())
+            && note.contains("FAKE-CLAUDE-REPLY: [Resumed from notes]")
+        {
+            assert!(note.contains("after-replace"), "{note}");
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "second host agent did not resume: {raw}"
+            "seeded new session never reached the note (new={new_session}): {note}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert_ne!(new_session, chat_id);
     host_agent2.shutdown();
 
     // archive and delete close the session (cancel + terminal close; the process exits) while an

@@ -589,7 +589,7 @@ impl AgentPort for HostAgent {
 /// source of defaults for a host that reads agent settings without a settings layer).
 fn host_setting(host: &dyn Host, key: &str) -> Option<crate::config::ConfigValue> {
     host.global_setting(key)
-        .or_else(|| crate::agent::events::agent_schema_default(key))
+        .or_else(|| crate::config::schema_default(key))
 }
 
 fn host_string(host: &dyn Host, key: &str) -> Option<String> {
@@ -614,7 +614,7 @@ pub fn host_agent_settings(host: &dyn Host) -> AgentSettings {
 pub fn agent_settings_from(
     get: impl Fn(&str) -> Option<crate::config::ConfigValue>,
 ) -> AgentSettings {
-    let setting = |key: &str| get(key).or_else(|| crate::agent::events::agent_schema_default(key));
+    let setting = |key: &str| get(key).or_else(|| crate::config::schema_default(key));
     let string = |key: &str| setting(key).and_then(|v| v.as_str().map(str::to_string));
     let list = |key: &str| match setting(key) {
         Some(crate::config::ConfigValue::List(list)) => list,
