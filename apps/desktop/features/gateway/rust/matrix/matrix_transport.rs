@@ -39,9 +39,10 @@ use matrix_sdk::ruma::events::{
 };
 use matrix_sdk::ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
 use matrix_sdk::{Client, EncryptionState, Room, RoomState};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -85,6 +86,22 @@ fn bounded_call<T>(
             Err(_) => Err(err(TransportErrorKind::Network, "request timed out")),
         }
     })
+}
+
+/// One in-room verification SDK call under the same 4 s bound as every other request; a timeout
+/// is a class-only `network` warning and `None`.
+async fn verification_call<T>(
+    timeout: Duration,
+    step: &'static str,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(timeout, future).await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            log::warn!(target: "gateway", "gateway: verification {step} timed out");
+            None
+        }
+    }
 }
 
 /// One pending incoming verification request; unknown flows are retried up to the cap.
@@ -230,6 +247,54 @@ struct LoginBackup {
     old_status: TransportStatus,
 }
 
+/// Serializes a login's store/session/client swap against every operation that uses the client:
+/// operations take the shared lock, the swap takes the exclusive lock; `switching` makes new
+/// sync passes return empty at once while a login is in flight (so a stalled homeserver never
+/// blocks the worker thread).
+#[derive(Default)]
+struct Lifecycle {
+    switching: AtomicBool,
+    gate: RwLock<()>,
+}
+
+struct SwitchGuard {
+    life: Arc<Lifecycle>,
+}
+
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        self.life.switching.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Lifecycle {
+    fn begin_switch(self: &Arc<Self>) -> SwitchGuard {
+        self.switching.store(true, Ordering::SeqCst);
+        SwitchGuard {
+            life: Arc::clone(self),
+        }
+    }
+
+    fn is_switching(&self) -> bool {
+        self.switching.load(Ordering::SeqCst)
+    }
+}
+
+impl SwitchGuard {
+    fn lock(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.life.gate.write()
+    }
+}
+
+/// Clear the per-session queues and verification/pairing state on an account switch (or a
+/// rollback), so no event from the previous account reaches the engine.
+fn clear_session_state(inner: &Inner) {
+    inner.events.lock().clear();
+    *inner.verification.lock() = VerificationState::default();
+    *inner.pairing_room.lock() = None;
+    inner.invite_ok.lock().clear();
+}
+
 struct Inner {
     store_dir: PathBuf,
     session_file: PathBuf,
@@ -245,6 +310,7 @@ struct Inner {
     verification: Mutex<VerificationState>,
     replay: Mutex<ReplaySet>,
     login_backup: Mutex<Option<LoginBackup>>,
+    lifecycle: Arc<Lifecycle>,
 }
 
 pub struct MatrixTransport {
@@ -752,23 +818,26 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
             flow,
             attempts,
         } = item;
-        if let Some(request) = client
-            .encryption()
-            .get_verification_request(&user, &flow)
-            .await
-        {
-            if !user_allowed(&allowlist, request.other_user_id().as_ref()) {
-                continue;
+        let found = verification_call(
+            REQUEST_TIMEOUT,
+            "lookup",
+            client.encryption().get_verification_request(&user, &flow),
+        )
+        .await;
+        match found {
+            Some(Some(request)) => {
+                if !user_allowed(&allowlist, request.other_user_id().as_ref()) {
+                    continue;
+                }
+                if matches!(request.state(), VerificationRequestState::Requested { .. }) {
+                    let _ = verification_call(REQUEST_TIMEOUT, "accept", request.accept()).await;
+                }
+                let mut v = inner.verification.lock();
+                if !v.requests.iter().any(|r| r.flow_id() == flow) {
+                    v.requests.push(request);
+                }
             }
-            if matches!(request.state(), VerificationRequestState::Requested { .. }) {
-                let _ = request.accept().await;
-            }
-            let mut v = inner.verification.lock();
-            if !v.requests.iter().any(|r| r.flow_id() == flow) {
-                v.requests.push(request);
-            }
-        } else {
-            retry.push((user, flow, attempts + 1));
+            Some(None) | None => retry.push((user, flow, attempts + 1)),
         }
     }
     for (user, flow, attempts) in retry {
@@ -792,7 +861,9 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                     v.sas.is_none() && v.tried_start.insert(flow.clone())
                 };
                 if first {
-                    if let Ok(Some(sas)) = request.start_sas().await {
+                    if let Some(Ok(Some(sas))) =
+                        verification_call(REQUEST_TIMEOUT, "start_sas", request.start_sas()).await
+                    {
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
@@ -806,7 +877,8 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                 let need = inner.verification.lock().sas.is_none();
                 if need {
                     if let Some(sas) = verification.sas() {
-                        let _ = sas.accept().await;
+                        let _ =
+                            verification_call(REQUEST_TIMEOUT, "sas_accept", sas.accept()).await;
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
@@ -983,6 +1055,7 @@ impl MatrixTransport {
             verification: Mutex::new(VerificationState::default()),
             replay: Mutex::new(replay),
             login_backup: Mutex::new(None),
+            lifecycle: Arc::new(Lifecycle::default()),
         });
         // a symlinked store file makes the adapter unusable rather than following it
         if let Err(e) = refuse_matrix_store(&inner) {
@@ -1005,6 +1078,7 @@ impl MatrixTransport {
         &self,
         future: impl std::future::Future<Output = Result<T, TransportError>>,
     ) -> Result<T, TransportError> {
+        let _operation = self.inner.lifecycle.gate.read();
         bounded_call(&self.rt, REQUEST_TIMEOUT, future)
     }
 
@@ -1084,6 +1158,7 @@ impl GatewayTransport for MatrixTransport {
         let homeserver = request.homeserver.trim().to_string();
         let user = request.user.trim().to_string();
         self.rt.block_on(async move {
+            let switch = inner.lifecycle.begin_switch();
             refuse_matrix_store(&inner)?;
             // A temporary client/store under <data-dir>/gateway/: the working client, the
             // persistent store, session.json, the homeserver file and (through the engine) the
@@ -1199,6 +1274,8 @@ impl GatewayTransport for MatrixTransport {
             };
             let session_bytes = serde_json::to_vec(&session)
                 .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
+            // exclusive against every in-flight sync/op until the swap is installed
+            let _switch_write = switch.lock();
             let real_store = inner.store_dir.join("store");
             let backup = inner
                 .store_dir
@@ -1226,6 +1303,11 @@ impl GatewayTransport for MatrixTransport {
                 }
                 let _ = std::fs::remove_dir_all(&temp_dir);
             }
+            // stop using the old client before a second client opens the (possibly same) store
+            let old_client = inner.client.lock().take();
+            drop(old_client);
+            let had_old_session = old_session.is_some();
+            let had_old_homeserver = old_homeserver.is_some();
             let prepare = async {
                 write_homeserver(&inner, &homeserver)?;
                 write_private(&inner.session_file, &session_bytes)
@@ -1266,17 +1348,16 @@ impl GatewayTransport for MatrixTransport {
                             let _ = std::fs::remove_file(&inner.session_file);
                         }
                     }
+                    if had_old_session && had_old_homeserver {
+                        let _ = ensure_client(&inner).await;
+                    }
                     inner.status.lock().last_error = Some(e.kind.class().to_string());
                     return Err(e);
                 }
             };
             register_handlers(&inner, &client);
-            let old_client = inner.client.lock().replace(client);
-            drop(old_client);
-            inner.events.lock().clear();
-            *inner.verification.lock() = VerificationState::default();
-            *inner.pairing_room.lock() = None;
-            inner.invite_ok.lock().clear();
+            *inner.client.lock() = Some(client);
+            clear_session_state(&inner);
             {
                 let mut st = inner.status.lock();
                 st.logged_in = true;
@@ -1312,6 +1393,7 @@ impl GatewayTransport for MatrixTransport {
         let Some(b) = backup else {
             return Ok(());
         };
+        let _write = inner.lifecycle.gate.write();
         // stop using the new client before touching the store/session files
         *inner.client.lock() = None;
         let real_store = inner.store_dir.join("store");
@@ -1344,10 +1426,7 @@ impl GatewayTransport for MatrixTransport {
                 let _ = std::fs::remove_file(&inner.session_file);
             }
         }
-        inner.events.lock().clear();
-        *inner.verification.lock() = VerificationState::default();
-        *inner.pairing_room.lock() = None;
-        inner.invite_ok.lock().clear();
+        clear_session_state(&inner);
         if had_old_session && had_old_homeserver {
             if let Err(e) = self.rt.block_on(ensure_client(&inner)) {
                 let mut st = inner.status.lock();
@@ -1362,12 +1441,16 @@ impl GatewayTransport for MatrixTransport {
 
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {
         let inner = Arc::clone(&self.inner);
+        if inner.lifecycle.is_switching() {
+            return Ok(Vec::new());
+        }
         if *inner.mode.lock() == ConnectionMode::Idle {
             return Ok(Vec::new());
         }
         if !inner.status.lock().logged_in {
             return Err(err(TransportErrorKind::Auth, "not logged in"));
         }
+        let _operation = self.inner.lifecycle.gate.read();
         self.rt.block_on(async move { do_sync(&inner).await })?;
         Ok(drain_filtered(&self.inner))
     }
@@ -2224,6 +2307,73 @@ mod tests {
         let rewritten =
             replay_fingerprint("$e3", "!room:m.example", "@alice:m.example", &content_hash);
         assert!(set.record(rewritten));
+    }
+
+    #[test]
+    fn verification_call_bounds_a_never_resolving_sdk_future_and_passes_answers_through() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let bounded: Option<()> = rt.block_on(async {
+            verification_call(Duration::from_millis(20), "test", std::future::pending::<()>()).await
+        });
+        assert!(bounded.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let value: Option<u8> = rt.block_on(async {
+            verification_call(Duration::from_millis(50), "test", async { 7 }).await
+        });
+        assert_eq!(value, Some(7));
+    }
+
+    #[test]
+    fn a_login_switch_waits_for_an_in_flight_operation_and_blocks_new_syncs() {
+        let life = Arc::new(Lifecycle::default());
+        // an in-flight sync holds the shared operation lock
+        let operation = life.gate.read();
+        assert!(!life.is_switching());
+        let switch = life.begin_switch();
+        assert!(life.is_switching());
+        // while switching, sync_once returns empty without touching the client
+        let acquired = Arc::new(AtomicBool::new(false));
+        let life2 = Arc::clone(&life);
+        let acquired2 = Arc::clone(&acquired);
+        let handle = std::thread::spawn(move || {
+            let _write = life2.gate.write();
+            acquired2.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!acquired.load(Ordering::SeqCst), "switch overlapped the sync");
+        drop(operation);
+        handle.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+        drop(switch);
+        assert!(!life.is_switching());
+    }
+
+    #[test]
+    fn an_account_switch_clears_queued_events_and_verification_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        t.inner.events.lock().push_back(sample_message("!old"));
+        {
+            let mut v = t.inner.verification.lock();
+            v.push_incoming("@a:m.example".parse().unwrap(), "flow-1".into(), 0);
+            v.flow = Some("flow-1".into());
+        }
+        *t.inner.pairing_room.lock() = Some("!pair".into());
+        t.inner.invite_ok.lock().insert("!inv".into(), true);
+        clear_session_state(&t.inner);
+        assert!(t.inner.events.lock().is_empty());
+        {
+            let v = t.inner.verification.lock();
+            assert!(v.incoming.is_empty());
+            assert!(v.flow.is_none());
+            assert!(v.requests.is_empty());
+        }
+        assert!(t.inner.pairing_room.lock().is_none());
+        assert!(t.inner.invite_ok.lock().is_empty());
     }
 
     #[test]

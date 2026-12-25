@@ -718,7 +718,7 @@ impl Engine {
     /// nothing pending is `false` (no worker, no timers).
     pub fn wants_worker(&mut self, now: u64) -> bool {
         let desired = self.desired_mode(now);
-        let _ = self.sync_mode(now);
+        self.apply_mode(desired);
         let logged = self.transport.status().logged_in;
         (logged && (self.mode != ConnectionMode::Idle || desired != ConnectionMode::Idle))
             || self.has_live_state()
@@ -1652,6 +1652,10 @@ impl Engine {
         if !self.config.is_configured() {
             return ConnectionMode::Idle;
         }
+        // Full mode never depends on the pairing store: no disk read on the worker's tick
+        if !self.config.allowlist.is_empty() {
+            return ConnectionMode::Full;
+        }
         let pairing = match store::outstanding_pairing(&self.gateway_dir, now) {
             Ok(p) => p,
             Err(e) => {
@@ -1659,20 +1663,15 @@ impl Engine {
                 None
             }
         };
-        if self.config.allowlist.is_empty() {
-            if pairing.is_some() {
-                ConnectionMode::PairingOnly
-            } else {
-                ConnectionMode::Idle
-            }
+        if pairing.is_some() {
+            ConnectionMode::PairingOnly
         } else {
-            ConnectionMode::Full
+            ConnectionMode::Idle
         }
     }
 
-    /// Ask the transport to match the desired mode; records the class of a failure.
-    pub fn sync_mode(&mut self, now: u64) -> ConnectionMode {
-        let mode = self.desired_mode(now);
+    /// Ask the transport to match an already computed desired mode; records a failure class.
+    fn apply_mode(&mut self, mode: ConnectionMode) {
         if mode != self.mode {
             match self.transport.set_mode(mode) {
                 Ok(()) => self.mode = mode,
@@ -1682,6 +1681,12 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Ask the transport to match the desired mode; records the class of a failure.
+    pub fn sync_mode(&mut self, now: u64) -> ConnectionMode {
+        let mode = self.desired_mode(now);
+        self.apply_mode(mode);
         mode
     }
 

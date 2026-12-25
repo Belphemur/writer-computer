@@ -242,6 +242,24 @@ impl FileHarness {
 }
 
 #[test]
+fn full_mode_never_reads_the_pairing_store() {
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    std::fs::write(h.engine.gateway_dir().join("pairing.json"), b"{corrupt").unwrap();
+    assert_eq!(h.engine.desired_mode(T), ConnectionMode::Full);
+    assert_eq!(h.engine.status(T).last_error, None);
+    // an empty allowlist still consults the pairing store and surfaces a corrupt one
+    let mut h = Harness::configured();
+    std::fs::write(h.engine.gateway_dir().join("pairing.json"), b"{corrupt").unwrap();
+    assert_eq!(h.engine.desired_mode(T), ConnectionMode::Idle);
+    assert!(h.engine.status(T).last_error.is_some());
+}
+
+#[test]
 fn settings_failures_are_reported_roll_back_and_keep_the_code_live() {
     // /pair with a refusing writer: failure line, no allowlist, code stays live
     let mut h = FileHarness::new(true);
