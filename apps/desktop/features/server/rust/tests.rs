@@ -1933,6 +1933,109 @@ fn login_stream_scanner_redacts_and_captures_a_split_token() {
     assert_eq!(tail.token(), Some("sk-ant-oat01-tail"));
 }
 
+/// LOW 2: the stream is decoded through a carry buffer, so a multibyte UTF-8 character split
+/// across read chunks survives and a split token is still redacted; a genuinely invalid byte is
+/// the only source of U+FFFD.
+#[test]
+fn login_utf8_carry_keeps_split_characters_and_still_redacts_split_tokens() {
+    use super::login::{LoginStreamScanner, Utf8Carry};
+    let mut carry = Utf8Carry::default();
+    let mut out = carry.push(&vec![b'a'; 4095]);
+    assert_eq!(out.len(), 4095);
+    assert!(out.bytes().all(|b| b == b'a'));
+    // the 2-byte `é` straddles the next read boundary
+    out = carry.push(&[0xC3]);
+    assert!(out.is_empty(), "{out:?}");
+    out = carry.push(&[0xA9]);
+    assert_eq!(out, "é");
+    // a genuinely invalid byte yields one U+FFFD and nothing is lost after it
+    assert_eq!(carry.push(&[0xFF, b'x']), "\u{FFFD}x");
+    // an incomplete trailing sequence is flushed as U+FFFD when the stream closes
+    assert_eq!(carry.push(&[0xE2, 0x82]), "");
+    assert_eq!(carry.finish(), "\u{FFFD}");
+
+    let mut carry = Utf8Carry::default();
+    let mut scanner = LoginStreamScanner::default();
+    let mut emitted = String::new();
+    // a multibyte char and an sk-ant- token around the same byte split
+    emitted.push_str(&scanner.feed(&carry.push(b"prefix \xC3")));
+    emitted.push_str(&scanner.feed(&carry.push(b"\xA9 sk-ant-oat01-split-")));
+    emitted.push_str(&scanner.feed(&carry.push(b"token, then more\n")));
+    emitted.push_str(&scanner.feed(&carry.finish()));
+    emitted.push_str(&scanner.finish());
+    assert!(emitted.contains("prefix é"), "{emitted}");
+    assert!(!emitted.contains('\u{FFFD}'), "{emitted}");
+    assert!(!emitted.contains("sk-ant-"), "{emitted}");
+    assert!(emitted.contains("[redacted]"), "{emitted}");
+    assert_eq!(scanner.token(), Some("sk-ant-oat01-split-token"));
+}
+
+/// LOW 2: a fake CLI writing a multibyte character's two bytes across a read boundary delivers
+/// the character intact to the dialog (the raw chunk decode would emit two U+FFFD).
+#[test]
+fn claude_login_stream_keeps_a_multibyte_character_split_across_reads() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-claude");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'Open https://example.test/device\\n'\nprintf '%4095s' '' | tr ' ' a\nprintf '\\303'\nsleep 0.3\nprintf '\\251\\n'\necho 'token: sk-ant-oat01-split-utf8-token'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = ClaudeProgramGuard::new(&script);
+    let app = app();
+    let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let main_window = app.get_webview_window("main").unwrap();
+    {
+        let out_sink = outputs.clone();
+        main_window.listen("server:login-output", move |e| {
+            out_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+        let fin_sink = finished.clone();
+        main_window.listen("server:login-finished", move |e| {
+            fin_sink
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+    }
+    let login_id = call(
+        &app,
+        "server_login_start",
+        json!({"id": "host-missing", "backend": "claude"}),
+    )
+    .unwrap();
+    let _login_id = login_id.as_str().unwrap().to_string();
+    assert!(
+        wait_for(std::time::Duration::from_secs(10), || {
+            !finished.lock().unwrap().is_empty()
+        }),
+        "the login finished"
+    );
+    let text: String = outputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        text.contains(&format!("{}é", "a".repeat(4095))),
+        "{text}"
+    );
+    assert!(
+        !text.contains('\u{FFFD}'),
+        "no replacement character: {text}"
+    );
+    assert!(!text.contains("sk-ant-"), "token redacted: {text}");
+    assert!(text.contains("[redacted]"), "{text}");
+}
+
 struct ClaudeProgramGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }

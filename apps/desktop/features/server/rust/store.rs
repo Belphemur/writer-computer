@@ -67,10 +67,19 @@ pub struct HostsFile {
     pub failed_container_logs: Option<FailedContainerLogs>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSecret {
     pub token: String,
     pub pin: String,
+}
+
+impl std::fmt::Debug for HostSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSecret")
+            .field("token", &"<redacted>")
+            .field("pin", &"<redacted>")
+            .finish()
+    }
 }
 
 pub type HostSecrets = std::collections::BTreeMap<String, HostSecret>;
@@ -196,7 +205,8 @@ pub fn failed_logs(
 
 /// Save a host record and its device secret as one failure-atomic step: the record goes first
 /// (a failed save never touches the keychain); if the secret write fails, the previous record is
-/// restored (or the new record removed). On success, a replaced host id's old secret is dropped.
+/// restored (or the new record removed) and the old secret stays. On success, a record whose
+/// `host_id` changed drops the previous `host_id`'s secret, whether or not a new secret is given.
 pub fn save_host_and_secret(
     data_dir: &Path,
     secrets: &PluginSecrets,
@@ -217,11 +227,11 @@ pub fn save_host_and_secret(
             }
             return Err(e);
         }
-        if let Some(old) = previous {
-            if old.host_id != saved.host_id {
-                if let Err(e) = remove_host_secret(secrets, &old.host_id) {
-                    log::warn!(target: "server", "removing the replaced host token failed: {e}");
-                }
+    }
+    if let Some(old) = previous {
+        if old.host_id != saved.host_id {
+            if let Err(e) = remove_host_secret(secrets, &old.host_id) {
+                log::warn!(target: "server", "removing the replaced host token failed: {e}");
             }
         }
     }
@@ -524,6 +534,73 @@ mod tests {
         assert_eq!(loaded.len(), 12);
         assert!(loaded.iter().any(|h| h.id == "host-1"), "record intact");
         assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
+    }
+
+    #[test]
+    fn host_secret_debug_redacts_token_and_pin_and_serialization_is_unchanged() {
+        let secret = HostSecret {
+            token: "tok-sentinel-Zq93".into(),
+            pin: "pin-sentinel-Wk71".into(),
+        };
+        let debug = format!("{secret:?}");
+        assert!(debug.contains("token") && debug.contains("pin"), "{debug}");
+        assert!(!debug.contains("tok-sentinel-Zq93"), "{debug}");
+        assert!(!debug.contains("pin-sentinel-Wk71"), "{debug}");
+        let json = serde_json::to_value(&secret).unwrap();
+        assert_eq!(json["token"], "tok-sentinel-Zq93");
+        assert_eq!(json["pin"], "pin-sentinel-Wk71");
+        let back: HostSecret = serde_json::from_value(json).unwrap();
+        assert_eq!(back, secret);
+    }
+
+    #[test]
+    fn changing_host_id_drops_the_old_secret_with_or_without_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        let mut first = record("host-1");
+        first.host_id = "a".into();
+        save_host_and_secret(dir.path(), &secrets, first, Some(("tok-a", "pin-a"))).unwrap();
+        assert_eq!(host_secret(&secrets, "a").unwrap().unwrap().token, "tok-a");
+
+        // re-add with a new host_id and no token: the old host_id's secret is removed
+        let mut renamed = record("host-1");
+        renamed.host_id = "b".into();
+        let saved = save_host_and_secret(dir.path(), &secrets, renamed.clone(), None).unwrap();
+        assert_eq!(saved.host_id, "b");
+        assert_eq!(load(dir.path()).unwrap(), vec![renamed.clone()]);
+        assert_eq!(host_secret(&secrets, "a").unwrap(), None);
+        assert_eq!(host_secret(&secrets, "b").unwrap(), None);
+
+        // re-add with another host_id and a new token: old removed, new stored
+        let mut third = record("host-1");
+        third.host_id = "c".into();
+        save_host_and_secret(dir.path(), &secrets, third.clone(), Some(("tok-c", "pin-c")))
+            .unwrap();
+        assert_eq!(host_secret(&secrets, "b").unwrap(), None);
+        assert_eq!(host_secret(&secrets, "c").unwrap().unwrap().token, "tok-c");
+        assert_eq!(load(dir.path()).unwrap(), vec![third]);
+    }
+
+    #[test]
+    fn changing_host_id_with_a_failing_secret_write_rolls_back_and_keeps_the_old_secret() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let mut old = record("host-1");
+        old.host_id = "a".into();
+        save_host_and_secret(dir.path(), &secrets, old.clone(), Some(("tok-a", "pin-a"))).unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        let mut replacement = record("host-1");
+        replacement.host_id = "b".into();
+        let err =
+            save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok-b", "pin-b")))
+                .unwrap_err();
+        assert!(err.contains("keychain"), "{err}");
+        *flaky.fail.lock() = None;
+        assert_eq!(load(dir.path()).unwrap(), vec![old]);
+        assert_eq!(host_secret(&secrets, "a").unwrap().unwrap().token, "tok-a");
+        assert_eq!(host_secret(&secrets, "b").unwrap(), None);
     }
 
     #[test]

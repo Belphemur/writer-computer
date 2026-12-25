@@ -203,7 +203,88 @@ impl Stream {
 
 enum StreamMsg {
     Chunk { stream: Stream, bytes: Vec<u8> },
-    Closed,
+    Closed(Stream),
+}
+
+/// Decodes one stream's bytes in read chunks without corrupting a multibyte UTF-8 character split
+/// across a chunk boundary: an incomplete trailing sequence (at most 3 bytes) waits for the next
+/// chunk. A genuinely invalid byte yields `U+FFFD` and advances one byte.
+#[derive(Default)]
+pub(crate) struct Utf8Carry {
+    carry: Vec<u8>,
+}
+
+impl Utf8Carry {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
+        self.carry.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.carry) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.carry.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if let Ok(text) = std::str::from_utf8(&self.carry[..valid]) {
+                        out.push_str(text);
+                    }
+                    if e.error_len().is_some() {
+                        out.push('\u{FFFD}');
+                        self.carry.drain(..valid + 1);
+                    } else {
+                        self.carry.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        if self.carry.is_empty() {
+            return String::new();
+        }
+        let text = String::from_utf8_lossy(&self.carry).into_owned();
+        self.carry.clear();
+        text
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_bytes<R: Runtime>(
+    carry: &mut Utf8Carry,
+    scanner: &mut LoginStreamScanner,
+    app: &AppHandle<R>,
+    window: &str,
+    id: &str,
+    stream: Stream,
+    bytes: &[u8],
+    budget: &mut OutputBudget,
+) {
+    let text = carry.push(bytes);
+    let safe = scanner.feed(&text);
+    emit_text(app, window, id, stream, safe, budget);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_carry<R: Runtime>(
+    carry: &mut Utf8Carry,
+    scanner: &mut LoginStreamScanner,
+    app: &AppHandle<R>,
+    window: &str,
+    id: &str,
+    stream: Stream,
+    budget: &mut OutputBudget,
+) {
+    let tail = carry.finish();
+    if tail.is_empty() {
+        return;
+    }
+    let safe = scanner.feed(&tail);
+    emit_text(app, window, id, stream, safe, budget);
 }
 
 fn stream_reader(mut pipe: impl Read, stream: Stream, tx: mpsc::Sender<StreamMsg>) {
@@ -226,7 +307,7 @@ fn stream_reader(mut pipe: impl Read, stream: Stream, tx: mpsc::Sender<StreamMsg
             Err(_) => break,
         }
     }
-    let _ = tx.send(StreamMsg::Closed);
+    let _ = tx.send(StreamMsg::Closed(stream));
 }
 
 #[derive(Default)]
@@ -451,6 +532,7 @@ fn run_login<R: Runtime>(
     drop(tx);
 
     let mut scanners = [LoginStreamScanner::default(), LoginStreamScanner::default()];
+    let mut carries = [Utf8Carry::default(), Utf8Carry::default()];
     let mut budget = OutputBudget::default();
     let deadline = Instant::now() + launch.timeout;
     let mut exit_code: Option<Option<i32>> = None;
@@ -470,11 +552,31 @@ fn run_login<R: Runtime>(
         }
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(StreamMsg::Chunk { stream, bytes }) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let safe = scanners[stream.index()].feed(&text);
-                emit_text(app, &window, id, stream, safe, &mut budget);
+                let i = stream.index();
+                feed_bytes(
+                    &mut carries[i],
+                    &mut scanners[i],
+                    app,
+                    &window,
+                    id,
+                    stream,
+                    &bytes,
+                    &mut budget,
+                );
             }
-            Ok(StreamMsg::Closed) => open_readers = open_readers.saturating_sub(1),
+            Ok(StreamMsg::Closed(stream)) => {
+                open_readers = open_readers.saturating_sub(1);
+                let i = stream.index();
+                flush_carry(
+                    &mut carries[i],
+                    &mut scanners[i],
+                    app,
+                    &window,
+                    id,
+                    stream,
+                    &mut budget,
+                );
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {}
         }
@@ -497,18 +599,48 @@ fn run_login<R: Runtime>(
     while open_readers > 0 && Instant::now() < drain_deadline {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(StreamMsg::Chunk { stream, bytes }) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let safe = scanners[stream.index()].feed(&text);
-                emit_text(app, &window, id, stream, safe, &mut budget);
+                let i = stream.index();
+                feed_bytes(
+                    &mut carries[i],
+                    &mut scanners[i],
+                    app,
+                    &window,
+                    id,
+                    stream,
+                    &bytes,
+                    &mut budget,
+                );
             }
-            Ok(StreamMsg::Closed) => open_readers = open_readers.saturating_sub(1),
+            Ok(StreamMsg::Closed(stream)) => {
+                open_readers = open_readers.saturating_sub(1);
+                let i = stream.index();
+                flush_carry(
+                    &mut carries[i],
+                    &mut scanners[i],
+                    app,
+                    &window,
+                    id,
+                    stream,
+                    &mut budget,
+                );
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     *session.stdin.lock() = None;
     for stream in [Stream::Stdout, Stream::Stderr] {
-        let rest = scanners[stream.index()].finish();
+        let i = stream.index();
+        flush_carry(
+            &mut carries[i],
+            &mut scanners[i],
+            app,
+            &window,
+            id,
+            stream,
+            &mut budget,
+        );
+        let rest = scanners[i].finish();
         emit_text(app, &window, id, stream, rest, &mut budget);
     }
 
