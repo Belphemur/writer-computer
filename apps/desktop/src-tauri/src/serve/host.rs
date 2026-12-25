@@ -289,13 +289,18 @@ impl IpcHost for ServeLinkHost {
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        self.host()
-            .and_then(|h| crate::ipc::chat::live_chat(h.features_arc().as_deref(), chat_id))
+        self.host().and_then(|h| {
+            crate::ipc::chat::live_chat_with_host(h.features_arc().as_deref(), &h, chat_id)
+        })
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
         self.host().and_then(|h| {
-            crate::ipc::chat::live_chat_for_session(h.features_arc().as_deref(), session)
+            crate::ipc::chat::live_chat_for_session_with_host(
+                h.features_arc().as_deref(),
+                &h,
+                session,
+            )
         })
     }
 
@@ -524,11 +529,15 @@ impl IpcHost for ServeHost {
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn ChatHandle>> {
-        crate::ipc::chat::live_chat(self.features_arc().as_deref(), chat_id)
+        crate::ipc::chat::live_chat_with_host(self.features_arc().as_deref(), self, chat_id)
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn ChatHandle>> {
-        crate::ipc::chat::live_chat_for_session(self.features_arc().as_deref(), session)
+        crate::ipc::chat::live_chat_for_session_with_host(
+            self.features_arc().as_deref(),
+            self,
+            session,
+        )
     }
 
     fn control_call(

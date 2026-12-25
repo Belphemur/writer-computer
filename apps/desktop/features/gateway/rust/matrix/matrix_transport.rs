@@ -429,6 +429,18 @@ async fn ensure_cross_signing(client: &Client, password: Option<&str>) {
     }
 }
 
+/// Is this event an edit (`m.replace`)? Edits are ignored and counted (issue #121 G16/M10).
+fn is_edit_event(ev: &SyncRoomMessageEvent) -> bool {
+    matches!(
+        ev,
+        SyncRoomMessageEvent::Original(original)
+            if matches!(
+                original.content.relates_to,
+                Some(matrix_sdk::ruma::events::room::message::Relation::Replacement(_))
+            )
+    )
+}
+
 fn register_handlers(inner: &Arc<Inner>, client: &Client) {
     // messages
     {
@@ -452,11 +464,21 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     let SyncRoomMessageEvent::Original(original) = ev else {
                         return;
                     };
+                    // edits (`m.replace`) are ignored and counted, never run as a new turn or
+                    // answer to an open question (issue #121 G16/M10, decision 7)
+                    if is_edit_event(&SyncRoomMessageEvent::Original(original.clone())) {
+                        inner.events.lock().push_back(TransportEvent::Ignored);
+                        return;
+                    }
                     let body = match &original.content.msgtype {
                         MessageType::Text(text) => text.body.clone(),
-                        _ => return,
+                        _ => {
+                            inner.events.lock().push_back(TransportEvent::Ignored);
+                            return;
+                        }
                     };
                     if info.is_none() || !room_is_encrypted(&room).await {
+                        inner.events.lock().push_back(TransportEvent::Ignored);
                         return;
                     }
                     let (sender, sender_device, device_verified) =
@@ -511,14 +533,13 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     let SyncMessageLikeEvent::Original(original) = ev else {
                         return;
                     };
-                    if !room_is_encrypted(&room).await {
+                    if !room_is_encrypted(&room).await
+                        || !user_allowed(&inner.allowlist.lock(), original.sender.as_ref())
+                    {
+                        inner.events.lock().push_back(TransportEvent::Ignored);
                         return;
                     }
                     let sender = original.sender.to_string();
-                    // allowlisted senders only: never let an unlisted account poke a card
-                    if !user_allowed(&inner.allowlist.lock(), &sender) {
-                        return;
-                    }
                     inner
                         .events
                         .lock()
@@ -837,7 +858,7 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
                     TransportEvent::Message(m) => Some(m.room_id.as_str()),
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
                     TransportEvent::Membership(m) => Some(m.room_id.as_str()),
-                    TransportEvent::Invite(_) => None,
+                    TransportEvent::Invite(_) | TransportEvent::Ignored => None,
                 };
                 room.is_some() && pairing_room.as_deref() == room
             }
@@ -933,6 +954,24 @@ impl MatrixTransport {
         }
         Ok(room)
     }
+}
+
+/// Whether a re-login reuses the existing crypto store: only when the saved session names the
+/// same account and device (issue #121 M11).
+fn keep_session_store(
+    old_session_json: Option<&[u8]>,
+    new_session: &MatrixSession,
+    store_exists: bool,
+) -> bool {
+    if !store_exists {
+        return false;
+    }
+    old_session_json
+        .and_then(|bytes| serde_json::from_slice::<MatrixSession>(bytes).ok())
+        .is_some_and(|old| {
+            old.meta.user_id == new_session.meta.user_id
+                && old.meta.device_id == new_session.meta.device_id
+        })
 }
 
 /// Does the access token's `/account/whoami` user name the bot the caller asked to log in as?
@@ -1091,18 +1130,25 @@ impl GatewayTransport for MatrixTransport {
             let old_homeserver = std::fs::read(&inner.homeserver_file).ok();
             let old_session = std::fs::read(&inner.session_file).ok();
             let had_old_store = real_store.exists();
-            if had_old_store {
-                std::fs::rename(&real_store, &backup)
-                    .map_err(|_| err(TransportErrorKind::Internal, "matrix store swap"))?;
-            }
-            if std::fs::rename(&temp_store, &real_store).is_err() {
+            let keep_store = keep_session_store(old_session.as_deref(), &session, had_old_store);
+            if keep_store {
+                // same account and device: keep the crypto store (and its verified keys) and
+                // replace only the token (issue #121 M11)
+                let _ = std::fs::remove_dir_all(&temp_dir);
+            } else {
                 if had_old_store {
-                    let _ = std::fs::rename(&backup, &real_store);
+                    std::fs::rename(&real_store, &backup)
+                        .map_err(|_| err(TransportErrorKind::Internal, "matrix store swap"))?;
+                }
+                if std::fs::rename(&temp_store, &real_store).is_err() {
+                    if had_old_store {
+                        let _ = std::fs::rename(&backup, &real_store);
+                    }
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(err(TransportErrorKind::Internal, "matrix store swap"));
                 }
                 let _ = std::fs::remove_dir_all(&temp_dir);
-                return Err(err(TransportErrorKind::Internal, "matrix store swap"));
             }
-            let _ = std::fs::remove_dir_all(&temp_dir);
             let prepare = async {
                 write_homeserver(&inner, &homeserver)?;
                 write_private(&inner.session_file, &session_bytes)
@@ -1121,9 +1167,11 @@ impl GatewayTransport for MatrixTransport {
                 Ok(client) => client,
                 Err(e) => {
                     // roll the store, session and homeserver files back; the old client stayed
-                    let _ = std::fs::remove_dir_all(&real_store);
-                    if had_old_store {
-                        let _ = std::fs::rename(&backup, &real_store);
+                    if !keep_store {
+                        let _ = std::fs::remove_dir_all(&real_store);
+                        if had_old_store {
+                            let _ = std::fs::rename(&backup, &real_store);
+                        }
                     }
                     match old_homeserver {
                         Some(bytes) => {
@@ -1148,7 +1196,7 @@ impl GatewayTransport for MatrixTransport {
             register_handlers(&inner, &client);
             let old_client = inner.client.lock().replace(client);
             drop(old_client);
-            if had_old_store {
+            if had_old_store && !keep_store {
                 let _ = std::fs::remove_dir_all(&backup);
             }
             {
@@ -1961,6 +2009,46 @@ mod tests {
     }
 
     #[test]
+    fn a_relogin_for_the_same_account_and_device_keeps_the_crypto_store() {
+        let session = |user: &str, device: &str| MatrixSession {
+            meta: matrix_sdk::SessionMeta {
+                user_id: user.parse().unwrap(),
+                device_id: device.into(),
+            },
+            tokens: matrix_sdk::SessionTokens {
+                access_token: "t".into(),
+                refresh_token: None,
+            },
+        };
+        let old = serde_json::to_vec(&session("@bot:m.example", "DEV")).unwrap();
+        assert!(keep_session_store(
+            Some(&old),
+            &session("@bot:m.example", "DEV"),
+            true
+        ));
+        assert!(!keep_session_store(
+            Some(&old),
+            &session("@bot:m.example", "OTHER"),
+            true
+        ));
+        assert!(!keep_session_store(
+            Some(&old),
+            &session("@other:m.example", "DEV"),
+            true
+        ));
+        assert!(!keep_session_store(
+            None,
+            &session("@bot:m.example", "DEV"),
+            true
+        ));
+        assert!(!keep_session_store(
+            Some(&old),
+            &session("@bot:m.example", "DEV"),
+            false
+        ));
+    }
+
+    #[test]
     fn in_room_verification_requests_carry_the_event_id_as_their_flow() {
         let request: SyncRoomMessageEvent = serde_json::from_value(serde_json::json!({
             "type": "m.room.message",
@@ -1995,5 +2083,25 @@ mod tests {
         allowlist.insert("@alice:m.example".to_string());
         assert!(user_allowed(&allowlist, sender.as_ref()));
         assert!(!user_allowed(&allowlist, "@mallory:m.example"));
+    }
+
+    #[test]
+    fn edits_are_ignored_and_counted() {
+        let ev: SyncRoomMessageEvent = serde_json::from_value(serde_json::json!({
+            "type": "m.room.message", "event_id": "$e2", "sender": "@alice:m.example",
+            "origin_server_ts": 1,
+            "content": {"msgtype": "m.text", "body": "* fixed text",
+                "m.new_content": {"msgtype": "m.text", "body": "fixed text"},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$e1"}}
+        }))
+        .unwrap();
+        assert!(is_edit_event(&ev));
+        let plain: SyncRoomMessageEvent = serde_json::from_value(serde_json::json!({
+            "type": "m.room.message", "event_id": "$e3", "sender": "@alice:m.example",
+            "origin_server_ts": 1,
+            "content": {"msgtype": "m.text", "body": "fixed text"}
+        }))
+        .unwrap();
+        assert!(!is_edit_event(&plain));
     }
 }

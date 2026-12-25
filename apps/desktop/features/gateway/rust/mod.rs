@@ -251,8 +251,13 @@ impl GatewayRuntime {
             host: host.clone_host(),
         });
         let queue = Arc::clone(&self.queue);
+        let weak_rt = Arc::downgrade(self);
         let notify = Arc::new(move |chat: String, n: AgentNotification| {
-            queue.lock().push_back((chat, n));
+            if let Some(rt) = weak_rt.upgrade() {
+                rt.on_notification(chat, n);
+            } else {
+                queue.lock().push_back((chat, n));
+            }
         });
         let on_write: Arc<dyn Fn(&Path) + Send + Sync> = {
             let host = host.clone_host();
@@ -282,6 +287,16 @@ impl GatewayRuntime {
         Ok(())
     }
 
+    /// One agent notification: queue it and make sure a worker drains it (issue #121 M3).
+    fn on_notification(self: &Arc<Self>, chat: String, n: AgentNotification) {
+        self.queue.lock().push_back((chat, n));
+        self.ensure_worker();
+    }
+
+    fn has_queued(&self) -> bool {
+        !self.queue.lock().is_empty()
+    }
+
     fn ensure_worker(self: &Arc<Self>) {
         let (engine, spawner, generation) = {
             let mut inner = self.inner.lock();
@@ -291,7 +306,7 @@ impl GatewayRuntime {
             let Some(engine) = inner.engine.clone() else {
                 return;
             };
-            let active = {
+            let active = self.has_queued() || {
                 let mut eng = engine.lock();
                 eng.wants_worker((self.clock)())
             };
@@ -403,7 +418,7 @@ impl GatewayRuntime {
                     }
                     false
                 } else {
-                    let active = {
+                    let active = self.has_queued() || {
                         let mut eng = engine.lock();
                         eng.wants_worker(now)
                     };
@@ -545,6 +560,14 @@ impl SettingsWriter for HostSettings {
     fn set_list(&self, key: &str, values: &[String]) -> Result<(), String> {
         self.host
             .write_global_setting(key, ConfigValue::List(values.to_vec()))
+    }
+
+    fn set_strings(&self, entries: &[(&str, &str)]) -> Result<(), String> {
+        let batch: Vec<(String, ConfigValue)> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), ConfigValue::String((*v).to_string())))
+            .collect();
+        self.host.write_global_settings(&batch)
     }
 }
 
@@ -828,6 +851,12 @@ impl Feature for Gateway {
 
     fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {
         runtime(host).is_some_and(|rt| rt.answer_secret(name))
+    }
+
+    fn chat_sessions(&self, host: &dyn Host) -> Option<Arc<crate::agent::session::AgentSessions>> {
+        let rt = runtime(host)?;
+        let agent = rt.inner.lock().host_agent.clone()?;
+        agent.existing_sessions()
     }
 }
 

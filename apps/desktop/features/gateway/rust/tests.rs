@@ -2759,3 +2759,130 @@ fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
     .unwrap_err();
     assert!(res.message.contains("in progress"), "{}", res.message);
 }
+
+/// M3: a request notified while the worker is stopped restarts a worker and is answered (Deny
+/// when there is no room for a card); a queued notification keeps the worker wanted.
+#[test]
+fn a_notification_restarts_a_stopped_gateway_worker_and_is_answered() {
+    use super::core::agent::AgentNotification;
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport};
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::agent::events::PermissionDecision;
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            allowlist: vec!["@alice:m.example".into()],
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        Arc::clone(&agent) as Arc<dyn super::core::agent::AgentPort>,
+        None,
+        on_write,
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        queue: Arc::clone(&queue),
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(super::now_ms),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    rt.ensure_worker();
+    assert!(rt.inner.lock().worker_running, "the worker started");
+    transport.set_logged_in(false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.inner.lock().worker_running {
+        assert!(Instant::now() < deadline, "the worker never stopped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // a permission request raised after the worker stopped: the notification restarts it and
+    // the request is denied (no active room for a card)
+    rt.on_notification(
+        "chat-1".into(),
+        AgentNotification::PermissionRequest {
+            request_id: "late".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "a.md"}),
+            description: None,
+            shell: false,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if agent
+            .permissions()
+            .iter()
+            .any(|(_, id, d)| id == "late" && *d == PermissionDecision::Deny)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the late request was not answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}

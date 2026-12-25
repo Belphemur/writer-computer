@@ -474,6 +474,12 @@ pub trait Feature: Send + Sync {
         false
     }
 
+    /// The agent session store a non-agent feature owns (the gateway's chats), for the host
+    /// chat lookup (issue #121 M4). `None` for features with no agent chats.
+    fn chat_sessions(&self, _host: &dyn Host) -> Option<Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
+
     /// `writer` CLI commands, appended to `cli::registry::COMMANDS`.
     fn cli_commands(&self) -> &'static [CommandSpec] {
         &[]
@@ -1709,6 +1715,22 @@ pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
 /// The agent feature's session store on any host (the one lookup that names the `agent` id).
 pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::AgentSessions>> {
     lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")
+}
+
+/// The chat session store for a host chat lookup: the agent feature's own, else the first live
+/// feature that owns agent chats (the gateway's shared store, issue #121 M4).
+pub fn host_chat_sessions(
+    features: &Features,
+    host: &dyn Host,
+) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    agent_sessions(features).or_else(|| {
+        features.all().iter().find_map(|f| {
+            let id = f.manifest().ok()?.id;
+            lifecycle::is_started(features, &id)
+                .then(|| f.chat_sessions(host))
+                .flatten()
+        })
+    })
 }
 
 /// The Python feature's scope on any host (its spawner owns an in-app run's processes).

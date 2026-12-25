@@ -146,6 +146,9 @@ pub fn notification_from_event(
         AgentEvent::Error { message, .. } => Some(AgentNotification::Error {
             message: message.clone(),
         }),
+        AgentEvent::SteerUndelivered { .. } => Some(AgentNotification::Error {
+            message: "The agent did not receive the message.".into(),
+        }),
         _ => None,
     }
 }

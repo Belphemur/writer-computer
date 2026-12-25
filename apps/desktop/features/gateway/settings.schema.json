@@ -60,6 +60,16 @@
       "normalize": "trim"
     },
     {
+      "key": "gateway.default-model-backend",
+      "label": "Default model backend",
+      "description": "Agent backend the default model belongs to (set together with /model).",
+      "category": "Gateway",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim"
+    },
+    {
       "key": "gateway.command-approvals",
       "label": "Ask for shell approvals in chat",
       "description": "Let shell commands raise an approval card in the chat. Off: they are denied before running.",

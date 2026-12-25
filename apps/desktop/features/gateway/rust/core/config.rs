@@ -52,6 +52,13 @@ pub fn default_approval_timeout_secs() -> u64 {
 pub trait SettingsWriter: Send + Sync {
     fn set_string(&self, key: &str, value: &str) -> Result<(), String>;
     fn set_list(&self, key: &str, values: &[String]) -> Result<(), String>;
+    /// Write several string settings in one host mutation when the host supports it.
+    fn set_strings(&self, entries: &[(&str, &str)]) -> Result<(), String> {
+        for (key, value) in entries {
+            self.set_string(key, value)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +70,7 @@ pub struct GatewayConfig {
     pub default_project: String,
     pub default_agent: String,
     pub default_model: String,
+    pub default_model_backend: String,
     pub command_approvals: bool,
     pub approval_timeout_secs: u64,
 }
@@ -76,6 +84,7 @@ impl Default for GatewayConfig {
             default_project: String::new(),
             default_agent: String::new(),
             default_model: String::new(),
+            default_model_backend: String::new(),
             command_approvals: false,
             approval_timeout_secs: default_approval_timeout_secs(),
         }
@@ -123,6 +132,7 @@ impl GatewayConfig {
             default_project: s("gateway.default-project"),
             default_agent: s("gateway.default-agent"),
             default_model: s("gateway.default-model"),
+            default_model_backend: s("gateway.default-model-backend"),
             command_approvals: b("gateway.command-approvals"),
             approval_timeout_secs: n("gateway.approval-timeout"),
         }

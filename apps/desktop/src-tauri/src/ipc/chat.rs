@@ -28,6 +28,40 @@ pub(crate) fn live_chat(
     Some(Arc::new(SessionChat(session)))
 }
 
+/// The session store for a host with a gateway's shared chats (issue #121 M4).
+pub(crate) fn agent_sessions_with_host(
+    features: Option<&Features>,
+    host: &dyn crate::features::host::Host,
+) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    let features = features?;
+    crate::features::agent_sessions(features)
+        .or_else(|| crate::features::host_chat_sessions(features, host))
+}
+
+/// [`live_chat`] with the host's other agent session stores (the gateway's) as a fallback.
+pub(crate) fn live_chat_with_host(
+    features: Option<&Features>,
+    host: &dyn crate::features::host::Host,
+    chat_id: &str,
+) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+    let session = agent_sessions_with_host(features, host)?
+        .by_chat(chat_id)
+        .filter(|s| s.is_live())?;
+    Some(Arc::new(SessionChat(session)))
+}
+
+/// [`live_chat_for_session`] with the host's other agent session stores as a fallback.
+pub(crate) fn live_chat_for_session_with_host(
+    features: Option<&Features>,
+    host: &dyn crate::features::host::Host,
+    session: &str,
+) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+    let session = agent_sessions_with_host(features, host)?
+        .by_backend_session(session)
+        .filter(|s| s.is_live())?;
+    Some(Arc::new(SessionChat(session)))
+}
+
 /// The live chat whose backend session is `session` (OpenCode's own id).
 pub(crate) fn live_chat_for_session(
     features: Option<&Features>,

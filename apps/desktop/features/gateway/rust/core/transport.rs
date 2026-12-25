@@ -62,6 +62,9 @@ pub enum TransportEvent {
     Reaction(ReactionEvent),
     Membership(MembershipEvent),
     Invite(InviteEvent),
+    /// An event the adapter deliberately dropped (an edit, a non-text message, a reaction from
+    /// an unlisted user...): counted by the engine as ignored, never acted on (M10/G16/M15).
+    Ignored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

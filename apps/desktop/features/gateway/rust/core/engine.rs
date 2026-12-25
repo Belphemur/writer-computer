@@ -299,6 +299,11 @@ pub(crate) enum EngineAction {
         rollback: Option<Box<GatewayConfig>>,
         follow: SettingFollow,
     },
+    SettingStrings {
+        entries: Vec<(String, String)>,
+        rollback: Option<Box<GatewayConfig>>,
+        follow: SettingFollow,
+    },
     SettingList {
         key: String,
         values: Vec<String>,
@@ -406,6 +411,16 @@ impl EngineIo {
             }
             EngineAction::SettingString { key, value, .. } => match &self.settings {
                 Some(w) => ActionResult::Setting(w.set_string(key, value)),
+                None => ActionResult::Setting(Ok(())),
+            },
+            EngineAction::SettingStrings { entries, .. } => match &self.settings {
+                Some(w) => {
+                    let pairs: Vec<(&str, &str)> = entries
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    ActionResult::Setting(w.set_strings(&pairs))
+                }
                 None => ActionResult::Setting(Ok(())),
             },
             EngineAction::SettingList { key, values, .. } => match &self.settings {
@@ -772,6 +787,9 @@ impl Engine {
             "gateway.default-project" => self.config.default_project = value.to_string(),
             "gateway.default-agent" => self.config.default_agent = value.to_string(),
             "gateway.default-model" => self.config.default_model = value.to_string(),
+            "gateway.default-model-backend" => {
+                self.config.default_model_backend = value.to_string()
+            }
             _ => {}
         }
     }
@@ -1512,6 +1530,17 @@ impl Engine {
                 self.finish_setting_ok(follow, now);
             }
             (
+                EngineAction::SettingStrings {
+                    entries, follow, ..
+                },
+                ActionResult::Setting(Ok(())),
+            ) => {
+                for (key, value) in &entries {
+                    self.apply_setting_string_ok(key, value, now);
+                }
+                self.finish_setting_ok(follow, now);
+            }
+            (
                 EngineAction::SettingList {
                     key,
                     values,
@@ -1530,6 +1559,12 @@ impl Engine {
                 ActionResult::Setting(Err(e)),
             )
             | (
+                EngineAction::SettingStrings {
+                    rollback, follow, ..
+                },
+                ActionResult::Setting(Err(e)),
+            )
+            | (
                 EngineAction::SettingList {
                     rollback, follow, ..
                 },
@@ -1543,7 +1578,9 @@ impl Engine {
                 self.fail(e);
                 self.finish_setting_fail(follow);
             }
-            (EngineAction::SettingString { .. }, _) | (EngineAction::SettingList { .. }, _) => {}
+            (EngineAction::SettingString { .. }, _)
+            | (EngineAction::SettingStrings { .. }, _)
+            | (EngineAction::SettingList { .. }, _) => {}
             (EngineAction::FetchExcerpt { chat_id, turn_id }, ActionResult::Excerpt(excerpt)) => {
                 if let Some(turn) = self.pending_turns.get_mut(&chat_id) {
                     if turn.changes.as_ref().is_some_and(|c| c.turn_id == turn_id) {
@@ -1936,6 +1973,9 @@ impl Engine {
             TransportEvent::Reaction(r) => self.handle_reaction(r, now),
             TransportEvent::Membership(m) => self.handle_membership(m),
             TransportEvent::Invite(i) => self.handle_invite(i, now),
+            TransportEvent::Ignored => {
+                self.counters.ignored += 1;
+            }
         }
         self.log_counter_deltas();
     }
@@ -2829,7 +2869,9 @@ impl Engine {
                     .unwrap_or_else(|| "claude".to_string())
             }
         };
-        let model = (!self.config.default_model.trim().is_empty())
+        // the default model is stored with its backend and applies only when they match (G15)
+        let model = (!self.config.default_model.trim().is_empty()
+            && self.config.default_model_backend == backend)
             .then(|| self.config.default_model.trim().to_string());
         let project_name = project_choice.as_ref().map(|p| p.name.clone());
         let project_path = project_choice.as_ref().and_then(|p| p.path.clone());
@@ -3135,16 +3177,19 @@ impl Engine {
                 if trimmed.eq_ignore_ascii_case("default") {
                     let rollback = self.config.clone();
                     self.config.default_model.clear();
-                    self.set_setting_string(
-                        "gateway.default-model",
-                        "",
-                        Some(rollback),
-                        SettingFollow::Reply {
+                    self.config.default_model_backend.clear();
+                    self.outbox.push_back(EngineAction::SettingStrings {
+                        entries: vec![
+                            ("gateway.default-model".into(), String::new()),
+                            ("gateway.default-model-backend".into(), String::new()),
+                        ],
+                        rollback: Some(Box::new(rollback)),
+                        follow: SettingFollow::Reply {
                             room: room.to_string(),
                             ok: "Default model: agent default".into(),
                             err: "Could not set the model.".into(),
                         },
-                    );
+                    });
                     return;
                 }
                 if trimmed.is_empty() {
@@ -3162,16 +3207,19 @@ impl Engine {
                 }
                 let rollback = self.config.clone();
                 self.config.default_model = trimmed.to_string();
-                self.set_setting_string(
-                    "gateway.default-model",
-                    trimmed,
-                    Some(rollback),
-                    SettingFollow::Reply {
+                self.config.default_model_backend = backend.clone();
+                self.outbox.push_back(EngineAction::SettingStrings {
+                    entries: vec![
+                        ("gateway.default-model".into(), trimmed.to_string()),
+                        ("gateway.default-model-backend".into(), backend),
+                    ],
+                    rollback: Some(Box::new(rollback)),
+                    follow: SettingFollow::Reply {
                         room: room.to_string(),
                         ok: format!("Default model: {trimmed}"),
                         err: "Could not set the model.".into(),
                     },
-                );
+                });
             }
         }
     }

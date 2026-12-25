@@ -3081,3 +3081,42 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
     assert!(transport.left().contains(&"!orphan".to_string()));
     assert!(engine.state().pairing_room.is_none());
 }
+
+#[test]
+fn the_default_model_is_stored_with_its_backend_and_only_applies_there() {
+    let mut h = pair_and_ready();
+    h.agent.set_models_list("claude", vec!["claude-x".into()]);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/model claude-x"),
+        T + 1,
+    );
+    assert_eq!(h.engine.config().default_model, "claude-x");
+    assert_eq!(h.engine.config().default_model_backend, "claude");
+    // a Claude chat gets the model
+    let _ = new_chat(&mut h, T + 2, "");
+    let opened = h.agent.opened().pop().unwrap();
+    assert_eq!(opened.backend.as_deref(), Some("claude"));
+    assert_eq!(opened.model.as_deref(), Some("claude-x"));
+    // switching the default agent to opencode never applies the Claude model
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent opencode"),
+        T + 3,
+    );
+    let _ = new_chat(&mut h, T + 4, "");
+    let opened = h.agent.opened().pop().unwrap();
+    assert_eq!(opened.backend.as_deref(), Some("opencode"));
+    assert_eq!(opened.model, None);
+    // the /new <project> <agent> form behaves the same
+    h.make_project("Projects/Demo", "Demo");
+    let _ = new_chat(&mut h, T + 5, "Demo opencode");
+    assert_eq!(h.agent.opened().pop().unwrap().model, None);
+}
+
+#[test]
+fn an_ignored_event_is_counted() {
+    let mut h = pair_and_ready();
+    let before = h.engine.counters.ignored;
+    h.engine
+        .handle_transport_event(TransportEvent::Ignored, T + 1);
+    assert_eq!(h.engine.counters.ignored, before + 1);
+}

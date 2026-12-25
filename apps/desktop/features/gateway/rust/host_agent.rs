@@ -391,6 +391,11 @@ impl HostAgent {
         Ok(())
     }
 
+    /// The existing sessions, if the gateway has started one (for the host chat lookup, M4).
+    pub fn existing_sessions(&self) -> Option<Arc<AgentSessions>> {
+        self.sessions.lock().clone()
+    }
+
     /// Whether this host still holds a session for `chat_id` (removed when its process exits).
     #[cfg(test)]
     pub fn has_session(&self, chat_id: &str) -> bool {
@@ -440,9 +445,13 @@ impl AgentPort for HostAgent {
         if sessions.by_chat(chat_id).is_none() {
             self.start_chat(&sessions, &open)?;
         }
-        sessions
+        let handoff = sessions
             .send(&open.label, chat_id, &message_id, text.to_string(), &[])
             .map_err(|e| e.0)?;
+        if handoff.dropped.iter().any(|d| d == &message_id) {
+            // the backend dropped the message: leave it unsent in the note and tell the chat
+            return Err("the agent did not accept the message".into());
+        }
         if let Some(writer) = &writer {
             writer.mark_delivered(chat_id, &message_id);
         }
