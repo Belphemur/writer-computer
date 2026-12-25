@@ -10,7 +10,9 @@
 //! `EncryptionInfo.sender`/`sender_device` and `encryption().get_device(...).is_verified()`
 //! agree (never `verification_state`, which stayed Unverified after SAS in the phase-6 spike).
 
-use super::gate::{invite_encrypted, invite_is_direct, invite_sender, require_encrypted};
+use super::gate::{
+    invite_encrypted, invite_is_direct, invite_sender, joined_gate, require_encrypted,
+};
 use super::sas::sas_info;
 use crate::features::gateway::core::store::write_private;
 use crate::features::gateway::core::transport::{
@@ -904,10 +906,7 @@ impl GatewayTransport for MatrixTransport {
                 record_error(&inner, &mapped);
                 mapped
             })?;
-            if !matches!(
-                room.latest_encryption_state().await,
-                Ok(EncryptionState::Encrypted)
-            ) {
+            if !joined_gate(room.latest_encryption_state().await) {
                 let _ = room.leave().await;
                 let _ = room.forget().await;
                 let e = err(TransportErrorKind::Refused, "encryption not enabled");
@@ -942,6 +941,14 @@ impl GatewayTransport for MatrixTransport {
                     record_error(&inner, &mapped);
                     mapped
                 })?;
+            }
+            // the stripped invite's flag is not trusted alone: verify the joined room's state
+            if !joined_gate(room.latest_encryption_state().await) {
+                let _ = room.leave().await;
+                let _ = room.forget().await;
+                let e = err(TransportErrorKind::Refused, "unencrypted room");
+                record_error(&inner, &e);
+                return Err(e);
             }
             if *inner.mode.lock() == ConnectionMode::PairingOnly {
                 *inner.pairing_room.lock() = Some(room_id.clone());

@@ -626,7 +626,7 @@ struct TestHost {
     secrets: Option<PluginSecrets>,
     live_features: Vec<String>,
     spawn_identity: std::sync::Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
-    pending_secrets: std::sync::Mutex<Vec<String>>,
+    pending_secrets: std::sync::Mutex<std::collections::HashMap<String, String>>,
     answered_secrets: std::sync::Mutex<Vec<String>>,
 }
 
@@ -638,11 +638,18 @@ impl TestHost {
             .unwrap_or_else(|e| e.into_inner()) = Some(identity);
     }
 
-    fn set_pending_secrets(&self, names: &[&str]) {
-        *self
-            .pending_secrets
+    fn set_pending_secret(&self, name: &str, project: &str) {
+        self.pending_secrets
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = names.iter().map(|s| s.to_string()).collect();
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), project.to_string());
+    }
+
+    fn clear_pending_secret(&self, name: &str) {
+        self.pending_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
     }
 
     fn answered_secrets(&self) -> Vec<String> {
@@ -700,7 +707,17 @@ impl IpcHost for TestHost {
         self.pending_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn pending_secret_project(&self, name: &str) -> Option<String> {
+        self.pending_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
     fn answer_agent_secret(&self, name: &str) -> bool {
@@ -708,8 +725,7 @@ impl IpcHost for TestHost {
             .pending_secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let had = pending.iter().any(|n| n == name);
-        pending.retain(|n| n != name);
+        let had = pending.remove(name).is_some();
         if had {
             self.answered_secrets
                 .lock()
@@ -785,7 +801,7 @@ async fn setup_with_live_features(
         secrets: Some(store),
         live_features,
         spawn_identity: std::sync::Mutex::new(None),
-        pending_secrets: std::sync::Mutex::new(Vec::new()),
+        pending_secrets: std::sync::Mutex::new(std::collections::HashMap::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
     });
     let host = Arc::new(ControlHost::new(
@@ -2038,13 +2054,16 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         );
 
         // an agent-asked secret name (a pending SecretRequest) is listed, accepted and stored,
-        // and the put answers the pending request
-        setup.test_host.set_pending_secrets(&["github-token"]);
+        // validated like the desktop path, scoped to its chat's project, and answered
+        setup
+            .test_host
+            .set_pending_secret("github-token", "/vault/A");
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
             serde_json::json!(["github-token"])
         );
-        client
+        // a non-env name is refused as invalid_args with nothing stored or answered
+        let err = client
             .call(
                 "secrets.put",
                 map_args(vec![
@@ -2053,31 +2072,168 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 ]),
             )
             .await
-            .unwrap();
-        assert_eq!(setup.test_host.answered_secrets(), vec!["github-token"]);
+            .unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::InvalidArgs);
+        assert!(!err.message.contains(sentinel));
+        assert!(!err.message.contains("github-token"));
+        assert!(setup.test_host.answered_secrets().is_empty());
+        setup.test_host.clear_pending_secret("github-token");
+
+        setup
+            .test_host
+            .set_pending_secret("GITHUB_TOKEN", "/vault/A");
+        // a too-short value is refused as invalid_args too, nothing stored or answered
+        let err = client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("GITHUB_TOKEN".into())),
+                    ("value", rmpv::Value::String("short".into())),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::InvalidArgs);
+        assert!(setup.test_host.answered_secrets().is_empty());
         let host_secrets = IpcHost::secrets(setup.host.as_ref()).unwrap();
+        assert!(host_secrets
+            .values_for(
+                &crate::pysandbox::secrets::CONSUMER,
+                Some("/vault/A"),
+                &["GITHUB_TOKEN".into()],
+            )
+            .unwrap()
+            .values
+            .0
+            .is_empty());
+        client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("GITHUB_TOKEN".into())),
+                    ("value", rmpv::Value::String(sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup.test_host.answered_secrets(), vec!["GITHUB_TOKEN"]);
         let granted = host_secrets
             .load_granted(crate::secret_consumers::AGENT)
             .unwrap();
         assert_eq!(
-            granted.get("github-token").map(String::as_str),
+            granted.get("GITHUB_TOKEN").map(String::as_str),
             Some(sentinel)
         );
-        // after the answer the name is refused again, as is any undeclared name
-        for name in ["github-token", "undeclared-token"] {
-            let err = client
-                .call(
-                    "secrets.put",
-                    map_args(vec![
-                        ("name", rmpv::Value::String(name.into())),
-                        ("value", rmpv::Value::String(sentinel.into())),
-                    ]),
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(raw["secrets:v2"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            doc["agent_projects"]["GITHUB_TOKEN"],
+            serde_json::json!(["/vault/A"])
+        );
+        let lookup = host_secrets
+            .values_for(
+                &crate::pysandbox::secrets::CONSUMER,
+                Some("/vault/B"),
+                &["GITHUB_TOKEN".into()],
+            )
+            .unwrap();
+        assert_eq!(lookup.refused, ["GITHUB_TOKEN"]);
+        assert!(lookup.values.0.is_empty());
+        assert_eq!(
+            host_secrets
+                .values_for(
+                    &crate::pysandbox::secrets::CONSUMER,
+                    Some("/vault/A"),
+                    &["GITHUB_TOKEN".into()],
                 )
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, ControlErrorCode::InvalidArgs);
-            assert_eq!(err.message, "unknown secret name");
-        }
+                .unwrap()
+                .values
+                .0
+                .get("GITHUB_TOKEN")
+                .map(String::as_str),
+            Some(sentinel)
+        );
+        // the resolved agent secret stays listed and replaceable without widening its project
+        assert_eq!(
+            to_json(client.call_empty("secrets.list").await.unwrap()),
+            serde_json::json!(["GITHUB_TOKEN"])
+        );
+        let second = "sentinel-second-Zq93-value";
+        client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("GITHUB_TOKEN".into())),
+                    ("value", rmpv::Value::String(second.into())),
+                ]),
+            )
+            .await
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(raw["secrets:v2"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            doc["agent_projects"]["GITHUB_TOKEN"],
+            serde_json::json!(["/vault/A"])
+        );
+        assert_eq!(
+            host_secrets
+                .values_for(
+                    &crate::pysandbox::secrets::CONSUMER,
+                    Some("/vault/B"),
+                    &["GITHUB_TOKEN".into()],
+                )
+                .unwrap()
+                .refused,
+            ["GITHUB_TOKEN"]
+        );
+        assert_eq!(
+            host_secrets
+                .values_for(
+                    &crate::pysandbox::secrets::CONSUMER,
+                    Some("/vault/A"),
+                    &["GITHUB_TOKEN".into()],
+                )
+                .unwrap()
+                .values
+                .0
+                .get("GITHUB_TOKEN")
+                .map(String::as_str),
+            Some(second)
+        );
+        // and deletable; an undeclared name stays unknown
+        client
+            .call(
+                "secrets.delete",
+                map_args(vec![("name", rmpv::Value::String("GITHUB_TOKEN".into()))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            to_json(client.call_empty("secrets.list").await.unwrap()),
+            serde_json::json!([])
+        );
+        let err = client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("undeclared-token".into())),
+                    ("value", rmpv::Value::String(sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::InvalidArgs);
+        assert_eq!(err.message, "unknown secret name");
         setup.shutdown().await;
     });
 }

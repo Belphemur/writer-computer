@@ -415,6 +415,12 @@ impl GatewayRuntime {
             .unwrap_or_default()
     }
 
+    /// The canonical project path of the open chat whose pending request asked for `name`.
+    fn pending_secret_project(&self, name: &str) -> Option<String> {
+        let engine = { self.inner.lock().engine.clone() };
+        engine.and_then(|e| e.lock().pending_secret_project(name))
+    }
+
     /// Answer the pending agent secret request `name` (the value is already in the host secret
     /// store): queue the agent-core call and run the actions outside the engine lock.
     fn answer_secret(&self, name: &str) -> bool {
@@ -735,6 +741,10 @@ impl Feature for Gateway {
         runtime(host)
             .map(|rt| rt.pending_secret_names())
             .unwrap_or_default()
+    }
+
+    fn pending_secret_project(&self, host: &dyn Host, name: &str) -> Option<String> {
+        runtime(host).and_then(|rt| rt.pending_secret_project(name))
     }
 
     fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {

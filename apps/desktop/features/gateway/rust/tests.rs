@@ -269,6 +269,77 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
 }
 
 #[test]
+fn a_secret_request_carries_its_chats_canonical_project() {
+    use super::core::test_support::pair_alice;
+    let mut h = Harness::configured();
+    let _ = pair_alice(&mut h, 1_000);
+    h.make_project("Projects/Alpha", "Alpha");
+    h.push(Harness::bound_message("!ctrl", ALICE, "/new Alpha"), 1_002);
+    let chat_id = h.agent.opened().last().unwrap().chat_id.clone();
+    h.notify(
+        &chat_id,
+        AgentNotification::SecretRequest {
+            request_id: "s1".into(),
+            names: vec!["GITHUB_TOKEN".into()],
+        },
+        1_003,
+    );
+    let expected = h
+        .root
+        .join("Projects/Alpha")
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        h.engine.pending_secret_project("GITHUB_TOKEN"),
+        Some(expected)
+    );
+    assert_eq!(h.engine.pending_secret_project("OTHER_TOKEN"), None);
+    // a vault-root chat resolves to the canonical vault root
+    h.push(Harness::bound_message("!ctrl", ALICE, "/new"), 1_004);
+    let root_chat = h.agent.opened().last().unwrap().chat_id.clone();
+    h.notify(
+        &root_chat,
+        AgentNotification::SecretRequest {
+            request_id: "s2".into(),
+            names: vec!["API_KEY".into()],
+        },
+        1_005,
+    );
+    assert_eq!(
+        h.engine.pending_secret_project("API_KEY"),
+        Some(h.root.to_string_lossy().into_owned())
+    );
+}
+
+#[test]
+fn an_invited_room_whose_joined_encryption_is_missing_never_pairs() {
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    let msg = MessageEvent {
+        room_id: "!unenc".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {code}"),
+    };
+    h.transport.set_join_messages("!unenc", vec![msg]);
+    // the stripped invite claims encryption, but the joined room reports NotEncrypted
+    h.transport.set_join_unencrypted("!unenc");
+    h.push(Harness::invite("!unenc", ALICE, true), T + 1);
+    assert!(h.transport.declined().contains(&"!unenc".to_string()));
+    assert!(h.transport.left().contains(&"!unenc".to_string()));
+    assert!(h.engine.config().allowlist.is_empty());
+    assert!(h.engine.pairing_live_room().is_none());
+    assert!(h.engine.state().control_room_of(ALICE).is_none());
+    assert!(!h.transport.sent().iter().any(|(_, body)| body == "Paired."));
+}
+
+#[test]
 fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     use super::core::agent::{AgentOpen, AgentPort, AgentSink};
     use super::core::config::GatewayConfig;
@@ -557,6 +628,66 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         std::thread::sleep(Duration::from_millis(50));
     }
     host_agent2.shutdown();
+
+    // archive and delete close the session (cancel + terminal close; the process exits) while an
+    // open chat's session survives
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 8);
+    engine.pump_local(8);
+    let chat2 = engine
+        .state()
+        .chats
+        .keys()
+        .find(|id| **id != chat_id)
+        .cloned()
+        .expect("second chat created");
+    let room2 = engine.state().active_room_of(&chat2).unwrap().to_string();
+    engine.handle_transport_event(FakeHarness::bound_message(&room2, ALICE, "second"), 9);
+    engine.pump_local(9);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let note = chat_store::load(&root, &chat2)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if note.contains("FAKE-CLAUDE-REPLY: second") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second chat never got its reply: {note}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(host_agent.has_session(&chat_id));
+    assert!(host_agent.has_session(&chat2));
+
+    engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/archive"), 10);
+    engine.pump_local(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while host_agent.has_session(&chat_id) {
+        assert!(
+            Instant::now() < deadline,
+            "archived chat's session was never closed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        host_agent.has_session(&chat2),
+        "an open chat's session survives another chat's archive"
+    );
+
+    let note2 = chat_store::find(&root, &chat2).unwrap().unwrap();
+    std::fs::remove_file(&note2).unwrap();
+    engine.reconcile_chats(11);
+    engine.pump_local(11);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while host_agent.has_session(&chat2) {
+        assert!(
+            Instant::now() < deadline,
+            "deleted chat's session was never closed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     host_agent.shutdown();
     let until = Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(

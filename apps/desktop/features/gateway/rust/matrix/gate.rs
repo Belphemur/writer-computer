@@ -14,6 +14,12 @@ pub fn require_encrypted(state: EncryptionState) -> bool {
     matches!(state, EncryptionState::Encrypted)
 }
 
+/// What the adapter's post-join check asks: a readable `latest_encryption_state` that
+/// [`require_encrypted`] accepts (a read error fails closed).
+pub fn joined_gate(state: Result<EncryptionState, matrix_sdk::Error>) -> bool {
+    state.is_ok_and(require_encrypted)
+}
+
 /// The algorithm in the invite's stripped `m.room.encryption` state event, when present.
 pub fn invite_encryption_algorithm(events: &[Raw<AnyStrippedStateEvent>]) -> Option<String> {
     for raw in events {
@@ -162,6 +168,10 @@ mod tests {
         assert!(require_encrypted(EncryptionState::Encrypted));
         assert!(!require_encrypted(EncryptionState::NotEncrypted));
         assert!(!require_encrypted(EncryptionState::Unknown));
+        assert!(joined_gate(Ok(EncryptionState::Encrypted)));
+        assert!(!joined_gate(Ok(EncryptionState::NotEncrypted)));
+        assert!(!joined_gate(Ok(EncryptionState::Unknown)));
+        assert!(!joined_gate(Err(matrix_sdk::Error::AuthenticationRequired)));
     }
 
     #[test]

@@ -534,6 +534,10 @@ impl IpcHost for ServeHost {
         crate::features::pending_secret_names(self)
     }
 
+    fn pending_secret_project(&self, name: &str) -> Option<String> {
+        crate::features::pending_secret_project(self, name)
+    }
+
     fn answer_agent_secret(&self, name: &str) -> bool {
         crate::features::answer_secret(self, name)
     }

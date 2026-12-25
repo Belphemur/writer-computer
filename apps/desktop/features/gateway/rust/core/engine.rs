@@ -105,6 +105,8 @@ struct PendingSecret {
     chat_id: String,
     request_id: String,
     names: Vec<String>,
+    /// The chat's canonical project path (the agent consumer's grant scope).
+    project: String,
 }
 
 /// What a delivery's result means for the engine state (the one action type for every send).
@@ -454,7 +456,8 @@ pub struct Engine {
     turn_text: HashMap<String, Vec<String>>,
     turn_error: HashMap<String, String>,
     pending_turns: HashMap<String, PendingTurn>,
-    opened: HashSet<String>,
+    /// Open chats by id to their canonical project path (the agent's grant scope).
+    opened: HashMap<String, String>,
     outbox: VecDeque<EngineAction>,
     pending_control_joins: HashSet<String>,
     pub counters: GatewayCounters,
@@ -510,7 +513,7 @@ impl Engine {
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
             pending_turns: HashMap::new(),
-            opened: HashSet::new(),
+            opened: HashMap::new(),
             outbox: VecDeque::new(),
             pending_control_joins: HashSet::new(),
             counters: GatewayCounters::default(),
@@ -720,6 +723,15 @@ impl Engine {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// The canonical project of the open chat whose pending request asked for `name`, when one
+    /// is waiting.
+    pub fn pending_secret_project(&self, name: &str) -> Option<String> {
+        self.pending_secrets
+            .values()
+            .find(|p| p.names.iter().any(|n| n == name))
+            .map(|p| p.project.clone())
     }
 
     /// Queue the answer of one pending secret row (`name`): true when a pending request asked
@@ -1746,7 +1758,7 @@ impl Engine {
     }
 
     fn ensure_agent_open(&mut self, chat_id: &str, meta: &ChatMeta) {
-        if self.opened.contains(chat_id) {
+        if self.opened.contains_key(chat_id) {
             return;
         }
         let notify = Arc::clone(&self.notify);
@@ -1763,7 +1775,10 @@ impl Engine {
             },
             sink,
         );
-        self.opened.insert(chat_id.to_string());
+        let project = crate::agent::project::resolve_cwd(&self.root, meta.project_path.as_deref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| self.root.to_string_lossy().into_owned());
+        self.opened.insert(chat_id.to_string(), project);
     }
 
     fn handle_chat_message(&mut self, chat_id: &str, m: &MessageEvent, now: u64) {
@@ -2570,12 +2585,18 @@ impl Engine {
                 }
             }
             AgentNotification::SecretRequest { request_id, names } => {
+                let project = self
+                    .opened
+                    .get(chat_id)
+                    .cloned()
+                    .unwrap_or_else(|| self.root.to_string_lossy().into_owned());
                 self.pending_secrets.insert(
                     request_id.clone(),
                     PendingSecret {
                         chat_id: chat_id.to_string(),
                         request_id,
                         names: names.clone(),
+                        project,
                     },
                 );
                 if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {

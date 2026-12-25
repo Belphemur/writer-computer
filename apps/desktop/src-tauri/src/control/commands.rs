@@ -164,6 +164,10 @@ impl IpcHost for ControlHost {
         self.inner.pending_secret_names()
     }
 
+    fn pending_secret_project(&self, name: &str) -> Option<String> {
+        self.inner.pending_secret_project(name)
+    }
+
     fn answer_agent_secret(&self, name: &str) -> bool {
         self.inner.answer_agent_secret(name)
     }
@@ -565,20 +569,50 @@ fn secret_store_error() -> IpcError {
     IpcError::new(ErrorCode::Internal, "the host secret store is unavailable")
 }
 
-/// The rule for `secrets.put`/`secrets.delete`: a name is either a host feature's declared
-/// secret (`features.<id>.<key>`) or an agent-asked secret name its chat is waiting for
-/// (`pending`). Returns `(declared, pending)`: which store paths apply.
-fn secret_name_kinds(host: &dyn IpcHost, name: &str) -> (bool, bool) {
-    let declared = host.declared_host_secrets().iter().any(|k| k == name);
-    let pending = host.pending_secret_names().iter().any(|k| k == name);
-    (declared, pending)
+/// Which store paths a secret name has: a host feature's declared secret
+/// (`features.<id>.<key>`), an agent-asked name its chat is waiting for, or a non-feature secret
+/// already granted to the agent consumer (still listed and manageable after its request resolved).
+struct SecretNameKinds {
+    declared: bool,
+    pending: bool,
+    granted: bool,
 }
 
-fn secret_refused(host: &dyn IpcHost, name: &str) -> Option<IpcError> {
-    if secret_name_kinds(host, name) == (false, false) {
-        Some(IpcError::invalid_args("unknown secret name"))
+fn secret_name_kinds(host: &dyn IpcHost, name: &str) -> Result<SecretNameKinds, IpcError> {
+    let declared = host.declared_host_secrets().iter().any(|k| k == name);
+    let pending = host.pending_secret_names().iter().any(|k| k == name);
+    if declared || pending {
+        return Ok(SecretNameKinds {
+            declared,
+            pending,
+            granted: false,
+        });
+    }
+    let Some(secrets) = host.secrets() else {
+        return Err(IpcError::invalid_args("unknown secret name"));
+    };
+    let granted = secrets
+        .agent_granted_keys()
+        .map_err(|_| secret_store_error())?
+        .iter()
+        .any(|k| k == name);
+    if !granted {
+        return Err(IpcError::invalid_args("unknown secret name"));
+    }
+    Ok(SecretNameKinds {
+        declared: false,
+        pending: false,
+        granted: true,
+    })
+}
+
+/// A refused secret write: the agent consumer's `EINVAL` rule is the caller's arguments; any
+/// other store failure stays a masked `internal` (never a value or path).
+fn secret_write_error(error: String) -> IpcError {
+    if error.starts_with("EINVAL") {
+        IpcError::invalid_args(error)
     } else {
-        None
+        IpcError::new(ErrorCode::Internal, "the secret could not be stored")
     }
 }
 
@@ -603,6 +637,11 @@ impl Rpc for SecretsListCmd {
                     .feature_keys_set(&declared)
                     .map_err(|_| secret_store_error())?;
                 keys.extend(pending);
+                keys.extend(
+                    secrets
+                        .agent_granted_keys()
+                        .map_err(|_| secret_store_error())?,
+                );
                 keys.sort();
                 keys.dedup();
                 Ok(keys)
@@ -646,25 +685,35 @@ impl Rpc for SecretsPutCmd {
         args: SecretsPutArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
-            if let Some(err) = secret_refused(&*ctx.host, &args.name) {
-                return Err(err);
-            }
-            let (declared, pending) = secret_name_kinds(&*ctx.host, &args.name);
             let host = ctx.host.clone();
             let name = args.name;
             let value = args.value;
             blocking(move || {
+                let kinds = secret_name_kinds(&*host, &name)?;
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                if declared {
+                if kinds.declared {
                     secrets.feature_set(&name, value.expose()).map_err(|_| {
                         IpcError::new(ErrorCode::Internal, "the secret could not be stored")
                     })?;
                 }
-                if pending {
-                    secrets.host_agent_set(&name, value.expose()).map_err(|_| {
-                        IpcError::new(ErrorCode::Internal, "the secret could not be stored")
+                if kinds.pending {
+                    let project = host.pending_secret_project(&name).ok_or_else(|| {
+                        IpcError::new(ErrorCode::Internal, "the request is no longer pending")
                     })?;
-                    host.answer_agent_secret(&name);
+                    secrets
+                        .host_agent_set(&name, value.expose(), Some(project.as_str()))
+                        .map_err(secret_write_error)?;
+                    if !host.answer_agent_secret(&name) {
+                        return Err(IpcError::new(
+                            ErrorCode::Internal,
+                            "the request is no longer pending",
+                        ));
+                    }
+                }
+                if kinds.granted {
+                    secrets
+                        .agent_granted_set(&name, value.expose())
+                        .map_err(secret_write_error)?;
                 }
                 Ok(EmptyReply {})
             })
@@ -697,20 +746,17 @@ impl Rpc for SecretsDeleteCmd {
         args: SecretsDeleteArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
-            if let Some(err) = secret_refused(&*ctx.host, &args.name) {
-                return Err(err);
-            }
-            let (declared, pending) = secret_name_kinds(&*ctx.host, &args.name);
             let host = ctx.host.clone();
             let name = args.name;
             blocking(move || {
+                let kinds = secret_name_kinds(&*host, &name)?;
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                if declared {
+                if kinds.declared {
                     secrets
                         .feature_delete(&name)
                         .map_err(|_| secret_store_error())?;
                 }
-                if pending {
+                if kinds.pending || kinds.granted {
                     secrets
                         .user_delete(&name)
                         .map_err(|_| secret_store_error())?;

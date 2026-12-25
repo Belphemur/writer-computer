@@ -26,6 +26,7 @@ struct FakeTransportState {
     left: Vec<String>,
     declined: Vec<String>,
     fail_joins: usize,
+    unencrypted_joins: HashSet<String>,
     created: Vec<(String, String)>,
     join_messages: HashMap<String, Vec<MessageEvent>>,
     next_room: u64,
@@ -175,6 +176,11 @@ impl FakeTransport {
         self.inner.lock().fail_joins = n;
     }
 
+    /// Make joining `room` fail closed as an unencrypted room (the adapter's post-join gate).
+    pub fn set_join_unencrypted(&self, room: &str) {
+        self.inner.lock().unencrypted_joins.insert(room.to_string());
+    }
+
     pub fn created(&self) -> Vec<(String, String)> {
         self.inner.lock().created.clone()
     }
@@ -306,6 +312,12 @@ impl GatewayTransport for FakeTransport {
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
         self.park_op(BlockedOp::JoinRoom);
         let mut g = self.inner.lock();
+        if g.unencrypted_joins.contains(room_id) {
+            return Err(TransportError::new(
+                TransportErrorKind::Refused,
+                "unencrypted room",
+            ));
+        }
         if g.fail_joins > 0 {
             g.fail_joins -= 1;
             return Err(TransportError::new(

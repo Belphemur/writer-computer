@@ -390,6 +390,13 @@ impl HostAgent {
         Ok(())
     }
 
+    /// Whether this host still holds a session for `chat_id` (removed when its process exits).
+    #[cfg(test)]
+    pub fn has_session(&self, chat_id: &str) -> bool {
+        let sessions = self.sessions.lock().clone();
+        sessions.is_some_and(|s| s.by_chat(chat_id).is_some())
+    }
+
     /// The live session's effort for a chat (tests of `/model` keeping the configured effort).
     #[cfg(test)]
     pub fn session_effort(&self, label: &str, chat_id: &str) -> Option<Option<Effort>> {
@@ -442,10 +449,12 @@ impl AgentPort for HostAgent {
     }
 
     fn close_chat(&self, chat_id: &str) {
-        // archived or deleted: stop the turn/process before dropping the note slot and maps
+        // archived or deleted: stop the turn, close the session (terminal, process shut down)
+        // before dropping the note slot and maps
         if let Some(sessions) = self.sessions.lock().clone() {
             let label = self.label(chat_id);
             let _ = sessions.cancel(&label, chat_id);
+            let _ = sessions.close(&label, chat_id);
         }
         if let Some(writer) = self.existing_writer() {
             writer.close(chat_id);

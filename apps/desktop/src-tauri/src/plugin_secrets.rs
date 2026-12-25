@@ -893,6 +893,7 @@ impl PluginSecrets {
                 st.agent_projects
                     .insert(id.to_string(), vec![p.to_string()]);
             }
+            Ok(())
         })
     }
 
@@ -1194,14 +1195,42 @@ impl PluginSecrets {
     }
 
     /// A host agent's asked secret (`id` is the agent's requested name, never a feature key):
-    /// stored and granted to the agent consumer in one write. The host has no native dialog;
-    /// the control call is the user's explicit action (the desktop answered its card).
-    pub fn host_agent_set(&self, id: &str, value: &str) -> Result<(), String> {
+    /// stored and granted to the agent consumer for `project` in one write, through the desktop
+    /// path's consumer validation and project scoping. The host has no native dialog; the control
+    /// call is the user's explicit action (the desktop answered its card).
+    pub fn host_agent_set(
+        &self,
+        id: &str,
+        value: &str,
+        project: Option<&str>,
+    ) -> Result<(), String> {
+        self.user_save_granted(id, value, &crate::pysandbox::secrets::CONSUMER, project)
+    }
+
+    /// Non-feature secrets granted to the agent consumer (the names a resolved agent request left
+    /// behind, still listed and manageable through the host control channel).
+    pub fn agent_granted_keys(&self) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
+            .keys()
+            .filter(|id| plugin_visible(id) && st.granted(id, secret_consumers::AGENT))
+            .cloned()
+            .collect())
+    }
+
+    /// Replaces an existing agent-granted secret, validating it with the agent consumer and
+    /// keeping its grants and project scope (never widening it).
+    pub fn agent_granted_set(&self, id: &str, value: &str) -> Result<(), String> {
         check_plugin_id(id)?;
+        (crate::pysandbox::secrets::CONSUMER.check)(id, value)?;
         self.put_with(id, value, Who::User, |st| {
-            st.access
-                .insert(id.to_string(), vec![secret_consumers::AGENT.to_string()]);
-            st.agent_projects.remove(id);
+            if st.granted(id, secret_consumers::AGENT) {
+                Ok(())
+            } else {
+                Err("EACCES: this secret is not granted to the agent".into())
+            }
         })
     }
 
@@ -1217,17 +1246,17 @@ impl PluginSecrets {
     }
 
     fn put(&self, id: &str, value: &str, who: Who) -> Result<(), String> {
-        self.put_with(id, value, who, |_| {})
+        self.put_with(id, value, who, |_| Ok(()))
     }
 
     /// The one write of a value. `also` edits the next state before it is committed (a grant that
-    /// goes in the same write as the value).
+    /// goes in the same write as the value) and can refuse the write.
     fn put_with(
         &self,
         id: &str,
         value: &str,
         who: Who,
-        also: impl FnOnce(&mut State),
+        also: impl FnOnce(&mut State) -> Result<(), String>,
     ) -> Result<(), String> {
         check_id(id)?;
         if value.len() > MAX_SECRET_BYTES {
@@ -1250,7 +1279,7 @@ impl PluginSecrets {
             next.access.insert(id.to_string(), Vec::new());
         }
         next.secrets.insert(id.to_string(), value.to_string());
-        also(&mut next);
+        also(&mut next)?;
         self.commit(&mut g, next)
     }
 
@@ -1842,6 +1871,71 @@ mod tests {
             ["JIRA_TOKEN"],
             "a refused save stores nothing"
         );
+    }
+
+    #[test]
+    fn host_agent_save_scopes_the_project_validates_and_stays_manageable() {
+        let (s, f) = secrets();
+        // the host path applies the agent consumer's rule (env-shaped name, min length)
+        assert!(s
+            .host_agent_set("github-token", SENTINEL, Some("/v/P"))
+            .is_err());
+        assert!(s
+            .host_agent_set("NEW_TOKEN", "short", Some("/v/P"))
+            .is_err());
+        assert!(
+            s.list_ids().unwrap().is_empty(),
+            "a refused save stores nothing"
+        );
+        assert!(f.get(DOC_ACCOUNT).unwrap().is_none());
+
+        s.host_agent_set("JIRA_TOKEN", SENTINEL, Some("/v/P"))
+            .unwrap();
+        assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
+        assert_eq!(
+            doc(&f)["agent_projects"]["JIRA_TOKEN"],
+            serde_json::json!(["/v/P"])
+        );
+        let names = ["JIRA_TOKEN".to_string()];
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/P"), &names)
+                .unwrap()
+                .values
+                .0
+                .get("JIRA_TOKEN")
+                .map(String::as_str),
+            Some(SENTINEL)
+        );
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/Q"), &names).unwrap().refused,
+            ["JIRA_TOKEN"]
+        );
+        // resolved agent secrets stay listed and manageable without widening the scope
+        assert_eq!(s.agent_granted_keys().unwrap(), ["JIRA_TOKEN"]);
+        assert!(s.agent_granted_set("JIRA_TOKEN", "short").is_err());
+        assert!(s.agent_granted_set("OTHER_TOKEN", SENTINEL).is_err());
+        let value = "sentinel-second-VALUE";
+        s.agent_granted_set("JIRA_TOKEN", value).unwrap();
+        assert_eq!(
+            doc(&f)["agent_projects"]["JIRA_TOKEN"],
+            serde_json::json!(["/v/P"])
+        );
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/P"), &names)
+                .unwrap()
+                .values
+                .0
+                .get("JIRA_TOKEN")
+                .map(String::as_str),
+            Some(value)
+        );
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/Q"), &names).unwrap().refused,
+            ["JIRA_TOKEN"]
+        );
+        s.user_delete("JIRA_TOKEN").unwrap();
+        assert!(s.agent_granted_keys().unwrap().is_empty());
+        assert!(f.get(DOC_ACCOUNT).unwrap().is_none());
     }
 
     /// Writer's own saved shell rules: per project, in the document (never a file), deduplicated,

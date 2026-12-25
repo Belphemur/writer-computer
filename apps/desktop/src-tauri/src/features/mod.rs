@@ -451,6 +451,12 @@ pub trait Feature: Send + Sync {
         Vec::new()
     }
 
+    /// The canonical project path of the open chat whose pending request asked for `name`, when
+    /// one is waiting (the agent consumer's grant scope; names only, never values).
+    fn pending_secret_project(&self, _host: &dyn Host, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Store a host-agent secret value and answer the pending request of that name through the
     /// agent core's normal secret path. False when no live chat of this feature asked for it.
     fn answer_secret(&self, _host: &dyn Host, _name: &str) -> bool {
@@ -1377,6 +1383,21 @@ pub fn pending_secret_names(host: &dyn Host) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The canonical project path of the live chat whose pending host-agent secret request asked for
+/// `name`, when one is waiting.
+pub fn pending_secret_project(host: &dyn Host, name: &str) -> Option<String> {
+    for f in registry() {
+        let id = f.manifest().map(|m| m.id).unwrap_or_default();
+        if !is_live_host(host, &id) {
+            continue;
+        }
+        if let Some(project) = f.pending_secret_project(host, name) {
+            return Some(project);
+        }
+    }
+    None
 }
 
 /// Answer the pending host-agent secret request `name` through the owning live feature.
