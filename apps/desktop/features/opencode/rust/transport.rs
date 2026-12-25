@@ -177,6 +177,7 @@ struct GateStep {
     /// The mode, the chat's rules or a read-only command already allow it (the usual rules): kept
     /// for a request the gate leaves to the user.
     covered: bool,
+    gateway: bool,
 }
 
 /// What the gate found wrong.
@@ -2066,9 +2067,10 @@ impl TInner {
             // A gateway policy asks or refuses every shell call itself: a request whose command
             // the app has not seen still goes through the gate (approvals off: refused with no
             // process or card; on: carded).
+            let gateway = gate.is_gateway();
             let typed = match shell_call {
                 ShellCall::Typed(typed) => Some(typed),
-                ShellCall::Unseen if gate.is_gateway() => Some(String::new()),
+                ShellCall::Unseen if gateway => Some(String::new()),
                 _ => None,
             };
             if let Some(typed) = typed {
@@ -2079,6 +2081,7 @@ impl TInner {
                     typed,
                     resources,
                     covered,
+                    gateway,
                 }));
             }
         }
@@ -2107,15 +2110,14 @@ impl TInner {
                     typed,
                     resources,
                     covered,
+                    gateway,
                 } = *g;
-                let gateway = gate.is_gateway();
-                let asked =
-                    tokio::task::spawn_blocking(move || gate.answer_ask(&typed, &resources))
-                        .await
-                        // a gate that died is a refusal, never a pass
-                        .unwrap_or_else(|_| {
-                            Asked::Reject("Writer could not check this command".into())
-                        });
+                let asked = tokio::task::spawn_blocking(move || {
+                    gate.answer_ask_with_gateway(&typed, &resources, gateway)
+                })
+                .await
+                // a gate that died is a refusal, never a pass
+                .unwrap_or_else(|_| Asked::Reject("Writer could not check this command".into()));
                 match asked {
                     Asked::Reject(message) => Some(Reply::Reject { id, message }),
                     Asked::Once => Some(Reply::Once(id)),

@@ -2886,3 +2886,20 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_answered() {
     );
     crate::features::lifecycle::exit_until(&host, until);
 }
+
+/// S17: a host without the agent schema reads a one-line `agent.disallowed-tools` as a string;
+/// the gateway's settings adapter still exposes it as a one-entry list.
+#[test]
+fn a_single_line_agent_tool_setting_on_a_host_parses_as_a_list_entry() {
+    use crate::config::ConfigValue;
+    let settings = super::host_agent::agent_settings_from(|key| match key {
+        "agent.disallowed-tools" => Some(ConfigValue::String("Bash(rm *)".into())),
+        "agent.allowed-tools" => Some(ConfigValue::String("Bash(writer search *)".into())),
+        _ => None,
+    });
+    assert_eq!(settings.disallowed_tools, vec!["Bash(rm *)".to_string()]);
+    assert_eq!(
+        settings.allowed_tools,
+        vec!["Bash(writer search *)".to_string()]
+    );
+}

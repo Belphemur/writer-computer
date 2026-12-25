@@ -282,24 +282,38 @@ export function ServerSetupDialog({
       setClaudeLogin((s) => (s && s.running ? { ...s, id: loginId } : s));
       const buffered = loginBufferRef.current;
       loginBufferRef.current = [];
+      // apply the buffered output first, then the finish (issue #121 S14): a login that failed
+      // before its id resolved still shows what it printed
+      for (const event of buffered) {
+        if (event.kind === "output" && event.payload.loginId === loginId) {
+          applyLoginOutput(event.payload);
+        }
+      }
       const finished = buffered.find(
         (e): e is Extract<BufferedLoginEvent, { kind: "finished" }> =>
           e.kind === "finished" && e.payload.loginId === loginId,
       );
       if (finished) {
         applyLoginFinished(finished.payload, host.id);
-        return;
-      }
-      for (const event of buffered) {
-        if (event.kind === "output" && event.payload.loginId === loginId) {
-          applyLoginOutput(event.payload);
-        }
       }
     } catch (e) {
       logger.warn("server", "starting the Claude login failed");
+      const buffered = loginBufferRef.current;
       loginBufferRef.current = [];
+      const output = buffered
+        .filter((event) => event.kind === "output")
+        .map((event) => (event as Extract<BufferedLoginEvent, { kind: "output" }>).payload.text)
+        .join("");
       claudeRef.current = { id: null, running: false };
-      setClaudeLogin(null);
+      setClaudeLogin((s) =>
+        s
+          ? {
+              ...s,
+              running: false,
+              output: output.length > 64 * 1024 ? output.slice(output.length - 64 * 1024) : output,
+            }
+          : s,
+      );
       setLoginError(message(e));
     }
   };

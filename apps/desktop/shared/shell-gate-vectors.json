@@ -4368,6 +4368,41 @@
         "kind": "deny",
         "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
       }
+    },
+    {
+      "name": "host: PATH= writer is not a plain writer call",
+      "input": "PATH=/tmp writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: env PATH= writer is not a plain writer call",
+      "input": "env PATH=/data/vault/evil writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: env -i writer is not a plain writer call",
+      "input": "env -i writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: LD_PRELOAD writer is not a plain writer call",
+      "input": "LD_PRELOAD=./x.so writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: writer delete is a writing command",
+      "input": "writer delete path=Home.md permanent",
+      "expect": {
+        "kind": "ask"
+      }
     }
   ]
 }

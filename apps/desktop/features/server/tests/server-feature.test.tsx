@@ -490,7 +490,7 @@ describe("server feature", () => {
     act(() => resolveStart("login-1"));
     await flush();
     expect(container.textContent).toContain("buffered failure");
-    expect(container.textContent).not.toContain("SHOULD-NOT-APPLY");
+    expect(container.textContent).toContain("SHOULD-NOT-APPLY");
     expect(container.querySelector("[data-test=server-login-stream]")).not.toBeNull();
   });
 
@@ -553,6 +553,32 @@ describe("server feature", () => {
     );
     await flush();
     expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
+  });
+
+  it("applies buffered output when the login fails before its id resolves", async () => {
+    let rejectStart: (e: Error) => void = () => {};
+    ipc.loginStart.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStart = reject;
+        }),
+    );
+    setLoginsMocks();
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-login-forward-claude]")!
+        .click(),
+    );
+    await flush();
+    act(() => emitLoginOutput({ loginId: "login-1", stream: "stdout", text: "BEFORE-FAIL\n" }));
+    await flush();
+    act(() => rejectStart(new Error("could not start")));
+    await flush();
+    expect(container.textContent).toContain("BEFORE-FAIL");
+    expect(container.textContent).toContain("could not start");
   });
 
   it("closing the dialog stops a pending Claude login without waiting", async () => {

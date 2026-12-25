@@ -182,15 +182,22 @@ pub fn locate_program_with_dirs(
             }
         }
     }
-    // Test builds never search the developer's real install dirs (B19): a test that needs a
-    // program puts a fake in its temp identity/home dir.
+    // Test builds never search the developer's real install dirs (B19/S7): only the caller's
+    // extra dirs (a host identity's bin_dir) and temp-dir paths are searched, so a test can
+    // never start the real claude/opencode found on the machine.
     #[cfg(test)]
     {
-        let real_home = plugin_env::home_dir();
+        let temp = std::env::temp_dir();
+        let home_temp = home.is_some_and(|h| h.starts_with(&temp));
         dirs.retain(|d| {
-            d != Path::new("/usr/local/bin")
-                && d != Path::new("/opt/homebrew/bin")
-                && real_home.as_deref().is_none_or(|h| !d.starts_with(h))
+            if d == Path::new("/usr/local/bin") || d == Path::new("/opt/homebrew/bin") {
+                return false;
+            }
+            extra_dirs.contains(d)
+                || d.starts_with(&temp)
+                || (home_temp && home.is_some_and(|h| d.starts_with(h)))
+                // a path that does not exist cannot start a program and stays listed
+                || !d.exists()
         });
     }
     let hit = plugin_env::which_in(program.name, &dirs).ok().flatten();

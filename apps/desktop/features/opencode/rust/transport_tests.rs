@@ -52,7 +52,7 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         user_skills: None,
         denied_skills: Vec::new(),
         shell_gate: None,
-        origin: crate::agent::session::SessionOrigin::Desktop,
+        origin: Default::default(),
         settings: settings(mode),
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),

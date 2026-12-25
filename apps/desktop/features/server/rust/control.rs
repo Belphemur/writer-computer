@@ -108,6 +108,26 @@ async fn until_deadline<T, E>(
     }
 }
 
+/// Resolve `address` inside the call's one deadline (issue #121 S12): a stuck resolver never
+/// outlives the control budget.
+async fn resolve_addrs_within(
+    address: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<SocketAddr>, ControlError> {
+    let text = address.to_string();
+    until_deadline(
+        deadline,
+        async move {
+            tokio::task::spawn_blocking(move || parse_addrs(&text))
+                .await
+                .map_err(|_| ControlError::unavailable("the host address could not be resolved"))?
+                .map_err(ControlError::invalid_args)
+        },
+        crate::control::client::timed_out(),
+    )
+    .await
+}
+
 /// Connect to an address from `addrs` with the pinned TLS connection and Hello (issue #121
 /// S6): a real answer from the host (unauthorized token, bad request, unsupported version) stops
 /// at once; a certificate mismatch may be another local service, so it is preferred over later
@@ -225,13 +245,14 @@ where
     T: DeserializeOwned,
     A: Serialize,
 {
-    let addrs = parse_addrs(address).map_err(ControlError::invalid_args)?;
+    let address = address.to_string();
     let rt = runtime().map_err(ControlError::unavailable)?;
     rt.block_on(async move {
         let deadline = deadline_in(timeout);
         until_deadline(
             deadline,
             async {
+                let addrs = resolve_addrs_within(&address, deadline).await?;
                 let hello = Hello {
                     v: crate::control::PROTOCOL_VERSION,
                     device_id: device_id.to_string(),
@@ -303,13 +324,16 @@ pub fn pair(
     code: &str,
     timeout: Duration,
 ) -> Result<Paired, String> {
-    let addrs = parse_addrs(address)?;
+    let address = address.to_string();
     let rt = runtime()?;
     rt.block_on(async move {
         let deadline = deadline_in(timeout);
         until_deadline(
             deadline,
             async {
+                let addrs = resolve_addrs_within(&address, deadline)
+                    .await
+                    .map_err(error_text)?;
                 let hello = Hello {
                     v: crate::control::PROTOCOL_VERSION,
                     device_id: device_id.to_string(),

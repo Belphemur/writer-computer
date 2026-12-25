@@ -836,15 +836,20 @@ impl StdioTransport {
                 Self::read_only_caller(&st, &call),
             )
         };
-        let force_ask = gate.as_ref().is_some_and(|g| g.forces_ask());
         let command = call.tool_input.get("command").and_then(Value::as_str);
         let answer = match (gate, command) {
             (Some(gate), Some(command)) if call.callback_id == SHELL_GATE_CALLBACK => {
-                let mut decision = gate.decide(command);
+                let decided = gate.decide_policy(command);
+                let mut decision = decided.decision;
                 if read_only {
                     decision = super::read_only_role::confine(decision, command, &self.root);
                 }
-                encode_hook_answer_with(&call.request_id, &decision, &call.tool_input, force_ask)
+                encode_hook_answer_with(
+                    &call.request_id,
+                    &decision,
+                    &call.tool_input,
+                    decided.force_ask,
+                )
             }
             // a hook call with no command to run: nothing to decide
             (Some(_), None) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(

@@ -640,8 +640,30 @@ impl ShellGate {
     ///   decides as it would alone: read-only runs (the run is the app's own card), anything else
     ///   is the card, over the rewritten line, unless a saved rule covers that line.
     pub fn answer_ask(&self, typed: &str, resources: &[String]) -> Asked {
-        let gateway = self.is_gateway();
-        match self.decide(typed) {
+        let d = self.decide_policy(typed);
+        self.answer_with(d.decision, d.gateway, typed, resources)
+    }
+
+    /// [`Self::answer_ask`] where the caller already read the gateway flag from the same policy
+    /// snapshot it used to pick the step (OpenCode's permission step), still one decision read.
+    pub fn answer_ask_with_gateway(
+        &self,
+        typed: &str,
+        resources: &[String],
+        gateway: bool,
+    ) -> Asked {
+        let decision = self.decide(typed);
+        self.answer_with(decision, gateway, typed, resources)
+    }
+
+    fn answer_with(
+        &self,
+        decision: Decision,
+        gateway: bool,
+        typed: &str,
+        resources: &[String],
+    ) -> Asked {
+        match decision {
             Decision::Deny { reason, .. } => Asked::Reject(reason),
             // the gateway policy puts every shell call on a card when approvals are on: a mode
             // or a saved rule never answers it
@@ -740,8 +762,26 @@ impl ShellGate {
         )
     }
 
-    pub fn decide(&self, command: &str) -> Decision {
+    /// The decision and the policy flags from ONE GateData read (issue #121 S9): the Claude hook
+    /// needs both together so a live approvals toggle can never split them.
+    pub fn decide_policy(&self, command: &str) -> ShellDecision {
         let data = self.source.data(&self.root);
+        let force_ask = matches!(
+            data.policy,
+            ShellPolicy::Gateway {
+                command_approvals: true
+            }
+        );
+        let gateway = matches!(data.policy, ShellPolicy::Gateway { .. });
+        let decision = self.decide_with_data(data, command);
+        ShellDecision {
+            decision,
+            force_ask,
+            gateway,
+        }
+    }
+
+    fn decide_with_data(&self, data: GateData, command: &str) -> Decision {
         let read = |p: &Path| {
             let meta = std::fs::metadata(p).ok()?;
             // a regular file only: opening a FIFO would wait for a writer
@@ -765,6 +805,18 @@ impl ShellGate {
         };
         decide(command, &ctx)
     }
+
+    pub fn decide(&self, command: &str) -> Decision {
+        self.decide_policy(command).decision
+    }
+}
+
+/// A shell decision together with the origin policy flags it was taken under (S9).
+#[derive(Debug, Clone)]
+pub struct ShellDecision {
+    pub decision: Decision,
+    pub force_ask: bool,
+    pub gateway: bool,
 }
 
 /// The verbatim text of each command of `line` as a backend lists it in a permission ask: from
@@ -3796,5 +3848,40 @@ mod tests {
         // a rewrite whose resulting line writes vault config is denied, not offered as a card
         let prompt = "python3 -c 'print(1)' > .ob\"\"sidian/app.json";
         assert!(matches!(gate.decide(prompt), Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn a_decision_reads_its_policy_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting {
+            source: PolicySource,
+            reads: std::sync::Arc<AtomicUsize>,
+        }
+        impl GateSource for Counting {
+            fn data(&self, root: &Path) -> GateData {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.source.data(root)
+            }
+        }
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let gate = ShellGate::new(
+            std::sync::Arc::new(Counting {
+                source: PolicySource {
+                    approvals: false,
+                    host: false,
+                },
+                reads: std::sync::Arc::clone(&reads),
+            }),
+            PathBuf::from("/v"),
+            PathBuf::from("/v"),
+            false,
+            Vec::new(),
+        );
+        let decided = gate.decide_policy("ls");
+        assert!(!decided.force_ask);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        reads.store(0, Ordering::SeqCst);
+        let _ = gate.answer_ask("ls", &[]);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }

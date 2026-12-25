@@ -607,8 +607,20 @@ fn host_string(host: &dyn Host, key: &str) -> Option<String> {
 }
 
 fn host_list(host: &dyn Host, key: &str) -> Vec<String> {
-    match host_setting(host, key) {
+    list_value(host_setting(host, key))
+}
+
+/// A list-typed setting as the host reads it: a real list, or (because `agent.*` is not in the
+/// host schema) a one-line setting parsed as a string (issue #121 S17).
+fn list_value(value: Option<crate::config::ConfigValue>) -> Vec<String> {
+    match value {
         Some(crate::config::ConfigValue::List(list)) => list,
+        Some(crate::config::ConfigValue::String(s)) => s
+            .lines()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -626,10 +638,7 @@ pub fn agent_settings_from(
 ) -> AgentSettings {
     let setting = |key: &str| get(key).or_else(|| crate::config::schema_default(key));
     let string = |key: &str| setting(key).and_then(|v| v.as_str().map(str::to_string));
-    let list = |key: &str| match setting(key) {
-        Some(crate::config::ConfigValue::List(list)) => list,
-        _ => Vec::new(),
-    };
+    let list = |key: &str| list_value(setting(key));
     let boolean = |key: &str| setting(key).and_then(|v| v.as_bool()).unwrap_or(false);
     let effort = string("agent.effort").and_then(|s| match s.trim() {
         "low" => Some(Effort::Low),

@@ -551,22 +551,45 @@ fn pair_and_store<R: Runtime>(
         &code,
         HOST_INFO,
     )?;
+    let revoke_orphan = |address: &str, pin: &str, paired: &control::Paired| {
+        // S10: a refused record must not leave an orphan device on the host
+        if let Ok((_, device_name)) = device_identity(app) {
+            let args = serde_json::json!({ "deviceId": paired.host_device_id });
+            let _ = control::call::<serde_json::Value, _>(
+                address,
+                pin,
+                &paired.token,
+                &paired.host_device_id,
+                &device_name,
+                control::SHORT,
+                "devices.revoke",
+                Some(&args),
+            );
+        }
+    };
     if paired.host_id != expected_host_id {
+        revoke_orphan(&address, &pin, &paired);
         return Err("the host identity did not match the pairing output".into());
     }
     // The host already stored the device and consumed the code: store the record and the token
     // now, before anything that can fail (A6). `host.info` below is best effort only.
-    let saved = store_paired(
+    let saved = match store_paired(
         app,
         &paired,
         name,
-        address,
-        pin,
+        address.clone(),
+        pin.clone(),
         context,
         container,
         data_volume,
         vault_volume,
-    )?;
+    ) {
+        Ok(saved) => saved,
+        Err(e) => {
+            revoke_orphan(&address, &pin, &paired);
+            return Err(e);
+        }
+    };
     if let Ok((host, token, pin, device_id, device_name)) = stored_connection(app, &saved.id) {
         if let Ok(info) = control::call::<HostInfo, ()>(
             &host.address,

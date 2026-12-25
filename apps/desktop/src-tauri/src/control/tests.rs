@@ -1,6 +1,8 @@
 //! Identity, TLS pinning and `src/control/` boundary tests (protocol and pairing tests live
 //! beside their modules).
 
+const OPENCODE_MIN: &str = crate::features::opencode::opencode_api::MIN_VERSION;
+
 use super::*;
 use crate::control::protocol::{ControlError, ControlFrame, Ping, Pong};
 use crate::control::tls;
@@ -1011,7 +1013,7 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(agents[1]["backend"], "opencode");
         // the OpenCode version rule reaches host.info even though its feature is not started on
         // this host: the minimum is always reported (supported/issue only once a version is found)
-        assert_eq!(agents[1]["minVersion"], "2.6.4");
+        assert_eq!(agents[1]["minVersion"], OPENCODE_MIN);
         for a in agents {
             if a["installed"].as_bool() == Some(true) {
                 assert!(a["version"].is_string(), "{a}");
@@ -1645,7 +1647,7 @@ fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
         let opencode = identity.bin_dir.join("opencode");
         std::fs::write(
             &opencode,
-            "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then sleep 11; cat >/dev/null; exit 0; fi\necho '2.6.4'\n",
+            format!("#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then sleep 11; cat >/dev/null; exit 0; fi\necho '{}'\n", OPENCODE_MIN),
         )
         .unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1833,10 +1835,10 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
             (
                 "1.0.0",
                 false,
-                Some("Not supported: update to 2.6.4 or newer"),
+                Some(format!("Not supported: update to {OPENCODE_MIN} or newer")),
             ),
-            ("3.0.0", false, Some("Not supported yet")),
-            ("2.6.4", true, None),
+            ("3.0.0", false, Some("Not supported yet".to_string())),
+            (OPENCODE_MIN, true, None),
         ] {
             std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
             std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1857,7 +1859,7 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
                 .find(|a| a["backend"] == "opencode")
                 .expect("the opencode row");
             assert_eq!(row["version"], version);
-            assert_eq!(row["minVersion"], "2.6.4");
+            assert_eq!(row["minVersion"], OPENCODE_MIN);
             assert_eq!(row["supported"], supported);
             match issue {
                 Some(text) => assert_eq!(row["versionIssue"], text),
@@ -3172,7 +3174,7 @@ fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
         .unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opencode = identity.bin_dir.join("opencode");
-        std::fs::write(&opencode, "#!/bin/sh\necho '2.6.4'\n").unwrap();
+        std::fs::write(&opencode, format!("#!/bin/sh\necho '{OPENCODE_MIN}'\n")).unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
         let reply = dispatch_endpoint(
             commands::find("host.info").unwrap(),
@@ -3190,7 +3192,7 @@ fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
         assert_eq!(claude["version"], "2.1.325");
         let opencode = agents.iter().find(|a| a["backend"] == "opencode").unwrap();
         assert_eq!(opencode["installed"], true);
-        assert_eq!(opencode["version"], "2.6.4");
+        assert_eq!(opencode["version"], OPENCODE_MIN);
         setup.shutdown().await;
     });
 }
@@ -3308,8 +3310,9 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         std::fs::write(
             &opencode,
             format!(
-                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  cat >/dev/null\n  if [ -e '{}' ]; then exit 1; fi\n  exit 0\nfi\nif [ \"$1\" = \"upgrade\" ]; then\n  cp \"$0\" \"$0.new\" && printf '\\n# upgraded\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.6.4'\n",
-                flag.display()
+                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  cat >/dev/null\n  if [ -e '{}' ]; then exit 1; fi\n  exit 0\nfi\nif [ \"$1\" = \"upgrade\" ]; then\n  cp \"$0\" \"$0.new\" && printf '\\n# upgraded\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '{}'\n",
+                flag.display(),
+                OPENCODE_MIN
             ),
         )
         .unwrap();
@@ -3372,7 +3375,7 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(reply)["version"], "2.6.4");
+        assert_eq!(to_json(reply)["version"], OPENCODE_MIN);
         assert!(status().await);
         setup.shutdown().await;
     });

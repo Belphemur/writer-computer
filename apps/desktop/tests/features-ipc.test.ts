@@ -1,11 +1,21 @@
 // featureInvoke and featureEvents: the route, the manifest guard and THE event naming rule.
 // @vitest-environment jsdom
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+
+const windowListen = vi.hoisted(() =>
+  vi.fn(async (_event: string, _cb: (e: { payload: unknown }) => void) => () => {}),
+);
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({ listen: windowListen }),
+}));
 import { featureEventName, featureEvents } from "../src/lib/features/events";
 import { featureInvoke } from "../src/lib/features/ipc";
 
-afterEach(() => clearMocks());
+afterEach(() => {
+  clearMocks();
+  windowListen.mockClear();
+});
 
 interface Cmds {
   hello_greet: { args: { name: string }; result: string };
@@ -66,13 +76,17 @@ describe("event names are <id>:<name> with no dots", () => {
     }
   });
 
-  it("listens on the namespaced name", async () => {
-    const registered: string[] = [];
-    mockIPC((cmd, args) => {
-      if (cmd === "plugin:event|listen") registered.push((args as { event: string }).event);
-      return 1;
-    });
-    await featureEvents<{ pinged: number }>("fixture-hello").listen("pinged", () => {});
-    expect(registered).toEqual(["fixture-hello:pinged"]);
+  it("listens on this window for the namespaced name", async () => {
+    windowListen.mockClear();
+    const seen: number[] = [];
+    const off = await featureEvents<{ pinged: number }>("fixture-hello").listen("pinged", (p) =>
+      seen.push(p),
+    );
+    expect(windowListen).toHaveBeenCalledTimes(1);
+    expect(windowListen.mock.calls[0]![0]).toBe("fixture-hello:pinged");
+    // the window listener callback delivers the event payload to the feature handler
+    windowListen.mock.calls[0]![1]({ payload: 7 });
+    expect(seen).toEqual([7]);
+    off();
   });
 });

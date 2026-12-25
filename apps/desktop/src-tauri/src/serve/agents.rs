@@ -595,6 +595,8 @@ fn clear_opencode_imported(secrets: &PluginSecrets) {
 
 #[cfg(test)]
 mod tests {
+    const OPENCODE_MIN: &str =
+        include_str!("../../../features/opencode/contract/VERSION").trim_ascii();
     use super::*;
     use crate::spawn_identity::tests_support::{
         host_identity_dirs, host_test_tempdir, identity_for_current_user, skip_unless_host_ids,
@@ -667,7 +669,7 @@ mod tests {
     #[test]
     fn statuses_copy_the_backends_version_policy_answer() {
         for (version, issue) in [
-            ("1.0.0", "Not supported: update to 2.6.4 or newer"),
+            ("1.0.0", "Not supported: __MIN__ or newer"),
             ("99.0.0", "Not supported yet"),
         ] {
             let tmp = host_test_tempdir();
@@ -677,7 +679,7 @@ mod tests {
             std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
             let policy = VersionPolicy {
                 supported: Some(false),
-                min_version: Some("2.6.4".into()),
+                min_version: Some(OPENCODE_MIN.into()),
                 version_issue: Some(issue.into()),
             };
             let answer = policy.clone();
@@ -737,9 +739,10 @@ mod tests {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"args=$* uid=$(id -u)\" > '{}'\n  cat >> '{}'\n  exit 0\nfi\necho '2.6.4'\n",
+                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"args=$* uid=$(id -u)\" > '{}'\n  cat >> '{}'\n  exit 0\nfi\necho '{}'\n",
                 log.display(),
-                log.display()
+                log.display(),
+                OPENCODE_MIN
             ),
         )
         .unwrap();
@@ -764,7 +767,7 @@ mod tests {
     fn fresh_install_lands_in_the_host_bin_dir_from_the_vendor_home_target() {
         for (backend, vendor, home_dir, version) in [
             ("claude", "claude", ".local/bin", "2.1.325"),
-            ("opencode", "opencode", ".opencode/bin", "2.6.4"),
+            ("opencode", "opencode", ".opencode/bin", OPENCODE_MIN),
         ] {
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
@@ -862,7 +865,7 @@ SCRIPT
         let tmp = host_test_tempdir();
         let id = current_identity_in(tmp.path());
         let opencode = id.bin_dir.join("opencode");
-        std::fs::write(&opencode, "#!/bin/sh\necho '2.6.4'\n").unwrap();
+        std::fs::write(&opencode, format!("#!/bin/sh\necho '{OPENCODE_MIN}'\n")).unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
         let flaky = crate::plugin_secrets::Flaky::default();
         let store = PluginSecrets::new(Box::new(flaky.clone()));
@@ -941,7 +944,14 @@ SCRIPT
                 "2.1.326 (Claude Code)",
                 "2.1.326",
             ),
-            ("opencode", "opencode", "upgrade", "2.6.4", "2.6.5", "2.6.5"),
+            (
+                "opencode",
+                "opencode",
+                "upgrade",
+                OPENCODE_MIN,
+                "2.6.5",
+                "2.6.5",
+            ),
         ] {
             // no-op: the updater exits 0 without touching the binary
             let tmp = host_test_tempdir();
@@ -1071,8 +1081,9 @@ SCRIPT
         std::fs::write(
             &opencode,
             format!(
-                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '2.6.4'\n",
+                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '{min}'\n",
                 log = opencode_log.display(),
+                min = OPENCODE_MIN,
             ),
         )
         .unwrap();
@@ -1105,8 +1116,9 @@ SCRIPT
         std::fs::write(
             &opencode2,
             format!(
-                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '2.6.4'\n",
+                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '{min}'\n",
                 log = log2.display(),
+                min = OPENCODE_MIN,
             ),
         )
         .unwrap();
