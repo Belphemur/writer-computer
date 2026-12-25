@@ -9,9 +9,9 @@ use super::transport::{
     MessageEvent, ReactionEvent, SasInfo, TransportError, TransportErrorKind, TransportEvent,
     TransportStatus,
 };
-use crate::agent::events::{PermissionDecision, Question, QuestionAnswer};
+use crate::agent::events::{PermissionDecision, Question, QuestionAnswer, SecretOutcome};
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,7 +41,22 @@ struct FakeTransportState {
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
     sync_gate: Option<Arc<SyncGate>>,
+    op_gate: Option<(BlockedOp, Arc<SyncGate>)>,
     allowlist: Vec<String>,
+}
+
+/// A transport call a test can park on a barrier while another thread checks that no engine lock
+/// is held across the I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedOp {
+    SendMessage,
+    CreateRoom,
+    JoinRoom,
+    LeaveRoom,
+    DeclineInvite,
+    EditMessage,
+    AcceptVerification,
+    RejectVerification,
 }
 
 /// A barrier a test can park `sync_once` on (to prove the engine lock is not held across it).
@@ -182,6 +197,31 @@ impl FakeTransport {
         gate
     }
 
+    /// Park the next `op` call on a barrier until the returned gate is released.
+    pub fn block_op(&self, op: BlockedOp) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        self.inner.lock().op_gate = Some((op, Arc::clone(&gate)));
+        gate
+    }
+
+    /// Queue one transport event for the next `sync_once`.
+    pub fn queue_event(&self, event: TransportEvent) {
+        self.inner.lock().events.push_back(event);
+    }
+
+    fn park_op(&self, op: BlockedOp) {
+        let gate = {
+            let g = self.inner.lock();
+            g.op_gate
+                .as_ref()
+                .filter(|(kind, _)| *kind == op)
+                .map(|(_, gate)| Arc::clone(gate))
+        };
+        if let Some(gate) = gate {
+            gate.park();
+        }
+    }
+
     pub fn login_requests(&self) -> Vec<LoginRequest> {
         self.inner.lock().login_requests.clone()
     }
@@ -242,6 +282,7 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<String, TransportError> {
+        self.park_op(BlockedOp::CreateRoom);
         let mut g = self.inner.lock();
         g.next_room += 1;
         let room = format!("!r{}", g.next_room);
@@ -250,6 +291,7 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
+        self.park_op(BlockedOp::JoinRoom);
         let mut g = self.inner.lock();
         if g.fail_joins > 0 {
             g.fail_joins -= 1;
@@ -263,11 +305,13 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError> {
+        self.park_op(BlockedOp::LeaveRoom);
         self.inner.lock().left.push(room_id.to_string());
         Ok(())
     }
 
     fn decline_invite(&self, room_id: &str) -> Result<(), TransportError> {
+        self.park_op(BlockedOp::DeclineInvite);
         let mut g = self.inner.lock();
         g.declined.push(room_id.to_string());
         g.left.push(room_id.to_string());
@@ -275,6 +319,7 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
+        self.park_op(BlockedOp::SendMessage);
         let mut g = self.inner.lock();
         g.send_attempts += 1;
         if g.fail_sends > 0 {
@@ -296,6 +341,7 @@ impl GatewayTransport for FakeTransport {
         event_id: &str,
         body: &str,
     ) -> Result<(), TransportError> {
+        self.park_op(BlockedOp::EditMessage);
         self.inner
             .lock()
             .edits
@@ -320,6 +366,7 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn accept_verification(&self) -> Result<(), TransportError> {
+        self.park_op(BlockedOp::AcceptVerification);
         let mut g = self.inner.lock();
         g.verification_accepted += 1;
         g.pending_sas = None;
@@ -327,6 +374,7 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn reject_verification(&self) -> Result<(), TransportError> {
+        self.park_op(BlockedOp::RejectVerification);
         let mut g = self.inner.lock();
         g.verification_rejected += 1;
         g.pending_sas = None;
@@ -341,7 +389,9 @@ struct FakeAgentState {
     sends: Vec<(String, String)>,
     cancels: Vec<String>,
     permissions: Vec<(String, String, PermissionDecision)>,
+    open_permissions: HashSet<String>,
     answers: Vec<(String, String, Option<Vec<QuestionAnswer>>)>,
+    secret_rows: Vec<(String, String, String, SecretOutcome)>,
     models: Vec<(String, Option<String>)>,
     excerpts: HashMap<String, Vec<String>>,
     agents: Vec<String>,
@@ -366,10 +416,23 @@ impl FakeAgent {
     }
 
     pub fn notify(&self, chat_id: &str, notification: AgentNotification) {
-        let sink = self.inner.lock().sinks.get(chat_id).cloned();
+        let sink = {
+            let mut g = self.inner.lock();
+            if let AgentNotification::PermissionRequest { request_id, .. } = &notification {
+                g.open_permissions.insert(request_id.clone());
+            }
+            g.sinks.get(chat_id).cloned()
+        };
         if let Some(sink) = sink {
             sink(notification);
         }
+    }
+
+    /// Permission requests the fake backend raised and that have not been answered yet.
+    pub fn open_permissions(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.inner.lock().open_permissions.iter().cloned().collect();
+        ids.sort();
+        ids
     }
 
     pub fn opened(&self) -> Vec<AgentOpen> {
@@ -394,6 +457,10 @@ impl FakeAgent {
 
     pub fn models(&self) -> Vec<(String, Option<String>)> {
         self.inner.lock().models.clone()
+    }
+
+    pub fn secret_rows(&self) -> Vec<(String, String, String, SecretOutcome)> {
+        self.inner.lock().secret_rows.clone()
     }
 
     pub fn set_excerpt(&self, chat_id: &str, lines: Vec<String>) {
@@ -427,8 +494,16 @@ impl AgentPort for FakeAgent {
     }
 
     fn cancel(&self, chat_id: &str) -> Result<(), String> {
-        self.inner.lock().cancels.push(chat_id.to_string());
+        let mut g = self.inner.lock();
+        g.cancels.push(chat_id.to_string());
+        g.open_permissions.clear();
         Ok(())
+    }
+
+    fn close_chat(&self, chat_id: &str) {
+        let mut g = self.inner.lock();
+        g.cancels.push(chat_id.to_string());
+        g.open_permissions.clear();
     }
 
     fn permission(
@@ -437,9 +512,9 @@ impl AgentPort for FakeAgent {
         request_id: &str,
         decision: PermissionDecision,
     ) -> Result<(), String> {
-        self.inner
-            .lock()
-            .permissions
+        let mut g = self.inner.lock();
+        g.open_permissions.remove(request_id);
+        g.permissions
             .push((chat_id.to_string(), request_id.to_string(), decision));
         Ok(())
     }
@@ -454,6 +529,22 @@ impl AgentPort for FakeAgent {
             .lock()
             .answers
             .push((chat_id.to_string(), request_id.to_string(), answers));
+        Ok(())
+    }
+
+    fn finish_secret_row(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        name: &str,
+        outcome: SecretOutcome,
+    ) -> Result<(), String> {
+        self.inner.lock().secret_rows.push((
+            chat_id.to_string(),
+            request_id.to_string(),
+            name.to_string(),
+            outcome,
+        ));
         Ok(())
     }
 
@@ -590,7 +681,7 @@ impl Harness {
             .unwrap();
     }
 
-    /// Drain the agent notification queue into the engine.
+    /// Drain the agent notification queue into the engine and run queued I/O actions.
     pub fn drain(&mut self, now: u64) {
         loop {
             let next = self.queue.lock().pop_front();
@@ -599,6 +690,11 @@ impl Harness {
                 None => break,
             }
         }
+        self.pump(now);
+    }
+
+    pub fn pump(&mut self, now: u64) {
+        self.engine.pump_local(now);
     }
 
     pub fn notify(&mut self, chat: &str, n: AgentNotification, now: u64) {

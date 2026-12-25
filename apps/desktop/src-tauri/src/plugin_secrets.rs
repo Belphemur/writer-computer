@@ -1193,6 +1193,18 @@ impl PluginSecrets {
         self.remove(key, Who::Feature)
     }
 
+    /// A host agent's asked secret (`id` is the agent's requested name, never a feature key):
+    /// stored and granted to the agent consumer in one write. The host has no native dialog;
+    /// the control call is the user's explicit action (the desktop answered its card).
+    pub fn host_agent_set(&self, id: &str, value: &str) -> Result<(), String> {
+        check_plugin_id(id)?;
+        self.put_with(id, value, Who::User, |st| {
+            st.access
+                .insert(id.to_string(), vec![secret_consumers::AGENT.to_string()]);
+            st.agent_projects.remove(id);
+        })
+    }
+
     /// Which of `keys` (full feature keys) hold a value. Names only, never values.
     pub fn feature_keys_set(&self, keys: &[String]) -> Result<Vec<String>, String> {
         let mut g = self.cache.lock();

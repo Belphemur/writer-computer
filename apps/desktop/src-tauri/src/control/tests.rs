@@ -626,6 +626,8 @@ struct TestHost {
     secrets: Option<PluginSecrets>,
     live_features: Vec<String>,
     spawn_identity: std::sync::Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
+    pending_secrets: std::sync::Mutex<Vec<String>>,
+    answered_secrets: std::sync::Mutex<Vec<String>>,
 }
 
 impl TestHost {
@@ -634,6 +636,20 @@ impl TestHost {
             .spawn_identity
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(identity);
+    }
+
+    fn set_pending_secrets(&self, names: &[&str]) {
+        *self
+            .pending_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = names.iter().map(|s| s.to_string()).collect();
+    }
+
+    fn answered_secrets(&self) -> Vec<String> {
+        self.answered_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -678,6 +694,29 @@ impl IpcHost for TestHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn pending_secret_names(&self) -> Vec<String> {
+        self.pending_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn answer_agent_secret(&self, name: &str) -> bool {
+        let mut pending = self
+            .pending_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let had = pending.iter().any(|n| n == name);
+        pending.retain(|n| n != name);
+        if had {
+            self.answered_secrets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(name.to_string());
+        }
+        had
     }
 }
 
@@ -746,6 +785,8 @@ async fn setup_with_live_features(
         secrets: Some(store),
         live_features,
         spawn_identity: std::sync::Mutex::new(None),
+        pending_secrets: std::sync::Mutex::new(Vec::new()),
+        answered_secrets: std::sync::Mutex::new(Vec::new()),
     });
     let host = Arc::new(ControlHost::new(
         test_host.clone(),
@@ -1995,6 +2036,48 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 .as_deref(),
             Some("{\"provider\":\"x\"}")
         );
+
+        // an agent-asked secret name (a pending SecretRequest) is listed, accepted and stored,
+        // and the put answers the pending request
+        setup.test_host.set_pending_secrets(&["github-token"]);
+        assert_eq!(
+            to_json(client.call_empty("secrets.list").await.unwrap()),
+            serde_json::json!(["github-token"])
+        );
+        client
+            .call(
+                "secrets.put",
+                map_args(vec![
+                    ("name", rmpv::Value::String("github-token".into())),
+                    ("value", rmpv::Value::String(sentinel.into())),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup.test_host.answered_secrets(), vec!["github-token"]);
+        let host_secrets = IpcHost::secrets(setup.host.as_ref()).unwrap();
+        let granted = host_secrets
+            .load_granted(crate::secret_consumers::AGENT)
+            .unwrap();
+        assert_eq!(
+            granted.get("github-token").map(String::as_str),
+            Some(sentinel)
+        );
+        // after the answer the name is refused again, as is any undeclared name
+        for name in ["github-token", "undeclared-token"] {
+            let err = client
+                .call(
+                    "secrets.put",
+                    map_args(vec![
+                        ("name", rmpv::Value::String(name.into())),
+                        ("value", rmpv::Value::String(sentinel.into())),
+                    ]),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ControlErrorCode::InvalidArgs);
+            assert_eq!(err.message, "unknown secret name");
+        }
         setup.shutdown().await;
     });
 }

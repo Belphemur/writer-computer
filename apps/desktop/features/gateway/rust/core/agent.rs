@@ -3,7 +3,7 @@
 //! feature glue; tests use a fake. The core never holds a second session state machine.
 
 use crate::agent::events::{
-    AgentEvent, PermissionDecision, Question, QuestionAnswer, TurnChangesSummary,
+    AgentEvent, PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnChangesSummary,
 };
 use crate::features::gateway::core::render::ChangeEntry;
 use std::path::Path;
@@ -225,6 +225,18 @@ pub trait AgentPort: Send + Sync {
         request_id: &str,
         answers: Option<Vec<QuestionAnswer>>,
     ) -> Result<(), String>;
+
+    /// One row of an open secret request was stored or granted in the host secret store: the
+    /// same agent-core path the desktop's secret card answers through.
+    fn finish_secret_row(
+        &self,
+        _chat_id: &str,
+        _request_id: &str,
+        _name: &str,
+        _outcome: SecretOutcome,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Set or clear (`None`) the chat's model.
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String>;

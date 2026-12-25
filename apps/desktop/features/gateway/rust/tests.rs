@@ -257,6 +257,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     let abs = chat_store::find(&h.root, &chat_id).unwrap().unwrap();
     std::fs::remove_file(&abs).unwrap();
     h.engine.reconcile_chats(T + 21);
+    h.pump(T + 21);
     assert!(sent_in(&h, &new_room).contains(&"Deleted.".to_string()));
     assert!(h.transport.left().contains(&new_room));
     assert!(h.engine.state().active_room_of(&chat_id).is_none());
@@ -427,8 +428,10 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.pump_local(3);
     assert_eq!(engine.config().allowlist, vec![ALICE]);
     engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    engine.pump_local(4);
     let chat_id = engine
         .state()
         .chats
@@ -438,6 +441,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         .expect("chat created");
     let room = engine.state().active_room_of(&chat_id).unwrap().to_string();
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "hello"), 5);
+    engine.pump_local(5);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut text = String::new();
     loop {
@@ -459,6 +463,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
     // /model sets the chat's model but keeps the host's configured effort (high)
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model m2"), 6);
+    engine.pump_local(6);
     assert_eq!(
         host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
         Some(Some(crate::agent::events::Effort::High))
@@ -969,7 +974,9 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.pump_local(3);
     engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    engine.pump_local(4);
     let chat_id = engine
         .state()
         .chats
@@ -1227,4 +1234,501 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     assert!(registered.contains(&"opencode".to_string()));
     assert_eq!(host_agent_settings(&host).effort, None);
     let _ = root;
+}
+
+#[test]
+fn host_agent_writer_tools_run_through_the_host_app_link() {
+    use super::core::agent::{AgentOpen, AgentPort};
+    use super::host_agent::HostAgent;
+    use crate::agent::chat_note_writer::ChatNoteWriter;
+    use crate::agent::chat_store::{self, ExpectedWriter};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use std::time::{Duration, Instant};
+
+    if !std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("skipped: node not installed");
+        return;
+    }
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
+        .canonicalize()
+        .unwrap();
+    let log = data.path().join("fake-claude.log");
+    let fake_home = data.path().join("fake-claude-home");
+    let wrapper = data.path().join("fake-claude.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
+            log.display(),
+            fake_home.display(),
+            fake.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut settings = crate::config::Settings::new_with_schema(
+        data.path().to_path_buf(),
+        crate::features::HostKind::Host,
+    )
+    .unwrap();
+    settings
+        .set_global(
+            "workspace.device-name",
+            crate::config::ConfigValue::String("writer-server".into()),
+        )
+        .unwrap();
+    settings
+        .set_global(
+            "agent.binary-path",
+            crate::config::ConfigValue::String(wrapper.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+    let host =
+        crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
+    let features = Arc::new(crate::features::Features::new(
+        crate::features::Boot::none(),
+        crate::features::registry().to_vec(),
+        crate::features::HostKind::Host,
+    ));
+    host.set_features(Arc::clone(&features));
+    host.with_settings(|s| {
+        crate::features::apply_settings_host(s);
+        crate::features::install_roots(&host, &features, s);
+    })
+    .unwrap();
+    crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
+    let device_id = crate::device::existing_id(data.path()).unwrap();
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let md = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Tools\"\n---\n");
+    chat_store::save_with(
+        &root,
+        &chat_id,
+        &md,
+        Some("Tools"),
+        &ExpectedWriter::none(),
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    let host_agent = Arc::new(HostAgent::new(
+        host.clone_host(),
+        Spawner::detached(),
+        host.points().unwrap(),
+    ));
+    let writer = Arc::new(ChatNoteWriter::with_spawner(
+        Spawner::detached(),
+        root.clone(),
+        Duration::from_millis(20),
+        super::host_agent::host_writes_for(host.clone_host()),
+        Arc::new(chat_store::now_ms),
+        Some(device_id),
+    ));
+    host_agent.set_note_writer(writer);
+    host_agent.open(
+        AgentOpen {
+            root: root.clone(),
+            label: crate::serve::SERVE_LABEL.to_string(),
+            chat_id: chat_id.clone(),
+            project_path: None,
+            backend: Some("claude".into()),
+            model: None,
+        },
+        Arc::new(|_| {}),
+    );
+    host_agent
+        .send(&chat_id, "go [fake:in-process-call]")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut text = String::new();
+    loop {
+        if let Ok((_, t)) = chat_store::load(&root, &chat_id) {
+            text = t;
+        }
+        if text.contains("IN-PROCESS:") && text.contains("is running") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the in-process tool call never reached the host app link: {text}\nlog: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !text.contains("is not running"),
+        "the tool result said Writer is not running: {text}"
+    );
+    assert!(
+        text.contains(root.to_string_lossy().as_ref()),
+        "the status tool returned the host vault path: {text}"
+    );
+    host_agent.shutdown();
+    let until = Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn the_host_vault_index_resolves_a_project_source_manifest() {
+    use super::host_agent::HostVaultIndex;
+    use crate::agent::events::NewProjectRequest;
+    use crate::agent::project as projects;
+    use crate::agent::project_context::{resolve_manifest, SourceIndex};
+    use std::time::{Duration, Instant};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    std::fs::create_dir_all(root.join("Notes")).unwrap();
+    std::fs::write(root.join("Notes/a.md"), "# A\n\nBody\n").unwrap();
+    projects::create(
+        &root,
+        &NewProjectRequest {
+            name: "Demo".into(),
+            parent: Some("Projects".into()),
+            description: "Desc".into(),
+            inclusions: vec!["Notes".into()],
+            instructions: String::new(),
+        },
+        1,
+    )
+    .unwrap();
+    let project = projects::read(&root, "Projects/Demo").unwrap();
+    let registry = crate::features::host::Host::index_registry(&host).unwrap();
+    let index = HostVaultIndex::new(
+        registry,
+        crate::serve::SERVE_LABEL.to_string(),
+        root.clone(),
+    );
+    assert!(
+        !index.serves(&root)
+            || index
+                .query(
+                    &crate::agent::project_context::SourceQuery::Folder("Notes".into()),
+                    10
+                )
+                .is_ok(),
+        "index is wired"
+    );
+    // wait for the vault index's first scan to contain the note
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(hits) = index.query(
+            &crate::agent::project_context::SourceQuery::Folder("Notes".into()),
+            10,
+        ) {
+            if hits.files.iter().any(|f| f.path == "Notes/a.md") {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "index never saw Notes/a.md");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(index.serves(&root));
+    let manifest = resolve_manifest(&root, &project, Some(&index));
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.kind == "folder")
+        .expect("folder entry");
+    assert_eq!(entry.count, Some(1));
+    assert_eq!(entry.samples[0].path, "Notes/a.md");
+    let until = Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn every_transport_op_runs_outside_the_engine_lock() {
+    use super::core::agent::AgentNotification;
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{
+        sample_question, BlockedOp, FakeAgent, FakeTransport, Harness as FakeHarness,
+    };
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::control::protocol::{ControlArgs, LoginArgs, SecretWire};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn assert_control_answers(rt: &Arc<GatewayRuntime>, host: &crate::serve::ServeHost) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rt = Arc::clone(rt);
+        let host = host.clone();
+        std::thread::spawn(move || {
+            let status = super::handle_control_with(
+                &host,
+                Some(Arc::clone(&rt)),
+                "gateway.status",
+                &ControlArgs::Json(serde_json::json!({})),
+            );
+            let set = super::handle_control_with(
+                &host,
+                Some(rt),
+                "gateway.config.set",
+                &ControlArgs::Json(serde_json::json!({
+                    "homeserver": "https://m.example",
+                    "botUser": "@bot:m.example",
+                    "allowlist": [ALICE]
+                })),
+            );
+            let _ = tx.send((status, set));
+        });
+        let (status, set) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("gateway.status/config.set answered while transport op was parked");
+        assert!(status.is_some(), "status answered");
+        assert!(set.is_some_and(|r| r.is_ok()), "config.set answered");
+    }
+
+    fn assert_login_answers(rt: &Arc<GatewayRuntime>, host: &crate::serve::ServeHost) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rt2 = Arc::clone(rt);
+        let host2 = host.clone();
+        std::thread::spawn(move || {
+            let login = super::handle_control_with(
+                &host2,
+                Some(rt2),
+                "gateway.login",
+                &ControlArgs::Login(LoginArgs {
+                    homeserver: "https://m.example".into(),
+                    user: "@bot:m.example".into(),
+                    password: Some(SecretWire::new("pw")),
+                    access_token: None,
+                }),
+            );
+            let _ = tx.send(login.is_some_and(|r| r.is_ok()));
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("gateway.login answered while transport I/O was parked"));
+    }
+
+    fn assert_verification_answers(rt: &Arc<GatewayRuntime>, host: &crate::serve::ServeHost) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rt2 = Arc::clone(rt);
+        let host2 = host.clone();
+        std::thread::spawn(move || {
+            let verify = super::handle_control_with(
+                &host2,
+                Some(rt2),
+                "gateway.verification.accept",
+                &ControlArgs::Json(serde_json::json!({})),
+            );
+            let _ = tx.send(verify.is_some_and(|r| r.is_ok()));
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("gateway.verification.accept answered while transport I/O was parked"));
+    }
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(move |chat: String, n: AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    // pair Alice and create a chat (setup only)
+    let issued = engine.issue_pairing_code(2).unwrap();
+    let pair = MessageEvent {
+        room_id: "!ctrl".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    transport.set_join_messages("!ctrl", vec![pair]);
+    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.pump_local(3);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    engine.pump_local(4);
+    let (chat_id, room) = {
+        let chat = engine.state().chats.keys().next().cloned().expect("chat");
+        let room = engine.state().active_room_of(&chat).unwrap().to_string();
+        (chat, room)
+    };
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue: Arc::clone(&queue),
+        reconcile_pending: AtomicBool::new(false),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            stopped: true,
+            init_error: None,
+        }),
+    });
+
+    // send_message parked: status/config.set and verification/login still answer
+    let gate = transport.block_op(BlockedOp::SendMessage);
+    queue.lock().push_back((
+        chat_id.clone(),
+        AgentNotification::QuestionRequest {
+            request_id: "q-parked".into(),
+            questions: vec![sample_question()],
+        },
+    ));
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 1_000));
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    assert_login_answers(&rt, &host);
+    assert_verification_answers(&rt, &host);
+    gate.release();
+    worker.join().unwrap();
+
+    // create_encrypted_room parked
+    let gate = transport.block_op(BlockedOp::CreateRoom);
+    transport.queue_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"));
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 2_000));
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    gate.release();
+    worker.join().unwrap();
+
+    // join_room parked
+    let gate = transport.block_op(BlockedOp::JoinRoom);
+    let issued = engine.lock().issue_pairing_code(2_500).unwrap();
+    assert!(!issued.code.is_empty());
+    transport.queue_event(FakeHarness::invite("!pair-parked", BOB, true));
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 2_500));
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    gate.release();
+    worker.join().unwrap();
+
+    // edit_message parked: a permission card times out and its edit parks
+    queue.lock().push_back((
+        chat_id.clone(),
+        AgentNotification::PermissionRequest {
+            request_id: "p-edit".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "a.md"}),
+            description: None,
+            shell: false,
+        },
+    ));
+    rt.sync_pass(&engine, 3_000);
+    let timeout = engine.lock().config().approval_timeout_ms();
+    let gate = transport.block_op(BlockedOp::EditMessage);
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 3_000 + timeout + 1));
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    gate.release();
+    worker.join().unwrap();
+
+    // leave_room parked: archiving posts "Archived." then parks on the leave
+    let gate = transport.block_op(BlockedOp::LeaveRoom);
+    transport.queue_event(FakeHarness::bound_message(&room, ALICE, "/archive"));
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 400_000));
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    gate.release();
+    worker.join().unwrap();
+
+    // accept_verification parked: status/config.set and login still answer
+    let gate = transport.block_op(BlockedOp::AcceptVerification);
+    let (rt2, host2) = (Arc::clone(&rt), host.clone());
+    let caller = std::thread::spawn(move || {
+        super::handle_control_with(
+            &host2,
+            Some(rt2),
+            "gateway.verification.accept",
+            &ControlArgs::Json(serde_json::json!({})),
+        )
+    });
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    assert_login_answers(&rt, &host);
+    gate.release();
+    assert!(caller.join().unwrap().is_some());
+
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
 }

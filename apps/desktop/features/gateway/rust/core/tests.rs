@@ -653,6 +653,7 @@ fn startup_reconcile_archives_chats_archived_while_offline() {
     )
     .unwrap();
     h.engine.reconcile_chats(T + 50);
+    h.pump(T + 50);
     assert_eq!(sent_in(&h, &room), vec!["Archived."]);
     assert!(h.transport.left().contains(&room));
     assert!(h.engine.state().active_room_of(&chat_id).is_none());
@@ -1202,10 +1203,11 @@ fn secrets_only_ever_name_the_secret_and_sas_status_is_surfaced() {
     h.transport.set_sas(Some(sample_sas()));
     let status = h.engine.status(T + 3);
     assert_eq!(status.sas.unwrap().emojis[0].symbol, "🐶");
-    h.engine.accept_verification().unwrap();
+    let transport = h.engine.transport();
+    transport.accept_verification().unwrap();
     assert_eq!(h.transport.verification(), (1, 0));
     h.transport.set_sas(Some(sample_sas()));
-    h.engine.reject_verification().unwrap();
+    transport.reject_verification().unwrap();
     assert_eq!(h.transport.verification(), (1, 1));
 }
 
@@ -1444,4 +1446,132 @@ fn split_turn_changes_helper_is_consistent_with_render() {
     };
     let text = super::render::changes_text(&changes, None).unwrap();
     assert!(text.starts_with("Changed 1 notes"));
+}
+
+#[test]
+fn secret_requests_are_answered_through_the_agent_secret_path_and_cleared_on_stop() {
+    use crate::agent::events::SecretOutcome;
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(
+        &chat_id,
+        AgentNotification::SecretRequest {
+            request_id: "s1".into(),
+            names: vec!["github-token".into()],
+        },
+        T + 1,
+    );
+    assert_eq!(h.engine.pending_secret_names(), vec!["github-token"]);
+    // a Matrix text message never resolves the request (it is a normal chat message)
+    h.push(Harness::bound_message(&room, ALICE, "secret-value"), T + 2);
+    assert_eq!(h.engine.pending_secret_names(), vec!["github-token"]);
+    assert_eq!(h.agent.sends().last().unwrap().1, "secret-value");
+    // the host secret entry answers the row through the agent-core path
+    assert!(h.engine.request_answer_secret("github-token"));
+    h.pump(T + 3);
+    assert_eq!(
+        h.agent.secret_rows(),
+        vec![(
+            chat_id.clone(),
+            "s1".to_string(),
+            "github-token".to_string(),
+            SecretOutcome::Saved
+        )]
+    );
+    assert!(h.engine.pending_secret_names().is_empty());
+    assert!(!h.engine.request_answer_secret("github-token"));
+
+    // /stop drops an unanswered request: the name is no longer accepted or answerable
+    h.notify(
+        &chat_id,
+        AgentNotification::SecretRequest {
+            request_id: "s2".into(),
+            names: vec!["other-token".into()],
+        },
+        T + 4,
+    );
+    assert_eq!(h.engine.pending_secret_names(), vec!["other-token"]);
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 5);
+    assert!(h.engine.pending_secret_names().is_empty());
+    assert!(!h.engine.request_answer_secret("other-token"));
+}
+
+#[test]
+fn clearing_cards_denies_permissions_and_archive_delete_stop_the_turn() {
+    let mut h = pair_and_ready();
+    // /stop denies the pending permission and cancels
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "p-stop".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "a.md"}),
+            description: None,
+            shell: false,
+        },
+        T + 1,
+    );
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 2);
+    assert!(h.agent.permissions().contains(&(
+        chat_id.clone(),
+        "p-stop".into(),
+        PermissionDecision::Deny
+    )));
+    assert!(h.agent.cancels().contains(&chat_id));
+    assert!(h.agent.open_permissions().is_empty());
+    assert!(h
+        .transport
+        .edits()
+        .iter()
+        .any(|(_, _, b)| b.ends_with("Denied")));
+
+    // /archive denies the pending permission and closes (cancels) the chat
+    let (chat2, room2) = new_chat(&mut h, T + 10, "");
+    h.notify(
+        &chat2,
+        AgentNotification::PermissionRequest {
+            request_id: "p-arch".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "b.md"}),
+            description: None,
+            shell: false,
+        },
+        T + 11,
+    );
+    h.push(Harness::bound_message(&room2, ALICE, "/archive"), T + 12);
+    assert!(h.agent.permissions().contains(&(
+        chat2.clone(),
+        "p-arch".into(),
+        PermissionDecision::Deny
+    )));
+    assert!(h.agent.cancels().contains(&chat2));
+    assert!(h.agent.open_permissions().is_empty());
+
+    // deleting the note denies the pending permission and closes (cancels) the chat
+    let (chat3, room3) = new_chat(&mut h, T + 20, "");
+    h.notify(
+        &chat3,
+        AgentNotification::PermissionRequest {
+            request_id: "p-del".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "c.md"}),
+            description: None,
+            shell: false,
+        },
+        T + 21,
+    );
+    let abs = chat_store::find(&h.root, &chat3).unwrap().unwrap();
+    std::fs::remove_file(&abs).unwrap();
+    h.engine.reconcile_chats(T + 22);
+    h.pump(T + 22);
+    assert!(h.agent.permissions().contains(&(
+        chat3.clone(),
+        "p-del".into(),
+        PermissionDecision::Deny
+    )));
+    assert!(h.agent.cancels().contains(&chat3));
+    assert!(h.agent.open_permissions().is_empty());
+    assert_eq!(sent_in(&h, &room3).last().unwrap(), "Deleted.");
+    let _ = room;
 }

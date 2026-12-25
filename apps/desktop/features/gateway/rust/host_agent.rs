@@ -16,18 +16,60 @@ use crate::agent::events::{
 use crate::agent::ports::{
     ApprovalsPort, CredentialsPort, DesktopChats, GuidancePort, InjectAgentsMd, SettingsPort,
 };
-use crate::agent::project_context::ProjectLibrary;
+use crate::agent::project_context::{ProjectLibrary, QueryHits, SourceIndex, SourceQuery};
 use crate::agent::session::{AgentSessions, SessionOrigin, Timing};
 use crate::agent::shell_gate::{GateData, GateSource, NoGateData};
 use crate::agent::start_assembly::{assemble_start, StartInput};
 use crate::features::host::Host;
 use crate::features::points::Points;
 use crate::features::scope::Spawner;
+use crate::state::IndexRegistry;
 use crate::text_diff::DiffRowKind;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// The host vault's [`SourceIndex`]: a project chat resolves its source manifest through the
+/// open vault index (`Host::index_registry`, keyed by the window label), never the folder walk
+/// when the index is ready. `serves` is false while the index is absent or another vault's.
+pub(crate) struct HostVaultIndex {
+    registry: IndexRegistry,
+    label: String,
+    root: std::path::PathBuf,
+}
+
+impl HostVaultIndex {
+    pub(crate) fn new(registry: IndexRegistry, label: String, root: std::path::PathBuf) -> Self {
+        Self {
+            registry,
+            label,
+            root,
+        }
+    }
+
+    fn index(&self, root: &std::path::Path) -> Option<Arc<crate::index::Index>> {
+        if root != self.root {
+            return None;
+        }
+        let entries = self.registry.entries_lock().lock();
+        let entry = entries.get(&self.label)?;
+        (entry.root == self.root).then(|| Arc::clone(&entry.index))
+    }
+}
+
+impl SourceIndex for HostVaultIndex {
+    fn query(&self, q: &SourceQuery, limit: usize) -> Result<QueryHits, String> {
+        let index = self
+            .index(&self.root)
+            .ok_or_else(|| "the vault index is not ready".to_string())?;
+        index.query(q, limit)
+    }
+
+    fn serves(&self, root: &std::path::Path) -> bool {
+        self.index(root).is_some()
+    }
+}
 
 /// The gateway's real agent port for the headless host. `sessions` is built lazily on the first
 /// chat operation, so an idle/unconfigured gateway starts no agent threads or processes.
@@ -156,6 +198,9 @@ impl HostAgent {
         ports.set_shell_gate(Arc::new(HostGateSource {
             host: Arc::clone(&self.host),
         }));
+        if let Some(link) = self.host.app_link_port() {
+            ports.set_app_link(link);
+        }
         let host_state = Arc::clone(&self.host);
         let state_for = Arc::new(move |label: &str| host_state.ensure_workspace_state(label));
         let data_dir = self.host.app_data_dir();
@@ -275,6 +320,13 @@ impl HostAgent {
             crate::device::existing_id(dir).or_else(|| crate::device::id(dir).ok())
         });
         let chats = Arc::new(DesktopChats::new(state_for, device));
+        let sources = self.host.index_registry().map(|registry| {
+            Arc::new(HostVaultIndex::new(
+                registry,
+                open.label.clone(),
+                open.root.clone(),
+            )) as Arc<dyn SourceIndex + Send + Sync>
+        });
         let params = assemble_start(
             sessions.ports(),
             chats,
@@ -287,7 +339,7 @@ impl HostAgent {
                 skills_bundle,
                 user_skills: None,
                 denied_skills: Vec::new(),
-                sources: None,
+                sources,
                 sink: event_sink,
                 origin: SessionOrigin::HostGateway,
                 credentials: Arc::new(HostCredentialsPort {
@@ -353,6 +405,11 @@ impl AgentPort for HostAgent {
     }
 
     fn close_chat(&self, chat_id: &str) {
+        // archived or deleted: stop the turn/process before dropping the note slot and maps
+        if let Some(sessions) = self.sessions.lock().clone() {
+            let label = self.label(chat_id);
+            let _ = sessions.cancel(&label, chat_id);
+        }
         if let Some(writer) = self.writer() {
             writer.close(chat_id);
         }
@@ -390,6 +447,20 @@ impl AgentPort for HostAgent {
         let label = self.label(chat_id);
         sessions
             .answer_question(&label, chat_id, request_id, answers)
+            .map_err(|e| e.0)
+    }
+
+    fn finish_secret_row(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        name: &str,
+        outcome: crate::agent::events::SecretOutcome,
+    ) -> Result<(), String> {
+        let sessions = self.sessions()?;
+        let label = self.label(chat_id);
+        sessions
+            .finish_secret_row(&label, chat_id, request_id, name, outcome)
             .map_err(|e| e.0)
     }
 

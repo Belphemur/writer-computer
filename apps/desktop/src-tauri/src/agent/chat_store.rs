@@ -1434,12 +1434,16 @@ fn read_whole(path: &Path) -> Result<String> {
 }
 
 /// Metadata of the note at `abs` reading only its head when the frontmatter fits.
-fn read_meta(abs: &Path) -> Result<Option<ChatMeta>> {
+pub fn meta_at(abs: &Path) -> Result<Option<ChatMeta>> {
     let head = read_head(abs, HEAD_BYTES)?;
     if chat_frontmatter(&head).is_some() {
         return meta_from_text(&head);
     }
     meta_from_text(&read_whole(abs)?)
+}
+
+fn read_meta(abs: &Path) -> Result<Option<ChatMeta>> {
+    meta_at(abs)
 }
 
 fn summary_of(root: &Path, abs: &Path, meta: &ChatMeta) -> ChatSummary {

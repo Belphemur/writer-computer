@@ -60,6 +60,20 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Execute the engine's queued I/O actions with the engine lock released around each transport,
+/// agent and settings call, then apply each result under a short lock in order.
+fn pump_engine(engine: &Arc<Mutex<Engine>>, now: u64) {
+    let io = { engine.lock().io() };
+    loop {
+        let action = { engine.lock().pop_action() };
+        let Some(action) = action else {
+            break;
+        };
+        let result = io.execute(&action);
+        engine.lock().apply_action(action, result, now);
+    }
+}
+
 fn runtime(host: &dyn Host) -> Option<Arc<GatewayRuntime>> {
     let features = host.features()?;
     crate::features::lifecycle::state_of::<GatewayRuntime>(&features, "gateway")
@@ -251,20 +265,24 @@ impl GatewayRuntime {
             q.drain(..).collect()
         };
         let reconcile = self.reconcile_pending.swap(false, Ordering::AcqRel);
-        let mut eng = engine.lock();
-        if reconcile {
-            eng.reconcile_chats(now);
-        }
-        let synced = match result {
-            Some(r) => eng.apply_sync(r, now),
-            None => {
-                eng.tick(now);
-                true
+        let synced = {
+            let mut eng = engine.lock();
+            if reconcile {
+                eng.reconcile_chats(now);
             }
+            let synced = match result {
+                Some(r) => eng.apply_sync(r, now),
+                None => {
+                    eng.tick(now);
+                    true
+                }
+            };
+            for (chat, n) in items {
+                eng.on_agent_notification(&chat, n, now);
+            }
+            synced
         };
-        for (chat, n) in items {
-            eng.on_agent_notification(&chat, n, now);
-        }
+        pump_engine(engine, now);
         synced
     }
 
@@ -324,6 +342,27 @@ impl GatewayRuntime {
     /// The watcher observer only flags a reconcile; the worker does it under the engine lock.
     fn reconcile_on_change(&self) {
         self.reconcile_pending.store(true, Ordering::Release);
+    }
+
+    /// Names of the agent secret requests waiting in any open chat (names only).
+    fn pending_secret_names(&self) -> Vec<String> {
+        let engine = { self.inner.lock().engine.clone() };
+        engine
+            .map(|e| e.lock().pending_secret_names())
+            .unwrap_or_default()
+    }
+
+    /// Answer the pending agent secret request `name` (the value is already in the host secret
+    /// store): queue the agent-core call and run the actions outside the engine lock.
+    fn answer_secret(&self, name: &str) -> bool {
+        let Some(engine) = self.engine() else {
+            return false;
+        };
+        let queued = { engine.lock().request_answer_secret(name) };
+        if queued {
+            pump_engine(&engine, now_ms());
+        }
+        queued
     }
 
     fn on_workspace_close(&self, label: &str) {
@@ -472,12 +511,13 @@ fn handle_control_with(
                 eng.prepare_login(request).map_err(invalid)?
             };
             // the network login runs outside the engine lock
-            let result = transport.login(request);
+            let result = transport.login(request.clone());
             let info = {
                 let mut eng = engine.lock();
-                eng.apply_login(result, now_ms())
+                eng.apply_login(result, &request, now_ms())
             }
             .map_err(|e| unavailable(format!("login failed: {e}")))?;
+            pump_engine(&engine, now_ms());
             if let Some(rt) = live.as_ref() {
                 rt.ensure_worker();
             }
@@ -510,19 +550,31 @@ fn handle_control_with(
             Ok(core::control::pairing_reply(&issued))
         })(),
         "gateway.verification.accept" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => engine
-                .lock()
-                .accept_verification()
-                .map(|()| core::control::ok_reply())
-                .map_err(|e| unavailable(format!("verification failed: {e}"))),
+            Some(engine) => {
+                let transport = { engine.lock().transport() };
+                match transport.accept_verification() {
+                    Ok(()) => Ok(core::control::ok_reply()),
+                    Err(e) => {
+                        let class = e.kind.class().to_string();
+                        engine.lock().record_error_class(&class);
+                        Err(unavailable(format!("verification failed: {class}")))
+                    }
+                }
+            }
             None => Err(unavailable("the gateway is turned off")),
         },
         "gateway.verification.reject" => match live.as_ref().and_then(|rt| rt.engine()) {
-            Some(engine) => engine
-                .lock()
-                .reject_verification()
-                .map(|()| core::control::ok_reply())
-                .map_err(|e| unavailable(format!("verification failed: {e}"))),
+            Some(engine) => {
+                let transport = { engine.lock().transport() };
+                match transport.reject_verification() {
+                    Ok(()) => Ok(core::control::ok_reply()),
+                    Err(e) => {
+                        let class = e.kind.class().to_string();
+                        engine.lock().record_error_class(&class);
+                        Err(unavailable(format!("verification failed: {class}")))
+                    }
+                }
+            }
             None => Err(unavailable("the gateway is turned off")),
         },
         _ => Err(invalid(format!("unknown gateway command: {command}"))),
@@ -602,6 +654,16 @@ impl Feature for Gateway {
 
     fn control_call_when_failed(&self, command: &str) -> bool {
         command == "gateway.status"
+    }
+
+    fn pending_secret_names(&self, host: &dyn Host) -> Vec<String> {
+        runtime(host)
+            .map(|rt| rt.pending_secret_names())
+            .unwrap_or_default()
+    }
+
+    fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {
+        runtime(host).is_some_and(|rt| rt.answer_secret(name))
     }
 }
 

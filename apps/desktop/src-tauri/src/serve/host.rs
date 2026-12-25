@@ -15,7 +15,7 @@ use crate::state::{AppState, IndexRegistry, WorkspaceState};
 use parking_lot::RwLock;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 /// The headless host of one vault. Cloneable (shared inner state).
 #[derive(Clone)]
@@ -40,6 +40,8 @@ struct ServeHostInner {
     /// The host secret store: `run_host` passes the file-backed `FileBackend` through
     /// [`ServeHost::with_secrets`]; `None` on a host built without one (tests).
     secrets: Option<Arc<PluginSecrets>>,
+    /// The host's in-process app link for agent tools (built lazily on first use).
+    app_link: OnceLock<Arc<dyn crate::agent::ports::AppLinkPort>>,
 }
 
 impl std::fmt::Debug for ServeHost {
@@ -107,6 +109,7 @@ impl ServeHost {
                 indices: IndexRegistry::default(),
                 features: RwLock::new(None),
                 secrets,
+                app_link: OnceLock::new(),
             }),
         })
     }
@@ -172,6 +175,158 @@ impl ServeHost {
 
     fn features_arc(&self) -> Option<Arc<Features>> {
         self.inner.features.read().clone()
+    }
+
+    /// The app-link port for agent sessions: Writer's in-process tools dispatch through the same
+    /// `ipc::Host`/`Dispatcher` (and the same registry) the socket uses, without Tauri.
+    fn app_link(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
+        if let Some(port) = self.inner.app_link.get() {
+            return Some(Arc::clone(port));
+        }
+        let link_host: Arc<dyn IpcHost> = Arc::new(ServeLinkHost {
+            inner: Arc::downgrade(&self.inner),
+            secrets: self.inner.secrets.clone(),
+        });
+        let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
+        let dispatcher = Arc::new(crate::ipc::server::Dispatcher::new(registry, link_host));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("host-app-link")
+            .build()
+            .ok()?;
+        let port: Arc<dyn crate::agent::ports::AppLinkPort> = Arc::new(HostAppLink {
+            dispatcher,
+            runtime,
+        });
+        let _ = self.inner.app_link.set(Arc::clone(&port));
+        Some(self.inner.app_link.get().cloned().unwrap_or(port))
+    }
+}
+
+/// The `ipc::Host` adapter for the host's in-process agent calls: holds only a weak reference to
+/// the host so the dispatcher stored on the host never keeps it alive.
+struct ServeLinkHost {
+    inner: Weak<ServeHostInner>,
+    secrets: Option<Arc<PluginSecrets>>,
+}
+
+impl ServeLinkHost {
+    fn host(&self) -> Option<ServeHost> {
+        self.inner.upgrade().map(|inner| ServeHost { inner })
+    }
+}
+
+impl IpcHost for ServeLinkHost {
+    fn app_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn open_vaults(&self) -> Vec<PathBuf> {
+        self.host()
+            .map(|h| h.inner.state.open_roots())
+            .unwrap_or_default()
+    }
+
+    fn feature_live(&self, id: &str) -> bool {
+        self.host()
+            .is_some_and(|h| crate::features::is_live_host(&h, id))
+    }
+
+    fn command_panicked(&self, feature: Option<&'static str>) {
+        if let (Some(id), Some(host)) = (feature, self.host()) {
+            crate::features::fail_ipc_command_host(&host, id);
+        }
+    }
+
+    fn open_vault_window<'a>(
+        &'a self,
+        _root: &'a Path,
+        _focus: bool,
+    ) -> BoxFuture<'a, Result<(), IpcError>> {
+        Box::pin(async {
+            Err(IpcError::new(
+                ErrorCode::Unavailable,
+                "the headless host has no windows",
+            ))
+        })
+    }
+
+    fn ask_window<'a>(
+        &'a self,
+        _root: &'a Path,
+        _topic: &'a str,
+        _payload: Value,
+    ) -> BoxFuture<'a, Result<Value, IpcError>> {
+        Box::pin(async {
+            Err(IpcError::new(
+                ErrorCode::Unavailable,
+                "the headless host has no windows",
+            ))
+        })
+    }
+
+    fn secrets(&self) -> Option<&PluginSecrets> {
+        self.secrets.as_deref()
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.inner.upgrade().map(|i| i.data_dir.clone())
+    }
+
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        self.inner.upgrade().and_then(|i| i.identity.clone())
+    }
+
+    fn points(&self) -> Option<crate::features::points::Points> {
+        self.host()
+            .and_then(|h| h.features_arc().map(|f| f.points.clone()))
+    }
+
+    fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
+        self.host()
+            .and_then(|h| crate::ipc::chat::python_spawner(h.features_arc().as_deref()))
+    }
+
+    fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+        self.host()
+            .and_then(|h| crate::ipc::chat::live_chat(h.features_arc().as_deref(), chat_id))
+    }
+
+    fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+        self.host().and_then(|h| {
+            crate::ipc::chat::live_chat_for_session(h.features_arc().as_deref(), session)
+        })
+    }
+
+    fn control_call(
+        &self,
+        command: &str,
+        args: &crate::control::protocol::ControlArgs,
+    ) -> Option<Result<Value, IpcError>> {
+        self.host()
+            .and_then(|h| crate::features::control_call(&h, command, args))
+    }
+}
+
+/// The Tauri-free app link: each call blocks its own tool thread (never a runtime worker) on the
+/// dispatcher's `call_in_app`, the same entry the desktop's `DirectLink` uses.
+struct HostAppLink {
+    dispatcher: Arc<crate::ipc::server::Dispatcher>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl crate::agent::ports::AppLinkPort for HostAppLink {
+    fn link(&self, call: crate::agent::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
+        Arc::new(crate::ipc::server::DirectLink {
+            dispatcher: Arc::clone(&self.dispatcher),
+            runtime: self.runtime.handle().clone(),
+            caller: crate::ipc::InAppCaller {
+                chat: call.chat,
+                tool_call: call.tool_call,
+            },
+            alive: call.alive,
+        })
     }
 }
 
@@ -259,6 +414,10 @@ impl Host for ServeHost {
 
     fn index_registry(&self) -> Option<IndexRegistry> {
         Some(self.inner.indices.clone())
+    }
+
+    fn app_link_port(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
+        self.app_link()
     }
 
     fn write_global_setting(&self, key: &str, value: ConfigValue) -> Result<(), String> {
@@ -369,5 +528,13 @@ impl IpcHost for ServeHost {
         args: &crate::control::protocol::ControlArgs,
     ) -> Option<Result<Value, IpcError>> {
         crate::features::control_call(self, command, args)
+    }
+
+    fn pending_secret_names(&self) -> Vec<String> {
+        crate::features::pending_secret_names(self)
+    }
+
+    fn answer_agent_secret(&self, name: &str) -> bool {
+        crate::features::answer_secret(self, name)
     }
 }

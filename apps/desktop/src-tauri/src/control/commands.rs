@@ -159,6 +159,14 @@ impl IpcHost for ControlHost {
     ) -> Option<Result<serde_json::Value, IpcError>> {
         self.inner.control_call(command, args)
     }
+
+    fn pending_secret_names(&self) -> Vec<String> {
+        self.inner.pending_secret_names()
+    }
+
+    fn answer_agent_secret(&self, name: &str) -> bool {
+        self.inner.answer_agent_secret(name)
+    }
 }
 
 fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
@@ -557,6 +565,23 @@ fn secret_store_error() -> IpcError {
     IpcError::new(ErrorCode::Internal, "the host secret store is unavailable")
 }
 
+/// The rule for `secrets.put`/`secrets.delete`: a name is either a host feature's declared
+/// secret (`features.<id>.<key>`) or an agent-asked secret name its chat is waiting for
+/// (`pending`). Returns `(declared, pending)`: which store paths apply.
+fn secret_name_kinds(host: &dyn IpcHost, name: &str) -> (bool, bool) {
+    let declared = host.declared_host_secrets().iter().any(|k| k == name);
+    let pending = host.pending_secret_names().iter().any(|k| k == name);
+    (declared, pending)
+}
+
+fn secret_refused(host: &dyn IpcHost, name: &str) -> Option<IpcError> {
+    if secret_name_kinds(host, name) == (false, false) {
+        Some(IpcError::invalid_args("unknown secret name"))
+    } else {
+        None
+    }
+}
+
 pub struct SecretsListCmd;
 
 impl Rpc for SecretsListCmd {
@@ -570,13 +595,16 @@ impl Rpc for SecretsListCmd {
     fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             let declared = ctx.host.declared_host_secrets();
+            let pending = ctx.host.pending_secret_names();
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
                 let mut keys = secrets
                     .feature_keys_set(&declared)
                     .map_err(|_| secret_store_error())?;
+                keys.extend(pending);
                 keys.sort();
+                keys.dedup();
                 Ok(keys)
             })
             .await
@@ -618,17 +646,26 @@ impl Rpc for SecretsPutCmd {
         args: SecretsPutArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
-            if !ctx.host.declared_host_secrets().contains(&args.name) {
-                return Err(IpcError::invalid_args("unknown secret name"));
+            if let Some(err) = secret_refused(&*ctx.host, &args.name) {
+                return Err(err);
             }
+            let (declared, pending) = secret_name_kinds(&*ctx.host, &args.name);
             let host = ctx.host.clone();
             let name = args.name;
             let value = args.value;
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                secrets.feature_set(&name, value.expose()).map_err(|_| {
-                    IpcError::new(ErrorCode::Internal, "the secret could not be stored")
-                })?;
+                if declared {
+                    secrets.feature_set(&name, value.expose()).map_err(|_| {
+                        IpcError::new(ErrorCode::Internal, "the secret could not be stored")
+                    })?;
+                }
+                if pending {
+                    secrets.host_agent_set(&name, value.expose()).map_err(|_| {
+                        IpcError::new(ErrorCode::Internal, "the secret could not be stored")
+                    })?;
+                    host.answer_agent_secret(&name);
+                }
                 Ok(EmptyReply {})
             })
             .await
@@ -660,16 +697,24 @@ impl Rpc for SecretsDeleteCmd {
         args: SecretsDeleteArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
-            if !ctx.host.declared_host_secrets().contains(&args.name) {
-                return Err(IpcError::invalid_args("unknown secret name"));
+            if let Some(err) = secret_refused(&*ctx.host, &args.name) {
+                return Err(err);
             }
+            let (declared, pending) = secret_name_kinds(&*ctx.host, &args.name);
             let host = ctx.host.clone();
             let name = args.name;
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                secrets
-                    .feature_delete(&name)
-                    .map_err(|_| secret_store_error())?;
+                if declared {
+                    secrets
+                        .feature_delete(&name)
+                        .map_err(|_| secret_store_error())?;
+                }
+                if pending {
+                    secrets
+                        .user_delete(&name)
+                        .map_err(|_| secret_store_error())?;
+                }
                 Ok(EmptyReply {})
             })
             .await

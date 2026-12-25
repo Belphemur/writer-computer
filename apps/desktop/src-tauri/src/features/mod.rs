@@ -445,6 +445,18 @@ pub trait Feature: Send + Sync {
         false
     }
 
+    /// Secret names an agent chat of this feature asked for and the host has not answered yet
+    /// (names only, never values): the gateway's pending `SecretRequest`s for the control channel.
+    fn pending_secret_names(&self, _host: &dyn Host) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Store a host-agent secret value and answer the pending request of that name through the
+    /// agent core's normal secret path. False when no live chat of this feature asked for it.
+    fn answer_secret(&self, _host: &dyn Host, _name: &str) -> bool {
+        false
+    }
+
     /// `writer` CLI commands, appended to `cli::registry::COMMANDS`.
     fn cli_commands(&self) -> &'static [CommandSpec] {
         &[]
@@ -1350,6 +1362,35 @@ pub fn control_call(
         }
     }
     None
+}
+
+/// Every live feature's pending host-agent secret request names (names only).
+pub fn pending_secret_names(host: &dyn Host) -> Vec<String> {
+    let mut names = Vec::new();
+    for f in registry() {
+        let id = f.manifest().map(|m| m.id).unwrap_or_default();
+        if !is_live_host(host, &id) {
+            continue;
+        }
+        names.extend(f.pending_secret_names(host));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Answer the pending host-agent secret request `name` through the owning live feature.
+pub fn answer_secret(host: &dyn Host, name: &str) -> bool {
+    for f in registry() {
+        let id = f.manifest().map(|m| m.id).unwrap_or_default();
+        if !is_live_host(host, &id) {
+            continue;
+        }
+        if f.answer_secret(host, name) {
+            return true;
+        }
+    }
+    false
 }
 
 fn agent_guidance_of(

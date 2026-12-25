@@ -117,6 +117,15 @@ pub trait Host: Send + Sync + 'static {
     ) -> Option<Result<Value, IpcError>> {
         None
     }
+    /// Secret names a host agent chat asked for and the host has not answered yet (names only):
+    /// accepted by `secrets.put`/`secrets.list` beside the declared host secrets.
+    fn pending_secret_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Answer the pending host agent secret request `name` (the value was already stored).
+    fn answer_agent_secret(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// An online run that wants secrets, as the app observed it: what the approval card shows and what

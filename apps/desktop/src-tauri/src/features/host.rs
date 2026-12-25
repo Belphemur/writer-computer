@@ -153,6 +153,12 @@ pub trait Host: Send + Sync + Any {
     fn write_global_setting(&self, _key: &str, _value: ConfigValue) -> Result<(), String> {
         Err("settings are read-only on this host".into())
     }
+    /// The app-link port an agent session uses for Writer's in-process tools: the headless host
+    /// serves them through its own `ipc::Host`/`Dispatcher` (`ServeHost`); `None` where the host
+    /// has no such dispatcher (the desktop installs its own `AppDispatch`).
+    fn app_link_port(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
+        None
+    }
 }
 
 /// The `AppHandle<R>` behind a Tauri host, or `None` on a headless/test host. Only the feature
