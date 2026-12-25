@@ -680,6 +680,28 @@ describe("server feature", () => {
     expect(startArg.context).toBe("ssh://builder");
   });
 
+  it("offers one Default option when Docker lists its default context", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [
+        { name: "default", current: true },
+        { name: "ssh://builder", current: false },
+      ],
+    });
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    act(() =>
+      document
+        .querySelector<HTMLButtonElement>('[data-dropdown-trigger="Docker context"]')!
+        .click(),
+    );
+    await flush();
+    const labels = Array.from(document.querySelectorAll<HTMLElement>("[data-dropdown-option]")).map(
+      (el) => el.textContent?.trim(),
+    );
+    expect(labels).toEqual(["Default", "ssh://builder"]);
+  });
+
   it("switching back to the local context restores the untouched local defaults", async () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,

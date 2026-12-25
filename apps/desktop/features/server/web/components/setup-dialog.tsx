@@ -403,7 +403,9 @@ export function ServerSetupDialog({
                   value={context}
                   options={[
                     { value: "", label: "Default" },
-                    ...docker.contexts.map((c) => ({ value: c.name, label: c.name })),
+                    ...docker.contexts
+                      .filter((c) => c.name !== "default")
+                      .map((c) => ({ value: c.name, label: c.name })),
                   ]}
                   onChange={changeContext}
                   ariaLabel="Docker context"

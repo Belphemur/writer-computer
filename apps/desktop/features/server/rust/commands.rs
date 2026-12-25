@@ -137,7 +137,7 @@ fn validate_host_record(record: &HostRecord) -> Result<(), String> {
 
 /// Trim every text field of a host record before validation/storage, so padded input never
 /// lands in `servers.json` or `server_hosts_list`.
-fn trim_record(host: &mut HostRecord) {
+pub(crate) fn trim_record(host: &mut HostRecord) {
     host.id = host.id.trim().to_string();
     host.name = host.name.trim().to_string();
     host.address = host.address.trim().to_string();
@@ -145,7 +145,6 @@ fn trim_record(host: &mut HostRecord) {
     host.device_id = host.device_id.trim().to_string();
     for value in [
         &mut host.version,
-        &mut host.context,
         &mut host.container,
         &mut host.data_volume,
         &mut host.vault_volume,
@@ -155,6 +154,7 @@ fn trim_record(host: &mut HostRecord) {
     {
         *value = value.trim().to_string();
     }
+    host.context = normalized_context(host.context.as_deref()).map(str::to_string);
 }
 
 fn validate_host_patch(id: &str, patch: &HostPatch) -> Result<(), String> {
@@ -639,15 +639,18 @@ pub(crate) fn combined_log_text(mut text: String, stderr: &str) -> String {
     text
 }
 
-/// A Docker context as the server commands compare it: trimmed, blank is none.
-fn normalized_context(context: Option<&str>) -> Option<&str> {
-    context.map(str::trim).filter(|c| !c.is_empty())
+/// A Docker context as the server commands compare it: trimmed; blank and Docker's `"default"`
+/// alias are none (the alias names the same local target as no context).
+pub(crate) fn normalized_context(context: Option<&str>) -> Option<&str> {
+    context
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "default")
 }
 
 /// Whether a stored host record already owns `(container, context)`: a refused Start or an
 /// aborted setup never stores a diagnosis under a managed host's name, which would shadow its
 /// live logs.
-fn container_is_managed(data: &Path, container: &str, context: Option<&str>) -> bool {
+pub(crate) fn container_is_managed(data: &Path, container: &str, context: Option<&str>) -> bool {
     let context = normalized_context(context);
     store::load(data).is_ok_and(|hosts| {
         hosts.iter().any(|host| {
@@ -661,7 +664,12 @@ fn container_is_managed(data: &Path, container: &str, context: Option<&str>) -> 
 /// captured, so "Show logs" always tells the same truth as the error. Redacted like every
 /// other shown/stored container log; skipped when a host record owns the same container and
 /// context (the managed host keeps its live logs).
-fn store_failed_reason(data: &Path, context: Option<&str>, container: &str, reason: &str) {
+pub(crate) fn store_failed_reason(
+    data: &Path,
+    context: Option<&str>,
+    container: &str,
+    reason: &str,
+) {
     if container_is_managed(data, container, context) {
         return;
     }
@@ -1286,7 +1294,7 @@ fn build_version() -> &'static str {
 /// A Docker context that runs on this machine (`None`/`default`/local). Any other context may be
 /// remote, so the host address cannot default to loopback.
 fn is_local_context(context: Option<&str>) -> bool {
-    context.is_none_or(|c| c.trim().is_empty() || c.trim() == "default")
+    normalized_context(context).is_none()
 }
 
 /// Whether an explicit address already carries a port, following `control::parse_addr`'s rules: a
@@ -1334,7 +1342,7 @@ fn docker_run(
     let program = docker_program()?;
     let mut cmd = std::process::Command::new(&program);
     crate::host_env::apply(&mut cmd);
-    if let Some(ctx) = context.filter(|c| !c.trim().is_empty() && *c != "default") {
+    if let Some(ctx) = normalized_context(context) {
         cmd.arg("--context").arg(ctx);
     }
     cmd.args(args)
@@ -1489,7 +1497,7 @@ pub(crate) fn cleanup_failed_start(data: &Path, context: Option<&str>, container
                     data,
                     Some(store::FailedContainerLogs {
                         container: container.to_string(),
-                        context: context.map(str::to_string),
+                        context: normalized_context(context).map(str::to_string),
                         text,
                     }),
                 );
@@ -1526,10 +1534,7 @@ pub async fn server_start_and_pair<R: Runtime>(
         // before `docker run` (probe, image inspect/pull) never shows stale logs.
         let _ = store::set_failed_logs(&data, None);
         let name = text_field(&input.name, 128, "host name").map_err(AppError::Refused)?;
-        let context = input
-            .context
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let context = normalized_context(input.context.as_deref()).map(str::to_string);
         if let Some(ctx) = context.as_deref() {
             validate_context(ctx).map_err(AppError::Refused)?;
         }

@@ -284,6 +284,95 @@ fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> 
     }
 }
 
+/// MEDIUM 1: Docker's `"default"` context is the same target as no context, folded wherever
+/// contexts are compared or stored (managed-host guard and failed-log lookup included).
+#[test]
+fn default_context_alias_folds_to_none_for_managed_hosts_and_failed_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    store::upsert(data, record_with("host-1", Some("writer-server"), None)).unwrap();
+    assert!(commands::container_is_managed(
+        data,
+        "writer-server",
+        Some("default")
+    ));
+    assert!(commands::container_is_managed(
+        data,
+        "writer-server",
+        Some(" default ")
+    ));
+    assert!(commands::container_is_managed(data, "writer-server", None));
+    // the reverse alias: a record carrying "default" matches a blank-context attempt
+    let mut aliased = record_with("host-2", Some("writer-server-2"), None);
+    aliased.context = Some("default".into());
+    store::upsert(data, aliased).unwrap();
+    assert!(commands::container_is_managed(
+        data,
+        "writer-server-2",
+        None
+    ));
+    assert!(commands::container_is_managed(
+        data,
+        "writer-server-2",
+        Some("default")
+    ));
+    // a refusal stores the folded context and reads back with None
+    commands::store_failed_reason(data, Some("default"), "other-server", "boom");
+    assert_eq!(
+        store::failed_logs(data, "other-server", None).unwrap(),
+        Some("boom".into())
+    );
+    // and never shadows a managed host
+    commands::store_failed_reason(data, Some("default"), "writer-server", "refused");
+    assert!(store::failed_logs(data, "writer-server", None)
+        .unwrap()
+        .is_none());
+}
+
+/// MEDIUM 1: saved host records fold Docker's default context alias to no context.
+#[test]
+fn host_record_save_and_trim_fold_the_default_context_alias() {
+    let mut host = record_with("host-trim", Some("writer-server"), None);
+    host.context = Some(" default ".into());
+    commands::trim_record(&mut host);
+    assert_eq!(host.context, None);
+    host.context = Some("  ssh://builder  ".into());
+    commands::trim_record(&mut host);
+    assert_eq!(host.context.as_deref(), Some("ssh://builder"));
+    let _g = app_lock();
+    let app = app();
+    let added = call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "host-default-ctx",
+                "name": "Studio",
+                "address": "127.0.0.1:8443",
+                "hostId": "h1",
+                "deviceId": "d1",
+                "context": " default "
+            }
+        }),
+    )
+    .unwrap();
+    assert!(added.get("context").is_none(), "{added}");
+    let data = app.path().app_data_dir().unwrap();
+    assert_eq!(
+        store::find(&data, "host-default-ctx")
+            .unwrap()
+            .unwrap()
+            .context,
+        None
+    );
+    call(
+        &app,
+        "server_host_remove",
+        json!({"id": "host-default-ctx"}),
+    )
+    .unwrap();
+}
+
 #[test]
 fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
     use std::os::unix::fs::PermissionsExt;
