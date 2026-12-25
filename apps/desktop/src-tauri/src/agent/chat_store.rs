@@ -62,7 +62,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // The hidden folders (a project's `.chats`, the vault's `.writer/chats`) are `code_files`'s, the
@@ -2431,6 +2431,49 @@ pub struct Quiet;
 
 impl Writes for Quiet {
     fn wrote(&self, _: &Path) {}
+}
+
+/// The one window-label own-write marker: records every path the store writes so the watcher
+/// does not echo it back, and reports the window the call is for. Shared by the desktop, the
+/// host agent and the gateway engine (one place for own-write marking).
+#[derive(Clone)]
+pub struct WindowWrites {
+    label: String,
+    on_write: Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+impl WindowWrites {
+    pub fn new(label: impl Into<String>, on_write: Arc<dyn Fn(&Path) + Send + Sync>) -> Self {
+        Self {
+            label: label.into(),
+            on_write,
+        }
+    }
+
+    /// The desktop/host form: mark the write on the window's workspace state when it is open.
+    pub fn for_state(
+        label: impl Into<String>,
+        state: Option<Arc<crate::state::WorkspaceState>>,
+    ) -> Self {
+        Self::new(
+            label,
+            Arc::new(move |path| {
+                if let Some(state) = &state {
+                    crate::watcher::record_write(state, path);
+                }
+            }),
+        )
+    }
+}
+
+impl Writes for WindowWrites {
+    fn wrote(&self, path: &Path) {
+        (self.on_write)(path);
+    }
+
+    fn window(&self) -> &str {
+        &self.label
+    }
 }
 
 /// The writer a `save_with`/`action_with` acts as: the ownership pair it loaded (spec 3.1).

@@ -8,7 +8,7 @@ use super::core::agent::{notification_from_event, AgentOpen, AgentPort, AgentSin
 use crate::agent::backend::AgentModel;
 use crate::agent::chat_fold::{self, BuildChat, SentMessage, SessionFacts};
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
-use crate::agent::chat_store::{self, Writes};
+use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::events::{
     AgentMemory, AgentPermissionMode, AgentSettings, Effort, PermissionDecision, QuestionAnswer,
     StartSessionRequest,
@@ -94,29 +94,18 @@ pub struct HostAgent {
 /// writes as Writer's own, so they are not echoed back as outside changes.
 pub fn host_writes_for(host: Arc<dyn Host>) -> WritesFor {
     Arc::new(move |label: &str| {
-        let w: Arc<dyn Writes + Send + Sync> = Arc::new(HostWrites {
-            host: Arc::clone(&host),
-            label: label.to_string(),
-        });
+        let host = Arc::clone(&host);
+        let window = label.to_string();
+        let w: Arc<dyn Writes + Send + Sync> = Arc::new(WindowWrites::new(
+            label,
+            Arc::new(move |path| {
+                if let Some(state) = host.workspace_state(&window) {
+                    crate::watcher::record_write(&state, path);
+                }
+            }),
+        ));
         w
     })
-}
-
-struct HostWrites {
-    host: Arc<dyn Host>,
-    label: String,
-}
-
-impl Writes for HostWrites {
-    fn wrote(&self, path: &Path) {
-        if let Some(state) = self.host.workspace_state(&self.label) {
-            crate::watcher::record_write(&state, path);
-        }
-    }
-
-    fn window(&self) -> &str {
-        &self.label
-    }
 }
 
 impl HostAgent {

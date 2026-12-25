@@ -242,6 +242,17 @@ impl FileHarness {
 }
 
 #[test]
+fn rooms_left_counts_only_successful_leaves() {
+    let mut h = pair_and_ready();
+    let (_chat_id, room) = new_chat(&mut h, T, "");
+    h.transport.fail_next_leaves(1);
+    h.push(Harness::bound_message(&room, ALICE, "/archive"), T + 1);
+    assert_eq!(h.engine.counters.rooms_left, 0);
+    h.tick(T + 1 + 100_000);
+    assert_eq!(h.engine.counters.rooms_left, 1);
+}
+
+#[test]
 fn full_mode_never_reads_the_pairing_store() {
     let mut h = Harness::new(GatewayConfig {
         homeserver: "https://m.example".into(),
@@ -500,6 +511,12 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
     assert_eq!(sent_in(&h, "!group"), vec!["Paired.".to_string()]);
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert!(h.engine.state().control_room_of(ALICE).is_none());
+    assert!(h.engine.state().pairing_room.is_none());
+    assert!(super::store::GatewayState::load(h.engine.gateway_dir())
+        .unwrap()
+        .pairing_room
+        .is_none());
+    assert!(h.transport.left().contains(&"!group".to_string()));
     // the group room is not a control room: /chats and /new are refused there
     h.push(Harness::bound_message("!group", ALICE, "/chats"), T + 2);
     h.push(Harness::bound_message("!group", ALICE, "/new"), T + 3);
@@ -2533,7 +2550,10 @@ fn a_settings_write_failure_survives_sync_and_plain_delivery_until_a_later_write
     let mut h = pair_and_ready();
     h.make_project("Projects/Demo", "Demo");
     *h.settings.fail.lock() = true;
-    h.push(Harness::bound_message("!ctrl", ALICE, "/project demo"), T + 1);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project demo"),
+        T + 1,
+    );
     assert_eq!(
         sent_in(&h, "!ctrl").last().unwrap(),
         "Could not set the default project."
@@ -2550,7 +2570,10 @@ fn a_settings_write_failure_survives_sync_and_plain_delivery_until_a_later_write
     assert!(h.engine.status(T + 8).last_error.is_some());
     // a later successful settings write clears it
     *h.settings.fail.lock() = false;
-    h.push(Harness::bound_message("!ctrl", ALICE, "/project demo"), T + 9);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project demo"),
+        T + 9,
+    );
     assert_eq!(
         sent_in(&h, "!ctrl").last().unwrap(),
         "Default project: Demo"
@@ -2596,7 +2619,10 @@ fn a_login_settings_write_failure_rolls_the_transport_back_and_keeps_config_and_
     assert_eq!(err, "settings");
     assert_eq!(h.engine.config(), &old_config);
     assert_eq!(*h.settings.strings.lock(), old_strings);
-    assert_eq!(h.transport.status().user_id.as_deref(), Some("@old:m.example"));
+    assert_eq!(
+        h.transport.status().user_id.as_deref(),
+        Some("@old:m.example")
+    );
     assert!(h.engine.status(3).last_error.is_some());
 }
 

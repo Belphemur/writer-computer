@@ -106,6 +106,18 @@ fn pump_engine(
     drain_engine(engine, stop, now);
 }
 
+/// Does this watcher batch touch a chat note that is not the gateway's own write?
+fn changed_chat_note(root: &Path, paths: &[PathBuf], own: &[PathBuf]) -> bool {
+    paths.iter().any(|path| {
+        if own.contains(path) {
+            return false;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        crate::agent::chat_store::is_chat_note_path(&rel)
+    })
+}
+
 fn runtime(host: &dyn Host) -> Option<Arc<GatewayRuntime>> {
     let features = host.features()?;
     crate::features::lifecycle::state_of::<GatewayRuntime>(&features, "gateway")
@@ -479,6 +491,16 @@ impl GatewayRuntime {
         self.reconcile_pending.store(true, Ordering::Release);
     }
 
+    /// Record one watcher batch: only a chat note the gateway did not write itself can change
+    /// the archive/delete state the reconcile reads.
+    fn reconcile_on_paths(&self, root: &Path, paths: &[PathBuf], own: &[PathBuf]) -> bool {
+        if !changed_chat_note(root, paths, own) {
+            return false;
+        }
+        self.reconcile_on_change();
+        true
+    }
+
     /// Names of the agent secret requests waiting in any open chat (names only).
     fn pending_secret_names(&self) -> Vec<String> {
         let engine = { self.inner.lock().engine.clone() };
@@ -635,7 +657,11 @@ fn handle_control_with(
                     .map(|engine| engine.lock().default_backend())
                     .unwrap_or_else(|| "claude".to_string());
                 core::control::config_set_typed(&io, set.clone(), &live_default)
-                    .map_err(invalid)
+                    .map_err(|e| match e {
+                        core::control::ConfigSetError::Invalid(msg) => invalid(msg),
+                        core::control::ConfigSetError::Write
+                        | core::control::ConfigSetError::Internal => internal(e.to_string()),
+                    })
                     .inspect(|_| {
                         if let Some(rt) = live.as_ref() {
                             rt.apply_config(host);
@@ -811,9 +837,9 @@ impl Feature for Gateway {
         let weak = Arc::downgrade(&managed);
         let observer_weak = weak.clone();
         scope
-            .observe(Box::new(move |_label, _root, _paths, _own| {
+            .observe(Box::new(move |_label, root, paths, own| {
                 if let Some(rt) = observer_weak.upgrade() {
-                    rt.reconcile_on_change();
+                    rt.reconcile_on_paths(root, &paths, &own);
                 }
             }))
             .map_err(|e| e.to_string())?;

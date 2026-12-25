@@ -4,6 +4,45 @@
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
+/// The one key table for the gateway settings: the schema fragment is the source of defaults,
+/// bounds and types, and this table is what the reader/writer/engine/control code use.
+pub mod keys {
+    pub const HOMESERVER: &str = "gateway.homeserver";
+    pub const BOT_USER: &str = "gateway.bot-user";
+    pub const ALLOWLIST: &str = "gateway.allowlist";
+    pub const DEFAULT_PROJECT: &str = "gateway.default-project";
+    pub const DEFAULT_AGENT: &str = "gateway.default-agent";
+    pub const DEFAULT_MODEL: &str = "gateway.default-model";
+    pub const DEFAULT_MODEL_BACKEND: &str = "gateway.default-model-backend";
+    pub const COMMAND_APPROVALS: &str = "gateway.command-approvals";
+    pub const APPROVAL_TIMEOUT: &str = "gateway.approval-timeout";
+    /// The feature switch (host-wide, outside the gateway fragment).
+    pub const ENABLED: &str = "features.gateway.enabled";
+
+    /// Every `gateway.*` key the schema fragment declares.
+    pub const ALL: &[&str] = &[
+        HOMESERVER,
+        BOT_USER,
+        ALLOWLIST,
+        DEFAULT_PROJECT,
+        DEFAULT_AGENT,
+        DEFAULT_MODEL,
+        DEFAULT_MODEL_BACKEND,
+        COMMAND_APPROVALS,
+        APPROVAL_TIMEOUT,
+    ];
+
+    /// Every `gateway.*` string setting (one `GatewayConfig` field each).
+    pub const STRING_KEYS: &[&str] = &[
+        HOMESERVER,
+        BOT_USER,
+        DEFAULT_PROJECT,
+        DEFAULT_AGENT,
+        DEFAULT_MODEL,
+        DEFAULT_MODEL_BACKEND,
+    ];
+}
+
 /// The `gateway.approval-timeout` bounds and default, read once from the feature's settings
 /// schema fragment (the one source of defaults and bounds, shared with `ConfigSet` validation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +147,7 @@ impl GatewayConfig {
                 .map(|n| n.clamp(timeout_spec.min_secs as f64, timeout_spec.max_secs as f64) as u64)
                 .unwrap_or(timeout_spec.default_secs)
         };
-        let allowlist = get("gateway.allowlist")
+        let allowlist = get(keys::ALLOWLIST)
             .and_then(|v| match v {
                 ConfigValue::List(list) => Some(
                     list.into_iter()
@@ -126,16 +165,40 @@ impl GatewayConfig {
             })
             .unwrap_or_default();
         Self {
-            homeserver: s("gateway.homeserver"),
-            bot_user: s("gateway.bot-user"),
+            homeserver: s(keys::HOMESERVER),
+            bot_user: s(keys::BOT_USER),
             allowlist,
-            default_project: s("gateway.default-project"),
-            default_agent: s("gateway.default-agent"),
-            default_model: s("gateway.default-model"),
-            default_model_backend: s("gateway.default-model-backend"),
-            command_approvals: b("gateway.command-approvals"),
-            approval_timeout_secs: n("gateway.approval-timeout"),
+            default_project: s(keys::DEFAULT_PROJECT),
+            default_agent: s(keys::DEFAULT_AGENT),
+            default_model: s(keys::DEFAULT_MODEL),
+            default_model_backend: s(keys::DEFAULT_MODEL_BACKEND),
+            command_approvals: b(keys::COMMAND_APPROVALS),
+            approval_timeout_secs: n(keys::APPROVAL_TIMEOUT),
         }
+    }
+
+    /// The one mapping from a persisted string setting key to its config field; false when the
+    /// key is not a string setting.
+    pub fn apply_setting_string(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            keys::HOMESERVER => self.homeserver = value.to_string(),
+            keys::BOT_USER => self.bot_user = value.to_string(),
+            keys::DEFAULT_PROJECT => self.default_project = value.to_string(),
+            keys::DEFAULT_AGENT => self.default_agent = value.to_string(),
+            keys::DEFAULT_MODEL => self.default_model = value.to_string(),
+            keys::DEFAULT_MODEL_BACKEND => self.default_model_backend = value.to_string(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The one mapping from a persisted list setting key to its config field.
+    pub fn apply_setting_list(&mut self, key: &str, values: &[String]) -> bool {
+        match key {
+            keys::ALLOWLIST => self.allowlist = values.to_vec(),
+            _ => return false,
+        }
+        true
     }
 
     /// Has the bot account's homeserver and user id; without both the feature stays idle.

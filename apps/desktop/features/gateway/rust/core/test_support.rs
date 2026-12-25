@@ -26,6 +26,7 @@ struct FakeTransportState {
     left: Vec<String>,
     declined: Vec<String>,
     fail_joins: usize,
+    fail_leaves: usize,
     unencrypted_joins: HashSet<String>,
     created: Vec<(String, String)>,
     join_messages: HashMap<String, Vec<MessageEvent>>,
@@ -191,6 +192,11 @@ impl FakeTransport {
     /// Make the next `n` joins fail (a transient network error).
     pub fn fail_next_joins(&self, n: usize) {
         self.inner.lock().fail_joins = n;
+    }
+
+    /// Make the next `n` leaves fail (a transient network error).
+    pub fn fail_next_leaves(&self, n: usize) {
+        self.inner.lock().fail_leaves = n;
     }
 
     /// Make joining `room` fail closed as an unencrypted room (the adapter's post-join gate).
@@ -381,7 +387,15 @@ impl GatewayTransport for FakeTransport {
 
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError> {
         self.park_op(BlockedOp::LeaveRoom);
-        self.inner.lock().left.push(room_id.to_string());
+        let mut g = self.inner.lock();
+        if g.fail_leaves > 0 {
+            g.fail_leaves -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "leave failed",
+            ));
+        }
+        g.left.push(room_id.to_string());
         Ok(())
     }
 

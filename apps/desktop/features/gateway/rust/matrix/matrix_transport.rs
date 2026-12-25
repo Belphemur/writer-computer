@@ -42,7 +42,7 @@ use matrix_sdk::{Client, EncryptionState, Room, RoomState};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -286,6 +286,56 @@ impl SwitchGuard {
     }
 }
 
+/// Counts event handlers currently running, so a sync pass can wait for the handlers its sync
+/// response spawned to finish instead of sleeping a fixed window.
+#[derive(Default)]
+struct HandlerTracker {
+    active: AtomicUsize,
+}
+
+struct HandlerTicket(Arc<HandlerTracker>);
+
+impl HandlerTracker {
+    fn enter(self: &Arc<Self>) -> HandlerTicket {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        HandlerTicket(Arc::clone(self))
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for HandlerTicket {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The bound on waiting for the handlers a sync pass spawned (a slow device query must not hold
+/// the worker thread forever).
+const HANDLER_DRAIN_MAX: Duration = Duration::from_millis(100);
+
+/// Wait (bounded) until the handlers spawned by the sync pass have finished: yield to let newly
+/// spawned tasks report themselves active, then wait for `active == 0` to hold through one more
+/// scheduler turn.
+async fn drain_handlers(inner: &Arc<Inner>, max: Duration) {
+    let deadline = tokio::time::Instant::now() + max;
+    tokio::task::yield_now().await;
+    loop {
+        if inner.handlers.active() == 0 {
+            tokio::task::yield_now().await;
+            if inner.handlers.active() == 0 {
+                return;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// Clear the per-session queues and verification/pairing state on an account switch (or a
 /// rollback), so no event from the previous account reaches the engine.
 fn clear_session_state(inner: &Inner) {
@@ -311,6 +361,7 @@ struct Inner {
     replay: Mutex<ReplaySet>,
     login_backup: Mutex<Option<LoginBackup>>,
     lifecycle: Arc<Lifecycle>,
+    handlers: Arc<HandlerTracker>,
 }
 
 pub struct MatrixTransport {
@@ -586,6 +637,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                 let inner = Arc::clone(&inner);
                 let client = client_c.clone();
                 async move {
+                    let _ticket = inner.handlers.enter();
                     if let Some((sender, flow)) = in_room_verification_flow(&ev) {
                         // in-room verification requests (Element Web's flow): allowlist-gated in
                         // an encrypted room; flow id = event id, handled by drive_verification
@@ -661,6 +713,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
             move |ev: SyncMessageLikeEvent<ReactionEventContent>, room: Room| {
                 let inner = Arc::clone(&inner);
                 async move {
+                    let _ticket = inner.handlers.enter();
                     let SyncMessageLikeEvent::Original(original) = ev else {
                         return;
                     };
@@ -694,6 +747,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
         client.add_event_handler(move |ev: OriginalSyncRoomMemberEvent, room: Room| {
             let inner = Arc::clone(&inner);
             async move {
+                let _ticket = inner.handlers.enter();
                 let encrypted = room_is_encrypted(&room).await;
                 let left = matches!(
                     ev.content.membership,
@@ -720,6 +774,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
         client.add_event_handler(move |ev: AnyToDeviceEvent| {
             let inner = Arc::clone(&inner);
             async move {
+                let _ticket = inner.handlers.enter();
                 if let AnyToDeviceEvent::KeyVerificationRequest(request) = ev {
                     let sender = request.sender;
                     // only an allowlisted user's verification request is considered
@@ -963,8 +1018,7 @@ async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
     clear_error(inner);
     scan_invites(inner, &client, &response).await;
     drive_verification(inner, &client).await;
-    // let async event handlers run before the caller drains the queue
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    drain_handlers(inner, HANDLER_DRAIN_MAX).await;
     flush_replay(inner);
     Ok(())
 }
@@ -1056,6 +1110,7 @@ impl MatrixTransport {
             replay: Mutex::new(replay),
             login_backup: Mutex::new(None),
             lifecycle: Arc::new(Lifecycle::default()),
+            handlers: Arc::new(HandlerTracker::default()),
         });
         // a symlinked store file makes the adapter unusable rather than following it
         if let Err(e) = refuse_matrix_store(&inner) {
@@ -2310,6 +2365,38 @@ mod tests {
     }
 
     #[test]
+    fn drain_handlers_waits_for_a_slow_handler_and_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let inner = Arc::clone(&t.inner);
+            tokio::spawn(async move {
+                let _ticket = inner.handlers.enter();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            });
+            drain_handlers(&t.inner, Duration::from_millis(500)).await;
+        });
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(25), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        // a handler that never finishes hits the bound instead of hanging the sync pass
+        let holder = t.inner.handlers.enter();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            drain_handlers(&t.inner, Duration::from_millis(20)).await;
+        });
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(15), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+        drop(holder);
+    }
+
+    #[test]
     fn verification_call_bounds_a_never_resolving_sdk_future_and_passes_answers_through() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2317,7 +2404,12 @@ mod tests {
             .unwrap();
         let started = std::time::Instant::now();
         let bounded: Option<()> = rt.block_on(async {
-            verification_call(Duration::from_millis(20), "test", std::future::pending::<()>()).await
+            verification_call(
+                Duration::from_millis(20),
+                "test",
+                std::future::pending::<()>(),
+            )
+            .await
         });
         assert!(bounded.is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -2344,7 +2436,10 @@ mod tests {
             acquired2.store(true, Ordering::SeqCst);
         });
         std::thread::sleep(Duration::from_millis(20));
-        assert!(!acquired.load(Ordering::SeqCst), "switch overlapped the sync");
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "switch overlapped the sync"
+        );
         drop(operation);
         handle.join().unwrap();
         assert!(acquired.load(Ordering::SeqCst));

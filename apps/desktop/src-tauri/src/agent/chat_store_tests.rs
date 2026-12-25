@@ -1625,3 +1625,19 @@ fn create_owned_folds_one_owned_note_in_one_write() {
     .is_err());
     assert_eq!(writes.0.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn window_writes_marks_paths_and_reports_its_label() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let writes = WindowWrites::new(
+        "main",
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    writes.wrote(Path::new("a.md"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(writes.window(), "main");
+}

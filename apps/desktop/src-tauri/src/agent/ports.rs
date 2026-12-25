@@ -10,7 +10,9 @@
 //! threads only, never from the async pool and never while holding a session lock. Nothing here
 //! may log note contents (spec section 8).
 
-use super::chat_store::{self, ExpectedWriter, HandoffComment, Writes};
+#[cfg(test)]
+use super::chat_store::Writes;
+use super::chat_store::{self, ExpectedWriter, HandoffComment, WindowWrites};
 use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::project_context::SpawnSources;
@@ -245,30 +247,8 @@ impl DesktopChats {
         Self::new(state_for, device_id)
     }
 
-    fn writes_for(&self, label: &str) -> DesktopWrites {
-        DesktopWrites {
-            state: (self.state_for)(label),
-            label: label.to_string(),
-        }
-    }
-}
-
-/// A window label's own-write marks and baseline window (the desktop equivalent of
-/// `WindowWrites`, without Tauri).
-struct DesktopWrites {
-    state: Option<Arc<WorkspaceState>>,
-    label: String,
-}
-
-impl Writes for DesktopWrites {
-    fn wrote(&self, path: &Path) {
-        if let Some(state) = &self.state {
-            crate::watcher::record_write(state, path);
-        }
-    }
-
-    fn window(&self) -> &str {
-        &self.label
+    fn writes_for(&self, label: &str) -> WindowWrites {
+        WindowWrites::for_state(label, (self.state_for)(label))
     }
 }
 

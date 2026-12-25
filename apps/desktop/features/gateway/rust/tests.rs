@@ -1248,6 +1248,53 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
     crate::features::lifecycle::exit_until(&host, until);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_config_set_write_failure_answers_internal_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let before = crate::features::control_call(
+        &host,
+        "gateway.config.get",
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
+    let original = std::fs::metadata(data.path()).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_mode(0o555);
+    std::fs::set_permissions(data.path(), read_only).unwrap();
+    let result = crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &config_args(serde_json::json!({"botUser": "@bot:m.example"})),
+    );
+    std::fs::set_permissions(data.path(), original).unwrap();
+    let err = result.unwrap().unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Internal);
+    let after = crate::features::control_call(
+        &host,
+        "gateway.config.get",
+        &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(after, before);
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
 #[test]
 fn a_failed_login_settings_write_answers_an_error_and_rolls_back_everything() {
     use super::core::config::GatewayConfig;
@@ -1350,7 +1397,10 @@ fn a_failed_login_settings_write_answers_an_error_and_rolls_back_everything() {
         assert!(eng.status(2).last_error.is_some());
     }
     assert!(settings.strings.lock().is_empty());
-    assert_eq!(transport.status().user_id.as_deref(), Some("@old:m.example"));
+    assert_eq!(
+        transport.status().user_id.as_deref(),
+        Some("@old:m.example")
+    );
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
         &host,
@@ -1477,6 +1527,128 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
     assert_eq!(sent, vec!["Deleted.".to_string()]);
     assert!(transport.left().contains(&room));
     assert!(engine.lock().state().active_room_of(&chat_id).is_none());
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport, Harness as FakeHarness};
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let notify = Arc::new(|_: String, _: AgentNotification| {});
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let issued = engine.issue_pairing_code(2).unwrap();
+    let pair_msg = MessageEvent {
+        room_id: "!ctrl".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    transport.set_join_messages("!ctrl", vec![pair_msg]);
+    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.pump_local(3);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    engine.pump_local(4);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 5);
+    engine.pump_local(5);
+    let chats: Vec<String> = engine.state().chats.keys().cloned().collect();
+    assert_eq!(chats.len(), 2, "two bound chats");
+    let chat_path = chat_store::find(&root, &chats[0]).unwrap().unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(|| 100),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    let unrelated = root.join("Notes/other.md");
+    std::fs::create_dir_all(root.join("Notes")).unwrap();
+    std::fs::write(&unrelated, "note").unwrap();
+    // unrelated notes never flag a reconcile, own-write or not
+    assert!(!rt.reconcile_on_paths(&root, &[unrelated.clone()], &[]));
+    assert!(!rt.reconcile_on_paths(&root, &[unrelated.clone()], &[unrelated.clone()]));
+    rt.sync_pass(&engine, 100);
+    assert_eq!(engine.lock().reconcile_calls(), 0);
+    // a bound chat note changed outside Writer's own write reconciles
+    assert!(rt.reconcile_on_paths(&root, &[chat_path.clone()], &[]));
+    rt.sync_pass(&engine, 101);
+    assert_eq!(engine.lock().reconcile_calls(), 1);
+    // the gateway's own chat-note write does not trigger another reconcile
+    assert!(!rt.reconcile_on_paths(&root, &[chat_path.clone()], &[chat_path]));
+    rt.sync_pass(&engine, 102);
+    assert_eq!(engine.lock().reconcile_calls(), 1);
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
         &host,

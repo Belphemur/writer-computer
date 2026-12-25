@@ -3,7 +3,7 @@
 //! shapes. The feature glue wires a host settings store and the running engine; the control
 //! command table reaches it only through the registry.
 
-use super::config::{approval_timeout_spec, GatewayConfig};
+use super::config::{approval_timeout_spec, keys, GatewayConfig};
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
 use crate::config::ConfigValue;
@@ -32,7 +32,7 @@ impl ConfigView {
         let config = GatewayConfig::from_lookup(|key| io.get(key));
         Self {
             enabled: io
-                .get("features.gateway.enabled")
+                .get(keys::ENABLED)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             homeserver: config.homeserver,
@@ -44,6 +44,25 @@ impl ConfigView {
             default_model_backend: config.default_model_backend,
             command_approvals: config.command_approvals,
             approval_timeout: config.approval_timeout_secs,
+        }
+    }
+}
+
+/// Why `gateway.config.set` refused: client validation or a failed host write (kept distinct so
+/// the control layer answers `invalid_args` only for validation and `internal` for writer errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSetError {
+    Invalid(String),
+    Write,
+    Internal,
+}
+
+impl std::fmt::Display for ConfigSetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigSetError::Invalid(msg) => f.write_str(msg),
+            ConfigSetError::Write => f.write_str("the gateway settings could not be saved"),
+            ConfigSetError::Internal => f.write_str("the gateway config could not be encoded"),
         }
     }
 }
@@ -60,7 +79,7 @@ pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
 pub fn config_set(io: &dyn SettingsIo, value: &Value) -> Result<Value, String> {
     let set: ConfigSet = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid gateway config: {e}"))?;
-    config_set_typed(io, set, "claude")
+    config_set_typed(io, set, "claude").map_err(|e| e.to_string())
 }
 
 /// Apply a typed [`ConfigSet`]: validate everything before writing anything. A non-blank
@@ -71,17 +90,17 @@ pub fn config_set_typed(
     io: &dyn SettingsIo,
     set: ConfigSet,
     live_default_backend: &str,
-) -> Result<Value, String> {
+) -> Result<Value, ConfigSetError> {
     let mut writes: Vec<(String, ConfigValue)> = Vec::new();
     if let Some(s) = &set.homeserver {
         writes.push((
-            "gateway.homeserver".into(),
+            keys::HOMESERVER.into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
     if let Some(s) = &set.bot_user {
         writes.push((
-            "gateway.bot-user".into(),
+            keys::BOT_USER.into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
@@ -93,11 +112,11 @@ pub fn config_set_typed(
                 list.push(s.to_string());
             }
         }
-        writes.push(("gateway.allowlist".into(), ConfigValue::List(list)));
+        writes.push((keys::ALLOWLIST.into(), ConfigValue::List(list)));
     }
     if let Some(s) = &set.default_project {
         writes.push((
-            "gateway.default-project".into(),
+            keys::DEFAULT_PROJECT.into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
@@ -108,7 +127,7 @@ pub fn config_set_typed(
         .filter(|s| !s.is_empty());
     if let Some(s) = &set.default_agent {
         writes.push((
-            "gateway.default-agent".into(),
+            keys::DEFAULT_AGENT.into(),
             ConfigValue::String(s.trim().to_string()),
         ));
     }
@@ -126,42 +145,39 @@ pub fn config_set_typed(
                 .unwrap_or_else(|| live_default_backend.trim().to_string())
         };
         writes.push((
-            "gateway.default-model".into(),
+            keys::DEFAULT_MODEL.into(),
             ConfigValue::String(trimmed.to_string()),
         ));
         writes.push((
-            "gateway.default-model-backend".into(),
+            keys::DEFAULT_MODEL_BACKEND.into(),
             ConfigValue::String(backend),
         ));
     } else if let Some(backend) = &set.default_model_backend {
         writes.push((
-            "gateway.default-model-backend".into(),
+            keys::DEFAULT_MODEL_BACKEND.into(),
             ConfigValue::String(backend.trim().to_string()),
         ));
     }
     if let Some(on) = set.command_approvals {
-        writes.push(("gateway.command-approvals".into(), ConfigValue::Bool(on)));
+        writes.push((keys::COMMAND_APPROVALS.into(), ConfigValue::Bool(on)));
     }
     if let Some(n) = set.approval_timeout {
         let spec = approval_timeout_spec();
         if !(spec.min_secs..=spec.max_secs).contains(&n) {
-            return Err(format!(
+            return Err(ConfigSetError::Invalid(format!(
                 "approvalTimeout must be {}..{} seconds",
                 spec.min_secs, spec.max_secs
-            ));
+            )));
         }
-        writes.push((
-            "gateway.approval-timeout".into(),
-            ConfigValue::Number(n as f64),
-        ));
+        writes.push((keys::APPROVAL_TIMEOUT.into(), ConfigValue::Number(n as f64)));
     }
     if let Some(on) = set.enabled {
-        writes.push(("features.gateway.enabled".into(), ConfigValue::Bool(on)));
+        writes.push((keys::ENABLED.into(), ConfigValue::Bool(on)));
     }
     if !writes.is_empty() {
-        io.set_many(&writes)?;
+        io.set_many(&writes).map_err(|_| ConfigSetError::Write)?;
     }
-    config_get(io)
+    config_get(io).map_err(|_| ConfigSetError::Internal)
 }
 
 /// Turn the typed control login arguments into the transport's login request (secrets exposed
@@ -261,6 +277,66 @@ mod tests {
     }
 
     #[test]
+    fn every_schema_key_round_trips_through_config_set_and_from_lookup() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../settings.schema.json")).unwrap();
+        let mut schema_keys: Vec<String> = schema["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["key"].as_str().unwrap().to_string())
+            .collect();
+        schema_keys.sort();
+        let mut table: Vec<String> = keys::ALL.iter().map(|k| k.to_string()).collect();
+        table.sort();
+        assert_eq!(
+            schema_keys, table,
+            "the key table must match the schema fragment"
+        );
+
+        let io = MemSettings::default();
+        let set = ConfigSet {
+            enabled: Some(true),
+            homeserver: Some(" https://m.example ".into()),
+            bot_user: Some(" @bot:m.example ".into()),
+            allowlist: Some(vec![" @a:m.example ".into(), "@a:m.example".into()]),
+            default_project: Some("Alpha".into()),
+            default_agent: Some("claude".into()),
+            default_model: Some("m1".into()),
+            default_model_backend: Some("claude".into()),
+            command_approvals: Some(true),
+            approval_timeout: Some(90),
+        };
+        let _ = config_set_typed(&io, set, "opencode").unwrap();
+        for key in keys::ALL {
+            assert!(io.get(key).is_some(), "schema key {key} was not written");
+        }
+        let cfg = GatewayConfig::from_lookup(|k| io.get(k));
+        assert_eq!(cfg.homeserver, "https://m.example");
+        assert_eq!(cfg.bot_user, "@bot:m.example");
+        assert_eq!(cfg.allowlist, vec!["@a:m.example".to_string()]);
+        assert_eq!(cfg.default_project, "Alpha");
+        assert_eq!(cfg.default_agent, "claude");
+        assert_eq!(cfg.default_model, "m1");
+        assert_eq!(cfg.default_model_backend, "claude");
+        assert!(cfg.command_approvals);
+        assert_eq!(cfg.approval_timeout_secs, 90);
+        // every engine SettingString key maps to a config field
+        let mut engine_cfg = GatewayConfig::default();
+        for key in keys::STRING_KEYS {
+            assert!(engine_cfg.apply_setting_string(key, "value"), "{key}");
+        }
+        assert_eq!(engine_cfg.homeserver, "value");
+        assert_eq!(engine_cfg.bot_user, "value");
+        assert_eq!(engine_cfg.default_project, "value");
+        assert_eq!(engine_cfg.default_agent, "value");
+        assert_eq!(engine_cfg.default_model, "value");
+        assert_eq!(engine_cfg.default_model_backend, "value");
+        assert!(engine_cfg.apply_setting_list(keys::ALLOWLIST, &["@a:m.example".into()]));
+        assert_eq!(engine_cfg.allowlist, vec!["@a:m.example".to_string()]);
+    }
+
+    #[test]
     fn config_get_and_partial_set_round_trip() {
         let io = MemSettings::default();
         let v = config_get(&io).unwrap();
@@ -292,17 +368,14 @@ mod tests {
         assert!(config_set(&io, &json!({ "nope": 1 })).is_err());
         assert!(config_set(&io, &json!({ "allowlist": "x" })).is_err());
         assert!(config_set(&io, &json!({ "approvalTimeout": 0 })).is_err());
-        assert_eq!(
-            io.get("features.gateway.enabled"),
-            Some(ConfigValue::Bool(true))
-        );
+        assert_eq!(io.get(keys::ENABLED), Some(ConfigValue::Bool(true)));
     }
 
     #[test]
     fn a_config_set_failing_midway_writes_no_key() {
         let io = MemSettings::default();
         let before = config_get(&io).unwrap();
-        *io.fail_key.lock() = Some("gateway.bot-user".into());
+        *io.fail_key.lock() = Some(keys::BOT_USER.into());
         let err = config_set_typed(
             &io,
             ConfigSet {
@@ -314,10 +387,11 @@ mod tests {
             "claude",
         )
         .unwrap_err();
-        assert!(!err.is_empty());
+        assert!(matches!(err, ConfigSetError::Write));
+        assert!(!err.to_string().is_empty());
         assert_eq!(config_get(&io).unwrap(), before, "nothing was written");
-        assert!(io.get("gateway.homeserver").is_none());
-        assert!(io.get("features.gateway.enabled").is_none());
+        assert!(io.get(keys::HOMESERVER).is_none());
+        assert!(io.get(keys::ENABLED).is_none());
         *io.fail_key.lock() = None;
         let ok = config_set_typed(
             &io,
@@ -370,19 +444,19 @@ mod tests {
     fn config_view_and_gateway_config_agree_including_a_comma_allowlist() {
         let io = MemSettings::default();
         io.set(
-            "gateway.allowlist",
+            keys::ALLOWLIST,
             ConfigValue::String(" @a:m.example , @b:m.example ,".into()),
         )
         .unwrap();
         io.set(
-            "gateway.homeserver",
+            keys::HOMESERVER,
             ConfigValue::String(" https://m.example ".into()),
         )
         .unwrap();
-        io.set("gateway.approval-timeout", ConfigValue::Number(90.0))
+        io.set(keys::APPROVAL_TIMEOUT, ConfigValue::Number(90.0))
             .unwrap();
         io.set(
-            "gateway.default-model-backend",
+            keys::DEFAULT_MODEL_BACKEND,
             ConfigValue::String("claude".into()),
         )
         .unwrap();
@@ -453,7 +527,7 @@ mod tests {
         assert_eq!(v["defaultModel"], "");
         assert_eq!(v["defaultModelBackend"], "");
         assert_eq!(
-            io.get("gateway.default-model-backend"),
+            io.get(keys::DEFAULT_MODEL_BACKEND),
             Some(ConfigValue::String(String::new()))
         );
     }
@@ -464,7 +538,7 @@ mod tests {
         for bad in [5u64, 86400] {
             let err = config_set(&io, &json!({ "approvalTimeout": bad })).unwrap_err();
             assert!(err.contains("10..3600"), "{err}");
-            assert!(io.get("gateway.approval-timeout").is_none());
+            assert!(io.get(keys::APPROVAL_TIMEOUT).is_none());
         }
         for ok in [10u64, 3600] {
             let v = config_set(&io, &json!({ "approvalTimeout": ok })).unwrap();
@@ -510,7 +584,7 @@ mod tests {
     #[test]
     fn off_status_reports_off_with_allowlist_only() {
         let io = MemSettings::default();
-        io.set("gateway.allowlist", ConfigValue::List(vec!["@a:m".into()]))
+        io.set(keys::ALLOWLIST, ConfigValue::List(vec!["@a:m".into()]))
             .unwrap();
         let st = off_status(&io);
         assert_eq!(st.state, "off");
