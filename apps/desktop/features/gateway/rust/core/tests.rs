@@ -52,6 +52,278 @@ fn new_chat(h: &mut Harness, now: u64, args: &str) -> (String, String) {
     (opened.last().unwrap().chat_id.clone(), link)
 }
 
+/// A real host Settings-backed writer for the settings-failure tests: every write lands in the
+/// real atomic config file (or refuses while `fail` is set).
+struct FileSettings {
+    settings: parking_lot::Mutex<crate::config::Settings>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl FileSettings {
+    fn new(dir: &std::path::Path, fail: bool) -> Self {
+        Self {
+            settings: parking_lot::Mutex::new(
+                crate::config::Settings::new_with_schema(
+                    dir.to_path_buf(),
+                    crate::features::HostKind::Host,
+                )
+                .unwrap(),
+            ),
+            fail: std::sync::atomic::AtomicBool::new(fail),
+        }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl super::config::SettingsWriter for FileSettings {
+    fn set_string(&self, key: &str, value: &str) -> Result<(), String> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("settings write failed".into());
+        }
+        self.settings
+            .lock()
+            .set_global(key, crate::config::ConfigValue::String(value.to_string()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_list(&self, key: &str, values: &[String]) -> Result<(), String> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("settings write failed".into());
+        }
+        self.settings
+            .lock()
+            .set_global(key, crate::config::ConfigValue::List(values.to_vec()))
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct FileHarness {
+    engine: super::engine::Engine,
+    transport: std::sync::Arc<super::test_support::FakeTransport>,
+    settings: std::sync::Arc<FileSettings>,
+    data: tempfile::TempDir,
+    _vault: tempfile::TempDir,
+    root: std::path::PathBuf,
+}
+
+impl FileHarness {
+    fn new(fail: bool) -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let transport = std::sync::Arc::new(super::test_support::FakeTransport::new());
+        let agent = std::sync::Arc::new(super::test_support::FakeAgent::new());
+        let settings = std::sync::Arc::new(FileSettings::new(data.path(), fail));
+        let notify = std::sync::Arc::new(|_: String, _: AgentNotification| {});
+        let on_write = std::sync::Arc::new(|_: &std::path::Path| {});
+        let engine = super::engine::Engine::new(
+            GatewayConfig {
+                homeserver: "https://m.example".into(),
+                bot_user: "@bot:m.example".into(),
+                ..Default::default()
+            },
+            data.path(),
+            root.clone(),
+            "serve".into(),
+            "host-device-1".into(),
+            "writer-server".into(),
+            transport.clone(),
+            agent,
+            Some(settings.clone()),
+            on_write,
+            notify,
+        )
+        .unwrap();
+        Self {
+            engine,
+            transport,
+            settings,
+            data,
+            _vault: vault,
+            root,
+        }
+    }
+
+    fn configured(&mut self) -> &mut Self {
+        self.engine
+            .login(
+                super::transport::LoginRequest {
+                    homeserver: "https://m.example".into(),
+                    user: "@bot:m.example".into(),
+                    password: Some("pw".into()),
+                    access_token: None,
+                },
+                1,
+            )
+            .unwrap();
+        self
+    }
+
+    fn sent(&self, room: &str) -> Vec<String> {
+        self.transport
+            .sent()
+            .into_iter()
+            .filter(|(r, _)| r == room)
+            .map(|(_, body)| body)
+            .collect()
+    }
+
+    fn fresh_settings(&self) -> crate::config::Settings {
+        crate::config::Settings::new_with_schema(
+            self.data.path().to_path_buf(),
+            crate::features::HostKind::Host,
+        )
+        .unwrap()
+    }
+
+    fn push(&mut self, event: TransportEvent, now: u64) {
+        self.engine.handle_transport_event(event, now);
+        self.engine.pump_local(now);
+    }
+
+    /// Issue a code and send the pairing invite; returns the code and the pairing room.
+    fn pair(&mut self, now: u64) -> (String, String) {
+        let issued = self.engine.issue_pairing_code(now).unwrap();
+        let code = issued.code.clone();
+        let room = "!ctrl".to_string();
+        let msg = MessageEvent {
+            room_id: room.clone(),
+            event_id: "$pair".into(),
+            sender: ALICE.into(),
+            sender_device: None,
+            device_verified: false,
+            encrypted: true,
+            body: format!("/pair {code}"),
+        };
+        self.transport.set_join_messages(&room, vec![msg]);
+        self.push(Harness::invite(&room, ALICE, true), now);
+        (code, room)
+    }
+}
+
+#[test]
+fn settings_failures_are_reported_roll_back_and_keep_the_code_live() {
+    // /pair with a refusing writer: failure line, no allowlist, code stays live
+    let mut h = FileHarness::new(true);
+    h.configured();
+    let (code, room) = h.pair(T);
+    assert_eq!(
+        h.sent(&room).last().unwrap(),
+        "Could not pair.",
+        "{:?}",
+        h.sent(&room)
+    );
+    assert!(h.engine.config().allowlist.is_empty());
+    assert!(h.transport.allowlist().is_empty());
+    assert!(h.engine.pending_secret_names().is_empty());
+    assert!(h.engine.pairing_live_room().is_some());
+    assert!(h.engine.gateway_dir().join("pairing.json").exists());
+    assert!(h.engine.status(T + 1).last_error.is_some());
+    // the same code still pairs once writes work
+    h.settings.set_fail(false);
+    h.push(
+        super::test_support::Harness::bound_message(&room, ALICE, &format!("/pair {code}")),
+        T + 2,
+    );
+    assert_eq!(h.sent(&room).last().unwrap(), "Paired.");
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+    assert_eq!(
+        h.fresh_settings().get("gateway.allowlist"),
+        Some(&crate::config::ConfigValue::List(vec![ALICE.into()]))
+    );
+    assert!(!h.engine.gateway_dir().join("pairing.json").exists());
+
+    // the command failures roll the in-memory config back and keep last_error set
+    std::fs::create_dir_all(h.root.join("Projects/Demo")).unwrap();
+    std::fs::write(
+        h.root.join("Projects/Demo/project.md"),
+        "---\ncopilot-project-id: Demo-id\ncopilot-project-name: Demo\n---\n",
+    )
+    .unwrap();
+    let before_file = std::fs::read(h.fresh_settings().global_path().to_path_buf()).unwrap();
+    h.settings.set_fail(true);
+    for (now, command, expected, check) in [
+        (
+            T + 3,
+            "/project demo",
+            "Could not set the default project.",
+            "project",
+        ),
+        (
+            T + 4,
+            "/agent claude",
+            "Could not set the default agent.",
+            "agent",
+        ),
+        (T + 5, "/model m2", "Could not set the model.", "model"),
+    ] {
+        h.push(
+            super::test_support::Harness::bound_message("!ctrl", ALICE, command),
+            now,
+        );
+        assert_eq!(h.sent("!ctrl").last().unwrap(), expected, "{command}");
+        assert!(h.engine.status(now).last_error.is_some(), "{command}");
+        match check {
+            "project" => assert_eq!(h.engine.config().default_project, ""),
+            "agent" => assert_eq!(h.engine.config().default_agent, ""),
+            _ => assert_eq!(h.engine.config().default_model, ""),
+        }
+        assert_eq!(
+            std::fs::read(h.fresh_settings().global_path().to_path_buf()).unwrap(),
+            before_file,
+            "{command} must not change the settings file"
+        );
+    }
+    // after "restart" the settings still match the rolled-back state (no failed key written)
+    let replayed = h.fresh_settings();
+    assert_eq!(
+        replayed.get("gateway.default-project"),
+        Some(&crate::config::ConfigValue::String(String::new()))
+    );
+    assert_eq!(
+        replayed.get("gateway.default-agent"),
+        Some(&crate::config::ConfigValue::String(String::new()))
+    );
+    assert_eq!(
+        replayed.get("gateway.default-model"),
+        Some(&crate::config::ConfigValue::String(String::new()))
+    );
+
+    // successful writes reply the ok line and persist the new values
+    h.settings.set_fail(false);
+    h.push(
+        super::test_support::Harness::bound_message("!ctrl", ALICE, "/project demo"),
+        T + 6,
+    );
+    assert_eq!(h.sent("!ctrl").last().unwrap(), "Default project: Demo");
+    h.push(
+        super::test_support::Harness::bound_message("!ctrl", ALICE, "/agent opencode"),
+        T + 7,
+    );
+    assert_eq!(h.sent("!ctrl").last().unwrap(), "Default agent: opencode");
+    h.push(
+        super::test_support::Harness::bound_message("!ctrl", ALICE, "/model m2"),
+        T + 8,
+    );
+    assert_eq!(h.sent("!ctrl").last().unwrap(), "Default model: m2");
+    let fresh = h.fresh_settings();
+    assert_eq!(
+        fresh.get("gateway.default-project"),
+        Some(&crate::config::ConfigValue::String("Demo".into()))
+    );
+    assert_eq!(
+        fresh.get("gateway.default-agent"),
+        Some(&crate::config::ConfigValue::String("opencode".into()))
+    );
+    assert_eq!(
+        fresh.get("gateway.default-model"),
+        Some(&crate::config::ConfigValue::String("m2".into()))
+    );
+}
+
 #[test]
 fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
     let mut h = Harness::configured();
@@ -494,6 +766,39 @@ fn vault_config_file_edits_are_denied_without_a_card() {
             "apply_patch",
             serde_json::json!({"path": ".obsidian/plugins/x/main.js"}),
         ),
+        (
+            "vc4",
+            "edit",
+            serde_json::json!({
+                "resources": ["vault/.obsidian/app.json"],
+                "metadata": {"files": [{
+                    "file": "vault/.obsidian/app.json",
+                    "patch": "Index: vault/.obsidian/app.json\n===...\n--- vault/.obsidian/app.json\n+++ vault/.obsidian/app.json\n"
+                }]}
+            }),
+        ),
+        (
+            "vc5",
+            "write",
+            serde_json::json!({
+                "resources": [".git/config"],
+                "metadata": {"files": [{
+                    "file": ".git/config",
+                    "patch": "Index: .git/config\n+++ b/.git/config\n"
+                }]}
+            }),
+        ),
+        (
+            "vc6",
+            "apply_patch",
+            serde_json::json!({
+                "resources": [],
+                "metadata": {"files": [{
+                    "file": "notes/a.md",
+                    "patch": "*** Begin Patch\n*** Update File: .obsidian/plugins/x/main.js\n@@\n*** End Patch"
+                }]}
+            }),
+        ),
     ] {
         h.notify(
             &chat_id,
@@ -516,6 +821,30 @@ fn vault_config_file_edits_are_denied_without_a_card() {
         sent_in(&h, &room).is_empty(),
         "no approvable card for vault config edits"
     );
+    // a normal source-file edit in OpenCode's fixture-shaped payload still gets a card
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "ok-shape".into(),
+            tool: "edit".into(),
+            input: serde_json::json!({
+                "resources": ["src/app.ts"],
+                "metadata": {"files": [{
+                    "file": "src/app.ts",
+                    "patch": "Index: src/app.ts\n+++ b/src/app.ts\n"
+                }]}
+            }),
+            description: None,
+            shell: false,
+        },
+        T + 2,
+    );
+    assert_eq!(sent_in(&h, &room).len(), 1);
+    assert!(h
+        .agent
+        .permissions()
+        .iter()
+        .all(|(_, id, _)| id != "ok-shape"));
     // a normal edit still gets a card
     h.notify(
         &chat_id,

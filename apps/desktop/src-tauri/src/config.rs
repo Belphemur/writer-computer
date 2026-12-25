@@ -888,13 +888,25 @@ impl Settings {
             current.insert(key.clone(), value);
         }
         let next_raw = serialize_config(&current, &self.global_raw);
-        if let Some(parent) = self.global_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.global_path, &next_raw)?;
+        self.write_global_atomic(&next_raw)?;
         self.global = current;
         self.global_raw = next_raw;
         Ok(())
+    }
+
+    /// Replace the global `config` file atomically with the app's shared atomic-write helper
+    /// (unique temp file + fsync + rename), so a failed or interrupted write never truncates
+    /// the old settings.
+    fn write_global_atomic(&self, raw: &str) -> std::io::Result<()> {
+        let dir = self.global_path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the global config has no folder",
+            )
+        })?;
+        std::fs::create_dir_all(dir)?;
+        crate::plugins::write_atomic(dir, "config", raw.as_bytes())
+            .map_err(|e| std::io::Error::other(e))
     }
 
     /// Set a value at the workspace scope, writing to disk.
@@ -940,10 +952,7 @@ impl Settings {
         let mut current = parse_config_with_defaults(&self.global_raw, Some(&self.defaults));
         current.remove(key);
         let next_raw = remove_key_from_config(key, &self.global_raw);
-        if let Some(parent) = self.global_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.global_path, &next_raw)?;
+        self.write_global_atomic(&next_raw)?;
         self.global = current;
         self.global_raw = next_raw;
         Ok(())
@@ -1821,6 +1830,77 @@ mod tests {
             after_reset.get("workspace.default-terminal"),
             Some(&ConfigValue::String("Ghostty".into()))
         );
+    }
+
+    #[test]
+    fn global_config_writes_are_atomic_and_keep_the_old_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        settings
+            .set_globals(&[
+                (
+                    "workspace.default-terminal".into(),
+                    ConfigValue::String("Ghostty".into()),
+                ),
+                ("editor.font-size".into(), ConfigValue::Number(18.0)),
+            ])
+            .unwrap();
+        let before = std::fs::read_to_string(settings.global_path()).unwrap();
+        assert!(before.contains("workspace.default-terminal = Ghostty"));
+        assert!(before.contains("editor.font-size = 18"));
+        let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded.get("workspace.default-terminal"),
+            Some(&ConfigValue::String("Ghostty".into()))
+        );
+        assert_eq!(
+            reloaded.get("editor.font-size"),
+            Some(&ConfigValue::Number(18.0))
+        );
+
+        // Make the config folder unwritable: the write fails and the old bytes stay whole.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let original = std::fs::metadata(dir.path()).unwrap().permissions();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            let blocked = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.path().join("probe"))
+                .is_err();
+            let set_err = settings.set_globals(&[(
+                "workspace.default-terminal".into(),
+                ConfigValue::String("Alacritty".into()),
+            )]);
+            let reset_err = settings.reset_global("editor.font-size");
+            std::fs::set_permissions(dir.path(), original).unwrap();
+            if blocked {
+                assert!(set_err.is_err());
+                assert!(reset_err.is_err());
+                assert_eq!(
+                    std::fs::read_to_string(settings.global_path()).unwrap(),
+                    before
+                );
+                assert_eq!(
+                    settings.get("workspace.default-terminal"),
+                    Some(&ConfigValue::String("Ghostty".into()))
+                );
+                let after = Settings::new(dir.path().to_path_buf()).unwrap();
+                assert_eq!(
+                    after.get("workspace.default-terminal"),
+                    Some(&ConfigValue::String("Ghostty".into()))
+                );
+                assert_eq!(
+                    after.get("editor.font-size"),
+                    Some(&ConfigValue::Number(18.0))
+                );
+            } else {
+                eprintln!(
+                    "skipped unwritable folder assertion: directory permissions are not enforced"
+                );
+            }
+        }
     }
 
     #[test]

@@ -79,24 +79,89 @@ impl WindowCounter {
     }
 }
 
-/// Does a permission request's tool input name a vault-config path (`.obsidian` or `.git`) in
-/// any path-shaped key (the file tools' `file_path`, `path`, `notebook_path`, nested lists)?
+/// Does a permission request's tool input name a vault-config path (`.obsidian` or `.git`)?
+/// Walks the file tools' path keys (`file_path`, `path`, `notebook_path`, `file`), OpenCode's
+/// permission payload (`resources` strings, `metadata.files[].file`/`path` and their
+/// `patch`/`patchText` headers), and nested objects under those keys. The path-segment rule is
+/// `shell_gate::names_vault_config_path`, the one shared rule.
 pub fn touches_vault_config(input: &serde_json::Value) -> bool {
-    fn path_value(v: &serde_json::Value) -> bool {
+    fn path_hit(s: &str) -> bool {
+        crate::agent::shell_gate::names_vault_config_path(s)
+    }
+
+    /// A patch's file headers (`*** Update File:`, `*** Add File:`, `*** Delete File:`,
+    /// `*** Move to:`, `Index:`, `+++ `, `--- `) naming a vault-config path. Kept to the header
+    /// lines so patch content that merely mentions the word is not a target.
+    fn patch_hits(patch: &str) -> bool {
+        const PREFIXES: [&str; 7] = [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+            "Index:",
+            "+++ ",
+            "--- ",
+        ];
+        patch.lines().any(|line| {
+            let line = line.trim_start();
+            PREFIXES.iter().any(|prefix| {
+                line.strip_prefix(prefix)
+                    .is_some_and(|rest| path_hit(rest.trim()))
+            })
+        })
+    }
+
+    fn any_string(v: &serde_json::Value, test: &dyn Fn(&str) -> bool) -> bool {
         match v {
-            serde_json::Value::String(s) => crate::agent::shell_gate::names_vault_config_path(s),
-            serde_json::Value::Array(items) => items.iter().any(path_value),
-            serde_json::Value::Object(map) => map.values().any(path_value),
+            serde_json::Value::String(s) => test(s),
+            serde_json::Value::Array(items) => items.iter().any(|i| any_string(i, test)),
+            serde_json::Value::Object(map) => map.values().any(|i| any_string(i, test)),
             _ => false,
         }
     }
-    match input {
-        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
-            let lower = key.to_ascii_lowercase();
-            (lower.contains("path") || lower == "file" || lower == "files") && path_value(value)
-        }),
-        _ => false,
+
+    /// `files` is either a list of path strings or OpenCode's file objects (`file`/`path` plus
+    /// `patch`/`patchText`); patch strings are checked on their headers only.
+    fn files_hit(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => path_hit(s),
+            serde_json::Value::Array(items) => items.iter().any(files_hit),
+            serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                let lower = key.to_ascii_lowercase();
+                if lower == "file" || lower.contains("path") {
+                    any_string(value, &path_hit)
+                } else if lower == "patch" || lower == "patchtext" {
+                    any_string(value, &patch_hits)
+                } else {
+                    files_hit(value)
+                }
+            }),
+            _ => false,
+        }
     }
+
+    fn walk(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("path") || lower == "file" {
+                    any_string(value, &path_hit)
+                } else if lower == "files" {
+                    files_hit(value) || walk(value)
+                } else if lower == "resources" {
+                    any_string(value, &path_hit) || walk(value)
+                } else if lower == "patch" || lower == "patchtext" {
+                    any_string(value, &patch_hits)
+                } else {
+                    walk(value)
+                }
+            }),
+            serde_json::Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+
+    walk(input)
 }
 
 #[cfg(test)]
@@ -128,6 +193,51 @@ mod tests {
         assert!(!is_pairing_code_shape("ABCD0189"));
         assert!(!is_pairing_code_shape("abcd2345"));
         assert_eq!(normalize_pairing_code(" abcd2345 "), "ABCD2345");
+    }
+
+    #[test]
+    fn vault_config_guard_covers_path_keys_opencode_payloads_and_patch_headers() {
+        // the file tools' direct path keys
+        assert!(touches_vault_config(&serde_json::json!({
+            "file_path": ".obsidian/app.json"
+        })));
+        assert!(touches_vault_config(&serde_json::json!({
+            "path": "vault/.git/config"
+        })));
+        // OpenCode's edit/write/apply_patch permission payload shape
+        assert!(touches_vault_config(&serde_json::json!({
+            "resources": [".obsidian/app.json"],
+            "metadata": {"files": [{
+                "file": ".obsidian/app.json",
+                "patch": "Index: .obsidian/app.json\n--- a/.obsidian/app.json\n+++ b/.obsidian/app.json\n"
+            }]}
+        })));
+        assert!(touches_vault_config(&serde_json::json!({
+            "resources": [".git/config"],
+            "metadata": {"files": [{"file": ".git/config", "patch": "Index: .git/config"}]}
+        })));
+        assert!(touches_vault_config(&serde_json::json!({
+            "resources": [],
+            "metadata": {"files": [{
+                "file": "other.txt",
+                "patch": "*** Begin Patch\n*** Update File: .obsidian/plugins/x/main.js\n@@\n*** End Patch"
+            }]}
+        })));
+        // patch header alone (no path-shaped field)
+        assert!(touches_vault_config(&serde_json::json!({
+            "patchText": "*** Add File: .git/hooks/pre-commit\n+#!/bin/sh"
+        })));
+        // non-vacuity: a normal source file passes through the same shapes
+        assert!(!touches_vault_config(&serde_json::json!({
+            "resources": ["src/app.ts"],
+            "metadata": {"files": [{
+                "file": "src/app.ts",
+                "patch": "Index: src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n+// .obsidian mention in content is not a target\n"
+            }]}
+        })));
+        assert!(!touches_vault_config(&serde_json::json!({
+            "file_path": "src/app.ts"
+        })));
     }
 
     #[test]

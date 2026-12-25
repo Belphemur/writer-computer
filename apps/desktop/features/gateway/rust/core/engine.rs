@@ -146,6 +146,9 @@ pub(crate) enum DeliverHook {
         body: String,
         questions: Vec<Question>,
     },
+    /// A short failure line replying to a failed settings write: its delivery must not clear
+    /// `last_error` (the setting failure stays visible in `gateway.status`).
+    Failure,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +164,26 @@ pub(crate) enum CreateHook {
         control_room: String,
         chat_id: String,
         meta: Box<ChatMeta>,
+    },
+}
+
+/// What follows a settings write once its result is known (delivered only after the write
+/// succeeds, so the success reply never lies about the host settings).
+#[derive(Debug, Clone)]
+pub(crate) enum SettingFollow {
+    None,
+    /// A regular command reply: `ok` on success, `err` on failure (no clear of last_error).
+    Reply {
+        room: String,
+        ok: String,
+        err: String,
+    },
+    /// `/pair`: bind the control room on success; on failure keep the code and pairing room
+    /// live and reply one failure line.
+    Pair {
+        room_id: String,
+        sender: String,
+        is_direct: bool,
     },
 }
 
@@ -265,10 +288,14 @@ pub(crate) enum EngineAction {
     SettingString {
         key: String,
         value: String,
+        rollback: Option<Box<GatewayConfig>>,
+        follow: SettingFollow,
     },
     SettingList {
         key: String,
         values: Vec<String>,
+        rollback: Option<Box<GatewayConfig>>,
+        follow: SettingFollow,
     },
     FetchExcerpt {
         chat_id: String,
@@ -369,13 +396,13 @@ impl EngineIo {
             EngineAction::SetModel { chat_id, model, .. } => {
                 ActionResult::Agent(self.agent.set_model(chat_id, model.as_deref()))
             }
-            EngineAction::SettingString { key, value } => match &self.settings {
+            EngineAction::SettingString { key, value, .. } => match &self.settings {
                 Some(w) => ActionResult::Setting(w.set_string(key, value)),
-                None => ActionResult::Unit,
+                None => ActionResult::Setting(Ok(())),
             },
-            EngineAction::SettingList { key, values } => match &self.settings {
+            EngineAction::SettingList { key, values, .. } => match &self.settings {
                 Some(w) => ActionResult::Setting(w.set_list(key, values)),
-                None => ActionResult::Unit,
+                None => ActionResult::Setting(Ok(())),
             },
             EngineAction::FetchExcerpt { chat_id, turn_id } => {
                 ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
@@ -494,6 +521,9 @@ pub struct Engine {
     state: GatewayState,
     mode: ConnectionMode,
     pairing_live: Option<LivePairingRoom>,
+    /// A `/pair` setting write is queued; a second `/pair` message in the same batch is ignored
+    /// until it applies.
+    pairing_pending: bool,
     pair_attempts: WindowCounter,
     pair_joins: WindowCounter,
     turn_rate: WindowCounter,
@@ -557,6 +587,7 @@ impl Engine {
             state,
             mode: ConnectionMode::Idle,
             pairing_live: None,
+            pairing_pending: false,
             pair_attempts: WindowCounter::default(),
             pair_joins: WindowCounter::default(),
             turn_rate: WindowCounter::default(),
@@ -660,17 +691,114 @@ impl Engine {
         }
     }
 
-    fn set_setting_string(&mut self, key: &str, value: &str) {
+    fn set_setting_string(
+        &mut self,
+        key: &str,
+        value: &str,
+        rollback: Option<GatewayConfig>,
+        follow: SettingFollow,
+    ) {
         self.outbox.push_back(EngineAction::SettingString {
             key: key.to_string(),
             value: value.to_string(),
+            rollback: rollback.map(Box::new),
+            follow,
         });
     }
 
-    fn set_setting_list(&mut self, key: &str, values: &[String]) {
+    fn set_setting_list(
+        &mut self,
+        key: &str,
+        values: &[String],
+        rollback: Option<GatewayConfig>,
+        follow: SettingFollow,
+    ) {
         self.outbox.push_back(EngineAction::SettingList {
             key: key.to_string(),
             values: values.to_vec(),
+            rollback: rollback.map(Box::new),
+            follow,
+        });
+    }
+
+    /// The one mapping from a persisted gateway string setting to the in-memory config copy,
+    /// applied only after the host write succeeded.
+    fn apply_setting_string_ok(&mut self, key: &str, value: &str, now: u64) {
+        match key {
+            "gateway.homeserver" => {
+                self.config.homeserver = value.to_string();
+                let _ = self.sync_mode(now);
+            }
+            "gateway.bot-user" => {
+                self.config.bot_user = value.to_string();
+                let _ = self.sync_mode(now);
+            }
+            "gateway.default-project" => self.config.default_project = value.to_string(),
+            "gateway.default-agent" => self.config.default_agent = value.to_string(),
+            "gateway.default-model" => self.config.default_model = value.to_string(),
+            _ => {}
+        }
+    }
+
+    /// [`Self::apply_setting_string_ok`] for a list setting (`gateway.allowlist`).
+    fn apply_setting_list_ok(&mut self, key: &str, values: &[String], now: u64) {
+        if key == "gateway.allowlist" {
+            self.config.allowlist = values.to_vec();
+            self.transport.set_allowlist(&self.config.allowlist);
+            let _ = self.sync_mode(now);
+        }
+    }
+
+    fn finish_setting_ok(&mut self, follow: SettingFollow, now: u64) {
+        match follow {
+            SettingFollow::None => {}
+            SettingFollow::Reply { room, ok, .. } => self.deliver(&room, &ok),
+            SettingFollow::Pair {
+                room_id,
+                sender,
+                is_direct,
+            } => {
+                self.pairing_pending = false;
+                self.counters.pairing_paired += 1;
+                if let Err(e) = store::clear_pairing(&self.gateway_dir) {
+                    self.fail(e);
+                }
+                self.pairing_live = None;
+                if is_direct {
+                    self.state.bind_control(&sender, &room_id);
+                    self.save_state();
+                    self.outbox.push_back(EngineAction::SetRoomTag {
+                        room: room_id.clone(),
+                        tag: "writer.control".into(),
+                        on: true,
+                    });
+                }
+                self.deliver(&room_id, "Paired.");
+                let _ = self.sync_mode(now);
+            }
+        }
+    }
+
+    fn finish_setting_fail(&mut self, follow: SettingFollow) {
+        match follow {
+            SettingFollow::None => {}
+            SettingFollow::Reply { room, err, .. } => self.queue_error_line(&room, &err),
+            SettingFollow::Pair { room_id, .. } => {
+                // the code and pairing room stay live so the user can try `/pair` again
+                self.pairing_pending = false;
+                self.queue_error_line(&room_id, "Could not pair.");
+            }
+        }
+    }
+
+    fn queue_error_line(&mut self, room: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.outbox.push_back(EngineAction::Deliver {
+            room: room.to_string(),
+            text: text.to_string(),
+            hook: DeliverHook::Failure,
         });
     }
 
@@ -884,9 +1012,11 @@ impl Engine {
                 },
             ) => {
                 if ok {
-                    self.clear_error();
+                    if !matches!(hook, DeliverHook::Failure) {
+                        self.clear_error();
+                    }
                     match hook {
-                        DeliverHook::Plain => {}
+                        DeliverHook::Plain | DeliverHook::Failure => {}
                         DeliverHook::Notice {
                             chat_id,
                             room_id,
@@ -970,7 +1100,7 @@ impl Engine {
                     }
                     self.counters.sends_failed += 1;
                     match hook {
-                        DeliverHook::Plain => {}
+                        DeliverHook::Plain | DeliverHook::Failure => {}
                         DeliverHook::Notice {
                             chat_id,
                             room_id,
@@ -1280,9 +1410,46 @@ impl Engine {
                     Err(_) => self.queue_deliver(&room, "Could not set the model."),
                 }
             }
-            (EngineAction::SettingString { .. }, ActionResult::Setting(Err(e)))
-            | (EngineAction::SettingList { .. }, ActionResult::Setting(Err(e))) => {
+            (
+                EngineAction::SettingString {
+                    key, value, follow, ..
+                },
+                ActionResult::Setting(Ok(())),
+            ) => {
+                self.apply_setting_string_ok(&key, &value, now);
+                self.finish_setting_ok(follow, now);
+            }
+            (
+                EngineAction::SettingList {
+                    key,
+                    values,
+                    follow,
+                    ..
+                },
+                ActionResult::Setting(Ok(())),
+            ) => {
+                self.apply_setting_list_ok(&key, &values, now);
+                self.finish_setting_ok(follow, now);
+            }
+            (
+                EngineAction::SettingString {
+                    rollback, follow, ..
+                },
+                ActionResult::Setting(Err(e)),
+            )
+            | (
+                EngineAction::SettingList {
+                    rollback, follow, ..
+                },
+                ActionResult::Setting(Err(e)),
+            ) => {
+                if let Some(prev) = rollback {
+                    self.config = *prev;
+                    self.transport.set_allowlist(&self.config.allowlist);
+                    let _ = self.sync_mode(now);
+                }
                 self.fail(e);
+                self.finish_setting_fail(follow);
             }
             (EngineAction::SettingString { .. }, _) | (EngineAction::SettingList { .. }, _) => {}
             (EngineAction::FetchExcerpt { chat_id, turn_id }, ActionResult::Excerpt(excerpt)) => {
@@ -1420,12 +1587,24 @@ impl Engine {
             }
         };
         if request.homeserver != self.config.homeserver {
+            let rollback = self.config.clone();
             self.config.homeserver = request.homeserver.clone();
-            self.set_setting_string("gateway.homeserver", &request.homeserver);
+            self.set_setting_string(
+                "gateway.homeserver",
+                &request.homeserver,
+                Some(rollback),
+                SettingFollow::None,
+            );
         }
         if info.user_id != self.config.bot_user {
+            let rollback = self.config.clone();
             self.config.bot_user = info.user_id.clone();
-            self.set_setting_string("gateway.bot-user", &info.user_id);
+            self.set_setting_string(
+                "gateway.bot-user",
+                &info.user_id,
+                Some(rollback),
+                SettingFollow::None,
+            );
         }
         self.clear_error();
         self.synced = false;
@@ -1719,6 +1898,9 @@ impl Engine {
     }
 
     fn try_pair(&mut self, m: &MessageEvent, code: &str, now: u64) -> PairOutcome {
+        if self.pairing_pending {
+            return PairOutcome::Throttled;
+        }
         let Some(live) = self.pairing_live.clone() else {
             return PairOutcome::Throttled;
         };
@@ -1732,35 +1914,34 @@ impl Engine {
             self.counters.ignored += 1;
             return PairOutcome::Throttled;
         }
-        let paired = match store::consume_pairing(&self.gateway_dir, code, now) {
+        // verify without consuming: the code and the pairing room stay live until the
+        // allowlist write succeeds
+        let verified = match store::verify_pairing(&self.gateway_dir, code, now) {
             Ok(v) => v,
             Err(e) => {
                 self.fail(e);
                 false
             }
         };
-        if !paired {
+        if !verified {
             self.counters.pairing_refused += 1;
             return PairOutcome::Wrong;
         }
-        self.counters.pairing_paired += 1;
+        self.pairing_pending = true;
+        let rollback = self.config.clone();
         self.config.allow_once(&m.sender);
         self.transport.set_allowlist(&self.config.allowlist);
         let allowlist = self.config.allowlist.clone();
-        self.set_setting_list("gateway.allowlist", &allowlist);
-        self.pairing_live = None;
-        // only a direct (DM) pairing room becomes that user's control room
-        if live.is_direct {
-            self.state.bind_control(&m.sender, &live.room_id);
-            self.save_state();
-            self.outbox.push_back(EngineAction::SetRoomTag {
-                room: live.room_id.clone(),
-                tag: "writer.control".into(),
-                on: true,
-            });
-        }
-        self.deliver(&live.room_id, "Paired.");
-        let _ = self.sync_mode(now);
+        self.set_setting_list(
+            "gateway.allowlist",
+            &allowlist,
+            Some(rollback),
+            SettingFollow::Pair {
+                room_id: live.room_id.clone(),
+                sender: m.sender.clone(),
+                is_direct: live.is_direct,
+            },
+        );
         PairOutcome::Paired
     }
 
@@ -2633,9 +2814,18 @@ impl Engine {
                 }
                 match super::agent::resolve_project(&self.root, trimmed) {
                     Ok(choice) => {
+                        let rollback = self.config.clone();
                         self.config.default_project = choice.name.clone();
-                        self.set_setting_string("gateway.default-project", &choice.name);
-                        self.deliver(room, &format!("Default project: {}", choice.name));
+                        self.set_setting_string(
+                            "gateway.default-project",
+                            &choice.name,
+                            Some(rollback),
+                            SettingFollow::Reply {
+                                room: room.to_string(),
+                                ok: format!("Default project: {}", choice.name),
+                                err: "Could not set the default project.".into(),
+                            },
+                        );
                     }
                     Err(e) => {
                         self.deliver(room, &e);
@@ -2657,9 +2847,18 @@ impl Engine {
             }
             Some(id) => match self.match_agent(&id) {
                 Some(canonical) => {
+                    let rollback = self.config.clone();
                     self.config.default_agent = canonical.clone();
-                    self.set_setting_string("gateway.default-agent", &canonical);
-                    self.deliver(room, &format!("Default agent: {canonical}"));
+                    self.set_setting_string(
+                        "gateway.default-agent",
+                        &canonical,
+                        Some(rollback),
+                        SettingFollow::Reply {
+                            room: room.to_string(),
+                            ok: format!("Default agent: {canonical}"),
+                            err: "Could not set the default agent.".into(),
+                        },
+                    );
                 }
                 None => {
                     self.deliver(room, &format!("No such agent: {}", id.trim()));
@@ -2686,9 +2885,18 @@ impl Engine {
             Some(id) => {
                 let trimmed = id.trim();
                 if trimmed.eq_ignore_ascii_case("default") {
+                    let rollback = self.config.clone();
                     self.config.default_model.clear();
-                    self.set_setting_string("gateway.default-model", "");
-                    self.deliver(room, "Default model: agent default");
+                    self.set_setting_string(
+                        "gateway.default-model",
+                        "",
+                        Some(rollback),
+                        SettingFollow::Reply {
+                            room: room.to_string(),
+                            ok: "Default model: agent default".into(),
+                            err: "Could not set the model.".into(),
+                        },
+                    );
                     return;
                 }
                 if trimmed.is_empty() {
@@ -2704,9 +2912,18 @@ impl Engine {
                     self.deliver(room, &format!("No such model: {trimmed}"));
                     return;
                 }
+                let rollback = self.config.clone();
                 self.config.default_model = trimmed.to_string();
-                self.set_setting_string("gateway.default-model", trimmed);
-                self.deliver(room, &format!("Default model: {trimmed}"));
+                self.set_setting_string(
+                    "gateway.default-model",
+                    trimmed,
+                    Some(rollback),
+                    SettingFollow::Reply {
+                        room: room.to_string(),
+                        ok: format!("Default model: {trimmed}"),
+                        err: "Could not set the model.".into(),
+                    },
+                );
             }
         }
     }

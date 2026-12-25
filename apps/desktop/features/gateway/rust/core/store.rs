@@ -163,9 +163,9 @@ pub fn outstanding_pairing(
     Ok(Some(store))
 }
 
-/// Validate and consume a pairing code. A wrong or malformed/expired code leaves the store as it
-/// is (unless expired, which is cleared) and returns `Ok(false)`.
-pub fn consume_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bool, String> {
+/// Validate a pairing code without consuming it. A wrong or malformed/expired code leaves the
+/// store as it is (unless expired, which is cleared) and returns `Ok(false)`.
+pub fn verify_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bool, String> {
     let Some(store) = load_pairing(gateway_dir)? else {
         return Ok(false);
     };
@@ -178,7 +178,16 @@ pub fn consume_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bo
         return Ok(false);
     }
     let submitted = crate::hash::sha256_hex(normalized.as_bytes());
-    if !crate::hash::constant_time_eq(submitted.as_bytes(), store.code_hash.as_bytes()) {
+    Ok(crate::hash::constant_time_eq(
+        submitted.as_bytes(),
+        store.code_hash.as_bytes(),
+    ))
+}
+
+/// Validate and consume a pairing code. A wrong or malformed/expired code leaves the store as it
+/// is (unless expired, which is cleared) and returns `Ok(false)`.
+pub fn consume_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bool, String> {
+    if !verify_pairing(gateway_dir, code, now_ms)? {
         return Ok(false);
     }
     clear_pairing(gateway_dir)?;
