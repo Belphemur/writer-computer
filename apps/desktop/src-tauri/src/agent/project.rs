@@ -293,7 +293,18 @@ fn reject_hidden(rel: &str) -> Res<()> {
     Ok(())
 }
 
+/// Plain confinement for a project read, update or chat start: an in-vault link that stays
+/// inside the vault is followed (like `fs_entry`); only escapes are refused (Decision 8 of
+/// issue #120; moves/archive use [`confine_dir_no_link`]).
 fn confine_dir(root: &Path, rel: &str) -> Res<vault_ops::Confined> {
+    let c = vault_ops::confine(root, rel)?;
+    reject_hidden(&c.rel)?;
+    Ok(c)
+}
+
+/// The confinement of a project the caller is about to move or archive: a path that goes
+/// through any symlink is refused even when it stays inside the vault.
+fn confine_dir_no_link(root: &Path, rel: &str) -> Res<vault_ops::Confined> {
     let lexical = vault_ops::lexical_rel(root, rel)?;
     if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
         return Err(ProjectError::Invalid(format!(
@@ -301,9 +312,7 @@ fn confine_dir(root: &Path, rel: &str) -> Res<vault_ops::Confined> {
             link.display()
         )));
     }
-    let c = vault_ops::confine(root, rel)?;
-    reject_hidden(&c.rel)?;
-    Ok(c)
+    confine_dir(root, rel)
 }
 
 /// The CLI's working directory for a chat: the vault root, or a project folder verified to be
@@ -1141,7 +1150,7 @@ fn archive_plan(c_rel: &str, archive_folder: &str) -> Res<Option<String>> {
 /// What Archive would do with the project in folder `rel`: [`archive_plan`]. What the Archive
 /// dialog shows.
 pub fn archive_destination(root: &Path, rel: &str, archive_folder: &str) -> Res<Option<String>> {
-    let c = confine_dir(&root.canonicalize()?, rel)?;
+    let c = confine_dir_no_link(&root.canonicalize()?, rel)?;
     archive_plan(&c.rel, archive_folder)
 }
 
@@ -1170,7 +1179,7 @@ fn move_project(
     let parent_abs = if dest_parent.is_empty() {
         root.to_path_buf()
     } else {
-        confine_dir(root, dest_parent)?.abs
+        confine_dir_no_link(root, dest_parent)?.abs
     };
     if parent_abs.starts_with(&from.abs) {
         return Err(ProjectError::Invalid(
@@ -1235,7 +1244,7 @@ pub fn archive(
     device: Option<&str>,
 ) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
-    let c = confine_dir(&root, rel)?;
+    let c = confine_dir_no_link(&root, rel)?;
     let text = read_project_md(&c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     let detail = parse_project_md(&text, &c.rel, &c.abs)?
@@ -1259,7 +1268,7 @@ pub fn archive(
         let next = remove_key(&remove_key(&text, KEY_ARCHIVED)?, KEY_ARCHIVED_FROM)?;
         let dest = match from.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
             // a recorded folder that is no longer a valid place falls back to the vault root
-            Some(f) => Some(match confine_dir(&root, f) {
+            Some(f) => Some(match confine_dir_no_link(&root, f) {
                 Ok(t) => split_folder(&t.rel),
                 Err(_) => (String::new(), name),
             }),
@@ -2384,4 +2393,48 @@ custom: value\n---\nfree notes\n";
         .unwrap();
         assert_eq!(p.info.path, "Archive/Projects/Other");
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_project_through_an_in_vault_link_is_read_updated_and_started_but_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Real/Demo")).unwrap();
+        make(&root, "Real/Demo", false, 1000).unwrap();
+        std::fs::create_dir_all(root.join("Projects")).unwrap();
+        std::os::unix::fs::symlink(root.join("Real/Demo"), root.join("Projects/Demo")).unwrap();
+        // read through the in-vault link works (Decision 8: only moves/archive refuse a link)
+        let detail = read(&root, "Projects/Demo").unwrap();
+        assert_eq!(detail.info.name, "Demo");
+        // chat start / cwd resolves through the link to the real folder
+        let cwd = resolve_cwd(&root, Some("Projects/Demo")).unwrap();
+        assert_eq!(cwd, root.join("Real/Demo"));
+        // update through the link writes the project in place
+        update(
+            &root,
+            "Projects/Demo",
+            &ProjectUpdate {
+                description: Some("Updated".into()),
+                ..Default::default()
+            },
+            2000,
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(root.join("Real/Demo").join(PROJECT_FILE))
+            .unwrap()
+            .contains("Updated"));
+        // archive still refuses the path through the link and changes nothing
+        let err = archive(
+            &root,
+            None,
+            "Projects/Demo",
+            true,
+            "Archive",
+            3000,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProjectError::Invalid(ref m) if m.contains("link")), "{err:?}");
+        assert!(root.join("Projects/Demo").symlink_metadata().unwrap().is_symlink());
+    }
+
 }

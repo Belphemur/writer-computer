@@ -356,10 +356,9 @@ impl ChatPort for DesktopChats {
                 let body_start = chat_store::chat_frontmatter(&markdown)?.body_start;
                 let comment = chat_store::parse_body(&markdown[body_start..]).handoff?;
                 let device = (self.device_id)()?;
-                if meta.owner.as_deref() != Some(device.as_str())
-                    || comment.to != device
-                    || Some(comment.epoch) != meta.owner_epoch
-                {
+                let owner = meta.owner.as_deref()?;
+                let mine = owner == device || crate::device::is_own_replaced_id(&device, owner);
+                if !mine || comment.to != owner || Some(comment.epoch) != meta.owner_epoch {
                     return None;
                 }
                 Some(handoff_seed_text(&comment))
@@ -1195,19 +1194,20 @@ mod tests {
                 .join("../tests/fixtures/agent-chat-notes/basic.md"),
         )
         .unwrap();
-        // a note owned by the pre-rotation id is not this desktop's once it resolves its id
+        // a note owned by the pre-rotation id stays this desktop's: the replaced id is kept
+        // in `previous` and the note is still writable (it is re-claimed with an epoch bump on
+        // its next save)
         chat_store::save(&root, OWNER_ID, &note, None).unwrap();
         chat_store::claim_if_unowned(&root, OWNER_ID, &old.id, 1000, &chat_store::Quiet).unwrap();
-        let before = chat_store::load(&root, OWNER_ID).unwrap().1;
         let chats = DesktopChats::for_app_data(Arc::new(|_| None), Some(app.path().to_path_buf()));
         chats.session_started(&root, "main", &session_info("ses-rotated"));
         let rotated = crate::device::existing_id(app.path()).expect("the port resolved an id");
         assert_ne!(rotated, old.id, "a host-name change rotates once");
-        assert_eq!(
-            before,
-            chat_store::load(&root, OWNER_ID).unwrap().1,
-            "the port does not write the replaced id's note"
-        );
+        let (meta, _) =
+            chat_store::parse_note(&chat_store::load(&root, OWNER_ID).unwrap().1).unwrap();
+        assert_eq!(meta.session_id.as_deref(), Some("ses-rotated"));
+        assert_eq!(meta.owner.as_deref(), Some(old.id.as_str()));
+        assert_eq!(meta.owner_epoch, Some(1));
         // a note owned by the resolved id is this device's: the port writes its session field
         const OTHER_ID: &str = "aaaaaaaa-0000-4000-8000-000000000002";
         let other_note = note.replace(OWNER_ID, OTHER_ID);

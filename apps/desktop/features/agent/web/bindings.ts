@@ -1017,6 +1017,11 @@ export type LinkKind =
 export type LoadedChat = {
 	summary: ChatSummary,
 	markdown: string,
+	/**
+	 *  A note owned by another device (spec 3.1) is read-only here: the pane disables the
+	 *  composer and shows the read-only state from the load itself.
+	 */
+	readOnly: boolean,
 };
 
 export type Manifest = {

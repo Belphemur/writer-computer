@@ -87,6 +87,7 @@ const tokenKey = (t: Trigger) => `${t.char}${t.start}:${t.query}`;
 export function placeholder(chat: Chat, startsBranch: boolean): string {
   // a chat handed to another device is read-only here: the composer shows the refusal notice
   if (chat.ownershipRefused) return CHAT_OWNERSHIP_REFUSED_NOTICE;
+  if (chat.noteMissing) return "The chat note is gone: save it as a new note above";
   // a branched chat's first message: the summary above is the context, the user writes the ask
   if (startsBranch && chat.state === "idle" && chat.turns.length === 0) {
     return "Write a message to start the chat";

@@ -229,16 +229,42 @@ pub fn lexical_rel(root: &Path, input: &str) -> Result<String, VaultOpError> {
     let p = Path::new(input);
     let owned: PathBuf;
     let rel: &Path = if p.is_absolute() {
-        if let Ok(r) = p.strip_prefix(root) {
-            owned = r.to_path_buf();
+        if let Some(rel) = p.strip_prefix(root).ok() {
+            owned = rel.to_path_buf();
         } else {
             let canon = root
                 .canonicalize()
                 .map_err(|e| VaultOpError::Io(e.to_string()))?;
-            owned = p
-                .strip_prefix(&canon)
-                .map_err(|_| VaultOpError::Invalid(format!("{input} is outside the vault")))?
-                .to_path_buf();
+            if let Some(rel) = p.strip_prefix(&canon).ok() {
+                owned = rel.to_path_buf();
+            } else {
+                // An absolute path spelled through a symlinked ancestor (macOS `/tmp` →
+                // `/private/tmp`, a vault reached through an alias): the outermost ancestor
+                // whose canonical form is the canonical root keeps the spelling's relative
+                // part. `..` is refused first, and the vault-relative result is validated by
+                // `plain_parts`.
+                if p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(VaultOpError::Invalid(format!(
+                        "{input} has ..: paths are relative to the vault root, never the working directory"
+                    )));
+                }
+                let mut matched: Option<PathBuf> = None;
+                for anc in p.ancestors().skip(1) {
+                    if anc.canonicalize().ok().as_deref() == Some(canon.as_path()) {
+                        matched = Some(p.strip_prefix(anc).unwrap_or(p).to_path_buf());
+                    }
+                }
+                match matched {
+                    Some(rel) => owned = rel,
+                    None => {
+                        return Err(VaultOpError::Invalid(format!(
+                            "{input} is outside the vault"
+                        )))
+                    }
+                }
+            }
         }
         &owned
     } else {
@@ -1657,6 +1683,28 @@ mod tests {
         std::fs::rename(&other, &abs).unwrap();
         assert!(!write_bytes_if_unchanged(&abs, b"three", &seen).unwrap());
         assert_eq!(std::fs::read(&abs).unwrap(), b"two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lexical_rel_strips_an_absolute_alias_ancestor_and_refuses_dot_dot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("real/vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Home.md"), "x").unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        // absolute path spelled through the alias resolves to the same vault-relative path
+        assert_eq!(
+            lexical_rel(&root, alias.join("Home.md").to_str().unwrap()).unwrap(),
+            "Home.md"
+        );
+        // `..` in the alias spelling is refused, never resolved
+        let traversal = format!("{}/../vault/Home.md", alias.display());
+        assert!(lexical_rel(&root, &traversal).is_err());
+        // outside the vault is still refused
+        assert!(lexical_rel(&root, base.join("elsewhere.md").to_str().unwrap()).is_err());
     }
 
     #[test]

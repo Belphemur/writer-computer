@@ -361,7 +361,7 @@ pub fn list(root: &Path, app_dir: &Path) -> Result<Listing, DeviceTabsError> {
     let ours = |id: &str| {
         identity
             .as_ref()
-            .is_some_and(|i| i.id == id || i.previous.as_deref() == Some(id))
+            .is_some_and(|i| i.id == id || i.previous.iter().any(|p| p == id))
     };
     let mut listing = Listing::default();
     for entry in entries.flatten() {

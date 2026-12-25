@@ -7,7 +7,11 @@ import { useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { branchAgentChat, regenerateAgentChatTitle } from "@features/agent/web/hooks/agent-api";
 import { useBranching } from "@features/agent/web/hooks/use-agent";
-import { applyOwnershipRefusal, isOwnershipRefusal } from "@features/agent/web/stores/agent-store";
+import {
+  applyOwnershipRefusal,
+  discardDeletedChat,
+  isOwnershipRefusal,
+} from "@features/agent/web/stores/agent-store";
 import { nestChats } from "@features/agent/web/lib/chat-family";
 import {
   canRegenerateTitle,
@@ -403,6 +407,8 @@ export function HistoryList({
       );
       // a rename moves the note's file (its name follows its title): the open tab follows
       if (done) followChatNoteRename(chat.path, done.path);
+      // a deliberate delete closes the open tab (its note is gone; nothing is saved back)
+      if (action === "delete") discardDeletedChat(chat.chatId);
       setRenaming(null);
       setDeleting(null);
       await reload();
@@ -473,6 +479,7 @@ export function HistoryList({
     for (const c of stale) {
       try {
         await client.action(c.chatId, "delete", undefined, c.owner ?? null, c.ownerEpoch ?? null);
+        discardDeletedChat(c.chatId);
         moved++;
       } catch (e) {
         const message = describe(e);

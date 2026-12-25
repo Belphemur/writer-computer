@@ -1509,19 +1509,18 @@ fn save_with_refuses_to_resurrect_a_deleted_note_for_an_owned_expectation() {
     };
     let err = save_with(&root, ID, &incoming, None, &stale, &count).unwrap_err();
     match err {
-        ChatStoreError::OwnershipChanged { owner, epoch } => {
-            assert_eq!(owner.as_deref(), Some("dev-a"));
-            assert_eq!(epoch, Some(1));
+        ChatStoreError::NotFound(message) => {
+            assert_eq!(message, chat_missing_message());
         }
-        other => panic!("expected OwnershipChanged, got {other:?}"),
+        other => panic!("expected NotFound(missing note), got {other:?}"),
     }
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert!(find(&root, ID).unwrap().is_none());
-    // a half expectation naming only an epoch is refused too
+    // a half expectation naming only an epoch is refused too (a missing note, never a handoff)
     let half = ExpectedWriter::at(None, Some(1));
     assert!(matches!(
         save_with(&root, ID, &incoming, None, &half, &Quiet),
-        Err(ChatStoreError::OwnershipChanged { .. })
+        Err(ChatStoreError::NotFound(_))
     ));
     assert!(find(&root, ID).unwrap().is_none());
 

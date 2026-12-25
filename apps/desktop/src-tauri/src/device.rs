@@ -83,6 +83,7 @@ impl GlobalsGuard {
         set_host_mode(false);
         set_configured("");
         set_sharing(true);
+        *RESOLVED.write() = None;
         Self { _lock: lock }
     }
 }
@@ -93,6 +94,7 @@ impl Drop for GlobalsGuard {
         set_host_mode(false);
         set_configured("");
         set_sharing(true);
+        *RESOLVED.write() = None;
     }
 }
 
@@ -151,28 +153,67 @@ pub fn valid_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// The id file: the id, the host name it was made on, and the id it replaced (if any).
-fn read_id_file(app_dir: &Path) -> Option<(Identity, String)> {
-    let text = std::fs::read_to_string(app_dir.join(ID_FILE)).ok()?;
+/// The id file: the id, the host name it was made on, and every id it replaced (one per line,
+/// newest first). A mixed line order from older files is still read as "all the ids after the
+/// host are mine".
+fn read_id_file(app_dir: &Path) -> std::io::Result<Option<(Identity, String)>> {
+    let text = match std::fs::read_to_string(app_dir.join(ID_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // a read error (permissions, IO) is never a reason to mint/rotate a new identity
+        Err(e) => return Err(e),
+    };
     let mut lines = text.lines().map(str::trim);
-    let id = lines.next()?.to_string();
+    let id = lines.next().unwrap_or_default().to_string();
+    if !valid_id(&id) {
+        // corrupt/legacy content: repair by minting once (the existing behaviour)
+        return Ok(None);
+    }
     let host = lines.next().unwrap_or_default().to_string();
-    let previous = lines.next().filter(|p| valid_id(p)).map(str::to_string);
-    valid_id(&id).then_some((Identity { id, previous }, host))
+    let previous: Vec<String> = lines
+        .filter(|p| valid_id(p))
+        .map(str::to_string)
+        .collect();
+    Ok(Some((Identity { id, previous }, host)))
 }
 
-/// This device's id, and the id it replaced when the host name changed.
+/// This device's id and every id it replaced when the host name changed. A copied app-data
+/// folder also claims the old chats (the epoch bump on claim is the fence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub id: String,
-    /// The id this one replaced (the id file was made on another host name, or the app data dir
-    /// was copied to another machine): the files named after it are no other device's.
-    pub previous: Option<String>,
+    /// The ids this one replaced, newest first (the id file was made on another host name, or
+    /// the app data dir was copied to another machine): the files named after them are this
+    /// device's own.
+    pub previous: Vec<String>,
+}
+
+/// This process's resolved identity (the last identity read), so the ownership checks that only
+/// receive the current id string (the CLI and Tauri commands alike) still know every replaced id.
+static RESOLVED: RwLock<Option<Identity>> = RwLock::new(None);
+
+fn register(identity: &Identity) {
+    *RESOLVED.write() = Some(identity.clone());
+}
+
+/// The one rule for "is `owner` one of this device's ids": its current id or any id it replaced.
+pub(crate) fn is_own_replaced_id(current: &str, owner: &str) -> bool {
+    if current == owner {
+        return true;
+    }
+    RESOLVED
+        .read()
+        .as_ref()
+        .is_some_and(|i| i.id == current && i.previous.iter().any(|p| p == owner))
 }
 
 /// This device's identity if it has one made, without making it (a read that must not write).
 pub fn existing_identity(app_dir: &Path) -> Option<Identity> {
-    read_id_file(app_dir).map(|(identity, _)| identity)
+    let found = read_id_file(app_dir).ok().flatten().map(|(identity, _)| identity);
+    if let Some(identity) = &found {
+        register(identity);
+    }
+    found
 }
 
 /// This device's id if it has one made, without making it.
@@ -183,46 +224,66 @@ pub fn existing_id(app_dir: &Path) -> Option<String> {
 /// This device's stable random id, made (and kept) the first time. Not in the vault: a vault
 /// synced to two machines must see two ids. The id file also holds the host name it was made on;
 /// when the host name is not that any more a new id is made so two machines never share one, and
-/// the old one is kept as `previous`.
+/// every old id stays known in `previous`. A host name that cannot be read (or an id-file read
+/// error) never rotates it.
 pub fn identity(app_dir: &Path) -> std::io::Result<Identity> {
-    identity_on(app_dir, &hostname().unwrap_or_default())
+    identity_with(app_dir, hostname().as_deref(), false)
 }
 
 /// [`identity`] for a given host name (the seam the tests use).
 pub fn identity_on(app_dir: &Path, host: &str) -> std::io::Result<Identity> {
-    identity_with(app_dir, host, false)
+    identity_with(app_dir, Some(host), false)
 }
 
 /// The headless host's identity: keeps the stored id when the host name differs (one process,
 /// one data dir, never copied between machines; a container recreate or image upgrade must not
 /// rotate it, SPECs/server-mode-spec.md 2.1).
 pub fn identity_pinned(app_dir: &Path) -> std::io::Result<Identity> {
-    identity_pinned_on(app_dir, &hostname().unwrap_or_default())
+    identity_with(app_dir, hostname().as_deref(), true)
 }
 
 /// [`identity_pinned`] for a given host name (the seam the tests use).
 pub fn identity_pinned_on(app_dir: &Path, host: &str) -> std::io::Result<Identity> {
-    identity_with(app_dir, host, true)
+    identity_with(app_dir, Some(host), true)
 }
 
-fn identity_with(app_dir: &Path, host: &str, pinned: bool) -> std::io::Result<Identity> {
+fn identity_with(
+    app_dir: &Path,
+    host: Option<&str>,
+    pinned: bool,
+) -> std::io::Result<Identity> {
     let pinned = pinned || host_mode();
-    let old = read_id_file(app_dir);
+    let old = read_id_file(app_dir)?;
     if let Some((identity, made_on)) = &old {
-        if pinned || made_on == host {
+        // pinned host, unknown host name, or the stored host name matching (an empty stored
+        // host name means "made before a host name was known"): keep the id, never rotate
+        if pinned
+            || host.is_none()
+            || made_on.is_empty()
+            || host.is_some_and(|h| made_on == h)
+        {
+            register(identity);
             return Ok(identity.clone());
         }
     }
     std::fs::create_dir_all(app_dir)?;
     let id = uuid::Uuid::new_v4().to_string();
-    let previous = old.map(|(identity, _)| identity.id);
-    let text = format!(
-        "{id}\n{host}\n{}\n",
-        previous.as_deref().unwrap_or_default()
-    );
+    let mut previous: Vec<String> = Vec::new();
+    if let Some((old_identity, _)) = old {
+        previous.push(old_identity.id);
+        previous.extend(old_identity.previous);
+    }
+    let host_line = host.unwrap_or_default();
+    let mut text = format!("{id}\n{host_line}\n");
+    for prev in &previous {
+        text.push_str(prev);
+        text.push('\n');
+    }
     crate::plugins::write_atomic(app_dir, ID_FILE, text.as_bytes())
         .map_err(std::io::Error::other)?;
-    Ok(Identity { id, previous })
+    let identity = Identity { id, previous };
+    register(&identity);
+    Ok(identity)
 }
 
 /// [`identity`]'s id alone.
@@ -290,13 +351,13 @@ mod tests {
         std::fs::write(app.path().join(ID_FILE), "cloned-id\nsome-other-host\n").unwrap();
         let made = identity_on(app.path(), "this-host").unwrap();
         assert_ne!(made.id, "cloned-id");
-        assert_eq!(made.previous.as_deref(), Some("cloned-id"));
+        assert_eq!(made.previous, ["cloned-id"]);
         // then it is stable, and the previous id stays known
         assert_eq!(identity_on(app.path(), "this-host").unwrap(), made);
         assert_eq!(existing_identity(app.path()), Some(made));
         // a first run replaced nothing
         let fresh = TempDir::new().unwrap();
-        assert_eq!(identity_on(fresh.path(), "h").unwrap().previous, None);
+        assert!(identity_on(fresh.path(), "h").unwrap().previous.is_empty());
     }
 
     #[test]
@@ -306,7 +367,7 @@ mod tests {
         std::fs::write(app.path().join(ID_FILE), "host-id-1\nwriter-server\n").unwrap();
         let kept = identity_pinned_on(app.path(), "another-host").unwrap();
         assert_eq!(kept.id, "host-id-1");
-        assert_eq!(kept.previous, None);
+        assert!(kept.previous.is_empty());
         // a first run makes one, then keeps it across host names too
         let fresh = TempDir::new().unwrap();
         let first = identity_pinned_on(fresh.path(), "host-a").unwrap();
@@ -330,7 +391,7 @@ mod tests {
         set_host_mode(false);
         let rotated = identity_on(app.path(), "a-different-host").unwrap();
         assert_ne!(rotated.id, "host-id-1");
-        assert_eq!(rotated.previous.as_deref(), Some("host-id-1"));
+        assert_eq!(rotated.previous, ["host-id-1"]);
     }
 
     #[test]
@@ -346,11 +407,34 @@ mod tests {
         // an id kept on this host is stable
         let stable = identity_on(app.path(), &hostname().unwrap_or_default()).unwrap();
         assert_eq!(stable.id, resolved);
+        // the replaced id is kept in the full previous list, and a second rotation keeps both
+        let first = existing_identity(app.path()).unwrap();
+        assert_eq!(first.previous, [old.id.clone()]);
+        let second = identity_on(app.path(), "a-third-host").unwrap();
+        assert_eq!(second.previous, [first.id.clone(), old.id.clone()]);
+        assert!(is_own_replaced_id(&second.id, &old.id));
+        assert!(is_own_replaced_id(&second.id, &first.id));
         // a fresh app data folder mints one
         let fresh = TempDir::new().unwrap();
         let minted = desktop_id(fresh.path()).expect("minted");
         assert!(valid_id(&minted));
         assert_eq!(existing_id(fresh.path()), Some(minted));
+    }
+
+    #[test]
+    fn an_unknown_host_name_or_an_id_file_read_error_never_rotates_the_id() {
+        let _g = GlobalsGuard::new();
+        let app = TempDir::new().unwrap();
+        let made = identity_with(app.path(), Some("host-a"), false).unwrap();
+        // host name unavailable (None): keep the stored identity
+        let kept = identity_with(app.path(), None, false).unwrap();
+        assert_eq!(kept, made);
+        assert_eq!(existing_identity(app.path()), Some(made.clone()));
+        // an id file that cannot be read as a file (a directory there): Err, never a new id
+        let broken = TempDir::new().unwrap();
+        std::fs::create_dir_all(broken.path().join(ID_FILE)).unwrap();
+        assert!(identity_with(broken.path(), Some("host-b"), false).is_err());
+        assert_eq!(existing_identity(broken.path()), None);
     }
 
     #[test]

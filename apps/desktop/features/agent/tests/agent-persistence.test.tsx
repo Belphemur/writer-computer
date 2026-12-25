@@ -53,6 +53,8 @@ import {
 } from "@features/agent/web/lib/reduce";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
+  CHAT_NOT_FOUND,
+  CHAT_NOTE_MISSING_NOTICE,
   CHAT_OWNERSHIP_REFUSED,
   CHAT_OWNERSHIP_REFUSED_NOTICE,
   configureAgentRuntimeForTests,
@@ -557,8 +559,16 @@ function fakeHistory(over: Partial<ChatHistoryClient> = {}) {
   }[] = [];
   const client: ChatHistoryClient = {
     list: vi.fn(async () => [SUMMARY]),
-    load: vi.fn(async () => ({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) })),
-    peek: vi.fn(async () => ({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) })),
+    load: vi.fn(async () => ({
+      summary: SUMMARY,
+      markdown: serializeChatNote(NOTE_DOC()),
+      readOnly: false,
+    })),
+    peek: vi.fn(async () => ({
+      summary: SUMMARY,
+      markdown: serializeChatNote(NOTE_DOC()),
+      readOnly: false,
+    })),
     adopt: vi.fn(async () => {}),
     save: vi.fn(async (a) => {
       saves.push(a);
@@ -793,6 +803,8 @@ describe("autosave from the store", () => {
     expect(get().chats[id]!.state).toBe("ended");
     expect(get().chats[id]!.localNotice).toContain("another device");
     expect(isComposerDisabled(get().chats[id]!)).toBe(true);
+    // a refused first send puts the typed text back in the draft
+    expect(get().drafts[id]?.text).toBe("hi");
     const plainEnded = reduceEvent(createChat("plain"), {
       type: "session-ended",
       reason: "closed",
@@ -1147,7 +1159,9 @@ describe("autosave from the store", () => {
       expect(get().chats[staleB.chatId]!.ownershipRefused).toBe(true);
       expect(get().chats[staleB.chatId]!.state).toBe("ended");
       expect(get().chats[staleB.chatId]!.localNotice).toContain("another device");
-      expect(get().chats[staleA.chatId]!.ownershipRefused).toBeUndefined();
+      // the deliberately deleted chat's tab is closed (its note is gone; nothing saved back)
+      expect(get().chats[staleA.chatId]).toBeUndefined();
+      expect(get().order).not.toContain(staleA.chatId);
       expect(close).toHaveBeenCalledWith({ chatId: staleB.chatId });
     } finally {
       act(() => root.unmount());
@@ -1328,7 +1342,7 @@ describe("handoff comment clearing on session-started", () => {
     };
     const loaded = serializeChatNote(doc);
     const { client, saves } = fakeHistory({
-      load: vi.fn(async () => ({ summary: SUMMARY, markdown: loaded })),
+      load: vi.fn(async () => ({ summary: SUMMARY, markdown: loaded, readOnly: false })),
     });
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
     configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
@@ -1841,6 +1855,51 @@ describe("openSavedChat", () => {
     expect(client.load).toHaveBeenCalledTimes(1);
   });
 
+  it("loads a chat owned by another device read-only with the composer disabled", async () => {
+    const { client } = fakeHistory({
+      load: vi.fn(async () => ({
+        summary: SUMMARY,
+        markdown: serializeChatNote(NOTE_DOC()),
+        readOnly: true,
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    await get().openSavedChat("saved-1");
+    const chat = get().chats["saved-1"]!;
+    expect(chat.ownershipRefused).toBe(true);
+    expect(chat.state).toBe("ended");
+    expect(chat.localNotice).toBe(CHAT_OWNERSHIP_REFUSED_NOTICE);
+    expect(isComposerDisabled(chat)).toBe(true);
+    // the composer refuses to send anything for this chat
+    await get().sendMessage("not allowed");
+    expect(get().drafts["saved-1"]?.text ?? "").toBe("");
+  });
+
+  it("reports a vanished note as the missing-note state and saves the transcript as a new note", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    await get().openSavedChat("saved-1");
+    notifyChatSaveErrorForTests("saved-1", new Error(`Not found: ${CHAT_NOT_FOUND}`));
+    const missing = get().chats["saved-1"]!;
+    expect(missing.noteMissing).toBe(true);
+    expect(missing.ownershipRefused).toBeFalsy();
+    expect(missing.saveError).toContain(CHAT_NOT_FOUND);
+    expect(missing.localNotice).toBe(CHAT_NOTE_MISSING_NOTICE);
+    expect(isComposerDisabled(missing)).toBe(true);
+    // "Save as new note" drops the old ownership expectation and saves again unowned
+    get().saveMissingChatAsNewNote("saved-1");
+    expect(get().chats["saved-1"]!.noteMissing).toBe(false);
+    expect(get().notes["saved-1"]!.meta.owner ?? null).toBeNull();
+    await settle(30);
+    expect(saves.length).toBeGreaterThan(0);
+    expect(saves[saves.length - 1]!.owner ?? null).toBeNull();
+    expect(saves[saves.length - 1]!.epoch ?? null).toBeNull();
+  });
+
   /** A `load` the test settles itself: the wait the user sees. */
 
   it("shows the tab, its title and a loading state at once, before the note is read", async () => {
@@ -1857,7 +1916,7 @@ describe("openSavedChat", () => {
     expect(get().view).toBe("chat");
     expect(chat().title).toBe("Plan the review");
     expect(chat().opening).toBe(true);
-    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()), readOnly: false });
     await opening;
     expect(chat().opening).toBeUndefined();
     expect(chat().turns).toHaveLength(2);
@@ -1873,7 +1932,7 @@ describe("openSavedChat", () => {
     const second = get().openSavedChat("saved-1");
     const third = get().openSavedChat("saved-1");
     expect(second).toBe(first);
-    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()), readOnly: false });
     await Promise.all([first, second, third]);
     expect(client.load).toHaveBeenCalledTimes(1);
     expect(get().order).toEqual(["saved-1"]);
@@ -1909,7 +1968,7 @@ describe("openSavedChat", () => {
     expect(close).toHaveBeenCalledTimes(1);
     get().closeChat(id);
     await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
-    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()), readOnly: false });
     await opening;
   });
 
@@ -1924,7 +1983,7 @@ describe("openSavedChat", () => {
     expect(get().chats["saved-1"]).toBeUndefined();
     const second = get().openSavedChat("saved-1");
     expect(get().chats["saved-1"]?.opening).toBe(true);
-    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) });
+    d.resolve({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()), readOnly: false });
     await Promise.all([first, second]);
     expect(client.load).toHaveBeenCalledTimes(1);
     expect(get().activeChatId).toBe("saved-1");
@@ -2023,7 +2082,7 @@ describe("openSavedChat", () => {
 
   it("a note that cannot be read sets an error and changes nothing", async () => {
     const { client } = fakeHistory({
-      load: vi.fn(async () => ({ summary: SUMMARY, markdown: "not a chat note" })),
+      load: vi.fn(async () => ({ summary: SUMMARY, markdown: "not a chat note", readOnly: false })),
     });
     configureChatPersistenceForTests({ history: client, reload: async () => false });
     configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
@@ -2058,6 +2117,7 @@ describe("openSavedChat", () => {
       load: vi.fn(async () => ({
         summary: SUMMARY,
         markdown: serializeChatNote(NOTE_DOC({ model: "claude-haiku-5-5" })),
+        readOnly: false,
       })),
     });
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
@@ -2079,6 +2139,7 @@ describe("openSavedChat", () => {
       load: vi.fn(async () => ({
         summary: SUMMARY,
         markdown: serializeChatNote(NOTE_DOC({ model: null, modelDefault: true })),
+        readOnly: false,
       })),
     });
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
@@ -2280,7 +2341,7 @@ describe("history and project home in the pane", () => {
     hoisted.invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "plugin:agent|agent_list_chats") return [SUMMARY];
       if (cmd === "plugin:agent|agent_load_chat")
-        return { summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) };
+        return { summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()), readOnly: false };
       return undefined;
     });
     configureChatPersistenceForTests({ reload: async () => false });
@@ -2319,7 +2380,7 @@ describe("history and project home in the pane", () => {
       if (cmd === "plugin:agent|agent_list_chats") return [SUMMARY];
       if (cmd === "plugin:agent|agent_load_chat") {
         await held;
-        return { summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) };
+        return { summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()), readOnly: false };
       }
       return undefined;
     });
@@ -2469,7 +2530,7 @@ describe("the not-sent mark follows what the backend says", () => {
     const markdown = held.saves.at(-1)!.markdown;
     const opening = get().openSavedChat(id);
     const read = async () => {
-      load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown });
+      load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown, readOnly: false });
       await opening;
     };
     return { ...held, id, read };
@@ -2520,7 +2581,7 @@ describe("the not-sent mark follows what the backend says", () => {
     );
     const markdown = saves.at(-1)!.markdown;
     const opening = get().openSavedChat(id);
-    load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown });
+    load.resolve({ summary: { ...SUMMARY, chatId: id }, markdown, readOnly: false });
     await opening;
     const card = () => chat().turns[0]!.blocks.find((b) => b.kind === "steer");
     expect(card()).toMatchObject({ undelivered: true });
@@ -2535,7 +2596,7 @@ describe("the not-sent mark follows what the backend says", () => {
     let holding = false;
     const held: (() => void)[] = [];
     const { client } = fakeHistory({
-      load: async () => ({ summary: SUMMARY, markdown: disk }),
+      load: async () => ({ summary: SUMMARY, markdown: disk, readOnly: false }),
       save: async (a) => {
         if (holding) await new Promise<void>((done) => held.push(done));
         disk = a.markdown;

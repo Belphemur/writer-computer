@@ -364,6 +364,10 @@ export type Chat = {
   /** Another device took ownership of the note: this tap must neither save nor run the chat
    *  (spec 3.1/3.2). In memory only; a successful save or opening the note clears it. */
   ownershipRefused?: boolean;
+  /** The chat's note no longer exists on disk (deleted elsewhere or lost in a sync): saving is
+   *  stopped and the pane offers "Save as new note" instead of reporting an ownership handoff
+   *  (spec 3.1). In memory only; a successful save clears it. */
+  noteMissing?: boolean;
   /** The notes this chat changed (the tray row and the Session changes tab). Read through
    *  `selectSessionChanges`. */
   sessionChanges?: SessionChangesState;

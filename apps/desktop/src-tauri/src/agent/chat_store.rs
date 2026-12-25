@@ -211,17 +211,29 @@ impl From<PatchError> for ChatStoreError {
 #[serde(rename_all = "camelCase")]
 struct ChatErrorsFile {
     ownership_refused: String,
+    not_found: String,
 }
 
 /// The stable refusal text the pane matches when a note on disk is owned by another device
 /// (spec 3.1). One shared source: `shared/agent-chat-errors.json`.
 pub fn ownership_refused_message() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| {
-        let file: ChatErrorsFile =
-            serde_json::from_str(include_str!("../../../shared/agent-chat-errors.json"))
-                .expect("shared/agent-chat-errors.json is valid");
-        file.ownership_refused
+    TEXT.get_or_init(|| chat_errors().ownership_refused.clone())
+}
+
+/// The shared error text for a chat note that no longer exists on disk (deleted elsewhere or
+/// lost in a sync): never reported as an ownership handoff (spec 3.1). One source:
+/// `shared/agent-chat-errors.json`, twin `chatErrors.notFound`.
+pub fn chat_missing_message() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| chat_errors().not_found.clone())
+}
+
+fn chat_errors() -> &'static ChatErrorsFile {
+    static FILE: OnceLock<ChatErrorsFile> = OnceLock::new();
+    FILE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/agent-chat-errors.json"))
+            .expect("shared/agent-chat-errors.json is valid")
     })
 }
 
@@ -299,7 +311,12 @@ pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
     }
     match meta.owner.as_deref() {
         None => Ok(()),
-        Some(owner) if device == Some(owner) => Ok(()),
+        Some(owner)
+            if device == Some(owner)
+                || device.is_some_and(|d| crate::device::is_own_replaced_id(d, owner)) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(ownership_changed(meta)),
     }
 }
@@ -1654,7 +1671,13 @@ fn remove_optional_key(text: &str, name: &str) -> Result<String> {
 
 /// Write the note at `abs` through the one note write path with the store's size bound and own-write
 /// mark; returns the exact text committed (after the bound and any stamping).
-fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> Result<String> {
+fn write_store_note(
+    root: &Path,
+    abs: &Path,
+    text: &str,
+    origin: vault_ops::Origin,
+    on_write: OnWrite,
+) -> Result<String> {
     let confined = confine_chat_abs(root, abs)?;
     let abs = confined.as_path();
     let mut final_text: Option<String> = None;
@@ -1666,7 +1689,7 @@ fn write_store_note(root: &Path, abs: &Path, text: &str, on_write: OnWrite) -> R
         final_text = Some(bounded.clone());
         Ok(bounded)
     };
-    vault_ops::write_note_at_shaped(root, abs, text, vault_ops::Origin::Edit, &mut shape)?;
+    vault_ops::write_note_at_shaped(root, abs, text, origin, &mut shape)?;
     Ok(final_text.unwrap_or_else(|| text.to_string()))
 }
 
@@ -1752,7 +1775,7 @@ pub fn update_session_fields_result(
             text: None,
         }));
     }
-    let final_text = write_store_note(root, &abs, &next, on_write)?;
+    let final_text = write_store_note(root, &abs, &next, vault_ops::Origin::Mechanical, on_write)?;
     remember(root, chat_id, &abs);
     let summary = finish(root, &abs)?;
     Ok(Some(SessionFieldsUpdate {
@@ -1790,7 +1813,7 @@ pub fn claim_if_unowned(
         t = set(&t, K_OWNER_EPOCH, &json!(1))?;
         t = set(&t, K_OWNER_AT, &json!(now))?;
         let t = finish_newline(&t);
-        write_store_note(root, &abs, &t, on_write)?;
+        write_store_note(root, &abs, &t, vault_ops::Origin::Mechanical, on_write)?;
         remember(root, chat_id, &abs);
         return finish(root, &abs);
     }
@@ -1798,6 +1821,72 @@ pub fn claim_if_unowned(
         return finish(root, &abs);
     }
     Err(ownership_changed(&meta))
+}
+
+/// Rewrite a note owned by one of this device's replaced ids (`device::Identity.previous`) to
+/// the current device id with the epoch bumped once (`spec 3.1`): the fence a host-name change
+/// leaves. Returns `None` when the note is not owned by a replaced id (nothing written). The
+/// write is mechanical (ownership only, not a content edit).
+pub fn reclaim_replaced_owner(
+    root: &Path,
+    chat_id: &str,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<Option<ChatSummary>> {
+    check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the claiming device id is not a valid one-line device id".into(),
+        ));
+    }
+    let _guard = write_lock().lock();
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(None);
+    };
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    let Some(owner) = meta.owner.as_deref() else {
+        return Ok(None);
+    };
+    if owner == device_id
+        || !crate::device::is_own_replaced_id(device_id, owner)
+    {
+        return Ok(None);
+    }
+    reclaim_meta(root, &abs, &meta, device_id, now, on_write)?;
+    finish(root, &abs).map(Some)
+}
+
+/// The ownership patch behind [`reclaim_replaced_owner`] and an action on a replaced-owner note:
+/// the caller holds the store write lock.
+fn reclaim_meta(
+    root: &Path,
+    abs: &Path,
+    meta: &ChatMeta,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<ChatMeta> {
+    if !ownership_shape_ok(meta) || meta.owner.is_none() || meta.owner_epoch.is_none() {
+        return Err(ownership_changed(meta));
+    }
+    let epoch = meta
+        .owner_epoch
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| ownership_changed(meta))?;
+    let text = read_whole(abs)?;
+    let mut t = set(&text, K_OWNER, &json!(device_id))?;
+    t = set(&t, K_OWNER_EPOCH, &json!(epoch))?;
+    t = set(&t, K_OWNER_AT, &json!(now))?;
+    let t = finish_newline(&t);
+    write_store_note(root, abs, &t, vault_ops::Origin::Mechanical, on_write)?;
+    remember(root, &meta.chat_id, abs);
+    let updated = meta_from_text(&t)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    Ok(updated)
 }
 
 /// The one ownership-change write (`handoff`): under the write lock re-read the disk note,
@@ -1859,7 +1948,7 @@ pub fn handoff(
     t = set(&t, K_UPDATED, &json!(now))?;
     t = with_handoff_comment(&t, &c);
     let t = finish_newline(&t);
-    let final_text = write_store_note(root, &abs, &t, on_write)?;
+    let final_text = write_store_note(root, &abs, &t, vault_ops::Origin::Mechanical, on_write)?;
     remember(root, chat_id, &abs);
     Ok((final_text, new_epoch))
 }
@@ -2332,13 +2421,6 @@ fn ownership_changed(meta: &ChatMeta) -> ChatStoreError {
     }
 }
 
-fn ownership_changed_expected(expected: &ExpectedWriter) -> ChatStoreError {
-    ChatStoreError::OwnershipChanged {
-        owner: expected.owner.clone(),
-        epoch: expected.epoch,
-    }
-}
-
 /// The fence of a regular write: the expectation is what the writer loaded. An owned disk must
 /// match its owner and epoch exactly; a legacy disk (no owner keys) is only writable by a writer
 /// that loaded the legacy state (no expectation), never by a stale owned one. A disk carrying
@@ -2437,9 +2519,13 @@ pub fn save_with(
         }
         None => {
             // a missing note cannot be recreated by a writer that loaded an owned state: the
-            // note it knew is gone, so only an unowned expectation may create one (spec 3.1)
+            // note it knew is gone (deleted elsewhere or lost in a sync), a distinct missing
+            // note error, never an ownership handoff (spec 3.1); only an unowned expectation
+            // may create one (the pane's "save as new note")
             if expected.owner.is_some() || expected.epoch.is_some() {
-                return Err(ownership_changed_expected(expected));
+                return Err(ChatStoreError::NotFound(
+                    chat_missing_message().to_string(),
+                ));
             }
             let mut t = markdown.clone();
             let title = prop_str(&incoming, K_TITLE)
@@ -2857,8 +2943,17 @@ fn apply_action(
     check_writer(&disk_meta, expected)?;
     // the acting device may only write a note it owns: a loaded expectation is not an
     // identity (a foreign caller could pass the disk's own fence)
-    if device.is_some() {
-        owner_allows(&disk_meta, device)?;
+    if let Some(device) = device {
+        owner_allows(&disk_meta, Some(device))?;
+        if !matches!(action, ChatAction::Delete)
+            && disk_meta.owner.as_deref() != Some(device)
+            && disk_meta
+                .owner
+                .as_deref()
+                .is_some_and(|o| crate::device::is_own_replaced_id(device, o))
+        {
+            reclaim_meta(root, &abs, &disk_meta, device, now_ms(), on_write)?;
+        }
     }
     let done = |s: ChatSummary| Some(s);
     match action {

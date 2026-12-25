@@ -52,19 +52,6 @@ fn device_id<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
         .and_then(|dir| crate::device::desktop_id(&dir))
 }
 
-/// Claim a legacy (unowned) note when it is opened on this device (spec 3.1). A note owned by
-/// another device is left untouched (the read-only state lands with the follow UI).
-fn claim_on_open(root: &Path, chat_id: &str, device: Option<&str>, on_write: chat_store::OnWrite) {
-    let Some(device) = device else {
-        return;
-    };
-    match chat_store::claim_if_unowned(root, chat_id, device, chat_store::now_ms(), on_write) {
-        Ok(_) | Err(ChatStoreError::OwnershipChanged { .. }) | Err(ChatStoreError::NotFound(_)) => {
-        }
-        Err(_) => log::warn!(target: "agent", "agent: chat owner claim failed"),
-    }
-}
-
 /// Refuse a write/action when the note on disk is owned by another device, even if the caller
 /// passed that device's owner keys back from its load (spec 3.1). A missing note is left to the
 /// store (a save creates it).
@@ -123,6 +110,21 @@ pub(crate) fn save_chat_in(
                 on_write,
             )
             .map_err(store_err);
+        }
+    }
+    // a note owned by an id this device replaced (a host-name change) is re-claimed with an
+    // epoch bump on its next save, so the stale id is fenced off
+    if let Some(device) = device {
+        if let Some(updated) = chat_store::reclaim_replaced_owner(
+            root,
+            chat_id,
+            device,
+            chat_store::now_ms(),
+            on_write,
+        )
+        .map_err(store_err)?
+        {
+            return Ok(updated);
         }
     }
     Ok(summary)
@@ -270,6 +272,25 @@ pub async fn agent_list_chats<R: Runtime>(
 pub struct LoadedChat {
     pub summary: ChatSummary,
     pub markdown: String,
+    /// A note owned by another device (spec 3.1) is read-only here: the pane disables the
+    /// composer and shows the read-only state from the load itself.
+    pub read_only: bool,
+}
+
+fn loaded_chat(
+    summary: ChatSummary,
+    markdown: String,
+    device: Option<&str>,
+) -> LoadedChat {
+    let read_only = match chat_store::meta_from_text(&markdown) {
+        Ok(Some(meta)) => chat_store::owner_allows(&meta, device).is_err(),
+        _ => true,
+    };
+    LoadedChat {
+        summary,
+        markdown,
+        read_only,
+    }
 }
 
 #[tauri::command]
@@ -288,10 +309,8 @@ pub async fn agent_load_chat<R: Runtime>(
         // resolving the device id may create the app data folder and write the id: it stays on
         // the blocking pool, and it is the same resolver every chat command uses
         let device = device_id(&app);
-        let own = WindowWrites::new(&app, &webview, device.as_deref());
-        claim_on_open(&root, &chat_id, device.as_deref(), &own);
         let loaded = chat_store::load_for_pane(&root, &chat_id, &window)
-            .map(|(summary, markdown)| LoadedChat { summary, markdown })
+            .map(|(summary, markdown)| loaded_chat(summary, markdown, device.as_deref()))
             .map_err(store_err);
         log::debug!(target: "agent", "agent: load chat {short} read in {}ms in all", entered.elapsed().as_millis());
         loaded
@@ -309,8 +328,9 @@ pub async fn agent_peek_chat<R: Runtime>(
 ) -> Result<LoadedChat, AppError> {
     let root = root_of(&app, &webview)?;
     blocking(move || {
+        let device = device_id(&app);
         chat_store::load(&root, &chat_id)
-            .map(|(summary, markdown)| LoadedChat { summary, markdown })
+            .map(|(summary, markdown)| loaded_chat(summary, markdown, device.as_deref()))
             .map_err(store_err)
     })
     .await
@@ -1246,18 +1266,46 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_legacy_note_claims_it_and_another_device_is_refused() {
+    fn opening_a_legacy_note_does_not_claim_it_and_the_first_save_claims_it() {
         let (_dir, root) = vault_with_chat();
-        let state = fresh_state();
-        claim_on_open(&root, ID, Some("dev-a"), &own_writes(state));
+        // a read never claims: the legacy note stays unowned until the first save
+        let before = chat_store::load(&root, ID).unwrap().1;
+        assert!(chat_store::meta_from_text(&before)
+            .unwrap()
+            .unwrap()
+            .owner
+            .is_none());
+        let loaded = loaded_chat(
+            chat_store::load(&root, ID).unwrap().0,
+            before.clone(),
+            Some("dev-a"),
+        );
+        assert!(!loaded.read_only, "a legacy note is writable by any device");
+        assert_eq!(chat_store::load(&root, ID).unwrap().1, before);
+        // the first save claims it for this device (epoch 1)
+        let claimed = save_chat_in(
+            &root,
+            ID,
+            &before.replace("Plan the Q4 review", "Plan the Q4 review"),
+            None,
+            &chat_store::ExpectedWriter::none(),
+            Some("dev-a"),
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(claimed.owner.as_deref(), Some("dev-a"));
+        assert_eq!(claimed.owner_epoch, Some(1));
         let claimed = chat_store::load(&root, ID).unwrap().1;
         let meta = chat_store::meta_from_text(&claimed).unwrap().unwrap();
         assert_eq!(meta.owner.as_deref(), Some("dev-a"));
         assert_eq!(meta.owner_epoch, Some(1));
-        // same device: idempotent, bytes unchanged
-        let state2 = fresh_state();
-        claim_on_open(&root, ID, Some("dev-a"), &own_writes(state2));
-        assert_eq!(chat_store::load(&root, ID).unwrap().1, claimed);
+        // loading the note as another device reports read-only
+        let other = loaded_chat(
+            chat_store::load(&root, ID).unwrap().0,
+            claimed.clone(),
+            Some("dev-b"),
+        );
+        assert!(other.read_only);
         // dev-b passing the loaded dev-a/1 expectation back is refused and writes nothing
         let incoming = claimed.replace("Plan the Q4 review", "Stolen title");
         let expected = chat_store::ExpectedWriter::at(Some("dev-a".into()), Some(1));
@@ -1417,6 +1465,43 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(&mapped, expected);
+        // the distinct missing-note error is its own shared string, never the handoff message
+        let expected_missing = shared["notFound"].as_str().unwrap();
+        assert_eq!(chat_store::chat_missing_message(), expected_missing);
+        assert_ne!(expected_missing, expected.as_str().unwrap());
+        let missing = store_err(ChatStoreError::NotFound(
+            chat_store::chat_missing_message().to_string(),
+        ));
+        assert!(matches!(missing, AppError::NotFound(_)));
+        assert!(missing.to_string().contains(expected_missing), "{missing:?}");
+    }
+
+    #[test]
+    fn a_missing_chat_note_is_not_reported_as_an_ownership_handoff() {
+        let (_dir, root) = vault_with_chat();
+        chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &chat_store::Quiet).unwrap();
+        let before = chat_store::load(&root, ID).unwrap().1;
+        let path = chat_store::find(&root, ID).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let err = save_chat_in(
+            &root,
+            ID,
+            &before.replace("Plan the Q4 review", "Lost"),
+            None,
+            &chat_store::ExpectedWriter::at(Some("dev-a".into()), Some(1)),
+            Some("dev-a"),
+            &chat_store::Quiet,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+        assert!(err
+            .to_string()
+            .contains(chat_store::chat_missing_message()));
+        assert!(!err
+            .to_string()
+            .contains(chat_store::ownership_refused_message()));
+        // the note is not recreated behind the pane's back
+        assert!(chat_store::find(&root, ID).unwrap().is_none());
     }
 
     #[test]
@@ -1887,4 +1972,55 @@ mod tests {
         .unwrap();
         assert!(!r.links_updated);
     }
+    #[test]
+    fn a_replaced_device_id_stays_mine_and_is_reclaimed_on_save() {
+        let (_dir, root) = vault_with_chat();
+        let app = tempfile::tempdir().unwrap();
+        let a = crate::device::identity_on(app.path(), "host-A").unwrap().id;
+        let b = crate::device::identity_on(app.path(), "host-B").unwrap();
+        assert_eq!(b.previous, [a.clone()]);
+        let c = crate::device::identity_on(app.path(), "host-C").unwrap();
+        assert_eq!(c.previous, [b.id.clone(), a.clone()]);
+        chat_store::claim_if_unowned(&root, ID, &a, 1000, &chat_store::Quiet).unwrap();
+        let before = chat_store::load(&root, ID).unwrap().1;
+        // loading under C: the note owned by replaced id A is writable here (not read-only)
+        let (summary, _) = chat_store::load(&root, ID).unwrap();
+        assert!(!loaded_chat(summary, before.clone(), Some(&c.id)).read_only);
+        // save sends the expectation the pane loaded (owner A, epoch 1); it succeeds and
+        // re-claims the note to C with the epoch bumped once
+        let next = before.replace("Plan the Q4 review", "Plan the Q4 follow-up");
+        let saved = save_chat_in(
+            &root,
+            ID,
+            &next,
+            None,
+            &chat_store::ExpectedWriter::at(Some(a.clone()), Some(1)),
+            Some(&c.id),
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(saved.owner.as_deref(), Some(c.id.as_str()));
+        assert_eq!(saved.owner_epoch, Some(2));
+        let (meta, _) = chat_store::parse_note(&chat_store::load(&root, ID).unwrap().1).unwrap();
+        assert_eq!(meta.owner.as_deref(), Some(c.id.as_str()));
+        assert_eq!(meta.owner_epoch, Some(2));
+        // the start gate of the same device still accepts the note
+        check_note_owner(&root, ID, Some(&c.id)).unwrap();
+        // a stale writer still holding A/1 is now fenced off
+        let stale = save_chat_in(
+            &root,
+            ID,
+            &before.replace("Plan the Q4 review", "Stale"),
+            None,
+            &chat_store::ExpectedWriter::at(Some(a.clone()), Some(1)),
+            Some(&a),
+            &chat_store::Quiet,
+        )
+        .unwrap_err();
+        assert!(matches!(stale, AppError::Refused(_)), "{stale:?}");
+        // a note owned by another device loads read-only
+        let (summary, markdown) = chat_store::load(&root, ID).unwrap();
+        assert!(loaded_chat(summary, markdown, Some("dev-other")).read_only);
+    }
+
 }

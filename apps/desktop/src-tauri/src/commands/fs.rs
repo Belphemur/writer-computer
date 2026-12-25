@@ -1148,6 +1148,7 @@ pub(crate) fn relocate_in_filtered(
     new_path: &str,
     edits: crate::relocate::LinkEdits<'_>,
 ) -> Result<RelocateResult, AppError> {
+    let root = &root.canonicalize().map_err(|e| AppError::Io(e.to_string()))?;
     for p in [old_path, new_path] {
         let lexical = crate::vault_ops::lexical_rel(root, p).map_err(vault_err)?;
         let resolved = crate::vault_ops::confine_unprotected(root, p).map_err(vault_err)?;
