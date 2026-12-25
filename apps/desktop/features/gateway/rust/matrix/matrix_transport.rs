@@ -393,6 +393,36 @@ async fn attribution(
     (sender.to_string(), device.map(|d| d.to_string()), verified)
 }
 
+/// An in-room verification request (`m.key.verification.request` sent as a room message): its
+/// flow id is the event id (issue #121 M2). Pure so tests can pin the shape without a homeserver.
+fn in_room_verification_flow(ev: &SyncRoomMessageEvent) -> Option<(OwnedUserId, String)> {
+    let SyncRoomMessageEvent::Original(original) = ev else {
+        return None;
+    };
+    matches!(
+        original.content.msgtype,
+        MessageType::VerificationRequest(_)
+    )
+    .then(|| (original.sender.clone(), original.event_id.to_string()))
+}
+
+/// Try to give the bot its own cross-signing identity so a normal client can verify it (issue
+/// #121 M2). Password login can answer the UIAA upload; with a bare access token only an
+/// existing identity is usable (no private keys exist in a fresh token store).
+async fn ensure_cross_signing(client: &Client, password: Option<&str>) {
+    use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
+    let auth = password
+        .zip(client.user_id().map(|u| u.to_owned()))
+        .map(|(pw, user)| AuthData::Password(Password::new(UserIdentifier::from(user), pw.to_string())));
+    match client.encryption().bootstrap_cross_signing_if_needed(auth).await {
+        Ok(()) => {}
+        Err(e) => {
+            let class = map_sdk(&e).kind.class();
+            log::warn!(target: "gateway", "gateway: cross-signing bootstrap skipped ({class})");
+        }
+    }
+}
+
 fn register_handlers(inner: &Arc<Inner>, client: &Client) {
     // messages
     {
@@ -403,6 +433,16 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                 let inner = Arc::clone(&inner);
                 let client = client_c.clone();
                 async move {
+                    if let Some((sender, flow)) = in_room_verification_flow(&ev) {
+                        // in-room verification requests (Element Web's flow): allowlist-gated in
+                        // an encrypted room; flow id = event id, handled by drive_verification
+                        if room_is_encrypted(&room).await
+                            && user_allowed(&inner.allowlist.lock(), sender.as_ref())
+                        {
+                            inner.verification.lock().incoming.push((sender, flow));
+                        }
+                        return;
+                    }
                     let SyncRoomMessageEvent::Original(original) = ev else {
                         return;
                     };
@@ -1007,6 +1047,8 @@ impl GatewayTransport for MatrixTransport {
                 } else {
                     return Err(err(TransportErrorKind::Refused, "missing credential"));
                 }
+                let password_for_uiaa = request.password.clone();
+                ensure_cross_signing(&client, password_for_uiaa.as_deref()).await;
                 let session = client
                     .matrix_auth()
                     .session()
@@ -1910,5 +1952,42 @@ mod tests {
         let mut reloaded = ReplaySet::from_saved(set.saved());
         let last = format!("k{}", REPLAY_SET_MAX + 9);
         assert!(!reloaded.record(last));
+    }
+
+    #[test]
+    fn in_room_verification_requests_carry_the_event_id_as_their_flow() {
+        let request: SyncRoomMessageEvent = serde_json::from_value(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$verify-1",
+            "sender": "@alice:m.example",
+            "origin_server_ts": 1,
+            "content": {
+                "msgtype": "m.key.verification.request",
+                "body": "Please verify",
+                "methods": ["m.sas.v1"],
+                "to": "@bot:m.example",
+                "from_device": "ALICEDEV",
+                "transaction_id": "tx-1"
+            }
+        }))
+        .unwrap();
+        let (sender, flow) = in_room_verification_flow(&request).expect("a request");
+        assert_eq!(sender.as_str(), "@alice:m.example");
+        assert_eq!(flow, "$verify-1");
+        // ordinary text messages are not verification requests
+        let text: SyncRoomMessageEvent = serde_json::from_value(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$m1",
+            "sender": "@alice:m.example",
+            "origin_server_ts": 1,
+            "content": {"msgtype": "m.text", "body": "hi"}
+        }))
+        .unwrap();
+        assert!(in_room_verification_flow(&text).is_none());
+        // the allowlist gate is shared with to-device requests
+        let mut allowlist = HashSet::new();
+        allowlist.insert("@alice:m.example".to_string());
+        assert!(user_allowed(&allowlist, sender.as_ref()));
+        assert!(!user_allowed(&allowlist, "@mallory:m.example"));
     }
 }
