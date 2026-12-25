@@ -186,6 +186,7 @@ pub fn verify_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<boo
 
 /// Validate and consume a pairing code. A wrong or malformed/expired code leaves the store as it
 /// is (unless expired, which is cleared) and returns `Ok(false)`.
+#[cfg(test)]
 pub fn consume_pairing(gateway_dir: &Path, code: &str, now_ms: u64) -> Result<bool, String> {
     if !verify_pairing(gateway_dir, code, now_ms)? {
         return Ok(false);

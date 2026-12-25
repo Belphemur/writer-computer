@@ -243,7 +243,7 @@ fn settings_failures_are_reported_roll_back_and_keep_the_code_live() {
         "---\ncopilot-project-id: Demo-id\ncopilot-project-name: Demo\n---\n",
     )
     .unwrap();
-    let before_file = std::fs::read(h.fresh_settings().global_path().to_path_buf()).unwrap();
+    let before_file = std::fs::read(h.fresh_settings().global_path()).unwrap();
     h.settings.set_fail(true);
     for (now, command, expected, check) in [
         (
@@ -272,7 +272,7 @@ fn settings_failures_are_reported_roll_back_and_keep_the_code_live() {
             _ => assert_eq!(h.engine.config().default_model, ""),
         }
         assert_eq!(
-            std::fs::read(h.fresh_settings().global_path().to_path_buf()).unwrap(),
+            std::fs::read(h.fresh_settings().global_path()).unwrap(),
             before_file,
             "{command} must not change the settings file"
         );

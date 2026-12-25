@@ -403,10 +403,9 @@ async fn ensure_client(inner: &Arc<Inner>) -> Result<Client, TransportError> {
     }
     let homeserver = read_homeserver(inner)
         .ok_or_else(|| err(TransportErrorKind::Unconfigured, "no homeserver configured"))?;
-    let client = build_client(inner, &homeserver).await.map_err(|e| {
-        record_error(inner, &e);
-        e
-    })?;
+    let client = build_client(inner, &homeserver)
+        .await
+        .inspect_err(|e| record_error(inner, e))?;
     if inner.session_file.exists() {
         let bytes = std::fs::read(&inner.session_file).map_err(|_| {
             let e = err(TransportErrorKind::Auth, "session could not be read");

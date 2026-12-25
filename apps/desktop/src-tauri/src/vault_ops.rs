@@ -2794,7 +2794,7 @@ mod tests {
             ("telemetry.rs", (1, "app data: the consent record")),
             ("updater.rs", (1, "app data: the updater state")),
             ("logging.rs", (1, "app log folder: a pid file")),
-            ("config.rs", (4, "settings files (global and `.writer/config`)")),
+            ("config.rs", (2, "workspace settings files (`.writer/config`)")),
             ("spellcheck/dictionaries.rs", (3, "app data: downloaded dictionaries")),
             ("commands/recents.rs", (1, "app data: the recents list")),
             ("commands/workspace.rs", (2, "app data: window and workspace state")),

@@ -919,8 +919,7 @@ impl Settings {
             )
         })?;
         std::fs::create_dir_all(dir)?;
-        crate::plugins::write_atomic(dir, "config", raw.as_bytes())
-            .map_err(|e| std::io::Error::other(e))
+        crate::plugins::write_atomic(dir, "config", raw.as_bytes()).map_err(std::io::Error::other)
     }
 
     /// Set a value at the workspace scope, writing to disk.
