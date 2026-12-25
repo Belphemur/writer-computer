@@ -3,12 +3,14 @@
 // → done). Import-light: the page is a lazy chunk; every control call is on demand.
 import { defineFeature } from "@/lib/features/registry";
 import manifest from "../feature.json";
+import { serverRemoteChats } from "./remote-chats";
 
 export const SERVER_SECTION_ID = "server";
 
 export default defineFeature({
   id: manifest.id,
   contributes: {
+    agentRemoteChats: [serverRemoteChats],
     settingsSection: {
       id: SERVER_SECTION_ID,
       label: "Server",

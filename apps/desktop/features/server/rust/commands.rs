@@ -2216,13 +2216,18 @@ pub async fn server_ownership_take<R: Runtime>(
 ) -> Result<OwnershipTakeReply, AppError> {
     blocking(move || {
         let client = ensure_connection(&app, &host_id)?;
-        client
+        let reply = client
             .call_typed::<OwnershipTakeReply, _>(
                 "ownership.take",
-                Some(&OwnershipTakeArgs { chat_id }),
+                Some(&OwnershipTakeArgs {
+                    chat_id: chat_id.clone(),
+                }),
                 Some(std::time::Duration::from_secs(205)),
             )
-            .map_err(control_err)
+            .map_err(control_err)?;
+        super::connections::desktop_adopt_handoff(&app, &chat_id, &reply.markdown, reply.epoch)
+            .map_err(AppError::Refused)?;
+        Ok(reply)
     })
     .await
 }
@@ -2260,6 +2265,185 @@ pub async fn server_connection_status<R: Runtime>(
     blocking(move || {
         let registry = connections_of(&app)?;
         Ok(registry.is_connected(&host_id))
+    })
+    .await
+}
+
+/// The `server_move_chat_to_host` reply: the final handoff note and its epoch (the local note is
+/// already host-owned even if the host adopts it later through Git sync).
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveToServerReply {
+    pub markdown: String,
+    pub epoch: u32,
+}
+
+#[tauri::command]
+pub async fn server_move_chat_to_host<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<MoveToServerReply, AppError> {
+    blocking(move || {
+        let data = app_data(&app)?;
+        let host = store::find(&data, &host_id)
+            .map_err(io_err)?
+            .ok_or_else(|| AppError::NotFound("host".into()))?;
+        let outcome = super::connections::desktop_handoff_to_host(&app, &chat_id, &host.device_id)
+            .map_err(AppError::Refused)?;
+        // deliver the exact bytes over control when the host is reachable; a failed delivery is
+        // tolerated because the note is already host-owned and Git sync brings it (spec §4.5)
+        if let Ok(client) = ensure_connection(&app, &host_id) {
+            let _ = client.call_typed::<OwnershipGiveReply, _>(
+                "ownership.give",
+                Some(&OwnershipGiveArgs {
+                    chat_id,
+                    markdown: outcome.markdown.clone(),
+                    epoch: outcome.epoch,
+                }),
+                None,
+            );
+        }
+        Ok(MoveToServerReply {
+            markdown: outcome.markdown,
+            epoch: outcome.epoch,
+        })
+    })
+    .await
+}
+
+use crate::control::protocol::{ConfigSet, ConfigView, GatewayFlowArgs, GatewayStatusData};
+
+#[tauri::command]
+pub async fn server_gateway_config_get<R: Runtime>(
+    host_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<ConfigView, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<ConfigView, ()>("gateway.config.get", None, None)
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_gateway_config_set<R: Runtime>(
+    host_id: String,
+    config: ConfigSet,
+    app: tauri::AppHandle<R>,
+) -> Result<ConfigView, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<ConfigView, _>("gateway.config.set", Some(&config), None)
+            .map_err(control_err)
+    })
+    .await
+}
+
+/// Send the typed-once bot credentials to `gateway.login` over the persistent connection. The
+/// password/access token values are wrapped in the control `SecretWire` and never logged,
+/// stored desktop-side or echoed in events.
+#[tauri::command]
+pub async fn server_gateway_login<R: Runtime>(
+    host_id: String,
+    homeserver: String,
+    user: String,
+    password: Option<String>,
+    access_token: Option<String>,
+    app: tauri::AppHandle<R>,
+) -> Result<crate::control::commands::GatewayLoginReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        let args = crate::control::protocol::LoginArgs {
+            homeserver,
+            user,
+            password: password
+                .filter(|p| !p.is_empty())
+                .map(crate::control::protocol::SecretWire::new),
+            access_token: access_token
+                .filter(|t| !t.is_empty())
+                .map(crate::control::protocol::SecretWire::new),
+        };
+        client
+            .call_typed::<crate::control::commands::GatewayLoginReply, _>(
+                "gateway.login",
+                Some(&args),
+                Some(std::time::Duration::from_secs(45)),
+            )
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_gateway_pairing_code<R: Runtime>(
+    host_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<crate::control::commands::GatewayPairingReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<crate::control::commands::GatewayPairingReply, ()>(
+                "gateway.pairing.code",
+                None,
+                None,
+            )
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_gateway_status<R: Runtime>(
+    host_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<GatewayStatusData, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<GatewayStatusData, ()>("gateway.status", None, None)
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_gateway_verification_accept<R: Runtime>(
+    host_id: String,
+    flow_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<crate::control::commands::GatewayOkReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<crate::control::commands::GatewayOkReply, _>(
+                "gateway.verification.accept",
+                Some(&GatewayFlowArgs { flow_id }),
+                None,
+            )
+            .map_err(control_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn server_gateway_verification_reject<R: Runtime>(
+    host_id: String,
+    flow_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<crate::control::commands::GatewayOkReply, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        client
+            .call_typed::<crate::control::commands::GatewayOkReply, _>(
+                "gateway.verification.reject",
+                Some(&GatewayFlowArgs { flow_id }),
+                None,
+            )
+            .map_err(control_err)
     })
     .await
 }

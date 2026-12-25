@@ -36,6 +36,11 @@ import {
   type ChatHistoryClient,
 } from "@features/agent/web/lib/chat-history-client";
 import type { ChatSummary } from "@features/agent/web/lib/events";
+import {
+  canMoveToServer,
+  moveRemoteChatToServer,
+  routeRemoteChatAction,
+} from "@features/agent/web/stores/remote-chat";
 import { formatRelativeTime } from "@/lib/relative-time";
 import {
   AiMagicIcon,
@@ -49,6 +54,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlayIcon,
+  ServerStack01Icon,
 } from "@hugeicons/core-free-icons";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { Spinner } from "@/components/spinner";
@@ -84,6 +90,9 @@ type RowProps = {
   /** This chat is the one being summarized: the entry shows a spinner. */
   summarizing: boolean;
   onAction: (action: ChatAction, title?: string) => void;
+  /** Move a locally-owned chat to the configured host. */
+  canMoveToServer?: boolean;
+  onMoveToServer?: () => void;
   onStartRename: () => void;
   onCancelRename: () => void;
   onAskDelete: (on: boolean) => void;
@@ -131,6 +140,16 @@ function rowActions(p: RowProps): RowMenuItem[] {
       disabled: regenerating || noTitleInput,
       hint: regenerating ? "Generating…" : noTitleInput ? NOTHING_TO_TITLE_TEXT : undefined,
     },
+    ...(p.canMoveToServer
+      ? [
+          {
+            id: "move-to-server",
+            label: "Move to server",
+            icon: ServerStack01Icon,
+            onSelect: () => p.onMoveToServer?.(),
+          },
+        ]
+      : []),
     { id: "copy", label: "Copy as markdown", icon: Copy01Icon, onSelect: p.onCopy },
     { id: "reveal", label: "Reveal note", icon: FolderOpenIcon, onSelect: p.onReveal },
     { id: "delete", label: "Delete", icon: Delete02Icon, onSelect: () => p.onAskDelete(true) },
@@ -398,6 +417,20 @@ export function HistoryList({
 
   async function run(chat: ChatSummary, action: ChatAction, title?: string) {
     try {
+      // a chat owned by a reachable host routes the action over control; offline owners are
+      // refused with a one-line reason and nothing changes locally
+      const routed = await routeRemoteChatAction(chat, action, title);
+      if (routed.handled) {
+        if (routed.reason) {
+          setError(routed.reason);
+          return;
+        }
+        if (action === "delete") discardDeletedChat(chat.chatId);
+        setRenaming(null);
+        setDeleting(null);
+        await reload();
+        return;
+      }
       const done = await client.action(
         chat.chatId,
         action,
@@ -584,6 +617,8 @@ export function HistoryList({
                   summarizing={branchingNow?.chatId === c.chatId}
                   onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
+                  canMoveToServer={canMoveToServer()}
+                  onMoveToServer={() => void moveRemoteChatToServer(c.chatId)}
                   onStartRename={() => setRenaming(c.chatId)}
                   onCancelRename={() => setRenaming(null)}
                   onAskDelete={(on) => setDeleting(on ? c.chatId : null)}

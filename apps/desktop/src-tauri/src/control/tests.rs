@@ -1136,10 +1136,13 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(welcome.device_id, host_device_id);
         client2.ping().await.unwrap();
 
-        // subscriptions have no topic in this phase: refused explicitly with a fixed message
-        let err = client2.subscribe("follow", empty_args()).await.unwrap_err();
+        // an unknown subscription topic is refused explicitly with a fixed message; the follow
+        // topic validates its typed args through the one command table (missing chatId)
+        let err = client2.subscribe("other", empty_args()).await.unwrap_err();
         assert_eq!(err.code, ControlErrorCode::UnknownCommand);
         assert_eq!(err.message, "no subscription topic");
+        let err = client2.subscribe("follow", empty_args()).await.unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::InvalidArgs);
 
         // revoke is idempotent: an unknown or already-revoked device still returns {}
         // while the calling device stays paired and its calls keep working
@@ -3662,11 +3665,9 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
         .unwrap();
         assert_eq!(to_json(ahead)["resync"], true);
 
-        // a non-host-owned chat is refused with bad_request
-        let (other_id, other_text) = fixture_note();
-        let other_id = other_id; // the same fixture id in another vault copy
-        let _ = other_id;
-        // create a second note in the same vault with another chat id by replacing the id
+        // a non-host-owned chat is refused with bad_request: create a second note in the same
+        // vault with another chat id by replacing the fixture id
+        let (_, other_text) = fixture_note();
         let other_chat = uuid::Uuid::new_v4().to_string();
         let other_md = other_text.replace(
             &format!("writer-chat-id: {}", chat_id),
@@ -4024,7 +4025,7 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         // wait for the server to consume the Unsubscribe frame, then publish again; a ping
         // answer must be the next frame (no stray event)
         hub.publish(&env(3));
-        let _ = client.ping().await.unwrap();
+        client.ping().await.unwrap();
         // the subscription is gone from the hub (once the frame was handled)
         let mut gone = false;
         for _ in 0..40 {

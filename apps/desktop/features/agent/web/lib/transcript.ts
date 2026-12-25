@@ -371,4 +371,20 @@ export type Chat = {
   /** The notes this chat changed (the tray row and the Session changes tab). Read through
    *  `selectSessionChanges`. */
   sessionChanges?: SessionChangesState;
+  /** The remote owner of a chat followed live (`SPECs/server-mode-spec.md` §3.4, §3.6). */
+  remoteInfo?: RemoteChatInfo;
+  /** "Taking over…" / "Moving to server…" while a handoff is in flight (one pending label). */
+  remotePending?: "taking-over" | "moving-to-server";
+  /** A short failure of the last remote operation. */
+  remoteError?: string | null;
+  /** Live follow is connected (the live dot). */
+  remoteFollowing?: boolean;
+};
+
+/** The ownership chip facts of a chat owned by another device. */
+export type RemoteChatInfo = {
+  ownerDeviceId: string;
+  ownerName?: string;
+  hostName?: string;
+  state: "remote-online" | "remote-offline";
 };

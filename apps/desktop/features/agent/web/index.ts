@@ -190,6 +190,11 @@ export default defineFeature({
     ],
     // The badge on a folder that holds a project.
     fileTreeDecorations: [{ id: "agent.project-badge", useBadge: useProjectBadge }],
+    // The point owner: the agent pane consumes remote chats from the registry; the agent
+    // feature itself contributes no remote owner.
+    agentRemoteChats: [
+      { id: manifest.contributes.agentRemoteChats[0]!, remoteChat: async () => null },
+    ],
     // The Agent page of Settings: backend tabs, Claude status, models and the generic rows.
     settingsSection: {
       id: "agent",

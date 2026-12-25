@@ -1,0 +1,86 @@
+// Remote chats contributed by features (`agentRemoteChats`, SPECs/server-mode-spec.md §3.6): a
+// chat owned by another device (a host) is followed live and can be taken over or moved here.
+// The `server` feature contributes the entry when it is on and a host is configured; the agent
+// pane reads this registry and names no feature (docs/consolidation.md: registry over per-case
+// branches). This file is core and imports no feature.
+import { OwnedRegistry } from "@/lib/owned-registry";
+
+/** One control event as the follow stream carries it (the agent pane narrows it to its AgentEvent). */
+export type RemoteFollowEvent = { type: string } & Record<string, unknown>;
+
+/** One follow event envelope from the host snapshot or push. */
+export interface RemoteEventEnvelope<E = RemoteFollowEvent> {
+  chatId: string;
+  seq: number;
+  event: E;
+}
+
+/** The host's follow snapshot (`control/protocol.rs` `FollowSnapshot`). */
+export interface RemoteFollowSnapshot<E = RemoteFollowEvent> {
+  chatId: string;
+  ownerDeviceId: string;
+  ownerEpoch: number;
+  summary?: unknown;
+  state: string;
+  sessionId?: string | null;
+  afterSeq: number;
+  events: RemoteEventEnvelope<E>[];
+  resync: boolean;
+}
+
+export interface RemoteFollowHandlers<E = RemoteFollowEvent> {
+  onSnapshot: (snapshot: RemoteFollowSnapshot<E>) => void;
+  onEvent: (envelope: RemoteEventEnvelope<E>) => void;
+  onResync: (snapshot: RemoteFollowSnapshot<E>) => void;
+}
+
+export interface RemoteReadResult {
+  markdown: string;
+  summary: unknown;
+}
+
+export interface RemoteActionReply {
+  summary?: unknown;
+}
+
+export interface RemoteTakeoverResult {
+  markdown: string;
+  epoch: number;
+}
+
+/** One reachable owner of a chat: its follow stream, routed actions and handoff operations. */
+export interface AgentRemoteChat<E = RemoteFollowEvent> {
+  ownerDeviceId: string;
+  ownerName?: string;
+  hostName?: string;
+  state: "remote-online" | "remote-offline";
+  /** Subscribe to the live follow; the returned disposer stops it. */
+  follow(
+    opts: { chatId: string; afterSeq?: number },
+    handlers: RemoteFollowHandlers<E>,
+  ): Promise<() => void>;
+  /** Read the note bytes for a follow resync. */
+  read(chatId: string): Promise<RemoteReadResult>;
+  /** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the owner. */
+  action(chatId: string, action: string, title?: string): Promise<RemoteActionReply>;
+  /** Take the chat over from its owner (becomes editable here). */
+  takeOver(chatId: string): Promise<RemoteTakeoverResult>;
+  /** Hand a locally-owned chat to the owner (Move to server). */
+  moveToServer(chatId: string): Promise<RemoteTakeoverResult>;
+}
+
+export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
+  /** `<feature id>.<name>`. */
+  id: string;
+  /** The remote owner of `chatId` when `ownerDeviceId` is one this feature serves; null otherwise. */
+  remoteChat(args: {
+    chatId: string;
+    ownerDeviceId: string | null;
+  }): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
+  /** A configured owner that can take a locally-owned chat (Move to server), if any. */
+  moveTarget?(): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
+}
+
+export type OwnedAgentRemoteChat = AgentRemoteChatContribution & { owner: string };
+
+export const agentRemoteChatContributions = new OwnedRegistry<OwnedAgentRemoteChat>();

@@ -189,7 +189,7 @@ pub struct LoginArgs {
 
 /// The `gateway.config.get` / `gateway.config.set` reply shape (the one place the desktop, the
 /// gateway core and the protocol agree on the field list).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigView {
     pub enabled: bool,
@@ -205,7 +205,7 @@ pub struct ConfigView {
 }
 
 /// The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]

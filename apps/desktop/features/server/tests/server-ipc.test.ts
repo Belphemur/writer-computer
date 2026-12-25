@@ -99,5 +99,71 @@ describeFeatureIpc({
       call: () => ipc.removeHost("h1", true),
       args: { id: "h1", deleteVolumes: true },
     },
+    server_follow_subscribe: {
+      call: () => ipc.followSubscribe("h1", "c1", 5),
+      args: { hostId: "h1", chatId: "c1", afterSeq: 5 },
+    },
+    server_follow_unsubscribe: {
+      call: () => ipc.followUnsubscribe("h1", 7),
+      args: { hostId: "h1", subscriptionId: 7 },
+    },
+    server_chat_read: {
+      call: () => ipc.chatRead("h1", "c1"),
+      args: { hostId: "h1", chatId: "c1" },
+    },
+    server_chat_action: {
+      call: () => ipc.chatAction("h1", "c1", "pin", "Title"),
+      args: { hostId: "h1", chatId: "c1", action: "pin", title: "Title" },
+    },
+    server_ownership_take: {
+      call: () => ipc.ownershipTake("h1", "c1"),
+      args: { hostId: "h1", chatId: "c1" },
+    },
+    server_ownership_give: {
+      call: () => ipc.ownershipGive("h1", "c1", "md", 2),
+      args: { hostId: "h1", chatId: "c1", markdown: "md", epoch: 2 },
+    },
+    server_move_chat_to_host: {
+      call: () => ipc.moveChatToHost("h1", "c1"),
+      args: { hostId: "h1", chatId: "c1" },
+    },
+    server_connection_status: {
+      call: () => ipc.connectionStatus("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_config_get: {
+      call: () => ipc.gatewayConfigGet("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_config_set: {
+      call: () => ipc.gatewayConfigSet("h1", { enabled: true, defaultAgent: "claude" }),
+      args: { hostId: "h1", config: { enabled: true, defaultAgent: "claude" } },
+    },
+    server_gateway_login: {
+      call: () => ipc.gatewayLogin("h1", "https://matrix.example", "@bot:example", "pw", "tok"),
+      args: {
+        hostId: "h1",
+        homeserver: "https://matrix.example",
+        user: "@bot:example",
+        password: "pw",
+        accessToken: "tok",
+      },
+    },
+    server_gateway_pairing_code: {
+      call: () => ipc.gatewayPairingCode("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_status: {
+      call: () => ipc.gatewayStatus("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_verification_accept: {
+      call: () => ipc.gatewayVerificationAccept("h1", "flow-1"),
+      args: { hostId: "h1", flowId: "flow-1" },
+    },
+    server_gateway_verification_reject: {
+      call: () => ipc.gatewayVerificationReject("h1", "flow-1"),
+      args: { hostId: "h1", flowId: "flow-1" },
+    },
   },
 });

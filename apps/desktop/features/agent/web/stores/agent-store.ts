@@ -2021,6 +2021,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     closeChat: (chatId) => {
       const chat = get().chats[chatId];
       if (!chat) return;
+      void import("./remote-chat").then((m) => m.stopFollow(chatId));
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       // the answers of a send in flight and of the close still have this note to write to
@@ -3016,6 +3017,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
             s.activeChatId === chatId ? s.focusComposerTick + 1 : s.focusComposerTick,
         };
       });
+      if (readOnly) {
+        void import("./remote-chat").then((m) => m.attachRemoteChat(chatId, summary.owner ?? null));
+      }
       markOpen(chatId, "store");
       logger.log(
         "info",

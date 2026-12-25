@@ -37,7 +37,15 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_chat_action::<Wry>,
             commands::server_ownership_take::<Wry>,
             commands::server_ownership_give::<Wry>,
+            commands::server_move_chat_to_host::<Wry>,
             commands::server_connection_status::<Wry>,
+            commands::server_gateway_config_get::<Wry>,
+            commands::server_gateway_config_set::<Wry>,
+            commands::server_gateway_login::<Wry>,
+            commands::server_gateway_pairing_code::<Wry>,
+            commands::server_gateway_status::<Wry>,
+            commands::server_gateway_verification_accept::<Wry>,
+            commands::server_gateway_verification_reject::<Wry>,
         ])
 }
 

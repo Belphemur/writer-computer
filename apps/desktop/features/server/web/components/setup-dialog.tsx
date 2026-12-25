@@ -9,7 +9,14 @@ import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
 import { BACKEND_LABELS, agentSummary, gatewaySummary } from "../lib/host-summary";
 
-const STEPS = ["Docker target", "Start and pair", "Agents", "Logins", "Done"] as const;
+const STEPS = [
+  "Docker target",
+  "Start and pair",
+  "Agents",
+  "Logins",
+  "Matrix gateway",
+  "Done",
+] as const;
 const INPUT =
   "w-full rounded-lg border border-[var(--border-color)] bg-[var(--surface-card)] px-2 py-1 text-[13px] text-[var(--text-primary)] outline-none";
 const BUTTON =
@@ -92,6 +99,20 @@ export function ServerSetupDialog({
     claude: false,
     opencode: false,
   });
+  // Matrix gateway (optional step 5, SPECs/server-mode-spec.md §5.2): the bot password/access
+  // token are typed once, sent with gateway.login and cleared; never stored, logged or emitted.
+  const [gwHomeserver, setGwHomeserver] = useState("");
+  const [gwUser, setGwUser] = useState("");
+  const [gwPassword, setGwPassword] = useState("");
+  const [gwToken, setGwToken] = useState("");
+  const [gwBusy, setGwBusy] = useState<string | null>(null);
+  const gwBusyRef = useRef<string | null>(null);
+  const [gwError, setGwError] = useState<string | null>(null);
+  const [gwStatus, setGwStatus] = useState<ipc.GatewayStatusData | null>(null);
+  const [gwConfig, setGwConfig] = useState<ipc.ConfigView | null>(null);
+  const [gwProject, setGwProject] = useState("");
+  const [gwAgent, setGwAgent] = useState("");
+  const [gwPairing, setGwPairing] = useState<ipc.GatewayPairingReply | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -388,6 +409,135 @@ export function ServerSetupDialog({
     },
     [],
   );
+
+  const refreshGateway = useCallback(async (hostId: string, loadConfig = true) => {
+    if (loadConfig) {
+      try {
+        const config = await ipc.gatewayConfigGet(hostId);
+        setGwConfig(config);
+        setGwHomeserver((v) => v || config.homeserver || "");
+        setGwUser((v) => v || config.botUser || "");
+        setGwProject(config.defaultProject ?? "");
+        setGwAgent(config.defaultAgent ?? "");
+      } catch (e) {
+        setGwError(message(e));
+      }
+    }
+    try {
+      const status = await ipc.gatewayStatus(hostId);
+      setGwStatus(status);
+    } catch (e) {
+      setGwError(message(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (step !== 4 || !host) return;
+    let live = true;
+    void (async () => {
+      try {
+        const config = await ipc.gatewayConfigGet(host.id);
+        if (!live) return;
+        setGwConfig(config);
+        setGwHomeserver((v) => v || config.homeserver || "");
+        setGwUser((v) => v || config.botUser || "");
+        setGwProject(config.defaultProject ?? "");
+        setGwAgent(config.defaultAgent ?? "");
+      } catch (e) {
+        if (live) setGwError(message(e));
+      }
+      try {
+        const status = await ipc.gatewayStatus(host.id);
+        if (live) setGwStatus(status);
+      } catch (e) {
+        if (live) setGwError(message(e));
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [step, host]);
+
+  const gatewayLogin = async () => {
+    if (!host || gwBusyRef.current) return;
+    gwBusyRef.current = "login";
+    setGwBusy("login");
+    setGwError(null);
+    const password = gwPassword;
+    const accessToken = gwToken;
+    // the fields are sent once and cleared; no copy is kept in the dialog
+    setGwPassword("");
+    setGwToken("");
+    try {
+      await ipc.gatewayLogin(
+        host.id,
+        gwHomeserver.trim(),
+        gwUser.trim(),
+        password.trim() || null,
+        accessToken.trim() || null,
+      );
+      await refreshGateway(host.id, false);
+    } catch (e) {
+      setGwError(message(e));
+    } finally {
+      gwBusyRef.current = null;
+      setGwBusy(null);
+    }
+  };
+
+  const gatewayPair = async () => {
+    if (!host || gwBusyRef.current) return;
+    gwBusyRef.current = "pair";
+    setGwBusy("pair");
+    setGwError(null);
+    try {
+      setGwPairing(await ipc.gatewayPairingCode(host.id));
+      await refreshGateway(host.id, false);
+    } catch (e) {
+      setGwError(message(e));
+    } finally {
+      gwBusyRef.current = null;
+      setGwBusy(null);
+    }
+  };
+
+  const gatewayVerify = async (accept: boolean) => {
+    const flowId = gwStatus?.sas?.flowId;
+    if (!host || gwBusyRef.current || !flowId) return;
+    gwBusyRef.current = accept ? "verify-accept" : "verify-reject";
+    setGwBusy(accept ? "verify-accept" : "verify-reject");
+    setGwError(null);
+    try {
+      if (accept) await ipc.gatewayVerificationAccept(host.id, flowId);
+      else await ipc.gatewayVerificationReject(host.id, flowId);
+      await refreshGateway(host.id, false);
+    } catch (e) {
+      setGwError(message(e));
+    } finally {
+      gwBusyRef.current = null;
+      setGwBusy(null);
+    }
+  };
+
+  const gatewaySaveDefaults = async () => {
+    if (!host || gwBusyRef.current) return;
+    gwBusyRef.current = "save";
+    setGwBusy("save");
+    setGwError(null);
+    try {
+      const saved = await ipc.gatewayConfigSet(host.id, {
+        defaultProject: gwProject.trim(),
+        defaultAgent: gwAgent.trim(),
+      });
+      setGwConfig(saved);
+      await refreshGateway(host.id, false);
+    } catch (e) {
+      setGwError(message(e));
+    } finally {
+      gwBusyRef.current = null;
+      setGwBusy(null);
+    }
+  };
 
   const agent = (backend: Backend) => info?.agents?.find((a) => a.backend === backend);
   return (
@@ -771,6 +921,168 @@ export function ServerSetupDialog({
       )}
 
       {step === 4 && host && (
+        <div className="space-y-3" data-test="server-step-gateway">
+          {gwError && (
+            <p role="alert" className="text-[13px]" data-test="server-gateway-error">
+              {gwError}
+            </p>
+          )}
+          <p className="text-[13px] text-[var(--text-primary)]" data-test="server-gateway-state">
+            Gateway: {gwStatus?.state ?? "…"}
+          </p>
+          <label className="block space-y-1">
+            <span className={MUTED}>Homeserver URL</span>
+            <input
+              className={INPUT}
+              value={gwHomeserver}
+              placeholder="https://matrix.example"
+              onChange={(e) => setGwHomeserver(e.target.value)}
+              data-test="server-gateway-homeserver"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className={MUTED}>Bot user id</span>
+            <input
+              className={INPUT}
+              value={gwUser}
+              placeholder="@writer:example"
+              onChange={(e) => setGwUser(e.target.value)}
+              data-test="server-gateway-user"
+            />
+          </label>
+          <div className="flex gap-3">
+            <label className="block flex-1 space-y-1">
+              <span className={MUTED}>Password</span>
+              <input
+                type="password"
+                autoComplete="off"
+                className={INPUT}
+                value={gwPassword}
+                onChange={(e) => setGwPassword(e.target.value)}
+                data-test="server-gateway-password"
+              />
+            </label>
+            <label className="block flex-1 space-y-1">
+              <span className={MUTED}>Access token</span>
+              <input
+                type="password"
+                autoComplete="off"
+                className={INPUT}
+                value={gwToken}
+                onChange={(e) => setGwToken(e.target.value)}
+                data-test="server-gateway-token"
+              />
+            </label>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={gwBusy !== null || !gwHomeserver.trim() || !gwUser.trim()}
+              data-test="server-gateway-login"
+              onClick={() => void gatewayLogin()}
+            >
+              {gwBusy === "login" ? "Logging in…" : "Log in"}
+            </button>
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={gwBusy !== null}
+              data-test="server-gateway-pair"
+              onClick={() => void gatewayPair()}
+            >
+              {gwBusy === "pair" ? "Pairing…" : "Pair my account"}
+            </button>
+          </div>
+          {gwPairing && (
+            <p className={MUTED} data-test="server-gateway-pairing">
+              Send <code data-test="server-gateway-pairing-code">/pair {gwPairing.code}</code> from
+              your Matrix account to the bot.
+            </p>
+          )}
+          {gwStatus?.sas && (
+            <div
+              className="space-y-1 rounded-lg border border-[var(--border-subtle)] p-2"
+              data-test="server-gateway-sas"
+            >
+              <p className={MUTED}>
+                {gwStatus.sas.emojiLine ||
+                  gwStatus.sas.emojis.map((e) => e.symbol).join(" ") ||
+                  "Verify this device"}
+              </p>
+              {gwStatus.sas.emojis.length > 0 && (
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  {gwStatus.sas.emojis.map((e) => `${e.symbol} ${e.description}`).join(" · ")}
+                </p>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={gwBusy !== null || !gwStatus.sas.flowId}
+                  data-test="server-gateway-verify-accept"
+                  onClick={() => void gatewayVerify(true)}
+                >
+                  {gwBusy === "verify-accept" ? "Confirming…" : "Accept"}
+                </button>
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={gwBusy !== null || !gwStatus.sas.flowId}
+                  data-test="server-gateway-verify-reject"
+                  onClick={() => void gatewayVerify(false)}
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="flex gap-3">
+            <label className="block flex-1 space-y-1">
+              <span className={MUTED}>Default project</span>
+              <input
+                className={INPUT}
+                value={gwProject}
+                onChange={(e) => setGwProject(e.target.value)}
+                data-test="server-gateway-default-project"
+              />
+            </label>
+            <label className="block flex-1 space-y-1">
+              <span className={MUTED}>Default agent</span>
+              <input
+                className={INPUT}
+                value={gwAgent}
+                onChange={(e) => setGwAgent(e.target.value)}
+                data-test="server-gateway-default-agent"
+              />
+            </label>
+          </div>
+          <button
+            type="button"
+            className={BUTTON}
+            disabled={gwBusy !== null || gwConfig === null}
+            data-test="server-gateway-save-defaults"
+            onClick={() => void gatewaySaveDefaults()}
+          >
+            {gwBusy === "save" ? "Saving…" : "Save defaults"}
+          </button>
+          <div className="flex items-center justify-between gap-2">
+            <button type="button" className={BUTTON} onClick={() => setStep(3)}>
+              Back
+            </button>
+            <button
+              type="button"
+              className={BUTTON}
+              data-test="server-gateway-next"
+              onClick={() => setStep(5)}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
+
+      {step === 5 && host && (
         <div className="space-y-3" data-test="server-step-done">
           <p className="text-[13px] text-[var(--text-primary)]">
             {host.name} · {infoError ? "Not connected" : info ? "Connected" : "Connecting…"}

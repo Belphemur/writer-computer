@@ -49,7 +49,20 @@ export const commands = {
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
 	serverOwnershipTake: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId }, options),
 	serverOwnershipGive: (hostId: string, chatId: string, markdown: string, epoch: number, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipGiveReply>("plugin:server|server_ownership_give", { hostId, chatId, markdown, epoch }, options),
+	serverMoveChatToHost: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<MoveToServerReply>("plugin:server|server_move_chat_to_host", { hostId, chatId }, options),
 	serverConnectionStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_connection_status", { hostId }, options),
+	serverGatewayConfigGet: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<ConfigView>("plugin:server|server_gateway_config_get", { hostId }, options),
+	serverGatewayConfigSet: (hostId: string, config: ConfigSet, options?: InvokeOptions) => __TAURI_INVOKE<ConfigView>("plugin:server|server_gateway_config_set", { hostId, config }, options),
+	/**
+	 * Send the typed-once bot credentials to `gateway.login` over the persistent connection. The
+	 * password/access token values are wrapped in the control `SecretWire` and never logged,
+	 * stored desktop-side or echoed in events.
+	 */
+	serverGatewayLogin: (hostId: string, homeserver: string, user: string, password: string | null, accessToken: string | null, options?: InvokeOptions) => __TAURI_INVOKE<GatewayLoginReply>("plugin:server|server_gateway_login", { hostId, homeserver, user, password, accessToken }, options),
+	serverGatewayPairingCode: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayPairingReply>("plugin:server|server_gateway_pairing_code", { hostId }, options),
+	serverGatewayStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayStatusData>("plugin:server|server_gateway_status", { hostId }, options),
+	serverGatewayVerificationAccept: (hostId: string, flowId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayOkReply>("plugin:server|server_gateway_verification_accept", { hostId, flowId }, options),
+	serverGatewayVerificationReject: (hostId: string, flowId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayOkReply>("plugin:server|server_gateway_verification_reject", { hostId, flowId }, options),
 };
 
 /** Built-in Tauri events */
@@ -401,6 +414,37 @@ export type ChatSummary = {
 	ownerEpoch?: number | null,
 };
 
+/**  The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused). */
+export type ConfigSet = {
+	enabled?: boolean | null,
+	homeserver?: string | null,
+	botUser?: string | null,
+	allowlist?: string[] | null,
+	defaultProject?: string | null,
+	defaultAgent?: string | null,
+	defaultModel?: string | null,
+	defaultModelBackend?: string | null,
+	commandApprovals?: boolean | null,
+	approvalTimeout?: number | null,
+};
+
+/**
+ *  The `gateway.config.get` / `gateway.config.set` reply shape (the one place the desktop, the
+ *  gateway core and the protocol agree on the field list).
+ */
+export type ConfigView = {
+	enabled: boolean,
+	homeserver: string,
+	botUser: string,
+	allowlist: string[],
+	defaultProject: string,
+	defaultAgent: string,
+	defaultModel: string,
+	defaultModelBackend: string,
+	commandApprovals: boolean,
+	approvalTimeout: number,
+};
+
 export type DockerContext = {
 	name: string,
 	current: boolean,
@@ -516,6 +560,21 @@ export type FollowSnapshot = {
 export type FollowSubscribeReply = {
 	subscriptionId: number,
 	snapshot: FollowSnapshot,
+};
+
+export type GatewayLoginReply = {
+	ok?: boolean,
+	userId?: string,
+	deviceId?: string,
+};
+
+export type GatewayOkReply = {
+	ok: boolean,
+};
+
+export type GatewayPairingReply = {
+	code: string,
+	expiresAt: number,
 };
 
 /**  The `gateway.status` facts. */
@@ -647,6 +706,15 @@ export type McpState = "connected" | "pending" | "failed" | "needs-auth" | "disc
 
 /**  What a granted folder may be used for. On the wire (`read`, `readWrite`) the cards render it. */
 export type Mode = "read" | "readWrite";
+
+/**
+ *  The `server_move_chat_to_host` reply: the final handoff note and its epoch (the local note is
+ *  already host-owned even if the host adopts it later through Git sync).
+ */
+export type MoveToServerReply = {
+	markdown: string,
+	epoch: number,
+};
 
 export type OwnershipGiveReply = {
 	accepted: boolean,

@@ -10,13 +10,15 @@ use crate::control::protocol::{
     FollowSnapshot, FollowSubscribeArgs, Hello, Pong, Reply, ReplyTo, Subscribe, Unsubscribe,
 };
 use crate::control::{self, MAX_CONTROL_FRAME_BYTES};
+use crate::features::scope::Spawner;
 use crate::ipc::protocol::{to_wire, value_to_json};
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -182,7 +184,7 @@ pub struct PersistentClient {
     tx: UnboundedSender<Command>,
     call_timeout: Duration,
     connected: Arc<AtomicBool>,
-    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    done: Arc<(Mutex<bool>, parking_lot::Condvar)>,
 }
 
 impl std::fmt::Debug for PersistentClient {
@@ -199,6 +201,7 @@ impl PersistentClient {
         config: PersistentConfig,
         observer: Arc<dyn ConnectionObserver>,
         asker: Arc<dyn AskHandler>,
+        spawner: Spawner,
     ) -> Result<Arc<Self>, String> {
         if config.host_id.is_empty() || config.address.is_empty() {
             return Err("the host connection needs an id and an address".into());
@@ -208,16 +211,31 @@ impl PersistentClient {
         let call_timeout = config.call_timeout;
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
-        let thread = std::thread::Builder::new()
-            .name("server-control".into())
-            .spawn(move || {
+        let done = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let child_spawner = spawner.clone();
+        spawner
+            .spawn("server-control", move |_scope_token| {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
+                    let mut finished = done_bg.0.lock();
+                    *finished = true;
+                    done_bg.1.notify_all();
                     return;
                 };
-                rt.block_on(run_connection(config, observer, asker, rx, connected_bg));
+                rt.block_on(run_connection(
+                    config,
+                    observer,
+                    asker,
+                    rx,
+                    connected_bg,
+                    child_spawner,
+                ));
+                let mut finished = done_bg.0.lock();
+                *finished = true;
+                done_bg.1.notify_all();
             })
             .map_err(|_| "the control connection thread did not start".to_string())?;
         Ok(Arc::new(Self {
@@ -225,7 +243,7 @@ impl PersistentClient {
             tx,
             call_timeout,
             connected,
-            join: Mutex::new(Some(thread)),
+            done,
         }))
     }
 
@@ -331,9 +349,9 @@ impl PersistentClient {
     /// Close the connection thread (idempotent).
     pub fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown);
-        let handle = self.join.lock().ok().and_then(|mut g| g.take());
-        if let Some(handle) = handle {
-            let _ = handle.join();
+        let mut finished = self.done.0.lock();
+        if !*finished {
+            let _ = self.done.1.wait_for(&mut finished, Duration::from_secs(5));
         }
     }
 }
@@ -430,6 +448,7 @@ async fn connected_loop(
     queued: &mut VecDeque<Command>,
     subs: &mut HashMap<u64, Subscription>,
     next_local: &mut u64,
+    spawner: &Spawner,
 ) -> Ended {
     let host_id = config.host_id.clone();
     let (ask_tx, mut ask_rx) = unbounded_channel::<ControlFrame>();
@@ -523,10 +542,11 @@ async fn connected_loop(
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
                                 if let Some(p) = conn.pending_calls.remove(&id) {
                                     let _ = p.reply.send(outcome);
-                                } else if let Some(p) = conn.pending_subscribes.remove(&id) {
-                                    if let PendingSubscribe::Initial { reply, .. } = p {
-                                        let _ = reply.send(outcome.map(|_| (0, rmpv::Value::Nil)).map_err(|e| e));
-                                    }
+                                } else if let Some(PendingSubscribe::Initial { reply, .. }) =
+                                    conn.pending_subscribes.remove(&id)
+                                {
+                                    let _ =
+                                        reply.send(outcome.map(|_| (0, rmpv::Value::Nil)));
                                 }
                             }
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Ask, outcome }) => {
@@ -620,8 +640,7 @@ async fn connected_loop(
                                 let asker = Arc::clone(asker);
                                 let tx = ask_tx.clone();
                                 let args_json = value_to_json(&args).unwrap_or(serde_json::Value::Null);
-                                let timeout = config.call_timeout;
-                                std::thread::spawn(move || {
+                                let _ = spawner.spawn("server-ask", move |_| {
                                     let outcome = asker.answer(&cmd, args_json).and_then(|value| {
                                         to_wire(&value).map_err(ControlError::from)
                                     });
@@ -630,7 +649,6 @@ async fn connected_loop(
                                         to: ReplyTo::Ask,
                                         outcome,
                                     });
-                                    let _ = timeout;
                                     let _ = tx.send(frame);
                                 });
                             }
@@ -754,6 +772,7 @@ async fn run_connection(
     asker: Arc<dyn AskHandler>,
     mut rx: UnboundedReceiver<Command>,
     connected: Arc<AtomicBool>,
+    spawner: Spawner,
 ) {
     let host_id = config.host_id.clone();
     let mut subs: HashMap<u64, Subscription> = HashMap::new();
@@ -779,6 +798,7 @@ async fn run_connection(
                         &mut queue,
                         &mut subs,
                         &mut next_local,
+                        &spawner,
                     )
                     .await;
                     connected.store(false, Ordering::Release);
@@ -1140,7 +1160,9 @@ mod tests {
         };
         let observer: Arc<dyn ConnectionObserver> =
             Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
-        let client = PersistentClient::start(config, observer, Arc::new(EchoAsk)).unwrap();
+        let client =
+            PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
+                .unwrap();
 
         // typed call over the persistent connection
         let read: serde_json::Value = client
@@ -1161,14 +1183,16 @@ mod tests {
             let events = recorder.events.lock().unwrap().clone();
             let resyncs = recorder.resyncs.lock().unwrap().clone();
             let ask = ask_reply.lock().unwrap().clone();
-            if events.len() >= 2 && !resyncs.is_empty() && ask.is_some() {
+            if let (true, false, Some(answer)) =
+                (events.len() >= 2, resyncs.is_empty(), ask.as_ref())
+            {
                 assert_eq!(events[0].0, sub_id);
                 assert_eq!(events[0].1, 1);
                 assert_eq!(events[0].2["type"], "notice");
                 // after reconnect a snapshot resync (afterSeq was 2) arrives
                 assert!(resyncs.iter().any(|(id, _)| *id == sub_id));
-                assert_eq!(ask.as_ref().unwrap()["accepted"], true);
-                assert_eq!(ask.as_ref().unwrap()["argsSeen"], "chat-1");
+                assert_eq!(answer["accepted"], true);
+                assert_eq!(answer["argsSeen"], "chat-1");
                 break;
             }
             assert!(

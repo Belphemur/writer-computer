@@ -13,6 +13,7 @@ import type { FeatureSecrets } from "@/stores/feature-secrets-store";
 import type { LinkIntent } from "@/lib/link-activation";
 import type { PaletteCommandSource } from "./palette";
 import type { AgentBackendContribution } from "./agent-backends";
+import type { AgentRemoteChatContribution } from "./remote-chats";
 import type { AgentToolCardContribution } from "./agent-tool-cards";
 import type { ServiceContribution } from "./services";
 import type { SlotContribution } from "./slots";
@@ -30,7 +31,8 @@ export type ContributionIdPoint =
   | "fileTreeDecorations"
   | "beforeSave"
   | "agentBackends"
-  | "agentToolCards";
+  | "agentToolCards"
+  | "agentRemoteChats";
 
 /** The static facts in `src-tauri/src/features/<id>/feature.json` that the web side may read. */
 export interface FeatureManifest {
@@ -339,6 +341,9 @@ export interface Contributions {
   /** Cards under the agent pane's rows for commands of Writer's own MCP server
    *  (`agent-tool-cards.ts`). */
   agentToolCards?: readonly AgentToolCardContribution[];
+  /** Remote chat owners for live follow, Take over and Move to server
+   *  (`remote-chats.ts`; SPECs/server-mode-spec.md §3.6). */
+  agentRemoteChats?: readonly AgentRemoteChatContribution[];
   /** Typed capabilities other code finds through `getService` (`services.ts`). */
   services?: readonly ServiceContribution[];
   // Declared by the spec, no host registry yet (lands with its first pilot).

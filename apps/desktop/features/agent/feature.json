@@ -156,6 +156,7 @@
       "editor-body": ["agent.add-selection"]
     },
     "fileTreeDecorations": ["agent.project-badge"],
+    "agentRemoteChats": ["agent.remote-chats"],
     "services": ["agent.context", "agent.chats"]
   },
   "provides": ["agent.context", "agent.chats"],

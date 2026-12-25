@@ -1153,7 +1153,7 @@ static GATEWAY_CONFIG_SET: Adapted<GatewayConfigSetCmd> = Adapted::new(
 /// no `Clone`).
 pub use super::protocol::LoginArgs as GatewayLoginArgs;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayLoginReply {
     #[serde(default)]
@@ -1203,7 +1203,7 @@ static GATEWAY_LOGIN: Adapted<GatewayLoginCmd> = Adapted::new(
     },
 );
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPairingReply {
     pub code: String,
@@ -1286,7 +1286,7 @@ static GATEWAY_STATUS: Adapted<GatewayStatusCmd> = Adapted::new(
     },
 );
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayOkReply {
     pub ok: bool,

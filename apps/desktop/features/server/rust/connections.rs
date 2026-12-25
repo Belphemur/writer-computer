@@ -11,6 +11,7 @@ use crate::agent::branch::Fallback;
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::handoff;
 use crate::control::protocol::{ControlError, OwnershipRequestArgs, OwnershipRequestReply};
+use crate::features::scope::Spawner;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -103,8 +104,131 @@ impl<R: Runtime> ConnectionObserver for TauriObserver<R> {
 /// The desktop's host `ownership.request` answer (`SPECs/server-mode-spec.md` §3.3, §4.5): the
 /// desktop owns the chat, quiesces its session, writes the host's owner keys and returns the
 /// final note; refusals carry a short reason and change nothing.
-struct DesktopAsk<R: Runtime> {
-    app: AppHandle<R>,
+pub(crate) struct DesktopAsk<R: Runtime> {
+    pub(crate) app: AppHandle<R>,
+}
+
+/// The desktop owner side of a handoff to the host (`ownership.request` and Move to server):
+/// finds the open window holding the chat, quiesces its session, summarizes with the replay
+/// fallback, writes the host's owner keys with that window's own-write marks and closes the
+/// session before returning the final note. No change on refusal.
+pub(crate) fn desktop_handoff_to_host<R: Runtime>(
+    app: &AppHandle<R>,
+    chat_id: &str,
+    host_device_id: &str,
+) -> Result<handoff::HandoffOutcome, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "the desktop data directory is unavailable".to_string())?;
+    let device_id = crate::device::desktop_id(&data_dir)
+        .ok_or_else(|| "the desktop identity is unavailable".to_string())?;
+    let device_name = crate::device::name();
+    let state = app
+        .try_state::<crate::state::AppState>()
+        .ok_or_else(|| "the vault is not open".to_string())?;
+    let mut found: Option<(String, std::path::PathBuf)> = None;
+    for label in state.labels() {
+        let Some(window) = state.get(&label) else {
+            continue;
+        };
+        let Some(root) = window.workspace_root.read().clone() else {
+            continue;
+        };
+        if chat_store::find(&root, chat_id).ok().flatten().is_some() {
+            found = Some((label, root));
+            break;
+        }
+    }
+    let (label, root) = found.ok_or_else(|| "the chat is not open in this window".to_string())?;
+    let (summary, markdown) = chat_store::load(&root, chat_id)
+        .map_err(|_| "the chat note could not be read".to_string())?;
+    let meta = chat_store::meta_from_text(&markdown)
+        .ok()
+        .flatten()
+        .ok_or_else(|| "the chat note could not be read".to_string())?;
+    if chat_store::owner_allows(&meta, Some(&device_id)).is_err()
+        || summary.owner.as_deref() != Some(device_id.as_str())
+    {
+        return Err("the chat is not owned by this device".to_string());
+    }
+    // quiesce: stop the chat's live turn/session before summarizing
+    if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
+        if let Some(sessions) = crate::features::agent_sessions(&features) {
+            let _ = sessions.cancel(&label, chat_id);
+        }
+    }
+    let workspace = state.get(&label);
+    let writes: Arc<dyn Writes + Send + Sync> =
+        Arc::new(WindowWrites::for_state(label.clone(), workspace));
+    let outcome = handoff::desktop_handoff(
+        Err(Fallback::Unavailable),
+        &root,
+        chat_id,
+        &device_id,
+        Some(device_name),
+        host_device_id,
+        crate::features::recovery::now_ms() as i64,
+        writes.as_ref(),
+    );
+    // close the chat's desktop session before answering (the handoff is the final write)
+    if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
+        if let Some(sessions) = crate::features::agent_sessions(&features) {
+            let _ = sessions.close(&label, chat_id);
+        }
+    }
+    outcome
+}
+
+/// Adopt the exact note a host handoff returned (`ownership.take`): writes the local note in
+/// the open window holding the chat with that window's own-write marks and closes the local
+/// session so the pane reopens editable on the host's final bytes.
+pub(crate) fn desktop_adopt_handoff<R: Runtime>(
+    app: &AppHandle<R>,
+    chat_id: &str,
+    markdown: &str,
+    epoch: u32,
+) -> Result<(), String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "the desktop data directory is unavailable".to_string())?;
+    let device_id = crate::device::desktop_id(&data_dir)
+        .ok_or_else(|| "the desktop identity is unavailable".to_string())?;
+    let state = app
+        .try_state::<crate::state::AppState>()
+        .ok_or_else(|| "the vault is not open".to_string())?;
+    let mut found: Option<(String, std::path::PathBuf)> = None;
+    for label in state.labels() {
+        let Some(window) = state.get(&label) else {
+            continue;
+        };
+        let Some(root) = window.workspace_root.read().clone() else {
+            continue;
+        };
+        if chat_store::find(&root, chat_id).ok().flatten().is_some() {
+            found = Some((label, root));
+            break;
+        }
+    }
+    let (label, root) = found.ok_or_else(|| "the chat is not open in this window".to_string())?;
+    if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
+        if let Some(sessions) = crate::features::agent_sessions(&features) {
+            let _ = sessions.close(&label, chat_id);
+        }
+    }
+    let workspace = state.get(&label);
+    let writes: Arc<dyn Writes + Send + Sync> = Arc::new(WindowWrites::for_state(label, workspace));
+    chat_store::adopt_owned_handoff(&root, chat_id, &device_id, markdown, epoch, writes.as_ref())
+        .map(|_| ())
+        .map_err(|e| match e {
+            chat_store::ChatStoreError::NotFound(_) => "the chat note is missing".to_string(),
+            chat_store::ChatStoreError::OwnershipChanged { .. } => {
+                "the chat ownership changed".to_string()
+            }
+            chat_store::ChatStoreError::Invalid(m) => m,
+            chat_store::ChatStoreError::Io(_) => "the chat note could not be written".to_string(),
+        })
 }
 
 impl<R: Runtime> AskHandler for DesktopAsk<R> {
@@ -130,82 +254,7 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
             })
             .unwrap_or(serde_json::Value::Null))
         };
-        let Ok(data_dir) = self.app.path().app_data_dir() else {
-            return refused("the desktop data directory is unavailable");
-        };
-        let Some(device_id) = crate::device::desktop_id(&data_dir) else {
-            return refused("the desktop identity is unavailable");
-        };
-        let device_name = crate::device::name();
-        let Some(state) = self.app.try_state::<crate::state::AppState>() else {
-            return refused("the vault is not open");
-        };
-        // Find the open window whose vault holds this chat note.
-        let mut found: Option<(String, std::path::PathBuf)> = None;
-        for label in state.labels() {
-            let Some(window) = state.get(&label) else {
-                continue;
-            };
-            let Some(root) = window.workspace_root.read().clone() else {
-                continue;
-            };
-            if chat_store::find(&root, &args.chat_id)
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                found = Some((label, root));
-                break;
-            }
-        }
-        let Some((label, root)) = found else {
-            return refused("the chat is not open in this window");
-        };
-        let (summary, markdown) = match chat_store::load(&root, &args.chat_id) {
-            Ok(v) => v,
-            Err(_) => return refused("the chat note could not be read"),
-        };
-        let meta = match chat_store::meta_from_text(&markdown) {
-            Ok(Some(meta)) => meta,
-            _ => return refused("the chat note could not be read"),
-        };
-        if chat_store::owner_allows(&meta, Some(&device_id)).is_err()
-            || summary.owner.as_deref() != Some(device_id.as_str())
-        {
-            return refused("the chat is not owned by this device");
-        }
-        // quiesce: stop the chat's live turn/session before summarizing
-        if let Some(features) = self
-            .app
-            .try_state::<Arc<crate::features::runtime::Features>>()
-        {
-            if let Some(sessions) = crate::features::agent_sessions(&features) {
-                let _ = sessions.cancel(&label, &args.chat_id);
-            }
-        }
-        let workspace = state.get(&label);
-        let writes: Arc<dyn Writes + Send + Sync> =
-            Arc::new(WindowWrites::for_state(label.clone(), workspace));
-        let outcome = handoff::desktop_handoff(
-            Err(Fallback::Unavailable),
-            &root,
-            &args.chat_id,
-            &device_id,
-            Some(device_name),
-            &args.host_device_id,
-            crate::features::recovery::now_ms() as i64,
-            writes.as_ref(),
-        );
-        // close the chat's desktop session before answering (the handoff is the final write)
-        if let Some(features) = self
-            .app
-            .try_state::<Arc<crate::features::runtime::Features>>()
-        {
-            if let Some(sessions) = crate::features::agent_sessions(&features) {
-                let _ = sessions.close(&label, &args.chat_id);
-            }
-        }
-        match outcome {
+        match desktop_handoff_to_host(&self.app, &args.chat_id, &args.host_device_id) {
             Ok(done) => Ok(serde_json::to_value(OwnershipRequestReply {
                 accepted: true,
                 markdown: Some(done.markdown),
@@ -222,12 +271,14 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
 /// (follow, routed actions, handoff, gateway setup) and kept for the app's life.
 pub struct ConnectionRegistry {
     clients: Mutex<HashMap<String, Arc<PersistentClient>>>,
+    spawner: Spawner,
 }
 
 impl ConnectionRegistry {
-    pub fn new() -> Self {
+    pub fn new(spawner: Spawner) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            spawner,
         }
     }
 
@@ -246,7 +297,7 @@ impl ConnectionRegistry {
         }
         let observer: Arc<dyn ConnectionObserver> = Arc::new(TauriObserver { app: app.clone() });
         let asker: Arc<dyn AskHandler> = Arc::new(DesktopAsk { app: app.clone() });
-        let client = PersistentClient::start(config, observer, asker)?;
+        let client = PersistentClient::start(config, observer, asker, self.spawner.clone())?;
         let mut guard = self.clients.lock();
         if let Some(existing) = guard.get(&host_id).cloned() {
             client.shutdown();
@@ -274,11 +325,5 @@ impl ConnectionRegistry {
         for client in clients {
             client.shutdown();
         }
-    }
-}
-
-impl Default for ConnectionRegistry {
-    fn default() -> Self {
-        Self::new()
     }
 }

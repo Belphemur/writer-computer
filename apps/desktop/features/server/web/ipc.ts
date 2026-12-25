@@ -17,6 +17,20 @@ export type DockerInfo = wire.DockerInfo;
 export type DockerContext = wire.DockerContext;
 export type StartServerInput = wire.StartServerInput;
 export type AgentsInstallReply = wire.AgentsInstallReply;
+export type FollowSnapshot = wire.FollowSnapshot;
+export type FollowSubscribeReply = wire.FollowSubscribeReply;
+export type ChatReadReply = wire.ChatReadReply;
+export type ChatActionReply = wire.ChatActionReply;
+export type OwnershipTakeReply = wire.OwnershipTakeReply;
+export type OwnershipGiveReply = wire.OwnershipGiveReply;
+export type MoveToServerReply = wire.MoveToServerReply;
+export type ConfigView = wire.ConfigView;
+export type ConfigSet = wire.ConfigSet;
+export type GatewayStatusData = wire.GatewayStatusData;
+export type GatewayLoginReply = wire.GatewayLoginReply;
+export type GatewayPairingReply = wire.GatewayPairingReply;
+export type GatewayOkReply = wire.GatewayOkReply;
+export type AgentEvent = wire.AgentEvent;
 
 export const hostsList = () => commands.serverHostsList();
 export const hostAdd = (
@@ -77,3 +91,67 @@ export const startAndPair = (input: wire.StartServerInput) => commands.serverSta
 export const stopHost = (id: string) => commands.serverStopHost(id);
 export const removeHost = (id: string, deleteVolumes: boolean) =>
   commands.serverRemoveHost(id, deleteVolumes);
+
+export const followSubscribe = (hostId: string, chatId: string, afterSeq: number | null = null) =>
+  commands.serverFollowSubscribe(hostId, chatId, afterSeq);
+export const followUnsubscribe = (hostId: string, subscriptionId: number) =>
+  commands.serverFollowUnsubscribe(hostId, subscriptionId);
+export const chatRead = (hostId: string, chatId: string) => commands.serverChatRead(hostId, chatId);
+export const chatAction = (
+  hostId: string,
+  chatId: string,
+  action: string,
+  title: string | null = null,
+) => commands.serverChatAction(hostId, chatId, action, title);
+export const ownershipTake = (hostId: string, chatId: string) =>
+  commands.serverOwnershipTake(hostId, chatId);
+export const ownershipGive = (hostId: string, chatId: string, markdown: string, epoch: number) =>
+  commands.serverOwnershipGive(hostId, chatId, markdown, epoch);
+export const moveChatToHost = (hostId: string, chatId: string) =>
+  commands.serverMoveChatToHost(hostId, chatId);
+export const connectionStatus = (hostId: string) => commands.serverConnectionStatus(hostId);
+export const gatewayConfigGet = (hostId: string) => commands.serverGatewayConfigGet(hostId);
+export const gatewayConfigSet = (hostId: string, config: wire.ConfigSet) =>
+  commands.serverGatewayConfigSet(hostId, config);
+export const gatewayLogin = (
+  hostId: string,
+  homeserver: string,
+  user: string,
+  password: string | null,
+  accessToken: string | null,
+) => commands.serverGatewayLogin(hostId, homeserver, user, password, accessToken);
+export const gatewayPairingCode = (hostId: string) => commands.serverGatewayPairingCode(hostId);
+export const gatewayStatus = (hostId: string) => commands.serverGatewayStatus(hostId);
+export const gatewayVerificationAccept = (hostId: string, flowId: string) =>
+  commands.serverGatewayVerificationAccept(hostId, flowId);
+export const gatewayVerificationReject = (hostId: string, flowId: string) =>
+  commands.serverGatewayVerificationReject(hostId, flowId);
+
+export interface FollowEventPayload {
+  hostId: string;
+  subscriptionId: number;
+  seq: number;
+  event: wire.AgentEvent;
+}
+export interface FollowResyncPayload {
+  hostId: string;
+  subscriptionId: number;
+  snapshot: wire.FollowSnapshot;
+  resync: boolean;
+}
+export interface ConnectionStatusPayload {
+  hostId: string;
+  connected: boolean;
+  hostName?: string | null;
+}
+const followEvents = featureEvents<{
+  "follow-event": FollowEventPayload;
+  "follow-resync": FollowResyncPayload;
+  "connection-status": ConnectionStatusPayload;
+}>(manifest.id);
+export const listenFollowEvent = (fn: (p: FollowEventPayload) => void) =>
+  followEvents.listen("follow-event", fn);
+export const listenFollowResync = (fn: (p: FollowResyncPayload) => void) =>
+  followEvents.listen("follow-resync", fn);
+export const listenConnectionStatus = (fn: (p: ConnectionStatusPayload) => void) =>
+  followEvents.listen("connection-status", fn);

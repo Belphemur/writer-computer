@@ -31,6 +31,7 @@ import { SubagentTray } from "./subagent-tray";
 import { ProjectsList } from "./projects-list";
 import { HistorySlot, ProjectHomeSlot } from "./slots";
 import { Transcript } from "./transcript";
+import { RemoteChatBar } from "./remote-chat-bar";
 import { UsageLine } from "./usage-line";
 import { DEFAULT_BACKEND_ID, useBackends } from "@features/agent/web/lib/backends";
 import { detectUsableBackends } from "@features/agent/web/stores/backend-usability";
@@ -196,6 +197,7 @@ export function AgentPane() {
             data-centered={centered || undefined}
             className={`flex min-h-0 flex-1 flex-col ${centered ? "overflow-y-auto" : ""}`}
           >
+            <RemoteChatBar chat={chat} />
             {opening ? (
               <OpeningStatus />
             ) : unstarted ? (

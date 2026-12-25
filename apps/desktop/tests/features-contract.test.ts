@@ -42,6 +42,7 @@ function definedIds(def: FeatureDefinition): Ids {
     beforeSave: ids(c.beforeSave),
     agentBackends: ids(c.agentBackends),
     agentToolCards: ids(c.agentToolCards),
+    agentRemoteChats: ids(c.agentRemoteChats),
     ...Object.fromEntries(Object.entries(c.menus ?? {}).map(([s, m]) => [`menus.${s}`, ids(m)])),
   };
 }
@@ -59,6 +60,7 @@ function declaredIds(manifest: FeatureManifest): Ids {
     beforeSave: list(c.beforeSave),
     agentBackends: list(c.agentBackends),
     agentToolCards: list(c.agentToolCards),
+    agentRemoteChats: list(c.agentRemoteChats),
     ...Object.fromEntries(Object.entries(c.menus ?? {}).map(([s, m]) => [`menus.${s}`, list(m)])),
   };
 }

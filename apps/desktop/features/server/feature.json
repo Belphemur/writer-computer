@@ -39,7 +39,15 @@
       "server_chat_action",
       "server_ownership_take",
       "server_ownership_give",
-      "server_connection_status"
+      "server_move_chat_to_host",
+      "server_connection_status",
+      "server_gateway_config_get",
+      "server_gateway_config_set",
+      "server_gateway_login",
+      "server_gateway_pairing_code",
+      "server_gateway_status",
+      "server_gateway_verification_accept",
+      "server_gateway_verification_reject"
     ],
     "events": [
       "server:login-output",
@@ -51,6 +59,7 @@
     "hooks": ["start"]
   },
   "contributes": {
+    "agentRemoteChats": ["server.remote-chats"],
     "secrets": [
       {
         "key": "features.server.host-tokens",

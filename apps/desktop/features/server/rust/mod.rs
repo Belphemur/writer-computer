@@ -31,7 +31,7 @@ impl Feature for Server {
                 logins.kill_all();
             }
         });
-        let connections = scope.manage(connections::ConnectionRegistry::new());
+        let connections = scope.manage(connections::ConnectionRegistry::new(scope.spawner()));
         let weak_connections = std::sync::Arc::downgrade(&connections);
         scope.on_stop(move || {
             if let Some(registry) = weak_connections.upgrade() {

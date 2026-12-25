@@ -34,6 +34,24 @@ const ipc = vi.hoisted(() => ({
   startAndPair: vi.fn(),
   stopHost: vi.fn(),
   removeHost: vi.fn(),
+  followSubscribe: vi.fn(),
+  followUnsubscribe: vi.fn(),
+  chatRead: vi.fn(),
+  chatAction: vi.fn(),
+  ownershipTake: vi.fn(),
+  ownershipGive: vi.fn(),
+  moveChatToHost: vi.fn(),
+  connectionStatus: vi.fn(),
+  listenFollowEvent: vi.fn(),
+  listenFollowResync: vi.fn(),
+  listenConnectionStatus: vi.fn(),
+  gatewayConfigGet: vi.fn(),
+  gatewayConfigSet: vi.fn(),
+  gatewayLogin: vi.fn(),
+  gatewayPairingCode: vi.fn(),
+  gatewayStatus: vi.fn(),
+  gatewayVerificationAccept: vi.fn(),
+  gatewayVerificationReject: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
 
@@ -72,6 +90,40 @@ beforeEach(() => {
   ipc.loginStart.mockResolvedValue("login-1");
   ipc.loginInput.mockResolvedValue(null);
   ipc.loginStop.mockResolvedValue(null);
+  ipc.gatewayConfigGet.mockResolvedValue({
+    enabled: false,
+    homeserver: "",
+    botUser: "",
+    allowlist: [],
+    defaultProject: "",
+    defaultAgent: "",
+    defaultModel: "",
+    defaultModelBackend: "",
+    commandApprovals: false,
+    approvalTimeout: 300,
+  });
+  ipc.gatewayStatus.mockResolvedValue({
+    state: "off",
+    allowlist: [],
+    rooms: 0,
+    lastError: null,
+  });
+  ipc.gatewayPairingCode.mockResolvedValue({ code: "ABCD-EFGH", expiresAt: 123 });
+  ipc.gatewayLogin.mockResolvedValue({ ok: true, userId: "@bot:example", deviceId: "dev" });
+  ipc.gatewayConfigSet.mockResolvedValue({
+    enabled: false,
+    homeserver: "",
+    botUser: "",
+    allowlist: [],
+    defaultProject: "Projects/Demo",
+    defaultAgent: "claude",
+    defaultModel: "",
+    defaultModelBackend: "",
+    commandApprovals: false,
+    approvalTimeout: 300,
+  });
+  ipc.gatewayVerificationAccept.mockResolvedValue({ ok: true });
+  ipc.gatewayVerificationReject.mockResolvedValue({ ok: true });
   ipc.listenLoginOutput.mockImplementation(async (fn: typeof emitLoginOutput) => {
     emitLoginOutput = fn;
     return () => {};
@@ -272,6 +324,10 @@ describe("server feature", () => {
     expect(container.textContent).toContain("Configured");
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
+    );
+    await flush();
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
     );
     expect(container.textContent).toContain("Vault vault · Writer 0.16.0");
     expect(container.textContent).toContain("Claude Code not installed");
@@ -823,6 +879,10 @@ describe("server feature", () => {
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
     );
+    await flush();
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
+    );
     expect(container.textContent).toContain("Not connected");
     expect(container.textContent).not.toContain("· Connected");
     expect(container.querySelector("[data-test=server-done-error]")).not.toBeNull();
@@ -999,5 +1059,172 @@ describe("server feature", () => {
     act(() => resolveTail([{ ts: "t", level: "info", target: "serve", message: "started" }]));
     await flush();
     expect(container.textContent).toContain("started");
+  });
+
+  const openGatewayStep = async () => {
+    await openLoginsStep();
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
+    );
+    await flush();
+  };
+
+  it("gateway step logs in once with the typed credentials, clears them and never renders them", async () => {
+    let resolveLogin: (v: unknown) => void = () => {};
+    ipc.gatewayLogin.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLogin = resolve;
+        }),
+    );
+    setLoginsMocks();
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openGatewayStep();
+    const homeserver = container.querySelector<HTMLInputElement>(
+      "[data-test=server-gateway-homeserver]",
+    )!;
+    const user = container.querySelector<HTMLInputElement>("[data-test=server-gateway-user]")!;
+    const password = container.querySelector<HTMLInputElement>(
+      "[data-test=server-gateway-password]",
+    )!;
+    const token = container.querySelector<HTMLInputElement>("[data-test=server-gateway-token]")!;
+    const login = container.querySelector<HTMLButtonElement>("[data-test=server-gateway-login]")!;
+    expect(login.disabled).toBe(true);
+    setInput(homeserver, "https://matrix.example");
+    setInput(user, "@writer:example");
+    setInput(password, "SECRET-PASSWORD");
+    setInput(token, "SECRET-TOKEN");
+    expect(login.disabled).toBe(false);
+    act(() => {
+      login.click();
+      login.click();
+    });
+    expect(ipc.gatewayLogin).toHaveBeenCalledTimes(1);
+    expect(ipc.gatewayLogin).toHaveBeenCalledWith(
+      "h1",
+      "https://matrix.example",
+      "@writer:example",
+      "SECRET-PASSWORD",
+      "SECRET-TOKEN",
+    );
+    // typed once and cleared from the dialog state at once
+    expect(password.value).toBe("");
+    expect(token.value).toBe("");
+    expect(container.textContent).not.toContain("SECRET-PASSWORD");
+    expect(container.textContent).not.toContain("SECRET-TOKEN");
+    act(() => resolveLogin({ ok: true, userId: "@writer:example", deviceId: "dev" }));
+    await flush();
+    expect(container.querySelector("[data-test=server-gateway-state]")!.textContent).toContain(
+      "off",
+    );
+  });
+
+  it("gateway step pairs, shows the SAS emoji and accepts/rejects, and saves defaults", async () => {
+    setLoginsMocks();
+    ipc.gatewayConfigGet.mockResolvedValue({
+      enabled: false,
+      homeserver: "https://matrix.example",
+      botUser: "@writer:example",
+      allowlist: [],
+      defaultProject: "Projects/Old",
+      defaultAgent: "claude",
+      defaultModel: "",
+      defaultModelBackend: "",
+      commandApprovals: false,
+      approvalTimeout: 300,
+    });
+    ipc.gatewayStatus
+      .mockResolvedValueOnce({ state: "connected", allowlist: [], rooms: 0, lastError: null })
+      .mockResolvedValue({
+        state: "connected",
+        sas: {
+          emojis: [{ symbol: "CAT", description: "Cat" }],
+          decimals: [1, 2, 3],
+          emojiLine: "CAT Cat",
+          descriptionLine: "Verify",
+          flowId: "flow-1",
+        },
+        allowlist: ["@me:example"],
+        rooms: 1,
+        lastError: null,
+      });
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openGatewayStep();
+    expect(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-default-project]")!
+        .value,
+    ).toBe("Projects/Old");
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-gateway-pair]")!.click(),
+    );
+    await flush();
+    expect(ipc.gatewayPairingCode).toHaveBeenCalledWith("h1");
+    expect(container.textContent).toContain("/pair ABCD-EFGH");
+    const sas = container.querySelector("[data-test=server-gateway-sas]")!;
+    expect(sas.textContent).toContain("CAT");
+    expect(sas.textContent).toContain("Cat");
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-gateway-verify-accept]")!
+        .click(),
+    );
+    await flush();
+    expect(ipc.gatewayVerificationAccept).toHaveBeenCalledWith("h1", "flow-1");
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-gateway-verify-reject]")!
+        .click(),
+    );
+    await flush();
+    expect(ipc.gatewayVerificationReject).toHaveBeenCalledWith("h1", "flow-1");
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-default-project]")!,
+      "Projects/Demo",
+    );
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-default-agent]")!,
+      "opencode",
+    );
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>("[data-test=server-gateway-save-defaults]")!
+        .click(),
+    );
+    await flush();
+    expect(ipc.gatewayConfigSet).toHaveBeenCalledWith("h1", {
+      defaultProject: "Projects/Demo",
+      defaultAgent: "opencode",
+    });
+  });
+
+  it("gateway step shows a refused login's reason without keeping the credentials", async () => {
+    setLoginsMocks();
+    ipc.gatewayLogin.mockRejectedValue(new Error("the homeserver refused the login"));
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openGatewayStep();
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-homeserver]")!,
+      "https://matrix.example",
+    );
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-user]")!,
+      "@writer:example",
+    );
+    const password = container.querySelector<HTMLInputElement>(
+      "[data-test=server-gateway-password]",
+    )!;
+    setInput(password, "SECRET-PASSWORD");
+    act(() =>
+      container.querySelector<HTMLButtonElement>("[data-test=server-gateway-login]")!.click(),
+    );
+    await flush();
+    expect(container.querySelector("[data-test=server-gateway-error]")!.textContent).toContain(
+      "the homeserver refused the login",
+    );
+    expect(password.value).toBe("");
+    expect(container.textContent).not.toContain("SECRET-PASSWORD");
   });
 });

@@ -1,0 +1,401 @@
+// Desktop follow and handoff for chats owned by another device (`SPECs/server-mode-spec.md`
+// §3.4, §3.6): resolves the `agentRemoteChats` contribution for a chat, streams its follow
+// events into the existing transcript reducer read-only, resyncs from the note on resync/gap,
+// and runs Take over / Move to server / routed chat actions. Follow never writes the note and
+// never triggers a chat save.
+import {
+  agentRemoteChatContributions,
+  type AgentRemoteChat,
+  type RemoteFollowEvent,
+  type RemoteFollowSnapshot,
+} from "@/lib/features/remote-chats";
+import {
+  CHAT_OWNERSHIP_REFUSED,
+  CHAT_OWNERSHIP_REFUSED_NOTICE,
+  useAgentStore,
+} from "./agent-store";
+import { reduceEvent } from "../lib/reduce";
+import { parseChatNote } from "../lib/chat-note";
+import { chatFromNote } from "../lib/chat-from-note";
+import type { AgentEvent, ChatSummary } from "../lib/events";
+import type { Chat, RemoteChatInfo } from "../lib/transcript";
+
+type EventTarget = AgentRemoteChat<AgentEvent>;
+type FollowSnapshot = RemoteFollowSnapshot<AgentEvent>;
+
+type Session = {
+  chatId: string;
+  target: EventTarget;
+  stop: (() => void) | null;
+  lastSeq: number;
+  counter: number;
+};
+
+const sessions = new Map<string, Session>();
+const pendingTokens = new Map<string, number>();
+
+export function isChatOwnedRemotely(chat: Chat): boolean {
+  return chat.remoteInfo !== undefined;
+}
+
+function adapt(target: AgentRemoteChat<RemoteFollowEvent>): EventTarget {
+  return target as unknown as EventTarget;
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function infoOf(target: EventTarget, snapshot?: FollowSnapshot): RemoteChatInfo {
+  return {
+    ownerDeviceId: target.ownerDeviceId,
+    ...(target.ownerName ? { ownerName: target.ownerName } : {}),
+    ...(target.hostName ? { hostName: target.hostName } : {}),
+    state: snapshot ? (snapshot.resync ? "remote-online" : "remote-online") : target.state,
+  };
+}
+
+/** The remote chat target serving `ownerDeviceId` for `chatId`, or null (local-only UI). A
+ *  throwing contributor is contained and the next one is asked. */
+export async function resolveRemoteTarget(
+  chatId: string,
+  ownerDeviceId: string | null,
+): Promise<EventTarget | null> {
+  if (!ownerDeviceId) return null;
+  for (const contribution of agentRemoteChatContributions.list()) {
+    try {
+      const target = await contribution.remoteChat({ chatId, ownerDeviceId });
+      if (target) return adapt(target);
+    } catch {
+      // a broken contributor never breaks the pane: try the next one
+    }
+  }
+  return null;
+}
+
+/** The configured target that can take a local chat (Move to server), or null. */
+export async function resolveMoveTarget(): Promise<EventTarget | null> {
+  for (const contribution of agentRemoteChatContributions.list()) {
+    if (!contribution.moveTarget) continue;
+    try {
+      const target = await contribution.moveTarget();
+      if (target) return adapt(target);
+    } catch {
+      // contained, like resolveRemoteTarget
+    }
+  }
+  return null;
+}
+
+export function canMoveToServer(): boolean {
+  return agentRemoteChatContributions.list().some((c) => typeof c.moveTarget === "function");
+}
+
+function setChat(chatId: string, patch: (chat: Chat) => Chat) {
+  useAgentStore.setState((s) => {
+    const chat = s.chats[chatId];
+    if (!chat) return s;
+    return { chats: { ...s.chats, [chatId]: patch(chat) } };
+  });
+}
+
+function applyEvents(chatId: string, events: readonly AgentEvent[]) {
+  if (events.length === 0) return;
+  useAgentStore.setState((s) => {
+    const chat = s.chats[chatId];
+    if (!chat) return s;
+    const now = Date.now();
+    let next = chat;
+    for (const event of events) next = reduceEvent(next, event, now);
+    // follower cards are muted and never answerable; follow never writes the note
+    next = {
+      ...next,
+      pendingPermissions: [],
+      secretRequest: null,
+      secretRun: null,
+    };
+    return { chats: { ...s.chats, [chatId]: next } };
+  });
+}
+
+function replaceTranscript(chatId: string, markdown: string, target: EventTarget) {
+  const doc = parseChatNote(markdown);
+  useAgentStore.setState((s) => {
+    const existing = s.chats[chatId];
+    if (!existing) return s;
+    const base = chatFromNote(doc, { projectPath: existing.projectPath });
+    const next: Chat = {
+      ...base,
+      ...(existing.remotePending ? { remotePending: existing.remotePending } : {}),
+      remoteInfo: infoOf(target),
+      remoteFollowing: true,
+      remoteError: null,
+      ownershipRefused: true,
+      state: "ended",
+      saveError: CHAT_OWNERSHIP_REFUSED,
+      localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
+    };
+    return { chats: { ...s.chats, [chatId]: next } };
+  });
+}
+
+/** Fold a follow snapshot: update the chip/live state and apply the tail (or read the note when
+ *  the host asks for a resync). */
+function applySnapshot(chatId: string, target: EventTarget, snapshot: FollowSnapshot) {
+  const session = sessions.get(chatId);
+  if (!session) return;
+  session.lastSeq = snapshot.afterSeq;
+  const info = infoOf(target, snapshot);
+  setChat(chatId, (chat) => ({
+    ...chat,
+    remoteInfo: info,
+    remoteFollowing: true,
+    remoteError: null,
+  }));
+  if (snapshot.resync) {
+    void resyncFromNote(chatId, target);
+    return;
+  }
+  applyEvents(
+    chatId,
+    snapshot.events.map((e) => e.event),
+  );
+}
+
+function applySingleEvent(
+  chatId: string,
+  target: EventTarget,
+  envelope: { seq: number; event: AgentEvent },
+) {
+  const session = sessions.get(chatId);
+  if (!session) return;
+  if (envelope.seq !== session.lastSeq + 1) {
+    void resyncOnGap(chatId, target);
+    return;
+  }
+  session.lastSeq = envelope.seq;
+  applyEvents(chatId, [envelope.event]);
+}
+
+async function resyncFromNote(chatId: string, target: EventTarget) {
+  try {
+    const { markdown } = await target.read(chatId);
+    replaceTranscript(chatId, markdown, target);
+    setChat(chatId, (chat) => ({ ...chat, remoteFollowing: true, remoteError: null }));
+  } catch (e) {
+    setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
+  }
+}
+
+async function resyncOnGap(chatId: string, target: EventTarget) {
+  const session = sessions.get(chatId);
+  const afterSeq = session?.lastSeq ?? 0;
+  try {
+    const { markdown } = await target.read(chatId);
+    replaceTranscript(chatId, markdown, target);
+    startFollow(chatId, target, afterSeq);
+  } catch (e) {
+    setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
+  }
+}
+
+/** Subscribe `chatId` to `target`'s follow stream; replaces any existing subscription. */
+export function startFollow(chatId: string, target: EventTarget, afterSeq?: number): void {
+  stopFollow(chatId, true);
+  const session: Session = { chatId, target, stop: null, lastSeq: afterSeq ?? 0, counter: 0 };
+  sessions.set(chatId, session);
+  const handlers = {
+    onSnapshot: (snapshot: FollowSnapshot) => {
+      if (sessions.get(chatId) !== session) return;
+      applySnapshot(chatId, target, snapshot);
+    },
+    onEvent: (envelope: { chatId: string; seq: number; event: AgentEvent }) => {
+      if (sessions.get(chatId) !== session) return;
+      if (envelope.chatId && envelope.chatId !== chatId) return;
+      applySingleEvent(chatId, target, envelope);
+    },
+    onResync: (snapshot: FollowSnapshot) => {
+      if (sessions.get(chatId) !== session) return;
+      session.lastSeq = snapshot.afterSeq;
+      setChat(chatId, (chat) => ({
+        ...chat,
+        remoteInfo: infoOf(target, snapshot),
+        remoteFollowing: true,
+        remoteError: null,
+      }));
+      if (snapshot.resync) {
+        void resyncFromNote(chatId, target);
+      } else {
+        applyEvents(
+          chatId,
+          snapshot.events.map((e) => e.event),
+        );
+      }
+    },
+  };
+  void target
+    .follow({ chatId, ...(afterSeq !== undefined ? { afterSeq } : {}) }, handlers)
+    .then((stop) => {
+      if (sessions.get(chatId) !== session) {
+        // superseded while connecting: stop the late subscription at once
+        try {
+          stop();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      session.stop = stop;
+    })
+    .catch((e) => {
+      if (sessions.get(chatId) !== session) return;
+      setChat(chatId, (chat) => ({
+        ...chat,
+        remoteFollowing: false,
+        remoteError: errorText(e),
+      }));
+    });
+}
+
+export function stopFollow(chatId: string, keepPending = false): void {
+  const session = sessions.get(chatId);
+  if (!session) return;
+  sessions.delete(chatId);
+  try {
+    session.stop?.();
+  } catch {
+    // ignore teardown errors
+  }
+  if (!keepPending) {
+    setChat(chatId, (chat) => ({ ...chat, remoteFollowing: false }));
+  }
+}
+
+/** Resolve the chat's remote owner and start following it read-only (pane load path). */
+export async function attachRemoteChat(
+  chatId: string,
+  ownerDeviceId: string | null,
+): Promise<EventTarget | null> {
+  const target = await resolveRemoteTarget(chatId, ownerDeviceId);
+  if (!target) return null;
+  setChat(chatId, (chat) => ({
+    ...chat,
+    remoteInfo: infoOf(target),
+    ownershipRefused: true,
+    state: "ended",
+    saveError: CHAT_OWNERSHIP_REFUSED,
+    localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
+    remoteError: null,
+  }));
+  startFollow(chatId, target);
+  return target;
+}
+
+/** The chip facts for a chat, or null when it is a local chat (no chip). */
+export function remoteChipInfo(chat: Chat): RemoteChatInfo | null {
+  return chat.remoteInfo ?? null;
+}
+
+/** Take over: one pending label, duplicate calls no-op, cancel before the finish leaves ownership
+ *  unchanged. On success the pane becomes editable and the chat note holds this device's keys. */
+export async function takeOverRemoteChat(chatId: string): Promise<void> {
+  const session = sessions.get(chatId);
+  const target = session?.target;
+  const current = useAgentStore.getState().chats[chatId];
+  if (!target || !current || current.remotePending === "taking-over") return;
+  const token = (pendingTokens.get(chatId) ?? 0) + 1;
+  pendingTokens.set(chatId, token);
+  setChat(chatId, (chat) => ({ ...chat, remotePending: "taking-over", remoteError: null }));
+  try {
+    const done = await target.takeOver(chatId);
+    if (pendingTokens.get(chatId) !== token) return; // cancelled before the answer
+    stopFollow(chatId);
+    sessions.delete(chatId);
+    const doc = parseChatNote(done.markdown);
+    useAgentStore.setState((s) => {
+      const existing = s.chats[chatId];
+      if (!existing) return s;
+      const base = chatFromNote(doc, { projectPath: existing.projectPath });
+      const next: Chat = {
+        ...base,
+        ownershipRefused: false,
+        state: "idle",
+        saveError: null,
+        localNotice: null,
+        remoteError: null,
+      };
+      return { chats: { ...s.chats, [chatId]: next } };
+    });
+    pendingTokens.delete(chatId);
+  } catch (e) {
+    if (pendingTokens.get(chatId) !== token) return;
+    setChat(chatId, (chat) => ({
+      ...chat,
+      remotePending: undefined,
+      remoteError: errorText(e),
+    }));
+  }
+}
+
+/** Cancel a pending Take over before it finishes: ownership stays with the owner. */
+export function cancelPendingRemote(chatId: string): void {
+  if (!pendingTokens.has(chatId)) return;
+  pendingTokens.set(chatId, (pendingTokens.get(chatId) ?? 0) + 1);
+  pendingTokens.delete(chatId);
+  setChat(chatId, (chat) => ({ ...chat, remotePending: undefined }));
+}
+
+/** Move a locally-owned chat to the configured host: one pending label, then follow. */
+export async function moveRemoteChatToServer(chatId: string): Promise<void> {
+  const current = useAgentStore.getState().chats[chatId];
+  if (!current || current.remotePending === "moving-to-server") return;
+  setChat(chatId, (chat) => ({ ...chat, remotePending: "moving-to-server", remoteError: null }));
+  const target = await resolveMoveTarget();
+  if (!target) {
+    setChat(chatId, (chat) => ({
+      ...chat,
+      remotePending: undefined,
+      remoteError: "No server is configured.",
+    }));
+    return;
+  }
+  try {
+    const done = await target.moveToServer(chatId);
+    replaceTranscript(chatId, done.markdown, target);
+    setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
+    startFollow(chatId, target);
+  } catch (e) {
+    setChat(chatId, (chat) => ({
+      ...chat,
+      remotePending: undefined,
+      remoteError: errorText(e),
+    }));
+  }
+}
+
+/** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the chat's remote
+ *  owner; `handled: false` means the chat is local and the caller uses its own path. */
+export async function routeRemoteChatAction(
+  chat: Pick<ChatSummary, "chatId" | "owner">,
+  action: string,
+  title?: string,
+): Promise<{ handled: boolean; summary?: unknown; reason?: string }> {
+  const target = await resolveRemoteTarget(chat.chatId, chat.owner ?? null);
+  if (!target) return { handled: false };
+  if (target.state !== "remote-online") {
+    return { handled: true, reason: "Owner is offline — actions are unavailable." };
+  }
+  try {
+    const reply = await target.action(chat.chatId, action, title);
+    return { handled: true, summary: reply.summary };
+  } catch (e) {
+    return { handled: true, reason: errorText(e) };
+  }
+}
+
+/** Test seam: clear every session and pending token. */
+export function resetRemoteChatsForTests(): void {
+  for (const id of Array.from(sessions.keys())) stopFollow(id);
+  sessions.clear();
+  pendingTokens.clear();
+}

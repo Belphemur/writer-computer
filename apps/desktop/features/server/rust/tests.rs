@@ -3520,3 +3520,127 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
     let _ = tx.send(());
     join.join().unwrap();
 }
+
+#[test]
+fn desktop_ownership_request_from_host_hands_off_and_refuses_foreign_chats() {
+    use super::connection::AskHandler;
+    let _g = app_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(vault.join("Projects/Demo")).unwrap();
+    let vault = vault.canonicalize().unwrap();
+    let appdata = dir.path().join("appdata");
+    std::fs::create_dir_all(&appdata).unwrap();
+    let mut context = test_context();
+    context.config_mut().app.app_directories_override =
+        Some(tauri::utils::config::AppDirectoriesOverride::Root(appdata));
+    let mut app = mock_builder()
+        .setup(|app| {
+            app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
+            app.manage(crate::state::AppState::new());
+            Ok(())
+        })
+        .build(context)
+        .unwrap();
+    #[allow(deprecated)]
+    app.run_iteration(|_, _| {});
+    with_main_window(&app);
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(vault.clone());
+    }
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let fixed = note.replace(
+        &crate::agent::chat_store::meta_from_text(&note)
+            .unwrap()
+            .unwrap()
+            .chat_id,
+        "11111111-1111-4111-8111-111111111111",
+    );
+    let chat_id = "11111111-1111-4111-8111-111111111111";
+    crate::agent::chat_store::save(&vault, chat_id, &fixed, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &vault,
+        chat_id,
+        &device,
+        1000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+
+    let asker = connections::DesktopAsk {
+        app: app.handle().clone(),
+    };
+    let reply = AskHandler::answer(
+        &asker,
+        "ownership.request",
+        json!({
+            "chatId": chat_id,
+            "hostDeviceId": "host-device-1",
+            "requester": "host"
+        }),
+    )
+    .unwrap();
+    assert_eq!(reply["accepted"], true);
+    assert_eq!(reply["epoch"], 2);
+    let markdown = reply["markdown"].as_str().unwrap();
+    assert!(markdown.contains("<!-- writer:handoff "));
+    let meta = crate::agent::chat_store::meta_from_text(markdown)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("host-device-1"));
+    assert_eq!(meta.owner_epoch, Some(2));
+    // the local note was adopted (owner keys written with own-write marks)
+    let (disk_summary, _) = crate::agent::chat_store::load(&vault, chat_id).unwrap();
+    assert_eq!(disk_summary.owner.as_deref(), Some("host-device-1"));
+
+    // a chat owned by another device is refused and left untouched
+    let other_id = "22222222-2222-4222-8222-222222222222";
+    let other = fixed.replace(chat_id, other_id);
+    crate::agent::chat_store::save(&vault, other_id, &other, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &vault,
+        other_id,
+        "other-device",
+        1000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let before = std::fs::read(chat_note_path_for_tests(&vault, other_id)).unwrap();
+    let refused = AskHandler::answer(
+        &asker,
+        "ownership.request",
+        json!({
+            "chatId": other_id,
+            "hostDeviceId": "host-device-1",
+            "requester": "host"
+        }),
+    )
+    .unwrap();
+    assert_eq!(refused["accepted"], false);
+    assert!(refused["reason"].as_str().unwrap().contains("not owned"));
+    assert_eq!(
+        std::fs::read(chat_note_path_for_tests(&vault, other_id)).unwrap(),
+        before
+    );
+    assert!(AskHandler::answer(
+        &asker,
+        "ownership.request",
+        json!({"chatId": chat_id, "hostDeviceId": "h", "requester": "other"})
+    )
+    .is_err());
+    assert!(AskHandler::answer(&asker, "something.else", json!({})).is_err());
+}
+
+fn chat_note_path_for_tests(root: &Path, chat_id: &str) -> std::path::PathBuf {
+    crate::agent::chat_store::find(root, chat_id)
+        .unwrap()
+        .unwrap()
+}
