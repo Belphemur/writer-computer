@@ -57,6 +57,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "Move to .agents: a skill folder between two dot folders; links resolve by file name and no note links into a skill",
     ),
+    (
+        "features/gateway/rust/core/store.rs",
+        1,
+        "atomic temp-file swap of the host-local gateway state/pairing file under <data-dir>/gateway (never a vault note)",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",
@@ -188,7 +193,11 @@ fn only_relocate_renames_a_vault_file() {
             let rel = f
                 .strip_prefix(manifest.join("src"))
                 .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| f.to_string_lossy().into_owned());
+                .unwrap_or_else(|_| {
+                    f.strip_prefix(manifest.join("../features"))
+                        .map(|r| format!("features/{}", r.to_string_lossy()))
+                        .unwrap_or_else(|_| f.to_string_lossy().into_owned())
+                });
             found.insert(rel, n);
         }
     }

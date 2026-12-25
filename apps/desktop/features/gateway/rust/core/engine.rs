@@ -422,10 +422,7 @@ impl Engine {
             sas: self.transport.pending_sas(),
             allowlist: self.config.allowlist.clone(),
             rooms: self.state.rooms.len() + self.state.users.len(),
-            last_error: self
-                .last_error
-                .clone()
-                .or_else(|| transport_status.last_error),
+            last_error: self.last_error.clone().or(transport_status.last_error),
         }
     }
 
@@ -1684,9 +1681,6 @@ impl Engine {
                         },
                     );
                 } else {
-                    if text.trim().is_empty() && self.pending_turns.get(chat_id).is_none() {
-                        // nothing to send yet: still wait a moment for TurnChanges
-                    }
                     self.pending_turns.insert(
                         chat_id.to_string(),
                         PendingTurn {

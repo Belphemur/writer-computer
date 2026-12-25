@@ -364,11 +364,10 @@ fn handle_control(host: &dyn Host, command: &str, args: Value) -> Option<Result<
         "gateway.config.get" => core::control::config_get(&io).map_err(internal),
         "gateway.config.set" => core::control::config_set(&io, &args)
             .map_err(invalid)
-            .map(|v| {
+            .inspect(|_| {
                 if let Some(rt) = runtime(host) {
                     rt.apply_config(host);
                 }
-                v
             }),
         "gateway.status" => match live.as_ref().and_then(|rt| rt.engine()) {
             Some(engine) => {
@@ -391,11 +390,10 @@ fn handle_control(host: &dyn Host, command: &str, args: Value) -> Option<Result<
                         "deviceId": info.device_id,
                     }))
                 })
-                .map(|v| {
+                .inspect(|_| {
                     if let Some(rt) = live.as_ref() {
                         rt.ensure_worker();
                     }
-                    v
                 }),
             None => Err(unavailable("the gateway is turned off")),
         },
@@ -405,11 +403,10 @@ fn handle_control(host: &dyn Host, command: &str, args: Value) -> Option<Result<
                 .issue_pairing_code(now_ms())
                 .map(|issued| core::control::pairing_reply(&issued))
                 .map_err(internal)
-                .map(|v| {
+                .inspect(|_| {
                     if let Some(rt) = live.as_ref() {
                         rt.ensure_worker();
                     }
-                    v
                 }),
             None => Err(unavailable("the gateway is turned off")),
         },

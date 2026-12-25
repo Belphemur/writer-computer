@@ -2866,6 +2866,14 @@ mod tests {
                 "features/excalidraw/rust/cli.rs",
                 (2, "a drawing, not eligible"),
             ),
+            (
+                "features/gateway/rust/core/store.rs",
+                (1, "host-local gateway state and pairing files under <data-dir>/gateway, never a vault note"),
+            ),
+            (
+                "features/gateway/rust/core/test_support.rs",
+                (1, "test fakes writing inside a tempdir only"),
+            ),
         ]);
         for (file, n) in &found {
             let want = allowed

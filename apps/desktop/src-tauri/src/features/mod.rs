@@ -1243,7 +1243,7 @@ pub fn gateway_control(
     args: serde_json::Value,
 ) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
     let features = host.features();
-    for f in registry().iter().copied() {
+    for f in registry() {
         let outcome = match &features {
             Some(fs) => {
                 let id = f.manifest().map(|m| m.id).unwrap_or_default();
@@ -1908,7 +1908,8 @@ mod tests {
                 "server",
                 "skills",
                 "spellcheck",
-                "tasks"
+                "tasks",
+                "gateway"
             ]
         );
     }

@@ -48,24 +48,13 @@ const STORE_PASSPHRASE: &str = "writer-gateway-store-v1";
 /// How long one sync pass long-polls; the gateway worker ticks every couple of hundred ms.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[derive(Default)]
 struct VerificationState {
     incoming: Vec<(OwnedUserId, String)>,
     requests: Vec<VerificationRequest>,
     tried_start: HashSet<String>,
     sas: Option<SasVerification>,
     info: Option<SasInfo>,
-}
-
-impl Default for VerificationState {
-    fn default() -> Self {
-        Self {
-            incoming: Vec::new(),
-            requests: Vec::new(),
-            tried_start: HashSet::new(),
-            sas: None,
-            info: None,
-        }
-    }
 }
 
 struct Inner {
@@ -605,9 +594,8 @@ impl GatewayTransport for MatrixTransport {
             // a fresh client on the persistent store (no stale restored session)
             *inner.client.lock() = None;
             let _ = std::fs::remove_file(&inner.session_file);
-            let client = build_client(&inner, &homeserver).await.map_err(|e| {
-                record_error(&inner, &e);
-                e
+            let client = build_client(&inner, &homeserver).await.inspect_err(|e| {
+                record_error(&inner, e);
             })?;
             let display_name = format!("Writer {}", inner.host_name);
             let login_result: Result<(), TransportError> = if let Some(password) = &request.password

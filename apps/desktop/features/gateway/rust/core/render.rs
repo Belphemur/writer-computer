@@ -194,7 +194,7 @@ fn fence_marker(line: &str) -> Option<String> {
     for ch in ['`', '~'] {
         let n = t.chars().take_while(|c| *c == ch).count();
         if n >= 3 {
-            return Some(std::iter::repeat(ch).take(n).collect());
+            return Some(std::iter::repeat_n(ch, n).collect());
         }
     }
     None
@@ -548,7 +548,7 @@ mod tests {
                 },
             ],
         };
-        let text = question_card(&[q.clone()]);
+        let text = question_card(std::slice::from_ref(&q));
         assert!(text.contains("Fruit"));
         assert!(text.contains("Which fruit?"));
         assert!(text.contains("1. Apple — Red"));
