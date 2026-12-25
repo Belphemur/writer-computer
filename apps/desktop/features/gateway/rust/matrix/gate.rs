@@ -102,15 +102,15 @@ pub fn invite_is_direct(
             .as_ref()
             .and_then(|c| c.get("membership"))
             .and_then(|m| m.as_str());
-        if state_key == bot_user_id && membership == Some("invite") {
-            if content
+        if state_key == bot_user_id
+            && membership == Some("invite")
+            && content
                 .as_ref()
                 .and_then(|c| c.get("is_direct"))
                 .and_then(|d| d.as_bool())
                 == Some(true)
-            {
-                return true;
-            }
+        {
+            return true;
         }
         if matches!(membership, Some("invite") | Some("join")) && !members.contains(&state_key) {
             members.push(state_key);

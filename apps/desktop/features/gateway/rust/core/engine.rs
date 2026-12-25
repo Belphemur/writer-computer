@@ -368,6 +368,7 @@ impl Engine {
 
     /// Issue a one-time pairing code (`gateway.pairing.code`). Replaces any outstanding code and
     /// closes a live pairing room bound to the old one.
+    #[cfg(test)]
     pub fn issue_pairing_code(&mut self, now: u64) -> Result<store::IssuedPairingCode, String> {
         if let Some(room) = self.begin_pairing_code() {
             let _ = self.transport.leave_room(&room);
@@ -389,6 +390,7 @@ impl Engine {
 
     /// Log the bot in (`gateway.login`). The password/token is passed to the transport only and
     /// never stored or logged; the session lives in the SDK sqlite store.
+    #[cfg(test)]
     pub fn login(&mut self, request: LoginRequest, now: u64) -> Result<LoginInfo, String> {
         let (request, transport) = self.prepare_login(request)?;
         let result = transport.login(request);
@@ -459,6 +461,7 @@ impl Engine {
         })
     }
 
+    #[cfg(test)]
     pub fn status(&mut self, now: u64) -> GatewayStatusData {
         let transport = self.transport();
         let transport_status = transport.status();
@@ -506,6 +509,7 @@ impl Engine {
     /// feed them in order, then tick. Every failure is recorded by class only.
     /// One sync pass, returning `false` when the transport call failed (the worker's reconnect
     /// backoff). Idle/logged-out passes are `true` (no error).
+    #[cfg(test)]
     pub fn sync(&mut self, now: u64) -> bool {
         if !self.prepare_sync(now) {
             self.tick(now);

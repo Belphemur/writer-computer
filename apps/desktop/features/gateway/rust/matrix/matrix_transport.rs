@@ -356,7 +356,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                 if let AnyToDeviceEvent::KeyVerificationRequest(request) = ev {
                     let sender = request.sender;
                     // only an allowlisted user's verification request is considered
-                    if user_allowed(&inner.allowlist.lock(), &sender.to_string()) {
+                    if user_allowed(&inner.allowlist.lock(), sender.as_ref()) {
                         let flow = request.content.transaction_id.to_string();
                         inner.verification.lock().incoming.push((sender, flow));
                     }
@@ -432,7 +432,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
         let mut v = inner.verification.lock();
         std::mem::take(&mut v.incoming)
             .into_iter()
-            .filter(|(user, _)| user_allowed(&allowlist, &user.to_string()))
+            .filter(|(user, _)| user_allowed(&allowlist, user.as_ref()))
             .collect()
     };
     let mut retry = Vec::new();
@@ -442,7 +442,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
             .get_verification_request(&user, &flow)
             .await
         {
-            if !user_allowed(&allowlist, &request.other_user_id().to_string()) {
+            if !user_allowed(&allowlist, request.other_user_id().as_ref()) {
                 continue;
             }
             if matches!(request.state(), VerificationRequestState::Requested { .. }) {
@@ -462,7 +462,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
     {
         let mut v = inner.verification.lock();
         v.requests
-            .retain(|r| user_allowed(&allowlist, &r.other_user_id().to_string()));
+            .retain(|r| user_allowed(&allowlist, r.other_user_id().as_ref()));
     }
     let requests = inner.verification.lock().requests.clone();
     for request in requests {
@@ -543,7 +543,7 @@ async fn scan_invites(
     for (room_id, invited) in &response.rooms.invited {
         let events: &[matrix_sdk::ruma::serde::Raw<AnyStrippedStateEvent>] =
             &invited.invite_state.events;
-        let Some(event) = invite_from_stripped(&bot, &room_id.to_string(), events) else {
+        let Some(event) = invite_from_stripped(&bot, room_id.as_ref(), events) else {
             continue;
         };
         inner
@@ -1247,16 +1247,18 @@ mod tests {
         allowlist.insert("@alice:m.example".to_string());
         assert!(user_allowed(&allowlist, "@alice:m.example"));
         assert!(!user_allowed(&allowlist, "@bob:m.example"));
-        let mut v = VerificationState::default();
-        v.flow = Some("flow-a".into());
-        v.info = Some(SasInfo {
-            emojis: Vec::new(),
-            decimals: [0, 0, 0],
-            emoji_line: String::new(),
-            description_line: String::new(),
-            user_id: Some("@alice:m.example".into()),
-            device_id: Some("DEV".into()),
-        });
+        let mut v = VerificationState {
+            flow: Some("flow-a".into()),
+            info: Some(SasInfo {
+                emojis: Vec::new(),
+                decimals: [0, 0, 0],
+                emoji_line: String::new(),
+                description_line: String::new(),
+                user_id: Some("@alice:m.example".into()),
+                device_id: Some("DEV".into()),
+            }),
+            ..Default::default()
+        };
         // a newer/different flow's accept/reject never clears this flow's SAS
         clear_flow_if(&mut v, "flow-b");
         assert!(v.info.is_some());
