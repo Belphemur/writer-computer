@@ -228,7 +228,8 @@ pub fn help_text(control_room: bool) -> String {
     }
 }
 
-/// Parsed answers to one question card (SPEC §6.7): `1` or `1a 2b` (no free-text answers).
+/// Parsed answers to one question card (SPEC §6.7): option numbers (`1 2` for multi-select) on
+/// a single question, or `<question><letter>` (`1a 2b`) when there are several questions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerError {
     Syntax,
@@ -238,9 +239,9 @@ pub enum AnswerError {
 
 /// Parse the user's answer text against `questions`, returning one `(question index, chosen option
 /// indices)` per answered question. A token is either:
-/// - digits: with one question, the 1-based option number (single-select);
-/// - `<q><letter>`: question number (1-based) and option letter (a=1, b=2, …); with one question,
-///   a leading digit is an option number when the letter follows it (multi-select selection).
+/// - digits: with one question, the 1-based option number (a multi-select answer repeats them);
+/// - `<q><letter>`: with several questions, the question number (1-based) and option letter
+///   (a=1, b=2, …).
 pub fn parse_answers(
     questions: &[crate::agent::events::Question],
     text: &str,
@@ -258,10 +259,7 @@ pub fn parse_answers(
             }
             let rest: String = tok[digits.len()..].to_string();
             let q = &questions[0];
-            if !rest.is_empty()
-                && (!q.multi_select
-                    || !(rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic())))
-            {
+            if !rest.is_empty() {
                 return Err(AnswerError::Syntax);
             }
             let n: usize = digits.parse().map_err(|_| AnswerError::Syntax)?;
@@ -462,7 +460,9 @@ mod tests {
         assert_eq!(parse_answers(&single, "1 2"), Err(AnswerError::NotAnOption));
 
         let multi = vec![q(true, &["A", "B", "C"])];
-        assert_eq!(parse_answers(&multi, "1a 2b"), Ok(vec![(0, vec![0, 1])]));
+        assert_eq!(parse_answers(&multi, "1b"), Err(AnswerError::Syntax));
+        assert_eq!(parse_answers(&multi, "1a 2b"), Err(AnswerError::Syntax));
+        assert_eq!(parse_answers(&multi, "1 2"), Ok(vec![(0, vec![0, 1])]));
         assert_eq!(parse_answers(&multi, "1 3"), Ok(vec![(0, vec![0, 2])]));
         assert_eq!(parse_answers(&multi, "1 1"), Err(AnswerError::NotAnOption));
 

@@ -318,11 +318,11 @@ pub fn question_card(questions: &[Question]) -> String {
             }
             out.push('\n');
         }
-        out.push_str(&format!(
-            "Reply with an option number ({}){}. No free text.",
-            if q.multi_select { "1 2" } else { "1" },
-            if q.multi_select { " or 1a 2b" } else { "" }
-        ));
+        if q.multi_select {
+            out.push_str("Reply with option numbers, e.g. 1 2. No free text.");
+        } else {
+            out.push_str("Reply with an option number (1). No free text.");
+        }
     } else {
         for (qi, q) in questions.iter().enumerate() {
             out.push_str(&format!(
@@ -789,9 +789,19 @@ mod tests {
         assert!(text.contains("Which fruit?"));
         assert!(text.contains("1. Apple — Red"));
         assert!(text.contains("2. Pear"));
+        assert!(text.contains("Reply with an option number (1). No free text."));
+        // one multi-select question asks for option numbers only (no letter tokens)
+        let multi = Question {
+            multi_select: true,
+            ..q.clone()
+        };
+        let card = question_card(std::slice::from_ref(&multi));
+        assert!(card.contains("Reply with option numbers, e.g. 1 2. No free text."));
+        assert!(!card.contains("1a 2b"));
         let two = question_card(&[q.clone(), q]);
         assert!(two.contains("1a. Apple"));
         assert!(two.contains("2b. Pear"));
+        assert!(two.contains("Reply with <question><letter> tokens (1a 2b). No free text."));
     }
 
     #[test]

@@ -84,16 +84,60 @@ fn bounded_call<T>(
     })
 }
 
-/// One in-room verification SDK call under the same 4 s bound as every other request; a timeout
-/// is a class-only `network` warning and `None`.
+/// Total verification work one sync pass may spend: below the feature scope's 5 s stop join even
+/// with a 1 s sync long-poll and many queued verification flows behind a stalled homeserver.
+const VERIFICATION_PASS_BUDGET: Duration = Duration::from_millis(1500);
+
+/// One sync pass's verification budget: each SDK step gets the smaller of the per-call 4 s bound
+/// and what remains of the pass budget; a timeout stops further attempts for that pass.
+#[derive(Debug)]
+struct VerificationBudget {
+    remaining: Duration,
+    timed_out: bool,
+}
+
+impl VerificationBudget {
+    fn new(budget: Duration) -> Self {
+        Self {
+            remaining: budget,
+            timed_out: false,
+        }
+    }
+
+    /// Timeout for the next SDK call, or `None` once the pass budget is spent or a call timed out.
+    fn next_call(&self) -> Option<Duration> {
+        if self.timed_out || self.remaining.is_zero() {
+            return None;
+        }
+        Some(self.remaining.min(REQUEST_TIMEOUT))
+    }
+
+    /// Charge one finished call; a timeout ends verification work for the pass.
+    fn record(&mut self, elapsed: Duration, timed_out: bool) {
+        self.remaining = self.remaining.saturating_sub(elapsed);
+        if timed_out {
+            self.timed_out = true;
+            self.remaining = Duration::ZERO;
+        }
+    }
+}
+
+/// One in-room verification SDK call under the pass budget and the same 4 s bound as every other
+/// request; a timeout is a class-only `network` warning and `None`.
 async fn verification_call<T>(
-    timeout: Duration,
+    budget: &mut VerificationBudget,
     step: &'static str,
     future: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    match tokio::time::timeout(timeout, future).await {
-        Ok(value) => Some(value),
+    let allowance = budget.next_call()?;
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(allowance, future).await {
+        Ok(value) => {
+            budget.record(started.elapsed(), false);
+            Some(value)
+        }
         Err(_) => {
+            budget.record(started.elapsed(), true);
             log::warn!(target: "gateway", "gateway: verification {step} timed out");
             None
         }
@@ -862,15 +906,21 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
             .filter(|i| user_allowed(&allowlist, i.user.as_ref()))
             .collect()
     };
+    let mut budget = VerificationBudget::new(VERIFICATION_PASS_BUDGET);
     let mut retry = Vec::new();
+    let mut deferred = Vec::new();
     for item in incoming {
         let IncomingVerification {
             user,
             flow,
             attempts,
         } = item;
+        if budget.next_call().is_none() {
+            deferred.push((user, flow, attempts));
+            continue;
+        }
         let found = verification_call(
-            REQUEST_TIMEOUT,
+            &mut budget,
             "lookup",
             client.encryption().get_verification_request(&user, &flow),
         )
@@ -881,7 +931,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                     continue;
                 }
                 if matches!(request.state(), VerificationRequestState::Requested { .. }) {
-                    let _ = verification_call(REQUEST_TIMEOUT, "accept", request.accept()).await;
+                    let _ = verification_call(&mut budget, "accept", request.accept()).await;
                 }
                 let mut v = inner.verification.lock();
                 if !v.requests.iter().any(|r| r.flow_id() == flow) {
@@ -891,19 +941,22 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
             Some(None) | None => retry.push((user, flow, attempts + 1)),
         }
     }
-    for (user, flow, attempts) in retry {
-        inner
-            .verification
-            .lock()
-            .retry_incoming(user, flow, attempts);
-    }
     {
         let mut v = inner.verification.lock();
+        for (user, flow, attempts) in retry {
+            v.retry_incoming(user, flow, attempts);
+        }
+        for (user, flow, attempts) in deferred {
+            v.push_incoming(user, flow, attempts);
+        }
         v.requests
             .retain(|r| user_allowed(&allowlist, r.other_user_id().as_ref()));
     }
     let requests = inner.verification.lock().requests.clone();
     for request in requests {
+        if budget.next_call().is_none() {
+            break;
+        }
         let flow = request.flow_id().to_string();
         match request.state() {
             VerificationRequestState::Ready { .. } => {
@@ -913,7 +966,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                 };
                 if first {
                     if let Some(Ok(Some(sas))) =
-                        verification_call(REQUEST_TIMEOUT, "start_sas", request.start_sas()).await
+                        verification_call(&mut budget, "start_sas", request.start_sas()).await
                     {
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
@@ -929,7 +982,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                 if need {
                     if let Some(sas) = verification.sas() {
                         let _ =
-                            verification_call(REQUEST_TIMEOUT, "sas_accept", sas.accept()).await;
+                            verification_call(&mut budget, "sas_accept", sas.accept()).await;
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
@@ -944,6 +997,9 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                         .requests
                         .retain(|r| r.flow_id() != flow);
                 }
+            }
+            VerificationRequestState::Requested { .. } => {
+                let _ = verification_call(&mut budget, "accept", request.accept()).await;
             }
             VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => {
                 inner
@@ -2403,20 +2459,56 @@ mod tests {
             .build()
             .unwrap();
         let started = std::time::Instant::now();
+        let mut budget = VerificationBudget::new(Duration::from_millis(20));
         let bounded: Option<()> = rt.block_on(async {
             verification_call(
-                Duration::from_millis(20),
+                &mut budget,
                 "test",
                 std::future::pending::<()>(),
             )
             .await
         });
         assert!(bounded.is_none());
+        assert!(budget.timed_out);
+        assert!(budget.next_call().is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+        let mut budget = VerificationBudget::new(Duration::from_millis(50));
         let value: Option<u8> = rt.block_on(async {
-            verification_call(Duration::from_millis(50), "test", async { 7 }).await
+            verification_call(&mut budget, "test", async { 7 }).await
         });
         assert_eq!(value, Some(7));
+    }
+
+    #[test]
+    fn verification_pass_budget_bounds_ready_requests_and_stops_after_a_timeout() {
+        // several Ready requests with a real SDK call each stay within one pass budget
+        let mut budget = VerificationBudget::new(Duration::from_millis(1_000));
+        let mut calls = 0;
+        let mut total = Duration::ZERO;
+        for _ in 0..8 {
+            let Some(allowance) = budget.next_call() else {
+                break;
+            };
+            assert!(allowance <= REQUEST_TIMEOUT);
+            calls += 1;
+            let elapsed = Duration::from_millis(400).min(allowance);
+            total += elapsed;
+            budget.record(elapsed, elapsed == allowance);
+        }
+        assert_eq!(calls, 3, "two full calls and a trimmed third");
+        assert_eq!(total, Duration::from_millis(1_000));
+        assert!(budget.next_call().is_none());
+        // a call above the pass budget still gets at most the 4 s per-call bound
+        assert_eq!(
+            VerificationBudget::new(Duration::from_secs(10)).next_call(),
+            Some(REQUEST_TIMEOUT)
+        );
+        // one timed-out start_sas stops further attempts in the same pass
+        let mut budget = VerificationBudget::new(Duration::from_millis(1_000));
+        let allowance = budget.next_call().unwrap();
+        budget.record(allowance, true);
+        assert!(budget.timed_out);
+        assert!(budget.next_call().is_none());
     }
 
     #[test]

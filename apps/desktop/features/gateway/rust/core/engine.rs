@@ -2682,7 +2682,7 @@ impl Engine {
             Err(_) => {
                 self.deliver(
                     room_id,
-                    "Reply with the option numbers shown, e.g. 1 or 1a 2b.",
+                    "Reply with the option numbers shown.",
                 );
                 return;
             }

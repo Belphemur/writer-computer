@@ -8,7 +8,7 @@ use crate::agent::backend::{ForgetCtx, HelperCtx};
 use crate::agent::branch::{self, BranchError, BranchSummary, Fallback};
 use crate::agent::branch_notes::Links;
 use crate::agent::chat_store::{
-    self, ChatAction, ChatStoreError, ListOptions, ListScope, ReplaySeed,
+    self, ChatAction, ChatStoreError, ListOptions, ListScope, ReplaySeed, Writes,
 };
 use crate::agent::events::ChatSummary;
 use crate::agent::files::{self, ChatFile};
@@ -197,33 +197,34 @@ impl chat_store::Writes for ThroughIndex<'_> {
     }
 }
 
-/// The store's own-write marks for a store call that may rename a chat's file (a title, a rename): the window's
-/// watcher marks and, once the window's index answers, the [`ThroughIndex`] rename.
-struct WindowWrites<R: Runtime> {
+/// The desktop window's own-write marks: the shared [`chat_store::WindowWrites`] for the
+/// window's label/state, plus the Tauri [`ThroughIndex`] rename once the window's index answers.
+struct DesktopWindowWrites<R: Runtime> {
     app: AppHandle<R>,
     webview: tauri::Webview<R>,
-    state: Arc<WorkspaceState>,
     device: Option<String>,
+    own: chat_store::WindowWrites,
 }
 
-impl<R: Runtime> WindowWrites<R> {
+impl<R: Runtime> DesktopWindowWrites<R> {
     fn new(app: &AppHandle<R>, webview: &tauri::Webview<R>, device: Option<&str>) -> Self {
+        let state = app.state::<AppState>().get_or_create(webview.label());
         Self {
             app: app.clone(),
             webview: webview.clone(),
-            state: app.state::<AppState>().get_or_create(webview.label()),
             device: device.map(str::to_string),
+            own: chat_store::WindowWrites::for_state(webview.label(), Some(state)),
         }
     }
 }
 
-impl<R: Runtime> chat_store::Writes for WindowWrites<R> {
+impl<R: Runtime> Writes for DesktopWindowWrites<R> {
     fn wrote(&self, path: &Path) {
-        crate::watcher::record_write(&self.state, path);
+        self.own.wrote(path);
     }
 
     fn window(&self) -> &str {
-        self.webview.label()
+        self.own.window()
     }
 
     fn rename(
@@ -377,7 +378,7 @@ pub async fn agent_save_chat<R: Runtime>(
     blocking(move || {
         // the device-id file read is disk work: keep it on the blocking pool
         let device = device_id(&app);
-        let own = WindowWrites::new(&app, &webview, device.as_deref());
+        let own = DesktopWindowWrites::new(&app, &webview, device.as_deref());
         save_chat_in(
             &root,
             &chat_id,
@@ -433,7 +434,7 @@ pub async fn agent_chat_action<R: Runtime>(
     let expected = chat_store::ExpectedWriter::at(owner, epoch);
     blocking(move || {
         let device = device_id(&app);
-        let own = WindowWrites::new(&app, &webview, device.as_deref());
+        let own = DesktopWindowWrites::new(&app, &webview, device.as_deref());
         check_note_owner(&root, &chat_id, device.as_deref())?;
         let sessions = super::super::sessions(&app).ok();
         let app_data = app.path().app_data_dir().ok();
@@ -532,7 +533,7 @@ pub async fn agent_auto_title<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         let device = device_id(&app);
-        let own = WindowWrites::new(&app, &webview, device.as_deref());
+        let own = DesktopWindowWrites::new(&app, &webview, device.as_deref());
         // never an error for the user: a note owned by another device is quiet too (Ok(None))
         if !auto_title_owner_ok(&root, &chat_id, device.as_deref())? {
             return Ok(None);
@@ -633,7 +634,7 @@ pub async fn agent_regenerate_title<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         let device = device_id(&app);
-        let own = WindowWrites::new(&app, &webview, device.as_deref());
+        let own = DesktopWindowWrites::new(&app, &webview, device.as_deref());
         check_note_owner(&root, &chat_id, device.as_deref())?;
         let sessions = super::super::sessions(&app)?;
         let (summary, markdown) = chat_store::load(&root, &chat_id).map_err(store_err)?;
