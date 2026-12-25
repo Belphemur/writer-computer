@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.10.47
+version: 0.10.48
 author: Antoine Aflalo (Belphemur), Hermes Agent
 license: MIT
 platforms: [linux]
@@ -16,6 +16,8 @@ metadata:
 Keeps the single durable state file of the writer-computer server-mode implementation
 campaign current so any session resumes from the file, not from context. The file is
 `.claude/worktrees/server-mode-state.md` in the main checkout (git-ignored; never commit it).
+
+**Canonical home:** this skill is tracked in the repo at `.agents/skills/writer-server-mode-campaign/` (SKILL.md, `references/`, `scripts/`) on `feat/server-mode`, whitelisted in `.gitignore`; the Hermes profile copy exists only so `skill_view` auto-loads it. Edit the repo copy and mirror it to the profile (and bump `version:`).
 
 ## When to Use
 
