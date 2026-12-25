@@ -3,9 +3,7 @@ use super::config::GatewayConfig;
 use super::policy::{PAIRING_ROOM_MAX_MS, PAIRING_TTL_MS};
 use super::render::ChangeEntry;
 use super::test_support::{pair_alice, sample_question, sample_sas, Harness};
-use super::transport::{
-    ConnectionMode, MembershipEvent, MessageEvent, ReactionEvent, TransportEvent,
-};
+use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportEvent};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
 use crate::agent::events::{PermissionDecision, Question, QuestionOption};
 

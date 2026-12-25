@@ -533,7 +533,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
     // a homeserver forging/replaying a reaction from the allowlisted user id, recorded in the
     // spec and ADR). Every other event kind still needs EncryptionInfo + a verified device.
     {
-        let inner = Arc::clone(&inner);
+        let inner = Arc::clone(inner);
         client.add_event_handler(
             move |ev: SyncMessageLikeEvent<ReactionEventContent>, room: Room| {
                 let inner = Arc::clone(&inner);

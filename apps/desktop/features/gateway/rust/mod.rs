@@ -333,6 +333,7 @@ impl GatewayRuntime {
 
     /// One worker pass: transport sync outside the engine lock, then apply the events, drain the
     /// agent notification queue and run the time-driven work under the lock.
+    #[cfg(test)]
     fn sync_pass(&self, engine: &Arc<Mutex<Engine>>, now: u64) -> bool {
         self.sync_pass_checked(engine, None, now)
     }

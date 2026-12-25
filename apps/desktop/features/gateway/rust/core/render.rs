@@ -264,8 +264,7 @@ pub fn approval_card(
     let truncated_footer = format!("\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny.");
     let safe_header = format!("Permission: {}\n", escape_md(&truncate_bytes(tool, 200)));
     let mut budget = MAX_MESSAGE_BYTES.saturating_sub(safe_header.len() + truncated_footer.len());
-    let mut body = String::new();
-    loop {
+    let body = loop {
         let desc_budget = budget.min(2048);
         let desc_block = desc
             .map(|d| {
@@ -277,15 +276,15 @@ pub fn approval_card(
             .unwrap_or_default();
         let args_budget = budget.saturating_sub(desc_block.len());
         let args_head = truncate_bytes(&args_text, args_budget);
-        body = format!(
+        let body = format!(
             "{safe_header}{desc_block}{}{truncated_footer}",
             safe_fence("", &args_head)
         );
         if (body.len() <= MAX_MESSAGE_BYTES && fits_event_budget(&body)) || budget <= 512 {
-            break;
+            break body;
         }
         budget = (budget * 3 / 4).max(512);
-    }
+    };
     debug_assert!(body.len() <= MAX_MESSAGE_BYTES);
     ApprovalOutcome::Card(ApprovalCard {
         body,
