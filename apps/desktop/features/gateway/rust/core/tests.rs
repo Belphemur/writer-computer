@@ -1045,6 +1045,39 @@ fn approval_cards_take_the_first_verified_reaction_and_timeout_denies() {
 }
 
 #[test]
+fn a_permission_card_whose_send_fails_is_denied_with_one_fallback_line() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.transport.fail_next_sends(3);
+    h.notify(
+        &chat_id,
+        AgentNotification::PermissionRequest {
+            request_id: "req-fail".into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": "a.md"}),
+            description: None,
+            shell: false,
+        },
+        T + 1,
+    );
+    // the card's three send attempts fail, then the one fallback line is posted and the request
+    // is denied by the engine (never left open)
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["That message could not be sent.".to_string()]
+    );
+    assert_eq!(
+        h.agent.permissions().last().unwrap(),
+        &(
+            chat_id.clone(),
+            "req-fail".to_string(),
+            PermissionDecision::Deny
+        )
+    );
+    assert_eq!(h.engine.counters.approvals_denied, 1);
+}
+
+#[test]
 fn questions_are_numbered_answered_by_numbers_and_timeouts_skip() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
