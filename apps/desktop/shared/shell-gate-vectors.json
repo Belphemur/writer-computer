@@ -4153,7 +4153,7 @@
       }
     },
     {
-      "name": "host: a live home file is allowed",
+      "name": "host: a live home file is not denied as the data dir",
       "input": "cat $HOME/notes/x.md",
       "expect": {
         "kind": "ask"
