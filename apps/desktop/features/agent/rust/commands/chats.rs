@@ -18,10 +18,13 @@ use crate::agent::title;
 use crate::commands::blocking;
 use crate::error::AppError;
 use crate::features;
-use crate::state::{AppState, WorkspaceState};
+use crate::state::AppState;
+#[cfg(test)]
+use crate::state::WorkspaceState;
 use crate::vault_ops::VaultOpError;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 

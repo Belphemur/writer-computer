@@ -2527,8 +2527,15 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     gate.release();
     let err = failing.join().unwrap().unwrap().unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Unavailable);
-    assert!(err.message.contains("login failed: auth"), "{}", err.message);
-    assert_eq!(host.global_setting("gateway.homeserver"), before_error_homeserver);
+    assert!(
+        err.message.contains("login failed: auth"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        host.global_setting("gateway.homeserver"),
+        before_error_homeserver
+    );
     assert_eq!(host.global_setting("gateway.bot-user"), before_error_bot);
     assert_eq!(engine.lock().config(), &before_error_config);
     assert_eq!(transport.status().logged_in, before_error_logged_in);

@@ -1578,10 +1578,7 @@ fn a_second_turn_finished_while_the_first_waits_for_its_excerpt_posts_both_in_or
     h.tick(T + 1 + super::engine::TURN_FLUSH_MS);
     assert_eq!(
         sent_in(&h, &room),
-        vec![
-            sent[0].clone(),
-            "beta".to_string()
-        ],
+        vec![sent[0].clone(), "beta".to_string()],
         "both turns are delivered in order"
     );
     assert_eq!(h.agent.excerpt_calls(), ["turn-a"]);
@@ -1620,8 +1617,16 @@ fn a_second_turn_finished_while_the_first_waits_for_its_excerpt_posts_both_in_or
     h.drain(T + 1);
     let sent = sent_in(&h, &room);
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent[0].contains("alpha") && sent[0].contains("+added"), "{:?}", sent[0]);
-    assert!(sent[1].contains("beta") && sent[1].contains("+added"), "{:?}", sent[1]);
+    assert!(
+        sent[0].contains("alpha") && sent[0].contains("+added"),
+        "{:?}",
+        sent[0]
+    );
+    assert!(
+        sent[1].contains("beta") && sent[1].contains("+added"),
+        "{:?}",
+        sent[1]
+    );
     assert_eq!(h.agent.excerpt_calls(), ["turn-a", "turn-b"]);
 }
 
@@ -3297,11 +3302,10 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         let queue: std::sync::Arc<Mutex<VecDeque<(String, super::agent::AgentNotification)>>> =
             std::sync::Arc::new(Mutex::new(VecDeque::new()));
         let q2 = std::sync::Arc::clone(&queue);
-        let notify = std::sync::Arc::new(
-            move |chat: String, n: super::agent::AgentNotification| {
+        let notify =
+            std::sync::Arc::new(move |chat: String, n: super::agent::AgentNotification| {
                 q2.lock().push_back((chat, n));
-            },
-        );
+            });
         let mut engine = Engine::new(
             GatewayConfig {
                 homeserver: "https://m.example".into(),

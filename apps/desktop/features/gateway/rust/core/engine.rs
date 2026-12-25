@@ -1162,11 +1162,7 @@ impl Engine {
                     }
                     (None, Ok(())) => {
                         self.counters.rooms_left += 1;
-                        if self
-                            .pairing_leave
-                            .as_ref()
-                            .is_some_and(|p| p.room == room)
-                        {
+                        if self.pairing_leave.as_ref().is_some_and(|p| p.room == room) {
                             self.pairing_leave = None;
                             if self.state.pairing_room.as_deref() == Some(room.as_str()) {
                                 self.state.pairing_room = None;
@@ -1175,11 +1171,7 @@ impl Engine {
                         }
                     }
                     (None, Err(e)) => {
-                        if self
-                            .pairing_leave
-                            .as_ref()
-                            .is_some_and(|p| p.room == room)
-                        {
+                        if self.pairing_leave.as_ref().is_some_and(|p| p.room == room) {
                             self.last_error = Some(e.kind.class().to_string());
                             log::warn!(
                                 target: "gateway",
@@ -1352,14 +1344,11 @@ impl Engine {
             | (EngineAction::SettingStrings { .. }, _)
             | (EngineAction::SettingList { .. }, _) => {}
             (EngineAction::FetchExcerpt { chat_id, turn_id }, ActionResult::Excerpt(excerpt)) => {
-                let matched = self
-                    .pending_turns
-                    .get_mut(&chat_id)
-                    .and_then(|turns| {
-                        turns
-                            .iter_mut()
-                            .find(|turn| turn.changes.as_ref().is_some_and(|c| c.turn_id == turn_id))
-                    });
+                let matched = self.pending_turns.get_mut(&chat_id).and_then(|turns| {
+                    turns
+                        .iter_mut()
+                        .find(|turn| turn.changes.as_ref().is_some_and(|c| c.turn_id == turn_id))
+                });
                 if let Some(turn) = matched {
                     turn.excerpt = excerpt;
                     turn.excerpt_pending = false;
@@ -2680,10 +2669,7 @@ impl Engine {
         let picks = match commands::parse_answers(&pending, body) {
             Ok(p) => p,
             Err(_) => {
-                self.deliver(
-                    room_id,
-                    "Reply with the option numbers shown.",
-                );
+                self.deliver(room_id, "Reply with the option numbers shown.");
                 return;
             }
         };
@@ -2873,10 +2859,8 @@ impl Engine {
             record.in_flight = true;
             record.next_at = now.saturating_add(retry_backoff_ms(attempt));
         }
-        self.outbox.push_back(EngineAction::LeaveRoom {
-            room,
-            notice: None,
-        });
+        self.outbox
+            .push_back(EngineAction::LeaveRoom { room, notice: None });
     }
 
     fn retry_pending_notices(&mut self, now: u64) {
@@ -3505,11 +3489,9 @@ impl Engine {
                 let needs_excerpt =
                     !changes.files.is_empty() && total <= render::CHANGES_EXCERPT_LIMIT;
                 let matched = self.pending_turns.get_mut(chat_id).and_then(|turns| {
-                    turns.iter_mut().find(|turn| {
-                        turn.changes
-                            .as_ref()
-                            .is_none_or(|c| c.turn_id == turn_id)
-                    })
+                    turns
+                        .iter_mut()
+                        .find(|turn| turn.changes.as_ref().is_none_or(|c| c.turn_id == turn_id))
                 });
                 if let Some(turn) = matched {
                     turn.changes = Some(changes);

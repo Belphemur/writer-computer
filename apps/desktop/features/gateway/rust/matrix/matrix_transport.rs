@@ -981,8 +981,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                 let need = inner.verification.lock().sas.is_none();
                 if need {
                     if let Some(sas) = verification.sas() {
-                        let _ =
-                            verification_call(&mut budget, "sas_accept", sas.accept()).await;
+                        let _ = verification_call(&mut budget, "sas_accept", sas.accept()).await;
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
@@ -2461,21 +2460,15 @@ mod tests {
         let started = std::time::Instant::now();
         let mut budget = VerificationBudget::new(Duration::from_millis(20));
         let bounded: Option<()> = rt.block_on(async {
-            verification_call(
-                &mut budget,
-                "test",
-                std::future::pending::<()>(),
-            )
-            .await
+            verification_call(&mut budget, "test", std::future::pending::<()>()).await
         });
         assert!(bounded.is_none());
         assert!(budget.timed_out);
         assert!(budget.next_call().is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
         let mut budget = VerificationBudget::new(Duration::from_millis(50));
-        let value: Option<u8> = rt.block_on(async {
-            verification_call(&mut budget, "test", async { 7 }).await
-        });
+        let value: Option<u8> =
+            rt.block_on(async { verification_call(&mut budget, "test", async { 7 }).await });
         assert_eq!(value, Some(7));
     }
 
