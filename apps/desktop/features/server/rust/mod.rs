@@ -1,8 +1,9 @@
 //! The desktop `server` feature (`SPECs/server-mode-spec.md` §5.2): the host list
-//! (`<app data>/servers.json`), the on-demand control client calls (setup, pairing, test,
-//! status, agents, credentials, logs, devices), and the Docker target runner. The persistent
-//! control connection and live follow/ownership belong to later phases; every call here opens a
-//! connection, authenticates, calls, and closes.
+//! (`<app data>/servers.json`), the persistent control connection (`connection.rs` /
+//! `connections.rs`: live follow subscriptions, multiplexed calls, host `Ask` handling), the
+//! on-demand control client calls (setup, pairing, test, status, agents, credentials, logs,
+//! devices), and the Docker target runner. On-demand calls open a connection, authenticate,
+//! call, and close.
 
 mod bindings;
 mod commands;

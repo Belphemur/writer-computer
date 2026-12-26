@@ -13,12 +13,13 @@ a excalidraw or chart and sending it to the user", "gateway should send generate
 a new campaign phase**: making it real is a renderer problem on a headless host, not a Matrix send
 call.
 
-## What exists today (at `feat/server-mode` `5539f274`)
+## What exists today (at `feat/server-mode`, 2026-12-27)
 
-- **Sending** is text only: `matrix_transport.rs` `send_message(room_id, body)` → `room.send(Text)`.
-  The gateway renders from the same `AgentEvent` sink as the pane (§6.6 of the spec) and sends the
-  turn's final assistant text; no media upload path exists in the adapter, the core transport trait or
-  the fake transport.
+- **Sending** is text only: `matrix_transport.rs` `send_message(room_id, body)` →
+  `room.send(RoomMessageEventContent::text_markdown(body))` (the Markdown body, via `matrix-sdk`'s
+  `markdown` feature). The gateway renders from the same `AgentEvent` sink as the pane (§6.6 of the
+  spec) and sends the turn's final assistant text; no media upload path exists in the adapter, the
+  core transport trait or the fake transport.
 - **Rendering needs the window.** `excalidraw:export` / `chart:export` are the CLI-to-app socket
   commands: they ask the running app window to draw with the real renderer
   (`apps/desktop/features/excalidraw/rust/ipc.rs` → `ipc::render`, `web/render.ts` topic
