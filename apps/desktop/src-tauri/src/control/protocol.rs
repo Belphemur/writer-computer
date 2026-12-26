@@ -384,10 +384,13 @@ pub struct OwnershipGiveArgs {
     pub epoch: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnershipGiveReply {
     pub accepted: bool,
+    /// Why not. Absent from a host that gives no reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::agent::handoff::GiveRefusal>,
 }
 
 /// The `ownership.request` Ask (`SPECs/server-mode-spec.md` §4.3–§4.5): the host asks the owning

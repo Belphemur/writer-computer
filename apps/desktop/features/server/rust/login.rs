@@ -31,9 +31,6 @@ const ENTER_AFTER: Duration = Duration::from_millis(50);
 const MAX_LOGIN_OUTPUT: usize = 64 * 1024;
 /// Most text in one output event chunk.
 const MAX_CHUNK_BYTES: usize = 2048;
-/// A whitespace-free tail larger than this is not a token word (a valid token is ≤2048 bytes):
-/// flush it redacted rather than buffering without bound.
-const MAX_HELD_BYTES: usize = 16 * 1024;
 const TOKEN_PREFIX: &str = "sk-ant-";
 const REDACTED: &str = "[redacted]";
 
@@ -326,123 +323,276 @@ impl<R: Runtime> Output<'_, R> {
     }
 }
 
-/// The streaming redactor and token scanner for one stream. It holds back only a trailing word
-/// that may still become an `sk-ant-…` token (so a token split across read chunks is never
-/// emitted in pieces), redacts every complete token-looking word and remembers the first valid
-/// token.
+/// The redactor and token scanner of a login's text ([`PlainText`]), one character at a time.
+/// Nothing from `sk-ant-` on is ever shown. A token is taken only when it was printed in one
+/// piece: a character that is in no token, or more of it after a cursor move or a line end
+/// ([`After`]), refuses it whole and hides what follows up to a blank line.
 #[derive(Default)]
 pub(crate) struct LoginStreamScanner {
-    held: String,
+    at: Scan,
+    /// The last character shown.
+    before: Option<char>,
     token: Option<String>,
-    discarding_word: bool,
+    broken: bool,
+}
+
+enum Scan {
+    /// Plain text; `held` may still become `sk-ant-`, also over a break.
+    Text { held: String },
+    /// In a token, past `sk-ant-`.
+    Word(Word),
+    /// After a token that may go on.
+    After(After),
+    /// After a token that is refused; `lines` counts the line ends with nothing between them.
+    Hiding { lines: u8 },
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Scan::Text {
+            held: String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Word {
+    /// `sk-ant-` and what is read of the token.
+    text: String,
+    /// The end of a word before it: redacted, and no token.
+    glued: bool,
+    /// Punctuation after it.
+    ended: bool,
+    /// A character that no token has, or more text after the punctuation.
+    foreign: bool,
+}
+
+/// What follows a token. The next run of token characters is more of the token when it is long,
+/// or when it stands alone on its line after a move or a line end. One short word there is refused
+/// too: a retry costs less than a cut token, which fails at the first message on the server.
+#[derive(Default)]
+struct After {
+    token: Option<String>,
+    broke: bool,
+    lines: u8,
+    run: String,
+    /// The spaces after the run.
+    gap: String,
+}
+
+/// Most text held back while it is undecided. Only blanks can fill it: the rest of them is dropped.
+const MAX_HELD_BYTES: usize = 4096;
+/// A run this long is no word of a sentence.
+const LONG_RUN: usize = 16;
+
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+fn is_break(c: char) -> bool {
+    c.is_whitespace() || matches!(c, terminal::RIGHT | terminal::BACK | terminal::MOVED)
+}
+
+/// Nothing to read: a break, or the border of a box.
+fn is_gap(c: char) -> bool {
+    is_break(c) || c == '|' || ('\u{2500}'..='\u{257f}').contains(&c)
 }
 
 impl LoginStreamScanner {
     pub(crate) fn feed(&mut self, chunk: &str) -> String {
-        if self.discarding_word {
-            match chunk.find(char::is_whitespace) {
-                Some(idx) => {
-                    self.discarding_word = false;
-                    return self.feed(&chunk[idx..]);
-                }
-                None => return String::new(),
-            }
+        let mut out = String::with_capacity(chunk.len());
+        for c in chunk.chars() {
+            self.step(c, &mut out);
         }
-        let mut buf = std::mem::take(&mut self.held);
-        buf.push_str(chunk);
-        if buf.len() > MAX_HELD_BYTES {
-            // The trailing word may still be an incomplete token: flush only the safe prefix and
-            // hold the risky tail. A risky tail that alone exceeds the cap is replaced whole,
-            // without capturing a token, and the rest of that word is dropped as it arrives.
-            let split = risky_tail_start(&buf).unwrap_or(buf.len());
-            let (safe, tail) = buf.split_at(split);
-            let (redacted, token) = scan_redact(safe);
-            remember_token(&mut self.token, token);
-            if tail.len() > MAX_HELD_BYTES {
-                self.discarding_word = true;
-                return format!("{redacted}{REDACTED}");
-            }
-            self.held = tail.to_string();
-            return redacted;
-        }
-        let split = risky_tail_start(&buf).unwrap_or(buf.len());
-        let (safe, held) = buf.split_at(split);
-        let (redacted, token) = scan_redact(safe);
-        remember_token(&mut self.token, token);
-        self.held = held.to_string();
-        redacted
+        out
     }
 
     pub(crate) fn finish(&mut self) -> String {
-        self.discarding_word = false;
-        let buf = std::mem::take(&mut self.held);
-        let (redacted, token) = scan_redact(&buf);
-        remember_token(&mut self.token, token);
-        redacted
+        let mut out = String::new();
+        match std::mem::take(&mut self.at) {
+            Scan::Text { held } => self.show(&held, &mut out),
+            Scan::Word(word) => {
+                self.end_word(word, &mut out);
+                self.finish();
+            }
+            Scan::After(after) if after.broke && !after.run.is_empty() => self.refuse(),
+            Scan::After(after) => {
+                self.keep(after.token);
+                self.show(&after.run, &mut out);
+                self.show(&after.gap, &mut out);
+            }
+            Scan::Hiding { .. } => {}
+        }
+        out
     }
 
+    /// The token, as far as the text goes.
     pub(crate) fn token(&self) -> Option<&str> {
-        self.token.as_deref()
+        self.token.as_deref().or(match &self.at {
+            Scan::After(after) => after.token.as_deref(),
+            _ => None,
+        })
     }
-}
 
-fn remember_token(slot: &mut Option<String>, token: Option<String>) {
-    if slot.is_none() {
-        *slot = token;
+    /// A token was printed that could not be read.
+    pub(crate) fn broken(&self) -> bool {
+        self.broken
     }
-}
 
-fn risky_tail_start(buf: &str) -> Option<usize> {
-    let start = buf
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    let word = &buf[start..];
-    word_may_become_token(word).then_some(start)
-}
-
-fn word_may_become_token(word: &str) -> bool {
-    if word.contains(TOKEN_PREFIX) {
-        return true;
-    }
-    word.char_indices().any(|(i, _)| {
-        let suffix = &word[i..];
-        suffix.len() < TOKEN_PREFIX.len() && TOKEN_PREFIX.starts_with(suffix)
-    })
-}
-
-/// Replace every `sk-ant-…` word in `text` with `[redacted]` and return the first valid token
-/// found. A token word runs from `sk-ant-` to the next whitespace (trailing punctuation trimmed),
-/// matching `claude setup-token`'s output.
-fn scan_redact(text: &str) -> (String, Option<String>) {
-    let mut out = String::with_capacity(text.len());
-    let mut token = None;
-    let mut rest = text;
-    while let Some(pos) = rest.find(TOKEN_PREFIX) {
-        out.push_str(&rest[..pos]);
-        let from = &rest[pos..];
-        let end = from.find(char::is_whitespace).unwrap_or(from.len());
-        let word = &from[..end];
-        if token.is_none() {
-            let candidate = word.trim_end_matches([',', ';', '.', '"', '\'', ')', ']']);
-            if let Ok(valid) = crate::serve::agents::normalize_credential("oauth-token", candidate)
-            {
-                token = Some(valid);
+    fn step(&mut self, c: char, out: &mut String) {
+        match std::mem::take(&mut self.at) {
+            Scan::Text { held } => self.text(held, c, out),
+            Scan::Word(word) => self.word(word, c, out),
+            Scan::After(after) => self.after(after, c, out),
+            Scan::Hiding { lines } => {
+                let lines = match c {
+                    '\n' => lines + 1,
+                    c if is_gap(c) => lines,
+                    _ => 0,
+                };
+                if lines < 2 {
+                    self.at = Scan::Hiding { lines };
+                } else {
+                    self.show("\n\n", out);
+                }
             }
         }
-        out.push_str(REDACTED);
-        rest = &from[end..];
     }
-    out.push_str(rest);
-    (out, token)
+
+    fn text(&mut self, mut held: String, c: char, out: &mut String) {
+        let read = held.chars().filter(|c| !is_gap(*c)).count();
+        if read > 0 && is_gap(c) {
+            if held.len() < MAX_HELD_BYTES {
+                held.push(c);
+            }
+        } else if TOKEN_PREFIX[read..].starts_with(c) {
+            held.push(c);
+            if read + 1 == TOKEN_PREFIX.len() {
+                if held != TOKEN_PREFIX {
+                    out.push_str(REDACTED);
+                    self.refuse();
+                    return;
+                }
+                self.at = Scan::Word(Word {
+                    text: held,
+                    glued: self.before.is_some_and(token_char),
+                    ..Word::default()
+                });
+                return;
+            }
+        } else {
+            // `s` is only at the start of the prefix: no part of `held` can begin another
+            self.show(&held, out);
+            held.clear();
+            if TOKEN_PREFIX.starts_with(c) {
+                held.push(c);
+            } else {
+                self.show(c.encode_utf8(&mut [0; 4]), out);
+            }
+        }
+        self.at = Scan::Text { held };
+    }
+
+    fn word(&mut self, mut word: Word, c: char, out: &mut String) {
+        if is_break(c) {
+            self.end_word(word, out);
+            return self.step(c, out);
+        }
+        if token_char(c) && !word.ended {
+            // one byte over the limit is enough to refuse it
+            if word.text.len() <= crate::plugin_secrets::MAX_SECRET_BYTES {
+                word.text.push(c);
+            }
+        } else if matches!(c, ',' | ';' | '.' | '"' | '\'' | ')' | ']') {
+            word.ended = true;
+        } else {
+            word.foreign = true;
+        }
+        self.at = Scan::Word(word);
+    }
+
+    fn end_word(&mut self, word: Word, out: &mut String) {
+        out.push_str(REDACTED);
+        self.before = None;
+        let bare = word.text == TOKEN_PREFIX;
+        // `sk-ant-...` in a sentence is no token
+        if bare && (word.foreign || word.ended) {
+            return;
+        }
+        if word.foreign {
+            return self.refuse();
+        }
+        let token = crate::serve::agents::normalize_credential("oauth-token", &word.text).ok();
+        self.at = Scan::After(After {
+            token: token.filter(|_| !word.glued),
+            ..After::default()
+        });
+    }
+
+    fn after(&mut self, mut after: After, c: char, out: &mut String) {
+        let line_end = matches!(c, '\n' | terminal::MOVED | terminal::BACK);
+        if after.run.is_empty() && is_gap(c) {
+            after.broke |= line_end || c == terminal::RIGHT;
+            after.lines += u8::from(c == '\n');
+            self.show(c.encode_utf8(&mut [0; 4]), out);
+            if after.lines < 2 {
+                self.at = Scan::After(after);
+            } else {
+                self.keep(after.token);
+            }
+            return;
+        }
+        if after.gap.is_empty() && token_char(c) {
+            after.run.push(c);
+            // another token, not more of this one
+            if after.run != TOKEN_PREFIX {
+                if after.run.len() < LONG_RUN {
+                    self.at = Scan::After(after);
+                } else {
+                    self.refuse();
+                }
+                return;
+            }
+            after.run.pop();
+        } else if after.broke && line_end {
+            self.refuse();
+            return self.step(c, out);
+        } else if is_gap(c) && !line_end {
+            if after.gap.len() < MAX_HELD_BYTES {
+                after.gap.push(c);
+            }
+            self.at = Scan::After(after);
+            return;
+        }
+        // the token was whole: the run is text
+        self.keep(after.token);
+        for c in after.run.chars().chain(after.gap.chars()).chain([c]) {
+            self.step(c, out);
+        }
+    }
+
+    fn keep(&mut self, token: Option<String>) {
+        self.token = self.token.take().or(token);
+    }
+
+    fn refuse(&mut self) {
+        self.broken = true;
+        self.at = Scan::Hiding { lines: 0 };
+    }
+
+    fn show(&mut self, text: &str, out: &mut String) {
+        out.extend(text.chars().filter_map(terminal::shown));
+        self.before = text.chars().last().or(self.before);
+    }
 }
 
 /// Extract the first `sk-ant-…` token from captured output (tests and the parser path).
 #[cfg(test)]
 pub(crate) fn claude_token_from_stdout(stdout: &str) -> Option<String> {
-    scan_redact(&PlainText::default().push(stdout)).1
+    let mut scanner = LoginStreamScanner::default();
+    scanner.feed(&PlainText::default().push(stdout));
+    scanner.finish();
+    scanner.token().map(str::to_string)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -544,6 +694,10 @@ fn run_login<R: Runtime>(
     } else {
         match output.scanner.token() {
             Some(token) => (launch.on_token)(token),
+            None if output.scanner.broken() => Err(
+                "The token could not be read. Run claude setup-token in a terminal and paste it."
+                    .to_string(),
+            ),
             None => Err("no sk-ant- login token was produced".to_string()),
         }
     };

@@ -32,6 +32,7 @@ const ipc = vi.hoisted(() => ({
   listenLoginFinished: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
+  startHost: vi.fn(),
   stopHost: vi.fn(),
   removeHost: vi.fn(),
   followSubscribe: vi.fn(),
@@ -40,7 +41,6 @@ const ipc = vi.hoisted(() => ({
   chatAction: vi.fn(),
   ownershipTake: vi.fn(),
   ownershipTakeCancel: vi.fn(),
-  ownershipGive: vi.fn(),
   moveChatToHost: vi.fn(),
   connectionStatus: vi.fn(),
   canMoveChat: vi.fn(),
@@ -221,6 +221,36 @@ describe("server feature", () => {
     expect(container.textContent).toContain("started");
     expect(container.textContent).toContain("container line");
     expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", null, 100);
+  });
+
+  it("shows what a connected server warns about, in the list and in setup", async () => {
+    const warning = "Time zone America/Montreal is unknown here: times are in UTC.";
+    const record = { id: "h1", name: "Studio", address: "127.0.0.1:8443", hostId: "host-1" };
+    ipc.hostsList.mockResolvedValue([{ ...record, deviceId: "dev-1" }]);
+    ipc.testConnection.mockResolvedValue({
+      status: "connected",
+      vault: "vault",
+      error: warning,
+      agents: [],
+      gateway: { state: "off" },
+    });
+    render(<ServerSection />);
+    await flush();
+    expect(container.querySelector("[data-server-warning=h1]")?.textContent).toBe(warning);
+
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [{ name: "default", current: true, endpoint: null, local: true }],
+    });
+    ipc.startAndPair.mockResolvedValue({ ...record, deviceId: "dev-1" });
+    ipc.hostInfo.mockResolvedValue({ vault: "vault", agents: [], gateway: {}, warning });
+    ipc.credentialsStatus.mockResolvedValue(false);
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
+    act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
+    await flush();
+    expect(container.querySelector("[data-test=server-warning]")?.textContent).toBe(warning);
   });
 
   it("Show logs skips container logs for a host without container metadata", async () => {

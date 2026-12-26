@@ -166,6 +166,24 @@ fn name_from(tz: Option<&str>, localtime: Option<&str>, timezone: Option<&str>) 
     }
 }
 
+/// What to tell the user when `TZ` names a zone this machine has no file for: the libc then reads
+/// UTC and says nothing.
+pub fn zone_warning() -> Option<String> {
+    let zones = std::env::var_os("TZDIR").unwrap_or_else(|| "/usr/share/zoneinfo".into());
+    let zone = missing_zone(std::env::var("TZ").ok()?.as_str(), zones.as_ref())?;
+    Some(format!(
+        "Time zone {zone} is unknown here: times are in UTC."
+    ))
+}
+
+/// The zone `tz` names, when the folder `zones` has no file for it. A rule such as `EST5EDT` needs
+/// none.
+fn missing_zone(tz: &str, zones: &std::path::Path) -> Option<String> {
+    let name = zone_name(tz.strip_prefix(':').unwrap_or(tz))?;
+    let rule = !name.contains('/') && name.contains(|c: char| c.is_ascii_digit());
+    (!rule && name != "UTC" && !zones.join(&name).is_file()).then_some(name)
+}
+
 /// The folder every system keeps the zone files in; what follows is the name.
 const ZONE_DIR: &str = "zoneinfo/";
 
@@ -374,6 +392,27 @@ mod tests {
             "zoneinfo/localtime",
         ] {
             assert_eq!(name_from(None, None, Some(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_zone_without_a_file_is_reported() {
+        let zones = tempfile::tempdir().unwrap();
+        std::fs::create_dir(zones.path().join("America")).unwrap();
+        std::fs::write(zones.path().join("America/Toronto"), b"TZif").unwrap();
+        let missing = |tz: &str| missing_zone(tz, zones.path());
+        for known in [
+            "America/Toronto",
+            ":America/Toronto",
+            "UTC",
+            "",
+            "EST5EDT",
+            "CET-1CEST,M3.5.0,M10.5.0/3",
+        ] {
+            assert_eq!(missing(known), None, "{known}");
+        }
+        for unknown in ["America/Montreal", "America", "Nowhere"] {
+            assert_eq!(missing(unknown).as_deref(), Some(unknown));
         }
     }
 

@@ -2826,6 +2826,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
             ..GatewayStatus::default()
         },
         paired_devices: 2,
+        warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
     };
     let bytes = rmp_serde::to_vec_named(&reply).unwrap();
     let parsed: control::HostInfo = rmp_serde::from_slice(&bytes).unwrap();
@@ -2956,6 +2957,18 @@ fn login_stream_scanner_overflow_never_emits_or_captures_a_partial_token() {
     assert!(!emitted.contains("straddled"), "{emitted}");
     assert!(emitted.contains("[redacted]"), "{emitted}");
     assert_eq!(straddle.token(), Some("sk-ant-oat01-straddled-token"));
+
+    // endless blanks after what may be a token, or more of one, are not all held back
+    let blanks = " ".repeat(100_000);
+    for (text, end) in [
+        (format!("sk{blanks}"), "no"),
+        (format!("sk-ant-oat01-whole\nmore{blanks}"), "text"),
+    ] {
+        let mut scanner = LoginStreamScanner::default();
+        scanner.feed(&text);
+        let rest = scanner.feed(end);
+        assert!(rest.ends_with(end) && rest.len() < 5000, "{}", rest.len());
+    }
 }
 
 /// LOW 2: the stream is decoded through a carry buffer, so a multibyte UTF-8 character split
@@ -3728,10 +3741,14 @@ fn desktop_ownership_request_from_host_hands_off_and_refuses_foreign_chats() {
     )
     .unwrap();
 
+    let registry = std::sync::Arc::new(connections::ConnectionRegistry::new(
+        crate::features::scope::Spawner::detached(),
+    ));
     let asker = connections::DesktopAsk {
         app: app.handle().clone(),
         host_id: "host-1".into(),
         expected_device_id: "host-device-1".into(),
+        registry: std::sync::Arc::downgrade(&registry),
     };
     let before_handoff = std::fs::read(chat_note_path_for_tests(&vault, chat_id)).unwrap();
     let mismatch = AskHandler::answer(
@@ -4073,9 +4090,31 @@ fn handoff_accepts_a_chat_owned_by_a_replaced_device_id() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GiveReply {
     Accept,
+    /// It has no copy as new as the one it was sent, and does not take it.
     Refuse,
+    /// Its own copy is as new, or newer.
+    MovedOn,
+    /// A refusal with no reason.
+    Unexplained,
+    /// It failed, and the connection stays up.
+    Internal,
     /// The connection drops before any answer.
     Hangup,
+}
+
+impl GiveReply {
+    fn wire(self) -> Result<rmpv::Value, crate::control::protocol::ControlError> {
+        let reply = match self {
+            GiveReply::Accept => json!({ "accepted": true }),
+            GiveReply::Refuse => json!({ "accepted": false, "reason": "not-taken" }),
+            GiveReply::MovedOn => json!({ "accepted": false, "reason": "moved-on" }),
+            GiveReply::Unexplained | GiveReply::Hangup => json!({ "accepted": false }),
+            GiveReply::Internal => {
+                return Err(crate::control::protocol::ControlError::internal("no disk"))
+            }
+        };
+        crate::ipc::protocol::to_wire(&reply).map_err(crate::control::protocol::ControlError::from)
+    }
 }
 
 struct ControlStub {
@@ -4246,10 +4285,7 @@ impl ControlStub {
                                     }
                                     let outcome =
                                         if cmd == "ownership.give" {
-                                            crate::ipc::protocol::to_wire(&serde_json::json!({
-                                                "accepted": give == GiveReply::Accept
-                                            }))
-                                            .map_err(crate::control::protocol::ControlError::from)
+                                            give.wire()
                                         } else if cmd == "ownership.take" {
                                             match &take_reply {
                                         Some(reply) => crate::ipc::protocol::to_wire(reply)
@@ -4909,7 +4945,7 @@ fn a_lost_give_is_sent_again_on_the_next_connect() {
     let calls = stub.calls.lock().unwrap().clone();
     assert!(again, "calls: {calls:?}");
     let err = first.unwrap_err();
-    assert!(err.contains("when the server is back"), "{err}");
+    assert!(err.contains("keeps trying"), "{err}");
     assert_eq!(owner_of(&root, &chat_id).as_deref(), Some("host-device"));
     assert_eq!(
         moved.lock().unwrap().len(),
@@ -4927,10 +4963,9 @@ fn a_lost_give_is_sent_again_on_the_next_connect() {
     server_registry(&app).unwrap().stop_all();
 }
 
-/// The host connects between the record of a give and the note naming it: the record must stay, or
-/// the chat would never be sent.
+/// A crash between the record of a give and the note naming the host: the chat was never given.
 #[test]
-fn a_connect_while_a_chat_is_being_given_keeps_the_give() {
+fn a_recorded_give_whose_note_was_never_written_is_dropped() {
     let _g = app_lock();
     let _device = crate::device::GlobalsGuard::new();
     let app = server_app();
@@ -4943,18 +4978,43 @@ fn a_connect_while_a_chat_is_being_given_keeps_the_give() {
         chat_id,
         epoch: 2,
     };
-    store::add_pending_give(&data, give.clone()).unwrap();
+    store::add_pending_give(&data, give).unwrap();
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
     let stub = ControlStub::start(&identity, None);
     add_host(&app, &identity, &stub.addr.to_string());
-    let registry = server_registry(&app).unwrap();
-    assert!(wait_for(std::time::Duration::from_secs(5), || registry
-        .is_connected("host-1")));
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    registry.stop_all();
+    let dropped = wait_for(std::time::Duration::from_secs(5), || {
+        store::pending_gives(&data, "host-1").unwrap().is_empty()
+    });
+    server_registry(&app).unwrap().stop_all();
+    assert!(dropped);
     assert_eq!(gives(&stub), 0, "the note is still this desktop's");
-    assert_eq!(store::pending_gives(&data, "host-1").unwrap(), [give]);
+}
+
+/// The host connects between the record of a give and the note naming it: the record must stay, or
+/// the chat would never be sent.
+#[test]
+fn a_connect_while_a_chat_is_being_given_keeps_the_give() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    let give = store::PendingGive {
+        host: "host-1".into(),
+        vault: m.root.clone(),
+        chat_id: m.chat_id.clone(),
+        epoch: 2,
+    };
+    let registry = m.registry();
+    let giving = registry.giving(&give);
+    store::add_pending_give(&m.data(), give).unwrap();
+    registry.deliver_pending(m.app.handle(), "host-1");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(gives(&m.stub), 0, "the note is still this desktop's");
+    assert_eq!(m.pending(), 1);
+    // the note never named the host after all
+    drop(giving);
+    assert!(m.within(8, || m.pending() == 0));
+    assert_eq!(gives(&m.stub), 0);
 }
 
 /// The host answers that it does not take the chat: the chat comes back, and the user is told.
@@ -5001,6 +5061,7 @@ fn a_chat_taken_from_the_phone_is_handed_over_on_the_next_connect() {
         app: app.handle().clone(),
         host_id: "host-1".into(),
         expected_device_id: "host-device".into(),
+        registry: std::sync::Arc::downgrade(&server_registry(&app).unwrap()),
     };
     let reply = ask
         .answer(
@@ -5364,4 +5425,606 @@ fn a_coloured_login_forwards_the_token_and_shows_plain_text() {
     );
     let err = done["error"].as_str().unwrap();
     assert!(!err.contains("no sk-ant-"), "{err}");
+}
+
+// ----- round 3, second pass: every give is delivered, every refusal leaves an owner -----
+
+/// The fixture chat on this desktop, and a stub host that is configured and connected.
+struct Moving {
+    app: tauri::App<MockRuntime>,
+    root: std::path::PathBuf,
+    chat_id: String,
+    stub: ControlStub,
+    /// The chats the panes were told have come back.
+    returned: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Moving {
+    fn new(owned: bool) -> Self {
+        let app = server_app();
+        let (vault, root) = open_vault(&app);
+        let chat_id = if owned {
+            owned_note(&app, &root)
+        } else {
+            unowned_note(&root)
+        };
+        let host_dir = tempfile::tempdir().unwrap();
+        let identity = stub_identity(host_dir.path());
+        let stub = ControlStub::start(&identity, None);
+        add_host(&app, &identity, &stub.addr.to_string());
+        let returned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = returned.clone();
+        app.listen_any("server:chat-returned", move |e| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(e.payload()).unwrap());
+        });
+        let moving = Self {
+            app,
+            root,
+            chat_id,
+            stub,
+            returned,
+            _dirs: [vault, host_dir],
+        };
+        assert!(moving.within(5, || moving.registry().is_connected("host-1")));
+        // the run started by the connection finds nothing to send, and ends
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        moving
+    }
+
+    fn registry(&self) -> std::sync::Arc<connections::ConnectionRegistry> {
+        server_registry(&self.app).unwrap()
+    }
+
+    fn within(&self, secs: u64, check: impl FnMut() -> bool) -> bool {
+        wait_for(std::time::Duration::from_secs(secs), check)
+    }
+
+    fn host_answers(&self, give: GiveReply) {
+        *self.stub.give.lock().unwrap() = give;
+    }
+
+    fn device(&self) -> String {
+        crate::device::desktop_id(&self.data()).unwrap()
+    }
+
+    fn data(&self) -> std::path::PathBuf {
+        self.app.path().app_data_dir().unwrap()
+    }
+
+    fn pending(&self) -> usize {
+        store::pending_gives(&self.data(), "host-1").unwrap().len()
+    }
+
+    fn move_to_host(&self) -> Result<serde_json::Value, String> {
+        call(
+            &self.app,
+            "server_move_chat_to_host",
+            json!({ "hostId": "host-1", "chatId": self.chat_id }),
+        )
+    }
+
+    /// `/take` from the phone. The reply is dropped, as a closed connection drops it.
+    fn take_from_phone(&self) {
+        use connection::AskHandler;
+        let reply = connections::DesktopAsk {
+            app: self.app.handle().clone(),
+            host_id: "host-1".into(),
+            expected_device_id: "host-device".into(),
+            registry: std::sync::Arc::downgrade(&self.registry()),
+        }
+        .answer(
+            "ownership.request",
+            json!({ "chatId": self.chat_id, "hostDeviceId": "host-device", "requester": "host" }),
+        )
+        .unwrap();
+        assert_eq!(reply["accepted"], true);
+    }
+
+    fn meta(&self) -> crate::agent::chat_store::ChatMeta {
+        let (_, text) = crate::agent::chat_store::load(&self.root, &self.chat_id).unwrap();
+        crate::agent::chat_store::meta_from_text(&text)
+            .unwrap()
+            .unwrap()
+    }
+}
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        if let Some(registry) = server_registry(&self.app) {
+            registry.stop_all();
+        }
+    }
+}
+
+/// The connection came back while the chat was summarized: it is up when the note names the host,
+/// and the reply went out on the dead one.
+#[test]
+fn a_take_answered_while_connected_is_delivered_without_a_new_connect() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.take_from_phone();
+    assert!(
+        m.within(10, || gives(&m.stub) == 1 && m.pending() == 0),
+        "sent {} times, {} pending",
+        gives(&m.stub),
+        m.pending()
+    );
+    assert_eq!(
+        m.stub.hellos.lock().unwrap().len(),
+        1,
+        "the same connection"
+    );
+    assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
+}
+
+/// The host failed and did not go away: no connect will follow, so the chat is sent again here.
+#[test]
+fn a_move_the_host_failed_is_sent_again_while_connected() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.host_answers(GiveReply::Internal);
+    let err = m.move_to_host().unwrap_err();
+    assert!(!err.contains("is back"), "the server is there: {err}");
+    m.host_answers(GiveReply::Accept);
+    assert!(
+        m.within(15, || gives(&m.stub) >= 2 && m.pending() == 0),
+        "sent {} times, {} pending",
+        gives(&m.stub),
+        m.pending()
+    );
+    assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
+}
+
+/// No answer first, then the host does not take the chat: this desktop has it again, under a new
+/// epoch, and the pane is told.
+#[test]
+fn a_retry_the_host_does_not_take_brings_the_chat_back() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.host_answers(GiveReply::Hangup);
+    m.move_to_host().unwrap_err();
+    m.host_answers(GiveReply::Refuse);
+    assert!(
+        m.within(25, || m.pending() == 0),
+        "calls: {:?}",
+        m.stub.calls.lock().unwrap()
+    );
+    let meta = m.meta();
+    assert_eq!(meta.owner, Some(m.device()));
+    assert_eq!(
+        meta.owner_epoch,
+        Some(3),
+        "one more than the host was given"
+    );
+    assert!(m.within(2, || m.returned.lock().unwrap().len() == 1));
+    let told = m.returned.lock().unwrap()[0].clone();
+    assert_eq!(told["chatId"], m.chat_id);
+    assert!(
+        told["message"].as_str().unwrap().contains("did not take"),
+        "{told}"
+    );
+}
+
+/// The host has the chat, or went on with it: it stays the host's, and nobody is alarmed.
+#[test]
+fn a_retry_the_host_already_went_on_with_leaves_the_chat_there() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    for answer in [GiveReply::MovedOn, GiveReply::Unexplained] {
+        let m = Moving::new(true);
+        m.host_answers(GiveReply::Hangup);
+        m.move_to_host().unwrap_err();
+        m.host_answers(answer);
+        assert!(m.within(25, || m.pending() == 0));
+        assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
+        assert!(m.returned.lock().unwrap().is_empty());
+    }
+}
+
+/// A declined move leaves the chat here under a newer epoch than the host was sent, with the
+/// session it had, and the pane learns the new owner keys.
+#[test]
+fn a_declined_move_takes_the_chat_back_at_a_newer_epoch() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    for owned in [true, false] {
+        let m = Moving::new(owned);
+        let before = m.meta();
+        m.host_answers(GiveReply::Refuse);
+        let err = m.move_to_host().unwrap_err();
+        assert!(err.contains("stays here"), "{err}");
+        let after = m.meta();
+        assert_eq!(after.owner, Some(m.device()), "owned: {owned}");
+        assert_eq!(after.owner_epoch, Some(3), "owned: {owned}");
+        assert_eq!(after.session_id, before.session_id);
+        assert_eq!(m.pending(), 0);
+        assert!(m.within(2, || m.returned.lock().unwrap().len() == 1));
+    }
+}
+
+/// The handoff itself fails (here a device id no note may name as owner).
+#[test]
+fn a_failed_handoff_leaves_the_note_as_it_was() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let (_vault, root) = open_vault(&app);
+    for owned in [false, true] {
+        let chat_id = if owned {
+            owned_note(&app, &root)
+        } else {
+            unowned_note(&root)
+        };
+        let before = crate::agent::chat_store::load(&root, &chat_id).unwrap().1;
+        connections::desktop_handoff_to_host_with(
+            &app.handle().clone(),
+            &chat_id,
+            "host_device",
+            None,
+        )
+        .unwrap_err();
+        let after = crate::agent::chat_store::load(&root, &chat_id).unwrap().1;
+        assert_eq!(after, before, "owned: {owned}");
+        let data = app.path().app_data_dir().unwrap();
+        assert!(store::pending_gives(&data, "host-1").unwrap().is_empty());
+    }
+}
+
+/// What the scanner makes of terminal output, in one piece and split after each character.
+fn scan_login(text: &str) -> (String, Option<String>) {
+    let run = |pieces: &[&str]| {
+        let mut plain = terminal::PlainText::default();
+        let mut scanner = login::LoginStreamScanner::default();
+        let mut shown: String = pieces
+            .iter()
+            .map(|p| scanner.feed(&plain.push(p)))
+            .collect();
+        shown.push_str(&scanner.finish());
+        (shown, scanner.token().map(str::to_string))
+    };
+    let whole = run(&[text]);
+    for (at, _) in text.char_indices() {
+        assert_eq!(run(&[&text[..at], &text[at..]]), whole, "{text:?} at {at}");
+    }
+    whole
+}
+
+#[test]
+fn a_token_printed_in_pieces_is_refused_whole() {
+    for text in [
+        "sk-ant-oat01-AAAA\u{1b}[1GBBBB\n",
+        "sk-ant-oat01-AAAA\u{1b}[1CBBBB\n",
+        "sk-ant-oat01-AAAA\u{1b}[2;1HBBBB\n",
+        "sk-ant-oat01-AAAA\r\nBBBB\r\n",
+        "sk-ant-oat01-AAAA\rBBBB\n",
+        "sk-ant-oat01-AAAA\nBBBB",
+        "sk-ant-oat01-AAAA\n  BBBB  \nCCCC\n",
+        "sk-ant-oat01-AAAA\nBBBBBBBBBBBBBBBBBBBB and text\n",
+        "sk-ant-oat01-AAAA\u{2502}\n",
+        "\u{2502} sk-ant-oat01-AAAA \u{2502}\n\u{2502} BBBB \u{2502}\n",
+        "\u{2502}sk-ant-oat01-AAAA\u{2502}\n\u{2502}BBBB\u{2502}\n",
+        "sk-ant-\u{1b}[1Goat01-AAAA\u{1b}[1GBBBB\n",
+        "sk-a\nnt-oat01-AAAABBBB\n",
+        "s\nk-ant-oat01-AAAA\n",
+        "sk-ant-\noat01-AAAA\n",
+        "sk-ant-oat01-AAAA\n\rBBBB\n",
+        "sk-ant-oat01-AAAA\u{8}BBBB\n",
+        "sk-ant-oat01-AAAA\u{1b}8BBBB\n",
+        "sk-ant-oat01-AAAA.BBBB\n",
+        "sk-ant-oat01-AAAA\u{1b}[1CBBBBBBBBBBBBBBBB\u{1b}[1CCCCC\n",
+    ] {
+        let (shown, token) = scan_login(text);
+        assert_eq!(token, None, "{text:?}");
+        for part in ["AAAA", "BBBB", "CCCC", "oat01"] {
+            assert!(!shown.contains(part), "{text:?} shows {shown:?}");
+        }
+        assert!(shown.contains("[redacted]"), "{text:?} shows {shown:?}");
+    }
+}
+
+/// The other side of the rule: a token printed whole is read, whatever follows it.
+#[test]
+fn a_token_printed_whole_is_read() {
+    for (text, rest) in [
+        ("sk-ant-oat01-AAAA\n", ""),
+        ("sk-ant-oat01-AAAA", ""),
+        (
+            "Your token:\n\nsk-ant-oat01-AAAA\n\nStore this token.\n",
+            "Store this token.",
+        ),
+        (
+            "sk-ant-oat01-AAAA\nStore this token securely.\n",
+            "Store this token securely.",
+        ),
+        ("sk-ant-oat01-AAAA\nDone.\n", "Done."),
+        (
+            "sk-ant-oat01-AAAA\u{1b}[1BStore\u{1b}[1Cthis\u{1b}[1Ctoken.\n",
+            "Store this token.",
+        ),
+        (
+            "sk-ant-oat01-AAAA\nsk-ant-oat01-CCCC\n",
+            "[redacted]\n[redacted]",
+        ),
+        (
+            "It starts with sk-ant-...\nsk-ant-oat01-AAAA\n",
+            "starts with",
+        ),
+        (
+            "sk-ant-oat01-BB\u{2026}\n\nsk-ant-oat01-AAAA\n",
+            "[redacted]\n",
+        ),
+        ("sk-ant-oat01-AAAA\n\nDone\n", "Done"),
+        ("sk-ant-oat01-AAAA (one year)\n", "(one year)"),
+        ("sk-ant-oat01-AAAA, then more\n", "then more"),
+        (
+            "\u{1b}[33msk-ant-oat01-AAAA\u{1b}[39m\u{1b}[K\r\n\r\nDone\r\n",
+            "Done",
+        ),
+        (
+            "\u{2502} sk-ant-oat01-AAAA \u{2502}\n\u{2570}\u{2500}\u{256f}\n",
+            "\u{2570}",
+        ),
+    ] {
+        let (shown, token) = scan_login(text);
+        assert_eq!(token.as_deref(), Some("sk-ant-oat01-AAAA"), "{text:?}");
+        assert!(!shown.contains("AAAA"), "{text:?} shows {shown:?}");
+        assert!(shown.contains(rest), "{text:?} shows {shown:?}");
+    }
+}
+
+#[test]
+fn a_broken_token_says_what_to_do() {
+    let (shown, done) = run_fake_login("#!/bin/sh\nprintf 'sk-ant-oat01-AAAA\\r\\nBBBB\\r\\n'\n");
+    assert!(
+        !shown.contains("AAAA") && !shown.contains("BBBB"),
+        "{shown}"
+    );
+    assert_eq!(done["ok"], false);
+    let err = done["error"].as_str().unwrap();
+    assert!(err.contains("could not be read"), "{err}");
+}
+
+#[test]
+fn a_protected_folder_is_refused_in_any_case_and_so_is_a_socket() {
+    for bad in [
+        "/ETC/ssh",
+        "/users/u",
+        "/Users/u/.SSH",
+        "/library/x",
+        "/system/volumes/data/users/u",
+        "/private/var/root",
+        "/var/root",
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/home/u/agent.SOCK",
+    ] {
+        assert!(
+            commands::vault_target(Some(bad.into()), None).is_err(),
+            "{bad}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = |p: &Path| p.display().to_string();
+    assert!(commands::vault_target(Some(path(dir.path())), None).is_ok());
+    assert!(commands::check_local_vault(&path(dir.path())).is_ok());
+    // a link on this machine is where it leads
+    let link = dir.path().join("Notes");
+    std::os::unix::fs::symlink("/etc", &link).unwrap();
+    assert!(commands::vault_target(Some(path(&link)), None).is_ok());
+    assert!(commands::check_local_vault(&path(&link)).is_err());
+    assert!(commands::check_local_vault("/no/such/folder").is_ok());
+}
+
+/// A call made while a slow Remove runs opens the connection again: it goes with the host.
+#[test]
+fn a_removed_host_keeps_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_running(dir.path(), &log, r#"if [ "$1" = stop ]; then sleep 2; fi"#);
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    store::update_host(&m.data(), "host-1", |h| {
+        h.context = Some("default".into());
+        h.container = Some("writer-server".into());
+    })
+    .unwrap();
+    let removal = tauri::async_runtime::spawn(commands::server_remove_host(
+        "host-1".into(),
+        false,
+        m.app.handle().clone(),
+    ));
+    assert!(m.within(10, || std::fs::read_to_string(&log)
+        .is_ok_and(|l| l.contains("stop "))));
+    let _ = call(
+        &m.app,
+        "server_follow_subscribe",
+        json!({"hostId": "host-1", "chatId": m.chat_id, "afterSeq": null}),
+    );
+    tauri::async_runtime::block_on(removal).unwrap().unwrap();
+    assert!(m.registry().get("host-1").is_none());
+}
+
+/// A call that read the old token before a re-pair must not keep its connection alive after it.
+#[test]
+fn a_changed_token_replaces_the_running_connection() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    let host = store::find(&m.data(), "host-1").unwrap().unwrap();
+    let secrets = m.app.state::<PluginSecrets>();
+    let pin = store::host_secret(&secrets, &host.host_id)
+        .unwrap()
+        .unwrap()
+        .pin;
+    store::store_host_secret(&secrets, &host.host_id, "tok2", &pin).unwrap();
+    call(
+        &m.app,
+        "server_follow_subscribe",
+        json!({"hostId": "host-1", "chatId": m.chat_id, "afterSeq": null}),
+    )
+    .unwrap();
+    assert_eq!(m.stub.hellos.lock().unwrap().as_slice(), ["tok", "tok2"]);
+}
+
+/// A vault that takes long to open and an address nobody can reach: the user is told after a
+/// while, not at the setup limit.
+#[test]
+fn a_wrong_address_is_reported_while_the_vault_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        &format!(
+            r#"case "$*" in
+  *"serve health"*) echo 'writer serve health: the vault is not open' >&2; exit 1;;
+  *"serve pair"*) echo '{PAIR_LINE}'; exit 0;;
+esac"#
+        ),
+    );
+    let _guard = DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_secs(60));
+    let _app_guard = app_lock();
+    let app = app();
+    let began = std::time::Instant::now();
+    let err = call(&app, "server_start_and_pair", start_input("127.0.0.1:9")).unwrap_err();
+    assert!(err.contains("could not be reached"), "{err}");
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(40),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// The answer to a give as the persistent connection decodes it, from hosts of every version.
+#[test]
+fn a_give_reply_is_read_whatever_reason_it_gives() {
+    use crate::agent::handoff::GiveRefusal;
+    use crate::control::protocol::OwnershipGiveReply;
+    for (wire, want) in [
+        (json!({ "accepted": true }), (true, None)),
+        (json!({ "accepted": false }), (false, None)),
+        (
+            json!({ "accepted": false, "reason": "not-taken" }),
+            (false, Some(GiveRefusal::NotTaken)),
+        ),
+        (
+            json!({ "accepted": false, "reason": "moved-on" }),
+            (false, Some(GiveRefusal::MovedOn)),
+        ),
+        (
+            json!({ "accepted": false, "reason": "from the future" }),
+            (false, Some(GiveRefusal::Other)),
+        ),
+    ] {
+        let value = crate::ipc::protocol::to_wire(&wire).unwrap();
+        let reply: OwnershipGiveReply = control::decode_reply(value).unwrap();
+        assert_eq!((reply.accepted, reply.reason), want, "{wire}");
+    }
+}
+
+/// Start on a stopped server resolves when the server answers, and not before.
+#[test]
+fn a_stopped_server_is_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let count = dir.path().join("count");
+    // Docker restarted this container in an earlier run: that is no failed start
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        &format!(
+            r#"case "$*" in
+  *"serve health"*)
+    echo x >> '{count}'
+    if [ $(wc -l < '{count}') -ge 3 ]; then exit 0; fi
+    echo 'writer serve health: no health record (is the host running?)' >&2; exit 1;;
+  inspect*) echo true false 4; exit 0;;
+esac"#,
+            count = count.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    let refused = call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap_err();
+    assert!(refused.contains("did not set up"), "{refused}");
+    assert!(!log.exists(), "no Docker for a server Writer did not start");
+    store::update_host(&m.data(), "host-1", |h| {
+        h.context = Some("remote".into());
+        h.container = Some("writer-server".into());
+    })
+    .unwrap();
+    call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.starts_with("start writer-server\n"), "{logged}");
+    assert_eq!(logged.matches("serve health").count(), 3, "{logged}");
+    assert!(m.registry().get("host-1").is_some());
+}
+
+#[test]
+fn a_server_that_does_not_start_says_why_and_is_kept() {
+    for (rules, want) in [
+        (
+            r#"if [ "$1" = start ]; then echo 'Error response from daemon: No such container: writer-server' >&2; exit 1; fi"#,
+            "No such container",
+        ),
+        (
+            r#"if [ "$1" = inspect ]; then echo false false 0; exit 0; fi"#,
+            "stopped while starting",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("docker.log");
+        let docker = fake_docker_running(dir.path(), &log, rules);
+        let _guard = DockerOverrideGuard::new(&docker);
+        let _g = app_lock();
+        let _device = crate::device::GlobalsGuard::new();
+        let m = Moving::new(false);
+        store::update_host(&m.data(), "host-1", |h| {
+            h.context = Some("default".into());
+            h.container = Some("writer-server".into());
+        })
+        .unwrap();
+        let err = call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap_err();
+        assert!(err.contains(want), "{err}");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("rm "), "{logged}");
+    }
+}
+
+/// Setup tells its window what it is doing, each step once and in order.
+#[test]
+fn setup_says_what_it_is_doing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        r#"if [ "$1 $2" = "image inspect" ]; then exit 1; fi"#,
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    app.get_webview_window("main")
+        .unwrap()
+        .listen("server:start-progress", move |e| {
+            let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+            sink.lock().unwrap().push(v);
+        });
+    let _ = call(&app, "server_start_and_pair", start_input("127.0.0.1:9"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["pull", "start", "open-vault", "pair"].map(|phase| json!({ "phase": phase }))
+    );
 }

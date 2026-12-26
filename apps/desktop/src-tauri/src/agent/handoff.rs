@@ -505,8 +505,43 @@ fn handoff_error_text(e: &ChatStoreError) -> String {
     }
 }
 
+/// Why a host did not take a chat it was given. A string on the wire: one decoder of the control
+/// channel takes no bare enum, and a reason of a newer version is still an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum GiveRefusal {
+    /// Its own copy has an owner at the same epoch or a newer one: it has the chat, or the chat
+    /// went on from there.
+    MovedOn,
+    /// It has no such copy and does not take this one: the chat is nobody's but the giver's.
+    NotTaken,
+    /// A reason this version does not know.
+    Other,
+}
+
+impl From<String> for GiveRefusal {
+    fn from(reason: String) -> Self {
+        match reason.as_str() {
+            "moved-on" => Self::MovedOn,
+            "not-taken" => Self::NotTaken,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl From<GiveRefusal> for String {
+    fn from(reason: GiveRefusal) -> Self {
+        match reason {
+            GiveRefusal::MovedOn => "moved-on",
+            GiveRefusal::NotTaken => "not-taken",
+            GiveRefusal::Other => "other",
+        }
+        .to_string()
+    }
+}
+
 /// The host adopts the exact handoff note a desktop sent (`ownership.give`), validating owner
-/// and epoch through the store's one fenced function.
+/// and epoch through the store's one fenced function. `Ok(None)` when it has the chat now.
 pub fn host_adopt_give(
     root: &Path,
     chat_id: &str,
@@ -515,7 +550,7 @@ pub fn host_adopt_give(
     markdown: &str,
     epoch: u32,
     on_write: OnWrite,
-) -> Result<bool, String> {
+) -> Result<Option<GiveRefusal>, String> {
     // the caller must be the chat's current owner, or the disk note is unowned/legacy, or this
     // is an idempotent replay of the same bytes already host-owned at the same epoch
     match chat_store::load(root, chat_id) {
@@ -528,7 +563,7 @@ pub fn host_adopt_give(
                     && disk_meta.owner_epoch == Some(epoch)
                     && disk == markdown;
                 if owner != caller_device && !replay {
-                    return Ok(false);
+                    return Ok(Some(refusal(root, chat_id, epoch)));
                 }
             }
         }
@@ -536,10 +571,22 @@ pub fn host_adopt_give(
         Err(_) => return Err("the chat note could not be read".to_string()),
     }
     match chat_store::adopt_owned_handoff(root, chat_id, host_device, markdown, epoch, on_write) {
-        Ok(_) => Ok(true),
-        Err(ChatStoreError::Invalid(_)) | Err(ChatStoreError::OwnershipChanged { .. }) => Ok(false),
-        Err(ChatStoreError::NotFound(_)) => Ok(false),
+        Ok(_) => Ok(None),
         Err(ChatStoreError::Io(_)) => Err("the chat note could not be written".to_string()),
+        Err(_) => Ok(Some(refusal(root, chat_id, epoch))),
+    }
+}
+
+/// What a refusal of a give at `epoch` says, from the copy that is here now.
+fn refusal(root: &Path, chat_id: &str, epoch: u32) -> GiveRefusal {
+    let here = chat_store::load(root, chat_id)
+        .ok()
+        .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten());
+    match here {
+        Some(m) if m.owner.is_some() && m.owner_epoch.is_some_and(|e| e >= epoch) => {
+            GiveRefusal::MovedOn
+        }
+        _ => GiveRefusal::NotTaken,
     }
 }
 
@@ -611,5 +658,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay.source, HandoffSource::Replay);
+    }
+
+    /// A give is refused with the one fact the giver needs: may it have the chat back?
+    #[test]
+    fn a_refused_give_says_whether_the_chat_went_on_here() {
+        let given = |epoch: u32| {
+            let (_d, root, chat_id) = fixture_owned_by("desk-1");
+            let mut last = None;
+            let mut from = "desk-1";
+            let mut to = "host-1";
+            for _ in 1..epoch {
+                let summary = HandoffSummary::empty();
+                let writes = chat_store::Quiet;
+                last = Some(
+                    handoff_chat(&root, &chat_id, from, None, to, &summary, 2_000, &writes)
+                        .unwrap()
+                        .markdown,
+                );
+                std::mem::swap(&mut from, &mut to);
+            }
+            (chat_id, last.unwrap())
+        };
+        let (chat_id, note) = given(4);
+        let offer = |root: &Path, caller: &str, note: &str, epoch: u32| {
+            let writes = chat_store::Quiet;
+            host_adopt_give(root, &chat_id, caller, "host-1", note, epoch, &writes).unwrap()
+        };
+        // another device owns an older copy here: not taken, and the giver still has it
+        let (_d, root, _) = fixture_owned_by("desk-old");
+        assert_eq!(
+            offer(&root, "desk-1", &note, 4),
+            Some(GiveRefusal::NotTaken)
+        );
+        // a note that is not what the call says
+        assert_eq!(
+            offer(&root, "desk-old", &note, 9),
+            Some(GiveRefusal::NotTaken)
+        );
+        // no copy at all: taken, also a second time
+        let empty = tempfile::tempdir().unwrap();
+        let root = empty.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        assert_eq!(offer(&root, "desk-1", &note, 4), None);
+        assert_eq!(offer(&root, "desk-1", &note, 4), None);
+        // the host wrote on, then an older give arrives late
+        let (_, older) = given(2);
+        assert_eq!(
+            offer(&root, "desk-1", &older, 2),
+            Some(GiveRefusal::MovedOn)
+        );
+        let edited = note.replace("writer-chat-title: ", "writer-chat-title: More ");
+        assert_ne!(edited, note);
+        assert_eq!(
+            offer(&root, "desk-1", &edited, 4),
+            Some(GiveRefusal::MovedOn)
+        );
     }
 }

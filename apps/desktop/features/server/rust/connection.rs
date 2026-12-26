@@ -100,6 +100,22 @@ impl std::fmt::Debug for PersistentConfig {
 }
 
 impl PersistentConfig {
+    /// Whether both reach the same host in the same name, whatever their timings.
+    fn same_target(&self, other: &Self) -> bool {
+        let target = |c: &Self| {
+            [
+                &c.host_id,
+                &c.host_device_id,
+                &c.address,
+                &c.pin,
+                &c.device_id,
+                &c.token,
+            ]
+            .map(String::clone)
+        };
+        target(self) == target(other)
+    }
+
     /// Production timings: reconnect backoff 1 s -> 60 s, ping every 30 s (90 s server idle),
     /// bounded writes (10 s), 20 s default calls.
     pub fn production(
@@ -196,7 +212,7 @@ impl Conn {
 /// route to the background runtime thread; the connection reconnects with backoff and
 /// re-subscribes live follows from their last applied seq.
 pub struct PersistentClient {
-    host_id: String,
+    config: PersistentConfig,
     tx: UnboundedSender<Command>,
     call_timeout: Duration,
     connected: Arc<AtomicBool>,
@@ -206,7 +222,7 @@ pub struct PersistentClient {
 impl std::fmt::Debug for PersistentClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistentClient")
-            .field("host_id", &self.host_id)
+            .field("host_id", &self.config.host_id)
             .finish_non_exhaustive()
     }
 }
@@ -234,7 +250,7 @@ impl PersistentClient {
             return Err("the host connection needs an id and an address".into());
         }
         let (tx, rx) = unbounded_channel();
-        let host_id = config.host_id.clone();
+        let kept = config.clone();
         let call_timeout = config.call_timeout;
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
@@ -260,12 +276,17 @@ impl PersistentClient {
             })
             .map_err(|_| "the control connection thread did not start".to_string())?;
         Ok(Arc::new(Self {
-            host_id,
+            config: kept,
             tx,
             call_timeout,
             connected,
             done,
         }))
+    }
+
+    /// Whether this client is the one `config` asks for.
+    pub fn serves(&self, config: &PersistentConfig) -> bool {
+        self.config.same_target(config)
     }
 
     pub fn is_connected(&self) -> bool {

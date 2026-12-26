@@ -140,8 +140,12 @@ pub fn probe_listener(addr: &str) -> Result<(), String> {
 /// alive, the vault is open and the control listener accepts a TCP connection on `addr`.
 pub fn check_data_dir(data_dir: &Path) -> Result<(), String> {
     let record = read_record(data_dir)?;
-    check_record(&record, now_ms(), crate::logging::pid_alive)?;
-    probe_listener(&record.addr)
+    let checked = check_record(&record, now_ms(), crate::logging::pid_alive);
+    // a closed record can be the one of an earlier run: only a host that is up says "not open"
+    if checked.is_ok() || !record.vault_open {
+        probe_listener(&record.addr)?;
+    }
+    checked
 }
 
 /// The serving process's health writer: writes the record immediately when the vault opens,
@@ -502,6 +506,16 @@ mod tests {
         write_record(dir.path(), &record).unwrap();
         let err = check_data_dir(dir.path()).unwrap_err();
         assert!(err.contains("not accepting"), "{err}");
+        // the record an earlier run left is no host whose vault is opening
+        record.vault_open = false;
+        write_record(dir.path(), &record).unwrap();
+        let err = check_data_dir(dir.path()).unwrap_err();
+        assert!(err.contains("not accepting"), "{err}");
+        let up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        record.addr = up.local_addr().unwrap().to_string();
+        write_record(dir.path(), &record).unwrap();
+        assert_eq!(check_data_dir(dir.path()).unwrap_err(), VAULT_NOT_OPEN);
+        record.vault_open = true;
         // a wildcard bind is probed through loopback
         let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let wildcard_addr = wildcard.local_addr().unwrap();

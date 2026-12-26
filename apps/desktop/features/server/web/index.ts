@@ -3,7 +3,12 @@
 // → done). Import-light: the page is a lazy chunk; every control call is on demand.
 import { defineFeature } from "@/lib/features/registry";
 import manifest from "../feature.json";
-import { notifyChatMovedToServer, notifyRemoteHostsChanged } from "@/lib/features/remote-chats";
+import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
+import {
+  notifyChatMovedToServer,
+  notifyChatReturned,
+  notifyRemoteHostsChanged,
+} from "@/lib/features/remote-chats";
 import { serverRemoteChats } from "./remote-chats";
 
 export const SERVER_SECTION_ID = "server";
@@ -14,6 +19,9 @@ export default defineFeature({
   // "Moved to server" notice through the core bus (no cross-feature import).
   activate: (ctx) => {
     ctx.listen<{ chatId: string }>("chat-moved", (p) => notifyChatMovedToServer(p.chatId));
+    ctx.listen<{ chatId: string; message: string }>("chat-returned", (p) => {
+      if (!notifyChatReturned(p.chatId, p.message)) showEditorNotice(p.message);
+    });
     ctx.listen<null>("hosts-changed", () => notifyRemoteHostsChanged());
     // a persistent connection coming online re-probes followed chats that were offline
     ctx.listen<{ connected: boolean }>("connection-status", (p) => {

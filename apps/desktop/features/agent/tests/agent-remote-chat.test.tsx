@@ -26,7 +26,11 @@ import type {
 import { createFeatureHost, defineFeature } from "@/lib/features/registry";
 import { createChat } from "@features/agent/web/lib/reduce";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { notifyChatMovedToServer, notifyRemoteHostsChanged } from "@/lib/features/remote-chats";
+import {
+  notifyChatMovedToServer,
+  notifyChatReturned,
+  notifyRemoteHostsChanged,
+} from "@/lib/features/remote-chats";
 import {
   configureChatPersistenceForTests,
   flushAgentChats,
@@ -489,6 +493,31 @@ The final answer.
     expect(chat.ownershipRefused).toBe(true);
     expect(chat.state).toBe("ended");
     expect(chat.localNotice).toBe("Moved to server.");
+  });
+
+  it("a chat the server did not take is editable again, with the reason", async () => {
+    const note = NOTE.replace(OWNER, "this-device").replace("owner-epoch: 2", "owner-epoch: 3");
+    const load = vi.fn(async () => ({ markdown: note, summary: {}, readOnly: false }));
+    configureChatPersistenceForTests({ history: { load } as unknown as ChatHistoryClient });
+    expect(notifyChatReturned(RID, "Back.")).toBe(false);
+    expect(load).not.toHaveBeenCalled();
+    seedChat({ ownershipRefused: false, state: "idle" });
+    act(() => notifyChatMovedToServer(RID));
+    expect(notifyChatReturned(RID, "The server did not take the chat.")).toBe(true);
+    await vi.waitFor(() =>
+      expect(useAgentStore.getState().chats[RID]!.localNotice).toBe(
+        "The server did not take the chat.",
+      ),
+    );
+    const { chats, notes } = useAgentStore.getState();
+    expect(chats[RID]).toMatchObject({
+      ownershipRefused: false,
+      state: "idle",
+      saveError: null,
+    });
+    // the next save names the owner the note on disk has
+    expect(notes[RID]!.meta).toMatchObject({ owner: "this-device", ownerEpoch: 3 });
+    configureChatPersistenceForTests({});
   });
 
   it("a followed chat's pending question is muted with no answer controls", async () => {

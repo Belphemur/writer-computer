@@ -313,6 +313,9 @@ pub struct HostInfo {
     pub gateway: GatewayStatus,
     #[serde(default)]
     pub paired_devices: usize,
+    /// Something the user should know about this host, in words to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// The one `gateway.status` reply shape: the neutral `GatewayStatusData` (never a hand-kept copy).
@@ -385,6 +388,7 @@ impl Rpc for HostInfoCmd {
                     agents: agent_status,
                     gateway,
                     paired_devices: paired.len(),
+                    warning: crate::local_time::zone_warning(),
                 })
             })
             .await
@@ -1867,7 +1871,7 @@ impl Rpc for OwnershipGiveCmd {
             let epoch = args.epoch;
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
-                let accepted = crate::agent::handoff::host_adopt_give(
+                let reason = crate::agent::handoff::host_adopt_give(
                     &root,
                     &chat_id,
                     &caller,
@@ -1877,7 +1881,10 @@ impl Rpc for OwnershipGiveCmd {
                     &writes,
                 )
                 .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
-                Ok(OwnershipGiveReply { accepted })
+                Ok(OwnershipGiveReply {
+                    accepted: reason.is_none(),
+                    reason,
+                })
             })
             .await
         })

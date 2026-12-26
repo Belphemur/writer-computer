@@ -86,9 +86,27 @@ enum At {
     String,
 }
 
+/// Marks for a move of the cursor in the text of [`PlainText`]: what follows one may not follow
+/// what is before it. The output's own control characters never pass, so a mark is always ours.
+/// To the right: a space on the screen.
+pub(crate) const RIGHT: char = '\u{1}';
+/// One back: nothing on the screen.
+pub(crate) const BACK: char = '\u{2}';
+/// Anywhere else: a new line on the screen.
+pub(crate) const MOVED: char = '\u{3}';
+
+/// The character a mark is shown as, or `c` itself.
+pub(crate) fn shown(c: char) -> Option<char> {
+    match c {
+        RIGHT => Some(' '),
+        MOVED => Some('\n'),
+        BACK => None,
+        c => Some(c),
+    }
+}
+
 /// Turns terminal output into plain text, in pieces of any size: escape sequences and control
-/// characters go, a move to the right is a space, any other move of the cursor and a carriage
-/// return are a new line.
+/// characters go, a move of the cursor and a lone carriage return leave a mark ([`shown`]).
 #[derive(Default)]
 pub(crate) struct PlainText {
     at: At,
@@ -111,13 +129,19 @@ impl PlainText {
             (At::Escape, '[') => self.at = At::Control,
             (At::Escape, ']' | 'P' | 'X' | '^' | '_') => self.at = At::String,
             (At::Escape, ' '..='/') => self.at = At::Charset,
+            (At::Escape, '8' | 'D' | 'E' | 'M') => {
+                self.at = At::Text;
+                self.mark(MOVED, out);
+            }
             (At::Escape | At::Charset, '\u{20}'..='\u{7e}') => self.at = At::Text,
             (At::Control, '\u{20}'..='\u{3f}') => {}
             (At::Control, '\u{40}'..='\u{7e}') => {
                 self.at = At::Text;
                 match c {
-                    'C' => self.put(' ', out),
-                    'A' | 'B' | 'D' | 'E' | 'F' | 'G' | 'H' | 'd' | 'f' => self.put('\n', out),
+                    'C' | 'I' | 'a' => self.mark(RIGHT, out),
+                    'A' | 'B' | 'D' | 'E' | 'F' | 'G' | 'H' | 'Z' | '`' | 'd' | 'e' | 'f' | 'u' => {
+                        self.mark(MOVED, out)
+                    }
                     _ => {}
                 }
             }
@@ -137,11 +161,22 @@ impl PlainText {
             return;
         }
         if std::mem::take(&mut self.returned) && c != '\n' {
-            out.push('\n');
+            out.push(MOVED);
         }
-        if c == '\n' || c == '\t' || !c.is_control() {
-            out.push(c);
+        match c {
+            '\u{8}' => out.push(BACK),
+            '\u{b}' | '\u{c}' => out.push(MOVED),
+            '\n' | '\t' => out.push(c),
+            c if !c.is_control() => out.push(c),
+            _ => {}
         }
+    }
+
+    fn mark(&mut self, mark: char, out: &mut String) {
+        if std::mem::take(&mut self.returned) {
+            out.push(MOVED);
+        }
+        out.push(mark);
     }
 }
 
@@ -150,7 +185,8 @@ mod tests {
     use super::*;
 
     fn plain(text: &str) -> String {
-        PlainText::default().push(text)
+        let marked = PlainText::default().push(text);
+        marked.chars().filter_map(shown).collect()
     }
 
     #[test]
@@ -162,7 +198,8 @@ mod tests {
             ("a\r\nb\rc", "a\nb\nc"),
             ("a\r\r\nb", "a\nb"),
             ("\u{1b}(Bplain", "plain"),
-            ("\u{1b}7saved\u{1b}8", "saved"),
+            ("\u{1b}7saved\u{1b}8", "saved\n"),
+            ("\u{1}\u{2}own\u{3}", "own"),
             ("\u{1b}]0;title\u{7}shown", "shown"),
             (
                 "\u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{1b}\\",
@@ -182,6 +219,7 @@ mod tests {
         for (at, _) in text.char_indices() {
             let mut split = PlainText::default();
             let got = [split.push(&text[..at]), split.push(&text[at..])].concat();
+            let got: String = got.chars().filter_map(shown).collect();
             assert_eq!(got, plain(text), "split at {at}");
         }
     }

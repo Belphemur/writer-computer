@@ -3991,7 +3991,10 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(foreign)["accepted"], false);
+        assert_eq!(
+            to_json(foreign),
+            serde_json::json!({ "accepted": false, "reason": "not-taken" })
+        );
         assert_eq!(
             crate::agent::chat_store::load(&setup._vault, &chat_id)
                 .unwrap()
@@ -4011,7 +4014,7 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(given)["accepted"], true);
+        assert_eq!(to_json(given), serde_json::json!({ "accepted": true }));
         let (after, after_disk) = crate::agent::chat_store::load(&setup._vault, &chat_id).unwrap();
         assert_eq!(after.owner.as_deref(), Some(host_device.as_str()));
         assert_eq!(after.owner_epoch, Some(3));
@@ -4043,7 +4046,10 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(bad)["accepted"], false);
+        assert_eq!(
+            to_json(bad),
+            serde_json::json!({ "accepted": false, "reason": "moved-on" })
+        );
         // the host refuses to take a chat it does not own
         // host owns it again after the give, and desk-2 can take it
         let taken2 = call_cmd(

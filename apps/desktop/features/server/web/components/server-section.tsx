@@ -168,6 +168,11 @@ export function ServerSection() {
                         {agentSummary(check.agents)} · {gatewaySummary(check.gateway)}
                       </div>
                     )}
+                    {check?.status === "connected" && check.error && (
+                      <div className={MUTED} data-server-warning={h.id}>
+                        {check.error}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-3">
                     <span className={MUTED} data-server-status={h.id}>
