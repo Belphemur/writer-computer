@@ -7,7 +7,7 @@
   "activation": ["onStartup"],
   "memory": {
     "level": "low",
-    "note": "Settings > Server shows the host list in servers.json; each setup or status action opens one control connection on demand and closes it. No background work while the page is closed."
+    "note": "Settings > Server shows the host list in servers.json; the feature keeps one persistent control connection per configured host while the app runs (opened lazily on the first follow, action, handoff or gateway call), plus on-demand setup connections."
   },
   "rust": {
     "commands": [
