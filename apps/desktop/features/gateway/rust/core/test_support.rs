@@ -639,6 +639,7 @@ impl AgentPort for FakeAgent {
         chat_id: &str,
         host_device_id: &str,
         owner_device_id: &str,
+        _cancel: &crate::features::scope::CancelToken,
     ) -> OwnershipRequestResult {
         let (gate, result) = {
             let mut g = self.inner.lock();

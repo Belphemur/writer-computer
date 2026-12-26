@@ -171,6 +171,7 @@ pub trait Host: Send + Sync + Any {
         _cmd: &str,
         _args: serde_json::Value,
         _timeout: std::time::Duration,
+        _cancel: &crate::features::scope::CancelToken,
     ) -> Result<serde_json::Value, String> {
         Err("offline".into())
     }

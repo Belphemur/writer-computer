@@ -3409,3 +3409,106 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
     );
     crate::features::lifecycle::exit_until(&host, until);
 }
+
+#[test]
+fn stopping_the_scope_interrupts_a_blocked_ownership_ask() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    struct WaitingHost {
+        entered: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl crate::features::host::Host for WaitingHost {
+        fn app_data_dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn app_version(&self) -> String {
+            "test".into()
+        }
+        fn setting(&self, _: &str, _: &str) -> Option<crate::config::ConfigValue> {
+            None
+        }
+        fn global_setting(&self, _: &str) -> Option<crate::config::ConfigValue> {
+            None
+        }
+        fn workspace_root(&self, _: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn open_windows(&self) -> Vec<(String, std::path::PathBuf)> {
+            Vec::new()
+        }
+        fn emit_to(&self, _: &str, _: &str, _: serde_json::Value) {}
+        fn emit(&self, _: &str, _: serde_json::Value) {}
+        fn features(&self) -> Option<Arc<crate::features::runtime::Features>> {
+            None
+        }
+        fn clone_host(&self) -> Arc<dyn crate::features::host::Host> {
+            Arc::new(self.clone())
+        }
+        fn ask_device(
+            &self,
+            _device_id: &str,
+            _cmd: &str,
+            _args: serde_json::Value,
+            _timeout: Duration,
+            cancel: &crate::features::scope::CancelToken,
+        ) -> Result<serde_json::Value, String> {
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(cancel.is_cancelled(), "the scope token reached the ask");
+            self.cancelled.store(true, Ordering::SeqCst);
+            Err("offline".into())
+        }
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(WaitingHost {
+        entered: Arc::clone(&entered),
+        cancelled: Arc::clone(&cancelled),
+    });
+    let scope = crate::features::scope::FeatureScope::new("gateway", None);
+    let agent = Arc::new(super::host_agent::HostAgent::new(
+        host,
+        scope.spawner(),
+        crate::features::points::Points::default(),
+    ));
+    let spawned_agent = Arc::clone(&agent);
+    scope
+        .spawner()
+        .spawn("gateway-takeover", move |token| {
+            let _ = super::core::agent::AgentPort::request_ownership(
+                spawned_agent.as_ref(),
+                "chat-1",
+                "host-device-1",
+                "desk-9",
+                &token,
+            );
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.load(Ordering::SeqCst), "the ask reached the host");
+    let start = Instant::now();
+    let left = scope.shutdown(crate::features::scope::JOIN_WAIT);
+    assert!(
+        start.elapsed() < crate::features::scope::JOIN_WAIT,
+        "shutdown waited {:?}",
+        start.elapsed()
+    );
+    assert!(
+        left.is_empty(),
+        "live resources left: {}",
+        crate::features::scope::describe(&left)
+    );
+    assert!(cancelled.load(Ordering::SeqCst));
+}

@@ -1437,8 +1437,9 @@ impl Engine {
                 let task_chat = chat_id;
                 let task_room = room_id.clone();
                 let task_owner = owner_device_id.clone();
-                let spawned = self.spawner.spawn("gateway-takeover", move |_| {
-                    let result = agent.request_ownership(&task_chat, &host_device_id, &task_owner);
+                let spawned = self.spawner.spawn("gateway-takeover", move |token| {
+                    let result =
+                        agent.request_ownership(&task_chat, &host_device_id, &task_owner, &token);
                     notify(
                         task_chat.clone(),
                         AgentNotification::OwnershipAnswered {

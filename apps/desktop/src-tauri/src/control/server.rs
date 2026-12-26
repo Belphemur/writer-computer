@@ -647,11 +647,9 @@ pub struct AskHub {
     pending: Mutex<HashMap<u64, PendingAsk>>,
 }
 
-/// One outstanding host `Ask`: its target device, the chat it names (when it carries a `chatId`),
-/// and the channel its outcome is sent on.
+/// One outstanding host `Ask`: its target device and the channel its outcome is sent on.
 struct PendingAsk {
     device_id: String,
-    chat_id: Option<String>,
     tx: std::sync::mpsc::SyncSender<Result<serde_json::Value, ControlError>>,
 }
 
@@ -660,6 +658,7 @@ struct PendingAsk {
 pub enum AskError {
     Offline,
     Timeout,
+    Cancelled,
     Refused(String),
     Failed(String),
 }
@@ -667,7 +666,7 @@ pub enum AskError {
 impl AskError {
     pub fn class(&self) -> &'static str {
         match self {
-            Self::Offline => "offline",
+            Self::Offline | Self::Cancelled => "offline",
             Self::Timeout => "timeout",
             Self::Refused(_) => "refused",
             Self::Failed(_) => "failed",
@@ -678,7 +677,7 @@ impl AskError {
     /// `refused:<reason>`/`failed:<reason>`.
     pub fn to_host_error(&self) -> String {
         match self {
-            Self::Offline => "offline".into(),
+            Self::Offline | Self::Cancelled => "offline".into(),
             Self::Timeout => "timeout".into(),
             Self::Refused(reason) => format!("refused:{reason}"),
             Self::Failed(reason) => format!("failed:{reason}"),
@@ -706,8 +705,8 @@ impl AskHub {
     }
 
     /// The desktop `device_id` answered an Ask (`Reply { to: Ask, id }`). A reply from any other
-    /// paired device or naming another chat is dropped, as is a late/unknown id; only the device
-    /// the ask was sent to resolves it.
+    /// paired device is dropped, as is a late/unknown id; only the device the ask was sent to
+    /// resolves it (the outer ask id already binds the ask to one chat).
     pub fn complete(&self, id: u64, device_id: &str, outcome: Result<rmpv::Value, ControlError>) {
         let mut pending = self.pending.lock();
         let Some(entry) = pending.get(&id) else {
@@ -716,19 +715,6 @@ impl AskHub {
         if entry.device_id != device_id {
             log::debug!(target: "control", "ignored ask reply from another device");
             return;
-        }
-        if let Ok(value) = &outcome {
-            if let Some(json) = crate::ipc::protocol::value_to_json(value) {
-                if let (Some(expected), Some(got)) = (
-                    entry.chat_id.as_deref(),
-                    json.get("chatId").and_then(serde_json::Value::as_str),
-                ) {
-                    if got != expected {
-                        log::debug!(target: "control", "ignored ask reply for another chat");
-                        return;
-                    }
-                }
-            }
         }
         let entry = pending.remove(&id).expect("pending entry present");
         drop(pending);
@@ -748,6 +734,19 @@ impl AskHub {
         args: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, AskError> {
+        self.ask_cancellable(device_id, cmd, args, timeout, &|| false)
+    }
+
+    /// [`AskHub::ask`] whose wait is interruptible: `cancel` is polled in short slices; when it
+    /// turns true the pending entry is dropped and the ask returns [`AskError::Cancelled`].
+    pub fn ask_cancellable(
+        &self,
+        device_id: &str,
+        cmd: &str,
+        args: serde_json::Value,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<serde_json::Value, AskError> {
         let tx = self
             .sessions
             .lock()
@@ -763,15 +762,10 @@ impl AskHub {
             args: wire,
         });
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        let chat_id = args
-            .get("chatId")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
         self.pending.lock().insert(
             id,
             PendingAsk {
                 device_id: device_id.to_string(),
-                chat_id,
                 tx: reply_tx,
             },
         );
@@ -779,21 +773,32 @@ impl AskHub {
             self.pending.lock().remove(&id);
             return Err(AskError::Offline);
         }
-        match reply_rx.recv_timeout(timeout) {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => {
-                if error.code == ControlErrorCode::Unavailable {
-                    Err(AskError::Offline)
-                } else {
-                    Err(AskError::Refused(error.message))
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel() {
                 self.pending.lock().remove(&id);
-                Err(AskError::Timeout)
+                return Err(AskError::Cancelled);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(AskError::Failed("the answer channel closed".into()))
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.pending.lock().remove(&id);
+                return Err(AskError::Timeout);
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            match reply_rx.recv_timeout(wait) {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error)) => {
+                    return if error.code == ControlErrorCode::Unavailable {
+                        Err(AskError::Offline)
+                    } else {
+                        Err(AskError::Refused(error.message))
+                    };
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending.lock().remove(&id);
+                    return Err(AskError::Failed("the answer channel closed".into()));
+                }
             }
         }
     }
@@ -1356,10 +1361,10 @@ mod ask_hub_tests {
         to_wire(&value).expect("a wire value")
     }
 
-    /// Registered sessions for devices A and B: B's reply (even with the right id) is dropped,
-    /// and so is a reply echoing another chat; A's genuine reply resolves the ask.
+    /// Registered sessions for devices A and B: B's reply (even with the right id) is dropped;
+    /// A's reply resolves the ask.
     #[test]
-    fn a_reply_resolves_only_the_ask_sent_to_that_device_and_chat() {
+    fn a_reply_resolves_only_the_ask_sent_to_that_device() {
         let hub = std::sync::Arc::new(AskHub::default());
         let (tx_a, mut rx_a) = mpsc::unbounded_channel();
         let (tx_b, _rx_b) = mpsc::unbounded_channel();
@@ -1401,30 +1406,14 @@ mod ask_hub_tests {
             done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
             "another device's reply must not resolve the ask"
         );
-        // A answers, but names another chat.
-        hub.complete(
-            ask.id,
-            "A",
-            Ok(wire(serde_json::json!({
-                "accepted": true,
-                "markdown": "wrong chat",
-                "epoch": 2,
-                "chatId": "chat-other"
-            }))),
-        );
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-            "a reply naming another chat must not resolve the ask"
-        );
-        // A's genuine reply resolves it.
+        // A's reply resolves it.
         hub.complete(
             ask.id,
             "A",
             Ok(wire(serde_json::json!({
                 "accepted": true,
                 "markdown": "note",
-                "epoch": 2,
-                "chatId": "chat-1"
+                "epoch": 2
             }))),
         );
         let reply = done_rx
@@ -1433,6 +1422,37 @@ mod ask_hub_tests {
             .expect("accepted");
         assert_eq!(reply["accepted"], true);
         assert_eq!(reply["epoch"], 2);
+    }
+
+    #[test]
+    fn a_cancelled_ask_drops_its_pending_entry_and_returns() {
+        let hub = std::sync::Arc::new(AskHub::default());
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        hub.register("A", tx_a);
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let asker = std::sync::Arc::clone(&hub);
+        let flag = std::sync::Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = asker.ask_cancellable(
+                "A",
+                "ownership.request",
+                serde_json::json!({"chatId": "chat-1"}),
+                Duration::from_secs(5),
+                &|| flag.load(Ordering::SeqCst),
+            );
+            let _ = done_tx.send((result, start.elapsed()));
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(hub.pending.lock().len(), 1);
+        cancelled.store(true, Ordering::SeqCst);
+        let (result, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the cancelled ask returns");
+        assert_eq!(result.unwrap_err(), AskError::Cancelled);
+        assert!(elapsed < Duration::from_secs(1));
+        assert!(hub.pending.lock().is_empty(), "pending entry dropped");
     }
 }
 

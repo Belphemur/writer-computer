@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// A pushed follow event (`server:follow-event` on the desktop).
@@ -131,6 +131,7 @@ enum Command {
     Subscribe {
         chat_id: String,
         after_seq: Option<u64>,
+        created: Instant,
         reply: SyncSender<Result<(u64, rmpv::Value), ControlError>>,
     },
     Unsubscribe {
@@ -311,6 +312,7 @@ impl PersistentClient {
             .send(Command::Subscribe {
                 chat_id: chat_id.to_string(),
                 after_seq,
+                created: Instant::now(),
                 reply: tx,
             })
             .map_err(|_| ControlError::unavailable("the control connection is closed"))?;
@@ -438,6 +440,15 @@ enum Ended {
     Shutdown,
 }
 
+/// Drop queued subscriptions whose caller has already timed out (`call_timeout` since queueing):
+/// their reply waiter is gone, so they must never register or send a wire subscription.
+fn prune_expired_subscribes(queue: &mut VecDeque<Command>, call_timeout: Duration) {
+    queue.retain(|c| match c {
+        Command::Subscribe { created, .. } => created.elapsed() < call_timeout,
+        _ => true,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connected_loop(
     mut conn: Conn,
@@ -451,6 +462,7 @@ async fn connected_loop(
     spawner: &Spawner,
 ) -> Ended {
     let host_id = config.host_id.clone();
+    prune_expired_subscribes(queued, config.call_timeout);
     let (ask_tx, mut ask_rx) = unbounded_channel::<ControlFrame>();
     let mut ping = tokio::time::interval(config.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -492,7 +504,13 @@ async fn connected_loop(
         sub.wire_id = Some(wire_id);
     }
     loop {
-        // process queued commands before waiting for new ones
+        // process queued commands before waiting for new ones; a timed-out subscribe is dropped
+        while matches!(
+            queued.front(),
+            Some(Command::Subscribe { created, .. }) if created.elapsed() >= config.call_timeout
+        ) {
+            queued.pop_front();
+        }
         let queued_cmd = queued.pop_front();
         let cmd = match queued_cmd {
             Some(cmd) => cmd,
@@ -542,9 +560,12 @@ async fn connected_loop(
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
                                 if let Some(p) = conn.pending_calls.remove(&id) {
                                     let _ = p.reply.send(outcome);
-                                } else if let Some(PendingSubscribe::Initial { reply, .. }) =
-                                    conn.pending_subscribes.remove(&id)
+                                } else if let Some(PendingSubscribe::Initial {
+                                    local_id,
+                                    reply,
+                                }) = conn.pending_subscribes.remove(&id)
                                 {
+                                    subs.remove(&local_id);
                                     let _ =
                                         reply.send(outcome.map(|_| (0, rmpv::Value::Nil)));
                                 }
@@ -559,7 +580,17 @@ async fn connected_loop(
                                         if let Some(sub) = subs.get_mut(&local_id) {
                                             sub.after_seq = after;
                                         }
-                                        let _ = reply.send(Ok((local_id, snapshot)));
+                                        if reply.send(Ok((local_id, snapshot))).is_err() {
+                                            // the caller timed out while the host was answering:
+                                            // drop the subscription and tell the host
+                                            subs.remove(&local_id);
+                                            let _ = write_frame(
+                                                &mut conn.writer,
+                                                &ControlFrame::Unsubscribe(Unsubscribe { id }),
+                                                config.write_timeout,
+                                            )
+                                            .await;
+                                        }
                                     }
                                     Some(PendingSubscribe::Resubscribe { local_id }) => {
                                         if let Some(sub) = subs.get_mut(&local_id) {
@@ -722,8 +753,12 @@ async fn connected_loop(
             Command::Subscribe {
                 chat_id,
                 after_seq,
+                created,
                 reply,
             } => {
+                if created.elapsed() >= config.call_timeout {
+                    continue;
+                }
                 *next_local = next_local.wrapping_add(1).max(1);
                 let local_id = *next_local;
                 let wire_id = conn.alloc_id();
@@ -863,6 +898,7 @@ async fn run_connection(
                         let _ = reply.send(Ok(()));
                     }
                     Some(cmd) => {
+                        prune_expired_subscribes(&mut queue, config.call_timeout);
                         if queue.len() >= 256 {
                             // bounded offline queue: refuse the oldest caller rather than grow
                             if let Some(Command::Call { reply, .. }) = queue.pop_front() {
@@ -1437,6 +1473,137 @@ mod tests {
             *gap_arg.lock().unwrap(),
             Some(Some(1)),
             "the gap resubscribe carries the last applied seq, not the skipped event's 3"
+        );
+        let _ = shutdown_tx.send(());
+        client.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_subscribe_that_times_out_offline_leaks_no_host_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let pin = identity.pin.clone();
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let recorder = Arc::new(Recorder::default());
+        let config = PersistentConfig {
+            host_id: host_id.clone(),
+            address: addr.to_string(),
+            pin: pin.clone(),
+            device_id: "desk-1".into(),
+            device_name: "Desk".into(),
+            token: "test-token".into(),
+            connect_timeout: Duration::from_millis(200),
+            call_timeout: Duration::from_millis(200),
+            write_timeout: Duration::from_secs(1),
+            ping_interval: Duration::from_millis(100),
+            read_timeout: Duration::from_millis(500),
+            backoff_base: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(80),
+        };
+        let observer: Arc<dyn ConnectionObserver> =
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
+        let client =
+            PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
+                .unwrap();
+        // offline: the subscription waiter times out while the command is still queued
+        let err = client.subscribe("chat-1", None).unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::Timeout, "{err:?}");
+
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let seen_subscribes = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_server = Arc::clone(&seen_subscribes);
+        let server_host_id = host_id.clone();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let accepted =
+                        tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else {
+                        continue;
+                    };
+                    let stream = acceptor.accept(tcp).await.unwrap();
+                    let (mut reader, mut writer) = tokio::io::split(stream);
+                    let first = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(first, ControlFrame::Hello(_)));
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Welcome(protocol::Welcome {
+                            v: control::PROTOCOL_VERSION,
+                            host_id: server_host_id.clone(),
+                            host_name: "Unit Host".into(),
+                            host_version: "1".into(),
+                            device_id: "host-device".into(),
+                            paired: true,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    loop {
+                        if shutdown_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        match tokio::time::timeout(
+                            Duration::from_millis(100),
+                            protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(ControlFrame::Subscribe(Subscribe {
+                                topic, args, ..
+                            })))) => {
+                                assert_eq!(topic, "follow");
+                                let parsed: FollowSubscribeArgs =
+                                    crate::ipc::protocol::from_value(args).unwrap();
+                                seen_server.lock().unwrap().push(parsed.chat_id);
+                            }
+                            Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
+                                let _ = protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Pong(Pong { nonce }),
+                                )
+                                .await;
+                            }
+                            Ok(Ok(Some(_))) => {}
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                            Err(_) => {}
+                        }
+                    }
+                }
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.is_connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_connected(), "the client connected after going online");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            seen_subscribes.lock().unwrap().is_empty(),
+            "the timed-out subscribe sent no host subscription: {:?}",
+            *seen_subscribes.lock().unwrap()
         );
         let _ = shutdown_tx.send(());
         client.shutdown();

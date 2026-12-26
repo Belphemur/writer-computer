@@ -435,10 +435,11 @@ impl Host for ServeHost {
         cmd: &str,
         args: serde_json::Value,
         timeout: std::time::Duration,
+        cancel: &crate::features::scope::CancelToken,
     ) -> Result<serde_json::Value, String> {
         self.inner
             .ask_hub
-            .ask(device_id, cmd, args, timeout)
+            .ask_cancellable(device_id, cmd, args, timeout, &|| cancel.is_cancelled())
             .map_err(|e| e.to_host_error())
     }
 

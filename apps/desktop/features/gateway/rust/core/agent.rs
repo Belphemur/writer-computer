@@ -241,6 +241,7 @@ pub trait AgentPort: Send + Sync {
         _chat_id: &str,
         _host_device_id: &str,
         _owner_device_id: &str,
+        _cancel: &crate::features::scope::CancelToken,
     ) -> OwnershipRequestResult {
         OwnershipRequestResult::Offline
     }

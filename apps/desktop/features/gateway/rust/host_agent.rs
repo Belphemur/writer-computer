@@ -422,6 +422,7 @@ impl AgentPort for HostAgent {
         chat_id: &str,
         host_device_id: &str,
         owner_device_id: &str,
+        cancel: &crate::features::scope::CancelToken,
     ) -> super::core::agent::OwnershipRequestResult {
         use super::core::agent::OwnershipRequestResult;
         let args = serde_json::json!({
@@ -430,10 +431,13 @@ impl AgentPort for HostAgent {
             "requester": "host",
         });
         let timeout = std::time::Duration::from_secs(200);
-        match self
-            .host
-            .ask_device(owner_device_id, "ownership.request", args, timeout)
-        {
+        match self.host.ask_device(
+            owner_device_id,
+            "ownership.request",
+            args,
+            timeout,
+            cancel,
+        ) {
             Ok(value) => {
                 if value.get("accepted").and_then(serde_json::Value::as_bool) == Some(true) {
                     let markdown = value

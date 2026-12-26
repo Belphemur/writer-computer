@@ -485,6 +485,10 @@ fn split_block_lines(block: &str, budget: usize, bodies: &mut Vec<String>, curre
             rest = &rest[cut..];
             if !rest.is_empty() {
                 if let Some(m) = &fence {
+                    // the hard cut ends mid-line: a closing fence must start on its own line
+                    if !current.ends_with('\n') {
+                        current.push('\n');
+                    }
                     current.push_str(&marker_line(m));
                 }
                 bodies.push(std::mem::take(current));
@@ -677,6 +681,33 @@ mod tests {
         for i in 0..40 {
             assert_eq!(all.matches(&format!("line {i} of the code")).count(), 1);
         }
+    }
+
+    #[test]
+    fn a_huge_line_inside_a_fence_keeps_fences_balanced() {
+        let code = "a".repeat(3000);
+        let text = format!("```\n{code}\n```\n");
+        let parts = split_message(&text, 400);
+        assert!(parts.len() > 2, "test needs multiple parts");
+        let mut rebuilt = String::new();
+        for part in &parts {
+            let mut lines = part.lines().peekable();
+            if lines.peek().is_some_and(|l| {
+                l.starts_with('(') && l.ends_with(')') && l[1..l.len() - 1].contains('/')
+            }) {
+                lines.next();
+            }
+            let mut fences = 0usize;
+            for line in lines {
+                if line.trim() == "```" {
+                    fences += 1;
+                } else {
+                    rebuilt.push_str(line);
+                }
+            }
+            assert_eq!(fences % 2, 0, "unbalanced fence in part:\n{part}");
+        }
+        assert_eq!(rebuilt, code, "the code text reassembles");
     }
 
     #[test]
