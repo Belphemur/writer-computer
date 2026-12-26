@@ -3902,8 +3902,8 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
         "the persisted room stays until the leave succeeds"
     );
     assert!(
-        engine.wants_worker(200_000),
-        "the armed leave keeps the worker wanted"
+        !engine.wants_worker(200_000),
+        "logged out, pending pairing state stays armed without spinning the worker"
     );
     assert_eq!(
         engine.status(200_000).last_error,
@@ -3947,6 +3947,10 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
             200_000,
         )
         .unwrap();
+    assert!(
+        engine.lock().wants_worker(200_000),
+        "a login makes the armed pending leave want the worker"
+    );
     engine.lock().pump_local(200_000);
     rt.sync_pass(&engine, 200_000);
     assert_eq!(transport.left(), vec!["!orphan".to_string()]);
@@ -4026,7 +4030,10 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
     )
     .unwrap();
     assert_eq!(engine.state().pairing_room.as_deref(), Some("!orphan"));
-    assert!(engine.wants_worker(1_000));
+    assert!(
+        !engine.wants_worker(1_000),
+        "logged out with no session, the pending leave does not spin the worker"
+    );
     let engine = std::sync::Arc::new(Mutex::new(engine));
     let clock_val = std::sync::Arc::new(AtomicU64::new(1_000));
     let clock = std::sync::Arc::clone(&clock_val);
@@ -4063,8 +4070,8 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
     .unwrap();
     assert_eq!(saved["pairing_room"], "!orphan");
     assert!(
-        engine.lock().wants_worker(1_000),
-        "the pending leave retry keeps the worker wanted"
+        !engine.lock().wants_worker(1_000),
+        "the pending leave retry stays armed while logged out but does not want a worker"
     );
     rt.shutdown();
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
@@ -4490,6 +4497,98 @@ fn handoff_clears_per_chat_cards_secrets_and_pending_turns() {
         sent_in(&h, &room)
     );
     assert_eq!(h.agent.permissions().len(), 1);
+}
+
+#[test]
+fn late_notifications_after_forget_chat_are_dropped() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.tick(T + 1);
+    let before = sent_in(&h, &room).len();
+    h.engine.forget_chat(&chat_id);
+    h.engine.on_agent_notification(&chat_id, rf_text("late"), T + 2);
+    h.engine.on_agent_notification(&chat_id, rf_finished(true), T + 3);
+    h.tick(T + 4 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(
+        sent_in(&h, &room).len(),
+        before,
+        "a late turn after forget_chat must not post to the old room: {:?}",
+        sent_in(&h, &room)
+    );
+}
+
+#[test]
+fn late_secret_request_after_forget_chat_is_dropped() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.tick(T + 1);
+    let before = sent_in(&h, &room).len();
+    h.engine.forget_chat(&chat_id);
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::SecretRequest {
+            request_id: "late-secret".into(),
+            names: vec!["GITHUB_TOKEN".into()],
+        },
+        T + 2,
+    );
+    h.tick(T + 3);
+    assert_eq!(sent_in(&h, &room).len(), before);
+    assert!(h.engine.pending_secret_names().is_empty());
+}
+
+#[test]
+fn queued_notifications_drained_after_forget_chat_are_dropped() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.tick(T + 1);
+    let before = sent_in(&h, &room).len();
+    h.engine.forget_chat(&chat_id);
+    // the agent sink queues notifications; the worker drains them on its next pass
+    h.agent.notify(&chat_id, rf_text("queued late"));
+    h.agent.notify(&chat_id, rf_finished(false));
+    h.drain(T + 2);
+    h.tick(T + 3 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(
+        sent_in(&h, &room).len(),
+        before,
+        "queued late notifications must be dropped when drained: {:?}",
+        sent_in(&h, &room)
+    );
+}
+
+#[test]
+fn notifications_after_handoff_are_dropped_while_the_chat_stays_open() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.tick(T + 1);
+    let before = sent_in(&h, &room).len();
+    let text = chat_store::load(&h.root, &chat_id).unwrap().1;
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected,
+        "desktop-device",
+        chat_store::HandoffComment {
+            from: "host-device-1".into(),
+            from_name: Some("host".into()),
+            to: "desktop-device".into(),
+            epoch: 1,
+            at: 0,
+            source: chat_store::HandoffSource::Agent,
+            reason: None,
+            summary: "taken".into(),
+        },
+        (T + 2) as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    h.engine.on_agent_notification(&chat_id, rf_text("late"), T + 2);
+    h.engine.on_agent_notification(&chat_id, rf_finished(false), T + 3);
+    h.tick(T + 4 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(sent_in(&h, &room).len(), before);
 }
 
 #[test]

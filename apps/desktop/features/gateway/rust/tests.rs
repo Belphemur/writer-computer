@@ -3918,10 +3918,11 @@ fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
     assert!(res.message.contains("in progress"), "{}", res.message);
 }
 
-/// M3: a request notified while the worker is stopped restarts a worker and is answered (Deny
-/// when there is no room for a card); a queued notification keeps the worker wanted.
+/// M3: a notification queued while the worker is stopped restarts a worker and is handled; an
+/// unopened chat's content notifications are dropped by the guard while the internal ownership
+/// answer still applies.
 #[test]
-fn a_notification_restarts_a_stopped_gateway_worker_and_is_answered() {
+fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
     use super::core::agent::AgentNotification;
     use super::core::config::GatewayConfig;
     use super::core::engine::Engine;
@@ -4007,30 +4008,28 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_answered() {
         assert!(Instant::now() < deadline, "the worker never stopped");
         std::thread::sleep(Duration::from_millis(10));
     }
-    // a permission request raised after the worker stopped: the notification restarts it and
-    // the request is denied (no active room for a card)
+    // the internal ownership answer raised after the worker stopped: the notification restarts
+    // it and its delivery runs
     rt.on_notification(
         "chat-1".into(),
-        AgentNotification::PermissionRequest {
-            request_id: "late".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": "a.md"}),
-            description: None,
-            shell: false,
+        AgentNotification::OwnershipAnswered {
+            room_id: "!room".into(),
+            owner_device_id: "desk-9".into(),
+            result: super::core::agent::OwnershipRequestResult::Offline,
         },
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if agent
-            .permissions()
+        if transport
+            .sent()
             .iter()
-            .any(|(_, id, d)| id == "late" && *d == PermissionDecision::Deny)
+            .any(|(room, body)| room == "!room" && body.contains("offline"))
         {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the late request was not answered"
+            "the late notification was not handled"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -4297,4 +4296,65 @@ fn stopping_the_scope_interrupts_a_blocked_ownership_ask() {
         crate::features::scope::describe(&left)
     );
     assert!(cancelled.load(Ordering::SeqCst));
+}
+
+/// Finding 3: a logged-out host with a persisted pairing room keeps it armed but starts no
+/// worker at open_workspace (no 5 Hz loop while logged out).
+#[test]
+fn a_logged_out_persisted_pairing_room_does_not_start_a_gateway_worker() {
+    use super::core::test_support::bare_host_with;
+    use crate::config::ConfigValue;
+    use std::sync::atomic::Ordering;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+    std::fs::write(
+        data.path().join("gateway/state.json"),
+        serde_json::json!({
+            "chats": {},
+            "users": {},
+            "rooms": {},
+            "pairing_room": "!orphan"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host = bare_host_with(
+        data.path(),
+        &root,
+        &[
+            ("features.gateway.enabled", ConfigValue::Bool(true)),
+            (
+                "gateway.homeserver",
+                ConfigValue::String("https://m.example".into()),
+            ),
+            (
+                "gateway.bot-user",
+                ConfigValue::String("@bot:m.example".into()),
+            ),
+        ],
+    );
+    let rt = super::runtime(&host).expect("the gateway runtime started");
+    assert!(
+        rt.inner.lock().engine.is_some(),
+        "the gateway engine was built for the open workspace"
+    );
+    assert_eq!(
+        rt.worker_starts.load(Ordering::SeqCst),
+        0,
+        "logged out with a persisted pairing room must not start the worker"
+    );
+    assert!(!rt.inner.lock().worker_running);
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
 }

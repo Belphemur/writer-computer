@@ -803,10 +803,15 @@ impl Engine {
     /// mode is not Idle, or pending cards/turns/pairing state? Unconfigured or logged-out with
     /// nothing pending is `false` (no worker, no timers).
     pub fn wants_worker(&mut self, now: u64) -> bool {
+        // without a session nothing can sync: persisted pending state (pairing leave, notices,
+        // turns) stays armed for a later login but never spins the worker or reads pairing.json
+        if !self.transport.status().logged_in {
+            return !self.outbox.is_empty();
+        }
         let desired = self.desired_mode(now);
         self.apply_mode(desired);
-        let logged = self.transport.status().logged_in;
-        (logged && (self.mode != ConnectionMode::Idle || desired != ConnectionMode::Idle))
+        self.mode != ConnectionMode::Idle
+            || desired != ConnectionMode::Idle
             || self.has_live_state()
             || !self.outbox.is_empty()
     }
@@ -3698,6 +3703,14 @@ impl Engine {
         notification: AgentNotification,
         now: u64,
     ) {
+        // late notifications from a closed or no-longer-host-owned chat (handoff, /archive or
+        // close_host_chat) must not recreate pending turns or post to the old room; the internal
+        // ownership answer is the one off-pump reply that still applies
+        if !matches!(notification, AgentNotification::OwnershipAnswered { .. })
+            && (!self.opened.contains_key(chat_id) || !self.chat_owned_by_host(chat_id))
+        {
+            return;
+        }
         match notification {
             AgentNotification::Text { text } => {
                 if !text.is_empty() {
