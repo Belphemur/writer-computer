@@ -12,6 +12,9 @@
 # After a release build that made a .deb, the pacman package is rebuilt too when makepkg is
 # installed (scripts/release.mjs pacman, the one recipe in packaging/arch/PKGBUILD.in).
 #
+# Dependencies are synced with `pnpm install --frozen-lockfile` before the build; it is a no-op
+# when node_modules is current.
+#
 # Artifacts land under apps/desktop/src-tauri/target/{debug,release}/bundle/; the bare binary is
 # apps/desktop/src-tauri/target/{debug,release}/writer-desktop.
 set -euo pipefail
@@ -24,7 +27,7 @@ BUNDLES=""
 UPDATER=0
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -46,6 +49,14 @@ done
 # The Rust toolchain lives in ~/.cargo/bin and the workspace CLIs in node_modules/.bin; neither is
 # guaranteed to be on a non-login shell's PATH.
 export PATH="$HOME/.cargo/bin:$ROOT_DIR/node_modules/.bin:$PATH"
+
+# A pull can add a dependency (echarts, for one), and stale node_modules would fail the frontend
+# build. Sync from the lockfile first: pnpm changes nothing when node_modules is already current.
+if command -v pnpm >/dev/null; then
+  echo "==> pnpm install --frozen-lockfile"
+  (cd "$ROOT_DIR" && pnpm install --frozen-lockfile)
+  echo
+fi
 
 command -v vp >/dev/null || {
   echo "error: vp not found — run 'pnpm install' at the repo root first" >&2

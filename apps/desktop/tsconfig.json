@@ -26,6 +26,5 @@
       "@tests/*": ["./tests/*"]
     }
   },
-  "include": ["src", "shared", "features/*/web"],
-  "references": [{ "path": "./tsconfig.node.json" }]
+  "include": ["src", "shared", "features/*/web"]
 }

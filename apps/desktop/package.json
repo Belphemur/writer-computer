@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
-    "build": "vp exec tsc && vp build",
+    "build": "vp exec tsc --noEmit && vp exec tsc -p tsconfig.node.json --noEmit && vp build",
     "preview": "vp preview",
     "tauri": "tauri"
   },
