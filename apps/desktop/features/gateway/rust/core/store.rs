@@ -208,6 +208,13 @@ pub struct ChatBinding {
     /// that user leaves the allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
+    /// A message of this chat was taken and its turn has not ended: after a restart the turn is
+    /// gone and the room is told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+    /// `(room, event id)` of the cards that still look live: closed after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_cards: Vec<(String, String)>,
 }
 
 /// `chat_id -> binds`, `user_id -> control room`, and the reverse `room_id -> chat_id` for chat

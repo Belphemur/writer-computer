@@ -55,6 +55,8 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// scope's 5 s stop join ([`crate::close::STEP_LIMIT`]), so a stalled homeserver never keeps
 /// the worker thread alive past the join.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long the sync behind a join may take inside [`REQUEST_TIMEOUT`].
+const JOIN_SYNC_MAX: Duration = Duration::from_millis(1500);
 /// How long the homeserver part of one login attempt may take (password or token) in
 /// production: a stalled homeserver never holds the login lock for later attempts. The local
 /// store build runs before this bound (its sqlite PBKDF2 cannot be cancelled).
@@ -64,10 +66,23 @@ const LOGIN_TIMEOUT: Duration = LOGIN_TIMEOUT_BOUND;
 #[cfg(test)]
 const LOGIN_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// The SDK client's request limits: one bounded timeout and a single retry (never the SDK
-/// default's unlimited retries, and never `max_retry_time`, which only caps a single delay).
+/// The SDK client's request limits: one bounded timeout and one attempt (`retry_limit(1)` means no
+/// retry). The core's outbox is the one place that tries again.
 fn request_config() -> RequestConfig {
     RequestConfig::new().timeout(REQUEST_TIMEOUT).retry_limit(1)
+}
+
+/// The event content of one message: `body` as the plain text, and its Markdown rendered with
+/// every raw `<` outside code escaped (`render::escape_raw_html`). Sends and edits both use it.
+pub(crate) fn message_content(
+    body: &str,
+) -> matrix_sdk::ruma::events::room::message::RoomMessageEventContent {
+    use matrix_sdk::ruma::events::room::message::{FormattedBody, RoomMessageEventContent};
+    let safe = crate::features::gateway::core::render::escape_raw_html(body);
+    match FormattedBody::markdown(safe) {
+        Some(html) => RoomMessageEventContent::text_html(body, html.body),
+        None => RoomMessageEventContent::text_plain(body),
+    }
 }
 
 /// Run one request future on `rt` with a hard wall-clock bound; a timeout is a class-only
@@ -453,10 +468,13 @@ impl std::fmt::Debug for MatrixTransport {
     }
 }
 
-/// The membership join rule: only an explicit `join` member state counts as joined; absent
-/// or any other state (invite, leave, ban, knock) is not.
-fn member_is_joined(membership: Option<&MembershipState>) -> bool {
-    matches!(membership, Some(MembershipState::Join))
+/// Can this member use the room: joined, or invited and not in it yet (the room's link still works
+/// for them). Absent or any other state (leave, ban, knock) cannot.
+fn member_can_use(membership: Option<&MembershipState>) -> bool {
+    matches!(
+        membership,
+        Some(MembershipState::Join | MembershipState::Invite)
+    )
 }
 
 fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
@@ -775,6 +793,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                             device_verified,
                             encrypted: true,
                             body,
+                            sent_at: Some(u64::from(original.origin_server_ts.get())),
                         }));
                 }
             },
@@ -1127,21 +1146,63 @@ async fn scan_invites(
             .invite_ok
             .lock()
             .insert(event.room_id.clone(), event.encrypted);
-        // every sync re-notifies a still-pending invite: the engine's own guards (pairing room
-        // live, allowlist, join cap) decide, and a declined invite is left/forgotten so it leaves
-        // the next sync's invited rooms.
+        // a sync carries an invite once, when it changes: the engine keeps the one it is joining
+        // and decides on every other (pairing room live, allowlist, join cap).
         inner.events.lock().push_back(TransportEvent::Invite(event));
     }
 }
 
+/// Events per room one sync returns: enough for what was written while the host was down. Older
+/// ones are reported as a gap.
+const TIMELINE_LIMIT: u32 = 100;
+
 fn sync_settings() -> SyncSettings {
+    let mut filter = matrix_sdk::ruma::api::client::filter::FilterDefinition::default();
+    filter.room.timeline.limit = Some(TIMELINE_LIMIT.into());
     SyncSettings::new()
+        .filter(filter.into())
         .timeout(SYNC_TIMEOUT)
         .token(SyncToken::ReusePrevious)
 }
 
+/// Does this timeline hold `user`'s own join?
+fn joins(events: &[matrix_sdk::deserialized_responses::TimelineEvent], user: &str) -> bool {
+    events.iter().any(|event| {
+        let raw = event.raw();
+        let field = |name: &str| raw.get_field::<String>(name).ok().flatten();
+        let membership = || {
+            let content = raw
+                .get_field::<serde_json::Value>("content")
+                .ok()
+                .flatten()?;
+            Some(content.get("membership")?.as_str()? == "join")
+        };
+        field("type").as_deref() == Some("m.room.member")
+            && field("state_key").as_deref() == Some(user)
+            && membership() == Some(true)
+    })
+}
+
+/// Tell the core when a sync left out a room's older events. A homeserver also marks a room the
+/// bot has just joined or made as limited: nothing was missed there.
+fn queue_gap(inner: &Inner, room_id: &str, bot: &str, timeline: &matrix_sdk::sync::Timeline) {
+    if timeline.limited && !joins(&timeline.events, bot) {
+        inner.events.lock().push_back(TransportEvent::Gap {
+            room_id: room_id.to_string(),
+        });
+    }
+}
+
 async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
     let client = ensure_client(inner).await?;
+    // the first sync of a session has nothing to continue from: every long room is cut there
+    let continued = matches!(
+        client
+            .state_store()
+            .get_kv_data(matrix_sdk::store::StateStoreDataKey::SyncToken)
+            .await,
+        Ok(Some(_))
+    );
     let response = client.sync_once(sync_settings()).await.map_err(|e| {
         let mapped = map_sdk(&e);
         record_error(inner, &mapped);
@@ -1149,6 +1210,10 @@ async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
     })?;
     clear_error(inner);
     scan_invites(inner, &client, &response).await;
+    let bot = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    for (room_id, joined) in response.rooms.joined.iter().filter(|_| continued) {
+        queue_gap(inner, room_id.as_str(), &bot, &joined.timeline);
+    }
     drive_verification(inner, &client).await;
     drain_handlers(inner, HANDLER_DRAIN_MAX).await;
     flush_replay(inner);
@@ -1189,6 +1254,7 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
                     TransportEvent::Message(m) => Some(m.room_id.as_str()),
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
                     TransportEvent::Membership(m) => Some(m.room_id.as_str()),
+                    TransportEvent::Gap { room_id } => Some(room_id.as_str()),
                     TransportEvent::Invite(_) | TransportEvent::Ignored => None,
                 };
                 room.is_some() && pairing_room.as_deref() == room
@@ -1703,7 +1769,7 @@ impl GatewayTransport for MatrixTransport {
                 record_error(&inner, &mapped);
                 mapped
             })?;
-            Ok(member_is_joined(member.as_ref().map(|m| m.membership())))
+            Ok(member_can_use(member.as_ref().map(|m| m.membership())))
         })
     }
 
@@ -1711,7 +1777,13 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         self.bounded(async move {
-            let allowed = inner.invite_ok.lock().remove(&room_id).unwrap_or(false);
+            // kept until the join is through: a join that timed out is tried again
+            let allowed = inner
+                .invite_ok
+                .lock()
+                .get(&room_id)
+                .copied()
+                .unwrap_or(false);
             if !allowed {
                 return Err(err(
                     TransportErrorKind::Refused,
@@ -1743,7 +1815,10 @@ impl GatewayTransport for MatrixTransport {
             if *inner.mode.lock() == ConnectionMode::PairingOnly {
                 *inner.pairing_room.lock() = Some(room_id.clone());
             }
-            let _ = do_sync(&inner).await;
+            // the join is through: a slow sync behind it only means that the first messages come
+            // with the next pass
+            let _ = tokio::time::timeout(JOIN_SYNC_MAX, do_sync(&inner)).await;
+            inner.invite_ok.lock().remove(&room_id);
             // newest events after the join: collect this room's decrypted messages, keep the
             // last 10, and push every other queued event back for the next sync drain
             let events: Vec<TransportEvent> = inner.events.lock().drain(..).collect();
@@ -1814,18 +1889,21 @@ impl GatewayTransport for MatrixTransport {
         }
     }
 
-    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
+    fn send_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<EventId, TransportError> {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
-        let body = body.to_string();
+        let content = message_content(body);
+        let txn_id: matrix_sdk::ruma::OwnedTransactionId = txn_id.into();
         self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let sent = room
-                .send(
-                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(
-                        body,
-                    ),
-                )
+                .send(content)
+                .with_transaction_id(txn_id)
                 .await
                 .map_err(|e| {
                     let mapped = map_sdk(&e);
@@ -1845,7 +1923,7 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         let event_id = event_id.to_string();
-        let body = body.to_string();
+        let content = message_content(body);
         self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let eid: OwnedEventId = event_id
@@ -1854,12 +1932,14 @@ impl GatewayTransport for MatrixTransport {
             let content = room
                 .make_edit_event(
                     &eid,
-                    matrix_sdk::room::edit::EditedContent::RoomMessage(
-                        matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(body).into(),
-                    ),
+                    matrix_sdk::room::edit::EditedContent::RoomMessage(content.into()),
                 )
                 .await
-                .map_err(|_| err(TransportErrorKind::Refused, "edit refused"))?;
+                .map_err(|e| match e {
+                    // the original event could not be fetched: the edit itself was not refused
+                    matrix_sdk::room::edit::EditError::Fetch(e) => map_sdk(&e),
+                    _ => err(TransportErrorKind::Refused, "edit refused"),
+                })?;
             room.send(content).await.map_err(|e| {
                 let mapped = map_sdk(&e);
                 record_error(&inner, &mapped);
@@ -1984,13 +2064,13 @@ mod tests {
     }
 
     #[test]
-    fn member_is_joined_only_for_an_explicit_join() {
-        assert!(member_is_joined(Some(&MembershipState::Join)));
-        assert!(!member_is_joined(Some(&MembershipState::Invite)));
-        assert!(!member_is_joined(Some(&MembershipState::Leave)));
-        assert!(!member_is_joined(Some(&MembershipState::Ban)));
-        assert!(!member_is_joined(Some(&MembershipState::Knock)));
-        assert!(!member_is_joined(None));
+    fn a_member_can_use_a_room_once_joined_or_invited() {
+        assert!(member_can_use(Some(&MembershipState::Join)));
+        assert!(member_can_use(Some(&MembershipState::Invite)));
+        assert!(!member_can_use(Some(&MembershipState::Leave)));
+        assert!(!member_can_use(Some(&MembershipState::Ban)));
+        assert!(!member_can_use(Some(&MembershipState::Knock)));
+        assert!(!member_can_use(None));
     }
 
     #[test]
@@ -2036,7 +2116,45 @@ mod tests {
             device_verified: false,
             encrypted: true,
             body: "x".into(),
+            sent_at: None,
         })
+    }
+
+    #[test]
+    fn a_limited_timeline_is_reported_once_and_never_for_a_room_just_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let event = |value: serde_json::Value| {
+            matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
+                matrix_sdk::ruma::serde::Raw::from_json(
+                    serde_json::value::to_raw_value(&value).unwrap(),
+                ),
+            )
+        };
+        let member = |user: &str| {
+            event(serde_json::json!({
+                "type": "m.room.member", "state_key": user, "sender": user, "event_id": "$m",
+                "origin_server_ts": 1, "content": {"membership": "join"}
+            }))
+        };
+        let timeline = |limited: bool, events: Vec<_>| matrix_sdk::sync::Timeline {
+            limited,
+            prev_batch: None,
+            events,
+        };
+        let bot = "@bot:m.example";
+        queue_gap(&t.inner, "!whole", bot, &timeline(false, vec![]));
+        queue_gap(&t.inner, "!new", bot, &timeline(true, vec![member(bot)]));
+        queue_gap(
+            &t.inner,
+            "!cut",
+            bot,
+            &timeline(true, vec![member("@alice:m.example")]),
+        );
+        *t.inner.mode.lock() = ConnectionMode::Full;
+        let out = drain_filtered(&t.inner);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], TransportEvent::Gap { room_id } if room_id == "!cut"));
     }
 
     fn sample_invite() -> TransportEvent {

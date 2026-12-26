@@ -4,7 +4,9 @@
 //! permissions, the Changes store and processes; the gateway only drives it. Nothing here
 //! names Tauri and no process starts until the first message of a chat.
 
-use super::core::agent::{notification_from_event, AgentOpen, AgentPort, AgentSink};
+use super::core::agent::{
+    notification_from_event, AgentOpen, AgentPort, AgentSink, TurnState, NOT_ACCEPTED,
+};
 use crate::agent::backend::AgentModel;
 use crate::agent::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
@@ -466,6 +468,20 @@ impl AgentPort for HostAgent {
         self.opens.lock().contains_key(chat_id)
     }
 
+    fn turn_state(&self, chat_id: &str) -> TurnState {
+        let sessions = self.sessions.lock().clone();
+        TurnState {
+            running: sessions
+                .and_then(|s| s.by_chat(chat_id))
+                .is_some_and(|s| s.is_working()),
+            waiting: self
+                .accepted
+                .lock()
+                .values()
+                .any(|send| send.chat_id == chat_id),
+        }
+    }
+
     fn request_ownership(
         &self,
         chat_id: &str,
@@ -557,7 +573,7 @@ impl AgentPort for HostAgent {
                 Ok(handoff) => {
                     if handoff.dropped.iter().any(|d| d == &message_id) {
                         self.accepted.lock().remove(&message_id);
-                        return Err("the agent did not accept the message".into());
+                        return Err(NOT_ACCEPTED.into());
                     }
                     return Ok(());
                 }
@@ -593,7 +609,7 @@ impl AgentPort for HostAgent {
             .map_err(|e| e.0)?;
         if handoff.dropped.iter().any(|d| d == &message_id) {
             // the backend dropped the message: leave it unsent in the note and tell the chat
-            return Err("the agent did not accept the message".into());
+            return Err(NOT_ACCEPTED.into());
         }
         if let Some(writer) = &writer {
             writer.mark_delivered(chat_id, &message_id);
@@ -622,7 +638,11 @@ impl AgentPort for HostAgent {
     fn cancel(&self, chat_id: &str) -> Result<(), String> {
         let sessions = self.sessions()?;
         let label = self.label(chat_id);
-        sessions.cancel(&label, chat_id).map_err(|e| e.0)?;
+        let handoff = sessions.cancel(&label, chat_id).map_err(|e| e.0)?;
+        // a stopped message is not waiting any more
+        self.accepted
+            .lock()
+            .retain(|id, _| !handoff.dropped.contains(id));
         Ok(())
     }
 
@@ -712,9 +732,6 @@ impl AgentPort for HostAgent {
                     DiffRowKind::Context => " ",
                 };
                 lines.push(format!("{prefix}{}", row.text));
-                if lines.len() >= 24 {
-                    return Some(lines);
-                }
             }
         }
         Some(lines)

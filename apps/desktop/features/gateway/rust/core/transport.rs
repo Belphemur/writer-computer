@@ -19,6 +19,8 @@ pub struct MessageEvent {
     pub device_verified: bool,
     pub encrypted: bool,
     pub body: String,
+    /// When the sender's homeserver took the message (Unix ms); `None` counts as now.
+    pub sent_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,10 @@ pub enum TransportEvent {
     Reaction(ReactionEvent),
     Membership(MembershipEvent),
     Invite(InviteEvent),
+    /// The sync returned only the newest events of this room: older ones were not seen.
+    Gap {
+        room_id: RoomId,
+    },
     /// An event the adapter deliberately dropped (an edit, a non-text message, a reaction from
     /// an unlisted user...): counted by the engine as ignored, never acted on (M10/G16/M15).
     Ignored,
@@ -192,9 +198,9 @@ pub trait GatewayTransport: Send + Sync {
     /// Create an encrypted room with `m.room.encryption` before inviting `invite`.
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<RoomId, TransportError>;
 
-    /// Is `user_id` a joined member of `room_id` (from the room's `m.room.member` state)?
-    /// Fail-closed: an unknown room, an unreadable member or an error answers `Err`, which the
-    /// engine treats as not joined (never reuse a room the user is not in).
+    /// Can `user_id` use `room_id` as it is: joined, or invited and free to accept (from the
+    /// room's `m.room.member` state)? Fail-closed: an unknown room, an unreadable member or an
+    /// error answers `Err`, which the engine treats as no (never reuse a room the user is not in).
     fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError>;
 
     /// Join an invited encrypted room and return its newest messages after the join (at most 10).
@@ -207,8 +213,15 @@ pub trait GatewayTransport: Send + Sync {
     /// invite bookkeeping so a later invite can pair.
     fn decline_invite(&self, room_id: &str) -> Result<(), TransportError>;
 
-    /// Send a message into an encrypted-room-gated room; returns the event id.
-    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError>;
+    /// Send a message into an encrypted-room-gated room; returns the event id. `txn_id` is the
+    /// same for every attempt of one message, so a homeserver that took an attempt whose answer
+    /// was lost does not post it twice.
+    fn send_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<EventId, TransportError>;
 
     /// Edit a message the bot sent (approval/question cards).
     fn edit_message(&self, room_id: &str, event_id: &str, body: &str)

@@ -1,0 +1,219 @@
+//! The engine's one queue of I/O actions, with the one retry rule for everything that goes to a
+//! room: messages, card edits, joins and leaves. A room whose action failed is held for a
+//! backoff, so its later actions keep their order behind the failed one while other rooms and the
+//! agent go on. Nothing for a room is attempted while the homeserver is known to be away
+//! ([`Outbox::set_paused`]), so an outage never uses up the attempts.
+
+use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook};
+use std::collections::{HashMap, VecDeque};
+
+/// Attempts of one round of a message, made without a pause between them.
+const SEND_BURST: u32 = 3;
+/// Rounds of a message, an edit or a leave before it is given up.
+pub(crate) const RETRY_ROUNDS_MAX: u32 = 8;
+/// Rounds of a join: the invite is declined after them.
+pub(crate) const JOIN_ROUNDS_MAX: u32 = 5;
+const BACKOFF_MS: u64 = 400;
+const BACKOFF_CAP_MS: u64 = 30_000;
+
+fn backoff_ms(round: u32) -> u64 {
+    let shift = round.saturating_sub(1).min(6);
+    BACKOFF_MS.saturating_mul(1u64 << shift).min(BACKOFF_CAP_MS)
+}
+
+/// What a failed room action does next.
+pub(crate) enum Retry {
+    /// It stays queued at the head of its room.
+    Queued,
+    /// Its attempts are used up: the caller settles it.
+    GaveUp(EngineAction),
+}
+
+#[derive(Default)]
+pub(crate) struct Outbox {
+    queue: VecDeque<EngineAction>,
+    /// `room -> when its next attempt may run`.
+    holds: HashMap<String, u64>,
+    paused: bool,
+}
+
+/// The room, attempts made, attempts per round and rounds of a retried action.
+fn retry_of(action: &mut EngineAction) -> Option<(&str, &mut u32, u32, u32)> {
+    match action {
+        EngineAction::Deliver {
+            room,
+            attempts,
+            hook,
+            ..
+        } => {
+            // the failure line is the last word on a message: tried once, never followed by
+            // another line
+            let rounds = if matches!(hook, DeliverHook::GivenUp) {
+                1
+            } else {
+                RETRY_ROUNDS_MAX
+            };
+            Some((room, attempts, SEND_BURST, rounds))
+        }
+        EngineAction::EditCard { room, attempts, .. }
+        | EngineAction::LeaveRoom { room, attempts, .. } => {
+            Some((room, attempts, 1, RETRY_ROUNDS_MAX))
+        }
+        EngineAction::JoinRoom { room, attempts, .. } => Some((room, attempts, 1, JOIN_ROUNDS_MAX)),
+        _ => None,
+    }
+}
+
+fn room_of(action: &EngineAction) -> Option<&str> {
+    match action {
+        EngineAction::Deliver { room, .. }
+        | EngineAction::EditCard { room, .. }
+        | EngineAction::LeaveRoom { room, .. }
+        | EngineAction::JoinRoom { room, .. } => Some(room),
+        _ => None,
+    }
+}
+
+impl Outbox {
+    pub fn push(&mut self, action: EngineAction) {
+        self.queue.push_back(action);
+    }
+
+    /// Put an action back in front (the next part of a message just sent).
+    pub fn push_front(&mut self, action: EngineAction) {
+        self.queue.push_front(action);
+    }
+
+    /// Hold every room action: logged out, or the last sync failed.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    fn ready(&self, action: &EngineAction) -> bool {
+        room_of(action).is_none_or(|room| !self.paused && !self.holds.contains_key(room))
+    }
+
+    pub fn has_ready(&self) -> bool {
+        self.queue.iter().any(|a| self.ready(a))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// The next action that may run now, in order inside each room.
+    pub fn pop(&mut self) -> Option<EngineAction> {
+        let at = self.queue.iter().position(|a| self.ready(a))?;
+        self.queue.remove(at)
+    }
+
+    /// The one retry rule: count the failed attempt and put the action back, holding its room
+    /// for the backoff once a round is used up.
+    pub fn retry(&mut self, mut action: EngineAction, now: u64) -> Retry {
+        let Some((room, attempts, burst, rounds)) = retry_of(&mut action) else {
+            return Retry::GaveUp(action);
+        };
+        *attempts += 1;
+        if *attempts >= burst * rounds {
+            return Retry::GaveUp(action);
+        }
+        if (*attempts).is_multiple_of(burst) {
+            let at = now.saturating_add(backoff_ms(*attempts / burst));
+            self.holds.insert(room.to_string(), at);
+        }
+        self.queue.push_front(action);
+        Retry::Queued
+    }
+
+    /// Let the rooms whose backoff has passed go on.
+    pub fn release(&mut self, now: u64) {
+        self.holds.retain(|_, at| now < *at);
+    }
+
+    /// Is this room's backoff over (or was it never held)?
+    pub fn due(&self, room: &str, now: u64) -> bool {
+        self.holds.get(room).is_none_or(|at| now >= *at)
+    }
+
+    /// Remove the queued actions `drop` picks. A room with nothing left is no longer held.
+    fn take(&mut self, pick: impl Fn(&EngineAction) -> bool) -> Vec<EngineAction> {
+        let (taken, kept): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|a| pick(a));
+        self.queue = kept.into();
+        for room in taken.iter().filter_map(room_of) {
+            if !self.queue.iter().any(|a| room_of(a) == Some(room)) {
+                self.holds.remove(room);
+            }
+        }
+        taken
+    }
+
+    /// Withdraw the queued archive/delete notice of a chat, whatever its stage; `false` when
+    /// nothing of it was still queued.
+    pub fn withdraw_notice(&mut self, chat_id: &str) -> bool {
+        !self
+            .take(|a| match a {
+                EngineAction::Deliver {
+                    hook: DeliverHook::Notice { chat_id: c, .. },
+                    ..
+                } => c == chat_id,
+                EngineAction::LeaveRoom {
+                    hook: LeaveHook::Notice { chat_id: c },
+                    ..
+                } => c == chat_id,
+                _ => false,
+            })
+            .is_empty()
+    }
+
+    /// Withdraw the messages still queued for a room (its user may no longer read them).
+    pub fn withdraw_messages(&mut self, room_id: &str) {
+        self.take(|a| matches!(a, EngineAction::Deliver { room, .. } if room == room_id));
+    }
+
+    /// Withdraw the queued join of a pairing room that is no longer wanted.
+    pub fn withdraw_pairing_join(&mut self, room_id: &str) {
+        self.take(|a| {
+            matches!(a, EngineAction::JoinRoom { room, hook: JoinHook::Pairing { .. }, .. } if room == room_id)
+        });
+    }
+
+    /// Withdraw the undelivered cards `pick` chooses, by request and deadline.
+    pub fn take_cards(&mut self, pick: impl Fn(&str, u64) -> bool) -> Vec<DeliverHook> {
+        self.take(|a| match a {
+            EngineAction::Deliver {
+                hook:
+                    DeliverHook::ApprovalCard {
+                        chat_id,
+                        expires_at,
+                        ..
+                    }
+                    | DeliverHook::QuestionCard {
+                        chat_id,
+                        expires_at,
+                        ..
+                    },
+                ..
+            } => pick(chat_id, *expires_at),
+            _ => false,
+        })
+        .into_iter()
+        .filter_map(|a| match a {
+            EngineAction::Deliver { hook, .. } => Some(hook),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The deadlines of the cards still waiting to be delivered.
+    pub fn card_deadlines(&self) -> impl Iterator<Item = u64> + '_ {
+        self.queue.iter().filter_map(|a| match a {
+            EngineAction::Deliver {
+                hook:
+                    DeliverHook::ApprovalCard { expires_at, .. }
+                    | DeliverHook::QuestionCard { expires_at, .. },
+                ..
+            } => Some(*expires_at),
+            _ => None,
+        })
+    }
+}

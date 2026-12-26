@@ -1,7 +1,9 @@
 //! Reusable fakes for the gateway core tests and the feature's end-to-end scenario suite: no
 //! network, no disk outside temp dirs.
 
-use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult};
+use super::agent::{
+    AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult, TurnState,
+};
 use super::config::{GatewayConfig, SettingsWriter};
 use super::engine::Engine;
 use super::transport::{
@@ -35,7 +37,14 @@ struct FakeTransportState {
     next_room: u64,
     next_event: u64,
     fail_sends: usize,
+    refuse_sends: bool,
+    fail_creates: usize,
     send_attempts: usize,
+    /// The transaction id of every send attempt, failed ones too.
+    send_txns: Vec<String>,
+    lose_next_answer: bool,
+    /// `transaction id -> event id` of the sends that were taken.
+    taken: HashMap<String, String>,
     tags: Vec<(String, String, bool)>,
     pending_sas: Option<SasInfo>,
     verification_accepted: u32,
@@ -142,6 +151,25 @@ impl FakeTransport {
 
     pub fn fail_next_sends(&self, n: usize) {
         self.inner.lock().fail_sends = n;
+    }
+
+    /// Every send answers `Refused` (the bot is not in the room any more).
+    pub fn refuse_sends(&self, refuse: bool) {
+        self.inner.lock().refuse_sends = refuse;
+    }
+
+    pub fn fail_next_creates(&self, n: usize) {
+        self.inner.lock().fail_creates = n;
+    }
+
+    /// The next send is taken by the homeserver, but its answer is lost: the caller sees a
+    /// network error.
+    pub fn lose_next_send_answer(&self) {
+        self.inner.lock().lose_next_answer = true;
+    }
+
+    pub fn send_txns(&self) -> Vec<String> {
+        self.inner.lock().send_txns.clone()
     }
 
     pub fn set_login_fail(&self, fail: bool) {
@@ -364,6 +392,13 @@ impl GatewayTransport for FakeTransport {
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<String, TransportError> {
         self.park_op(BlockedOp::CreateRoom);
         let mut g = self.inner.lock();
+        if g.fail_creates > 0 {
+            g.fail_creates -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "create failed",
+            ));
+        }
         g.next_room += 1;
         let room = format!("!r{}", g.next_room);
         g.created.push((name.to_string(), invite.to_string()));
@@ -426,10 +461,27 @@ impl GatewayTransport for FakeTransport {
         Ok(())
     }
 
-    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
+    fn send_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<EventId, TransportError> {
         self.park_op(BlockedOp::SendMessage);
         let mut g = self.inner.lock();
         g.send_attempts += 1;
+        // a homeserver answers a transaction it already took with the same event
+        let taken = g.taken.get(txn_id).cloned();
+        g.send_txns.push(txn_id.to_string());
+        if let Some(id) = taken {
+            return Ok(id);
+        }
+        if g.refuse_sends {
+            return Err(TransportError::new(
+                TransportErrorKind::Refused,
+                "not in the room",
+            ));
+        }
         if g.fail_sends > 0 {
             g.fail_sends -= 1;
             return Err(TransportError::new(
@@ -440,6 +492,13 @@ impl GatewayTransport for FakeTransport {
         g.next_event += 1;
         let id = format!("$e{}", g.next_event);
         g.sent.push((room_id.to_string(), body.to_string()));
+        g.taken.insert(txn_id.to_string(), id.clone());
+        if std::mem::take(&mut g.lose_next_answer) {
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "answer lost",
+            ));
+        }
         Ok(id)
     }
 
@@ -527,6 +586,11 @@ struct FakeAgentState {
     ownership_requests: Vec<(String, String, String)>,
     ownership_result: OwnershipRequestResult,
     ownership_gate: Option<Arc<SyncGate>>,
+    /// Chats whose last message has not been answered by a `TurnFinished`.
+    running: HashSet<String>,
+    waiting: HashSet<String>,
+    send_error: Option<String>,
+    fail_answers: bool,
 }
 
 #[derive(Default)]
@@ -552,11 +616,34 @@ impl FakeAgent {
             if let AgentNotification::PermissionRequest { request_id, .. } = &notification {
                 g.open_permissions.insert(request_id.clone());
             }
+            if matches!(notification, AgentNotification::TurnFinished { .. }) {
+                g.running.remove(chat_id);
+            }
             g.sinks.get(chat_id).cloned()
         };
         if let Some(sink) = sink {
             sink(notification);
         }
+    }
+
+    /// Whether a message waits behind the running turn.
+    pub fn set_waiting(&self, chat_id: &str, waiting: bool) {
+        let mut g = self.inner.lock();
+        if waiting {
+            g.waiting.insert(chat_id.to_string());
+        } else {
+            g.waiting.remove(chat_id);
+        }
+    }
+
+    /// Every send is refused with this error until cleared.
+    pub fn set_send_error(&self, error: Option<&str>) {
+        self.inner.lock().send_error = error.map(str::to_string);
+    }
+
+    /// The agent no longer waits: permission and question answers fail.
+    pub fn fail_answers(&self, fail: bool) {
+        self.inner.lock().fail_answers = fail;
     }
 
     /// Permission requests the fake backend raised and that have not been answered yet.
@@ -653,6 +740,14 @@ impl AgentPort for FakeAgent {
         self.inner.lock().open_slots.contains(chat_id)
     }
 
+    fn turn_state(&self, chat_id: &str) -> TurnState {
+        let g = self.inner.lock();
+        TurnState {
+            running: g.running.contains(chat_id),
+            waiting: g.waiting.contains(chat_id),
+        }
+    }
+
     fn request_ownership(
         &self,
         chat_id: &str,
@@ -680,7 +775,11 @@ impl AgentPort for FakeAgent {
         if !g.open_slots.contains(chat_id) {
             return Err("chat is not open".into());
         }
+        if let Some(error) = &g.send_error {
+            return Err(error.clone());
+        }
         g.sends.push((chat_id.to_string(), text.to_string()));
+        g.running.insert(chat_id.to_string());
         Ok(())
     }
 
@@ -688,6 +787,7 @@ impl AgentPort for FakeAgent {
         let mut g = self.inner.lock();
         g.cancels.push(chat_id.to_string());
         g.open_permissions.clear();
+        g.running.remove(chat_id);
         Ok(())
     }
 
@@ -709,6 +809,9 @@ impl AgentPort for FakeAgent {
         g.open_permissions.remove(request_id);
         g.permissions
             .push((chat_id.to_string(), request_id.to_string(), decision));
+        if g.fail_answers {
+            return Err("no such request".into());
+        }
         Ok(())
     }
 
@@ -718,10 +821,12 @@ impl AgentPort for FakeAgent {
         request_id: &str,
         answers: Option<Vec<QuestionAnswer>>,
     ) -> Result<(), String> {
-        self.inner
-            .lock()
-            .answers
+        let mut g = self.inner.lock();
+        g.answers
             .push((chat_id.to_string(), request_id.to_string(), answers));
+        if g.fail_answers {
+            return Err("no such request".into());
+        }
         Ok(())
     }
 
@@ -813,7 +918,7 @@ pub struct Harness {
     pub agent: Arc<FakeAgent>,
     pub settings: Arc<RecordingSettings>,
     pub queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>>,
-    _data: tempfile::TempDir,
+    pub data: tempfile::TempDir,
     _vault: tempfile::TempDir,
     pub root: PathBuf,
 }
@@ -828,35 +933,75 @@ impl Harness {
         let settings = Arc::new(RecordingSettings::default());
         let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
             Arc::new(Mutex::new(VecDeque::new()));
-        let q2 = Arc::clone(&queue);
-        let notify = Arc::new(move |chat: String, n: AgentNotification| {
-            q2.lock().push_back((chat, n));
-        });
-        let on_write = Arc::new(|_: &Path| {});
-        let engine = Engine::new(
+        let engine = Self::start(
             config,
             data.path(),
             root.clone(),
-            "serve".into(),
-            "host-device-1".into(),
-            "writer-server".into(),
             transport.clone(),
             agent.clone(),
-            Some(settings.clone()),
-            on_write,
-            notify,
-        )
-        .unwrap();
+            settings.clone(),
+            &queue,
+        );
         Self {
             engine,
             transport,
             agent,
             settings,
             queue,
-            _data: data,
+            data,
             _vault: vault,
             root,
         }
+    }
+
+    fn start(
+        config: GatewayConfig,
+        data: &Path,
+        root: PathBuf,
+        transport: Arc<FakeTransport>,
+        agent: Arc<FakeAgent>,
+        settings: Arc<RecordingSettings>,
+        queue: &Arc<Mutex<VecDeque<(String, AgentNotification)>>>,
+    ) -> Engine {
+        let queue = Arc::clone(queue);
+        Engine::new(
+            config,
+            data,
+            root,
+            "serve".into(),
+            "host-device-1".into(),
+            "writer-server".into(),
+            transport,
+            agent,
+            Some(settings),
+            Arc::new(|_: &Path| {}),
+            Arc::new(move |chat: String, n: AgentNotification| {
+                queue.lock().push_back((chat, n));
+            }),
+        )
+        .unwrap()
+    }
+
+    /// A host restart: a new engine and a new agent on the same data folder and session.
+    pub fn restart(&mut self) {
+        self.agent = Arc::new(FakeAgent::new());
+        self.engine = Self::start(
+            self.engine.config().clone(),
+            self.data.path(),
+            self.root.clone(),
+            self.transport.clone(),
+            self.agent.clone(),
+            self.settings.clone(),
+            &self.queue,
+        );
+    }
+
+    /// Tick once a second for `seconds` after `from`; returns the last time.
+    pub fn run_for(&mut self, from: u64, seconds: u64) -> u64 {
+        for i in 1..=seconds {
+            self.tick(from + i * 1_000);
+        }
+        from + seconds * 1_000
     }
 
     pub fn configured() -> Self {
@@ -961,6 +1106,7 @@ impl Harness {
             device_verified: true,
             encrypted: true,
             body: body.into(),
+            sent_at: None,
         })
     }
 
@@ -1023,6 +1169,7 @@ pub fn pair_alice(h: &mut Harness, now: u64) -> String {
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
+        sent_at: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", "@alice:m.example", true), now);

@@ -397,7 +397,19 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
     out
 }
 
-/// Does any path segment of `word` name Writer's vault configuration (`.obsidian` or `.git`)?
+/// Writer's vault configuration folders.
+const VAULT_CONFIG_FOLDERS: [&str; 2] = [".obsidian", ".git"];
+
+/// Is one path segment a vault configuration folder? Case is ignored: on a case-insensitive
+/// volume `.GIT` is `.git`.
+pub fn is_vault_config_folder(segment: &str) -> bool {
+    VAULT_CONFIG_FOLDERS
+        .iter()
+        .any(|folder| segment.eq_ignore_ascii_case(folder))
+}
+
+/// Does any path segment of the shell `word` name Writer's vault configuration (`.obsidian` or
+/// `.git`)? For shell words only: a file tool's path is one path, split on its separators alone.
 /// Tokens break on anything outside `[A-Za-z0-9._-]` (path separators, shell quotes and
 /// escapes, program punctuation like `,`, `+`, `:`), so a quoted or concatenated spelling inside
 /// a program argument (`open('.git/hooks/x')`, `'.ob'+'sidian/app.json'`) still reads as the
@@ -405,7 +417,7 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
 pub fn names_vault_config_path(word: &str) -> bool {
     fn token_hit(text: &str) -> bool {
         text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-            .any(|part| part == ".obsidian" || part == ".git")
+            .any(is_vault_config_folder)
     }
     let decoded = decode_guard_escapes(word);
     let word = decoded.as_str();
@@ -561,7 +573,11 @@ fn segment_may_spell_vault_config(segment: &str) -> bool {
         return true;
     }
     let glob = segment.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'));
-    glob && (glob_segment_matches(segment, ".obsidian") || glob_segment_matches(segment, ".git"))
+    // the pattern as written and lowercased: a class may name the letters in either case
+    let lower = segment.to_ascii_lowercase();
+    glob && VAULT_CONFIG_FOLDERS
+        .iter()
+        .any(|folder| glob_segment_matches(segment, folder) || glob_segment_matches(&lower, folder))
 }
 
 /// Does the shell glob `pattern` match `name` (`*`, `?`, `[...]` character classes)?
@@ -4404,6 +4420,10 @@ mod tests {
             "a=.obs; b=idian; printf x > ${a}${b}/app.json",
             "a=.obs; b=idian; mkdir -p ${a}${b}",
             "printf x > $'\\x2eobsidian/app.json'",
+            // the same folders on a case-insensitive volume
+            "printf x > .Obsidian/app.json",
+            "printf x > .GIT/config",
+            "printf x > .OBSIDI?N/app.json",
         ] {
             assert!(
                 matches!(gate.decide(command), Decision::Deny { .. }),
