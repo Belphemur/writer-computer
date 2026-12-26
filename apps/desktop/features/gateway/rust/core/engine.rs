@@ -661,9 +661,9 @@ pub struct Engine {
 /// One-line refusal for a chat note this host does not own (empty owner = legacy/unowned).
 fn not_owned_message(owner: Option<&str>) -> String {
     match owner {
-        Some(owner) => format!(
-            "Owned by {owner} — send /take to request it here, or open it on that device."
-        ),
+        Some(owner) => {
+            format!("Owned by {owner} — send /take to request it here, or open it on that device.")
+        }
         None => "This chat has no owner — open it on a device to claim it.".to_string(),
     }
 }

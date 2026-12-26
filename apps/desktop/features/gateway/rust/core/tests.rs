@@ -4514,8 +4514,10 @@ fn late_notifications_after_forget_chat_are_dropped() {
     h.tick(T + 1);
     let before = sent_in(&h, &room).len();
     h.engine.forget_chat(&chat_id);
-    h.engine.on_agent_notification(&chat_id, rf_text("late"), T + 2);
-    h.engine.on_agent_notification(&chat_id, rf_finished(true), T + 3);
+    h.engine
+        .on_agent_notification(&chat_id, rf_text("late"), T + 2);
+    h.engine
+        .on_agent_notification(&chat_id, rf_finished(true), T + 3);
     h.tick(T + 4 + super::engine::TURN_FLUSH_MS);
     assert_eq!(
         sent_in(&h, &room).len(),
@@ -4593,8 +4595,10 @@ fn notifications_after_handoff_are_dropped_while_the_chat_stays_open() {
         &chat_store::Quiet,
     )
     .unwrap();
-    h.engine.on_agent_notification(&chat_id, rf_text("late"), T + 2);
-    h.engine.on_agent_notification(&chat_id, rf_finished(false), T + 3);
+    h.engine
+        .on_agent_notification(&chat_id, rf_text("late"), T + 2);
+    h.engine
+        .on_agent_notification(&chat_id, rf_finished(false), T + 3);
     h.tick(T + 4 + super::engine::TURN_FLUSH_MS);
     assert_eq!(sent_in(&h, &room).len(), before);
 }

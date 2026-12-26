@@ -569,8 +569,7 @@ pub(crate) fn store_paired<R: Runtime>(
     validate_host_record(&record)?;
     let secrets = secrets_of(app).map_err(|e| e.to_string())?;
     let data = app_data(app).map_err(|e| e.to_string())?;
-    let saved =
-        store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))?;
+    let saved = store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))?;
     invalidate_host_connection(app, &saved.id);
     Ok(saved)
 }
