@@ -4260,7 +4260,7 @@ fn ownership_request_ask_reaches_a_paired_desktop_and_offline_answers_offline() 
             setup.addr,
             &setup.identity.pin,
             &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", &token),
+            Hello::with_token("desk-1", "Desk", &token).persistent(),
             Duration::from_secs(3),
         )
         .await
@@ -4334,6 +4334,129 @@ fn ownership_request_ask_reaches_a_paired_desktop_and_offline_answers_offline() 
                 .1,
             back
         );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_one_shot_control_session_does_not_evict_the_persistent_ask_target() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let Connected::Welcome {
+            client: mut persistent,
+            ..
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token).persistent(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Welcome");
+        };
+        // the on-demand one-shot connection `server_test_connection` opens
+        let Connected::Welcome {
+            client: mut on_demand,
+            ..
+        } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Welcome");
+        };
+        let info = to_json(on_demand.call_empty("host.info").await.unwrap());
+        assert_eq!(info["version"], "9.9.9");
+        // the one-shot session is still open here; the ask must still reach the persistent one
+        let hub = setup.host.ask_hub();
+        let ask_thread = std::thread::spawn(move || {
+            hub.ask(
+                "desk-1",
+                "ownership.request",
+                serde_json::json!({
+                    "chatId": "c",
+                    "hostDeviceId": "h",
+                    "requester": "host"
+                }),
+                Duration::from_secs(5),
+            )
+        });
+        let ask = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), persistent.next_frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match frame {
+                ControlFrame::Ask(ask) => break ask,
+                ControlFrame::Ping(ping) => {
+                    persistent.pong(ping.nonce).await.unwrap();
+                }
+                other => panic!("expected Ask on the persistent session, got {other:?}"),
+            }
+        };
+        assert_eq!(ask.cmd, "ownership.request");
+        persistent
+            .reply_ask(ask.id, Ok(wire(&serde_json::json!({"accepted": true}))))
+            .await
+            .unwrap();
+        let reply = tokio::task::spawn_blocking(move || ask_thread.join().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["accepted"], true);
+        // closing the one-shot session leaves the persistent Ask target registered
+        drop(on_demand);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let hub = setup.host.ask_hub();
+        let ask_thread = std::thread::spawn(move || {
+            hub.ask(
+                "desk-1",
+                "ownership.request",
+                serde_json::json!({
+                    "chatId": "c",
+                    "hostDeviceId": "h",
+                    "requester": "host"
+                }),
+                Duration::from_secs(5),
+            )
+        });
+        let ask = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), persistent.next_frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match frame {
+                ControlFrame::Ask(ask) => break ask,
+                ControlFrame::Ping(ping) => {
+                    persistent.pong(ping.nonce).await.unwrap();
+                }
+                other => panic!("expected Ask after the one-shot left, got {other:?}"),
+            }
+        };
+        persistent
+            .reply_ask(
+                ask.id,
+                Ok(wire(&serde_json::json!({"accepted": true}))),
+            )
+            .await
+            .unwrap();
+        let reply = tokio::task::spawn_blocking(move || ask_thread.join().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["accepted"], true);
         setup.shutdown().await;
     });
 }

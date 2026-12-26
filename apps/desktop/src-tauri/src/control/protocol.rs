@@ -435,6 +435,10 @@ pub struct Hello {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_code: Option<String>,
+    /// Set by the desktop's persistent connection: only a persistent session answers host
+    /// `Ask` frames, so on-demand one-shot calls never evict it as the `Ask` target (§4.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
 }
 
 impl std::fmt::Debug for Hello {
@@ -445,6 +449,7 @@ impl std::fmt::Debug for Hello {
             .field("device_name", &self.device_name)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("pair_code", &self.pair_code.as_ref().map(|_| "<redacted>"))
+            .field("persistent", &self.persistent)
             .finish()
     }
 }
@@ -461,6 +466,7 @@ impl Hello {
             device_name: device_name.into(),
             token: Some(token.into()),
             pair_code: None,
+            persistent: false,
         }
     }
 
@@ -475,7 +481,14 @@ impl Hello {
             device_name: device_name.into(),
             token: None,
             pair_code: Some(code.into()),
+            persistent: false,
         }
+    }
+
+    /// Mark this Hello as the desktop's persistent control session (the `Ask` target).
+    pub fn persistent(mut self) -> Self {
+        self.persistent = true;
+        self
     }
 
     /// The one credential set: both set, neither set or an empty value is refused as `invalid_args`.
@@ -961,6 +974,7 @@ mod tests {
             device_name: "n".into(),
             token: None,
             pair_code: None,
+            persistent: false,
         };
         assert_eq!(none.auth().unwrap_err().code, ControlErrorCode::InvalidArgs);
         let empty = Hello {
@@ -969,6 +983,7 @@ mod tests {
             device_name: "n".into(),
             token: Some(String::new()),
             pair_code: None,
+            persistent: false,
         };
         assert_eq!(
             empty.auth().unwrap_err().code,
@@ -980,6 +995,7 @@ mod tests {
             device_name: "n".into(),
             token: None,
             pair_code: Some(String::new()),
+            persistent: false,
         };
         assert_eq!(
             empty_code.auth().unwrap_err().code,
@@ -992,6 +1008,7 @@ mod tests {
             device_name: "n".into(),
             token: Some(String::new()),
             pair_code: Some("ABCD-EFGH".into()),
+            persistent: false,
         };
         assert_eq!(
             empty_token_with_code.auth().unwrap_err().code,
@@ -1003,6 +1020,7 @@ mod tests {
             device_name: "n".into(),
             token: Some("tok".into()),
             pair_code: Some(String::new()),
+            persistent: false,
         };
         assert_eq!(
             token_with_empty_code.auth().unwrap_err().code,
@@ -1014,6 +1032,7 @@ mod tests {
             device_name: "n".into(),
             token: Some(String::new()),
             pair_code: Some(String::new()),
+            persistent: false,
         };
         assert_eq!(
             both_empty.auth().unwrap_err().code,

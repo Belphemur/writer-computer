@@ -166,6 +166,8 @@ struct HostPublic {
 struct SessionAuth {
     device_id: String,
     token_hash: String,
+    /// True for the desktop's persistent connection (the one that answers host `Ask`s).
+    persistent: bool,
 }
 
 /// The bound control listener: a standard listener plus its TLS config and host facts, ready to
@@ -494,6 +496,7 @@ async fn authenticate(
                 SessionAuth {
                     device_id: record.device_id,
                     token_hash: record.token_hash,
+                    persistent: hello.persistent,
                 },
                 permit,
             ))
@@ -628,6 +631,7 @@ async fn authenticate(
                 SessionAuth {
                     device_id,
                     token_hash,
+                    persistent: false,
                 },
                 permit,
             ))
@@ -635,21 +639,32 @@ async fn authenticate(
     }
 }
 
-/// The host→desktop `Ask` hub (`ownership.request`, SPECs/server-mode-spec.md §4.3/§4.5): one
-/// authenticated session per paired device id can receive an `Ask` frame; its `Reply { to: Ask }`
-/// is routed back to the waiting caller by id. Blocking callers run on their own thread (the
-/// gateway worker / control test), never inside the async connection loop.
+/// The host→desktop `Ask` hub (`ownership.request`, SPECs/server-mode-spec.md §4.3/§4.5): every
+/// live authenticated session of a paired device id is kept (a persistent connection plus any
+/// on-demand one-shot session), never overwriting another; an `Ask` goes to the device's
+/// persistent session (only it answers `Ask` frames), and its `Reply { to: Ask }` is routed back
+/// to the waiting caller by id. Closing a session fails the asks bound to that session at once.
+/// Blocking callers run on their own thread (the gateway worker / control test), never inside
+/// the async connection loop.
 #[derive(Default)]
 pub struct AskHub {
     next: std::sync::atomic::AtomicU64,
     next_session: std::sync::atomic::AtomicU64,
-    sessions: Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Outbound>)>>,
+    sessions: Mutex<HashMap<String, Vec<AskSession>>>,
     pending: Mutex<HashMap<u64, PendingAsk>>,
 }
 
-/// One outstanding host `Ask`: its target device and the channel its outcome is sent on.
+struct AskSession {
+    token: u64,
+    persistent: bool,
+    tx: mpsc::UnboundedSender<Outbound>,
+}
+
+/// One outstanding host `Ask`: its target device and session, plus the channel its outcome is
+/// sent on.
 struct PendingAsk {
     device_id: String,
+    session: u64,
     tx: std::sync::mpsc::SyncSender<Result<serde_json::Value, ControlError>>,
 }
 
@@ -686,21 +701,47 @@ impl AskError {
 }
 
 impl AskHub {
-    fn register(&self, device_id: &str, tx: mpsc::UnboundedSender<Outbound>) -> u64 {
+    fn register(
+        &self,
+        device_id: &str,
+        persistent: bool,
+        tx: mpsc::UnboundedSender<Outbound>,
+    ) -> u64 {
         let token = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
         self.sessions
             .lock()
-            .insert(device_id.to_string(), (token, tx));
+            .entry(device_id.to_string())
+            .or_default()
+            .push(AskSession {
+                token,
+                persistent,
+                tx,
+            });
         token
     }
 
     fn unregister(&self, device_id: &str, token: u64) {
+        // hold the sessions lock across the pending drain so a concurrent `ask` cannot insert
+        // an entry for this closing session after the drain (lock order: sessions then pending)
         let mut sessions = self.sessions.lock();
-        if sessions
-            .get(device_id)
-            .is_some_and(|(current, _)| *current == token)
-        {
-            sessions.remove(device_id);
+        if let Some(slots) = sessions.get_mut(device_id) {
+            slots.retain(|slot| slot.token != token);
+            if slots.is_empty() {
+                sessions.remove(device_id);
+            }
+        }
+        let mut pending = self.pending.lock();
+        let drained: Vec<u64> = pending
+            .iter()
+            .filter(|(_, p)| p.device_id == device_id && p.session == token)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in drained {
+            if let Some(entry) = pending.remove(&id) {
+                let _ = entry
+                    .tx
+                    .send(Err(ControlError::unavailable("the device is offline")));
+            }
         }
     }
 
@@ -747,12 +788,6 @@ impl AskHub {
         timeout: Duration,
         cancel: &dyn Fn() -> bool,
     ) -> Result<serde_json::Value, AskError> {
-        let tx = self
-            .sessions
-            .lock()
-            .get(device_id)
-            .map(|(_, tx)| tx.clone())
-            .ok_or(AskError::Offline)?;
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let wire = crate::ipc::protocol::to_wire(&args)
             .map_err(|e| AskError::Failed(e.message.clone()))?;
@@ -762,13 +797,24 @@ impl AskHub {
             args: wire,
         });
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.pending.lock().insert(
-            id,
-            PendingAsk {
-                device_id: device_id.to_string(),
-                tx: reply_tx,
-            },
-        );
+        // choose the device's persistent session and register the pending ask under the sessions
+        // lock so a concurrent `unregister` either sees the ask or has already removed the slot
+        let tx = {
+            let sessions = self.sessions.lock();
+            let slot = sessions
+                .get(device_id)
+                .and_then(|slots| slots.iter().rev().find(|s| s.persistent))
+                .ok_or(AskError::Offline)?;
+            self.pending.lock().insert(
+                id,
+                PendingAsk {
+                    device_id: device_id.to_string(),
+                    session: slot.token,
+                    tx: reply_tx,
+                },
+            );
+            slot.tx.clone()
+        };
         if tx.send(Outbound::Ask { frame }).is_err() {
             self.pending.lock().remove(&id);
             return Err(AskError::Offline);
@@ -950,7 +996,9 @@ async fn session(
     let write_timeout = limits.write_timeout;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
-    let ask_token = host.ask_hub().register(&auth.device_id, out_tx.clone());
+    let ask_token = host
+        .ask_hub()
+        .register(&auth.device_id, auth.persistent, out_tx.clone());
     let mut subs: HashMap<u64, Subscription> = HashMap::new();
     'session: loop {
         if watch.is_revoked() {
@@ -1368,8 +1416,8 @@ mod ask_hub_tests {
         let hub = std::sync::Arc::new(AskHub::default());
         let (tx_a, mut rx_a) = mpsc::unbounded_channel();
         let (tx_b, _rx_b) = mpsc::unbounded_channel();
-        hub.register("A", tx_a);
-        hub.register("B", tx_b);
+        hub.register("A", true, tx_a);
+        hub.register("B", true, tx_b);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let asker = std::sync::Arc::clone(&hub);
         std::thread::spawn(move || {
@@ -1424,11 +1472,127 @@ mod ask_hub_tests {
         assert_eq!(reply["epoch"], 2);
     }
 
+    /// Every live session per device is kept: a one-shot session registered after the
+    /// persistent one never steals or erases the device's Ask target.
+    #[test]
+    fn a_one_shot_session_does_not_evict_the_persistent_ask_session() {
+        let hub = std::sync::Arc::new(AskHub::default());
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let token_a = hub.register("dev", true, tx_a);
+        let token_b = hub.register("dev", false, tx_b);
+        // while the one-shot session is live the ask still goes to the persistent session
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let asker = std::sync::Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let result = asker.ask(
+                "dev",
+                "ownership.request",
+                serde_json::json!({"chatId": "c"}),
+                Duration::from_secs(5),
+            );
+            let _ = done_tx.send(result);
+        });
+        let ask = loop {
+            match rx_a.blocking_recv() {
+                Some(Outbound::Ask {
+                    frame: ControlFrame::Ask(ask),
+                }) => break ask,
+                Some(_) => continue,
+                None => panic!("the persistent ask channel closed"),
+            }
+        };
+        assert!(
+            rx_b.try_recv().is_err(),
+            "the one-shot session must never receive an Ask"
+        );
+        hub.complete(
+            ask.id,
+            "dev",
+            Ok(wire(serde_json::json!({"accepted": true}))),
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the ask resolves")
+            .expect("accepted");
+        // closing the one-shot session removes only its own token: the persistent slot stays
+        hub.unregister("dev", token_b);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let asker = std::sync::Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let result = asker.ask(
+                "dev",
+                "ownership.request",
+                serde_json::json!({"chatId": "c"}),
+                Duration::from_secs(5),
+            );
+            let _ = done_tx.send(result);
+        });
+        let ask = loop {
+            match rx_a.blocking_recv() {
+                Some(Outbound::Ask {
+                    frame: ControlFrame::Ask(ask),
+                }) => break ask,
+                Some(_) => continue,
+                None => panic!("the persistent ask channel closed after the one-shot left"),
+            }
+        };
+        hub.complete(
+            ask.id,
+            "dev",
+            Ok(wire(serde_json::json!({"accepted": true}))),
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the ask still resolves on the persistent session")
+            .expect("accepted");
+        let _ = token_a;
+    }
+
+    /// Closing the session an ask was sent to fails the pending ask at once (no 200 s wait).
+    #[test]
+    fn unregistering_the_ask_session_fails_pending_asks_at_once() {
+        let hub = std::sync::Arc::new(AskHub::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let token = hub.register("dev", true, tx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let asker = std::sync::Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = asker.ask_cancellable(
+                "dev",
+                "ownership.request",
+                serde_json::json!({"chatId": "c"}),
+                Duration::from_secs(200),
+                &|| false,
+            );
+            let _ = done_tx.send((result, start.elapsed()));
+        });
+        let ask = loop {
+            match rx.blocking_recv() {
+                Some(Outbound::Ask {
+                    frame: ControlFrame::Ask(ask),
+                }) => break ask,
+                Some(_) => continue,
+                None => panic!("the ask channel closed"),
+            }
+        };
+        let _ = ask;
+        assert_eq!(hub.pending.lock().len(), 1);
+        hub.unregister("dev", token);
+        let (result, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the ask returns promptly when its session closes");
+        assert_eq!(result.unwrap_err(), AskError::Offline);
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(hub.pending.lock().is_empty(), "pending ask drained");
+    }
+
     #[test]
     fn a_cancelled_ask_drops_its_pending_entry_and_returns() {
         let hub = std::sync::Arc::new(AskHub::default());
         let (tx_a, _rx_a) = mpsc::unbounded_channel();
-        hub.register("A", tx_a);
+        hub.register("A", true, tx_a);
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let asker = std::sync::Arc::clone(&hub);

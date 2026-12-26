@@ -439,6 +439,7 @@ async fn connect_once(
         device_name: config.device_name.clone(),
         token: Some(config.token.clone()),
         pair_code: None,
+        persistent: true,
     };
     let deadline = tokio::time::Instant::now() + config.connect_timeout;
     let connected =

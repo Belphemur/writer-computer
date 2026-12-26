@@ -259,6 +259,7 @@ where
                     device_name: device_name.to_string(),
                     token: Some(token.to_string()),
                     pair_code: None,
+                    persistent: false,
                 };
                 let connected = connect_any(&addrs, pin, hello, deadline).await?;
                 let Connected::Welcome { mut client, .. } = connected else {
@@ -340,6 +341,7 @@ pub fn pair(
                     device_name: device_name.to_string(),
                     token: None,
                     pair_code: Some(code.to_string()),
+                    persistent: false,
                 };
                 let connected = connect_any(&addrs, pin, hello, deadline)
                     .await

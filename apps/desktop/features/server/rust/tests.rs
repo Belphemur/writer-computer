@@ -928,6 +928,7 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
         device_name: "Desk".into(),
         token: Some(token.clone()),
         pair_code: None,
+        persistent: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1028,6 +1029,7 @@ fn control_calls_time_out_near_the_one_overall_budget_against_a_stalled_handshak
         device_name: "Desk".into(),
         token: Some("token".into()),
         pair_code: None,
+        persistent: false,
     };
     let pin = "0".repeat(64);
     let budget = std::time::Duration::from_millis(300);
@@ -3477,6 +3479,7 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
         device_name: "Desk".into(),
         token: Some("wrong-token".into()),
         pair_code: None,
+        persistent: false,
     };
     // a silent first address gets its share; the second answers Unauthorized
     let peer = StallingPeer::start();
