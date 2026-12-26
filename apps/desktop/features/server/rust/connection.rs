@@ -8,9 +8,9 @@ use super::control::{parse_addrs, Resolver};
 use crate::control::client::{Connected, ControlClient};
 use crate::control::protocol::{
     self, Call, ControlError, ControlErrorCode, ControlFrame, Event as ControlEvent,
-    FollowSnapshot, FollowSubscribeArgs, Hello, Pong, Reply, ReplyTo, Subscribe, Unsubscribe,
+    FollowSnapshot, FollowSubscribeArgs, Pong, Reply, ReplyTo, Subscribe, Unsubscribe,
 };
-use crate::control::{self, MAX_CONTROL_FRAME_BYTES};
+use crate::control::MAX_CONTROL_FRAME_BYTES;
 use crate::features::scope::Spawner;
 use crate::ipc::protocol::{to_wire, value_to_json};
 use parking_lot::Mutex;
@@ -174,7 +174,18 @@ struct Subscription {
     /// `None` until the first snapshot pins the host's seq (a `from_now` subscribe reconnects
     /// with no `after_seq` while it is still unknown).
     after_seq: Option<u64>,
+    /// The host stream `after_seq` counts in, sent back when subscribing again.
+    stream: Option<String>,
     wire_id: Option<u64>,
+}
+
+impl Subscription {
+    /// The host's snapshot is where this subscription continues from.
+    fn pin(&mut self, snapshot: &rmpv::Value) {
+        self.after_seq = Some(snapshot_after_seq(snapshot).unwrap_or(0));
+        self.stream = value_to_json(snapshot)
+            .and_then(|json| json.get("stream")?.as_str().map(str::to_string));
+    }
 }
 
 struct PendingCall {
@@ -193,7 +204,9 @@ enum PendingSubscribe {
 }
 
 struct Conn {
-    reader: tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    reader: protocol::FrameReader<
+        tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    >,
     writer: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     next_id: u64,
     pending_calls: HashMap<u64, PendingCall>,
@@ -479,14 +492,8 @@ async fn connect_once(
 ) -> Result<(Conn, protocol::Welcome), ControlError> {
     let deadline = tokio::time::Instant::now() + config.connect_timeout;
     let addrs = super::control::resolve_addrs_within(resolver, &config.address, deadline).await?;
-    let hello = Hello {
-        v: control::PROTOCOL_VERSION,
-        device_id: config.device_id.clone(),
-        device_name: config.device_name.clone(),
-        token: Some(config.token.clone()),
-        pair_code: None,
-        persistent: true,
-    };
+    let hello = super::control::token_hello(&config.device_id, &config.device_name, &config.token)
+        .persistent();
     let connected =
         crate::features::server::control::connect_any(&addrs, &config.pin, hello, deadline).await?;
     let Connected::Welcome { client, welcome } = connected else {
@@ -498,7 +505,7 @@ async fn connect_once(
     let io = ControlClient::into_io(client);
     Ok((
         Conn {
-            reader: io.reader,
+            reader: protocol::FrameReader::new(io.reader, MAX_CONTROL_FRAME_BYTES),
             writer: io.writer,
             next_id: 1,
             pending_calls: HashMap::new(),
@@ -540,6 +547,7 @@ fn refused_resubscribe_snapshot(
         after_seq: after_seq.unwrap_or(0),
         events: Vec::new(),
         resync: true,
+        stream: None,
     })
     .map(|v| snapshot_json(&v))
     .unwrap_or(serde_json::Value::Null)
@@ -593,7 +601,6 @@ async fn connected_loop(
     let host_id = config.host_id.clone();
     prune_expired_commands(queued, config.call_timeout);
     let (ask_tx, mut ask_rx) = unbounded_channel::<ControlFrame>();
-    let mut last_frame_at = tokio::time::Instant::now();
     let mut ping = tokio::time::interval(config.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // re-subscribe every live subscription from its last applied seq (or from now while the
@@ -603,6 +610,7 @@ async fn connected_loop(
         let args = match to_wire(&FollowSubscribeArgs {
             chat_id: sub.chat_id.clone(),
             after_seq: sub.after_seq,
+            stream: sub.stream.clone(),
         }) {
             Ok(a) => a,
             Err(_) => continue,
@@ -676,10 +684,7 @@ async fn connected_loop(
                         expire_pending_calls(&mut conn.pending_calls);
                         continue;
                     }
-                    frame = tokio::time::timeout_at(
-                        last_frame_at + config.read_timeout,
-                        protocol::read_frame(&mut conn.reader, MAX_CONTROL_FRAME_BYTES),
-                    ) => {
+                    frame = conn.reader.next_within(config.read_timeout) => {
                         let frame = match frame {
                             Err(_) => {
                                 fail_all_pending(&mut conn.pending_calls, &mut conn.pending_subscribes, subs, "the host stopped answering");
@@ -695,7 +700,6 @@ async fn connected_loop(
                             }
                             Ok(Ok(Some(frame))) => frame,
                         };
-                        last_frame_at = tokio::time::Instant::now();
                         match frame {
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
                                 if let Some(p) = conn.pending_calls.remove(&id) {
@@ -731,11 +735,10 @@ async fn connected_loop(
                                 let _ = (id, outcome);
                             }
                             ControlFrame::Subscribed(protocol::Subscribed { id, snapshot }) => {
-                                let after = snapshot_after_seq(&snapshot).unwrap_or(0);
                                 match conn.pending_subscribes.remove(&id) {
                                     Some(PendingSubscribe::Initial { local_id, reply }) => {
                                         if let Some(sub) = subs.get_mut(&local_id) {
-                                            sub.after_seq = Some(after);
+                                            sub.pin(&snapshot);
                                         }
                                         if reply.send(Ok((local_id, snapshot))).is_err() {
                                             // the caller timed out while the host was answering:
@@ -751,7 +754,7 @@ async fn connected_loop(
                                     }
                                     Some(PendingSubscribe::Resubscribe { local_id }) => {
                                         if let Some(sub) = subs.get_mut(&local_id) {
-                                            sub.after_seq = Some(after);
+                                            sub.pin(&snapshot);
                                         }
                                         let resync = snapshot_resync(&snapshot);
                                         observer.resync(FollowResyncNotice {
@@ -772,7 +775,7 @@ async fn connected_loop(
                                             .map(|(local, _)| *local);
                                         if let Some(local_id) = local {
                                             if let Some(sub) = subs.get_mut(&local_id) {
-                                                sub.after_seq = Some(after);
+                                                sub.pin(&snapshot);
                                             }
                                             observer.resync(FollowResyncNotice {
                                                 host_id: host_id.clone(),
@@ -812,6 +815,7 @@ async fn connected_loop(
                                             if let Ok(args) = to_wire(&FollowSubscribeArgs {
                                                 chat_id: sub.chat_id.clone(),
                                                 after_seq: sub.after_seq,
+                                                stream: sub.stream.clone(),
                                             }) {
                                                 if write_frame(
                                                     &mut conn.writer,
@@ -876,7 +880,7 @@ async fn connected_loop(
                                     let _ = tx.send(frame);
                                 });
                             }
-                            // it counted as a sign of life above
+                            // the reader counted it as a sign of life
                             ControlFrame::Pong(_) => {}
                             other => {
                                 log::debug!(target: "control", "ignoring stray control frame {}", other.tag());
@@ -941,6 +945,7 @@ async fn connected_loop(
                 let args = match to_wire(&FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq,
+                    stream: None,
                 }) {
                     Ok(a) => a,
                     Err(e) => {
@@ -953,6 +958,7 @@ async fn connected_loop(
                     Subscription {
                         chat_id,
                         after_seq,
+                        stream: None,
                         wire_id: Some(wire_id),
                     },
                 );
@@ -1200,6 +1206,7 @@ async fn run_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control;
     use std::sync::Mutex as StdMutex;
 
     #[derive(Default)]
@@ -3228,5 +3235,89 @@ mod tests {
         assert_eq!(jittered(base, 255), Duration::from_secs(45));
         let mid = jittered(base, 128);
         assert!(mid < base && mid > Duration::from_secs(45), "{mid:?}");
+    }
+
+    /// One call whose reply reaches the desktop in two halves 300 ms apart.
+    fn split_reply_case(ping_interval: Duration) -> Result<serde_json::Value, ControlError> {
+        use tokio::io::AsyncWriteExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_host_id = host_id.clone();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                let (mut reader, mut writer) =
+                    accept_control(&acceptor, &listener, &server_host_id).await;
+                let id = loop {
+                    match protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES).await {
+                        Ok(Some(ControlFrame::Call(Call { id, .. }))) => break id,
+                        Ok(Some(_)) => {}
+                        other => panic!("expected the call, got {other:?}"),
+                    }
+                };
+                let bytes = protocol::encode_frame(&ControlFrame::Reply(Reply {
+                    id,
+                    to: ReplyTo::Call,
+                    outcome: Ok(rmpv::Value::String("r".repeat(20_000).into())),
+                }))
+                .unwrap();
+                let half = bytes.len() / 2;
+                writer.write_all(&bytes[..half]).await.unwrap();
+                writer.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // a desktop that lost its place has closed by now
+                let _ = writer.write_all(&bytes[half..]).await;
+                let _ = writer.flush().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+        });
+        let mut config = PersistentConfig::production(
+            host_id,
+            "host-device",
+            addr.to_string(),
+            identity.pin.clone(),
+            "desk-1",
+            "Desk",
+            "test-token",
+        );
+        config.ping_interval = ping_interval;
+        let client = PersistentClient::start(
+            config,
+            Arc::new(Recorder::default()),
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+        )
+        .unwrap();
+        // past the ping interval's immediate first tick
+        std::thread::sleep(Duration::from_millis(250));
+        let got = client.call(
+            "host.info",
+            rmpv::Value::Map(Vec::new()),
+            Some(Duration::from_secs(3)),
+        );
+        client.shutdown();
+        let _ = server.join();
+        got.map(|v| value_to_json(&v).unwrap())
+    }
+
+    #[test]
+    fn a_reply_that_arrives_in_two_halves_survives_a_ping_in_between() {
+        let whole = serde_json::json!("r".repeat(20_000));
+        assert_eq!(split_reply_case(Duration::from_secs(30)).unwrap(), whole);
+        assert_eq!(split_reply_case(Duration::from_millis(50)).unwrap(), whole);
     }
 }

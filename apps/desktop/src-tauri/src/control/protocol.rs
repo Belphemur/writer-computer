@@ -7,78 +7,17 @@
 //! parsed explicitly before the payload is decoded, so an unknown `frame` name or an unexpected
 //! field is refused with `bad_request` instead of being ignored.
 //!
-//! Error codes reuse [`ErrorCode`]'s snake_case strings plus one control-only `conflict`
-//! (ownership/epoch or state conflict); [`ErrorCode`] itself is not extended (its strings are
-//! pinned by the socket's vectors).
+//! Error codes are [`crate::ipc::protocol::ErrorCode`] itself, under its snake_case strings; its
+//! `conflict` (an ownership, epoch or state conflict) is only ever sent on this channel.
 
 use super::PROTOCOL_VERSION;
 use crate::control::MAX_CONTROL_FRAME_BYTES;
-use crate::ipc::protocol::{self as ipc_protocol, ErrorCode, IpcError, FRAME_HEADER_BYTES};
+use crate::ipc::protocol::{self as ipc_protocol, IpcError, FRAME_HEADER_BYTES};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The control error codes: the socket's codes plus `conflict`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlErrorCode {
-    BadRequest,
-    Unauthorized,
-    UnsupportedVersion,
-    UnknownCommand,
-    FeatureOff,
-    VaultNotOpen,
-    InvalidArgs,
-    InvalidPath,
-    NotFound,
-    Timeout,
-    TooLarge,
-    Unavailable,
-    Internal,
-    /// Control-only: ownership/epoch or state conflict.
-    Conflict,
-}
-
-impl ControlErrorCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BadRequest => "bad_request",
-            Self::Unauthorized => "unauthorized",
-            Self::UnsupportedVersion => "unsupported_version",
-            Self::UnknownCommand => "unknown_command",
-            Self::FeatureOff => "feature_off",
-            Self::VaultNotOpen => "vault_not_open",
-            Self::InvalidArgs => "invalid_args",
-            Self::InvalidPath => "invalid_path",
-            Self::NotFound => "not_found",
-            Self::Timeout => "timeout",
-            Self::TooLarge => "too_large",
-            Self::Unavailable => "unavailable",
-            Self::Internal => "internal",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-
-impl From<ErrorCode> for ControlErrorCode {
-    fn from(code: ErrorCode) -> Self {
-        match code {
-            ErrorCode::BadRequest => Self::BadRequest,
-            ErrorCode::Unauthorized => Self::Unauthorized,
-            ErrorCode::UnsupportedVersion => Self::UnsupportedVersion,
-            ErrorCode::UnknownCommand => Self::UnknownCommand,
-            ErrorCode::FeatureOff => Self::FeatureOff,
-            ErrorCode::VaultNotOpen => Self::VaultNotOpen,
-            ErrorCode::InvalidArgs => Self::InvalidArgs,
-            ErrorCode::InvalidPath => Self::InvalidPath,
-            ErrorCode::NotFound => Self::NotFound,
-            ErrorCode::Timeout => Self::Timeout,
-            ErrorCode::TooLarge => Self::TooLarge,
-            ErrorCode::Unavailable => Self::Unavailable,
-            ErrorCode::Internal => Self::Internal,
-            ErrorCode::Conflict => Self::Conflict,
-        }
-    }
-}
+/// The control channel's error codes are the socket's: one enum, one set of wire strings.
+pub use crate::ipc::protocol::ErrorCode as ControlErrorCode;
 
 /// A refusal or failure on the control channel: a code and a short message. The message never
 /// carries tokens, pairing codes, note text or absolute paths.
@@ -135,7 +74,7 @@ impl ControlError {
 impl From<IpcError> for ControlError {
     fn from(error: IpcError) -> Self {
         Self {
-            code: error.code.into(),
+            code: error.code,
             message: error.message,
         }
     }
@@ -302,6 +241,10 @@ pub struct FollowSnapshot {
     pub after_seq: u64,
     pub events: Vec<crate::agent::events::AgentEventEnvelope>,
     pub resync: bool,
+    /// The event stream `after_seq` counts in (one per host session; `seq` starts again at 1 in
+    /// the next). Absent when the chat has no session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -310,6 +253,9 @@ pub struct FollowSubscribeArgs {
     pub chat_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_seq: Option<u64>,
+    /// The snapshot's `stream` that `after_seq` belongs to: another one now is a `resync`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -462,7 +408,15 @@ pub struct Hello {
     /// `Ask` frames, so on-demand one-shot calls never evict it as the `Ask` target (§4.3).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
+    /// The ids this desktop had before its host name changed, newest first, at most
+    /// [`MAX_REPLACED_IDS`]. A claim: only the device token proves one of them (§4.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_ids: Vec<String>,
 }
+
+/// The most replaced ids a `Hello` carries and a device record keeps: the list on the desktop
+/// grows with every rename, and the first frame has a small cap.
+pub const MAX_REPLACED_IDS: usize = 16;
 
 impl std::fmt::Debug for Hello {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -473,6 +427,7 @@ impl std::fmt::Debug for Hello {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("pair_code", &self.pair_code.as_ref().map(|_| "<redacted>"))
             .field("persistent", &self.persistent)
+            .field("replaced_ids", &self.replaced_ids.len())
             .finish()
     }
 }
@@ -490,6 +445,7 @@ impl Hello {
             token: Some(token.into()),
             pair_code: None,
             persistent: false,
+            replaced_ids: Vec::new(),
         }
     }
 
@@ -505,12 +461,20 @@ impl Hello {
             token: None,
             pair_code: Some(code.into()),
             persistent: false,
+            replaced_ids: Vec::new(),
         }
     }
 
     /// Mark this Hello as the desktop's persistent control session (the `Ask` target).
     pub fn persistent(mut self) -> Self {
         self.persistent = true;
+        self
+    }
+
+    /// Name the ids this desktop had before (the newest [`MAX_REPLACED_IDS`]).
+    pub fn replacing(mut self, ids: Vec<String>) -> Self {
+        self.replaced_ids = ids;
+        self.replaced_ids.truncate(MAX_REPLACED_IDS);
         self
     }
 
@@ -857,39 +821,99 @@ fn decode_payload(payload: &[u8]) -> Result<ControlFrame, ControlError> {
     ControlFrame::from_value(value).map_err(ControlError::bad_request)
 }
 
-/// Read one frame from an async reader; `Ok(None)` is a clean EOF between frames. A declared
-/// length over `max` is refused before the payload buffer is allocated, and a zero-length frame,
-/// a truncated frame or trailing garbage is a `bad_request`.
+/// One connection's frame reader. It owns what has arrived of the next frame, so a poll that is
+/// dropped half way (another branch of a `select!` won) loses nothing and the next one goes on
+/// where it stopped. Every loop that reads frames beside other work reads through one of these.
+pub struct FrameReader<R> {
+    reader: R,
+    max: usize,
+    header: [u8; FRAME_HEADER_BYTES],
+    /// Allocated once the header is whole and its length is within `max`.
+    payload: Option<Vec<u8>>,
+    /// Bytes read of the part being filled (the header, then the payload).
+    filled: usize,
+    /// When the last whole frame arrived: what the idle limit counts from.
+    last_frame: tokio::time::Instant,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(reader: R, max: usize) -> Self {
+        Self {
+            reader,
+            max,
+            header: [0; FRAME_HEADER_BYTES],
+            payload: None,
+            filled: 0,
+            last_frame: tokio::time::Instant::now(),
+        }
+    }
+
+    /// The next frame; `Ok(None)` is a clean EOF between frames. A declared length over `max` is
+    /// refused before the payload buffer is allocated, and a zero-length frame, a truncated frame
+    /// or trailing garbage is a `bad_request`. Cancel-safe: `read` is, and every byte it returns
+    /// is kept in `self` before the next await.
+    pub async fn next(&mut self) -> Result<Option<ControlFrame>, ControlError> {
+        if self.payload.is_none() {
+            while self.filled < FRAME_HEADER_BYTES {
+                let n = self
+                    .reader
+                    .read(&mut self.header[self.filled..])
+                    .await
+                    .map_err(|_| ControlError::bad_request("malformed frame"))?;
+                if n == 0 {
+                    return if self.filled == 0 {
+                        Ok(None)
+                    } else {
+                        Err(ControlError::bad_request("malformed frame"))
+                    };
+                }
+                self.filled += n;
+            }
+            let len =
+                ipc_protocol::declared_len_with(self.header, self.max, "the frame is too large")?;
+            if len == 0 {
+                return Err(ControlError::bad_request("empty frame"));
+            }
+            self.payload = Some(vec![0; len]);
+            self.filled = 0;
+        }
+        let payload = self.payload.as_mut().expect("allocated with the header");
+        while self.filled < payload.len() {
+            let n = self
+                .reader
+                .read(&mut payload[self.filled..])
+                .await
+                .map_err(|_| ControlError::bad_request("the frame is not a full frame"))?;
+            if n == 0 {
+                return Err(ControlError::bad_request("the frame is not a full frame"));
+            }
+            self.filled += n;
+        }
+        self.filled = 0;
+        self.last_frame = tokio::time::Instant::now();
+        let payload = self.payload.take().expect("filled above");
+        decode_payload(&payload).map(Some)
+    }
+
+    /// [`Self::next`] under the connection's idle limit: `Err` when no whole frame has arrived
+    /// for `idle`. The deadline counts from the last frame, not from this call, so the session's
+    /// other work (events going out, pings) never extends it.
+    pub async fn next_within(
+        &mut self,
+        idle: std::time::Duration,
+    ) -> Result<Result<Option<ControlFrame>, ControlError>, tokio::time::error::Elapsed> {
+        let deadline = self.last_frame + idle;
+        tokio::time::timeout_at(deadline, self.next()).await
+    }
+}
+
+/// Read one frame from a reader nothing else polls meanwhile (the first frame, a client that only
+/// waits for its answer): [`FrameReader`] used once. A dropped call loses what it read.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     max: usize,
 ) -> Result<Option<ControlFrame>, ControlError> {
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    let mut filled = 0;
-    while filled < FRAME_HEADER_BYTES {
-        let n = reader
-            .read(&mut header[filled..])
-            .await
-            .map_err(|_| ControlError::bad_request("malformed frame"))?;
-        if n == 0 {
-            return if filled == 0 {
-                Ok(None)
-            } else {
-                Err(ControlError::bad_request("malformed frame"))
-            };
-        }
-        filled += n;
-    }
-    let len = ipc_protocol::declared_len_with(header, max, "the frame is too large")?;
-    if len == 0 {
-        return Err(ControlError::bad_request("empty frame"));
-    }
-    let mut payload = vec![0u8; len];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .map_err(|_| ControlError::bad_request("the frame is not a full frame"))?;
-    decode_payload(&payload).map(Some)
+    FrameReader::new(reader, max).next().await
 }
 
 /// Bound any control operation (a frame write, a client call) by `timeout`: the one write/read
@@ -932,9 +956,16 @@ pub async fn write_frame_with<W: AsyncWrite + Unpin>(
     frame: &ControlFrame,
     max: usize,
 ) -> Result<(), ControlError> {
-    let bytes = encode_frame_with(frame, max)?;
+    write_bytes(writer, &encode_frame_with(frame, max)?).await
+}
+
+/// Write one encoded frame ([`encode_frame`]).
+pub(super) async fn write_bytes<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), ControlError> {
     writer
-        .write_all(&bytes)
+        .write_all(bytes)
         .await
         .map_err(|_| ControlError::unavailable("the connection closed"))?;
     writer
@@ -949,7 +980,7 @@ mod tests {
     use crate::ipc::protocol::ErrorCode;
 
     #[test]
-    fn every_ipc_error_code_maps_one_to_one_onto_a_control_code() {
+    fn every_error_code_is_serialized_as_its_string() {
         let all = [
             ErrorCode::BadRequest,
             ErrorCode::Unauthorized,
@@ -967,16 +998,10 @@ mod tests {
             ErrorCode::Conflict,
         ];
         for code in all {
-            let mapped: ControlErrorCode = code.into();
-            assert_eq!(mapped.as_str(), code.as_str());
-            let json = serde_json::to_string(&mapped).unwrap();
+            let json = serde_json::to_string(&code).unwrap();
             assert_eq!(json, format!("\"{}\"", code.as_str()));
+            assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), code);
         }
-        assert_eq!(ControlErrorCode::Conflict.as_str(), "conflict");
-        assert_eq!(
-            serde_json::to_string(&ControlErrorCode::Conflict).unwrap(),
-            "\"conflict\""
-        );
         let shared = ControlError::from(IpcError::new(ErrorCode::NotFound, "not there"));
         assert_eq!(shared.code, ControlErrorCode::NotFound);
         assert_eq!(shared.message, "not there");
@@ -998,6 +1023,7 @@ mod tests {
             token: None,
             pair_code: None,
             persistent: false,
+            replaced_ids: Vec::new(),
         };
         assert_eq!(none.auth().unwrap_err().code, ControlErrorCode::InvalidArgs);
         let empty = Hello {
@@ -1007,6 +1033,7 @@ mod tests {
             token: Some(String::new()),
             pair_code: None,
             persistent: false,
+            replaced_ids: Vec::new(),
         };
         assert_eq!(
             empty.auth().unwrap_err().code,
@@ -1019,6 +1046,7 @@ mod tests {
             token: None,
             pair_code: Some(String::new()),
             persistent: false,
+            replaced_ids: Vec::new(),
         };
         assert_eq!(
             empty_code.auth().unwrap_err().code,
@@ -1032,6 +1060,7 @@ mod tests {
             token: Some(String::new()),
             pair_code: Some("ABCD-EFGH".into()),
             persistent: false,
+            replaced_ids: Vec::new(),
         };
         assert_eq!(
             empty_token_with_code.auth().unwrap_err().code,
@@ -1044,6 +1073,7 @@ mod tests {
             token: Some("tok".into()),
             pair_code: Some(String::new()),
             persistent: false,
+            replaced_ids: Vec::new(),
         };
         assert_eq!(
             token_with_empty_code.auth().unwrap_err().code,
@@ -1056,6 +1086,7 @@ mod tests {
             token: Some(String::new()),
             pair_code: Some(String::new()),
             persistent: false,
+            replaced_ids: Vec::new(),
         };
         assert_eq!(
             both_empty.auth().unwrap_err().code,
@@ -1368,5 +1399,50 @@ mod tests {
         assert_eq!(json, "\"sentinel-Zq93\"");
         let back: SecretWire = serde_json::from_str(&json).unwrap();
         assert_eq!(back.expose(), "sentinel-Zq93");
+    }
+
+    #[test]
+    fn a_half_read_frame_survives_a_competing_select_branch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut a, b) = tokio::io::duplex(4096);
+            let mut reader = FrameReader::new(b, 1024);
+            let frame = ControlFrame::Ping(Ping { nonce: 5 });
+            let bytes = encode_frame(&frame).unwrap();
+            // cut inside the header, then inside the payload: the read is polled first and takes
+            // what is there, then the other branch wins
+            let mut sent = 0;
+            for cut in [2, bytes.len() / 2] {
+                a.write_all(&bytes[sent..cut]).await.unwrap();
+                sent = cut;
+                tokio::select! {
+                    biased;
+                    got = reader.next() => panic!("only a part was written: {got:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+            a.write_all(&bytes[sent..]).await.unwrap();
+            let got = reader.next_within(std::time::Duration::from_secs(1)).await;
+            assert!(
+                matches!(&got, Ok(Ok(Some(f))) if *f == frame),
+                "the frame was corrupted: {got:?}"
+            );
+            // the idle limit counts from the last frame, however often the wait is started again
+            let idle = std::time::Duration::from_millis(120);
+            let mut waits = 0;
+            loop {
+                tokio::select! {
+                    got = reader.next_within(idle) => {
+                        assert!(got.is_err(), "nothing was sent: {got:?}");
+                        break;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => waits += 1,
+                }
+                assert!(waits < 20, "the idle limit started again with every wait");
+            }
+        });
     }
 }

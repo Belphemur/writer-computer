@@ -117,8 +117,37 @@ struct LogInner {
     closed: bool,
 }
 
+impl FollowTail {
+    /// The tail of a chat with no session.
+    pub fn none(after_seq: u64) -> Self {
+        Self {
+            state: AgentSessionState::Ended,
+            events: Vec::new(),
+            gap: after_seq > 0,
+            head: 0,
+            stream: None,
+        }
+    }
+}
+
+/// What a follower gets at once: see [`AgentSessions::follow_snapshot`].
+#[derive(Debug)]
+pub struct FollowTail {
+    pub state: AgentSessionState,
+    /// The events after the asked seq.
+    pub events: Vec<AgentEventEnvelope>,
+    /// They do not continue what the follower has: it reads the note.
+    pub gap: bool,
+    /// The highest published seq (0 with no session).
+    pub head: u64,
+    /// The stream the seqs belong to (`None` with no session).
+    pub stream: Option<String>,
+}
+
 pub struct EventLog {
     chat_id: String,
+    /// Names this log's `seq` numbering: another log of the same chat counts from 1 again.
+    stream: String,
     sink: Sink,
     inner: Mutex<LogInner>,
     wake: Condvar,
@@ -129,6 +158,7 @@ impl EventLog {
     pub fn new(chat_id: String, sink: Sink, spawner: &Spawner) -> std::io::Result<Arc<EventLog>> {
         let log = Arc::new(EventLog {
             chat_id,
+            stream: uuid::Uuid::new_v4().to_string(),
             sink,
             inner: Mutex::new(LogInner {
                 next_seq: 1,
@@ -142,6 +172,10 @@ impl EventLog {
         let pump = Arc::clone(&log);
         spawner.spawn("agent-events", move |_| pump.pump())?;
         Ok(log)
+    }
+
+    pub fn stream(&self) -> &str {
+        &self.stream
     }
 
     pub fn push(&self, event: AgentEvent) {
@@ -198,6 +232,12 @@ impl EventLog {
     /// skips an event its note read has not seen.
     pub fn head(&self) -> u64 {
         self.inner.lock().published
+    }
+
+    /// Has every pushed event left through the sink?
+    fn delivered(&self) -> bool {
+        let g = self.inner.lock();
+        g.published + 1 == g.next_seq
     }
 
     /// `(events after after_seq, resync)`: `resync` is true when the requested seq can no longer
@@ -1145,10 +1185,11 @@ impl AgentSessions {
         label: &str,
         chat_id: &str,
         after_seq: u64,
-    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
+        stream: Option<&str>,
+    ) -> FollowTail {
         match self.get(label, chat_id) {
-            Ok(s) => s.follow_snapshot(after_seq),
-            Err(_) => (AgentSessionState::Ended, Vec::new(), after_seq > 0, 0),
+            Ok(s) => s.follow_snapshot(after_seq, stream),
+            Err(_) => FollowTail::none(after_seq),
         }
     }
 
@@ -1558,6 +1599,24 @@ impl AgentSessions {
             .find(label, chat_id)?
             .map(|s| s.cancel())
             .unwrap_or_default())
+    }
+
+    /// Stop the chat's turn and wait until it has ended and its last event has left through the
+    /// sink (the note's writer has the partial answer), for at most the time after which an
+    /// interrupt with no answer kills the process. The one quiesce of a handoff, on both sides.
+    /// The messages that waited for the turn are told undelivered on the same stream, so the note
+    /// keeps them as not sent. `true`: a turn was stopped.
+    pub fn quiesce(&self, label: &str, chat_id: &str) -> bool {
+        let Ok(Some(session)) = self.find(label, chat_id) else {
+            return false;
+        };
+        let answer = session.cancel();
+        session.report_dropped(answer.dropped);
+        let until = Instant::now() + self.shared.timing.cancel_grace + Duration::from_secs(1);
+        while (session.is_working() || !session.log.delivered()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        answer.stopped
     }
 
     #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments, one line each

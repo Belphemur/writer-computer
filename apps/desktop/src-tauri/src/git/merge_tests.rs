@@ -379,7 +379,7 @@ fn a_real_conflict_offers_only_itself_and_the_keys_are_settled_in_the_view_and_c
     let m2 = with(&m, "status: draft", "status: review");
     let spans = |text: &str| {
         let (fb, fm, ft) = (split_note(STAMPED), split_note(&m2), split_note(text));
-        merge_front(&fb, &fm, &ft, &undecided, Some(&NOW))
+        merge_front(&fb, &fm, &ft, &undecided, Some(&NOW), false)
     };
     let left = spans(&t).unwrap_err();
     assert_eq!(
@@ -389,7 +389,7 @@ fn a_real_conflict_offers_only_itself_and_the_keys_are_settled_in_the_view_and_c
     // with that decided, the result carries the settled keys
     let (fb, fm, ft) = (split_note(STAMPED), split_note(&m2), split_note(&t));
     let theirs_status = |k: &str| (k == "status").then_some(Side::Theirs);
-    let front = merge_front(&fb, &fm, &ft, &theirs_status, Some(&NOW)).unwrap();
+    let front = merge_front(&fb, &fm, &ft, &theirs_status, Some(&NOW), false).unwrap();
     assert!(
         front.contains("status: done") && front.contains("updated_at: 2026-12-12T09:00:00Z"),
         "{front}"
@@ -836,4 +836,167 @@ fn compose_settles_the_keys_by_the_name_the_result_is_written_under() {
         left.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         ["updated_at"]
     );
+}
+
+// ---- a chat note's owner (server-mode spec 3.1) ----------------------------------------------
+
+const CHAT: &str = "---\ntitle: Plan\nwriter-chat-id: c1\nwriter-chat-turns: 1\nwriter-chat-updated: 100\n---\n## user\n\nhello\n";
+
+fn claimed(owner: &str, epoch: u32, at: u32, updated: u32) -> String {
+    with(
+        CHAT,
+        "writer-chat-updated: 100\n",
+        &format!(
+            "writer-chat-updated: {updated}\nwriter-chat-owner: {owner}\nwriter-chat-owner-epoch: {epoch}\nwriter-chat-owner-at: {at}\n"
+        ),
+    )
+}
+
+fn chat_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.starts_with("writer-chat-owner") || l.starts_with("writer-chat-updated"))
+        .collect()
+}
+
+#[test]
+fn two_claims_that_differ_only_in_the_owner_keys_merge_clean() {
+    let (a, b) = (
+        claimed("dev-a", 1, 5000, 200),
+        claimed("dev-b", 1, 6000, 300),
+    );
+    // the ids decide a claim made at the same moment
+    let (c, d) = (
+        claimed("dev-c", 1, 5000, 200),
+        claimed("dev-d", 1, 5000, 300),
+    );
+    for (first, second, owner) in [(&a, &b, "dev-a"), (&c, &d, "dev-c")] {
+        for (mine, theirs) in [(first, second), (second, first)] {
+            let out = clean(&merge(".writer/chats/x.md", CHAT, mine, theirs));
+            assert_eq!(
+                chat_lines(&out),
+                [
+                    "writer-chat-updated: 300".to_string(),
+                    format!("writer-chat-owner: {owner}"),
+                    "writer-chat-owner-epoch: 1".into(),
+                    "writer-chat-owner-at: 5000".into(),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_higher_owner_epoch_wins_all_three_keys() {
+    // the winner is the later claim here, and one side's text changed: neither matters
+    let old = claimed("dev-a", 1, 5000, 200);
+    let new = claimed("dev-b", 2, 6000, 150);
+    for (mine, theirs) in [(&old, &new), (&new, &old)] {
+        for (mine, theirs) in [
+            (mine.clone(), theirs.clone()),
+            (with(mine, "hello", "mine"), with(theirs, "hello", "theirs")),
+        ] {
+            let view = view_parts(".writer/chats/x.md", CHAT, &mine, &theirs, &NOW);
+            assert_eq!(view.properties, []);
+            let out = compose(
+                ".writer/chats/x.md",
+                CHAT,
+                &mine,
+                &theirs,
+                &undecided,
+                "text\n",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                chat_lines(&out),
+                [
+                    "writer-chat-updated: 200",
+                    "writer-chat-owner: dev-b",
+                    "writer-chat-owner-epoch: 2",
+                    "writer-chat-owner-at: 6000"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn two_claims_with_different_messages_ask_once_who_owns_the_chat() {
+    let mine = with(&claimed("dev-a", 1, 5000, 200), "hello", "mine");
+    let theirs = with(&claimed("dev-b", 1, 6000, 300), "hello", "theirs");
+    let Merged::Conflict(c) = merge(".writer/chats/x.md", CHAT, &mine, &theirs) else {
+        panic!("the texts overlap");
+    };
+    assert_eq!(c.hunks.len(), 1);
+    let view = view_parts(".writer/chats/x.md", CHAT, &mine, &theirs, &NOW);
+    assert_eq!(view.properties, c.properties);
+    assert_eq!(
+        c.properties,
+        [PropertyConflict {
+            name: "writer-chat-owner".into(),
+            base: None,
+            mine: Some("writer-chat-owner: this device\n".into()),
+            theirs: Some("writer-chat-owner: the other device\n".into()),
+        }]
+    );
+    let save = |picks: Picks<'_>| {
+        compose(
+            ".writer/chats/x.md",
+            CHAT,
+            &mine,
+            &theirs,
+            picks,
+            "kept\n",
+            None,
+        )
+    };
+    assert_eq!(save(&undecided).unwrap_err(), c.properties);
+    for (side, owner, at) in [(Side::Mine, "dev-a", 5000), (Side::Theirs, "dev-b", 6000)] {
+        let out = save(&|k| (k == "writer-chat-owner").then_some(side)).unwrap();
+        assert_eq!(
+            chat_lines(&out),
+            [
+                "writer-chat-updated: 300".to_string(),
+                format!("writer-chat-owner: {owner}"),
+                "writer-chat-owner-epoch: 1".into(),
+                format!("writer-chat-owner-at: {at}"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_release_of_the_owner_on_one_side_takes_all_three_keys_away() {
+    let owned = claimed("dev-a", 1, 5000, 100);
+    let more = with(&owned, "hello", "hello there");
+    for (mine, theirs) in [(CHAT, &*more), (&*more, CHAT)] {
+        let out = clean(&merge(".writer/chats/x.md", &owned, mine, theirs));
+        assert_eq!(chat_lines(&out), ["writer-chat-updated: 100"]);
+        assert!(out.contains("hello there"));
+    }
+}
+
+#[test]
+fn taking_a_side_whole_never_takes_a_handed_over_chat_back() {
+    let old = with(&claimed("dev-a", 1, 5000, 300), "hello", "old text");
+    let new = with(&claimed("dev-b", 2, 6000, 200), "hello", "new text");
+    // also in a project's chats folder, whatever the stamp rule says of the path
+    for path in [".writer/chats/x.md", "Clients/.chats/x.md"] {
+        let out = take_stamped(path, &old, &new, &NOW);
+        assert!(out.contains("old text"), "{out}");
+        assert_eq!(
+            chat_lines(&out),
+            [
+                "writer-chat-updated: 300",
+                "writer-chat-owner: dev-b",
+                "writer-chat-owner-epoch: 2",
+                "writer-chat-owner-at: 6000"
+            ]
+        );
+        let out = take_stamped(path, &new, &old, &NOW);
+        assert_eq!(out, with(&new, "updated: 200", "updated: 300"));
+        // one epoch: the owner goes with the text the user took
+        let tie = with(&new, "owner-epoch: 2", "owner-epoch: 1");
+        assert_eq!(take_stamped(path, &old, &tie, &NOW), old);
+    }
 }

@@ -69,8 +69,16 @@ impl FollowQueue {
 #[derive(Default)]
 struct HubInner {
     next: u64,
-    subs: HashMap<u64, (String, Sink)>,
+    subs: HashMap<u64, Follower>,
     lagged: HashSet<String>,
+    /// The last seq published of each chat: one that does not go up is a new log's.
+    last_seq: HashMap<String, u64>,
+}
+
+struct Follower {
+    chat_id: String,
+    sink: Sink,
+    restarted: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// The per-`AgentSessions` follow subscribers, keyed by chat. One hub is shared by every session
@@ -86,13 +94,43 @@ impl FollowHub {
         }
     }
 
-    /// Add a subscriber for `chat_id`; returns its subscription handle.
-    pub fn subscribe(&self, chat_id: &str, sink: Sink) -> u64 {
+    /// Add a subscriber for `chat_id`; returns its subscription handle. `restarted` is called
+    /// when what follows is not the stream the subscriber has been reading ([`Self::restart`]).
+    pub fn subscribe(
+        &self,
+        chat_id: &str,
+        sink: Sink,
+        restarted: Arc<dyn Fn() + Send + Sync>,
+    ) -> u64 {
         let mut g = self.inner.lock();
         g.next = g.next.wrapping_add(1).max(1);
         let id = g.next;
-        g.subs.insert(id, (chat_id.to_string(), sink));
+        g.subs.insert(
+            id,
+            Follower {
+                chat_id: chat_id.to_string(),
+                sink,
+                restarted,
+            },
+        );
         id
+    }
+
+    /// The chat's stream ended for its followers: it got a new log, or it left this host. Each is
+    /// told, so it reads the note and subscribes again.
+    pub fn restart(&self, chat_id: &str) {
+        let told: Vec<_> = {
+            let mut g = self.inner.lock();
+            g.last_seq.remove(chat_id);
+            g.subs
+                .values()
+                .filter(|f| f.chat_id == chat_id)
+                .map(|f| Arc::clone(&f.restarted))
+                .collect()
+        };
+        for restarted in told {
+            restarted();
+        }
     }
 
     pub fn unsubscribe(&self, id: u64) {
@@ -101,13 +139,25 @@ impl FollowHub {
 
     /// Deliver one envelope to every subscriber of its chat. Sinks are cloned under the lock so
     /// a slow or re-entrant callback can never hold the hub lock (the pump thread keeps moving).
+    /// A seq that does not go up comes from a new log of the chat: its followers hear of the
+    /// restart first.
     pub fn publish(&self, envelope: &AgentEventEnvelope) {
+        let new_log = self
+            .inner
+            .lock()
+            .last_seq
+            .get(&envelope.chat_id)
+            .is_some_and(|last| envelope.seq <= *last);
+        if new_log {
+            self.restart(&envelope.chat_id);
+        }
         let targets: Vec<Sink> = {
-            let g = self.inner.lock();
+            let mut g = self.inner.lock();
+            g.last_seq.insert(envelope.chat_id.clone(), envelope.seq);
             g.subs
                 .values()
-                .filter(|(chat, _)| chat == &envelope.chat_id)
-                .map(|(_, sink)| Arc::clone(sink))
+                .filter(|f| f.chat_id == envelope.chat_id)
+                .map(|f| Arc::clone(&f.sink))
                 .collect()
         };
         for sink in targets {
@@ -131,7 +181,7 @@ impl FollowHub {
             .lock()
             .subs
             .values()
-            .filter(|(chat, _)| chat == chat_id)
+            .filter(|f| f.chat_id == chat_id)
             .count()
     }
 }
@@ -167,6 +217,7 @@ mod tests {
         let id = hub.subscribe(
             "chat-a",
             Arc::new(move |e| seen_a.lock().push((e.chat_id.clone(), e.seq))),
+            Arc::new(|| {}),
         );
         let other = Arc::new(AtomicUsize::new(0));
         let other_count = Arc::clone(&other);
@@ -175,6 +226,7 @@ mod tests {
             Arc::new(move |_| {
                 other_count.fetch_add(1, Ordering::SeqCst);
             }),
+            Arc::new(|| {}),
         );
         for seq in 1..=3 {
             hub.publish(&env("chat-a", seq));
@@ -280,16 +332,15 @@ mod tests {
         }
         // wait until the pump has moved every event into the ring
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut delivered = 0;
         loop {
-            let delivered = rx.try_iter().count();
-            let seen = log.snapshot_with_gap(0).0.len();
-            if seen == RING_CAP {
-                assert!(delivered >= RING_CAP);
+            delivered += rx.try_iter().count();
+            if delivered == total {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "pump did not drain (seen {seen})"
+                "pump did not drain (delivered {delivered})"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

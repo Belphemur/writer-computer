@@ -33,6 +33,7 @@ vi.mock("@features/agent/web/stores/agent-store", async (importOriginal) => {
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { pickDropdownValue } from "@tests/helpers/dropdown";
 import { CHAT_OWNERSHIP_REFUSED } from "@features/agent/web/stores/agent-store";
+import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import { HistoryList } from "@features/agent/web/components/history-list";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { serializeChatNote, emptyMeta } from "@features/agent/web/lib/chat-note";
@@ -223,6 +224,27 @@ describe("HistoryList", () => {
     expect(editor.renamed).toEqual([
       ["/vault/P/.chats/alpha.md", "/vault/P/.chats/renamed-chat-alpha.md"],
     ]);
+    useWorkspaceStore.setState({ root: null });
+  });
+
+  it("an action on a row older than the note's last rename still moves the tab", async () => {
+    useWorkspaceStore.setState({ root: "/vault" });
+    await mount();
+    // an automatic title renamed the file since the list was read: the tab is there now
+    useChatFamilyStore.getState().adopt({ ...chats[0]!, path: "P/.chats/titled-alpha.md" });
+    editor.renamed.length = 0;
+    vi.mocked(client.action).mockImplementationOnce(async () => ({
+      ...chats[0]!,
+      pinned: true,
+      path: "P/.chats/again-alpha.md",
+    }));
+    await pick(rows()[0], "Pin");
+    await flush();
+    expect(editor.renamed).toContainEqual([
+      "/vault/P/.chats/titled-alpha.md",
+      "/vault/P/.chats/again-alpha.md",
+    ]);
+    useChatFamilyStore.setState({ byId: {} });
     useWorkspaceStore.setState({ root: null });
   });
 

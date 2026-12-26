@@ -181,6 +181,22 @@ pub enum ChatStoreError {
     },
 }
 
+impl ChatStoreError {
+    /// Why a save failed, in words fit for a log line or a chat: never a path, a title or text of
+    /// the note. The store keeps only the text of an io error, so its `(os error N)` is the kind.
+    pub fn save_reason(&self) -> &'static str {
+        match self {
+            ChatStoreError::Io(m) if m.contains("(os error 28)") => "no space left",
+            ChatStoreError::Io(m) if m.contains("(os error 30)") => "the disk is read-only",
+            ChatStoreError::Io(m) if m.contains("(os error 13)") => "no permission to write",
+            ChatStoreError::Io(_) => "the chat note could not be written",
+            ChatStoreError::NotFound(_) => "the chat note is missing",
+            ChatStoreError::Invalid(_) => "the chat note could not be read",
+            ChatStoreError::OwnershipChanged { .. } => "another device owns the chat",
+        }
+    }
+}
+
 impl From<std::io::Error> for ChatStoreError {
     fn from(e: std::io::Error) -> Self {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -754,6 +770,12 @@ fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
         b -= 1;
     }
     &lines[a..b]
+}
+
+/// The handoff comment a whole note carries (the last valid one), if any.
+pub fn handoff_comment(markdown: &str) -> Option<HandoffComment> {
+    let body_start = chat_frontmatter(markdown)?.body_start;
+    parse_body(&markdown[body_start..]).handoff
 }
 
 /// Parse the part of a note after its frontmatter. Lenient: a hand-edited note with a missing
@@ -2036,7 +2058,11 @@ pub fn adopt_owned_handoff(
             "writer-chat-id does not match the chat id".into(),
         ));
     }
-    if meta.owner.as_deref() != Some(device_id) || meta.owner_epoch != Some(expected_epoch) {
+    // a connection opened before this device's host name changed hands notes to the id it had then
+    let mine = |owner: Option<&str>| {
+        owner.is_some_and(|o| crate::device::is_own_replaced_id(device_id, o))
+    };
+    if !mine(meta.owner.as_deref()) || meta.owner_epoch != Some(expected_epoch) {
         return Err(ChatStoreError::Invalid(
             "the handoff note is not owned by this device at the expected epoch".into(),
         ));
@@ -2064,7 +2090,7 @@ pub fn adopt_owned_handoff(
                 return Err(ownership_changed(&disk_meta));
             }
             if disk_epoch == expected_epoch {
-                if owned && disk_meta.owner.as_deref() != Some(device_id) {
+                if owned && !mine(disk_meta.owner.as_deref()) {
                     return Err(ownership_changed(&disk_meta));
                 }
                 if owned {

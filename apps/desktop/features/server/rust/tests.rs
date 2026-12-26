@@ -887,6 +887,7 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
     let budgets = [
         ("host.info", control::HOST_INFO),
         ("credentials.put", control::CREDENTIALS_PUT),
+        ("credentials.delete", control::CREDENTIALS_PUT),
         ("agents.install", control::INSTALL),
         ("agents.update", control::INSTALL),
         ("logs.tail", control::SHORT),
@@ -994,6 +995,7 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
         token: Some(token.clone()),
         pair_code: None,
         persistent: false,
+        replaced_ids: Vec::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1095,6 +1097,7 @@ fn control_calls_time_out_near_the_one_overall_budget_against_a_stalled_handshak
         token: Some("token".into()),
         pair_code: None,
         persistent: false,
+        replaced_ids: Vec::new(),
     };
     let pin = "0".repeat(64);
     let budget = std::time::Duration::from_millis(300);
@@ -2881,6 +2884,8 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         device_id: "device-id".into(),
         vault: "vault".into(),
         features: vec!["code-files".into()],
+        safe_mode: false,
+        crash_disabled: vec!["gateway".into()],
         agents: vec![HostAgent {
             backend: "claude".into(),
             installed: true,
@@ -2905,6 +2910,8 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
     assert_eq!(json["deviceId"], "device-id");
     assert_eq!(json["pairedDevices"], 2);
     assert_eq!(json["features"][0], "code-files");
+    assert_eq!(json["safeMode"], false);
+    assert_eq!(json["crashDisabled"][0], "gateway");
     assert_eq!(json["agents"][0]["backend"], "claude");
     assert_eq!(json["agents"][0]["ok"], true);
     assert_eq!(json["agents"][0]["minVersion"], serde_json::Value::Null);
@@ -3712,6 +3719,7 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
         token: Some("wrong-token".into()),
         pair_code: None,
         persistent: false,
+        replaced_ids: Vec::new(),
     };
     // a silent first address gets its share; the second answers Unauthorized
     let peer = StallingPeer::start();
@@ -4151,6 +4159,32 @@ fn handoff_accepts_a_chat_owned_by_a_replaced_device_id() {
     assert_eq!(summary.owner_epoch, Some(2));
     assert!(md.contains("<!-- writer:handoff "), "{md}");
     assert!(md.contains(&format!("\"from\":\"{old_id}\"")), "{md}");
+
+    // a connection opened before the host name changed takes it back for the id it had then
+    let at_host = chat_store::meta_from_text(&md).unwrap().unwrap();
+    let (back, epoch) = chat_store::handoff(
+        &vault,
+        chat_id,
+        &chat_store::ExpectedWriter::from_meta(&at_host),
+        old_id,
+        chat_store::handoff_comment(&md).unwrap(),
+        9_000,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    let path = chat_store::find(&vault, chat_id).unwrap().unwrap();
+    std::fs::write(&path, &md).unwrap();
+    let adopted = chat_store::adopt_owned_handoff(
+        &vault,
+        chat_id,
+        &current,
+        &back,
+        epoch,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    assert_eq!(adopted.owner_epoch, Some(3));
+    assert_eq!(chat_store::load(&vault, chat_id).unwrap().1, back);
 }
 
 // ----- server mode fix round 9: persistent address update and take without an open tab -----
@@ -4202,6 +4236,15 @@ impl ControlStub {
         identity: &crate::control::identity::ControlIdentity,
         take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
     ) -> Self {
+        Self::start_losing(identity, take_reply, 0)
+    }
+
+    /// [`Self::start`], closing the connection instead of answering the first `lost` takes.
+    fn start_losing(
+        identity: &crate::control::identity::ControlIdentity,
+        take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
+        lost: usize,
+    ) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -4220,6 +4263,7 @@ impl ControlStub {
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
         let hellos_thread = std::sync::Arc::clone(&hellos);
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(lost));
         let stop_thread = std::sync::Arc::clone(&stop);
         let join = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -4248,6 +4292,7 @@ impl ControlStub {
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
                     let hellos_thread = std::sync::Arc::clone(&hellos_thread);
+                    let lost = std::sync::Arc::clone(&lost);
                     let stop_thread = std::sync::Arc::clone(&stop_thread);
                     tokio::spawn(async move {
                         let Ok(Ok(tls)) = tokio::time::timeout(
@@ -4350,6 +4395,14 @@ impl ControlStub {
                                     ));
                                     let give = *give_thread.lock().unwrap();
                                     if cmd == "ownership.give" && give == GiveReply::Hangup {
+                                        return;
+                                    }
+                                    let lose = |n: usize| n.checked_sub(1);
+                                    if cmd == "ownership.take"
+                                        && lost
+                                            .try_update(Ordering::SeqCst, Ordering::SeqCst, lose)
+                                            .is_ok()
+                                    {
                                         return;
                                     }
                                     let outcome =
@@ -4830,6 +4883,23 @@ fn owned_note(app: &tauri::App<MockRuntime>, root: &Path) -> String {
     chat_id
 }
 
+/// Rewrites who owns the note, as a sync that brings another device's copy does.
+fn set_owner(root: &Path, chat_id: &str, owner: &str, epoch: u32) {
+    use crate::agent::chat_store;
+    let path = chat_store::find(root, chat_id).unwrap().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let kept: Vec<_> = text
+        .lines()
+        .filter(|l| !l.starts_with("writer-chat-owner"))
+        .collect();
+    let owned = kept.join("\n").replacen(
+        "writer-chat-title:",
+        &format!("writer-chat-owner: {owner}\nwriter-chat-owner-epoch: {epoch}\nwriter-chat-owner-at: 1000\nwriter-chat-title:"),
+        1,
+    );
+    std::fs::write(&path, owned + "\n").unwrap();
+}
+
 fn owner_of(root: &Path, chat_id: &str) -> Option<String> {
     crate::agent::chat_store::load(root, chat_id)
         .unwrap()
@@ -4911,7 +4981,8 @@ fn a_configured_host_is_connected_without_any_command() {
     assert!(connected, "no Hello after the host was added");
 }
 
-/// The launch path: the host is already stored when the feature starts.
+/// The launch path: the host is already stored when the feature starts, and so is a chat it was
+/// given and never confirmed.
 #[test]
 fn a_stored_host_is_connected_when_the_feature_starts() {
     let _g = app_lock();
@@ -4930,12 +5001,25 @@ fn a_stored_host_is_connected_when_the_feature_starts() {
     let mut record = record_with("host-1", None, None);
     record.address = stub.addr.to_string();
     record.host_id = identity.host_id.clone();
+    let host_device = record.device_id.clone();
     let pin = identity.pin.clone();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    let chat_id = unowned_note(&root);
+    set_owner(&root, &chat_id, &host_device, 2);
+    let give = store::PendingGive {
+        host: "host-1".into(),
+        vault: root.clone(),
+        chat_id,
+        epoch: 2,
+    };
     let mut app = mock_builder()
         .setup(move |app| {
             let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
             let data = app.path().app_data_dir().unwrap();
             store::save_host_and_secret(&data, &secrets, record, Some(("tok", &pin))).unwrap();
+            store::add_pending_give(&data, give).unwrap();
             app.manage(secrets);
             app.manage(crate::state::AppState::new());
             install_features(app.handle(), vec![&Server], &settings);
@@ -4948,8 +5032,14 @@ fn a_stored_host_is_connected_when_the_feature_starts() {
     let connected = wait_for(std::time::Duration::from_secs(5), || {
         !stub.hellos.lock().unwrap().is_empty()
     });
+    let data = app.path().app_data_dir().unwrap();
+    let settled = wait_for(std::time::Duration::from_secs(5), || {
+        store::pending_gives(&data, "host-1").unwrap().is_empty()
+    });
     server_registry(&app).unwrap().stop_all();
     assert!(connected, "no Hello after the feature started");
+    assert!(settled, "the give of the last run is still pending");
+    assert_eq!(gives(&stub), 1);
 }
 
 /// The host cannot be reached: nothing is given away.
@@ -5745,6 +5835,59 @@ fn a_failed_handoff_leaves_the_note_as_it_was() {
     }
 }
 
+/// The summary takes minutes: the chat goes only as it was when the summary began. Another device
+/// that took it meanwhile keeps it, an unowned one too; the pane's own claim of it is no change.
+#[test]
+fn a_chat_that_changed_hands_during_the_summary_is_not_handed_off() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    for (owned, taker, epoch, moves) in [
+        (true, "other-device", 2, false),
+        (true, device.as_str(), 2, false),
+        (false, "other-device", 1, false),
+        (false, device.as_str(), 1, true),
+    ] {
+        let (_vault, root) = open_vault(&app);
+        let chat_id = if owned {
+            owned_note(&app, &root)
+        } else {
+            unowned_note(&root)
+        };
+        let asked = std::cell::Cell::new(0);
+        // the second question comes after the summary
+        let may_go = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                set_owner(&root, &chat_id, taker, epoch);
+            }
+            Ok(())
+        };
+        let registry =
+            connections::ConnectionRegistry::new(crate::features::scope::Spawner::detached());
+        let done = connections::desktop_handoff_to_host(
+            app.handle(),
+            &registry,
+            connections::HandoffTo {
+                chat_id: &chat_id,
+                host_id: "host-1",
+                device_id: "host-device",
+                sessions: None,
+                may_go: &may_go,
+            },
+        );
+        let case = format!("owned: {owned}, taken by {taker}");
+        assert_eq!(asked.get(), 2, "{case}");
+        assert_eq!(done.is_ok(), moves, "{case}");
+        let owner = if moves { "host-device" } else { taker };
+        assert_eq!(owner_of(&root, &chat_id).as_deref(), Some(owner), "{case}");
+        let pending = store::pending_gives(&data, "host-1").unwrap();
+        assert_eq!(pending.len(), usize::from(moves), "{case}");
+    }
+}
+
 /// What the scanner makes of terminal output, in one piece and split after each character.
 fn scan_login(text: &str) -> (String, Option<String>) {
     let run = |pieces: &[&str]| {
@@ -6124,4 +6267,75 @@ fn setup_says_what_it_is_doing() {
         *seen.lock().unwrap(),
         ["pull", "start", "open-vault", "pair"].map(|phase| json!({ "phase": phase }))
     );
+}
+
+#[test]
+fn a_take_whose_answer_was_lost_is_asked_again_and_adopted() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let (_vault, root) = open_vault(&app);
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "77777777-7777-4777-8777-777777777777";
+    let fixed = note
+        .replace(
+            &crate::agent::chat_store::meta_from_text(&note)
+                .unwrap()
+                .unwrap()
+                .chat_id,
+            chat_id,
+        )
+        .replace(
+            "writer-chat-title: Plan the Q4 review",
+            &format!(
+                "writer-chat-title: Plan the Q4 review\nwriter-chat-owner: {device}\nwriter-chat-owner-epoch: 3\nwriter-chat-owner-at: 1000"
+            ),
+        );
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let stub = ControlStub::start_losing(
+        &identity,
+        Some(crate::control::protocol::OwnershipTakeReply {
+            markdown: fixed,
+            epoch: 3,
+        }),
+        1,
+    );
+    add_host(&app, &identity, &stub.addr.to_string());
+    assert!(
+        crate::agent::chat_store::find(&root, chat_id)
+            .unwrap()
+            .is_none(),
+        "the chat note is not present in the vault yet"
+    );
+    let reply = call(
+        &app,
+        "server_ownership_take",
+        json!({"hostId": "host-1", "chatId": chat_id, "requestId": "req-1"}),
+    )
+    .unwrap();
+    assert_eq!(reply["epoch"], 3);
+    let (summary, _) = crate::agent::chat_store::load(&root, chat_id).unwrap();
+    assert_eq!(summary.owner.as_deref(), Some(device.as_str()));
+    assert_eq!(summary.owner_epoch, Some(3));
+    let takes: Vec<_> = stub
+        .call_args
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(cmd, _)| cmd == "ownership.take")
+        .map(|(_, args)| args["requestId"].clone())
+        .collect();
+    assert_eq!(
+        takes,
+        ["req-1", "req-1"],
+        "asked once more, as the same take"
+    );
+    server_registry(&app).unwrap().stop_all();
 }

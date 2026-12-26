@@ -710,6 +710,12 @@ fn handle_control_with(
                         if let Some(err) = live.as_ref().and_then(|rt| rt.init_error()) {
                             status.state = "failed".to_string();
                             status.last_error = Some(err);
+                        } else if live.is_none() {
+                            // off, and not because the user turned it off
+                            status.last_error = host
+                                .features()
+                                .and_then(|f| f.containment.recovery().reason("gateway"))
+                                .map(str::to_string);
                         }
                         core::control::status_value(&status).map_err(internal)
                     }
@@ -959,14 +965,18 @@ impl Feature for Gateway {
         }
     }
 
-    fn flush_host_chat(&self, host: &dyn Host, chat_id: &str) {
+    fn flush_host_chat(
+        &self,
+        host: &dyn Host,
+        chat_id: &str,
+    ) -> Result<(), crate::agent::chat_store::ChatStoreError> {
         let Some(rt) = runtime(host) else {
-            return;
+            return Ok(());
         };
         let Some(agent) = rt.inner.lock().host_agent.clone() else {
-            return;
+            return Ok(());
         };
-        agent.flush_chat(chat_id);
+        agent.flush_chat(chat_id)
     }
 
     fn host_chat_changed(&self, host: &dyn Host, _chat_id: &str) {
@@ -978,5 +988,7 @@ impl Feature for Gateway {
     }
 }
 
+#[cfg(test)]
+mod take_tests;
 #[cfg(test)]
 mod tests;

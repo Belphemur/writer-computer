@@ -17,10 +17,14 @@
 //! - **The two stamp keys** (`created_at`, `updated_at`, ADR 2026-12-18): in a note that
 //!   [`note_stamp::eligible`] names, a change of either key on both sides is never a conflict and
 //!   never offered: [`Stamping`] settles it (the later `updated_at`, the earlier `created_at`).
+//! - **A chat note's owner keys and updated time** are settled by [`merge_chat`]: the owner keys as
+//!   one choice, asked at most once.
 //!
 //! A conflict never produces text with markers: [`Conflict`] names the overlapping hunks and the
 //! conflicting properties, for the status and (phase 4) the merge view.
 
+use super::merge_chat::{self, Owner};
+use crate::agent::api::CHAT_UPDATED;
 use crate::index::{frontmatter, patch};
 use crate::note_stamp::{self, Stamping};
 use crate::text_diff::lines::{diff_lines, Edit};
@@ -329,12 +333,14 @@ fn readable<'a>(
 }
 
 /// The merged front matter text (between the fences), or the properties that conflict.
+/// `text_merges`: the bodies merge without a conflict.
 fn merge_properties(
     base: &str,
     mine: &str,
     theirs: &str,
     picks: Picks<'_>,
     stamping: Option<&Stamping>,
+    text_merges: bool,
 ) -> Result<String, Vec<PropertyConflict>> {
     let spans = |t: &str| patch::entry_spans(t).ok();
     let (Some(sb), Some(sm), Some(st)) = (spans(base), spans(mine), spans(theirs)) else {
@@ -355,21 +361,43 @@ fn merge_properties(
         };
     };
     let (eb, em, et) = (entries(base, &sb), entries(mine, &sm), entries(theirs, &st));
-    // who settles a property both sides changed differently: the stamp rule for the two stamp keys
-    // (a side that holds the key twice has no value to read), else the user's pick
+    let mut conflicts = Vec::new();
+    // a chat's owner keys take one side together, whatever each of them would do alone
+    let owner = merge_chat::owner_side(
+        Owner::of(|k| eb.get(k).copied()),
+        Owner::of(|k| em.get(k).copied()),
+        Owner::of(|k| et.get(k).copied()),
+        picks,
+        text_merges,
+    )
+    .map(|side| {
+        side.unwrap_or_else(|ask| {
+            conflicts.push(ask);
+            Side::Mine
+        })
+    });
+    let owner_of = |key: &str| owner.filter(|_| merge_chat::OWNER_KEYS.contains(&key));
+    // who settles a property both sides changed differently: the owner's side, the stamp rule for
+    // the two stamp keys (a side that holds the key twice has no value to read), the later updated
+    // time of a chat, else the user's pick
     let settled = |key: &str, m: Option<&&str>, t: Option<&&str>| {
-        stamping
-            .and_then(|s| {
-                s.side(
-                    key,
-                    readable(&sm, key, m.copied()),
-                    readable(&st, key, t.copied()),
-                )
-            })
+        let (m, t) = (
+            readable(&sm, key, m.copied()),
+            readable(&st, key, t.copied()),
+        );
+        owner_of(key)
+            .or_else(|| stamping.and_then(|s| s.side(key, m, t)))
+            .or_else(|| merge_chat::updated_side(key, m, t))
             .or_else(|| picks(key))
     };
+    let choose = |key: &str, b: Option<&&str>, m: Option<&&str>, t: Option<&&str>| {
+        if owner_of(key).is_some() {
+            Pick::Conflict
+        } else {
+            pick(b, m, t)
+        }
+    };
     let mut emitted = std::collections::BTreeSet::new();
-    let mut conflicts = Vec::new();
     let mut out = String::new();
     let mut cursor = 0;
     // mine's skeleton: its own gaps and comments stay; each entry takes its decision
@@ -381,7 +409,7 @@ fn merge_properties(
             em.get(key.as_str()),
             et.get(key.as_str()),
         );
-        match pick(b, m, t) {
+        match choose(key, b, m, t) {
             Pick::Mine => out.push_str(&mine[range.clone()]),
             Pick::Theirs => {
                 if let Some(t) = t {
@@ -417,7 +445,7 @@ fn merge_properties(
             continue;
         }
         let (b, t) = (eb.get(key.as_str()), et.get(key.as_str()));
-        match pick(b, None, t) {
+        match choose(key, b, None, t) {
             Pick::Mine => {}
             Pick::Theirs => added.push_str(&with_newline((*t.expect("changed")).to_string())),
             Pick::Conflict => match settled(key, None, t) {
@@ -470,12 +498,14 @@ fn split_note(text: &str) -> Option<Fm<'_>> {
 
 /// The front matter of a merged note (fences included, `""` when neither side has any): the
 /// properties both sides changed differently are decided by `picks`, else returned undecided.
+/// `text_merges`: the bodies merge without a conflict (it decides who owns a chat).
 fn merge_front(
     fb: &Option<Fm<'_>>,
     fm: &Option<Fm<'_>>,
     ft: &Option<Fm<'_>>,
     picks: Picks<'_>,
     stamping: Option<&Stamping>,
+    text_merges: bool,
 ) -> Result<String, Vec<PropertyConflict>> {
     // the skeleton (fences) comes from mine, else from theirs
     let (skeleton, m_in, t_in) = match (fm, ft) {
@@ -485,7 +515,7 @@ fn merge_front(
         (None, Some(t)) => (t, "", t.inner),
     };
     let b_in = fb.as_ref().map_or("", |f| f.inner);
-    let inner = merge_properties(b_in, m_in, t_in, picks, stamping)?;
+    let inner = merge_properties(b_in, m_in, t_in, picks, stamping, text_merges)?;
     Ok(format!("{}{}{}", skeleton.open, inner, skeleton.close))
 }
 
@@ -506,8 +536,9 @@ fn merge_markdown(
         &body_of(mine, &fm),
         &body_of(theirs, &ft),
     );
-    let front = merge_front(&fb, &fm, &ft, &undecided, stamping);
-    match (front, body.clean()) {
+    let merged_body = body.clean();
+    let front = merge_front(&fb, &fm, &ft, &undecided, stamping, merged_body.is_some());
+    match (front, merged_body) {
         (Ok(front), Some(merged_body)) => Ok(format!("{front}{merged_body}")),
         (front, _) => Err(Conflict {
             hunks: body.conflicts(),
@@ -547,9 +578,16 @@ pub fn view_parts(
             &body_of(mine, &fm),
             &body_of(theirs, &ft),
         );
-        let properties = merge_front(&fb, &fm, &ft, &undecided, stamping.for_path(path))
-            .err()
-            .unwrap_or_default();
+        let properties = merge_front(
+            &fb,
+            &fm,
+            &ft,
+            &undecided,
+            stamping.for_path(path),
+            body.clean().is_some(),
+        )
+        .err()
+        .unwrap_or_default();
         return ViewParts {
             markdown: true,
             properties,
@@ -590,20 +628,31 @@ pub fn compose(
         return Ok(body.to_string());
     }
     let (fb, fm, ft) = (split_note(base), split_note(mine), split_note(theirs));
+    // as the view found it: `body` is the user's result, not one of the three texts
+    let text_merges = merge_text(
+        &body_of(base, &fb),
+        &body_of(mine, &fm),
+        &body_of(theirs, &ft),
+    )
+    .clean()
+    .is_some();
     Ok(format!(
         "{}{body}",
-        merge_front(&fb, &fm, &ft, picks, stamping)?
+        merge_front(&fb, &fm, &ft, picks, stamping, text_merges)?
     ))
 }
 
 /// A whole side taken (the merge view's "Take mine" and "Take theirs", `writer git:resolve`):
 /// `taken` as it is, except the two stamp keys, which `stamping` settles over both sides as in
 /// every merge (the earlier `created_at`, the later `updated_at`; a value that does not read loses,
-/// a tie or no value that reads keeps `taken`'s). Only for a note `path` names, the path the
-/// result is written to ([`note_stamp::eligible`]); any other file is `taken` byte for byte, and
+/// a tie or no value that reads keeps `taken`'s), only for a note `path` names, the path the
+/// result is written to ([`note_stamp::eligible`]). A chat's owner keys come from the other side
+/// when its epoch is higher (the chat was handed over; taking the text does not take it back), and
+/// its updated time is the later one ([`merge_chat`]). Any other file is `taken` byte for byte, and
 /// so is a `taken` whose front matter cannot be read safely (an opening fence never closed).
 pub fn take_stamped(path: &str, taken: &str, other: &str, stamping: &Stamping) -> String {
-    let (Some(stamping), Some(fo)) = (stamping.for_path(path), split_note(other)) else {
+    let stamping = stamping.for_path(path);
+    let Some(fo) = split_note(other).filter(|_| is_markdown(path)) else {
         return taken.to_string();
     };
     if frontmatter::is_unterminated(taken) {
@@ -616,13 +665,28 @@ pub fn take_stamped(path: &str, taken: &str, other: &str, stamping: &Stamping) -
     };
     let (et, eo) = (entries(t_in, &st), entries(fo.inner, &so));
     // the keys the other side's entry settles: `taken` stands for mine, so a tie keeps it
-    let wins: Vec<&str> = note_stamp::KEYS
-        .into_iter()
-        .filter(|&key| {
-            let (t, o) = (et.get(key).copied(), eo.get(key).copied());
-            stamping.side(key, readable(&st, key, t), readable(&so, key, o)) == Some(Side::Theirs)
-        })
-        .collect();
+    let sides = |key: &str| {
+        let (t, o) = (et.get(key).copied(), eo.get(key).copied());
+        (readable(&st, key, t), readable(&so, key, o))
+    };
+    let mut wins: Vec<&str> = Vec::new();
+    if let Some(stamping) = stamping {
+        wins.extend(note_stamp::KEYS.into_iter().filter(|key| {
+            let (t, o) = sides(key);
+            stamping.side(key, t, o) == Some(Side::Theirs)
+        }));
+    }
+    // a taken side without front matter is no chat note
+    if ft.is_some() {
+        let (t, o) = (Owner::of(|k| sides(k).0), Owner::of(|k| sides(k).1));
+        if t.yields_to(&o) {
+            wins.extend(merge_chat::OWNER_KEYS);
+        }
+        let (t, o) = sides(CHAT_UPDATED);
+        if merge_chat::updated_side(CHAT_UPDATED, t, o) == Some(Side::Theirs) {
+            wins.push(CHAT_UPDATED);
+        }
+    }
     if wins.is_empty() {
         return taken.to_string();
     }
@@ -635,13 +699,17 @@ pub fn take_stamped(path: &str, taken: &str, other: &str, stamping: &Stamping) -
             inner.push_str(&t_in[range.clone()]);
         } else if emitted.insert(key.as_str()) {
             // a key `taken` holds twice gets the other's entry once
-            inner.push_str(&with_newline(eo[key.as_str()].to_string()));
+            if let Some(o) = eo.get(key.as_str()) {
+                inner.push_str(&with_newline(o.to_string()));
+            }
         }
     }
     inner.push_str(&t_in[cursor..]);
     for key in wins.iter().filter(|k| !et.contains_key(*k)) {
-        inner = with_newline(inner);
-        inner.push_str(&with_newline(eo[key].to_string()));
+        if let Some(o) = eo.get(key) {
+            inner = with_newline(inner);
+            inner.push_str(&with_newline(o.to_string()));
+        }
     }
     // the fences come from `taken`, else from the other side (as in a merge)
     match ft {

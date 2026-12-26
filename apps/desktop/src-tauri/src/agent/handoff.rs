@@ -6,7 +6,7 @@
 use super::branch::{self, BranchError, Fallback, SummarySource};
 use super::branch_notes;
 use super::chat_store::{
-    self, ChatStoreError, ExpectedWriter, HandoffComment, HandoffSource, OnWrite,
+    self, ChatMeta, ChatStoreError, ExpectedWriter, HandoffComment, HandoffSource, OnWrite,
 };
 use super::session::AgentSessions;
 use super::title::TitleAsker;
@@ -63,6 +63,9 @@ fn take_key(root: &Path, chat_id: &str, request_id: &str) -> TakeKey {
 
 /// Register an in-flight host take-over; its [`TakeGuard::cancel_token`] is passed to
 /// [`host_take_over`].
+///
+/// A take repeated under the request id of one that still runs does not hide it: the first stays
+/// the one [`cancel_take`] reaches (the repeat is answered `conflict` by the chat's gate).
 pub fn begin_take(root: &Path, chat_id: &str, request_id: &str) -> TakeGuard {
     let key = take_key(root, chat_id, request_id);
     let slot = Arc::new(TakeSlot {
@@ -72,7 +75,8 @@ pub fn begin_take(root: &Path, chat_id: &str, request_id: &str) -> TakeGuard {
     takes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone(), Arc::clone(&slot));
+        .entry(key.clone())
+        .or_insert_with(|| Arc::clone(&slot));
     TakeGuard { key, slot }
 }
 
@@ -107,6 +111,28 @@ impl TakeCancel {
         *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) == TakeState::Cancelled
     }
 
+    /// Cancel the take if it has not begun its handoff write: `true` when it will never write
+    /// ownership, `false` when it is already committing or done.
+    pub fn cancel(&self) -> bool {
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            TakeState::Running | TakeState::Cancelled => {
+                *state = TakeState::Cancelled;
+                self.slot.cv.notify_all();
+                true
+            }
+            TakeState::Committing | TakeState::Done => false,
+        }
+    }
+
+    /// Cancels the take when dropped: held by the command's future, which is dropped before its
+    /// end only when the command's deadline passed. A take whose caller was answered `timeout`
+    /// then never commits. (A lost connection does not drop it: the take may be past its write,
+    /// and the requester asks again.)
+    pub fn on_drop(&self) -> CancelOnDrop {
+        CancelOnDrop(self.clone())
+    }
+
     /// Run the final handoff write unless the take was cancelled: the check and the commit are
     /// one critical section against [`cancel_take`], which answers cancelled only while
     /// `Running`, so an acknowledged cancel can never be followed by ownership moving.
@@ -128,6 +154,15 @@ impl TakeCancel {
     }
 }
 
+/// See [`TakeCancel::on_drop`].
+pub struct CancelOnDrop(TakeCancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Cancel an in-flight host take-over by its request id: `true` when the take was still running
 /// (or already cancelled) and will abort before writing ownership; `false` when it is already
 /// committing its handoff or is gone.
@@ -138,18 +173,7 @@ pub fn cancel_take(root: &Path, chat_id: &str, request_id: &str) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
-    let Some(slot) = slot else {
-        return false;
-    };
-    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-    match *state {
-        TakeState::Running | TakeState::Cancelled => {
-            *state = TakeState::Cancelled;
-            slot.cv.notify_all();
-            true
-        }
-        TakeState::Committing | TakeState::Done => false,
-    }
+    slot.is_some_and(|slot| TakeCancel { slot }.cancel())
 }
 
 /// What a handoff summary came from.
@@ -285,24 +309,22 @@ pub fn summarize_chat(
 }
 
 /// Write the handoff note: bump epoch, set owner `to_device`, drop the machine-local session
-/// keys and append the handoff comment. The caller has already quiesced the chat.
+/// keys and append the handoff comment. The caller has already quiesced the chat. `expected` is
+/// the owner and epoch the caller saw when it checked ownership, before the summary: a note that
+/// changed hands meanwhile (a sync) is refused with `OwnershipChanged`, never overwritten.
 #[allow(clippy::too_many_arguments)]
-pub fn handoff_chat(
+fn handoff_chat(
     root: &Path,
     chat_id: &str,
-    from_device: &str,
+    expected: &ExpectedWriter,
     from_name: Option<String>,
     to_device: &str,
     summary: &HandoffSummary,
     now: i64,
     on_write: OnWrite,
 ) -> Result<HandoffOutcome, ChatStoreError> {
-    let (_, markdown) = chat_store::load(root, chat_id)?;
-    let meta = chat_store::meta_from_text(&markdown)?
-        .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
-    let expected = ExpectedWriter::from_meta(&meta);
     let comment = HandoffComment {
-        from: from_device.to_string(),
+        from: expected.owner.clone().unwrap_or_default(),
         from_name,
         to: to_device.to_string(),
         epoch: 0,
@@ -312,7 +334,7 @@ pub fn handoff_chat(
         summary: summary.text.clone(),
     };
     let (markdown, epoch) =
-        chat_store::handoff(root, chat_id, &expected, to_device, comment, now, on_write)?;
+        chat_store::handoff(root, chat_id, expected, to_device, comment, now, on_write)?;
     Ok(HandoffOutcome {
         markdown,
         epoch,
@@ -320,10 +342,34 @@ pub fn handoff_chat(
     })
 }
 
-/// The host takes ownership from a requesting paired desktop: validates host ownership, asks the
-/// host's own agent for a summary (falling back to the replay), writes the fenced handoff and
-/// closes the chat's host session before answering. `sessions` is `None` when no host agent has
-/// started; the replay summary stands in and there is no session to close.
+/// The paired desktop behind a control call: the id its token stands for and the ids that same
+/// token stood for before the desktop's host name changed (`control::devices`), never ids the
+/// call's arguments name.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub id: &'a str,
+    pub replaced: &'a [String],
+}
+
+impl<'a> Caller<'a> {
+    pub fn new(id: &'a str, replaced: &'a [String]) -> Self {
+        Self { id, replaced }
+    }
+
+    fn is(&self, device: &str) -> bool {
+        self.id == device || self.replaced.iter().any(|r| r == device)
+    }
+}
+
+/// The host takes ownership for a requesting paired desktop: validates host ownership, saves the
+/// chat, stops its turn, asks the host's own agent for a summary (falling back to the replay),
+/// writes the fenced handoff and closes the chat's host session before answering. `sessions` is
+/// `None` when no host agent has started; the replay summary stands in and there is no session to
+/// close.
+///
+/// A take whose answer was lost can be asked again: when the note already names the requester and
+/// its last handoff comment is that handoff, the same note and epoch are answered, with no new
+/// summary and no write.
 #[allow(clippy::too_many_arguments)]
 pub fn host_take_over(
     host: Option<&dyn Host>,
@@ -332,14 +378,19 @@ pub fn host_take_over(
     chat_id: &str,
     host_device: &str,
     host_name: Option<&str>,
-    requester_device: &str,
+    requester: Caller<'_>,
     cancel: &TakeCancel,
     now: i64,
     on_write: OnWrite,
 ) -> Result<HandoffOutcome, TakeOverError> {
-    if cancel.is_cancelled() {
-        return Err(TakeOverError::Cancelled);
-    }
+    let still_wanted = || {
+        if cancel.is_cancelled() {
+            Err(TakeOverError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    still_wanted()?;
     let _gate = match sessions {
         Some(s) => match s.begin_handoff(chat_id) {
             Some(g) => Some(g),
@@ -347,31 +398,35 @@ pub fn host_take_over(
         },
         None => None,
     };
-    if cancel.is_cancelled() {
-        return Err(TakeOverError::Cancelled);
-    }
-    // a handoff must read the host note writer's finished turn, not its debounced disk copy
-    if let Some(host) = host {
-        crate::features::flush_host_chat(host, chat_id);
-    }
+    still_wanted()?;
     let (_, markdown) = chat_store::load(root, chat_id).map_err(TakeOverError::Store)?;
     let meta = chat_store::meta_from_text(&markdown)
         .map_err(|_| TakeOverError::NotOwned)?
         .ok_or(TakeOverError::NotOwned)?;
     if meta.owner.as_deref() != Some(host_device) {
-        return Err(TakeOverError::NotOwned);
+        return repeated_take(markdown, &meta, requester).ok_or(TakeOverError::NotOwned);
     }
+    // the one expectation of this take: what the handoff write is fenced with after the summary
+    let expected = ExpectedWriter::from_meta(&meta);
+    // the handoff reads the note on disk, so what the host holds in memory must be there. A chat
+    // that cannot be saved is refused before its turn is stopped: nothing has changed yet.
+    let save = || match host {
+        Some(host) => {
+            crate::features::flush_host_chat(host, chat_id).map_err(TakeOverError::NotSaved)
+        }
+        None => Ok(()),
+    };
+    save()?;
+    still_wanted()?;
     if let Some(s) = sessions {
-        let _ = s.cancel(crate::serve::SERVE_LABEL, chat_id);
+        // the stopped turn's text and the messages it leaves unsent belong to the note too
+        s.quiesce(crate::serve::SERVE_LABEL, chat_id);
+        save()?;
     }
-    if cancel.is_cancelled() {
-        return Err(TakeOverError::Cancelled);
-    }
+    still_wanted()?;
     let summary =
         summarize_host_chat(host, sessions, root, chat_id).map_err(TakeOverError::SummaryFailed)?;
-    if cancel.is_cancelled() {
-        return Err(TakeOverError::Cancelled);
-    }
+    still_wanted()?;
     // the ownership write is the point of no return: a cancel acknowledged before this is
     // committed aborts here with the owner/epoch and session untouched
     let outcome = cancel
@@ -379,9 +434,9 @@ pub fn host_take_over(
             handoff_chat(
                 root,
                 chat_id,
-                host_device,
+                &expected,
                 host_name.map(str::to_string),
-                requester_device,
+                requester.id,
                 &summary,
                 now,
                 on_write,
@@ -393,7 +448,28 @@ pub fn host_take_over(
     if let Some(host) = host {
         crate::features::close_host_chat(host, chat_id);
     }
+    // the desktops that follow it here read it from its new owner
+    if let Some(sessions) = sessions {
+        sessions.follow_hub().restart(chat_id);
+    }
     Ok(outcome)
+}
+
+/// The answer of a take that already happened: the note names the requester, and its last handoff
+/// comment is the one that gave it to them at the note's epoch.
+fn repeated_take(
+    markdown: String,
+    meta: &ChatMeta,
+    requester: Caller<'_>,
+) -> Option<HandoffOutcome> {
+    let owner = meta.owner.as_deref().filter(|o| requester.is(o))?;
+    let comment = chat_store::handoff_comment(&markdown)?;
+    let epoch = meta.owner_epoch?;
+    (comment.to == owner && comment.epoch == epoch).then_some(HandoffOutcome {
+        markdown,
+        epoch,
+        source: comment.source,
+    })
 }
 
 /// Why a host take-over failed.
@@ -404,6 +480,9 @@ pub enum TakeOverError {
     Conflict,
     /// The requester cancelled before the handoff write: ownership and session are unchanged.
     Cancelled,
+    /// The host holds chat text it cannot write to the note: the chat stays with the host, whose
+    /// writer keeps trying.
+    NotSaved(ChatStoreError),
     SummaryFailed(String),
     Store(ChatStoreError),
 }
@@ -421,47 +500,40 @@ pub fn desktop_handoff(
     now: i64,
     on_write: OnWrite,
 ) -> Result<HandoffOutcome, String> {
-    check_desktop_owner(root, chat_id, from_device)?;
+    let expected = desktop_writer(root, chat_id, from_device)?;
     let summary = summarize_handoff(root, chat_id, asker)?;
-    write_desktop_handoff(
-        &summary,
-        root,
-        chat_id,
-        from_device,
-        from_name,
-        to_device,
-        now,
-        on_write,
+    desktop_handoff_with_summary(
+        &summary, root, chat_id, &expected, from_name, to_device, now, on_write,
     )
 }
 
 /// The desktop handoff with a summary already produced by [`summarize_chat`] (the production path
 /// builds the chat backend's asker; tests pass a fake asker through [`desktop_handoff`]).
+/// `expected` is what [`desktop_writer`] answered before the summary.
 #[allow(clippy::too_many_arguments)]
 pub fn desktop_handoff_with_summary(
     summary: &HandoffSummary,
     root: &Path,
     chat_id: &str,
-    from_device: &str,
+    expected: &ExpectedWriter,
     from_name: Option<String>,
     to_device: &str,
     now: i64,
     on_write: OnWrite,
 ) -> Result<HandoffOutcome, String> {
-    check_desktop_owner(root, chat_id, from_device)?;
-    write_desktop_handoff(
-        summary,
-        root,
-        chat_id,
-        from_device,
-        from_name,
-        to_device,
-        now,
-        on_write,
+    handoff_chat(
+        root, chat_id, expected, from_name, to_device, summary, now, on_write,
     )
+    .map_err(|e| handoff_error_text(&e))
 }
 
-fn check_desktop_owner(root: &Path, chat_id: &str, from_device: &str) -> Result<(), String> {
+/// The one ownership check of a desktop handoff, made once its turn has stopped: this device owns
+/// the note, at the owner and epoch the write is then fenced with.
+pub fn desktop_writer(
+    root: &Path,
+    chat_id: &str,
+    from_device: &str,
+) -> Result<ExpectedWriter, String> {
     let (_, markdown) = chat_store::load(root, chat_id).map_err(|e| handoff_error_text(&e))?;
     let meta = chat_store::meta_from_text(&markdown)
         .map_err(|_| "the chat note could not be read".to_string())?
@@ -469,31 +541,7 @@ fn check_desktop_owner(root: &Path, chat_id: &str, from_device: &str) -> Result<
     if chat_store::owner_allows(&meta, Some(from_device)).is_err() {
         return Err("chat is not owned by this device".to_string());
     }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_desktop_handoff(
-    summary: &HandoffSummary,
-    root: &Path,
-    chat_id: &str,
-    from_device: &str,
-    from_name: Option<String>,
-    to_device: &str,
-    now: i64,
-    on_write: OnWrite,
-) -> Result<HandoffOutcome, String> {
-    handoff_chat(
-        root,
-        chat_id,
-        from_device,
-        from_name,
-        to_device,
-        summary,
-        now,
-        on_write,
-    )
-    .map_err(|e| handoff_error_text(&e))
+    Ok(ExpectedWriter::from_meta(&meta))
 }
 
 fn handoff_error_text(e: &ChatStoreError) -> String {
@@ -545,7 +593,7 @@ impl From<GiveRefusal> for String {
 pub fn host_adopt_give(
     root: &Path,
     chat_id: &str,
-    caller_device: &str,
+    caller: Caller<'_>,
     host_device: &str,
     markdown: &str,
     epoch: u32,
@@ -562,7 +610,7 @@ pub fn host_adopt_give(
                 let replay = owner == host_device
                     && disk_meta.owner_epoch == Some(epoch)
                     && disk == markdown;
-                if owner != caller_device && !replay {
+                if !caller.is(owner) && !replay {
                     return Ok(Some(refusal(root, chat_id, epoch)));
                 }
             }
@@ -671,10 +719,13 @@ mod tests {
             for _ in 1..epoch {
                 let summary = HandoffSummary::empty();
                 let writes = chat_store::Quiet;
+                let expected = desktop_writer(&root, &chat_id, from).unwrap();
                 last = Some(
-                    handoff_chat(&root, &chat_id, from, None, to, &summary, 2_000, &writes)
-                        .unwrap()
-                        .markdown,
+                    handoff_chat(
+                        &root, &chat_id, &expected, None, to, &summary, 2_000, &writes,
+                    )
+                    .unwrap()
+                    .markdown,
                 );
                 std::mem::swap(&mut from, &mut to);
             }
@@ -683,6 +734,7 @@ mod tests {
         let (chat_id, note) = given(4);
         let offer = |root: &Path, caller: &str, note: &str, epoch: u32| {
             let writes = chat_store::Quiet;
+            let caller = Caller::new(caller, &[]);
             host_adopt_give(root, &chat_id, caller, "host-1", note, epoch, &writes).unwrap()
         };
         // another device owns an older copy here: not taken, and the giver still has it
@@ -714,5 +766,84 @@ mod tests {
             offer(&root, "desk-1", &edited, 4),
             Some(GiveRefusal::MovedOn)
         );
+    }
+
+    #[test]
+    fn a_repeated_take_by_the_same_device_returns_the_same_note() {
+        let (_d, root, chat_id) = fixture_owned_by("host-1");
+        let take = |device: &str| {
+            let guard = begin_take(&root, &chat_id, "req");
+            host_take_over(
+                None,
+                None,
+                &root,
+                &chat_id,
+                "host-1",
+                Some("Host"),
+                Caller::new(device, &[]),
+                &guard.cancel_token(),
+                2_000,
+                &chat_store::Quiet,
+            )
+        };
+        let first = take("desk-1").unwrap();
+        // the reply was lost: the desktop asks again
+        assert!(matches!(take("desk-2"), Err(TakeOverError::NotOwned)));
+        let again = take("desk-1").expect("the same device gets the same answer");
+        assert_eq!((again.markdown, again.epoch), (first.markdown, first.epoch));
+    }
+
+    #[test]
+    fn a_handoff_refuses_a_note_that_changed_hands_during_the_summary() {
+        // what `host_take_over` does after the summary, when a sync replaced the note meanwhile
+        let (_d, root, chat_id) = fixture_owned_by("other-device");
+        for (owner, epoch) in [("host-1", 1), ("other-device", 0)] {
+            let got = handoff_chat(
+                &root,
+                &chat_id,
+                &ExpectedWriter::at(Some(owner.into()), Some(epoch)),
+                None,
+                "desk-1",
+                &HandoffSummary::empty(),
+                2_000,
+                &chat_store::Quiet,
+            );
+            assert!(
+                matches!(got, Err(ChatStoreError::OwnershipChanged { .. })),
+                "{got:?}"
+            );
+        }
+        let expected = desktop_writer(&root, &chat_id, "other-device").unwrap();
+        assert!(desktop_writer(&root, &chat_id, "host-1").is_err());
+        assert_eq!(
+            (expected.owner.as_deref(), expected.epoch),
+            (Some("other-device"), Some(1))
+        );
+    }
+
+    #[test]
+    fn a_take_dropped_at_its_deadline_never_commits_and_a_repeat_does_not_hide_it() {
+        let (_d, root, chat_id) = fixture_owned_by("host-1");
+        let guard = begin_take(&root, &chat_id, "req");
+        let _repeat = begin_take(&root, &chat_id, "req");
+        assert!(cancel_take(&root, &chat_id, "req"));
+        assert!(
+            guard.cancel_token().is_cancelled(),
+            "the running one is reached"
+        );
+
+        let guard = begin_take(&root, &chat_id, "late");
+        let cancel = guard.cancel_token();
+        drop(cancel.on_drop());
+        let committed = cancel.commit(|| ());
+        assert!(matches!(committed, Err(TakeOverError::Cancelled)));
+
+        // past the write the drop changes nothing
+        let guard = begin_take(&root, &chat_id, "done");
+        let cancel = guard.cancel_token();
+        let on_deadline = cancel.on_drop();
+        assert!(cancel.commit(|| ()).is_ok());
+        drop(on_deadline);
+        assert!(!cancel.cancel());
     }
 }

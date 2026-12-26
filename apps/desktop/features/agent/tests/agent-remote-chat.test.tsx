@@ -49,6 +49,7 @@ import {
   resolveRemoteTarget,
   routeRemoteChatAction,
   startFollow,
+  stopFollow,
   takeOverRemoteChat,
 } from "@features/agent/web/stores/remote-chat";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
@@ -430,6 +431,24 @@ The final answer.
     await settle();
     expect(made.target.read).toHaveBeenCalledTimes(2);
     expect(shown()).not.toContain("one two three");
+  });
+
+  it("a failed note read of a follow that was stopped shows no error", async () => {
+    let fail: (e: unknown) => void = () => {};
+    const read = vi.fn(() => new Promise<never>((_, reject) => (fail = reject)));
+    const made = makeTarget({ read });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ resync: true, afterSeq: 5 }));
+    expect(read).toHaveBeenCalledTimes(1);
+    stopFollow(RID);
+    await act(async () => {
+      fail(new Error("the server went away"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useAgentStore.getState().chats[RID]!.remoteError ?? null).toBeNull();
   });
 
   it("a mid-turn resync re-reads the note when the turn finishes", async () => {

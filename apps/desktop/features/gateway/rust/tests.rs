@@ -1108,7 +1108,7 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
 
 /// A fake-claude wrapper script for the host-agent control tests: optional `block` directory
 /// makes the one-shot title/summary call (`--output-format json`) wait for `title.release`.
-fn fake_claude_test_wrapper(
+pub(super) fn fake_claude_test_wrapper(
     dir: &std::path::Path,
     block: Option<&std::path::Path>,
 ) -> std::path::PathBuf {
@@ -1145,7 +1145,7 @@ fn fake_claude_test_wrapper(
     wrapper
 }
 
-fn host_owned_fixture_note(
+pub(super) fn host_owned_fixture_note(
     root: &std::path::Path,
     data: &std::path::Path,
     device_id: &str,

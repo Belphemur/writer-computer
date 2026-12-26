@@ -25,6 +25,7 @@
       "server_agents_install",
       "server_credentials_status",
       "server_credentials_put",
+      "server_credentials_delete",
       "server_forward_login",
       "server_login_stop",
       "server_login_input",

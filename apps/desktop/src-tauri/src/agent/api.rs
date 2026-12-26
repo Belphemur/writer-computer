@@ -25,6 +25,12 @@ use crate::features::points::{Point, Provider};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The properties of a chat note a Git merge settles by its own rule (`git::merge_chat`).
+pub use super::chat_store::{
+    K_OWNER as CHAT_OWNER, K_OWNER_AT as CHAT_OWNER_AT, K_OWNER_EPOCH as CHAT_OWNER_EPOCH,
+    K_UPDATED as CHAT_UPDATED,
+};
+
 /// The core's own backend; every other one comes through [`BACKENDS`].
 pub const BACKEND_CLAUDE: &str = "claude";
 

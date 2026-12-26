@@ -4,7 +4,7 @@
 //!
 //! Rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list` /
 //! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
-//! `credentials.status` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
+//! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
 //! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
 //! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
@@ -112,6 +112,10 @@ impl IpcHost for ControlHost {
 
     fn feature_live(&self, id: &str) -> bool {
         self.inner.feature_live(id)
+    }
+
+    fn feature_recovery(&self) -> crate::features::runtime::Recovery {
+        self.inner.feature_recovery()
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {
@@ -253,7 +257,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 26] = [
+static TABLE: [&'static dyn Endpoint; 27] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -264,6 +268,7 @@ static TABLE: [&'static dyn Endpoint; 26] = [
     &SECRETS_DELETE,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
+    &CREDENTIALS_DELETE,
     &AGENTS_INSTALL,
     &AGENTS_UPDATE,
     &GATEWAY_CONFIG_GET,
@@ -306,6 +311,12 @@ pub struct HostInfo {
     /// The enabled host features (ids of live features with `host: true`).
     #[serde(default)]
     pub features: Vec<String>,
+    /// The last starts did not finish, so every feature is off for this run.
+    #[serde(default)]
+    pub safe_mode: bool,
+    /// The features this start turned off because the last run died in them.
+    #[serde(default)]
+    pub crash_disabled: Vec<String>,
     /// Agent install/version/login status with the host directories and stored credentials.
     #[serde(default)]
     pub agents: Vec<super::super::serve::agents::HostAgent>,
@@ -345,6 +356,7 @@ impl Rpc for HostInfoCmd {
                     }
                 }
             }
+            let recovery = ctx.host.feature_recovery();
             blocking(move || {
                 let identity = identity::load(&data_dir).map_err(|e| {
                     IpcError::new(
@@ -385,6 +397,8 @@ impl Rpc for HostInfoCmd {
                     device_id,
                     vault: vault_name(&root),
                     features,
+                    safe_mode: recovery.safe_mode,
+                    crash_disabled: recovery.crash_disabled,
                     agents: agent_status,
                     gateway,
                     paired_devices: paired.len(),
@@ -824,7 +838,7 @@ impl Rpc for SecretsDeleteCmd {
 static SECRETS_DELETE: Adapted<SecretsDeleteCmd> =
     Adapted::new(SecretsDeleteCmd, DEFAULT_DESCRIPTOR);
 
-// ----- credentials.put / credentials.status -----
+// ----- credentials.put / credentials.status / credentials.delete -----
 
 /// The host secret-store account of the Claude Code login (the OAuth token forwarded by the
 /// desktop, `CLAUDE_CODE_OAUTH_TOKEN`).
@@ -930,9 +944,10 @@ static CREDENTIALS_PUT: Adapted<CredentialsPutCmd> = Adapted::new(
     },
 );
 
+/// The argument of `credentials.status` and `credentials.delete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CredentialsStatusArgs {
+pub struct CredentialsBackendArgs {
     pub backend: String,
 }
 
@@ -946,7 +961,7 @@ pub struct CredentialsStatusReply {
 pub struct CredentialsStatusCmd;
 
 impl Rpc for CredentialsStatusCmd {
-    type Args = CredentialsStatusArgs;
+    type Args = CredentialsBackendArgs;
     type Reply = CredentialsStatusReply;
 
     fn name(&self) -> &'static str {
@@ -956,7 +971,7 @@ impl Rpc for CredentialsStatusCmd {
     fn call(
         &self,
         ctx: Call,
-        args: CredentialsStatusArgs,
+        args: CredentialsBackendArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             let Some(key) = backend_key(&args.backend) else {
@@ -983,6 +998,62 @@ impl Rpc for CredentialsStatusCmd {
 
 static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
     Adapted::new(CredentialsStatusCmd, DEFAULT_DESCRIPTOR);
+
+/// The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
+/// to do on the server itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsDeleteReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+pub struct CredentialsDeleteCmd;
+
+impl Rpc for CredentialsDeleteCmd {
+    type Args = CredentialsBackendArgs;
+    type Reply = CredentialsDeleteReply;
+
+    fn name(&self) -> &'static str {
+        "credentials.delete"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: CredentialsBackendArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            if backend_key(&args.backend).is_none() {
+                return Err(IpcError::invalid_args("unknown backend"));
+            }
+            let host = ctx.host.clone();
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                let note = crate::serve::agents::forget_login(
+                    host.spawn_identity().as_ref(),
+                    secrets,
+                    &args.backend,
+                )
+                .map_err(|why| IpcError::new(ErrorCode::Internal, why))?;
+                Ok(CredentialsDeleteReply {
+                    note: note.map(str::to_string),
+                })
+            })
+            .await
+        })
+    }
+}
+
+static CREDENTIALS_DELETE: Adapted<CredentialsDeleteCmd> = Adapted::new(
+    CredentialsDeleteCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: crate::serve::agents::CREDENTIALS_PUT_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
 
 // ----- agents.install / agents.update -----
 
@@ -1493,6 +1564,7 @@ impl Rpc for FollowSubscribeCmd {
             let from_head = args.after_seq.is_none();
             let after = args.after_seq.unwrap_or(0);
             let chat_id = args.chat_id;
+            let asked_stream = args.stream;
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
                 let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
@@ -1503,16 +1575,20 @@ impl Rpc for FollowSubscribeCmd {
                         IpcError::new(ErrorCode::Internal, "the chat note could not be read")
                     })?;
                 let sessions = host.control_chat_sessions();
-                let (state, events, gap, head) = match &sessions {
-                    Some(sessions) => {
-                        sessions.follow_snapshot(crate::serve::SERVE_LABEL, &chat_id, after)
-                    }
-                    None => (
-                        crate::agent::events::AgentSessionState::Ended,
-                        Vec::new(),
-                        after > 0,
-                        0,
+                let crate::agent::session::FollowTail {
+                    state,
+                    events,
+                    gap,
+                    head,
+                    stream,
+                } = match &sessions {
+                    Some(sessions) => sessions.follow_snapshot(
+                        crate::serve::SERVE_LABEL,
+                        &chat_id,
+                        after,
+                        asked_stream.as_deref(),
                     ),
+                    None => crate::agent::session::FollowTail::none(after),
                 };
                 let lagged = sessions
                     .as_ref()
@@ -1542,6 +1618,7 @@ impl Rpc for FollowSubscribeCmd {
                     after_seq,
                     events,
                     resync,
+                    stream,
                 })
             })
             .await
@@ -1590,6 +1667,14 @@ static FOLLOW_UNSUBSCRIBE: Adapted<FollowUnsubscribeCmd> = Adapted::new(
     },
 );
 
+/// The host holds text of the chat it cannot write: its note is older than the chat.
+fn chat_not_saved() -> IpcError {
+    IpcError::new(
+        ErrorCode::Internal,
+        "the chat could not be saved on the server",
+    )
+}
+
 pub struct ChatReadCmd;
 
 impl Rpc for ChatReadCmd {
@@ -1613,7 +1698,8 @@ impl Rpc for ChatReadCmd {
             blocking(move || {
                 // a resync read must observe the host's note writer even inside its debounce
                 if let Some(feature_host) = host.feature_host() {
-                    crate::features::flush_host_chat(feature_host.as_ref(), &chat_id);
+                    crate::features::flush_host_chat(feature_host.as_ref(), &chat_id)
+                        .map_err(|_| chat_not_saved())?;
                 }
                 let host_device = host_device_id(&data_dir)?;
                 let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
@@ -1670,7 +1756,8 @@ impl Rpc for ChatActionCmd {
                 // archive/delete take the note as the final record: flush the host writer first
                 if matches!(action, ChatAction::Archive | ChatAction::Delete) {
                     if let Some(feature_host) = feature_host.as_deref() {
-                        crate::features::flush_host_chat(feature_host, &chat_id);
+                        // a save that fails does not hold them back: the note goes away
+                        let _ = crate::features::flush_host_chat(feature_host, &chat_id);
                     }
                 }
                 let host_device = host_device_id(&data_dir)?;
@@ -1753,8 +1840,11 @@ impl Rpc for OwnershipTakeCmd {
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let take = crate::agent::handoff::begin_take(&root, &chat_id, &request_id);
             let cancel = take.cancel_token();
+            let _on_deadline = cancel.on_drop();
             blocking(move || {
                 let _take = take;
+                let replaced = devices::replaced_ids(&data_dir, &requester)
+                    .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 let host_device = host_device_id(&data_dir)?;
                 let host_name = identity::load(&data_dir).ok().map(|i| i.name);
                 let feature_host = host.feature_host();
@@ -1766,7 +1856,7 @@ impl Rpc for OwnershipTakeCmd {
                     &chat_id,
                     &host_device,
                     host_name.as_deref(),
-                    &requester,
+                    crate::agent::handoff::Caller::new(&requester, &replaced),
                     &cancel,
                     crate::features::recovery::now_ms() as i64,
                     &writes,
@@ -1783,6 +1873,7 @@ impl Rpc for OwnershipTakeCmd {
                         crate::ipc::protocol::ErrorCode::Conflict,
                         "the take over was cancelled",
                     ),
+                    crate::agent::handoff::TakeOverError::NotSaved(_) => chat_not_saved(),
                     crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
                         IpcError::new(ErrorCode::Internal, "the handoff summary failed")
                     }
@@ -1871,10 +1962,12 @@ impl Rpc for OwnershipGiveCmd {
             let epoch = args.epoch;
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
+                let replaced = devices::replaced_ids(&data_dir, &caller)
+                    .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 let reason = crate::agent::handoff::host_adopt_give(
                     &root,
                     &chat_id,
-                    &caller,
+                    crate::agent::handoff::Caller::new(&caller, &replaced),
                     &host_device,
                     &markdown,
                     epoch,

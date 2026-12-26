@@ -3418,6 +3418,26 @@ fn stop_and_archive_clear_a_pending_error_notification() {
 }
 
 #[test]
+fn a_chat_that_is_not_saved_is_said_in_its_room_even_when_its_note_is_unreadable() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let path = chat_store::find(&h.root, &chat).unwrap().unwrap();
+    std::fs::write(path, "not a chat note").unwrap();
+    let saving = |problem: Option<&str>| AgentNotification::Saving {
+        problem: problem.map(str::to_string),
+    };
+    h.notify(&chat, saving(Some("no space left")), T + 1);
+    h.notify(&chat, saving(None), T + 2);
+    assert_eq!(
+        sent_in(&h, &room),
+        [
+            "This chat is not being saved on the server: no space left.",
+            "This chat is being saved again."
+        ]
+    );
+}
+
+#[test]
 fn an_error_without_a_turn_finished_is_posted() {
     let mut h = pair_and_ready();
     let (_chat, room) = new_chat(&mut h, T, "");

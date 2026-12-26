@@ -533,6 +533,9 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         crate::features::registry().to_vec(),
         HostKind::Host,
     ));
+    if let Some(line) = features.containment.recovery().notice() {
+        eprintln!("writer serve: {line}");
+    }
     host.set_features(Arc::clone(&features));
     host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
 

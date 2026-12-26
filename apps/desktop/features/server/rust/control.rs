@@ -251,6 +251,14 @@ where
     .map_err(error_text)
 }
 
+/// The `Hello` of a paired desktop: the id it goes by now, with the ids it had before, so a host
+/// that knows it under an old one finds its record. Read again for every connection: a client
+/// started before the host name changed keeps the id it was given.
+pub(crate) fn token_hello(device_id: &str, device_name: &str, token: &str) -> Hello {
+    let identity = crate::device::identity_of(device_id);
+    Hello::with_token(identity.id, device_name, token).replacing(identity.previous)
+}
+
 /// [`call`] keeping the typed [`ControlError`] (code and message) so callers classify
 /// `Unauthorized` by code, never by matching message text.
 #[allow(clippy::too_many_arguments)]
@@ -275,14 +283,7 @@ where
             deadline,
             async {
                 let addrs = resolve_addrs_within(parse_addrs, &address, deadline).await?;
-                let hello = Hello {
-                    v: crate::control::PROTOCOL_VERSION,
-                    device_id: device_id.to_string(),
-                    device_name: device_name.to_string(),
-                    token: Some(token.to_string()),
-                    pair_code: None,
-                    persistent: false,
-                };
+                let hello = token_hello(device_id, device_name, token);
                 let connected = connect_any(&addrs, pin, hello, deadline).await?;
                 let Connected::Welcome { mut client, .. } = connected else {
                     return Err(ControlError::new(
@@ -294,7 +295,7 @@ where
                     Some(args) => {
                         let value = to_wire(args).map_err(|e| {
                             ControlError::new(
-                                e.code.into(),
+                                e.code,
                                 format!("the request could not be encoded: {}", e.message),
                             )
                         })?;
@@ -355,14 +356,7 @@ pub fn pair(
             deadline,
             async {
                 let addrs = resolve_addrs_within(parse_addrs, &address, deadline).await?;
-                let hello = Hello {
-                    v: crate::control::PROTOCOL_VERSION,
-                    device_id: device_id.to_string(),
-                    device_name: device_name.to_string(),
-                    token: None,
-                    pair_code: Some(code.to_string()),
-                    persistent: false,
-                };
+                let hello = Hello::with_pair_code(device_id, device_name, code);
                 let connected = connect_any(&addrs, pin, hello, deadline).await?;
                 let Connected::PairIssued {
                     client: _client,

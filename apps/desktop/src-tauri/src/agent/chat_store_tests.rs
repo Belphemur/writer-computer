@@ -728,6 +728,7 @@ fn auto_title_applies_once_survives_a_stale_save_and_renames_the_file() {
     let stale = save(&root, ID, &note(ID, None, "First message cut", 5), None).unwrap();
     assert_eq!(stale.title, "Q4 review plan");
     assert_eq!(stale.title_source, TitleSource::Auto);
+    assert_eq!(stale.path, s.path, "found by its id, wherever it is now");
     let (_, text) = load(&root, ID).unwrap();
     assert_eq!(text.matches("writer-chat-title-auto: true").count(), 1);
     assert!(!text.contains("writer-chat-renamed"));

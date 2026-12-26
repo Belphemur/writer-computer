@@ -41,6 +41,7 @@ mod lfs_tests;
 #[cfg(test)]
 mod log_tests;
 pub mod merge;
+mod merge_chat;
 pub mod message;
 pub mod note_history;
 pub mod plugin_scan;

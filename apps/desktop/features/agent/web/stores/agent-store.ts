@@ -1429,15 +1429,15 @@ export async function reloadChatSession(chatId: ChatId): Promise<string | null> 
 
 /** A summary Rust answered with (a save, an action, a title), the one place that takes it in. The
  *  chat's note may have been renamed to its new title, so what holds the old path (the editor tab)
- *  follows, and the family store knows the new one (`from`: the old path, by default what that
- *  store last adopted). And Rust may have claimed the note for this device (a new or legacy note, a
+ *  follows, and the family store knows the new one. The old path is what that store last adopted,
+ *  and `from`, the one the caller read. And Rust may have claimed the note for this device (a new or legacy note, a
  *  replaced device id): the note of the tab, open or just closed, takes the owner, so its next save
  *  sends the expectation that matches. */
 export function adoptSummary(summary: ChatSummary, from?: string): void {
   const { chatId, owner, ownerEpoch } = summary;
   const family = useChatFamilyStore.getState();
-  const old = from ?? family.byId[chatId]?.path;
-  if (old) followChatNoteRename(old, summary.path);
+  for (const old of new Set([from, family.byId[chatId]?.path]))
+    if (old) followChatNoteRename(old, summary.path);
   family.adopt(summary);
   if (owner == null || ownerEpoch == null) return;
   const claimed = (note: NoteState): NoteState =>

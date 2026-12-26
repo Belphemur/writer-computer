@@ -6,7 +6,7 @@
 //! `boot` and `install` with markers left by another process.
 #![allow(deprecated)]
 
-use super::recovery::{Active, Files, Marker};
+use super::recovery::{Active, Disable, Files, Marker};
 use super::tests::settings_with;
 use super::*;
 use parking_lot::Mutex;
@@ -585,4 +585,49 @@ fn two_failed_startups_start_safe_mode_and_ready_resets_the_counter() {
     // the next launch is normal
     let mut settings = settings_with(dir.path(), &[]);
     assert!(!boot(dir.path(), &mut settings).safe_mode);
+}
+
+/// A host has no window: what a start turned off by itself reaches the user through the control
+/// replies, never as a plain "off".
+#[test]
+fn gateway_status_says_why_the_gateway_is_off_when_the_user_did_not_turn_it_off() {
+    let crash = Disable {
+        id: "gateway".into(),
+        setting: "features.gateway.enabled".into(),
+        boundary: "start".into(),
+    };
+    for (safe_mode, crashed, reason, notice) in [
+        (
+            true,
+            Vec::new(),
+            Some("safe mode: restart the server"),
+            Some("safe mode, every feature is off: restart the server"),
+        ),
+        (
+            false,
+            vec![crash],
+            Some("off after a crash"),
+            Some("off after a crash: gateway"),
+        ),
+        (false, Vec::new(), None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let features = Arc::new(Features::new(
+            Boot::from_parts(None, safe_mode, crashed),
+            registry().to_vec(),
+            HostKind::Host,
+        ));
+        assert_eq!(features.containment.recovery().notice().as_deref(), notice);
+        let host =
+            super::host::fake_host::TestHost::new(features).with_data_dir(dir.path().to_path_buf());
+        let status = control_call(
+            &host,
+            "gateway.status",
+            &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(status["state"], "off");
+        assert_eq!(status["lastError"].as_str(), reason, "{status}");
+    }
 }
