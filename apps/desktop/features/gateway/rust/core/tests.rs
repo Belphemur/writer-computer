@@ -1714,6 +1714,54 @@ fn a_shell_request_is_denied_without_a_card_when_command_approvals_are_off() {
 }
 
 #[test]
+fn turning_command_approvals_off_denies_and_closes_pending_shell_cards() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let mut cfg = h.engine.config().clone();
+    cfg.command_approvals = true;
+    h.engine.set_config(cfg, T);
+    h.notify(
+        &chat_id,
+        rf_perm(
+            "shell-card",
+            "Bash",
+            serde_json::json!({"command": "echo hi"}),
+            true,
+        ),
+        T + 1,
+    );
+    assert!(sent_in(&h, &room)
+        .last()
+        .unwrap()
+        .contains("Permission: Bash"));
+    let card_event = h.transport.last_event_id().unwrap();
+    // turning the setting off denies the pending card and closes it on Matrix
+    let mut cfg = h.engine.config().clone();
+    cfg.command_approvals = false;
+    h.engine.set_config(cfg, T + 2);
+    h.drain(T + 2);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(
+            chat_id.clone(),
+            "shell-card".to_string(),
+            PermissionDecision::Deny
+        )]
+    );
+    assert!(h.transport.edits().last().unwrap().2.ends_with("Denied"));
+    assert_eq!(h.engine.counters.approvals_denied, 1);
+    // a ✅ reaction after the switch is off queues no Allow
+    let before = h.agent.permissions().len();
+    h.push(Harness::reaction(&room, &card_event, "✅"), T + 3);
+    assert_eq!(h.agent.permissions().len(), before);
+    assert!(!h
+        .agent
+        .permissions()
+        .iter()
+        .any(|(_, id, d)| id == "shell-card" && *d == PermissionDecision::Allow));
+}
+
+#[test]
 fn agent_turns_send_final_text_once_with_changes_and_errors() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");

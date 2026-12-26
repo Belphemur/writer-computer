@@ -28,6 +28,12 @@ import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stor
 import { useSettingsStore } from "@/stores/settings-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import {
+  agentRemoteChatContributions,
+  type AgentRemoteChat,
+  type RemoteFollowHandlers,
+} from "@/lib/features/remote-chats";
+import { resetRemoteChatsForTests } from "@features/agent/web/stores/remote-chat";
 
 const g = goldens as unknown as Goldens;
 const get = () => useAgentStore.getState();
@@ -294,6 +300,92 @@ describe("restoring the pane's open chats", () => {
     expect(get().order).toEqual(["a"]);
     expect(get().activeChatId).toBe("a");
     expect(get().chats["a"]!.opening).toBeFalsy();
+  });
+
+  it("restores a host-owned tab read-only and attaches its live follow", async () => {
+    const chatId = "hosted-1";
+    const OWNER = "host-device";
+    const markdown = `---
+writer-chat-id: ${chatId}
+writer-chat-title: Hosted chat
+writer-chat-backend: claude
+writer-chat-owner: ${OWNER}
+writer-chat-owner-epoch: 2
+writer-chat-owner-at: 1000
+writer-chat-created: 1000
+writer-chat-updated: 1000
+writer-chat-turns: 1
+---
+
+## user · 2026-11-17 09:12
+<!-- writer:msg {"id":"m1","at":1000} -->
+
+hello there
+`;
+    let handlers: RemoteFollowHandlers<Record<string, unknown>> | null = null;
+    const follow = vi.fn(
+      async (_opts: unknown, h: RemoteFollowHandlers<Record<string, unknown>>) => {
+        handlers = h;
+        return () => {};
+      },
+    );
+    const target: AgentRemoteChat<Record<string, unknown>> = {
+      ownerDeviceId: OWNER,
+      ownerName: "Studio Host",
+      hostName: "Studio Host",
+      state: "remote-online",
+      follow,
+      read: vi.fn(async () => ({ markdown, summary: {} })),
+      action: vi.fn(async () => ({})),
+      takeOver: vi.fn(async () => ({ markdown, epoch: 3 })),
+      cancelTakeOver: vi.fn(async () => true),
+      moveToServer: vi.fn(async () => ({ markdown, epoch: 1 })),
+    };
+    const remove = agentRemoteChatContributions.add("test.remote-chats", {
+      owner: "test",
+      id: "test.remote-chats",
+      remoteChat: () => target,
+    });
+    try {
+      const history = {
+        load: vi.fn(async () => ({
+          summary: { ...summaryOf(chatId), owner: OWNER },
+          markdown,
+          readOnly: true,
+        })),
+        save: vi.fn(async () => summaryOf(chatId)),
+        list: vi.fn(async () => []),
+      } as unknown as ChatHistoryClient;
+      const { io } = fakeIo({ chats: [{ chatId, sessionId: null }], activeChatId: chatId });
+      configureChatPersistenceForTests({ history, delayMs: 2, chatsIo: io });
+      await get().restoreChats(ROOT);
+      await vi.waitFor(() => expect(follow).toHaveBeenCalledTimes(1));
+      const chat = get().chats[chatId]!;
+      expect(chat.ownershipRefused).toBe(true);
+      expect(chat.remoteInfo).toMatchObject({ ownerDeviceId: OWNER, state: "remote-online" });
+      handlers!.onSnapshot({
+        chatId,
+        ownerDeviceId: OWNER,
+        ownerEpoch: 2,
+        state: "running",
+        afterSeq: 0,
+        events: [],
+        resync: false,
+      });
+      handlers!.onEvent({
+        chatId,
+        seq: 1,
+        event: { type: "text-delta", messageId: "m1", blockIndex: 0, text: "live from host" },
+      });
+      expect(JSON.stringify(get().chats[chatId]!.turns)).toContain("live from host");
+      // opening the known read-only tab again re-attaches when no follow is active
+      resetRemoteChatsForTests();
+      await get().openSavedChat(chatId);
+      await vi.waitFor(() => expect(follow).toHaveBeenCalledTimes(2));
+    } finally {
+      remove();
+      resetRemoteChatsForTests();
+    }
   });
 
   it("never saves before the restore ran, so a fresh empty chat cannot wipe the saved list", async () => {

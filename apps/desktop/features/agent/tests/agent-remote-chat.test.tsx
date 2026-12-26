@@ -26,7 +26,7 @@ import type {
 import { createFeatureHost, defineFeature } from "@/lib/features/registry";
 import { createChat } from "@features/agent/web/lib/reduce";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { notifyChatMovedToServer } from "@/lib/features/remote-chats";
+import { notifyChatMovedToServer, notifyRemoteHostsChanged } from "@/lib/features/remote-chats";
 import {
   configureChatPersistenceForTests,
   flushAgentChats,
@@ -203,6 +203,22 @@ describe("agent remote chats: resolution and follow", () => {
     expect(chat.remoteInfo).toBeUndefined();
     act(() => root.render(<RemoteChatBar chat={chat} />));
     expect(container.querySelector("[data-agent-ownership-chip]")).toBeNull();
+  });
+
+  it("an offline owner starts no follow subscription and no error, and re-probes online", async () => {
+    const made = makeTarget({ state: "remote-offline" });
+    register({ remoteChat: ({ ownerDeviceId }) => (ownerDeviceId === OWNER ? made.target : null) });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    expect(made.target.follow).not.toHaveBeenCalled();
+    const chat = useAgentStore.getState().chats[RID]!;
+    expect(chat.remoteInfo).toMatchObject({ ownerDeviceId: OWNER, state: "remote-offline" });
+    expect(chat.remoteError ?? null).toBeNull();
+    // the host coming online re-probes the offline chat and subscribes live follow
+    made.target.state = "remote-online";
+    act(() => notifyRemoteHostsChanged());
+    await vi.waitFor(() => expect(made.target.follow).toHaveBeenCalledTimes(1));
+    expect(useAgentStore.getState().chats[RID]!.remoteInfo?.state).toBe("remote-online");
   });
 
   it("a throwing contributor is contained and a test contributor resolves", async () => {

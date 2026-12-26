@@ -85,6 +85,9 @@ export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
   moveTarget?(): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
   /** Cheap check whether any owner is configured (no host probe or connection). */
   hasHost?(): Promise<boolean> | boolean;
+  /** Whether this chat can be moved to a configured owner: false when it is owned by another
+   *  device/host (a desktop handoff requires this device to own the note). */
+  canMoveChat?(args: { chatId: string; owner: string | null }): Promise<boolean> | boolean;
 }
 
 export type OwnedAgentRemoteChat = AgentRemoteChatContribution & { owner: string };

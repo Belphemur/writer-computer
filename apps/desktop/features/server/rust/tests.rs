@@ -61,6 +61,31 @@ fn call(
 }
 
 #[test]
+fn can_move_chat_allows_unowned_and_own_id_but_not_another_device() {
+    let _g = app_lock();
+    let app = app();
+    assert_eq!(
+        call(&app, "server_can_move_chat", json!({"owner": null})).unwrap(),
+        true
+    );
+    let data = app.path().app_data_dir().unwrap();
+    let id = crate::device::desktop_id(&data).unwrap();
+    assert_eq!(
+        call(&app, "server_can_move_chat", json!({"owner": id})).unwrap(),
+        true
+    );
+    assert_eq!(
+        call(
+            &app,
+            "server_can_move_chat",
+            json!({"owner": "other-device"})
+        )
+        .unwrap(),
+        false
+    );
+}
+
+#[test]
 fn manifest_matches_the_commands_and_contract() {
     let m = manifest();
     assert_eq!(m.id, "server");

@@ -94,6 +94,9 @@ struct PendingApproval {
     card_event_id: EventId,
     body: String,
     approvable: bool,
+    /// A shell card stays subject to `gateway.command-approvals`: turning the setting off denies
+    /// it and closes it (and an Allow reaction then refuses) — fail closed.
+    shell: bool,
     expires_at: u64,
 }
 
@@ -185,6 +188,7 @@ pub(crate) enum DeliverHook {
         request_id: String,
         body: String,
         approvable: bool,
+        shell: bool,
     },
     QuestionCard {
         chat_id: String,
@@ -1516,8 +1520,16 @@ impl Engine {
                     request_id,
                     body,
                     approvable,
+                    shell,
                 } => {
-                    if let Some(allowed) = self.resolved_approvals.remove(&request_id) {
+                    if shell && !self.config.command_approvals {
+                        // the switch went off while the card was in flight: deny and close it
+                        self.queue_permission(&chat_id, &request_id, PermissionDecision::Deny);
+                        self.counters.approvals_denied += 1;
+                        if let Some(card_event_id) = first_event {
+                            self.queue_edit_card(&room, &card_event_id, &body, "Denied");
+                        }
+                    } else if let Some(allowed) = self.resolved_approvals.remove(&request_id) {
                         // the request resolved before its card was sent (G20): close it
                         if let Some(card_event_id) = first_event {
                             self.queue_edit_card(
@@ -1539,6 +1551,7 @@ impl Engine {
                                 card_event_id,
                                 body,
                                 approvable,
+                                shell,
                                 expires_at: now.saturating_add(self.config.approval_timeout_ms()),
                             },
                         );
@@ -1825,6 +1838,25 @@ impl Engine {
             self.opened.remove(&chat_id);
             self.pending_notices.remove(&chat_id);
             self.state.detach_chat_room(&chat_id);
+        }
+        // fail closed: turning command approvals off revokes every pending shell card (its Allow
+        // reaction can no longer run a shell command)
+        if !self.config.command_approvals {
+            let shell_ids: Vec<String> = self
+                .pending_approvals
+                .iter()
+                .filter(|(_, p)| p.shell)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in shell_ids {
+                if let Some(p) = self.pending_approvals.remove(&id) {
+                    self.card_approvals
+                        .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+                    self.queue_permission(&p.chat_id, &p.request_id, PermissionDecision::Deny);
+                    self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Denied");
+                    self.counters.approvals_denied += 1;
+                }
+            }
         }
         if !self.state.chats.is_empty() {
             self.save_state();
@@ -2598,8 +2630,11 @@ impl Engine {
             self.counters.ignored += 1;
             return;
         }
-        if decision == PermissionDecision::Allow && !pending.approvable {
-            // truncated cards take no approve reaction
+        if decision == PermissionDecision::Allow
+            && (!pending.approvable || (pending.shell && !self.config.command_approvals))
+        {
+            // truncated cards take no approve reaction; a shell card whose policy was turned off
+            // is never allowed by a stale reaction
             self.counters.ignored += 1;
             return;
         }
@@ -3819,6 +3854,7 @@ impl Engine {
                                 request_id,
                                 body: card.body,
                                 approvable: card.approvable,
+                                shell,
                             },
                         });
                     }

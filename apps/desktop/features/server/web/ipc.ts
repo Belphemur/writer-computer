@@ -112,6 +112,7 @@ export const ownershipGive = (hostId: string, chatId: string, markdown: string, 
 export const moveChatToHost = (hostId: string, chatId: string) =>
   commands.serverMoveChatToHost(hostId, chatId);
 export const connectionStatus = (hostId: string) => commands.serverConnectionStatus(hostId);
+export const canMoveChat = (owner: string | null) => commands.serverCanMoveChat(owner);
 export const gatewayConfigGet = (hostId: string) => commands.serverGatewayConfigGet(hostId);
 export const gatewayConfigSet = (hostId: string, config: wire.ConfigSet) =>
   commands.serverGatewayConfigSet(hostId, config);

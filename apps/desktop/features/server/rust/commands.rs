@@ -32,6 +32,25 @@ fn secrets_of<R: Runtime>(
         .ok_or_else(|| AppError::Io("the secret store is not available".into()))
 }
 
+/// Whether this desktop may move a chat with `owner` to a host: true for an unowned note or one
+/// this device owns (including replaced ids), false when another device/host owns it.
+#[tauri::command]
+pub async fn server_can_move_chat<R: Runtime>(
+    owner: Option<String>,
+    app: tauri::AppHandle<R>,
+) -> Result<bool, AppError> {
+    blocking(move || {
+        let Some(owner) = owner.filter(|o| !o.trim().is_empty()) else {
+            return Ok(true);
+        };
+        let data = app_data(&app)?;
+        let id = crate::device::desktop_id(&data)
+            .ok_or_else(|| AppError::Io("the device identity is not available".into()))?;
+        Ok(crate::device::is_own_replaced_id(&id, &owner))
+    })
+    .await
+}
+
 /// Emitted after any successful change to the configured host list (add, update, remove, pair):
 /// the desktop listens for it to re-evaluate host-dependent affordances (Move to server).
 pub(crate) const HOSTS_CHANGED: &str = "server:hosts-changed";

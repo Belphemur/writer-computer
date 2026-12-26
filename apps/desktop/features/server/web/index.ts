@@ -15,6 +15,10 @@ export default defineFeature({
   activate: (ctx) => {
     ctx.listen<{ chatId: string }>("chat-moved", (p) => notifyChatMovedToServer(p.chatId));
     ctx.listen<null>("hosts-changed", () => notifyRemoteHostsChanged());
+    // a persistent connection coming online re-probes followed chats that were offline
+    ctx.listen<{ connected: boolean }>("connection-status", (p) => {
+      if (p.connected) notifyRemoteHostsChanged();
+    });
   },
   contributes: {
     agentRemoteChats: [serverRemoteChats],

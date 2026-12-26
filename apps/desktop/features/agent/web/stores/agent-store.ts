@@ -2730,7 +2730,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
       await loadLastProject(root);
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
       const saved = await chatRestore.io.load(root);
-      const restored: { chat: Chat; note: NoteState; choice: ChatModelChoice | null }[] = [];
+      const restored: {
+        chat: Chat;
+        note: NoteState;
+        choice: ChatModelChoice | null;
+        owner: string | null;
+      }[] = [];
       for (const ref of saved?.chats ?? []) {
         if (get().chats[ref.chatId]) continue;
         try {
@@ -2748,6 +2753,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
             chat,
             note: noteStateFromDoc(doc),
             choice: savedModelChoice(doc.meta, chat.backendId),
+            owner: summary.owner ?? null,
           });
         } catch (e) {
           // the note is gone (or unreadable): the chat drops out of the saved list
@@ -2790,7 +2796,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
           return { chats, notes, chatModels, order, activeChatId: current ?? wanted };
         });
         // a restored chat is opened again on this device: no old refusal's sticky cancel stays
-        for (const id of installedIds) persistence.saver().reopen(id);
+        for (const id of installedIds) {
+          persistence.saver().reopen(id);
+          const entry = restored.find((r) => r.chat.chatId === id);
+          if (entry && get().chats[id]?.ownershipRefused && entry.owner) {
+            ensureRemoteAttached(id, entry.owner);
+          }
+        }
       }
       // No chat came back and the first tab is still empty: it starts in the remembered project.
       const first = get().activeChatId ? get().chats[get().activeChatId!] : undefined;
@@ -2809,6 +2821,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (known && !known.opening) {
         usePaneStore.getState().setOpen(true);
         get().selectChat(chatId);
+        // a restored read-only chat whose live follow is not attached yet re-evaluates now
+        const owner = known.remoteInfo?.ownerDeviceId ?? get().notes[chatId]?.meta.owner ?? null;
+        if (known.ownershipRefused && owner) ensureRemoteAttached(chatId, owner);
         return Promise.resolve();
       }
       // one open per chat: a repeat click shows the tab again and waits for the same read
@@ -3005,6 +3020,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
     usePaneStore.getState().setOpen(true);
   }
 
+  /** Attaches live follow to a read-only chat with an owner through the one neutral path
+   *  (`remote-chat` decides whether a contributor serves the owner and whether it is offline). */
+  function ensureRemoteAttached(chatId: ChatId, owner: string | null): void {
+    if (!owner) return;
+    void import("./remote-chat").then((m) => m.ensureRemoteChatAttached(chatId, owner));
+  }
+
   /** Reads the note of the tab `showOpeningChat` opened and fills the tab in; a read that fails
    *  removes the tab again and says why (`historyError`). */
   async function loadOpeningChat(chatId: ChatId, began: number): Promise<void> {
@@ -3052,7 +3074,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         };
       });
       if (readOnly) {
-        void import("./remote-chat").then((m) => m.attachRemoteChat(chatId, summary.owner ?? null));
+        ensureRemoteAttached(chatId, summary.owner ?? null);
       }
       markOpen(chatId, "store");
       logger.log(

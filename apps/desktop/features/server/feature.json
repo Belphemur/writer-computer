@@ -42,6 +42,7 @@
       "server_ownership_give",
       "server_move_chat_to_host",
       "server_connection_status",
+      "server_can_move_chat",
       "server_gateway_config_get",
       "server_gateway_config_set",
       "server_gateway_login",

@@ -40,6 +40,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_ownership_give::<Wry>,
             commands::server_move_chat_to_host::<Wry>,
             commands::server_connection_status::<Wry>,
+            commands::server_can_move_chat::<Wry>,
             commands::server_gateway_config_get::<Wry>,
             commands::server_gateway_config_set::<Wry>,
             commands::server_gateway_login::<Wry>,

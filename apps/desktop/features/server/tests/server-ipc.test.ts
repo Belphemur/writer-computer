@@ -135,6 +135,10 @@ describeFeatureIpc({
       call: () => ipc.connectionStatus("h1"),
       args: { hostId: "h1" },
     },
+    server_can_move_chat: {
+      call: () => ipc.canMoveChat("host-device"),
+      args: { owner: "host-device" },
+    },
     server_gateway_config_get: {
       call: () => ipc.gatewayConfigGet("h1"),
       args: { hostId: "h1" },

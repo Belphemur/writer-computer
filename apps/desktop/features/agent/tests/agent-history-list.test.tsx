@@ -526,6 +526,8 @@ describe("HistoryList", () => {
         id: "test.remote-chats",
         remoteChat: () => null,
         hasHost,
+        canMoveChat: ({ owner }: { chatId: string; owner: string | null }) =>
+          owner !== "host-device",
         moveTarget: async () => ({
           ownerDeviceId: "host-device",
           state: "remote-online" as const,
@@ -562,6 +564,29 @@ describe("HistoryList", () => {
         await act(async () => notifyRemoteHostsChanged());
         await flush();
         await openRowMenu();
+        expect(menuLabels()).toContain("Move to server");
+      } finally {
+        remove();
+      }
+    });
+
+    it("hides Move to server on a chat owned by another device or host", async () => {
+      chats = [
+        mk("hosted", { title: "Hosted", owner: "host-device", updatedAt: NOW }),
+        mk("local", { title: "Local", updatedAt: NOW - 1 }),
+      ];
+      const { remove } = registerHost(() => true);
+      try {
+        await mount();
+        await openRowMenu();
+        expect(menuLabels()).not.toContain("Move to server");
+        await act(async () =>
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+        );
+        const local = rows().find((r) => r.dataset.agentHistoryRow === "local")!;
+        await act(async () =>
+          local.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
+        );
         expect(menuLabels()).toContain("Move to server");
       } finally {
         remove();

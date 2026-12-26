@@ -37,7 +37,7 @@ import {
 } from "@features/agent/web/lib/chat-history-client";
 import type { ChatSummary } from "@features/agent/web/lib/events";
 import {
-  canMoveToServer,
+  canMoveChatToServer,
   moveRemoteChatToServer,
   onMoveAvailabilityChanged,
   routeRemoteChatAction,
@@ -376,31 +376,27 @@ export function HistoryList({
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [moving, setMoving] = useState<string | null>(null);
-  const [canMove, setCanMove] = useState(false);
+  const [moveEligible, setMoveEligible] = useState<Record<string, boolean>>({});
   const [cleaning, setCleaning] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [regen, setRegen] = useState<Record<string, RegenState>>({});
   // the double-click guard: one title call per chat at a time, whatever the clicks do
   const regenerating = useRef(new Set<string>());
 
+  const chatsRef = useRef(chats);
+  chatsRef.current = chats;
   const refreshCanMove = useCallback(() => {
-    void canMoveToServer().then(setCanMove);
+    const list = chatsRef.current ?? [];
+    void Promise.all(list.map(async (c) => [c.chatId, await canMoveChatToServer(c)] as const)).then(
+      (entries) => setMoveEligible(Object.fromEntries(entries)),
+    );
   }, []);
 
   useEffect(() => {
-    let live = true;
-    const refresh = () => {
-      void canMoveToServer().then((ok) => {
-        if (live) setCanMove(ok);
-      });
-    };
-    refresh();
-    const off = onMoveAvailabilityChanged(refresh);
-    return () => {
-      live = false;
-      off();
-    };
-  }, []);
+    refreshCanMove();
+  }, [chats, refreshCanMove]);
+
+  useEffect(() => onMoveAvailabilityChanged(refreshCanMove), [refreshCanMove]);
 
   const reload = useCallback(async () => {
     try {
@@ -660,7 +656,7 @@ export function HistoryList({
                   onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
                   moving={moving === c.chatId}
-                  canMoveToServer={canMove}
+                  canMoveToServer={moveEligible[c.chatId] === true}
                   onMoveToServer={() => void moveToServer(c)}
                   onStartRename={() => setRenaming(c.chatId)}
                   onCancelRename={() => setRenaming(null)}

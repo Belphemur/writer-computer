@@ -161,4 +161,8 @@ export const serverRemoteChats: AgentRemoteChatContribution = {
     const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
     return hosts.length > 0;
   },
+  async canMoveChat({ owner }) {
+    if (!owner) return true;
+    return ipc.canMoveChat(owner).catch(() => false);
+  },
 };

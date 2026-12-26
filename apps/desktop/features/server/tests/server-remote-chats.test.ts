@@ -18,6 +18,7 @@ const ipc = vi.hoisted(() => ({
   moveChatToHost: vi.fn(),
   connectionStatus: vi.fn(),
   hostInfo: vi.fn(),
+  canMoveChat: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
 
@@ -89,6 +90,7 @@ beforeEach(() => {
   ipc.ownershipTake.mockResolvedValue({ markdown: "# taken", epoch: 3 });
   ipc.ownershipTakeCancel.mockResolvedValue(true);
   ipc.moveChatToHost.mockResolvedValue({ markdown: "# moved", epoch: 1 });
+  ipc.canMoveChat.mockResolvedValue(true);
   ipc.hostInfo.mockResolvedValue({
     version: "0.16.0",
     hostId: "host-1",
@@ -241,6 +243,16 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
     const move = await serverRemoteChats.moveTarget?.();
     expect(move?.ownerDeviceId).toBe(OWNER);
+  });
+
+  it("canMoveChat delegates chat ownership eligibility to the local device identity", async () => {
+    ipc.canMoveChat.mockImplementation(async (owner: string | null) => owner === "this-device");
+    expect(await serverRemoteChats.canMoveChat!({ chatId: "c1", owner: null })).toBe(true);
+    expect(await serverRemoteChats.canMoveChat!({ chatId: "c1", owner: "host-device" })).toBe(
+      false,
+    );
+    expect(await serverRemoteChats.canMoveChat!({ chatId: "c1", owner: "this-device" })).toBe(true);
+    expect(ipc.canMoveChat).toHaveBeenCalledWith("host-device");
   });
 
   it("with no configured host there is no move target and no Move to server menu", async () => {

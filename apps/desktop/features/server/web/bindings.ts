@@ -57,6 +57,11 @@ export const commands = {
 	serverOwnershipGive: (hostId: string, chatId: string, markdown: string, epoch: number, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipGiveReply>("plugin:server|server_ownership_give", { hostId, chatId, markdown, epoch }, options),
 	serverMoveChatToHost: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<MoveToServerReply>("plugin:server|server_move_chat_to_host", { hostId, chatId }, options),
 	serverConnectionStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_connection_status", { hostId }, options),
+	/**
+	 * Whether this desktop may move a chat with `owner` to a host: true for an unowned note or one
+	 * this device owns (including replaced ids), false when another device/host owns it.
+	 */
+	serverCanMoveChat: (owner: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_can_move_chat", { owner }, options),
 	serverGatewayConfigGet: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<ConfigView>("plugin:server|server_gateway_config_get", { hostId }, options),
 	serverGatewayConfigSet: (hostId: string, config: ConfigSet, options?: InvokeOptions) => __TAURI_INVOKE<ConfigView>("plugin:server|server_gateway_config_set", { hostId, config }, options),
 	/**

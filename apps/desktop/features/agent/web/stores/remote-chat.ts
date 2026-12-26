@@ -46,6 +46,8 @@ const pendingTokens = new Map<string, number>();
 /** The cancellation key of each in-flight Take over (`ownership.take` / `.take_cancel`). */
 const pendingRequests = new Map<string, string>();
 const cancelling = new Set<string>();
+const attaching = new Set<string>();
+let availabilityWatch: (() => void) | null = null;
 
 type MoveState = { pending: boolean; error: string | null };
 export type MoveOutcome = { ok: true } | { ok: false; error: string };
@@ -117,6 +119,30 @@ export async function canMoveToServer(): Promise<boolean> {
     if (typeof contribution.moveTarget !== "function") continue;
     try {
       if (contribution.hasHost ? await contribution.hasHost() : true) return true;
+    } catch {
+      // contained, like resolveMoveTarget
+    }
+  }
+  return false;
+}
+
+/** Whether one specific chat can be moved to a configured host: a contributor offering a move
+ *  target must also accept this chat's owner (a chat owned by another device/host cannot be
+ *  handed off from here). A throwing contributor is contained. */
+export async function canMoveChatToServer(
+  chat: Pick<ChatSummary, "chatId" | "owner">,
+): Promise<boolean> {
+  for (const contribution of agentRemoteChatContributions.list()) {
+    if (typeof contribution.moveTarget !== "function") continue;
+    try {
+      if (contribution.hasHost && !(await contribution.hasHost())) continue;
+      if (
+        contribution.canMoveChat &&
+        !(await contribution.canMoveChat({ chatId: chat.chatId, owner: chat.owner ?? null }))
+      ) {
+        continue;
+      }
+      return true;
     } catch {
       // contained, like resolveMoveTarget
     }
@@ -372,13 +398,35 @@ export function stopFollow(chatId: string, keepPending = false): void {
   }
 }
 
-/** Resolve the chat's remote owner and start following it read-only (pane load path). */
+/** Re-probe offline followed chats when the host list or a connection status changes (the host
+ *  came online): one subscription for the store's lifetime, torn down in tests. */
+function watchRemoteAvailability() {
+  if (availabilityWatch) return;
+  availabilityWatch = onRemoteHostsChanged(() => {
+    void reattachOfflineChats();
+  });
+}
+
+async function reattachOfflineChats() {
+  const chats = useAgentStore.getState().chats;
+  for (const chat of Object.values(chats)) {
+    if (sessions.has(chat.chatId)) continue;
+    const info = chat.remoteInfo;
+    if (!info || info.state !== "remote-offline") continue;
+    await attachRemoteChat(chat.chatId, info.ownerDeviceId);
+  }
+}
+
+/** Resolve the chat's remote owner and start following it read-only (pane load path). An
+ *  offline owner keeps the read-only history and chip with no subscription and no error; the
+ *  availability watcher re-probes when the host comes online. */
 export async function attachRemoteChat(
   chatId: string,
   ownerDeviceId: string | null,
 ): Promise<EventTarget | null> {
   const target = await resolveRemoteTarget(chatId, ownerDeviceId);
   if (!target) return null;
+  watchRemoteAvailability();
   setChat(chatId, (chat) => ({
     ...chat,
     remoteInfo: infoOf(target),
@@ -388,8 +436,20 @@ export async function attachRemoteChat(
     localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
     remoteError: null,
   }));
-  startFollow(chatId, target);
+  if (target.state === "remote-online") startFollow(chatId, target);
   return target;
+}
+
+/** Attach a read-only chat with an owner when its live follow is not active (restore, opening a
+ *  known saved tab): an online target subscribes fresh, an offline one only gets the chip and
+ *  the watcher re-probes when the host comes online. */
+export function ensureRemoteChatAttached(chatId: string, ownerDeviceId: string | null): void {
+  if (!ownerDeviceId || attaching.has(chatId)) return;
+  const chat = useAgentStore.getState().chats[chatId];
+  if (!chat) return;
+  if (chat.remoteInfo && sessions.has(chatId)) return;
+  attaching.add(chatId);
+  void attachRemoteChat(chatId, ownerDeviceId).finally(() => attaching.delete(chatId));
 }
 
 /** The chip facts for a chat, or null when it is a local chat (no chip). */
@@ -523,7 +583,7 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
       if (useAgentStore.getState().chats[chatId]) {
         replaceTranscript(chatId, done.markdown, target);
         setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
-        startFollow(chatId, target);
+        if (target.state === "remote-online") startFollow(chatId, target);
       }
       finishMove(chatId, null);
       return { ok: true };
@@ -566,6 +626,9 @@ export function resetRemoteChatsForTests(): void {
   pendingTokens.clear();
   pendingRequests.clear();
   cancelling.clear();
+  attaching.clear();
+  availabilityWatch?.();
+  availabilityWatch = null;
   moveStates.clear();
   moveInFlight.clear();
 }
