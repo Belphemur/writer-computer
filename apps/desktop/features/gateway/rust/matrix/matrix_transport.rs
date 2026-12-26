@@ -897,6 +897,54 @@ fn shape_sas(inner: &Inner) {
     }
 }
 
+/// One pass's attempt to start a `Ready` request's SAS. The flow is latched as started only
+/// once the SDK returned the SAS; a timeout or an empty answer releases the latch so a later
+/// pass retries instead of bricking verification until restart.
+async fn start_ready_sas<S, F, Fut>(
+    verification: &Mutex<VerificationState>,
+    budget: &mut VerificationBudget,
+    flow: &str,
+    start: F,
+) -> Option<S>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<S>, matrix_sdk::Error>>,
+{
+    let first = {
+        let mut v = verification.lock();
+        v.sas.is_none() && v.tried_start.insert(flow.to_string())
+    };
+    if !first {
+        return None;
+    }
+    match verification_call(budget, "start_sas", start()).await {
+        Some(Ok(Some(sas))) => Some(sas),
+        _ => {
+            verification.lock().tried_start.remove(flow);
+            None
+        }
+    }
+}
+
+/// One pass's attempt to accept a `Transitioned` request's SAS under the pass budget. `true`
+/// only when the accept call succeeded; a timeout or error leaves the request queued for a
+/// later pass so the SAS handle is never stored unaccepted.
+async fn accept_transitioned_sas(
+    verification: &Mutex<VerificationState>,
+    budget: &mut VerificationBudget,
+    flow: &str,
+    accept: impl std::future::Future<Output = Result<(), matrix_sdk::Error>>,
+) -> bool {
+    if verification.lock().sas.is_some() {
+        verification.lock().requests.retain(|r| r.flow_id() != flow);
+        return false;
+    }
+    matches!(
+        verification_call(budget, "sas_accept", accept).await,
+        Some(Ok(()))
+    )
+}
+
 async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
     let allowlist = inner.allowlist.lock().clone();
     let incoming: Vec<IncomingVerification> = {
@@ -960,28 +1008,29 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
         let flow = request.flow_id().to_string();
         match request.state() {
             VerificationRequestState::Ready { .. } => {
-                let first = {
+                if let Some(sas) = start_ready_sas(&inner.verification, &mut budget, &flow, || {
+                    request.start_sas()
+                })
+                .await
+                {
                     let mut v = inner.verification.lock();
-                    v.sas.is_none() && v.tried_start.insert(flow.clone())
-                };
-                if first {
-                    if let Some(Ok(Some(sas))) =
-                        verification_call(&mut budget, "start_sas", request.start_sas()).await
-                    {
-                        let mut v = inner.verification.lock();
-                        if v.sas.is_none() {
-                            v.sas = Some(sas);
-                            v.flow = Some(flow.clone());
-                        }
-                        v.requests.retain(|r| r.flow_id() != flow);
+                    if v.sas.is_none() {
+                        v.sas = Some(sas);
+                        v.flow = Some(flow.clone());
                     }
+                    v.requests.retain(|r| r.flow_id() != flow);
                 }
             }
             VerificationRequestState::Transitioned { verification } => {
-                let need = inner.verification.lock().sas.is_none();
-                if need {
-                    if let Some(sas) = verification.sas() {
-                        let _ = verification_call(&mut budget, "sas_accept", sas.accept()).await;
+                if let Some(sas) = verification.sas() {
+                    let accepted = accept_transitioned_sas(
+                        &inner.verification,
+                        &mut budget,
+                        &flow,
+                        sas.accept(),
+                    )
+                    .await;
+                    if accepted {
                         let mut v = inner.verification.lock();
                         if v.sas.is_none() {
                             v.sas = Some(sas);
@@ -989,23 +1038,15 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                         }
                         v.requests.retain(|r| r.flow_id() != flow);
                     }
-                } else {
-                    inner
-                        .verification
-                        .lock()
-                        .requests
-                        .retain(|r| r.flow_id() != flow);
                 }
             }
             VerificationRequestState::Requested { .. } => {
                 let _ = verification_call(&mut budget, "accept", request.accept()).await;
             }
             VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => {
-                inner
-                    .verification
-                    .lock()
-                    .requests
-                    .retain(|r| r.flow_id() != flow);
+                let mut v = inner.verification.lock();
+                v.requests.retain(|r| r.flow_id() != flow);
+                v.tried_start.remove(&flow);
             }
             _ => {}
         }
@@ -2502,6 +2543,64 @@ mod tests {
         budget.record(allowance, true);
         assert!(budget.timed_out);
         assert!(budget.next_call().is_none());
+    }
+
+    #[test]
+    fn a_timed_out_start_sas_retries_on_a_later_pass_and_sets_the_sas() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Mutex::new(VerificationState::default());
+        // pass 1: start_sas stalls past the pass budget; the flow is not latched
+        let mut budget = VerificationBudget::new(Duration::from_millis(20));
+        let sas: Option<u32> = rt.block_on(start_ready_sas(&state, &mut budget, "flow-1", || {
+            std::future::pending::<Result<Option<u32>, matrix_sdk::Error>>()
+        }));
+        assert!(sas.is_none());
+        assert!(budget.timed_out);
+        assert!(!state.lock().tried_start.contains("flow-1"));
+        // pass 2: the same flow is retried and its SAS is returned to be stored
+        let mut budget = VerificationBudget::new(Duration::from_millis(20));
+        let sas: Option<u32> =
+            rt.block_on(start_ready_sas(&state, &mut budget, "flow-1", || async {
+                Ok(Some(7))
+            }));
+        assert_eq!(sas, Some(7));
+        assert!(state.lock().tried_start.contains("flow-1"));
+    }
+
+    #[test]
+    fn a_timed_out_sas_accept_is_not_stored_and_retries_on_a_later_pass() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Mutex::new(VerificationState::default());
+        // pass 1: the accept call stalls; nothing is published
+        let mut budget = VerificationBudget::new(Duration::from_millis(20));
+        let accepted = rt.block_on(accept_transitioned_sas(
+            &state,
+            &mut budget,
+            "flow-1",
+            std::future::pending::<Result<(), matrix_sdk::Error>>(),
+        ));
+        assert!(!accepted);
+        assert!(budget.timed_out);
+        {
+            let v = state.lock();
+            assert!(v.sas.is_none(), "a timed-out SAS must not be stored");
+            assert!(v.flow.is_none(), "a timed-out SAS binds no flow");
+        }
+        // pass 2: the accept succeeds and the SAS handle is published
+        let mut budget = VerificationBudget::new(Duration::from_millis(20));
+        let accepted = rt.block_on(accept_transitioned_sas(
+            &state,
+            &mut budget,
+            "flow-1",
+            async { Ok(()) },
+        ));
+        assert!(accepted);
     }
 
     #[test]

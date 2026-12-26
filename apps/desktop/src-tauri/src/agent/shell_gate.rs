@@ -398,9 +398,27 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
 }
 
 /// Does any path segment of `word` name Writer's vault configuration (`.obsidian` or `.git`)?
+/// Tokens break on anything outside `[A-Za-z0-9._-]` (path separators, shell quotes and
+/// escapes, program punctuation like `,`, `+`, `:`), so a quoted or concatenated spelling inside
+/// a program argument (`open('.git/hooks/x')`, `'.ob'+'sidian/app.json'`) still reads as the
+/// directory name.
 pub fn names_vault_config_path(word: &str) -> bool {
-    word.split(['/', '\\'])
-        .any(|part| part == ".obsidian" || part == ".git")
+    fn token_hit(text: &str) -> bool {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .any(|part| part == ".obsidian" || part == ".git")
+    }
+    if token_hit(word) {
+        return true;
+    }
+    // quote/escape/concatenation characters join a split spelling (`'.ob'+'sidian'`)
+    if word.contains(['\'', '"', '\\', '+', ',']) {
+        let joined: String = word
+            .chars()
+            .filter(|c| !matches!(c, '\'' | '"' | '\\' | '+' | ','))
+            .collect();
+        return token_hit(&joined);
+    }
+    false
 }
 
 /// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
@@ -408,13 +426,7 @@ pub fn names_vault_config_path(word: &str) -> bool {
 /// resolved words and redirect targets too, so literal variable concatenations and ANSI-C
 /// quoting (`${a}${b}/app.json`, `$'\x2eobsidian/app.json'`) cannot hide the folder.
 fn names_vault_config(command: &str) -> bool {
-    let split = |text: &str| {
-        text.split(|c: char| {
-            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '=')
-        })
-        .any(names_vault_config_path)
-    };
-    if split(&unquote_shell_words(command)) {
+    if names_vault_config_path(&unquote_shell_words(command)) {
         return true;
     }
     let Some(segments) = scan_gate(command) else {
@@ -425,7 +437,7 @@ fn names_vault_config(command: &str) -> bool {
         seg.words
             .iter()
             .chain(&seg.redirects)
-            .any(|word| split(word))
+            .any(|word| names_vault_config_path(word))
     })
 }
 
@@ -620,17 +632,6 @@ fn word_may_spell_vault_config(word: &str, home: Option<&Path>) -> bool {
         .any(|alt| alt.split(['/', '\\']).any(segment_may_spell_vault_config))
 }
 
-/// Is this the line Writer itself rewrote to run Python or a skill script? Its arguments are
-/// Writer's controlled output, judged by the original command, so the expansion guard reads only
-/// its redirections.
-fn is_writer_own_run(seg: &Segment, whole: &str, cx: &Cx) -> bool {
-    is_writer(seg, whole, cx)
-        && matches!(
-            seg.words.get(program_index(seg) + 1).map(String::as_str),
-            Some("run_python" | "skill_run")
-        )
-}
-
 /// Are this segment's own arguments a read-only command's (so only its redirections can write)?
 /// The check ignores the segment's redirections and unquoted expansion markers, which
 /// `is_read_only` refuses on their own.
@@ -813,7 +814,7 @@ fn unreadable_write_candidates(command: &str) -> Vec<String> {
 /// target, or an argument of a file-writing command) could spell `.obsidian`/`.git`; fail closed
 /// so it never becomes an approvable card. Expansions in plain arguments (`printf '2 * 3' > a`)
 /// are text the writing program never turns into a path.
-fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
+fn has_unresolved_expansion(command: &str, ctx: &GateCtx) -> bool {
     let home = ctx.home.as_deref();
     let Some(segments) = scan_gate(command) else {
         return unreadable_write_candidates(command)
@@ -831,9 +832,6 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
             {
                 return true;
             }
-        }
-        if is_writer_own_run(seg, command, cx) {
-            continue;
         }
         if segment_is_read_only_program(seg, ctx) {
             continue;
@@ -853,9 +851,9 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
 
 /// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`, or a
 /// write whose target carries an expansion that could expand to it.
-fn changes_vault_config(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
+fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
     !shell_readonly::is_read_only_with_home(command, Some(&ctx.root), ctx.home.as_deref())
-        && (names_vault_config(command) || has_unresolved_expansion(command, ctx, cx))
+        && (names_vault_config(command) || has_unresolved_expansion(command, ctx))
 }
 
 const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
@@ -887,7 +885,7 @@ pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
             // a rewrite yielding a vault-config write is denied too; other rewrites stay shown
             // on the card, and every shell call asks
             Decision::Rewrite { command, note, .. } => {
-                if changes_vault_config(&command, ctx, &cx) {
+                if changes_vault_config(&command, ctx) {
                     Decision::deny(VAULT_CONFIG_DENY, None)
                 } else {
                     Decision::Rewrite {
@@ -897,7 +895,7 @@ pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
                     }
                 }
             }
-            _ if changes_vault_config(command, ctx, &cx) => Decision::deny(VAULT_CONFIG_DENY, None),
+            _ if changes_vault_config(command, ctx) => Decision::deny(VAULT_CONFIG_DENY, None),
             _ => Decision::Ask,
         },
     };
