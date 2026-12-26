@@ -948,6 +948,25 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap()
     .unwrap();
     assert_eq!(status["state"], "off");
+    // with the feature off, a login is refused as "turned off"
+    let refused = crate::features::control_call(
+        &host,
+        "gateway.login",
+        &crate::control::protocol::ControlArgs::Login(crate::control::protocol::LoginArgs {
+            homeserver: "https://m.example".into(),
+            user: "@bot:m.example".into(),
+            password: Some(crate::control::protocol::SecretWire::new("pw")),
+            access_token: None,
+        }),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(refused.code, crate::ipc::protocol::ErrorCode::Unavailable);
+    assert!(
+        refused.message.contains("turned off"),
+        "{}",
+        refused.message
+    );
 
     // gateway.* commands are in the control table.
     for name in [
@@ -1068,6 +1087,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
 
     // validation: a non-numeric login or missing credentials is refused before any network
+    // (and with the feature now enabled it is no longer the "turned off" refusal)
     let err = crate::features::control_call(
         &host,
         "gateway.login",
@@ -1081,6 +1101,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap()
     .unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
+    assert!(!err.message.contains("turned off"), "{}", err.message);
 
     // disabling stops the feature and status goes back to off
     let off = crate::features::control_call(

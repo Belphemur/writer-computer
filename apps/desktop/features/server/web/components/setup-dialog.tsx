@@ -458,6 +458,39 @@ export function ServerSetupDialog({
     };
   }, [step, host]);
 
+  // A fresh host has `features.gateway.enabled` off: the gateway control commands answer
+  // "the gateway is turned off" until the wizard turns the feature on through `config.set`
+  // (which works while the feature is off and writes `enabled` last in one atomic batch).
+  const ensureGatewayEnabled = async (): Promise<boolean> => {
+    if (!host) return false;
+    if (gwConfig?.enabled === true) return true;
+    const saved = await ipc.gatewayConfigSet(host.id, {
+      enabled: true,
+      homeserver: gwHomeserver.trim(),
+      botUser: gwUser.trim(),
+    });
+    setGwConfig(saved);
+    return saved.enabled === true;
+  };
+
+  const gatewayEnable = async () => {
+    if (!host || gwBusyRef.current) return;
+    gwBusyRef.current = "enable";
+    setGwBusy("enable");
+    setGwError(null);
+    try {
+      if (!(await ensureGatewayEnabled())) {
+        throw new Error("the gateway could not be enabled");
+      }
+      await refreshGateway(host.id, false);
+    } catch (e) {
+      setGwError(message(e));
+    } finally {
+      gwBusyRef.current = null;
+      setGwBusy(null);
+    }
+  };
+
   const gatewayLogin = async () => {
     if (!host || gwBusyRef.current) return;
     gwBusyRef.current = "login";
@@ -469,6 +502,9 @@ export function ServerSetupDialog({
     setGwPassword("");
     setGwToken("");
     try {
+      if (!(await ensureGatewayEnabled())) {
+        throw new Error("the gateway could not be enabled");
+      }
       await ipc.gatewayLogin(
         host.id,
         gwHomeserver.trim(),
@@ -491,6 +527,9 @@ export function ServerSetupDialog({
     setGwBusy("pair");
     setGwError(null);
     try {
+      if (!(await ensureGatewayEnabled())) {
+        throw new Error("the gateway could not be enabled");
+      }
       setGwPairing(await ipc.gatewayPairingCode(host.id));
       await refreshGateway(host.id, false);
     } catch (e) {
@@ -930,6 +969,22 @@ export function ServerSetupDialog({
           <p className="text-[13px] text-[var(--text-primary)]" data-test="server-gateway-state">
             Gateway: {gwStatus?.state ?? "…"}
           </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className={MUTED} data-test="server-gateway-enabled">
+              Gateway feature: {gwConfig === null ? "…" : gwConfig.enabled ? "enabled" : "off"}
+            </p>
+            {gwConfig !== null && !gwConfig.enabled && (
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={gwBusy !== null || !gwHomeserver.trim() || !gwUser.trim()}
+                data-test="server-gateway-enable"
+                onClick={() => void gatewayEnable()}
+              >
+                {gwBusy === "enable" ? "Enabling…" : "Enable gateway"}
+              </button>
+            )}
+          </div>
           <label className="block space-y-1">
             <span className={MUTED}>Homeserver URL</span>
             <input
@@ -978,7 +1033,12 @@ export function ServerSetupDialog({
             <button
               type="button"
               className={BUTTON}
-              disabled={gwBusy !== null || !gwHomeserver.trim() || !gwUser.trim()}
+              disabled={
+                gwBusy !== null ||
+                gwConfig?.enabled !== true ||
+                !gwHomeserver.trim() ||
+                !gwUser.trim()
+              }
               data-test="server-gateway-login"
               onClick={() => void gatewayLogin()}
             >
@@ -987,7 +1047,7 @@ export function ServerSetupDialog({
             <button
               type="button"
               className={BUTTON}
-              disabled={gwBusy !== null}
+              disabled={gwBusy !== null || gwConfig?.enabled !== true}
               data-test="server-gateway-pair"
               onClick={() => void gatewayPair()}
             >

@@ -3315,6 +3315,93 @@ fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued()
     let _ = data;
 }
 
+/// S10: a pairing record that could not be stored revokes the issued device using the desktop's
+/// own device id (the id the pairing Hello authenticated with), not the host's id from PairIssued.
+#[test]
+fn refused_paired_record_revokes_the_orphan_device_with_the_desktop_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_data = dir.path().join("host-data");
+    std::fs::create_dir_all(&host_data).unwrap();
+    let vault = dir.path().join("host-vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let (identity, issued) = {
+        let _g = crate::device::lock_globals();
+        crate::device::identity_pinned(&host_data).unwrap();
+        let identity = crate::control::identity::load_or_create(&host_data).unwrap();
+        let issued =
+            crate::control::pairing::issue(&host_data, crate::features::recovery::now_ms())
+                .unwrap();
+        (identity, issued)
+    };
+    let host_identity = {
+        let id = crate::spawn_identity::tests_support::identity_for_current_user(&host_data);
+        crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
+        id
+    };
+    let inner: std::sync::Arc<dyn crate::ipc::host::Host> = std::sync::Arc::new(DelayedHost {
+        delay: std::time::Duration::ZERO,
+        identity: Some(host_identity),
+    });
+    let server = crate::control::server::ControlServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        std::sync::Arc::new(crate::control::commands::ControlHost::new(
+            inner,
+            host_data.clone(),
+            vault.clone(),
+            Vec::new(),
+        )),
+        crate::control::server::ServerLimits::default(),
+        &identity,
+    )
+    .unwrap();
+    let address = server.local_addr().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(server.run(async move {
+            let _ = rx.await;
+        }))
+        .unwrap();
+    });
+    let _g = app_lock();
+    let flaky = crate::plugin_secrets::Flaky::default();
+    let app = app_with_secrets(Box::new(flaky.clone()));
+    let data = app.path().app_data_dir().unwrap();
+    let desktop_id = crate::device::desktop_id(&data).unwrap();
+    *flaky.fail.lock() = Some("keychain locked".into());
+    let err = call(
+        &app,
+        "server_pair",
+        json!({
+            "name": "Studio",
+            "address": address,
+            "pin": identity.pin,
+            "hostId": identity.host_id,
+            "code": issued.code,
+        }),
+    )
+    .unwrap_err();
+    *flaky.fail.lock() = None;
+    assert!(
+        err.contains("host tokens") || err.contains("keychain"),
+        "{err}"
+    );
+    assert_eq!(
+        call(&app, "server_hosts_list", json!({})).unwrap(),
+        json!([])
+    );
+    let devices = crate::control::devices::list(&host_data).unwrap();
+    assert!(
+        devices.is_empty(),
+        "the orphan device must be revoked (desktop id {desktop_id}): {devices:?}"
+    );
+    let _ = tx.send(());
+    join.join().unwrap();
+}
+
 /// B3: every Docker operation on a managed host passes the pinned context explicitly, including
 /// Docker's `default`, so a switched current context or DOCKER_CONTEXT can never retarget Stop/
 /// Remove/Delete volumes.

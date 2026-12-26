@@ -555,20 +555,20 @@ fn pair_and_store<R: Runtime>(
         HOST_INFO,
     )?;
     let revoke_orphan = |address: &str, pin: &str, paired: &control::Paired| {
-        // S10: a refused record must not leave an orphan device on the host
-        if let Ok((_, device_name)) = device_identity(app) {
-            let args = serde_json::json!({ "deviceId": paired.host_device_id });
-            let _ = control::call::<serde_json::Value, _>(
-                address,
-                pin,
-                &paired.token,
-                &paired.host_device_id,
-                &device_name,
-                control::SHORT,
-                "devices.revoke",
-                Some(&args),
-            );
-        }
+        // S10: a refused record must not leave an orphan device on the host. The host stored the
+        // device under the desktop's own id from the pairing Hello (the `PairIssued` device id is
+        // the host's), so the revoke authenticates and names that same desktop id.
+        let args = serde_json::json!({ "deviceId": device_id });
+        let _ = control::call::<serde_json::Value, _>(
+            address,
+            pin,
+            &paired.token,
+            &device_id,
+            &device_name,
+            control::SHORT,
+            "devices.revoke",
+            Some(&args),
+        );
     };
     if paired.host_id != expected_host_id {
         revoke_orphan(&address, &pin, &paired);

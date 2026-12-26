@@ -1069,6 +1069,70 @@ describe("server feature", () => {
     await flush();
   };
 
+  it("gateway step enables the gateway feature before logging in or pairing on a fresh host", async () => {
+    setLoginsMocks();
+    ipc.gatewayConfigSet.mockResolvedValue({
+      enabled: true,
+      homeserver: "https://matrix.example",
+      botUser: "@writer:example",
+      allowlist: [],
+      defaultProject: "",
+      defaultAgent: "",
+      defaultModel: "",
+      defaultModelBackend: "",
+      commandApprovals: false,
+      approvalTimeout: 300,
+    });
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openGatewayStep();
+    expect(container.querySelector("[data-test=server-gateway-enabled]")!.textContent).toContain(
+      "off",
+    );
+    const login = container.querySelector<HTMLButtonElement>("[data-test=server-gateway-login]")!;
+    const pair = container.querySelector<HTMLButtonElement>("[data-test=server-gateway-pair]")!;
+    expect(login.disabled).toBe(true);
+    expect(pair.disabled).toBe(true);
+    const enable = container.querySelector<HTMLButtonElement>("[data-test=server-gateway-enable]")!;
+    expect(enable.disabled).toBe(true);
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-homeserver]")!,
+      "https://matrix.example",
+    );
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-user]")!,
+      "@writer:example",
+    );
+    expect(enable.disabled).toBe(false);
+    act(() => enable.click());
+    await flush();
+    expect(ipc.gatewayConfigSet).toHaveBeenCalledWith("h1", {
+      enabled: true,
+      homeserver: "https://matrix.example",
+      botUser: "@writer:example",
+    });
+    expect(container.querySelector("[data-test=server-gateway-enabled]")!.textContent).toContain(
+      "enabled",
+    );
+    expect(login.disabled).toBe(false);
+    expect(pair.disabled).toBe(false);
+    setInput(
+      container.querySelector<HTMLInputElement>("[data-test=server-gateway-password]")!,
+      "SECRET-PASSWORD",
+    );
+    act(() => login.click());
+    await flush();
+    expect(ipc.gatewayConfigSet.mock.invocationCallOrder[0]).toBeLessThan(
+      ipc.gatewayLogin.mock.invocationCallOrder[0],
+    );
+    act(() => pair.click());
+    await flush();
+    expect(ipc.gatewayPairingCode).toHaveBeenCalledWith("h1");
+    expect(ipc.gatewayConfigSet.mock.invocationCallOrder[0]).toBeLessThan(
+      ipc.gatewayPairingCode.mock.invocationCallOrder[0],
+    );
+  });
+
   it("gateway step logs in once with the typed credentials, clears them and never renders them", async () => {
     let resolveLogin: (v: unknown) => void = () => {};
     ipc.gatewayLogin.mockImplementation(
@@ -1077,6 +1141,18 @@ describe("server feature", () => {
           resolveLogin = resolve;
         }),
     );
+    ipc.gatewayConfigGet.mockResolvedValue({
+      enabled: true,
+      homeserver: "",
+      botUser: "",
+      allowlist: [],
+      defaultProject: "",
+      defaultAgent: "",
+      defaultModel: "",
+      defaultModelBackend: "",
+      commandApprovals: false,
+      approvalTimeout: 300,
+    });
     setLoginsMocks();
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
     await flush();
@@ -1100,6 +1176,7 @@ describe("server feature", () => {
       login.click();
       login.click();
     });
+    await flush();
     expect(ipc.gatewayLogin).toHaveBeenCalledTimes(1);
     expect(ipc.gatewayLogin).toHaveBeenCalledWith(
       "h1",
@@ -1123,7 +1200,7 @@ describe("server feature", () => {
   it("gateway step pairs, shows the SAS emoji and accepts/rejects, and saves defaults", async () => {
     setLoginsMocks();
     ipc.gatewayConfigGet.mockResolvedValue({
-      enabled: false,
+      enabled: true,
       homeserver: "https://matrix.example",
       botUser: "@writer:example",
       allowlist: [],
@@ -1201,6 +1278,18 @@ describe("server feature", () => {
 
   it("gateway step shows a refused login's reason without keeping the credentials", async () => {
     setLoginsMocks();
+    ipc.gatewayConfigGet.mockResolvedValue({
+      enabled: true,
+      homeserver: "",
+      botUser: "",
+      allowlist: [],
+      defaultProject: "",
+      defaultAgent: "",
+      defaultModel: "",
+      defaultModelBackend: "",
+      commandApprovals: false,
+      approvalTimeout: 300,
+    });
     ipc.gatewayLogin.mockRejectedValue(new Error("the homeserver refused the login"));
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
     await flush();
