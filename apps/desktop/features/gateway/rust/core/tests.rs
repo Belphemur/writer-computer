@@ -153,6 +153,7 @@ impl super::config::SettingsWriter for FileSettings {
 struct FileHarness {
     engine: super::engine::Engine,
     transport: std::sync::Arc<super::test_support::FakeTransport>,
+    agent: std::sync::Arc<super::test_support::FakeAgent>,
     settings: std::sync::Arc<FileSettings>,
     data: tempfile::TempDir,
     _vault: tempfile::TempDir,
@@ -181,7 +182,7 @@ impl FileHarness {
             "host-device-1".into(),
             "writer-server".into(),
             transport.clone(),
-            agent,
+            agent.clone(),
             Some(settings.clone()),
             on_write,
             notify,
@@ -190,6 +191,7 @@ impl FileHarness {
         Self {
             engine,
             transport,
+            agent,
             settings,
             data,
             _vault: vault,
@@ -288,6 +290,9 @@ fn settings_failures_are_reported_roll_back_and_keep_the_code_live() {
     // /pair with a refusing writer: failure line, no allowlist, code stays live
     let mut h = FileHarness::new(true);
     h.configured();
+    for backend in ["claude", "opencode"] {
+        h.agent.set_models_list(backend, vec!["m2".into()]);
+    }
     let (code, room) = h.pair(T);
     assert_eq!(
         h.sent(&room).last().unwrap(),
@@ -1587,6 +1592,7 @@ fn archive_clears_the_turns_pending_buffers() {
 #[test]
 fn control_model_rejects_invalid_names_without_writing() {
     let mut h = pair_and_ready();
+    h.agent.set_models_list("claude", vec!["m2".into()]);
     h.push(Harness::bound_message("!ctrl", ALICE, "/model m2"), T + 1);
     assert_eq!(h.engine.config().default_model, "m2");
     let writes = h.settings.strings.lock().clone();
@@ -2416,9 +2422,14 @@ fn secrets_only_ever_name_the_secret_and_sas_status_is_surfaced() {
 fn model_command_in_chat_sets_and_resets_and_lists() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
-    h.agent.set_models_list("claude", vec!["m1".into()]);
+    h.agent
+        .set_models_list("claude", vec!["m1".into(), "m2".into()]);
     h.push(Harness::bound_message(&room, ALICE, "/model"), T + 1);
-    assert_eq!(sent_in(&h, &room).last().unwrap(), "m1");
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "m1\nm2");
+    // a mistyped name is refused here as in the control room
+    h.push(Harness::bound_message(&room, ALICE, "/model opuz"), T + 1);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "No such model: opuz");
+    assert!(h.agent.models().is_empty());
     h.push(Harness::bound_message(&room, ALICE, "/model m2"), T + 2);
     assert_eq!(
         h.agent.models().last(),
@@ -4840,19 +4851,50 @@ fn a_chat_closed_by_desktop_takeover_reopens_on_the_next_message() {
 }
 
 #[test]
-fn take_ownership_ask_runs_off_the_pump() {
-    use super::agent::OwnershipRequestResult;
+fn mode_shows_and_sets_the_host_permission_mode_from_the_agent_schema() {
     let mut h = pair_and_ready();
-    let (chat_a, room_a) = new_chat(&mut h, T, "");
-    let (chat_b, room_b) = new_chat(&mut h, T, "");
-    // hand chat A to a paired desktop so `/take` asks it
-    let (_, text) = chat_store::load(&h.root, &chat_a).unwrap();
+    let reply = |h: &mut Harness, text: &str, at: u64| {
+        h.push(Harness::bound_message("!ctrl", ALICE, text), at);
+        sent_in(h, "!ctrl").last().cloned().unwrap()
+    };
+    let shown = reply(&mut h, "/mode", T);
+    assert!(shown.starts_with("Mode: manual\n"), "{shown}");
+    for option in crate::config::schema_options(super::config::keys::PERMISSION_MODE) {
+        assert!(shown.contains(option.as_str()), "{shown}");
+    }
+    let refused = reply(&mut h, "/mode yolo", T + 1);
+    assert!(refused.starts_with("No such mode."), "{refused}");
+    assert!(h.settings.strings.lock().is_empty());
+    assert_eq!(h.agent.mode_applied(), 0);
+    // a phone keyboard capitalises: the schema's spelling is what is stored
+    assert_eq!(
+        reply(&mut h, "/mode Acceptedits", T + 2),
+        "Mode: acceptEdits"
+    );
+    assert_eq!(
+        *h.settings.strings.lock(),
+        vec![(
+            "agent.permission-mode".to_string(),
+            "acceptEdits".to_string()
+        )]
+    );
+    assert_eq!(h.agent.mode_applied(), 1, "running chats follow the change");
+    *h.settings.fail.lock() = true;
+    assert_eq!(
+        reply(&mut h, "/mode plan", T + 3),
+        "Could not set the mode."
+    );
+    assert_eq!(h.agent.mode_applied(), 1);
+}
+
+/// Hand the chat's note to the paired desktop `desk-9`, so `/take` asks for it.
+fn hand_to_desktop(h: &Harness, chat_id: &str) {
+    let (_, text) = chat_store::load(&h.root, chat_id).unwrap();
     let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
-    let expected = ExpectedWriter::from_meta(&meta);
     chat_store::handoff(
         &h.root,
-        &chat_a,
-        &expected,
+        chat_id,
+        &ExpectedWriter::from_meta(&meta),
         "desk-9",
         chat_store::HandoffComment {
             from: "host-device-1".into(),
@@ -4868,6 +4910,16 @@ fn take_ownership_ask_runs_off_the_pump() {
         &chat_store::Quiet,
     )
     .unwrap();
+}
+
+#[test]
+fn take_ownership_ask_runs_off_the_pump() {
+    use super::agent::OwnershipRequestResult;
+    let mut h = pair_and_ready();
+    let (chat_a, room_a) = new_chat(&mut h, T, "");
+    let (chat_b, room_b) = new_chat(&mut h, T, "");
+    hand_to_desktop(&h, &chat_a);
+    h.agent.set_device_name("desk-9", "Work *Mac*");
     h.agent
         .set_ownership_result(OwnershipRequestResult::Offline);
     let gate = h.agent.block_ownership();
@@ -4878,16 +4930,253 @@ fn take_ownership_ask_runs_off_the_pump() {
     h.notify(&chat_b, rf_finished(false), T + 3);
     h.tick(T + 3 + super::engine::TURN_FLUSH_MS);
     assert_eq!(sent_in(&h, &room_b), vec!["other chat".to_string()]);
-    assert!(
-        sent_in(&h, &room_a).is_empty(),
-        "the /take reply waits for the ask"
+    // the user is told at once, and a repeat does not ask the device again
+    h.push(Harness::bound_message(&room_a, ALICE, "/take"), T + 4);
+    assert_eq!(
+        sent_in(&h, &room_a),
+        vec![
+            "Asking Work \\*Mac\\*…".to_string(),
+            "Already asking.".to_string()
+        ]
     );
     gate.release();
-    h.drain_until(T + 4, |h| {
+    h.drain_until(T + 5, |h| {
         sent_in(h, &room_a)
             .iter()
             .any(|line| line == "That chat's device is offline.")
     });
+    assert_eq!(h.agent.ownership_requests().len(), 1);
+}
+
+#[test]
+fn take_says_why_the_device_did_not_hand_the_chat_over() {
+    use super::agent::OwnershipRequestResult as Asked;
+    use crate::control::protocol::OwnershipRefusal as Why;
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    hand_to_desktop(&h, &chat_id);
+    let late = "That device did not answer in time. Try /take again.";
+    let closed =
+        "This chat's vault is not open on that device. Open it there, then send /take again.";
+    let elsewhere = "Owned by desk-9 — move it from that device.";
+    for (at, result, line) in [
+        (1, Asked::TimedOut, late),
+        (2, Asked::Refused(Some(Why::Expired)), late),
+        (
+            3,
+            Asked::Refused(Some(Why::Busy)),
+            "That device is busy with this chat. Send /take again in a moment.",
+        ),
+        (4, Asked::Refused(Some(Why::ChatNotOpen)), closed),
+        (5, Asked::Refused(Some(Why::VaultNotOpen)), closed),
+        (6, Asked::Refused(Some(Why::NotOwner)), elsewhere),
+        (7, Asked::Refused(None), elsewhere),
+    ] {
+        let before = sent_in(&h, &room).len();
+        h.agent.set_ownership_result(result);
+        h.push(Harness::bound_message(&room, ALICE, "/take"), T + at);
+        h.drain_until(T + at, |h| sent_in(h, &room).len() == before + 2);
+        // an answered ask is over: the next /take asks again
+        assert_eq!(
+            sent_in(&h, &room)[before..],
+            ["Asking that device…".to_string(), line.to_string()]
+        );
+    }
+    assert_eq!(h.agent.ownership_requests().len(), 7);
+}
+
+#[test]
+fn the_first_model_command_asks_the_program_and_answers_when_it_returns() {
+    // nothing known yet, as on a fresh host
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    assert!(
+        h.agent.model_fetches().is_empty(),
+        "an idle gateway asks nothing"
+    );
+    h.agent.set_fetched_models(&["opus", "haiku"]);
+    let ask = |h: &mut Harness, room: &str, text: &str, at: u64| -> String {
+        let before = sent_in(h, room).len();
+        h.push(Harness::bound_message(room, ALICE, text), at);
+        h.drain_until(at, |h| sent_in(h, room).len() > before);
+        sent_in(h, room).pop().unwrap()
+    };
+    assert_eq!(ask(&mut h, "!ctrl", "/model", T + 1), "opus\nhaiku");
+    assert_eq!(
+        ask(&mut h, "!ctrl", "/model opuz", T + 2),
+        "No such model: opuz"
+    );
+    assert_eq!(h.engine.config().default_model, "");
+    assert_eq!(
+        ask(&mut h, &room, "/model opuz", T + 3),
+        "No such model: opuz"
+    );
+    assert!(h.agent.models().is_empty());
+    assert_eq!(ask(&mut h, &room, "/model opus", T + 4), "Model set: opus");
+    assert_eq!(
+        h.agent.models().last(),
+        Some(&(chat_id.clone(), Some("opus".to_string())))
+    );
+    assert_eq!(h.agent.model_fetches(), vec!["claude"; 4]);
+
+    // a list that cannot be read: the name is taken, and the user is told it was not checked
+    let mut h = pair_and_ready();
+    let (_, room) = new_chat(&mut h, T, "");
+    assert_eq!(
+        ask(&mut h, "!ctrl", "/model", T + 1),
+        "Could not read the model list."
+    );
+    assert_eq!(
+        ask(&mut h, "!ctrl", "/model opus", T + 2),
+        "Default model: opus (not checked)"
+    );
+    assert_eq!(h.engine.config().default_model, "opus");
+    assert_eq!(
+        ask(&mut h, &room, "/model opus", T + 3),
+        "Model set: opus (not checked)"
+    );
+}
+
+/// A `/pair` message as a phone sends it: encrypted, from a named device nobody verified yet.
+fn pair_message(room: &str, code: &str) -> MessageEvent {
+    MessageEvent {
+        room_id: room.into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: Some("PHONE".into()),
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {code}"),
+    }
+}
+
+#[test]
+fn pairing_trusts_only_the_device_that_sent_the_code_and_before_the_answer() {
+    let mut h = Harness::configured();
+    h.login();
+    let wrong = "WRONG002";
+    h.engine.issue_pairing_code(T).unwrap();
+    h.transport
+        .set_join_messages("!bad", vec![pair_message("!bad", wrong)]);
+    h.push(Harness::invite("!bad", ALICE, true), T + 1);
+    assert!(
+        h.transport.trusted().is_empty(),
+        "a wrong code trusts nothing"
+    );
+
+    let code = h.engine.issue_pairing_code(T + 2).unwrap().code;
+    h.transport
+        .set_join_messages("!ctrl", vec![pair_message("!ctrl", &code)]);
+    h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
+    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
+    let sent_before = h.transport.sent().len() - 1;
+    assert_eq!(
+        h.transport.trusted(),
+        vec![(ALICE.to_string(), "PHONE".to_string(), sent_before)],
+        "once, for the sending device, before the answer it must be able to read"
+    );
+    // the device still has to be verified before it can drive anything
+    let TransportEvent::Message(mut m) = Harness::bound_message("!ctrl", ALICE, "/new") else {
+        unreachable!()
+    };
+    m.sender_device = Some("PHONE".into());
+    m.device_verified = false;
+    h.push(TransportEvent::Message(m), T + 4);
+    assert!(h.transport.created().is_empty());
+}
+
+#[test]
+fn a_send_whose_answer_was_lost_shows_one_card_and_its_reaction_counts() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.transport.lose_next_answers(1);
+    let before = h.transport.send_attempts();
+    h.notify(
+        &chat_id,
+        rf_perm(
+            "req-1",
+            "Edit",
+            serde_json::json!({"file_path": "a.md"}),
+            false,
+        ),
+        T + 1,
+    );
+    assert_eq!(h.transport.send_attempts() - before, 2, "it was retried");
+    let cards = sent_in(&h, &room);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    let card = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction(&room, &card, "✅"), T + 2);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat_id, "req-1".into(), PermissionDecision::Allow)]
+    );
+    // two messages with the same text are still two messages
+    for at in [T + 3, T + 4] {
+        h.push(Harness::bound_message(&room, ALICE, "/mode"), at);
+    }
+    assert_eq!(sent_in(&h, &room).len(), 3);
+}
+
+#[test]
+fn a_room_flagged_direct_with_other_people_in_it_never_becomes_the_control_room() {
+    // an allowlisted user marks a group as direct and invites the bot
+    let mut h = pair_and_ready();
+    h.transport.set_shared_room("!crowd");
+    h.push(Harness::invite("!crowd", ALICE, true), T + 1);
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!ctrl"));
+    assert!(h.transport.left().contains(&"!crowd".to_string()));
+    assert!(!h.transport.left().contains(&"!ctrl".to_string()));
+
+    // the same while pairing: it pairs, and is no control room
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    h.transport.set_shared_room("!crowd");
+    h.transport
+        .set_join_messages("!crowd", vec![pair_message("!crowd", &code)]);
+    h.push(Harness::invite("!crowd", ALICE, true), T + 1);
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+    assert!(h.engine.state().control_room_of(ALICE).is_none());
+
+    // a check that fails once is asked again; one that keeps failing costs the user nothing but
+    // a new invitation (the code stays good)
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    for (room, failures, bound) in [("!first", 2, None), ("!second", 1, Some("!second"))] {
+        h.transport
+            .set_join_messages(room, vec![pair_message(room, &code)]);
+        h.transport.fail_next_member_checks(failures);
+        h.push(Harness::invite(room, ALICE, true), T + 1);
+        assert_eq!(h.engine.state().control_room_of(ALICE), bound, "{room}");
+    }
+}
+
+#[test]
+fn an_attachment_gets_one_line_in_a_bound_room_and_silence_for_anyone_else() {
+    let mut h = pair_and_ready();
+    let (_, room) = new_chat(&mut h, T, "");
+    let photo = |room: &str, sender: &str, verified: bool| {
+        let TransportEvent::Message(mut m) = Harness::bound_message(room, sender, "") else {
+            unreachable!()
+        };
+        m.device_verified = verified;
+        TransportEvent::Attachment(m)
+    };
+    let line = "Only text messages work here.".to_string();
+    h.push(photo(&room, BOB, true), T + 1);
+    h.push(photo(&room, ALICE, false), T + 2);
+    h.push(photo("!unknown", ALICE, true), T + 3);
+    assert!(sent_in(&h, &room).is_empty());
+    assert!(sent_in(&h, "!unknown").is_empty());
+    // an album is several events: one line
+    for i in 0..4 {
+        h.push(photo(&room, ALICE, true), T + 10 + i);
+    }
+    assert_eq!(sent_in(&h, &room), vec![line.clone()]);
+    h.push(photo(&room, ALICE, true), T + 60_000);
+    assert_eq!(sent_in(&h, &room), vec![line.clone(), line]);
+    assert!(h.agent.sends().is_empty(), "nothing reached the agent");
 }
 
 #[test]

@@ -442,6 +442,11 @@ export type ConfigSet = {
 	defaultModelBackend?: string | null,
 	commandApprovals?: boolean | null,
 	approvalTimeout?: number | null,
+	/**
+	 *  One of the `agent.permission-mode` options of the agent settings schema. A host older
+	 *  than the field refuses the whole call, so it is sent only when it changes.
+	 */
+	permissionMode?: string | null,
 };
 
 /**
@@ -459,6 +464,8 @@ export type ConfigView = {
 	defaultModelBackend: string,
 	commandApprovals: boolean,
 	approvalTimeout: number,
+	/**  The host's `agent.permission-mode` in force. `None` only from a host older than the field. */
+	permissionMode?: string | null,
 };
 
 export type DockerContext = {
@@ -585,6 +592,8 @@ export type GatewayLoginReply = {
 	ok?: boolean,
 	userId?: string,
 	deviceId?: string,
+	/**  The login replaced the device the user had verified: the bot must be verified again. */
+	verifyAgain?: boolean,
 };
 
 export type GatewayOkReply = {

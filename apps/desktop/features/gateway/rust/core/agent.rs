@@ -5,6 +5,7 @@
 use crate::agent::events::{
     AgentEvent, PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnChangesSummary,
 };
+use crate::control::protocol::OwnershipRefusal;
 use crate::features::gateway::core::render::ChangeEntry;
 use std::path::Path;
 use std::sync::Arc;
@@ -77,6 +78,11 @@ pub enum AgentNotification {
         room_id: String,
         owner_device_id: String,
         result: OwnershipRequestResult,
+    },
+    /// The off-pump answer to [`AgentPort::fetch_models`].
+    ModelsListed {
+        ask: ModelAsk,
+        models: Result<Vec<String>, String>,
     },
 }
 
@@ -225,10 +231,27 @@ pub enum OwnershipRequestResult {
         markdown: String,
         epoch: u32,
     },
-    Refused(String),
+    /// The desktop said no, with the reason when it is one the gateway has a line for.
+    Refused(Option<OwnershipRefusal>),
     #[default]
     Offline,
+    /// The device is there and did not answer within [`OWNERSHIP_ASK_TIMEOUT`].
+    TimedOut,
     Failed,
+}
+
+/// How long the owner has to answer a `/take`: it writes a summary of the chat first.
+pub const OWNERSHIP_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(200);
+
+/// One `/model` waiting for a backend's model list: where to answer, and what for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAsk {
+    pub room_id: String,
+    pub backend: String,
+    /// The chat whose model is asked about; `None` is the default for new chats.
+    pub chat_id: Option<String>,
+    /// The model to set; `None` lists them.
+    pub choose: Option<String>,
 }
 
 pub trait AgentPort: Send + Sync {
@@ -297,6 +320,14 @@ pub trait AgentPort: Send + Sync {
     /// Set or clear (`None`) the chat's model.
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String>;
 
+    /// The host's permission mode in force (`agent.permission-mode`, for `/mode`).
+    fn permission_mode(&self) -> String {
+        String::new()
+    }
+
+    /// The host's permission mode changed: chats with a live session run with it from now on.
+    fn apply_permission_mode(&self) {}
+
     /// Bounded diff lines of one turn's Changes card (`+`/`-` prefixed), or `None`.
     fn changes_excerpt(&self, chat_id: &str, turn_id: &str) -> Option<Vec<String>>;
 
@@ -306,9 +337,21 @@ pub trait AgentPort: Send + Sync {
     /// Known backend ids (for `/agent`).
     fn list_agents(&self) -> Vec<String>;
 
-    /// Model ids a backend lists (for `/model`); empty when it lists none.
+    /// Model ids a backend is known to have (for `/model`); empty when none are known yet. Reads
+    /// what is kept: no process starts.
     fn list_models(&self, _backend: Option<&str>) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Ask the backend's program for its models and keep them (it starts the program, so it runs
+    /// off the pump, on the first `/model` with nothing known).
+    fn fetch_models(&self, _backend: &str) -> Result<Vec<String>, String> {
+        Err("the model list is not available".into())
+    }
+
+    /// The name of a paired device, for the user to recognise it.
+    fn device_name(&self, _device_id: &str) -> Option<String> {
+        None
     }
 }
 

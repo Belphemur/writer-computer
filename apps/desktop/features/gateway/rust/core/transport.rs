@@ -62,6 +62,9 @@ pub enum TransportEvent {
     Reaction(ReactionEvent),
     Membership(MembershipEvent),
     Invite(InviteEvent),
+    /// A photo, file, voice note or video (`body` is empty): the gateway only says it cannot
+    /// read one.
+    Attachment(MessageEvent),
     /// An event the adapter deliberately dropped (an edit, a non-text message, a reaction from
     /// an unlisted user...): counted by the engine as ignored, never acted on (M10/G16/M15).
     Ignored,
@@ -152,6 +155,9 @@ impl std::fmt::Debug for LoginRequest {
 pub struct LoginInfo {
     pub user_id: String,
     pub device_id: String,
+    /// The login made a new device in place of the one the user had verified: they must verify
+    /// the bot again. A password login always does (the homeserver gives it a new device).
+    pub verify_again: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -178,7 +184,9 @@ pub trait GatewayTransport: Send + Sync {
     /// Log in with a password or an access token; the session persists in the SDK store.
     fn login(&self, request: LoginRequest) -> Result<LoginInfo, TransportError>;
 
-    /// Commit a just-succeeded login once its host settings are saved (drop rollback state).
+    /// Commit a just-succeeded login once its host settings are saved: drop the rollback state,
+    /// then give the bot its cross-signing keys (on the store that stays, never on one a
+    /// rollback would delete).
     fn confirm_login(&self);
 
     /// Undo a just-succeeded login whose host settings write failed, restoring the previous
@@ -197,8 +205,17 @@ pub trait GatewayTransport: Send + Sync {
     /// engine treats as not joined (never reuse a room the user is not in).
     fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError>;
 
+    /// Are the bot and `user_id` the only joined or invited members of `room_id`? A client's
+    /// "direct" flag says nothing about who is in the room.
+    fn is_private_with(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError>;
+
     /// Join an invited encrypted room and return its newest messages after the join (at most 10).
     fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError>;
+
+    /// Let one device read the bot's messages before it is verified: the device whose encrypted
+    /// message carried the valid one-time `/pair` code. It never counts as verified by this, and
+    /// a device already trusted is left as it is.
+    fn trust_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError>;
 
     /// Leave a room the bot is in (idempotent).
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError>;
@@ -207,8 +224,15 @@ pub trait GatewayTransport: Send + Sync {
     /// invite bookkeeping so a later invite can pair.
     fn decline_invite(&self, room_id: &str) -> Result<(), TransportError>;
 
-    /// Send a message into an encrypted-room-gated room; returns the event id.
-    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError>;
+    /// Send a message into an encrypted-room-gated room; returns the event id. `txn_id` names
+    /// this message: every retry of it passes the same one, so a homeserver that stored the
+    /// first attempt answers with that event instead of posting the message again.
+    fn send_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<EventId, TransportError>;
 
     /// Edit a message the bot sent (approval/question cards).
     fn edit_message(&self, room_id: &str, event_id: &str, body: &str)

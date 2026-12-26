@@ -1,0 +1,274 @@
+//! A canned Matrix client API on loopback for the adapter's tests: just enough of the key,
+//! sync and room endpoints for the real SDK client to run its own code paths, plus a record of
+//! what it was asked. It keeps no history and checks nothing: a fake, not a homeserver.
+//!
+//! An access token here is `<user id>/<device id>`, so the caller of a request is in its token.
+
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[derive(Default)]
+struct State {
+    /// `<method> <path without the client prefix>` of every request, in order.
+    requests: Vec<String>,
+    /// user -> device -> its uploaded keys.
+    devices: HashMap<String, Map<String, Value>>,
+    /// `<user>/<device>` -> one-time keys left.
+    one_time: HashMap<String, VecDeque<(String, Value)>>,
+    /// user -> the published cross-signing keys, as uploaded.
+    identities: HashMap<String, Value>,
+    /// (event type, user, device) of every to-device message.
+    to_device: Vec<(String, String, String)>,
+    /// Sync answers waiting for the bot.
+    syncs: VecDeque<Value>,
+    members: Vec<Value>,
+    lose_create: bool,
+}
+
+pub struct TestApi {
+    pub url: String,
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+    addr: std::net::SocketAddr,
+}
+
+/// One state event of `room`, shaped as the server sends it.
+pub fn state_event(kind: &str, state_key: &str, sender: &str, content: Value) -> Value {
+    json!({
+        "type": kind, "state_key": state_key, "sender": sender, "content": content,
+        "event_id": format!("${kind}{state_key}"), "origin_server_ts": 1,
+    })
+}
+
+pub fn member(user: &str) -> Value {
+    state_event("m.room.member", user, user, json!({"membership": "join"}))
+}
+
+/// A sync answer with one joined encrypted room made by `creator`.
+pub fn joined_room(room: &str, creator: &str, members: &[Value]) -> Value {
+    let mut state = vec![
+        state_event(
+            "m.room.create",
+            "",
+            creator,
+            json!({"creator": creator, "room_version": "10"}),
+        ),
+        state_event(
+            "m.room.encryption",
+            "",
+            creator,
+            json!({"algorithm": "m.megolm.v1.aes-sha2"}),
+        ),
+    ];
+    state.extend(members.iter().cloned());
+    json!({"rooms": {"join": {room: {
+        "state": {"events": state},
+        "timeline": {"events": [], "limited": false, "prev_batch": "p"},
+    }}}})
+}
+
+impl TestApi {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (serving, stopped) = (Arc::clone(&state), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let state = Arc::clone(&serving);
+                std::thread::spawn(move || {
+                    let _ = answer(stream, &state);
+                });
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            state,
+            stop,
+            addr,
+        }
+    }
+
+    pub fn queue_sync(&self, answer: Value) {
+        self.state.lock().syncs.push_back(answer);
+    }
+
+    pub fn set_members(&self, members: Vec<Value>) {
+        self.state.lock().members = members;
+    }
+
+    /// From now on `createRoom` is received and never answered (the SDK's own retry included).
+    pub fn lose_create_answers(&self) {
+        self.state.lock().lose_create = true;
+    }
+
+    /// How many requests had `part` in their method and path.
+    pub fn count(&self, part: &str) -> usize {
+        let state = self.state.lock();
+        state.requests.iter().filter(|r| r.contains(part)).count()
+    }
+
+    /// The types of the to-device messages sent to one device since the last call.
+    pub fn take_to_device(&self, user: &str, device: &str) -> Vec<String> {
+        let mut kinds = Vec::new();
+        self.state.lock().to_device.retain(|(kind, u, d)| {
+            let hit = u == user && d == device;
+            if hit {
+                kinds.push(kind.clone());
+            }
+            !hit
+        });
+        kinds
+    }
+}
+
+impl Drop for TestApi {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut words = line.split_whitespace();
+    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let (mut token, mut length) = (String::new(), 0usize);
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
+            break;
+        }
+        let Some((name, value)) = header.split_once(':') else {
+            continue;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.trim().parse().unwrap_or(0),
+            "authorization" => token = value.trim().trim_start_matches("Bearer ").to_string(),
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let path = target.split('?').next().unwrap_or("");
+    let path = path
+        .trim_start_matches("/_matrix/client/")
+        .replace("%21", "!")
+        .replace("%3A", ":");
+    let Some(reply) = reply(state, method, &path, &token, &body) else {
+        return Ok(()); // the answer is lost
+    };
+    let text = reply.to_string();
+    let mut stream = stream;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{text}",
+        text.len()
+    )
+}
+
+fn reply(
+    state: &Mutex<State>,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &Value,
+) -> Option<Value> {
+    let mut s = state.lock();
+    s.requests.push(format!("{method} {path}"));
+    let (user, device) = token.split_once('/').unwrap_or((token, ""));
+    let parts: Vec<&str> = path.split('/').collect();
+    let has = |part: &str| parts.contains(&part);
+    Some(if has("versions") {
+        json!({"versions": ["v1.1", "v1.5", "v1.11"]})
+    } else if has("whoami") {
+        json!({"user_id": user, "device_id": device})
+    } else if has("login") {
+        // a password login names no device: every one gets a new device
+        let user = body["identifier"]["user"].as_str().unwrap_or("");
+        let device = format!("NEW{}", s.requests.len());
+        json!({"user_id": user, "device_id": device, "access_token": format!("{user}/{device}")})
+    } else if path.ends_with("keys/upload") {
+        if body["device_keys"].is_object() {
+            s.devices
+                .entry(user.to_string())
+                .or_default()
+                .insert(device.to_string(), body["device_keys"].clone());
+        }
+        let left = s.one_time.entry(token.to_string()).or_default();
+        for (id, key) in body["one_time_keys"].as_object().into_iter().flatten() {
+            left.push_back((id.clone(), key.clone()));
+        }
+        json!({"one_time_key_counts": {"signed_curve25519": left.len()}})
+    } else if path.ends_with("keys/query") {
+        let mut found = json!({"failures": {}, "device_keys": {}, "master_keys": {},
+            "self_signing_keys": {}, "user_signing_keys": {}});
+        for asked in body["device_keys"].as_object().into_iter().flatten() {
+            let who = asked.0;
+            found["device_keys"][who] = json!(s.devices.get(who).cloned().unwrap_or_default());
+            let Some(identity) = s.identities.get(who) else {
+                continue;
+            };
+            for part in ["master_key", "self_signing_key", "user_signing_key"] {
+                if identity[part].is_object() {
+                    found[format!("{part}s")][who] = identity[part].clone();
+                }
+            }
+        }
+        found
+    } else if path.ends_with("keys/claim") {
+        let mut claimed = json!({});
+        for (who, devices) in body["one_time_keys"].as_object().into_iter().flatten() {
+            for device in devices.as_object().into_iter().flatten().map(|(d, _)| d) {
+                let left = s.one_time.entry(format!("{who}/{device}")).or_default();
+                if let Some((id, key)) = left.pop_front() {
+                    claimed[who][device] = json!({id: key});
+                }
+            }
+        }
+        json!({"failures": {}, "one_time_keys": claimed})
+    } else if path.ends_with("device_signing/upload") {
+        s.identities.insert(user.to_string(), body.clone());
+        json!({})
+    } else if has("sendToDevice") {
+        let kind = parts[parts.len() - 2].to_string();
+        for (who, devices) in body["messages"].as_object().into_iter().flatten() {
+            for (device, _) in devices.as_object().into_iter().flatten() {
+                s.to_device
+                    .push((kind.clone(), who.clone(), device.clone()));
+            }
+        }
+        json!({})
+    } else if has("filter") {
+        json!({"filter_id": "1"})
+    } else if has("sync") {
+        // the SDK skips an answer whose batch it already has
+        let mut answer = s.syncs.pop_front().unwrap_or(json!({}));
+        answer["next_batch"] = json!(format!("s{}", s.requests.len()));
+        answer
+    } else if has("members") {
+        json!({"chunk": s.members})
+    } else if has("send") {
+        json!({"event_id": format!("$sent{}", s.requests.len())})
+    } else if has("createRoom") {
+        if s.lose_create {
+            return None;
+        }
+        json!({"room_id": "!made:m.example"})
+    } else {
+        json!({})
+    })
+}

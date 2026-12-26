@@ -35,7 +35,16 @@ struct FakeTransportState {
     next_room: u64,
     next_event: u64,
     fail_sends: usize,
+    /// The next sends store the event and then answer with a network error (a slow homeserver).
+    lose_answers: usize,
+    /// Events by transaction id: a repeated one answers the stored event, as a homeserver does.
+    txns: HashMap<String, EventId>,
     send_attempts: usize,
+    /// Every device trusted at pairing, with how many messages had been sent before it.
+    trusted: Vec<(String, String, usize)>,
+    /// Rooms with members besides the bot and the inviter.
+    shared_rooms: HashSet<String>,
+    fail_member_checks: usize,
     tags: Vec<(String, String, bool)>,
     pending_sas: Option<SasInfo>,
     verification_accepted: u32,
@@ -142,6 +151,25 @@ impl FakeTransport {
 
     pub fn fail_next_sends(&self, n: usize) {
         self.inner.lock().fail_sends = n;
+    }
+
+    /// The next `n` sends are stored by the homeserver but answered with a network error.
+    pub fn lose_next_answers(&self, n: usize) {
+        self.inner.lock().lose_answers = n;
+    }
+
+    pub fn trusted(&self) -> Vec<(String, String, usize)> {
+        self.inner.lock().trusted.clone()
+    }
+
+    /// `room` has members besides the bot and the user who invited it.
+    pub fn set_shared_room(&self, room: &str) {
+        self.inner.lock().shared_rooms.insert(room.to_string());
+    }
+
+    /// Make the next `n` member checks fail (a transient network error).
+    pub fn fail_next_member_checks(&self, n: usize) {
+        self.inner.lock().fail_member_checks = n;
     }
 
     pub fn set_login_fail(&self, fail: bool) {
@@ -321,6 +349,7 @@ impl GatewayTransport for FakeTransport {
         let info = LoginInfo {
             user_id: user_id.clone(),
             device_id: "BOTDEV".into(),
+            verify_again: false,
         };
         g.login_snapshot = Some(g.status.clone());
         g.status.logged_in = true;
@@ -426,10 +455,38 @@ impl GatewayTransport for FakeTransport {
         Ok(())
     }
 
-    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
+    fn is_private_with(&self, room_id: &str, _user_id: &str) -> Result<bool, TransportError> {
+        let mut g = self.inner.lock();
+        if g.fail_member_checks > 0 {
+            g.fail_member_checks -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "member check failed",
+            ));
+        }
+        Ok(!g.shared_rooms.contains(room_id))
+    }
+
+    fn trust_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError> {
+        let mut g = self.inner.lock();
+        let sent = g.sent.len();
+        g.trusted
+            .push((user_id.to_string(), device_id.to_string(), sent));
+        Ok(())
+    }
+
+    fn send_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<EventId, TransportError> {
         self.park_op(BlockedOp::SendMessage);
         let mut g = self.inner.lock();
         g.send_attempts += 1;
+        if let Some(id) = g.txns.get(txn_id) {
+            return Ok(id.clone());
+        }
         if g.fail_sends > 0 {
             g.fail_sends -= 1;
             return Err(TransportError::new(
@@ -440,6 +497,14 @@ impl GatewayTransport for FakeTransport {
         g.next_event += 1;
         let id = format!("$e{}", g.next_event);
         g.sent.push((room_id.to_string(), body.to_string()));
+        g.txns.insert(txn_id.to_string(), id.clone());
+        if g.lose_answers > 0 {
+            g.lose_answers -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "the answer was lost",
+            ));
+        }
         Ok(id)
     }
 
@@ -527,6 +592,11 @@ struct FakeAgentState {
     ownership_requests: Vec<(String, String, String)>,
     ownership_result: OwnershipRequestResult,
     ownership_gate: Option<Arc<SyncGate>>,
+    mode_applied: usize,
+    /// What asking the backend's program for its models answers (`None`: it cannot be asked).
+    fetched_models: Option<Vec<String>>,
+    model_fetches: Vec<String>,
+    device_names: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -604,6 +674,27 @@ impl FakeAgent {
 
     pub fn answers(&self) -> Vec<(String, String, Option<Vec<QuestionAnswer>>)> {
         self.inner.lock().answers.clone()
+    }
+
+    pub fn set_fetched_models(&self, models: &[&str]) {
+        self.inner.lock().fetched_models = Some(models.iter().map(|m| m.to_string()).collect());
+    }
+
+    /// The backends whose program was asked for its models.
+    pub fn model_fetches(&self) -> Vec<String> {
+        self.inner.lock().model_fetches.clone()
+    }
+
+    pub fn set_device_name(&self, device_id: &str, name: &str) {
+        self.inner
+            .lock()
+            .device_names
+            .insert(device_id.to_string(), name.to_string());
+    }
+
+    /// How often the engine told the port the permission mode changed.
+    pub fn mode_applied(&self) -> usize {
+        self.inner.lock().mode_applied
     }
 
     pub fn models(&self) -> Vec<(String, Option<String>)> {
@@ -749,6 +840,14 @@ impl AgentPort for FakeAgent {
         Ok(())
     }
 
+    fn permission_mode(&self) -> String {
+        "manual".into()
+    }
+
+    fn apply_permission_mode(&self) {
+        self.inner.lock().mode_applied += 1;
+    }
+
     fn changes_excerpt(&self, chat_id: &str, turn_id: &str) -> Option<Vec<String>> {
         let gate = {
             let mut g = self.inner.lock();
@@ -769,14 +868,24 @@ impl AgentPort for FakeAgent {
         self.inner.lock().agents.clone()
     }
 
-    fn list_models(&self, _backend: Option<&str>) -> Vec<String> {
-        self.inner
-            .lock()
-            .models_list
-            .values()
-            .next()
+    fn list_models(&self, backend: Option<&str>) -> Vec<String> {
+        let g = self.inner.lock();
+        g.models_list
+            .get(backend.unwrap_or(&g.default_agent))
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn fetch_models(&self, backend: &str) -> Result<Vec<String>, String> {
+        let mut g = self.inner.lock();
+        g.model_fetches.push(backend.to_string());
+        g.fetched_models
+            .clone()
+            .ok_or_else(|| "the program was not found".into())
+    }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        self.inner.lock().device_names.get(device_id).cloned()
     }
 }
 

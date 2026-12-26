@@ -1,6 +1,7 @@
 //! The `gateway.*` settings as the core reads them (SPECs/server-mode-spec.md §7).
 //! No I/O: the feature glue reads each key through the one host/settings layer and builds this.
 
+use crate::agent::events::AgentPermissionMode;
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,9 @@ pub mod keys {
     pub const APPROVAL_TIMEOUT: &str = "gateway.approval-timeout";
     /// The feature switch (host-wide, outside the gateway fragment).
     pub const ENABLED: &str = "features.gateway.enabled";
+    /// The host's agent setting the gateway lets the user change (outside the gateway fragment:
+    /// its options and default are the agent feature's schema).
+    pub const PERMISSION_MODE: &str = "agent.permission-mode";
 
     /// Every `gateway.*` key the schema fragment declares.
     #[cfg(test)]
@@ -86,6 +90,28 @@ pub fn approval_timeout_spec() -> ApprovalTimeoutSpec {
 /// Seconds an unanswered approval or question waits before it is denied (the schema default).
 pub fn default_approval_timeout_secs() -> u64 {
     approval_timeout_spec().default_secs
+}
+
+/// The host's `agent.permission-mode` as a session starts with it: the stored value, else (absent
+/// or not a known mode) the agent schema's default. The one reader of the setting on a host.
+pub fn permission_mode(get: impl Fn(&str) -> Option<ConfigValue>) -> AgentPermissionMode {
+    let parse = |v: ConfigValue| {
+        let name = v.as_str()?.trim().to_string();
+        serde_json::from_value(serde_json::Value::String(name)).ok()
+    };
+    get(keys::PERMISSION_MODE)
+        .and_then(parse)
+        .or_else(|| crate::config::schema_default(keys::PERMISSION_MODE).and_then(parse))
+        .unwrap_or(AgentPermissionMode::Manual)
+}
+
+/// The `agent.permission-mode` option `name` means, whatever its case (a phone keyboard
+/// capitalises), or `None`. The options are the agent settings schema's.
+pub fn permission_mode_option(name: &str) -> Option<&'static str> {
+    crate::config::schema_options(keys::PERMISSION_MODE)
+        .iter()
+        .map(String::as_str)
+        .find(|option| option.eq_ignore_ascii_case(name.trim()))
 }
 
 /// Writes the host settings a Matrix command changes (`/project`, `/agent`, `/model`, `/pair`).
@@ -291,6 +317,30 @@ mod tests {
         assert_eq!(c.default_model, "m1");
         assert!(c.command_approvals);
         assert_eq!(c.approval_timeout_secs, 90);
+    }
+
+    #[test]
+    fn every_permission_mode_option_of_the_agent_schema_is_a_mode_and_a_bad_value_is_the_default() {
+        let options = crate::config::schema_options(keys::PERMISSION_MODE);
+        assert!(options.len() > 1, "{options:?}");
+        for option in options {
+            let mode = permission_mode(lookup(&[(
+                keys::PERMISSION_MODE,
+                ConfigValue::String(option.clone()),
+            )]));
+            assert_eq!(mode.as_cli_arg(), option);
+            assert_eq!(
+                permission_mode_option(&format!(" {} ", option.to_uppercase())),
+                Some(option.as_str())
+            );
+        }
+        assert_eq!(permission_mode_option("bypassPermissions"), None);
+        let bad = permission_mode(lookup(&[(
+            keys::PERMISSION_MODE,
+            ConfigValue::String("nope".into()),
+        )]));
+        assert_eq!(bad, permission_mode(|_| None));
+        assert_eq!(bad, AgentPermissionMode::Manual);
     }
 
     #[test]

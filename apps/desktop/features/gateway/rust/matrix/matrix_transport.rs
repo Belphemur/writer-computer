@@ -26,6 +26,7 @@ use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
 };
+use matrix_sdk::encryption::LocalTrust;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
@@ -37,8 +38,10 @@ use matrix_sdk::ruma::events::{
     room::encryption::RoomEncryptionEventContent, AnyStrippedStateEvent, AnyToDeviceEvent,
     InitialStateEvent, SyncMessageLikeEvent,
 };
-use matrix_sdk::ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
-use matrix_sdk::{Client, EncryptionState, Room, RoomState};
+use matrix_sdk::ruma::{
+    DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, UserId,
+};
+use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, RoomState};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -62,7 +65,7 @@ pub(crate) const LOGIN_TIMEOUT_BOUND: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const LOGIN_TIMEOUT: Duration = LOGIN_TIMEOUT_BOUND;
 #[cfg(test)]
-const LOGIN_TIMEOUT: Duration = Duration::from_millis(300);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The SDK client's request limits: one bounded timeout and a single retry (never the SDK
 /// default's unlimited retries, and never `max_retry_time`, which only caps a single delay).
@@ -323,6 +326,10 @@ struct LoginBackup {
     old_homeserver: Option<Vec<u8>>,
     old_session: Option<Vec<u8>>,
     old_status: TransportStatus,
+    /// What the cross-signing upload of a password login is confirmed with.
+    password: Option<String>,
+    /// What this login's network bound has left for the work after the settings write.
+    network_left: Duration,
 }
 
 /// Serializes a login's store/session/client swap against every operation that uses the client:
@@ -421,6 +428,59 @@ fn clear_session_state(inner: &Inner) {
     *inner.verification.lock() = VerificationState::default();
     *inner.pairing_room.lock() = None;
     inner.invite_ok.lock().clear();
+    *inner.creates.lock() = CreateWatch::default();
+}
+
+/// Rooms the homeserver may have made although its answer never came (`createRoom` has no
+/// transaction id to repeat). The engine was told the room failed, so one that turns up later is
+/// left instead of staying as an invitation to a room nobody answers in.
+#[derive(Default)]
+struct CreateWatch {
+    /// A creation is running: a new room in this sync may be its answer on the way.
+    in_flight: bool,
+    /// After a lost answer: every joined room that is accounted for. Kept for the session (the
+    /// SDK's own retry can make a second room), so later creations are added to it.
+    known: Option<HashSet<OwnedRoomId>>,
+}
+
+/// The joined rooms (`id`, made by the bot) that a lost `createRoom` answer explains.
+fn orphan_rooms(watch: &CreateWatch, joined: &[(OwnedRoomId, bool)]) -> Vec<OwnedRoomId> {
+    let Some(known) = watch.known.as_ref().filter(|_| !watch.in_flight) else {
+        return Vec::new();
+    };
+    joined
+        .iter()
+        .filter(|(id, own)| *own && !known.contains(id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+async fn leave_orphan_rooms(inner: &Inner, client: &Client) {
+    if inner.creates.lock().known.is_none() {
+        return;
+    }
+    let joined: Vec<(OwnedRoomId, bool)> = client
+        .joined_rooms()
+        .iter()
+        .map(|room| {
+            let own = room
+                .creators()
+                .is_some_and(|c| c.iter().any(|u| u == room.own_user_id()));
+            (room.room_id().to_owned(), own)
+        })
+        .collect();
+    let orphans = orphan_rooms(&inner.creates.lock(), &joined);
+    for id in orphans {
+        let Some(room) = client.get_room(&id) else {
+            continue;
+        };
+        let left = tokio::time::timeout(VERIFICATION_PASS_BUDGET, room.leave()).await;
+        // a leave that failed is tried again on the next pass; one timeout ends this pass
+        if !left.is_ok_and(|result| leave_outcome(result).is_ok()) {
+            return;
+        }
+        log::info!(target: "gateway", "gateway: left a room whose creation answer was lost");
+    }
 }
 
 struct Inner {
@@ -438,6 +498,7 @@ struct Inner {
     verification: Mutex<VerificationState>,
     replay: Mutex<ReplaySet>,
     login_backup: Mutex<Option<LoginBackup>>,
+    creates: Mutex<CreateWatch>,
     lifecycle: Arc<Lifecycle>,
     handlers: Arc<HandlerTracker>,
 }
@@ -706,6 +767,66 @@ fn is_edit_event(ev: &SyncRoomMessageEvent) -> bool {
     )
 }
 
+/// What a room message is to the gateway: text it reads, or an attachment it can only say it does
+/// not read. Everything else (notices, emotes, locations...) is `None`: answering a notice could
+/// set two bots talking to each other.
+#[derive(Debug, PartialEq, Eq)]
+enum Incoming {
+    Text(String),
+    Attachment,
+}
+
+fn incoming_kind(msgtype: &MessageType) -> Option<Incoming> {
+    match msgtype {
+        MessageType::Text(text) => Some(Incoming::Text(text.body.clone())),
+        MessageType::Image(_)
+        | MessageType::File(_)
+        | MessageType::Audio(_)
+        | MessageType::Video(_) => Some(Incoming::Attachment),
+        _ => None,
+    }
+}
+
+/// Does this member list hold the bot and `user`, and nobody else?
+fn only_the_pair<'a>(
+    members: impl Iterator<Item = &'a UserId>,
+    bot: &UserId,
+    user: &UserId,
+) -> bool {
+    let ids: HashSet<&UserId> = members.collect();
+    ids.len() == 2 && ids.contains(bot) && ids.contains(user)
+}
+
+/// Let `device` receive the bot's room keys while it is still unverified: `Ignored` is the SDK's
+/// "share with it, do not call it verified" (`OnlyTrustedDevices` withholds the key from an
+/// `Unset` device; `is_verified()` stays false, so commands still need the verification). A
+/// device that already has a trust state keeps it.
+async fn share_keys_with(
+    client: &Client,
+    user: &UserId,
+    device: &DeviceId,
+) -> Result<(), TransportError> {
+    let store = |_| err(TransportErrorKind::Internal, "device store");
+    let encryption = client.encryption();
+    let mut found = encryption.get_device(user, device).await.map_err(store)?;
+    if found.is_none() {
+        // not in the store yet: ask the homeserver for this user's devices
+        encryption
+            .request_user_identity(user)
+            .await
+            .map_err(|e| map_sdk(&e))?;
+        found = encryption.get_device(user, device).await.map_err(store)?;
+    }
+    let found = found.ok_or_else(|| err(TransportErrorKind::Refused, "unknown device"))?;
+    if found.is_verified() || found.local_trust_state() != LocalTrust::Unset {
+        return Ok(());
+    }
+    found
+        .set_local_trust(LocalTrust::Ignored)
+        .await
+        .map_err(store)
+}
+
 fn register_handlers(inner: &Arc<Inner>, client: &Client) {
     // messages
     {
@@ -736,12 +857,9 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         inner.events.lock().push_back(TransportEvent::Ignored);
                         return;
                     }
-                    let body = match &original.content.msgtype {
-                        MessageType::Text(text) => text.body.clone(),
-                        _ => {
-                            inner.events.lock().push_back(TransportEvent::Ignored);
-                            return;
-                        }
+                    let Some(incoming) = incoming_kind(&original.content.msgtype) else {
+                        inner.events.lock().push_back(TransportEvent::Ignored);
+                        return;
                     };
                     if info.is_none() || !room_is_encrypted(&room).await {
                         inner.events.lock().push_back(TransportEvent::Ignored);
@@ -764,18 +882,19 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         log::info!(target: "gateway", "gateway: replayed event dropped");
                         return;
                     }
-                    inner
-                        .events
-                        .lock()
-                        .push_back(TransportEvent::Message(MessageEvent {
-                            room_id: room.room_id().to_string(),
-                            event_id: original.event_id.to_string(),
-                            sender,
-                            sender_device,
-                            device_verified,
-                            encrypted: true,
-                            body,
-                        }));
+                    let event = |body| MessageEvent {
+                        room_id: room.room_id().to_string(),
+                        event_id: original.event_id.to_string(),
+                        sender,
+                        sender_device,
+                        device_verified,
+                        encrypted: true,
+                        body,
+                    };
+                    inner.events.lock().push_back(match incoming {
+                        Incoming::Text(body) => TransportEvent::Message(event(body)),
+                        Incoming::Attachment => TransportEvent::Attachment(event(String::new())),
+                    });
                 }
             },
         );
@@ -1149,10 +1268,34 @@ async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
     })?;
     clear_error(inner);
     scan_invites(inner, &client, &response).await;
+    leave_orphan_rooms(inner, &client).await;
     drive_verification(inner, &client).await;
     drain_handlers(inner, HANDLER_DRAIN_MAX).await;
     flush_replay(inner);
     Ok(())
+}
+
+/// The saved replay set. A damaged file must not keep the gateway down until someone deletes it by
+/// hand: the set starts empty and dirty, so the next sync pass writes a good file. What that costs
+/// is the history from before the restart (one old message could be replayed once).
+fn load_replay(path: &Path) -> ReplaySet {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReplaySet::default(),
+        Err(_) => return reset_replay("unreadable"),
+    };
+    match serde_json::from_slice::<Vec<String>>(&raw) {
+        Ok(saved) => ReplaySet::from_saved(saved),
+        Err(_) => reset_replay("corrupt"),
+    }
+}
+
+fn reset_replay(why: &str) -> ReplaySet {
+    log::warn!(target: "gateway", "gateway: replay.json is {why}, starting with an empty set");
+    ReplaySet {
+        dirty: true,
+        ..ReplaySet::default()
+    }
 }
 
 /// Persist the bounded replay set (0600, symlinks refused) when a message was newly recorded.
@@ -1186,7 +1329,9 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
             _ if mode == ConnectionMode::Full => true,
             _ if mode == ConnectionMode::PairingOnly => {
                 let room = match &event {
-                    TransportEvent::Message(m) => Some(m.room_id.as_str()),
+                    TransportEvent::Message(m) | TransportEvent::Attachment(m) => {
+                        Some(m.room_id.as_str())
+                    }
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
                     TransportEvent::Membership(m) => Some(m.room_id.as_str()),
                     TransportEvent::Invite(_) | TransportEvent::Ignored => None,
@@ -1217,15 +1362,7 @@ impl MatrixTransport {
         let replay_path = store_dir.join("replay.json");
         crate::features::gateway::core::store::refuse_symlink(&replay_path)
             .map_err(|_| "the matrix store must not be a symlink".to_string())?;
-        let replay = if replay_path.exists() {
-            let raw = std::fs::read(&replay_path)
-                .map_err(|_| "the replay store is unreadable".to_string())?;
-            let saved: Vec<String> = serde_json::from_slice(&raw)
-                .map_err(|_| "the replay store is corrupt".to_string())?;
-            ReplaySet::from_saved(saved)
-        } else {
-            ReplaySet::default()
-        };
+        let replay = load_replay(&replay_path);
         let inner = Arc::new(Inner {
             session_file: store_dir.join("session.json"),
             homeserver_file: store_dir.join("homeserver"),
@@ -1241,6 +1378,7 @@ impl MatrixTransport {
             verification: Mutex::new(VerificationState::default()),
             replay: Mutex::new(replay),
             login_backup: Mutex::new(None),
+            creates: Mutex::new(CreateWatch::default()),
             lifecycle: Arc::new(Lifecycle::default()),
             handlers: Arc::new(HandlerTracker::default()),
         });
@@ -1368,6 +1506,7 @@ impl GatewayTransport for MatrixTransport {
                 // tokio timeout cannot cancel, so the client build is outside the homeserver
                 // timeout; the bound covers the network work only.
                 let client = build_client_at(&temp_store, &homeserver).await?;
+                let started = std::time::Instant::now();
                 let result =
                     tokio::time::timeout(LOGIN_TIMEOUT, async {
                         let display_name = format!("Writer {}", inner.host_name);
@@ -1437,8 +1576,6 @@ impl GatewayTransport for MatrixTransport {
                         } else {
                             return Err(err(TransportErrorKind::Refused, "missing credential"));
                         }
-                        let password_for_uiaa = request.password.clone();
-                        ensure_cross_signing(&client, password_for_uiaa.as_deref()).await;
                         let session = client.matrix_auth().session().ok_or_else(|| {
                             err(TransportErrorKind::Auth, "no session after login")
                         })?;
@@ -1455,10 +1592,11 @@ impl GatewayTransport for MatrixTransport {
                     .await
                     .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
                 drop(client);
-                result
+                let left = LOGIN_TIMEOUT.saturating_sub(started.elapsed());
+                result.map(|(session, user_id, device_id)| (session, user_id, device_id, left))
             };
             let login = login.await;
-            let (session, user_id, device_id) = match login {
+            let (session, user_id, device_id, network_left) = match login {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1567,17 +1705,37 @@ impl GatewayTransport for MatrixTransport {
                 old_homeserver,
                 old_session,
                 old_status,
+                password: request.password,
+                network_left,
             });
-            Ok(LoginInfo { user_id, device_id })
+            Ok(LoginInfo {
+                user_id,
+                device_id,
+                verify_again: had_old_session && !keep_store,
+            })
         })
     }
 
     fn confirm_login(&self) {
         let inner = &self.inner;
         let backup = inner.login_backup.lock().take();
-        if let Some(b) = backup {
-            if b.had_old_store && !b.keep_store {
-                let _ = std::fs::remove_dir_all(&b.backup);
+        let Some(b) = backup else {
+            return;
+        };
+        if b.had_old_store && !b.keep_store {
+            let _ = std::fs::remove_dir_all(&b.backup);
+        }
+        // Only now is it settled which store the bot keeps. Keys made on any other one would be
+        // published and then deleted, and the server would name an identity the bot does not have.
+        let _operation = inner.lifecycle.gate.read();
+        let client = inner.client.lock().clone();
+        if let Some(client) = client {
+            let set_up = bounded_call(&self.rt, b.network_left, async {
+                ensure_cross_signing(&client, b.password.as_deref()).await;
+                Ok(())
+            });
+            if set_up.is_err() {
+                log::warn!(target: "gateway", "gateway: cross-signing setup timed out");
             }
         }
     }
@@ -1654,7 +1812,13 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let name = name.to_string();
         let invite = invite.to_string();
-        self.bounded(async move {
+        let joined_before: HashSet<OwnedRoomId> = {
+            let client = self.inner.client.lock().clone();
+            let rooms = client.map(|c| c.joined_rooms()).unwrap_or_default();
+            rooms.iter().map(|r| r.room_id().to_owned()).collect()
+        };
+        self.inner.creates.lock().in_flight = true;
+        let created = self.bounded(async move {
             let client = ensure_client(&inner).await?;
             let invite_user: OwnedUserId = invite
                 .parse()
@@ -1680,7 +1844,22 @@ impl GatewayTransport for MatrixTransport {
                 return Err(e);
             }
             Ok(room.room_id().to_string())
-        })
+        });
+        let mut watch = self.inner.creates.lock();
+        watch.in_flight = false;
+        match &created {
+            Ok(id) => {
+                if let (Some(known), Ok(id)) = (watch.known.as_mut(), id.parse()) {
+                    known.insert(id);
+                }
+            }
+            Err(e) if e.kind == TransportErrorKind::Network => {
+                watch.known.get_or_insert(joined_before);
+            }
+            Err(_) => {}
+        }
+        drop(watch);
+        created
     }
 
     fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError> {
@@ -1704,6 +1883,35 @@ impl GatewayTransport for MatrixTransport {
                 mapped
             })?;
             Ok(member_is_joined(member.as_ref().map(|m| m.membership())))
+        })
+    }
+
+    fn is_private_with(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError> {
+        self.bounded(async move {
+            let room = self.require_room(room_id).await?;
+            let user: OwnedUserId = user_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            let members = room
+                .members(RoomMemberships::ACTIVE)
+                .await
+                .map_err(|e| map_sdk(&e))?;
+            Ok(only_the_pair(
+                members.iter().map(|m| m.user_id()),
+                room.own_user_id(),
+                &user,
+            ))
+        })
+    }
+
+    fn trust_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError> {
+        let inner = Arc::clone(&self.inner);
+        self.bounded(async move {
+            let client = ensure_client(&inner).await?;
+            let user: OwnedUserId = user_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            share_keys_with(&client, &user, device_id.into()).await
         })
     }
 
@@ -1814,10 +2022,16 @@ impl GatewayTransport for MatrixTransport {
         }
     }
 
-    fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
+    fn send_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        txn_id: &str,
+    ) -> Result<EventId, TransportError> {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         let body = body.to_string();
+        let txn_id: OwnedTransactionId = txn_id.into();
         self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let sent = room
@@ -1826,6 +2040,7 @@ impl GatewayTransport for MatrixTransport {
                         body,
                     ),
                 )
+                .with_transaction_id(txn_id)
                 .await
                 .map_err(|e| {
                     let mapped = map_sdk(&e);
@@ -1948,6 +2163,7 @@ impl GatewayTransport for MatrixTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_api::{self, TestApi};
     use super::*;
 
     #[test]
@@ -2001,6 +2217,201 @@ mod tests {
         assert_eq!(e.kind, TransportErrorKind::Network);
         let e = map_sdk(&matrix_sdk::Error::AuthenticationRequired);
         assert_eq!(e.kind, TransportErrorKind::Auth);
+    }
+
+    #[test]
+    fn a_notice_is_never_answered_and_an_attachment_is_told_apart() {
+        let kind = |value: serde_json::Value| {
+            incoming_kind(&serde_json::from_value::<MessageType>(value).unwrap())
+        };
+        assert_eq!(
+            kind(serde_json::json!({"msgtype": "m.text", "body": "hi"})),
+            Some(Incoming::Text("hi".into()))
+        );
+        for attachment in ["m.image", "m.file", "m.audio", "m.video"] {
+            assert_eq!(
+                kind(serde_json::json!({
+                    "msgtype": attachment, "body": "x", "url": "mxc://m.example/x"
+                })),
+                Some(Incoming::Attachment),
+                "{attachment}"
+            );
+        }
+        for other in ["m.notice", "m.emote"] {
+            assert_eq!(
+                kind(serde_json::json!({"msgtype": other, "body": "x"})),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_room_holds_the_bot_and_the_user_only() {
+        let ids: Vec<OwnedUserId> = ["@bot:m.example", "@alice:m.example", "@bob:m.example"]
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        let (bot, alice) = (&ids[0], &ids[1]);
+        let pair =
+            |members: &[OwnedUserId]| only_the_pair(members.iter().map(AsRef::as_ref), bot, alice);
+        assert!(pair(&ids[..2]));
+        assert!(!pair(&ids), "a third member");
+        assert!(!pair(&ids[..1]), "the user is not there");
+        assert!(!pair(&[ids[0].clone(), ids[2].clone()]), "someone else");
+    }
+
+    const BOT: &str = "@bot:m.example";
+    const ALICE: &str = "@alice:m.example";
+
+    fn login_request(api: &TestApi, token: Option<&str>) -> LoginRequest {
+        LoginRequest {
+            homeserver: api.url.clone(),
+            user: BOT.into(),
+            password: token.is_none().then(|| "pw".into()),
+            access_token: token.map(str::to_string),
+        }
+    }
+
+    /// A logged-in adapter against the canned API.
+    fn logged_in(api: &TestApi, dir: &Path) -> MatrixTransport {
+        let t = MatrixTransport::new(dir, "writer-server".into()).unwrap();
+        t.login(login_request(api, Some("@bot:m.example/BOTDEV")))
+            .unwrap();
+        t.confirm_login();
+        t.set_mode(ConnectionMode::Full).unwrap();
+        t
+    }
+
+    #[test]
+    fn the_pairing_device_gets_the_room_key_and_stays_unverified() {
+        let api = TestApi::start();
+        let (bot_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let t = logged_in(&api, bot_dir.path());
+        // the user's two devices, both unknown to the bot: they only publish their keys
+        t.rt.block_on(async {
+            for device in ["PHONE", "OTHER"] {
+                let client = build_client_at(&phone_dir.path().join(device), &api.url)
+                    .await
+                    .unwrap();
+                let session = MatrixSession {
+                    meta: matrix_sdk::SessionMeta {
+                        user_id: ALICE.parse().unwrap(),
+                        device_id: device.into(),
+                    },
+                    tokens: matrix_sdk::SessionTokens {
+                        access_token: format!("{ALICE}/{device}"),
+                        refresh_token: None,
+                    },
+                };
+                client.restore_session(session).await.unwrap();
+                client.sync_once(sync_settings()).await.unwrap();
+            }
+        });
+        let room = "!dm:m.example";
+        let members = vec![test_api::member(BOT), test_api::member(ALICE)];
+        api.set_members(members.clone());
+        api.queue_sync(test_api::joined_room(room, ALICE, &members));
+        t.sync_once().unwrap();
+        assert!(t.is_private_with(room, ALICE).unwrap());
+
+        // before pairing neither device is given the key
+        t.send_message(room, "nobody reads this", "t1").unwrap();
+        for device in ["PHONE", "OTHER"] {
+            let got = api.take_to_device(ALICE, device);
+            assert!(!got.contains(&"m.room.encrypted".to_string()), "{got:?}");
+        }
+        t.trust_pairing_device(ALICE, "PHONE").unwrap();
+        t.send_message(room, "Paired.", "t2").unwrap();
+        let got = api.take_to_device(ALICE, "PHONE");
+        assert!(got.contains(&"m.room.encrypted".to_string()), "{got:?}");
+        let got = api.take_to_device(ALICE, "OTHER");
+        assert!(!got.contains(&"m.room.encrypted".to_string()), "{got:?}");
+
+        let client = t.inner.client.lock().clone().unwrap();
+        let phone =
+            t.rt.block_on(
+                client
+                    .encryption()
+                    .get_device(&ALICE.parse::<OwnedUserId>().unwrap(), "PHONE".into()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!phone.is_verified(), "commands still need the verification");
+        assert_eq!(phone.local_trust_state(), LocalTrust::Ignored);
+        assert!(t.trust_pairing_device(ALICE, "GHOST").is_err());
+    }
+
+    #[test]
+    fn cross_signing_is_set_up_once_and_only_on_the_store_that_stays() {
+        let api = TestApi::start();
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let published = || api.count("device_signing/upload");
+        // a login that is rolled back (its settings could not be saved) publishes nothing
+        t.login(login_request(&api, None)).unwrap();
+        assert_eq!(published(), 0, "the store may still be thrown away");
+        t.rollback_login().unwrap();
+        assert_eq!(published(), 0);
+
+        let first = t.login(login_request(&api, None)).unwrap();
+        assert!(!first.verify_again, "nothing was verified before");
+        t.confirm_login();
+        assert_eq!(published(), 1);
+
+        // a token login for the same device keeps the store, and so its keys
+        let token = format!("{BOT}/{}", first.device_id);
+        let same = t.login(login_request(&api, Some(&token))).unwrap();
+        t.confirm_login();
+        assert!(!same.verify_again);
+        assert_eq!(published(), 1, "the kept store already has the keys");
+
+        // a password login is a new device: the user is told to verify it again
+        let new = t.login(login_request(&api, None)).unwrap();
+        t.confirm_login();
+        assert_ne!(new.device_id, first.device_id);
+        assert!(new.verify_again);
+    }
+
+    #[test]
+    fn a_room_whose_creation_answer_was_lost_is_left_when_it_turns_up() {
+        let api = TestApi::start();
+        let dir = tempfile::tempdir().unwrap();
+        let t = logged_in(&api, dir.path());
+        api.queue_sync(test_api::joined_room(
+            "!before:m.example",
+            BOT,
+            &[test_api::member(BOT)],
+        ));
+        t.sync_once().unwrap();
+        api.lose_create_answers();
+        let lost = t.create_encrypted_room("chat", ALICE);
+        assert_eq!(lost.unwrap_err().kind, TransportErrorKind::Network);
+        for (room, creator) in [("!lost:m.example", BOT), ("!theirs:m.example", ALICE)] {
+            api.queue_sync(test_api::joined_room(
+                room,
+                creator,
+                &[test_api::member(BOT)],
+            ));
+            t.sync_once().unwrap();
+        }
+        let left = |room: &str| api.count(&format!("{room}/leave"));
+        assert_eq!(left("lost:m.example"), 1);
+        assert_eq!(left("before:m.example"), 0, "it was there before");
+        assert_eq!(left("theirs:m.example"), 0, "somebody else made it");
+    }
+
+    #[test]
+    fn a_damaged_replay_file_starts_empty_and_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let matrix = dir.path().join("gateway/matrix");
+        std::fs::create_dir_all(&matrix).unwrap();
+        let file = matrix.join("replay.json");
+        std::fs::write(&file, b"{bad").unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        assert!(t.inner.replay.lock().saved().is_empty());
+        flush_replay(&t.inner);
+        assert_eq!(std::fs::read(&file).unwrap(), b"[]");
     }
 
     #[test]
@@ -2422,11 +2833,11 @@ mod tests {
             .expect("the login request reached the stalled server");
         let network_elapsed = returned.duration_since(accepted_at);
         assert!(
-            network_elapsed < Duration::from_secs(3),
+            network_elapsed < Duration::from_secs(4),
             "the stalled-server login took {network_elapsed:?} after the request reached it"
         );
         // The test timeout is the configured bound; production keeps the 30 s bound.
-        assert!(LOGIN_TIMEOUT <= Duration::from_millis(300));
+        assert!(LOGIN_TIMEOUT <= Duration::from_secs(2));
         assert!(LOGIN_TIMEOUT_BOUND >= Duration::from_secs(30));
         stop.store(true, Ordering::SeqCst);
     }

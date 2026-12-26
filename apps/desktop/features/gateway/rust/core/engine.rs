@@ -4,7 +4,10 @@
 //! notifications, control calls and ticks, and tests drive it through the same methods with a
 //! fake transport and fake agent.
 
-use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult};
+use super::agent::{
+    AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, OwnershipRequestResult,
+    OWNERSHIP_ASK_TIMEOUT,
+};
 use super::commands::{self, Command, Parsed};
 use super::config::{keys, GatewayConfig, SettingsWriter};
 use super::policy::{
@@ -21,6 +24,7 @@ use crate::agent::chat_store::{
     self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, WindowWrites,
 };
 use crate::agent::events::{PermissionDecision, Question, QuestionAnswer, SecretOutcome};
+use crate::control::protocol::OwnershipRefusal;
 pub use crate::control::protocol::{GatewayStatusData, SasInfo};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -234,6 +238,8 @@ pub(crate) enum SettingFollow {
     Pair {
         room_id: String,
         sender: String,
+        /// The device that sent the code: it may read the bot's messages from now on.
+        sender_device: Option<String>,
         is_direct: bool,
     },
 }
@@ -259,6 +265,27 @@ pub(crate) enum JoinHook {
         is_direct: bool,
         code_expires_at: u64,
     },
+}
+
+impl JoinHook {
+    /// The user an invite flagged direct names, while the room could become their control room.
+    fn direct_with(&self) -> Option<&str> {
+        match self {
+            Self::Control {
+                sender, is_direct, ..
+            }
+            | Self::Pairing {
+                sender, is_direct, ..
+            } => is_direct.then_some(sender),
+        }
+    }
+}
+
+/// A joined room's first messages, and whether it is a one-to-one room with its inviter.
+#[derive(Debug)]
+pub(crate) struct JoinedRoom {
+    messages: Vec<MessageEvent>,
+    is_direct: bool,
 }
 
 /// One I/O action the engine queues while holding its lock; the caller executes it without the
@@ -296,6 +323,11 @@ pub(crate) enum EngineAction {
     },
     DeclineInvite {
         room: String,
+    },
+    /// Share room keys with the device that paired (see `GatewayTransport`).
+    TrustPairingDevice {
+        user: String,
+        device: String,
     },
     SetRoomTag {
         room: String,
@@ -393,7 +425,8 @@ pub(crate) enum ActionResult {
         failed_class: Option<String>,
     },
     Room(Result<RoomId, TransportError>),
-    Joined(Result<Vec<MessageEvent>, TransportError>),
+    Joined(Result<JoinedRoom, TransportError>),
+    Trusted(Result<(), TransportError>),
     Edit(Result<(), TransportError>),
     Leave(Result<(), TransportError>),
     Agent(Result<(), String>),
@@ -418,8 +451,11 @@ impl EngineIo {
             EngineAction::CreateRoom { name, invite, .. } => {
                 ActionResult::Room(self.transport.create_encrypted_room(name, invite))
             }
-            EngineAction::JoinRoom { room, .. } => {
-                ActionResult::Joined(self.transport.join_room(room))
+            EngineAction::JoinRoom { room, hook } => {
+                ActionResult::Joined(execute_join(&*self.transport, room, hook))
+            }
+            EngineAction::TrustPairingDevice { user, device } => {
+                ActionResult::Trusted(self.transport.trust_pairing_device(user, device))
             }
             EngineAction::LeaveRoom { room, .. } => {
                 ActionResult::Leave(self.transport.leave_room(room))
@@ -472,7 +508,13 @@ impl EngineIo {
                 ActionResult::Agent(self.agent.set_model(chat_id, model.as_deref()))
             }
             EngineAction::SettingString { key, value, .. } => match &self.settings {
-                Some(w) => ActionResult::Setting(w.set_string(key, value)),
+                Some(w) => {
+                    let written = w.set_string(key, value);
+                    if written.is_ok() && key == keys::PERMISSION_MODE {
+                        self.agent.apply_permission_mode();
+                    }
+                    ActionResult::Setting(written)
+                }
                 None => ActionResult::Setting(Ok(())),
             },
             EngineAction::SettingStrings { entries, .. } => match &self.settings {
@@ -516,8 +558,30 @@ impl EngineIo {
     }
 }
 
-/// The one delivery execution (outside the engine lock): split into parts, retry each part twice,
-/// then post one failure line. Returns the first part's event id on success.
+/// Join, then look at who is really in a room its inviter flagged direct: only a room with
+/// nobody else may become a control room. A check that cannot be made fails the join (the room is
+/// left and the user can invite again) rather than trusting the flag.
+fn execute_join(
+    transport: &dyn GatewayTransport,
+    room: &str,
+    hook: &JoinHook,
+) -> Result<JoinedRoom, TransportError> {
+    let messages = transport.join_room(room)?;
+    let is_direct = match hook.direct_with() {
+        Some(user) => transport
+            .is_private_with(room, user)
+            .or_else(|_| transport.is_private_with(room, user))?,
+        None => false,
+    };
+    Ok(JoinedRoom {
+        messages,
+        is_direct,
+    })
+}
+
+/// The one delivery execution (outside the engine lock): split into parts, retry each part twice
+/// under the part's one transaction id, then post one failure line. Returns the first part's
+/// event id on success.
 fn execute_deliver(transport: &dyn GatewayTransport, room: &str, text: &str) -> ActionResult {
     if text.is_empty() {
         return ActionResult::Deliver {
@@ -531,8 +595,9 @@ fn execute_deliver(transport: &dyn GatewayTransport, room: &str, text: &str) -> 
     for part in parts {
         let mut sent = None;
         let mut last = None;
+        let txn_id = new_txn_id();
         for attempt in 0..3 {
-            match transport.send_message(room, &part) {
+            match transport.send_message(room, &part, &txn_id) {
                 Ok(id) => {
                     sent = Some(id);
                     break;
@@ -554,7 +619,7 @@ fn execute_deliver(transport: &dyn GatewayTransport, room: &str, text: &str) -> 
             }
             None => {
                 let failed_class = last.map(|e| e.kind.class().to_string());
-                let _ = transport.send_message(room, SEND_FAILURE_LINE);
+                let _ = transport.send_message(room, SEND_FAILURE_LINE, &new_txn_id());
                 return ActionResult::Deliver {
                     ok: false,
                     first_event: None,
@@ -568,6 +633,14 @@ fn execute_deliver(transport: &dyn GatewayTransport, room: &str, text: &str) -> 
         first_event: first,
         failed_class: None,
     }
+}
+
+const ATTACHMENT_LINE_WINDOW_MS: u64 = 10_000;
+
+/// One message's transaction id. Random, never derived from the text: the same words sent twice
+/// are two messages.
+fn new_txn_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 #[derive(Clone)]
@@ -617,6 +690,8 @@ pub struct Engine {
     pair_attempts: WindowCounter,
     pair_joins: WindowCounter,
     turn_rate: WindowCounter,
+    /// An album is many events: its room gets one "only text" line, not one per photo.
+    attachment_lines: WindowCounter,
     pending_approvals: HashMap<String, PendingApproval>,
     card_approvals: HashMap<(String, String), String>,
     pending_questions: HashMap<String, PendingQuestion>,
@@ -645,6 +720,8 @@ pub struct Engine {
     opened: HashMap<String, String>,
     outbox: VecDeque<EngineAction>,
     pending_control_joins: HashSet<String>,
+    /// Chats with a `/take` waiting for their owner, and when that ask is over at the latest.
+    takes: HashMap<String, u64>,
     pub counters: GatewayCounters,
     logged_counters: GatewayCounters,
     last_error: Option<String>,
@@ -727,6 +804,7 @@ impl Engine {
             pair_attempts: WindowCounter::default(),
             pair_joins: WindowCounter::default(),
             turn_rate: WindowCounter::default(),
+            attachment_lines: WindowCounter::default(),
             spawner: crate::features::scope::Spawner::detached(),
             pending_approvals: HashMap::new(),
             card_approvals: HashMap::new(),
@@ -745,6 +823,7 @@ impl Engine {
             opened: HashMap::new(),
             outbox,
             pending_control_joins: HashSet::new(),
+            takes: HashMap::new(),
             counters: GatewayCounters::default(),
             logged_counters: GatewayCounters::default(),
             last_error: None,
@@ -902,6 +981,7 @@ impl Engine {
             SettingFollow::Pair {
                 room_id,
                 sender,
+                sender_device,
                 is_direct,
             } => {
                 self.pairing_pending = false;
@@ -920,6 +1000,14 @@ impl Engine {
                     });
                 }
                 self.save_state();
+                // before the reply: the reply and the bot's side of the verification in this room
+                // are encrypted, and an unverified device otherwise gets no key for them
+                if let Some(device) = sender_device {
+                    self.outbox.push_back(EngineAction::TrustPairingDevice {
+                        user: sender,
+                        device,
+                    });
+                }
                 self.deliver(&room_id, "Paired.");
                 if !is_direct {
                     // only a direct room becomes the control room; the group pairing room is left
@@ -1284,7 +1372,13 @@ impl Engine {
                     }
                 }
             }
-            (EngineAction::DeclineInvite { .. }, _) | (EngineAction::SetRoomTag { .. }, _) => {}
+            (EngineAction::TrustPairingDevice { .. }, ActionResult::Trusted(Err(e))) => {
+                let class = e.kind.class();
+                self.fail(format!("pairing device not trusted ({class})"));
+            }
+            (EngineAction::DeclineInvite { .. }, _)
+            | (EngineAction::SetRoomTag { .. }, _)
+            | (EngineAction::TrustPairingDevice { .. }, _) => {}
             (EngineAction::CheckJoined { room, hook, .. }, ActionResult::Membership(result)) => {
                 let reuse = matches!(&result, Ok(true))
                     && self.state.active_room_of(&hook.chat_id) == Some(room.as_str())
@@ -1463,7 +1557,7 @@ impl Engine {
             ) => {
                 let agent = Arc::clone(&self.agent);
                 let notify = Arc::clone(&self.notify);
-                let task_chat = chat_id;
+                let task_chat = chat_id.clone();
                 let task_room = room_id.clone();
                 let task_owner = owner_device_id.clone();
                 let spawned = self.spawner.spawn("gateway-takeover", move |token| {
@@ -1480,6 +1574,7 @@ impl Engine {
                 });
                 if let Err(e) = spawned {
                     log::warn!(target: "gateway", "gateway: take-over ask did not start ({e})");
+                    self.takes.remove(&chat_id);
                     self.deliver(&room_id, "Could not reach that chat's device.");
                 }
             }
@@ -1742,19 +1837,24 @@ impl Engine {
         &mut self,
         room: String,
         hook: JoinHook,
-        result: Result<Vec<MessageEvent>, TransportError>,
+        result: Result<JoinedRoom, TransportError>,
         now: u64,
     ) {
         match hook {
             JoinHook::Control {
-                room_id,
-                sender,
-                is_direct,
+                room_id, sender, ..
             } => {
                 self.pending_control_joins.remove(&sender);
                 match result {
-                    Ok(messages) => {
-                        if is_direct {
+                    Ok(JoinedRoom {
+                        messages,
+                        is_direct,
+                    }) => {
+                        if !is_direct {
+                            // other people are in it: a group room is declined, as its invite is
+                            self.counters.ignored += 1;
+                            self.queue_decline(&room_id);
+                        } else {
                             // a new DM replaces the old control room: bind it, leave the
                             // old one, and feed the invite's first messages (G5, G19)
                             let previous = self
@@ -1781,14 +1881,18 @@ impl Engine {
             JoinHook::Pairing {
                 room_id,
                 sender,
-                is_direct,
                 code_expires_at,
+                ..
             } => match result {
-                Ok(messages) => {
+                Ok(JoinedRoom {
+                    messages,
+                    is_direct,
+                }) => {
                     let timeout_at = now.saturating_add(PAIRING_ROOM_MAX_MS).min(code_expires_at);
                     if let Some(live) = self.pairing_live.as_mut() {
                         if live.room_id == room_id {
                             live.timeout_at = timeout_at;
+                            live.is_direct = is_direct;
                         }
                     }
                     let mut wrong = false;
@@ -1830,7 +1934,6 @@ impl Engine {
                         self.save_state();
                     }
                     self.queue_decline(&room_id);
-                    let _ = is_direct;
                 }
             },
         }
@@ -2319,6 +2422,7 @@ impl Engine {
     pub fn handle_transport_event(&mut self, event: TransportEvent, now: u64) {
         match event {
             TransportEvent::Message(m) => self.handle_message(m, now),
+            TransportEvent::Attachment(m) => self.handle_attachment(m, now),
             TransportEvent::Reaction(r) => self.handle_reaction(r, now),
             TransportEvent::Membership(m) => self.handle_membership(m),
             TransportEvent::Invite(i) => self.handle_invite(i, now),
@@ -2368,12 +2472,30 @@ impl Engine {
         }
     }
 
-    fn handle_message(&mut self, m: MessageEvent, now: u64) {
+    /// A photo, file, voice note or video in a bound room from someone the bot answers: one line
+    /// that it cannot read it. Anyone else gets the silence every other event gets.
+    fn handle_attachment(&mut self, m: MessageEvent, now: u64) {
+        let Some(kind) = self.admit(&m) else {
+            return;
+        };
+        if kind != RoomKind::Pairing
+            && self.may_drive(kind, &m)
+            && self
+                .attachment_lines
+                .allow(&m.room_id, now, 1, ATTACHMENT_LINE_WINDOW_MS)
+        {
+            self.deliver(&m.room_id, "Only text messages work here.");
+        }
+    }
+
+    /// The checks every incoming room event passes first: not seen before, encrypted, and in a
+    /// room the gateway knows.
+    fn admit(&mut self, m: &MessageEvent) -> Option<RoomKind> {
         if !m.event_id.is_empty() {
             let key = (m.room_id.clone(), m.event_id.clone());
             if !self.seen_events.insert(key.clone()) {
                 self.counters.ignored += 1;
-                return;
+                return None;
             }
             self.seen_event_order.push_back(key);
             if self.seen_event_order.len() > 4096 {
@@ -2385,10 +2507,29 @@ impl Engine {
         if !m.encrypted {
             self.counters.refused_unencrypted += 1;
             self.counters.ignored += 1;
-            return;
+            return None;
         }
-        let Some(kind) = self.room_kind(&m.room_id) else {
+        let kind = self.room_kind(&m.room_id);
+        if kind.is_none() {
             self.counters.ignored += 1;
+        }
+        kind
+    }
+
+    /// May the sender of `m` drive this bound room: an allowlisted user's verified device, and in
+    /// a control room its own user?
+    fn may_drive(&mut self, kind: RoomKind, m: &MessageEvent) -> bool {
+        let owner_ok = kind != RoomKind::Control
+            || self.state.control_user_of(&m.room_id) == Some(m.sender.as_str());
+        if !owner_ok {
+            self.counters.ignored += 1;
+            return false;
+        }
+        self.authorized(&m.sender, m.sender_device.as_deref(), m.device_verified)
+    }
+
+    fn handle_message(&mut self, m: MessageEvent, now: u64) {
+        let Some(kind) = self.admit(&m) else {
             return;
         };
         match kind {
@@ -2397,22 +2538,14 @@ impl Engine {
                 let Some(chat_id) = self.state.chat_of_room(&m.room_id).map(str::to_string) else {
                     return;
                 };
-                if !self.authorized(&m.sender, m.sender_device.as_deref(), m.device_verified) {
-                    return;
+                if self.may_drive(kind, &m) {
+                    self.handle_chat_message(&chat_id, &m, now);
                 }
-                self.handle_chat_message(&chat_id, &m, now);
             }
             RoomKind::Control => {
-                let Some(user) = self.state.control_user_of(&m.room_id).map(str::to_string) else {
-                    return;
-                };
-                if m.sender != user
-                    || !self.authorized(&m.sender, m.sender_device.as_deref(), m.device_verified)
-                {
-                    self.counters.ignored += 1;
-                    return;
+                if self.may_drive(kind, &m) {
+                    self.handle_control_message(&m, now);
                 }
-                self.handle_control_message(&m, now);
             }
         }
     }
@@ -2480,6 +2613,7 @@ impl Engine {
             SettingFollow::Pair {
                 room_id: live.room_id.clone(),
                 sender: m.sender.clone(),
+                sender_device: m.sender_device.clone(),
                 is_direct: live.is_direct,
             },
         );
@@ -2822,14 +2956,6 @@ impl Engine {
                 }
                 self.ensure_agent_open(chat_id, &meta);
                 match id {
-                    None => {
-                        let models = self.agent.list_models(meta.backend.as_deref());
-                        if models.is_empty() {
-                            self.deliver(&m.room_id, "No models listed.");
-                        } else {
-                            self.deliver(&m.room_id, &models.join("\n"));
-                        }
-                    }
                     Some(id) if id.trim().eq_ignore_ascii_case("default") => {
                         self.outbox.push_back(EngineAction::SetModel {
                             chat_id: chat_id.to_string(),
@@ -2838,13 +2964,16 @@ impl Engine {
                             ok_text: "Model reset to the agent default.".into(),
                         });
                     }
-                    Some(id) => {
-                        let id = id.trim().to_string();
-                        self.outbox.push_back(EngineAction::SetModel {
-                            chat_id: chat_id.to_string(),
-                            model: Some(id.clone()),
-                            room: m.room_id.clone(),
-                            ok_text: format!("Model set: {id}"),
+                    choose => {
+                        let backend = meta
+                            .backend
+                            .clone()
+                            .unwrap_or_else(|| self.agent.default_agent());
+                        self.ask_models(ModelAsk {
+                            room_id: m.room_id.clone(),
+                            backend,
+                            chat_id: Some(chat_id.to_string()),
+                            choose: choose.map(|id| id.trim().to_string()),
                         });
                     }
                 }
@@ -2900,7 +3029,16 @@ impl Engine {
                     Some(owner) if owner == self.device_id => {
                         self.deliver(&m.room_id, "This chat is already here.");
                     }
+                    Some(_) if self.takes.get(chat_id).is_some_and(|until| now < *until) => {
+                        self.deliver(&m.room_id, "Already asking.");
+                    }
                     Some(owner) => {
+                        // the owner writes a summary first, which can take minutes: say so now
+                        let name = self.device_label(owner);
+                        self.deliver(&m.room_id, &format!("Asking {name}…"));
+                        let ends = OWNERSHIP_ASK_TIMEOUT.as_millis() as u64;
+                        self.takes
+                            .insert(chat_id.to_string(), now.saturating_add(ends));
                         let host_device_id = self.device_id.clone();
                         let owner_device_id = owner.to_string();
                         self.outbox.push_back(EngineAction::TakeOverRequest {
@@ -2923,7 +3061,8 @@ impl Engine {
             | Command::Chats
             | Command::Open { .. }
             | Command::Project { .. }
-            | Command::Agent { .. } => {
+            | Command::Agent { .. }
+            | Command::Mode { .. } => {
                 self.deliver(&m.room_id, "That command works in the control room.");
             }
             Command::Unknown { .. } => {
@@ -2931,6 +3070,14 @@ impl Engine {
                 self.counters.ignored += 1;
             }
         }
+    }
+
+    /// How a device is named to the user: its paired name, else "that device".
+    fn device_label(&self, device_id: &str) -> String {
+        self.agent
+            .device_name(device_id)
+            .map(|name| render::escape_md(&name))
+            .unwrap_or_else(|| "that device".into())
     }
 
     fn pending_question_for_chat(&self, chat_id: &str) -> Option<String> {
@@ -3261,6 +3408,9 @@ impl Engine {
             }
             Command::Model { id } => {
                 self.handle_control_model(room, id);
+            }
+            Command::Mode { name } => {
+                self.handle_mode(room, name);
             }
         }
     }
@@ -3633,17 +3783,40 @@ impl Engine {
         }
     }
 
+    /// `/mode [name]`: the host's `agent.permission-mode`, with the agent schema's options.
+    fn handle_mode(&mut self, room: &str, name: Option<String>) {
+        let options = crate::config::schema_options(keys::PERMISSION_MODE).join(", ");
+        let Some(name) = name else {
+            let mode = self.agent.permission_mode();
+            self.deliver(room, &format!("Mode: {mode}\nModes: {options}"));
+            return;
+        };
+        let Some(mode) = super::config::permission_mode_option(&name) else {
+            self.deliver(room, &format!("No such mode. Modes: {options}"));
+            return;
+        };
+        self.set_setting_string(
+            keys::PERMISSION_MODE,
+            mode,
+            None,
+            SettingFollow::Reply {
+                room: room.to_string(),
+                ok: format!("Mode: {mode}"),
+                err: "Could not set the mode.".into(),
+            },
+        );
+    }
+
     fn handle_control_model(&mut self, room: &str, id: Option<String>) {
         let backend = self.default_backend();
+        let ask = |choose: Option<String>| ModelAsk {
+            room_id: room.to_string(),
+            backend: backend.clone(),
+            chat_id: None,
+            choose,
+        };
         match id {
-            None => {
-                let models = self.agent.list_models(Some(&backend));
-                if models.is_empty() {
-                    self.deliver(room, "No models listed.");
-                } else {
-                    self.deliver(room, &models.join("\n"));
-                }
-            }
+            None => self.ask_models(ask(None)),
             Some(id) => {
                 let trimmed = id.trim();
                 if trimmed.eq_ignore_ascii_case("default") {
@@ -3672,28 +3845,85 @@ impl Engine {
                     self.deliver(room, "Could not set the model.");
                     return;
                 }
-                let models = self.agent.list_models(Some(&backend));
-                if !models.is_empty() && !models.iter().any(|m| m == trimmed) {
-                    self.deliver(room, &format!("No such model: {trimmed}"));
-                    return;
-                }
-                let rollback = self.config.clone();
-                self.config.default_model = trimmed.to_string();
-                self.config.default_model_backend = backend.clone();
-                self.outbox.push_back(EngineAction::SettingStrings {
-                    entries: vec![
-                        (keys::DEFAULT_MODEL.into(), trimmed.to_string()),
-                        (keys::DEFAULT_MODEL_BACKEND.into(), backend),
-                    ],
-                    rollback: Some(Box::new(rollback)),
-                    follow: SettingFollow::Reply {
-                        room: room.to_string(),
-                        ok: format!("Default model: {trimmed}"),
-                        err: "Could not set the model.".into(),
-                    },
-                });
+                self.ask_models(ask(Some(trimmed.to_string())));
             }
         }
+    }
+
+    /// `/model` of either room: answered at once from the known list. With none known (a fresh
+    /// host) the backend's program is asked off the pump and the answer comes back as a
+    /// notification.
+    fn ask_models(&mut self, ask: ModelAsk) {
+        let known = self.agent.list_models(Some(&ask.backend));
+        if !known.is_empty() {
+            self.answer_model_ask(ask, Ok(known));
+            return;
+        }
+        let agent = Arc::clone(&self.agent);
+        let notify = Arc::clone(&self.notify);
+        let task = ask.clone();
+        let spawned = self.spawner.spawn("gateway-models", move |_| {
+            let models = agent.fetch_models(&task.backend);
+            let chat = task.chat_id.clone().unwrap_or_default();
+            notify(chat, AgentNotification::ModelsListed { ask: task, models });
+        });
+        if let Err(e) = spawned {
+            self.answer_model_ask(ask, Err(e.to_string()));
+        }
+    }
+
+    /// The one check of a model name against its backend's list. A list that cannot be read (or
+    /// is empty) accepts the name and says it was not checked.
+    fn answer_model_ask(&mut self, ask: ModelAsk, models: Result<Vec<String>, String>) {
+        let ModelAsk {
+            room_id,
+            backend,
+            chat_id,
+            choose,
+        } = ask;
+        let Some(id) = choose else {
+            let text = match &models {
+                Ok(list) if list.is_empty() => "No models listed.".to_string(),
+                Ok(list) => list.join("\n"),
+                Err(_) => "Could not read the model list.".to_string(),
+            };
+            self.deliver(&room_id, &text);
+            return;
+        };
+        let list = models.unwrap_or_default();
+        if !list.is_empty() && !list.contains(&id) {
+            self.deliver(&room_id, &format!("No such model: {id}"));
+            return;
+        }
+        let checked = if list.is_empty() {
+            " (not checked)"
+        } else {
+            ""
+        };
+        if let Some(chat_id) = chat_id {
+            self.outbox.push_back(EngineAction::SetModel {
+                chat_id,
+                model: Some(id.clone()),
+                room: room_id,
+                ok_text: format!("Model set: {id}{checked}"),
+            });
+            return;
+        }
+        let rollback = self.config.clone();
+        self.config.default_model = id.clone();
+        self.config.default_model_backend = backend.clone();
+        self.outbox.push_back(EngineAction::SettingStrings {
+            entries: vec![
+                (keys::DEFAULT_MODEL.into(), id.clone()),
+                (keys::DEFAULT_MODEL_BACKEND.into(), backend),
+            ],
+            rollback: Some(Box::new(rollback)),
+            follow: SettingFollow::Reply {
+                room: room_id,
+                ok: format!("Default model: {id}{checked}"),
+                err: "Could not set the model.".into(),
+            },
+        });
     }
 
     // ---- agent notifications -----------------------------------------------------------
@@ -3708,8 +3938,10 @@ impl Engine {
         // late notifications from a closed or no-longer-host-owned chat (handoff, /archive or
         // close_host_chat) must not recreate pending turns or post to the old room; the internal
         // ownership answer is the one off-pump reply that still applies
-        if !matches!(notification, AgentNotification::OwnershipAnswered { .. })
-            && (!self.opened.contains_key(chat_id) || !self.chat_owned_by_host(chat_id))
+        if !matches!(
+            notification,
+            AgentNotification::OwnershipAnswered { .. } | AgentNotification::ModelsListed { .. }
+        ) && (!self.opened.contains_key(chat_id) || !self.chat_owned_by_host(chat_id))
         {
             return;
         }
@@ -3990,28 +4222,51 @@ impl Engine {
                 room_id,
                 owner_device_id,
                 result,
-            } => match result {
-                OwnershipRequestResult::Accepted { markdown, epoch } => {
-                    self.outbox.push_back(EngineAction::AdoptTakenOver {
-                        chat_id: chat_id.to_string(),
-                        room_id,
-                        markdown,
-                        epoch,
-                    });
+            } => {
+                self.takes.remove(chat_id);
+                // fixed lines only: the desktop's own words never reach the room
+                let line = match result {
+                    OwnershipRequestResult::Accepted { markdown, epoch } => {
+                        self.outbox.push_back(EngineAction::AdoptTakenOver {
+                            chat_id: chat_id.to_string(),
+                            room_id,
+                            markdown,
+                            epoch,
+                        });
+                        return;
+                    }
+                    OwnershipRequestResult::Offline => "That chat's device is offline.".to_string(),
+                    OwnershipRequestResult::TimedOut
+                    | OwnershipRequestResult::Refused(Some(OwnershipRefusal::Expired)) => {
+                        "That device did not answer in time. Try /take again.".to_string()
+                    }
+                    OwnershipRequestResult::Refused(Some(OwnershipRefusal::Busy)) => {
+                        "That device is busy with this chat. Send /take again in a moment."
+                            .to_string()
+                    }
+                    OwnershipRequestResult::Refused(Some(
+                        OwnershipRefusal::ChatNotOpen | OwnershipRefusal::VaultNotOpen,
+                    )) => "This chat's vault is not open on that device. Open it there, then send \
+                         /take again."
+                        .to_string(),
+                    OwnershipRequestResult::Refused(Some(OwnershipRefusal::NotOwner) | None) => {
+                        format!("Owned by {owner_device_id} — move it from that device.")
+                    }
+                    OwnershipRequestResult::Failed => {
+                        "Could not reach that chat's device.".to_string()
+                    }
+                };
+                self.deliver(&room_id, &line);
+            }
+            AgentNotification::ModelsListed { ask, models } => {
+                // the chat may have been closed or moved while its program answered
+                let gone = ask.chat_id.as_deref().is_some_and(|chat| {
+                    !self.opened.contains_key(chat) || !self.chat_owned_by_host(chat)
+                });
+                if !gone {
+                    self.answer_model_ask(ask, models);
                 }
-                OwnershipRequestResult::Offline => {
-                    self.deliver(&room_id, "That chat's device is offline.");
-                }
-                OwnershipRequestResult::Refused(_) => {
-                    self.deliver(
-                        &room_id,
-                        &format!("Owned by {owner_device_id} — move it from that device."),
-                    );
-                }
-                OwnershipRequestResult::Failed => {
-                    self.deliver(&room_id, "Could not reach that chat's device.");
-                }
-            },
+            }
             AgentNotification::Error { message } => {
                 let text = message.trim();
                 if !text.is_empty() {

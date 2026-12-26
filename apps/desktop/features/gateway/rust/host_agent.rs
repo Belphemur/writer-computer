@@ -10,8 +10,7 @@ use crate::agent::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFac
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::events::{
-    AgentMemory, AgentPermissionMode, AgentSettings, Effort, PermissionDecision, QuestionAnswer,
-    StartSessionRequest,
+    AgentMemory, AgentSettings, Effort, PermissionDecision, QuestionAnswer, StartSessionRequest,
 };
 use crate::agent::ports::{
     ApprovalsPort, CredentialsPort, DesktopChats, GuidancePort, InjectAgentsMd, SettingsPort,
@@ -102,6 +101,8 @@ pub struct HostAgent {
     /// Test seam: runs after the busy check and before `queue_line` (a session-terminal race).
     #[cfg(test)]
     queue_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(crate) shutdowns: std::sync::atomic::AtomicUsize,
 }
 
 /// The own-write marks for the host's window label: the watcher records the gateway's note
@@ -136,6 +137,8 @@ impl HostAgent {
             writer_factory: Mutex::new(None),
             #[cfg(test)]
             queue_hook: Mutex::new(None),
+            #[cfg(test)]
+            shutdowns: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -280,6 +283,9 @@ impl HostAgent {
     /// Stop every chat's process and the agent threads (feature stop / exit), flushing the note
     /// writer first.
     pub fn shutdown(&self) {
+        #[cfg(test)]
+        self.shutdowns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(sessions) = self.sessions.lock().take() {
             sessions.kill_all();
             sessions.stop();
@@ -474,7 +480,7 @@ impl AgentPort for HostAgent {
         cancel: &crate::features::scope::CancelToken,
     ) -> super::core::agent::OwnershipRequestResult {
         use super::core::agent::OwnershipRequestResult;
-        let timeout = std::time::Duration::from_secs(200);
+        let timeout = super::core::agent::OWNERSHIP_ASK_TIMEOUT;
         let deadline_ms =
             crate::features::recovery::now_ms().saturating_add(timeout.as_millis() as u64);
         let args = serde_json::json!({
@@ -505,19 +511,17 @@ impl AgentPort for HostAgent {
                         _ => OwnershipRequestResult::Failed,
                     }
                 } else {
+                    // a refusal this host does not know reads as no typed reason
                     OwnershipRequestResult::Refused(
                         value
-                            .get("reason")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("refused")
-                            .to_string(),
+                            .get("refusal")
+                            .and_then(|r| serde_json::from_value(r.clone()).ok()),
                     )
                 }
             }
-            Err(e) if e == "offline" || e == "timeout" => OwnershipRequestResult::Offline,
-            Err(e) if e.starts_with("refused:") => OwnershipRequestResult::Refused(
-                e.strip_prefix("refused:").unwrap_or("refused").to_string(),
-            ),
+            Err(e) if e == "offline" => OwnershipRequestResult::Offline,
+            Err(e) if e == "timeout" => OwnershipRequestResult::TimedOut,
+            Err(e) if e.starts_with("refused:") => OwnershipRequestResult::Refused(None),
             Err(_) => OwnershipRequestResult::Failed,
         }
     }
@@ -699,6 +703,26 @@ impl AgentPort for HostAgent {
             .map_err(|e| e.0)
     }
 
+    fn permission_mode(&self) -> String {
+        host_agent_settings(&*self.host)
+            .permission_mode
+            .as_cli_arg()
+            .to_string()
+    }
+
+    fn apply_permission_mode(&self) {
+        let Some(sessions) = self.sessions.lock().clone() else {
+            return;
+        };
+        let mode = host_agent_settings(&*self.host).permission_mode;
+        let opens: Vec<AgentOpen> = self.opens.lock().values().cloned().collect();
+        for open in opens {
+            // a chat without a session starts with the setting
+            let mode = sessions.permission_mode_for(&open.root, open.project_path.as_deref(), mode);
+            let _ = sessions.set_permission_mode(&open.label, &open.chat_id, mode);
+        }
+    }
+
     fn changes_excerpt(&self, chat_id: &str, turn_id: &str) -> Option<Vec<String>> {
         let sessions = self.sessions.lock().clone()?;
         let open = self.opens.lock().get(chat_id).cloned()?;
@@ -736,9 +760,38 @@ impl AgentPort for HostAgent {
             .map(str::to_string)
             .unwrap_or_else(|| self.default_agent());
         crate::agent::model_cache::read(&dir, &backend)
-            .map(|models: Vec<AgentModel>| models.into_iter().map(|m| m.id).collect())
+            .map(model_ids)
             .unwrap_or_default()
     }
+
+    fn fetch_models(&self, backend: &str) -> Result<Vec<String>, String> {
+        let sessions = self.sessions()?;
+        let backend = sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
+        let override_path = host_string(&*self.host, backend.ops().binary_setting())
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        sessions
+            .list_models(
+                &backend,
+                override_path.as_deref(),
+                self.host.app_data_dir().as_deref(),
+            )
+            .map(model_ids)
+    }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        let dir = self.host.app_data_dir()?;
+        crate::control::devices::list(&dir)
+            .ok()?
+            .into_iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+    }
+}
+
+fn model_ids(models: Vec<AgentModel>) -> Vec<String> {
+    models.into_iter().map(|m| m.id).collect()
 }
 
 /// One agent setting from the host, falling back to the agent feature's schema default (the one
@@ -794,13 +847,6 @@ pub fn agent_settings_from(
         "max" => Some(Effort::Max),
         _ => None,
     });
-    let permission_mode = match string("agent.permission-mode").as_deref() {
-        Some("acceptEdits") => AgentPermissionMode::AcceptEdits,
-        Some("plan") => AgentPermissionMode::Plan,
-        Some("auto") => AgentPermissionMode::Auto,
-        Some("dontAsk") => AgentPermissionMode::DontAsk,
-        _ => AgentPermissionMode::Manual,
-    };
     let memory = match string("agent.memory").as_deref() {
         Some("vault") => AgentMemory::Vault,
         Some("off") => AgentMemory::Off,
@@ -814,7 +860,7 @@ pub fn agent_settings_from(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         effort,
-        permission_mode,
+        permission_mode: super::core::config::permission_mode(&get),
         allowed_tools: list("agent.allowed-tools"),
         disallowed_tools: list("agent.disallowed-tools"),
         orchestrate: boolean("agent.orchestrate"),

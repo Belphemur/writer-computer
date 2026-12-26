@@ -1177,6 +1177,9 @@ pub struct GatewayLoginReply {
     pub user_id: String,
     #[serde(default)]
     pub device_id: String,
+    /// The login replaced the device the user had verified: the bot must be verified again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_again: bool,
 }
 
 pub struct GatewayLoginCmd;
@@ -1773,7 +1776,7 @@ impl Rpc for OwnershipTakeCmd {
                     }
                     crate::agent::handoff::TakeOverError::Conflict => IpcError::new(
                         crate::ipc::protocol::ErrorCode::Conflict,
-                        "a handoff is already in progress for this chat",
+                        super::protocol::OwnershipRefusal::Busy.text(),
                     ),
                     crate::agent::handoff::TakeOverError::Cancelled => IpcError::new(
                         crate::ipc::protocol::ErrorCode::Conflict,

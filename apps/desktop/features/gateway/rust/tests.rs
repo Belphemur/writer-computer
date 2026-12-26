@@ -623,7 +623,17 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         "the mid-turn message must keep user1, assistant1, user2, assistant2 in order: {text}"
     );
     // /model sets the chat's model (persisted to the note after the debounce) but keeps the
-    // host's configured effort (high)
+    // host's configured effort (high); the name is checked against the last known list
+    crate::agent::model_cache::write(
+        data.path(),
+        "claude",
+        &serde_json::from_value::<Vec<crate::agent::backend::AgentModel>>(
+            serde_json::json!([{"id": "m2", "label": "m2", "supportsEffort": true,
+                "effortLevels": []}]),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model m2"), 6);
     engine.pump_local(6);
     assert_eq!(
@@ -994,8 +1004,7 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // enable the gateway feature so the runtime builds its host agent with the real 500 ms note
-    // writer debounce (mod.rs `Duration::from_millis(500)`)
+    // enable the gateway feature so the control command finds the runtime's own host agent
     let host = bare_host_with(
         data.path(),
         &root,
@@ -1009,8 +1018,8 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
         ],
     );
     let rt = super::runtime(&host).expect("the gateway runtime started");
-    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
     let device_id = crate::device::existing_id(data.path()).unwrap();
+    let host_agent = never_write_unflushed(&rt, &host, &root, &device_id);
     let chat_id = uuid::Uuid::new_v4().to_string();
     let md = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Resync\"\n---\n");
     chat_store::save_with(
@@ -1040,18 +1049,18 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
     );
     host_agent.send(&chat_id, "hello").unwrap();
     // wait for the turn's finish notification: at this instant the writer slot is dirty and the
-    // note on disk still lacks the reply (the 500 ms debounce has not elapsed)
+    // note on disk still lacks the reply
     let deadline = Instant::now() + Duration::from_secs(30);
-    let finished_at = loop {
+    loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(AgentNotification::TurnFinished { .. }) => break Instant::now(),
+            Ok(AgentNotification::TurnFinished { .. }) => break,
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 assert!(Instant::now() < deadline, "the fake turn never finished")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the sink disconnected"),
         }
-    };
+    }
     let on_disk = chat_store::load(&root, &chat_id).unwrap().1;
     assert!(
         !on_disk.contains("FAKE-CLAUDE-REPLY"),
@@ -1091,11 +1100,6 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
         "chat.read returned the stale note without flushing the writer: {}",
         reply.markdown
     );
-    assert!(
-        finished_at.elapsed() < Duration::from_millis(500),
-        "chat.read waited for the debounce instead of flushing ({:?})",
-        finished_at.elapsed()
-    );
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
         &host,
@@ -1104,6 +1108,29 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
         crate::close::Limit::until(until),
     );
     crate::features::lifecycle::exit_until(&host, until);
+}
+
+/// Give the gateway's own agent a note writer that never writes by itself: a note that is on disk
+/// got there because something flushed it, however long the rest of the call takes.
+fn never_write_unflushed(
+    rt: &super::GatewayRuntime,
+    host: &crate::serve::ServeHost,
+    root: &std::path::Path,
+    device_id: &str,
+) -> Arc<super::host_agent::HostAgent> {
+    use crate::features::host::Host;
+    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
+    host_agent.set_note_writer(Arc::new(
+        crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
+            rt.spawner.clone(),
+            root.to_path_buf(),
+            std::time::Duration::from_secs(3600),
+            super::host_agent::host_writes_for(host.clone_host()),
+            Arc::new(crate::agent::chat_store::now_ms),
+            Some(device_id.to_string()),
+        ),
+    ));
+    host_agent
 }
 
 /// A fake-claude wrapper script for the host-agent control tests: optional `block` directory
@@ -1203,8 +1230,8 @@ fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
         ],
     );
     let rt = super::runtime(&host).expect("the gateway runtime started");
-    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
     let device_id = crate::device::existing_id(data.path()).unwrap();
+    let host_agent = never_write_unflushed(&rt, &host, &root, &device_id);
     let chat_id = host_owned_fixture_note(&root, data.path(), &device_id);
     let (tx, rx) = mpsc::channel::<AgentNotification>();
     let sink: AgentSink = Arc::new(move |n| {
@@ -1223,16 +1250,16 @@ fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
     );
     host_agent.send(&chat_id, "hello").unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let finished_at = loop {
+    loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(AgentNotification::TurnFinished { .. }) => break Instant::now(),
+            Ok(AgentNotification::TurnFinished { .. }) => break,
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 assert!(Instant::now() < deadline, "the fake turn never finished")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the sink disconnected"),
         }
-    };
+    }
     let on_disk = chat_store::load(&root, &chat_id).unwrap().1;
     assert!(
         !on_disk.contains("FAKE-CLAUDE-REPLY"),
@@ -1277,11 +1304,6 @@ fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
         reply.markdown.contains("hello"),
         "the taken note lost the user message: {}",
         reply.markdown
-    );
-    assert!(
-        finished_at.elapsed() < Duration::from_millis(500),
-        "ownership.take waited for the debounce instead of flushing ({:?})",
-        finished_at.elapsed()
     );
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
@@ -1330,8 +1352,8 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
         ],
     );
     let rt = super::runtime(&host).expect("the gateway runtime started");
-    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
     let device_id = crate::device::existing_id(data.path()).unwrap();
+    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
     let chat_id = host_owned_fixture_note(&root, data.path(), &device_id);
     let sink: AgentSink = Arc::new(|_| {});
     host_agent.open(
@@ -1715,7 +1737,41 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
     assert!(!err.message.contains("turned off"), "{}", err.message);
 
+    // the host's permission mode is set and read with the rest, and is what a session starts with
+    assert_eq!(get["permissionMode"], "manual");
+    let set = crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &config_args(serde_json::json!({"permissionMode": "acceptEdits"})),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(set["permissionMode"], "acceptEdits");
+    assert_eq!(set["homeserver"], "https://m.example", "nothing else moved");
+    assert_eq!(
+        super::host_agent::host_agent_settings(&host).permission_mode,
+        crate::agent::events::AgentPermissionMode::AcceptEdits
+    );
+    let err = crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &config_args(serde_json::json!({"permissionMode": "bypassPermissions"})),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
+    assert_eq!(
+        super::host_agent::host_agent_settings(&host).permission_mode,
+        crate::agent::events::AgentPermissionMode::AcceptEdits,
+        "a refused value changes nothing"
+    );
+
     // disabling stops the feature and status goes back to off
+    let agent = {
+        let rt = super::runtime(&host).expect("the live runtime");
+        let agent = rt.inner.lock().host_agent.clone();
+        agent.expect("the host agent")
+    };
     let off = crate::features::control_call(
         &host,
         "gateway.config.set",
@@ -1725,6 +1781,21 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap();
     assert_eq!(off["enabled"], false);
     assert!(!crate::features::is_live_host(&host, "gateway"));
+    let shutdowns = || agent.shutdowns.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(shutdowns(), 1, "the scope is the one owner of the shutdown");
+    // an app exit with the feature on stops it once too
+    crate::features::control_call(
+        &host,
+        "gateway.config.set",
+        &config_args(serde_json::json!({"enabled": true})),
+    )
+    .unwrap()
+    .unwrap();
+    let agent = {
+        let rt = super::runtime(&host).expect("the live runtime");
+        let agent = rt.inner.lock().host_agent.clone();
+        agent.expect("the host agent")
+    };
     let status = crate::features::control_call(
         &host,
         "gateway.status",
@@ -1742,6 +1813,53 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         crate::close::Limit::until(until),
     );
     crate::features::lifecycle::exit_until(&host, until);
+    assert_eq!(
+        agent.shutdowns.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "an exit stops the gateway once"
+    );
+}
+
+/// A host has no desktop command to fill the model list: the port asks the program itself, and
+/// keeps the answer.
+#[cfg(unix)]
+#[test]
+fn a_fresh_host_lists_the_models_its_agent_program_reports() {
+    use super::core::agent::AgentPort;
+    use crate::features::host::Host;
+    use std::os::unix::fs::PermissionsExt;
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let answer = serde_json::json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "models",
+        "response": {"models": [{"value": "opus", "displayName": "Opus"}]}}});
+    let program = data.path().join("claude");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\nread line\nprintf '%s\\n' '{answer}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host = super::core::test_support::bare_host_with(
+        data.path(),
+        &root,
+        &[(
+            "agent.binary-path",
+            crate::config::ConfigValue::String(program.to_string_lossy().into_owned()),
+        )],
+    );
+    let agent = super::host_agent::HostAgent::new(
+        host.clone_host(),
+        crate::features::scope::Spawner::detached(),
+        host.points().unwrap().clone(),
+    );
+    assert!(agent.list_models(Some("claude")).is_empty());
+    assert_eq!(agent.fetch_models("claude"), Ok(vec!["opus".to_string()]));
+    assert_eq!(agent.list_models(Some("claude")), vec!["opus".to_string()]);
+    assert!(agent.fetch_models("no-such-agent").is_err());
+    agent.shutdown();
 }
 
 #[test]

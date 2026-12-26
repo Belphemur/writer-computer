@@ -362,14 +362,25 @@ pub fn settings_schema_with(host_kind: crate::features::HostKind) -> Vec<Setting
 /// every registered feature fragment): what a host reader uses for a feature setting while the
 /// feature is not host-runnable, from the one settings schema rather than a second parser.
 pub fn schema_default(key: &str) -> Option<ConfigValue> {
-    static DEFAULTS: std::sync::LazyLock<HashMap<String, ConfigValue>> =
+    schema_def(key).map(|d| d.default.clone())
+}
+
+/// The options an enum setting declares in the same schema (empty for any other setting).
+pub fn schema_options(key: &str) -> &'static [String] {
+    schema_def(key)
+        .and_then(|d| d.options.as_deref())
+        .unwrap_or_default()
+}
+
+fn schema_def(key: &str) -> Option<&'static SettingDef> {
+    static DEFS: std::sync::LazyLock<HashMap<String, SettingDef>> =
         std::sync::LazyLock::new(|| {
             settings_schema_with(crate::features::HostKind::Desktop)
                 .into_iter()
-                .map(|d| (d.key, d.default))
+                .map(|d| (d.key.clone(), d))
                 .collect()
         });
-    DEFAULTS.get(key).cloned()
+    DEFS.get(key)
 }
 
 /// One boolean of the global `config` file in `global_config_dir`, read without a [`Settings`]

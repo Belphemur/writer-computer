@@ -10,7 +10,9 @@ use super::connection::{
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::handoff;
 use crate::agent::session::AgentSessions;
-use crate::control::protocol::{ControlError, OwnershipRequestArgs, OwnershipRequestReply};
+use crate::control::protocol::{
+    ControlError, OwnershipRefusal, OwnershipRequestArgs, OwnershipRequestReply,
+};
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -148,7 +150,7 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
 ) -> Result<handoff::HandoffOutcome, String> {
     if let Some(deadline) = deadline_ms {
         if crate::features::recovery::now_ms() >= deadline {
-            return Err("the ownership request expired".to_string());
+            return Err(OwnershipRefusal::Expired.text().to_string());
         }
     }
     let data_dir = app
@@ -160,7 +162,7 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
     let device_name = crate::device::name();
     let state = app
         .try_state::<crate::state::AppState>()
-        .ok_or_else(|| "the vault is not open".to_string())?;
+        .ok_or_else(|| OwnershipRefusal::VaultNotOpen.text().to_string())?;
     let mut found: Option<(String, std::path::PathBuf)> = None;
     for label in state.labels() {
         let Some(window) = state.get(&label) else {
@@ -174,7 +176,7 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
             break;
         }
     }
-    let (label, root) = found.ok_or_else(|| "the chat is not open in this window".to_string())?;
+    let (label, root) = found.ok_or_else(|| OwnershipRefusal::ChatNotOpen.text().to_string())?;
     let (_, markdown) = chat_store::load(&root, chat_id)
         .map_err(|_| "the chat note could not be read".to_string())?;
     let meta = chat_store::meta_from_text(&markdown)
@@ -182,14 +184,14 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
         .flatten()
         .ok_or_else(|| "the chat note could not be read".to_string())?;
     if chat_store::owner_allows(&meta, Some(&device_id)).is_err() {
-        return Err("the chat is not owned by this device".to_string());
+        return Err(OwnershipRefusal::NotOwner.text().to_string());
     }
     // the per-chat handoff gate (spec §3.3 step 2) spans quiesce → summarize → handoff; released
     // on both success and failure
     let _gate = match &sessions {
         Some(s) => match s.begin_handoff(chat_id) {
             Some(g) => Some(g),
-            None => return Err("a handoff is already in progress for this chat".to_string()),
+            None => return Err(OwnershipRefusal::Busy.text().to_string()),
         },
         None => None,
     };
@@ -213,7 +215,7 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
     // already timed out/cancelled while the summary ran leaves ownership unchanged here
     if let Some(deadline) = deadline_ms {
         if crate::features::recovery::now_ms() >= deadline {
-            return Err("the ownership request expired".to_string());
+            return Err(OwnershipRefusal::Expired.text().to_string());
         }
     }
     let outcome = handoff::desktop_handoff_with_summary(
@@ -253,7 +255,7 @@ pub(crate) fn desktop_adopt_handoff<R: Runtime>(
         .ok_or_else(|| "the desktop identity is unavailable".to_string())?;
     let state = app
         .try_state::<crate::state::AppState>()
-        .ok_or_else(|| "the vault is not open".to_string())?;
+        .ok_or_else(|| OwnershipRefusal::VaultNotOpen.text().to_string())?;
     let mut found: Option<(String, std::path::PathBuf)> = None;
     let mut open_vault: Option<(String, std::path::PathBuf)> = None;
     for label in state.labels() {
@@ -316,6 +318,7 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
                 markdown: None,
                 epoch: None,
                 reason: Some(reason.to_string()),
+                refusal: OwnershipRefusal::of_text(reason),
             })
             .unwrap_or(serde_json::Value::Null))
         };
@@ -324,7 +327,7 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
         }
         if let Some(deadline) = args.deadline_ms {
             if crate::features::recovery::now_ms() >= deadline {
-                return refused("the ownership request expired");
+                return refused(OwnershipRefusal::Expired.text());
             }
         }
         let sessions: Option<Arc<AgentSessions>> = self
@@ -348,6 +351,7 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
                     markdown: Some(done.markdown),
                     epoch: Some(done.epoch),
                     reason: None,
+                    refusal: None,
                 })
                 .unwrap_or(serde_json::Value::Null))
             }

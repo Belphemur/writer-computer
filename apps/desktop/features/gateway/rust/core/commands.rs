@@ -20,6 +20,10 @@ pub enum Command {
     Model {
         id: Option<String>,
     },
+    /// Show or set the host's `agent.permission-mode`.
+    Mode {
+        name: Option<String>,
+    },
     Stop,
     Take,
     Archive,
@@ -163,6 +167,13 @@ pub fn parse(body: &str) -> Parsed {
             }),
             _ => usage("/model [id]"),
         },
+        "mode" => match a.len() {
+            0 => Ok(Command::Mode { name: None }),
+            1 => Ok(Command::Mode {
+                name: Some(a[0].clone()),
+            }),
+            _ => usage("/mode [name]"),
+        },
         "stop" => {
             if a.is_empty() {
                 Ok(Command::Stop)
@@ -213,6 +224,7 @@ pub fn help_text(control_room: bool) -> String {
             "/project [name] — list or set the default project",
             "/agent [id] — list or set the default agent",
             "/model [id] — list or set the default model",
+            "/mode [name] — show or set when the agent asks first",
             "/help — this list",
         ]
         .join("\n")
@@ -393,6 +405,16 @@ mod tests {
             parse("/model default"),
             Parsed::Command(Ok(Command::Model {
                 id: Some("default".into())
+            }))
+        );
+        assert_eq!(
+            parse("/mode"),
+            Parsed::Command(Ok(Command::Mode { name: None }))
+        );
+        assert_eq!(
+            parse("/mode acceptEdits"),
+            Parsed::Command(Ok(Command::Mode {
+                name: Some("acceptEdits".into())
             }))
         );
         assert_eq!(parse("/stop"), Parsed::Command(Ok(Command::Stop)));

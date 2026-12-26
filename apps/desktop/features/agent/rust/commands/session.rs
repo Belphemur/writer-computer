@@ -155,44 +155,9 @@ pub async fn agent_list_models<R: Runtime>(
         let override_path =
             crate::config::global_string(&app, &label, backend.ops().binary_setting());
         let data_dir = app.path().app_data_dir().ok();
-        let kept = || {
-            data_dir
-                .as_deref()
-                .and_then(|dir| model_cache::read(dir, backend.id))
-        };
-        // two callers that meet share one probe of the same program (`Probes`)
-        sessions.model_probes().run(
-            override_path.as_deref().unwrap_or(""),
-            kept,
-            || {
-                let spawner = sessions.spawner();
-                let injected = sessions
-                    .ports()
-                    .credentials()
-                    .injected_env_for(backend.id);
-                let program = backend
-                    .ops()
-                    .find(&spawner, override_path.as_deref())
-                    .ok_or_else(|| {
-                        log::warn!(target: "agent", "agent: model list failed: the program was not found");
-                        AppError::Refused("the program was not found".into())
-                    })?;
-                let models = model_cache::ask_and_keep(
-                    backend.ops(),
-                    &spawner,
-                    &program,
-                    data_dir.as_deref(),
-                    backend.id,
-                    &injected,
-                )
-                .map_err(|failure| {
-                    log::warn!(target: "agent", "agent: model list failed: {}", failure.describe());
-                    AppError::Refused(failure.describe().into())
-                })?;
-                log::debug!(target: "agent", "agent: {} models listed", models.len());
-                Ok(models)
-            },
-        )
+        sessions
+            .list_models(&backend, override_path.as_deref(), data_dir.as_deref())
+            .map_err(AppError::Refused)
     })
     .await
 }

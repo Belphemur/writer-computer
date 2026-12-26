@@ -487,6 +487,14 @@ impl GatewayRuntime {
         self.ensure_worker();
     }
 
+    /// `agent.permission-mode` was written: chats already running follow it.
+    fn apply_permission_mode(&self) {
+        let agent = self.inner.lock().host_agent.clone();
+        if let Some(agent) = agent {
+            AgentPort::apply_permission_mode(agent.as_ref());
+        }
+    }
+
     /// The watcher observer only flags a reconcile; the worker does it under the engine lock.
     fn reconcile_on_change(&self) {
         self.reconcile_pending.store(true, Ordering::Release);
@@ -664,6 +672,9 @@ fn handle_control_with(
                         if wrote {
                             if let Some(rt) = live.as_ref() {
                                 rt.apply_config(host);
+                                if set.permission_mode.is_some() {
+                                    rt.apply_permission_mode();
+                                }
                                 if let Some(engine) = rt.engine() {
                                     engine.lock().confirm_settings_written();
                                 }
@@ -786,6 +797,7 @@ fn handle_control_with(
                 "ok": true,
                 "userId": info.user_id,
                 "deviceId": info.device_id,
+                "verifyAgain": info.verify_again,
             }))
         })(),
         "gateway.pairing.code" => (|| -> Result<Value, IpcError> {
@@ -858,18 +870,13 @@ impl Feature for Gateway {
                 }
             }))
             .map_err(|e| e.to_string())?;
+        // the one owner of the shutdown: the scope stops with the feature and at app exit
         scope.on_stop(move || {
             if let Some(rt) = weak.upgrade() {
                 rt.shutdown();
             }
         });
         Ok(())
-    }
-
-    fn stop(&self, host: &dyn Host) {
-        if let Some(rt) = runtime(host) {
-            rt.shutdown();
-        }
     }
 
     fn on_workspace_open(&self, host: &dyn Host, label: &str, root: &Path) {
@@ -881,12 +888,6 @@ impl Feature for Gateway {
     fn on_workspace_close(&self, host: &dyn Host, label: &str) {
         if let Some(rt) = runtime(host) {
             rt.on_workspace_close(label);
-        }
-    }
-
-    fn on_exit(&self, host: &dyn Host) {
-        if let Some(rt) = runtime(host) {
-            rt.shutdown();
         }
     }
 
