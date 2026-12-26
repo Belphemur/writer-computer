@@ -413,6 +413,10 @@ impl AgentPort for HostAgent {
         self.opens.lock().insert(request.chat_id.clone(), request);
     }
 
+    fn is_open(&self, chat_id: &str) -> bool {
+        self.opens.lock().contains_key(chat_id)
+    }
+
     fn request_ownership(
         &self,
         chat_id: &str,

@@ -3649,6 +3649,11 @@ fn take_on_a_desktop_owned_chat_offline_answers_the_offline_line() {
     h.agent
         .set_ownership_result(OwnershipRequestResult::Offline);
     h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
+    h.drain_until(T + 1, |h| {
+        sent_in(h, &room)
+            .iter()
+            .any(|line| line == "That chat's device is offline.")
+    });
     assert_eq!(
         h.agent.ownership_requests().last().unwrap(),
         &(
@@ -3726,11 +3731,132 @@ fn take_adopts_the_desktop_reply_and_marks_the_chat_taken_over() {
             epoch: epoch_back,
         });
     h.push(Harness::bound_message(&room, ALICE, "/take"), T + 2);
+    h.drain_until(T + 2, |h| {
+        sent_in(h, &room).iter().any(|line| line == "Taken over.")
+    });
     let (summary, disk) = chat_store::load(&h.root, &chat_id).unwrap();
     assert_eq!(summary.owner.as_deref(), Some("host-device-1"));
     assert_eq!(summary.owner_epoch, Some(epoch_back));
     assert_eq!(disk, back);
     assert_eq!(sent_in(&h, &room).last().unwrap(), "Taken over.");
+}
+
+#[test]
+fn a_chat_closed_by_desktop_takeover_reopens_on_the_next_message() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "first"), T + 1);
+    assert_eq!(h.agent.sends().last().unwrap().1, "first");
+    // the desktop takes the chat over through the neutral close seam: the port loses its open
+    // slot while the engine still caches the chat in `opened`
+    super::agent::AgentPort::close_chat(h.agent.as_ref(), &chat_id);
+    assert!(!h.agent.is_chat_open(&chat_id));
+    // the desktop hands it back (ownership.give): the note becomes host-owned at a new epoch
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    let (desk_text, _) = chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected,
+        "desk-9",
+        chat_store::HandoffComment {
+            from: "host-device-1".into(),
+            from_name: None,
+            to: "desk-9".into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    let desk_meta = chat_store::meta_from_text(&desk_text).unwrap().unwrap();
+    let expected_back = ExpectedWriter::from_meta(&desk_meta);
+    let (back, _) = chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected_back,
+        "host-device-1",
+        chat_store::HandoffComment {
+            from: "desk-9".into(),
+            from_name: None,
+            to: "host-device-1".into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    std::fs::write(chat_store::find(&h.root, &chat_id).unwrap().unwrap(), &back).unwrap();
+    h.push(Harness::bound_message(&room, ALICE, "second"), T + 2);
+    assert_eq!(h.agent.sends().last().unwrap().1, "second");
+    assert!(
+        !sent_in(&h, &room)
+            .iter()
+            .any(|line| line.contains("Could not send the message")),
+        "{:?}",
+        sent_in(&h, &room)
+    );
+    assert!(h.agent.is_chat_open(&chat_id));
+}
+
+#[test]
+fn take_ownership_ask_runs_off_the_pump() {
+    use super::agent::OwnershipRequestResult;
+    let mut h = pair_and_ready();
+    let (chat_a, room_a) = new_chat(&mut h, T, "");
+    let (chat_b, room_b) = new_chat(&mut h, T, "");
+    // hand chat A to a paired desktop so `/take` asks it
+    let (_, text) = chat_store::load(&h.root, &chat_a).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    chat_store::handoff(
+        &h.root,
+        &chat_a,
+        &expected,
+        "desk-9",
+        chat_store::HandoffComment {
+            from: "host-device-1".into(),
+            from_name: None,
+            to: "desk-9".into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    h.agent
+        .set_ownership_result(OwnershipRequestResult::Offline);
+    let gate = h.agent.block_ownership();
+    h.push(Harness::bound_message(&room_a, ALICE, "/take"), T + 1);
+    gate.wait_entered();
+    // another chat's delivery completes while the ownership ask is still parked
+    h.notify(&chat_b, rf_text("other chat"), T + 2);
+    h.notify(&chat_b, rf_finished(false), T + 3);
+    h.tick(T + 3 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(sent_in(&h, &room_b), vec!["other chat".to_string()]);
+    assert!(
+        sent_in(&h, &room_a).is_empty(),
+        "the /take reply waits for the ask"
+    );
+    gate.release();
+    h.drain_until(T + 4, |h| {
+        sent_in(h, &room_a)
+            .iter()
+            .any(|line| line == "That chat's device is offline.")
+    });
 }
 
 #[test]

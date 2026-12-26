@@ -280,7 +280,7 @@ impl GatewayRuntime {
                 }
             })
         };
-        let engine = Engine::new(
+        let mut engine = Engine::new(
             config,
             &data_dir,
             root.to_path_buf(),
@@ -293,6 +293,7 @@ impl GatewayRuntime {
             on_write,
             notify,
         )?;
+        engine.set_spawner(self.spawner.clone());
         let mut inner = self.inner.lock();
         inner.engine = Some(Arc::new(Mutex::new(engine)));
         inner.init_error = None;
@@ -937,6 +938,9 @@ impl Feature for Gateway {
             return;
         };
         AgentPort::close_chat(agent.as_ref(), chat_id);
+        if let Some(engine) = rt.engine() {
+            engine.lock().forget_chat(chat_id);
+        }
     }
 }
 

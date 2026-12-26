@@ -490,6 +490,7 @@ impl GatewayTransport for FakeTransport {
 #[derive(Default)]
 struct FakeAgentState {
     opened: Vec<AgentOpen>,
+    open_slots: HashSet<String>,
     sinks: HashMap<String, AgentSink>,
     sends: Vec<(String, String)>,
     cancels: Vec<String>,
@@ -506,6 +507,7 @@ struct FakeAgentState {
     models_list: HashMap<String, Vec<String>>,
     ownership_requests: Vec<(String, String, String)>,
     ownership_result: OwnershipRequestResult,
+    ownership_gate: Option<Arc<SyncGate>>,
 }
 
 #[derive(Default)]
@@ -547,6 +549,18 @@ impl FakeAgent {
 
     pub fn set_ownership_result(&self, result: OwnershipRequestResult) {
         self.inner.lock().ownership_result = result;
+    }
+
+    /// Park `request_ownership` on a barrier until the returned gate is released.
+    pub fn block_ownership(&self) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        self.inner.lock().ownership_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Is `chat_id` currently registered as open (mirrors `HostAgent.opens`)?
+    pub fn is_chat_open(&self, chat_id: &str) -> bool {
+        self.inner.lock().open_slots.contains(chat_id)
     }
 
     pub fn ownership_requests(&self) -> Vec<(String, String, String)> {
@@ -612,7 +626,12 @@ impl AgentPort for FakeAgent {
     fn open(&self, request: AgentOpen, sink: AgentSink) {
         let mut g = self.inner.lock();
         g.sinks.insert(request.chat_id.clone(), sink);
+        g.open_slots.insert(request.chat_id.clone());
         g.opened.push(request);
+    }
+
+    fn is_open(&self, chat_id: &str) -> bool {
+        self.inner.lock().open_slots.contains(chat_id)
     }
 
     fn request_ownership(
@@ -621,20 +640,27 @@ impl AgentPort for FakeAgent {
         host_device_id: &str,
         owner_device_id: &str,
     ) -> OwnershipRequestResult {
-        let mut g = self.inner.lock();
-        g.ownership_requests.push((
-            chat_id.to_string(),
-            host_device_id.to_string(),
-            owner_device_id.to_string(),
-        ));
-        g.ownership_result.clone()
+        let (gate, result) = {
+            let mut g = self.inner.lock();
+            g.ownership_requests.push((
+                chat_id.to_string(),
+                host_device_id.to_string(),
+                owner_device_id.to_string(),
+            ));
+            (g.ownership_gate.clone(), g.ownership_result.clone())
+        };
+        if let Some(gate) = gate {
+            gate.park();
+        }
+        result
     }
 
     fn send(&self, chat_id: &str, text: &str) -> Result<(), String> {
-        self.inner
-            .lock()
-            .sends
-            .push((chat_id.to_string(), text.to_string()));
+        let mut g = self.inner.lock();
+        if !g.open_slots.contains(chat_id) {
+            return Err("chat is not open".into());
+        }
+        g.sends.push((chat_id.to_string(), text.to_string()));
         Ok(())
     }
 
@@ -649,6 +675,8 @@ impl AgentPort for FakeAgent {
         let mut g = self.inner.lock();
         g.cancels.push(chat_id.to_string());
         g.open_permissions.clear();
+        g.open_slots.remove(chat_id);
+        g.sinks.remove(chat_id);
     }
 
     fn permission(
@@ -848,6 +876,22 @@ impl Harness {
 
     pub fn pump(&mut self, now: u64) {
         self.engine.pump_local(now);
+    }
+
+    /// Drain and pump until `done` holds (an off-pump thread's result arrived), bounded.
+    pub fn drain_until(&mut self, now: u64, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            self.drain(now);
+            if done(self) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the engine"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     pub fn notify(&mut self, chat: &str, n: AgentNotification, now: u64) {

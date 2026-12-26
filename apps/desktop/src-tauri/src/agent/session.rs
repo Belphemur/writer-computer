@@ -109,6 +109,9 @@ impl Default for Timing {
 
 struct LogInner {
     next_seq: u64,
+    /// The highest `seq` whose sink call returned: what has actually been published (to the
+    /// follow hub and the note writer), never events still queued in `outbox` or being delivered.
+    published: u64,
     outbox: VecDeque<AgentEventEnvelope>,
     ring: VecDeque<AgentEventEnvelope>,
     closed: bool,
@@ -129,6 +132,7 @@ impl EventLog {
             sink,
             inner: Mutex::new(LogInner {
                 next_seq: 1,
+                published: 0,
                 outbox: VecDeque::new(),
                 ring: VecDeque::new(),
                 closed: false,
@@ -188,10 +192,12 @@ impl EventLog {
         self.snapshot_with_gap(after_seq).0
     }
 
-    /// The highest seq the host has assigned (0 on a fresh log): what a resync snapshot reports
-    /// as `afterSeq` so a follower restarts from the host's head, never its stale `after`.
+    /// The highest seq the host has **published** (0 on a fresh log; an event still queued in
+    /// the outbox or inside the sink is not published yet): what a resync snapshot reports as
+    /// `afterSeq` so a follower restarts from the host's head, never its stale `after`, and never
+    /// skips an event its note read has not seen.
     pub fn head(&self) -> u64 {
-        self.inner.lock().next_seq.saturating_sub(1)
+        self.inner.lock().published
     }
 
     /// `(events after after_seq, resync)`: `resync` is true when the requested seq can no longer
@@ -239,7 +245,9 @@ impl EventLog {
                 batch
             };
             for e in batch {
+                let seq = e.seq;
                 (self.sink)(e);
+                self.inner.lock().published = seq;
             }
         }
     }

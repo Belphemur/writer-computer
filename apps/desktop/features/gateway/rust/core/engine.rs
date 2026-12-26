@@ -394,7 +394,7 @@ pub(crate) enum ActionResult {
     Setting(Result<(), String>),
     Excerpt(Option<Vec<String>>),
     Membership(Result<bool, TransportError>),
-    Ownership(OwnershipRequestResult),
+    OwnershipStarted,
     Adopted(Result<(), String>),
 }
 
@@ -486,16 +486,9 @@ impl EngineIo {
             EngineAction::FetchExcerpt { chat_id, turn_id } => {
                 ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
             }
-            EngineAction::TakeOverRequest {
-                chat_id,
-                host_device_id,
-                owner_device_id,
-                ..
-            } => ActionResult::Ownership(self.agent.request_ownership(
-                chat_id,
-                host_device_id,
-                owner_device_id,
-            )),
+            // the ask can wait on a paired desktop for minutes: it runs off the pump (see
+            // `apply_action`), and the answer comes back as an agent notification
+            EngineAction::TakeOverRequest { .. } => ActionResult::OwnershipStarted,
             EngineAction::AdoptTakenOver {
                 chat_id,
                 markdown,
@@ -625,6 +618,8 @@ pub struct Engine {
     /// Pending archive/delete notices by chat: the chat's active room is not reusable until the
     /// notice finishes (a new `/open` room binds beside it).
     pending_notices: HashMap<String, PendingNotice>,
+    /// Short-lived threads of this feature (the off-pump `/take` ask).
+    spawner: crate::features::scope::Spawner,
     /// Users a `MembershipEvent` showed as having left a bound room (local fail-closed memory; the
     /// transport query is the second check).
     membership_left: HashSet<(String, String)>,
@@ -711,6 +706,7 @@ impl Engine {
             pair_attempts: WindowCounter::default(),
             pair_joins: WindowCounter::default(),
             turn_rate: WindowCounter::default(),
+            spawner: crate::features::scope::Spawner::detached(),
             pending_approvals: HashMap::new(),
             card_approvals: HashMap::new(),
             pending_questions: HashMap::new(),
@@ -748,6 +744,17 @@ impl Engine {
     /// The transport handle, for the caller to do network I/O outside the engine lock.
     pub fn transport(&self) -> Arc<dyn GatewayTransport> {
         Arc::clone(&self.transport)
+    }
+
+    /// The feature's spawner for the short-lived off-pump threads (the `/take` ask).
+    pub fn set_spawner(&mut self, spawner: crate::features::scope::Spawner) {
+        self.spawner = spawner;
+    }
+
+    /// The chat's agent slot was closed elsewhere (desktop take-over through the neutral
+    /// `close_host_chat` seam): drop the cached open entry so the next message opens it again.
+    pub fn forget_chat(&mut self, chat_id: &str) {
+        self.opened.remove(chat_id);
     }
 
     #[cfg(test)]
@@ -1420,32 +1427,32 @@ impl Engine {
                 EngineAction::TakeOverRequest {
                     chat_id,
                     room_id,
+                    host_device_id,
                     owner_device_id,
-                    ..
                 },
-                ActionResult::Ownership(result),
-            ) => match result {
-                OwnershipRequestResult::Accepted { markdown, epoch } => {
-                    self.outbox.push_back(EngineAction::AdoptTakenOver {
-                        chat_id,
-                        room_id,
-                        markdown,
-                        epoch,
-                    });
-                }
-                OwnershipRequestResult::Offline => {
-                    self.deliver(&room_id, "That chat's device is offline.");
-                }
-                OwnershipRequestResult::Refused(_) => {
-                    self.deliver(
-                        &room_id,
-                        &format!("Owned by {owner_device_id} — move it from that device."),
+                ActionResult::OwnershipStarted,
+            ) => {
+                let agent = Arc::clone(&self.agent);
+                let notify = Arc::clone(&self.notify);
+                let task_chat = chat_id;
+                let task_room = room_id.clone();
+                let task_owner = owner_device_id.clone();
+                let spawned = self.spawner.spawn("gateway-takeover", move |_| {
+                    let result = agent.request_ownership(&task_chat, &host_device_id, &task_owner);
+                    notify(
+                        task_chat.clone(),
+                        AgentNotification::OwnershipAnswered {
+                            room_id: task_room,
+                            owner_device_id: task_owner,
+                            result,
+                        },
                     );
-                }
-                OwnershipRequestResult::Failed => {
+                });
+                if let Err(e) = spawned {
+                    log::warn!(target: "gateway", "gateway: take-over ask did not start ({e})");
                     self.deliver(&room_id, "Could not reach that chat's device.");
                 }
-            },
+            }
             (
                 EngineAction::AdoptTakenOver {
                     chat_id, room_id, ..
@@ -2591,7 +2598,7 @@ impl Engine {
     }
 
     fn ensure_agent_open(&mut self, chat_id: &str, meta: &ChatMeta) {
-        if self.opened.contains_key(chat_id) {
+        if self.opened.contains_key(chat_id) && self.agent.is_open(chat_id) {
             return;
         }
         let notify = Arc::clone(&self.notify);
@@ -3802,6 +3809,32 @@ impl Engine {
             AgentNotification::SecretResolved { request_id } => {
                 self.pending_secrets.remove(&request_id);
             }
+            AgentNotification::OwnershipAnswered {
+                room_id,
+                owner_device_id,
+                result,
+            } => match result {
+                OwnershipRequestResult::Accepted { markdown, epoch } => {
+                    self.outbox.push_back(EngineAction::AdoptTakenOver {
+                        chat_id: chat_id.to_string(),
+                        room_id,
+                        markdown,
+                        epoch,
+                    });
+                }
+                OwnershipRequestResult::Offline => {
+                    self.deliver(&room_id, "That chat's device is offline.");
+                }
+                OwnershipRequestResult::Refused(_) => {
+                    self.deliver(
+                        &room_id,
+                        &format!("Owned by {owner_device_id} — move it from that device."),
+                    );
+                }
+                OwnershipRequestResult::Failed => {
+                    self.deliver(&room_id, "Could not reach that chat's device.");
+                }
+            },
             AgentNotification::Error { message } => {
                 let text = message.trim();
                 if !text.is_empty() {

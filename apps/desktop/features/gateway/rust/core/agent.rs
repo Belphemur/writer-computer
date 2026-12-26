@@ -71,6 +71,13 @@ pub enum AgentNotification {
     Error {
         message: String,
     },
+    /// The off-pump answer to a `/take` ownership request (the thread that ran
+    /// [`AgentPort::request_ownership`] posts it back through the engine's notification queue).
+    OwnershipAnswered {
+        room_id: String,
+        owner_device_id: String,
+        result: OwnershipRequestResult,
+    },
 }
 
 pub type AgentSink = Arc<dyn Fn(AgentNotification) + Send + Sync>;
@@ -218,6 +225,13 @@ pub enum OwnershipRequestResult {
 pub trait AgentPort: Send + Sync {
     /// Record a chat's launch parameters and its event sink; no process starts yet.
     fn open(&self, request: AgentOpen, sink: AgentSink);
+
+    /// Is `chat_id` still open on this port? The engine caches its open chats (`opened`), and
+    /// when the port closed one behind its back (a desktop take-over through the neutral
+    /// `close_host_chat` seam) the next message re-opens it here.
+    fn is_open(&self, _chat_id: &str) -> bool {
+        true
+    }
 
     /// Ask the paired desktop `owner_device_id` to hand the chat to this host
     /// (`ownership.request`, SPECs/server-mode-spec.md §4.5). The default has no control path
