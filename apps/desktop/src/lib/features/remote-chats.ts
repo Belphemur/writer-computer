@@ -63,8 +63,12 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   read(chatId: string): Promise<RemoteReadResult>;
   /** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the owner. */
   action(chatId: string, action: string, title?: string): Promise<RemoteActionReply>;
-  /** Take the chat over from its owner (becomes editable here). */
-  takeOver(chatId: string): Promise<RemoteTakeoverResult>;
+  /** Take the chat over from its owner (becomes editable here); `requestId` is the host
+   *  cancellation key (`cancelTakeOver`). */
+  takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult>;
+  /** Cancel an in-flight Take over by its request id: `true` when the host aborted it before
+   *  ownership moved, `false` when it was already committing. */
+  cancelTakeOver(chatId: string, requestId: string): Promise<boolean>;
   /** Hand a locally-owned chat to the owner (Move to server). */
   moveToServer(chatId: string): Promise<RemoteTakeoverResult>;
 }

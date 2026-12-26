@@ -103,8 +103,10 @@ export const chatAction = (
   action: string,
   title: string | null = null,
 ) => commands.serverChatAction(hostId, chatId, action, title);
-export const ownershipTake = (hostId: string, chatId: string) =>
-  commands.serverOwnershipTake(hostId, chatId);
+export const ownershipTake = (hostId: string, chatId: string, requestId: string) =>
+  commands.serverOwnershipTake(hostId, chatId, requestId);
+export const ownershipTakeCancel = (hostId: string, chatId: string, requestId: string) =>
+  commands.serverOwnershipTakeCancel(hostId, chatId, requestId);
 export const ownershipGive = (hostId: string, chatId: string, markdown: string, epoch: number) =>
   commands.serverOwnershipGive(hostId, chatId, markdown, epoch);
 export const moveChatToHost = (hostId: string, chatId: string) =>

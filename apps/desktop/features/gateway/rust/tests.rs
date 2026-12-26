@@ -1072,6 +1072,376 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
     crate::features::lifecycle::exit_until(&host, until);
 }
 
+/// A fake-claude wrapper script for the host-agent control tests: optional `block` directory
+/// makes the one-shot title/summary call (`--output-format json`) wait for `title.release`.
+fn fake_claude_test_wrapper(
+    dir: &std::path::Path,
+    block: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
+        .canonicalize()
+        .unwrap();
+    let log = dir.join("fake-claude.log");
+    let fake_home = dir.join("fake-claude-home");
+    let wrapper = dir.join("fake-claude.sh");
+    let block_script = match block {
+        Some(b) => format!(
+            "prev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--output-format\" ] && [ \"$a\" = \"json\" ]; then\n    : > '{}'\n    while [ ! -e '{}' ]; do sleep 0.02; done\n  fi\n  prev=\"$a\"\ndone\n",
+            b.join("title.started").display(),
+            b.join("title.release").display()
+        ),
+        None => String::new(),
+    };
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n{block_script}export FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
+            log.display(),
+            fake_home.display(),
+            fake.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    wrapper
+}
+
+fn host_owned_fixture_note(
+    root: &std::path::Path,
+    data: &std::path::Path,
+    device_id: &str,
+) -> String {
+    use crate::agent::chat_store::{self, ExpectedWriter};
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let md = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Handoff\"\n---\n");
+    chat_store::save_with(
+        root,
+        &chat_id,
+        &md,
+        Some("Handoff"),
+        &ExpectedWriter::none(),
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    chat_store::claim_if_unowned(root, &chat_id, device_id, 1_000, &chat_store::Quiet).unwrap();
+    let _ = data;
+    chat_id
+}
+
+#[test]
+fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
+    use super::core::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink};
+    use super::core::test_support::bare_host_with;
+    use crate::agent::chat_store;
+    use crate::config::ConfigValue;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    if !std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("skipped: node not installed");
+        return;
+    }
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let wrapper = fake_claude_test_wrapper(data.path(), None);
+    let host = bare_host_with(
+        data.path(),
+        &root,
+        &[
+            (
+                "agent.binary-path",
+                ConfigValue::String(wrapper.to_string_lossy().into_owned()),
+            ),
+            ("agent.effort", ConfigValue::String("high".into())),
+            ("features.gateway.enabled", ConfigValue::Bool(true)),
+        ],
+    );
+    let rt = super::runtime(&host).expect("the gateway runtime started");
+    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
+    let device_id = crate::device::existing_id(data.path()).unwrap();
+    let chat_id = host_owned_fixture_note(&root, data.path(), &device_id);
+    let (tx, rx) = mpsc::channel::<AgentNotification>();
+    let sink: AgentSink = Arc::new(move |n| {
+        let _ = tx.send(n);
+    });
+    host_agent.open(
+        AgentOpen {
+            root: root.clone(),
+            label: crate::serve::SERVE_LABEL.to_string(),
+            chat_id: chat_id.clone(),
+            project_path: None,
+            backend: Some("claude".into()),
+            model: None,
+        },
+        sink,
+    );
+    host_agent.send(&chat_id, "hello").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let finished_at = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(AgentNotification::TurnFinished { .. }) => break Instant::now(),
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "the fake turn never finished")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the sink disconnected"),
+        }
+    };
+    let on_disk = chat_store::load(&root, &chat_id).unwrap().1;
+    assert!(
+        !on_disk.contains("FAKE-CLAUDE-REPLY"),
+        "the writer is still debouncing: {on_disk}"
+    );
+    // ownership.take reads the final note for the summary/handoff: it must flush the host note
+    // writer first instead of handing off the stale disk note
+    let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
+        std::sync::Arc::new(host.clone()),
+        data.path().to_path_buf(),
+        root.clone(),
+        Vec::new(),
+    ));
+    let endpoint = crate::control::commands::find("ownership.take").unwrap();
+    let ctx = crate::control::commands::control_ctx(&control_host, root.clone(), endpoint);
+    let call = crate::ipc::registry::Call::from_ctx(
+        ctx,
+        rmpv::Value::Nil,
+        crate::ipc::registry::Origin::Control {
+            device_id: "desk-1".into(),
+        },
+    );
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = tokio_rt
+        .block_on(crate::control::commands::OwnershipTakeCmd.call(
+            call,
+            crate::control::protocol::OwnershipTakeArgs {
+                chat_id: chat_id.clone(),
+                request_id: Some("req-flush".into()),
+            },
+        ))
+        .unwrap();
+    assert!(
+        reply.markdown.contains("FAKE-CLAUDE-REPLY"),
+        "ownership.take returned the stale note without flushing the writer: {}",
+        reply.markdown
+    );
+    assert!(
+        reply.markdown.contains("hello"),
+        "the taken note lost the user message: {}",
+        reply.markdown
+    );
+    assert!(
+        finished_at.elapsed() < Duration::from_millis(500),
+        "ownership.take waited for the debounce instead of flushing ({:?})",
+        finished_at.elapsed()
+    );
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
+fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
+    use super::core::agent::{AgentOpen, AgentPort, AgentSink};
+    use super::core::test_support::bare_host_with;
+    use crate::agent::chat_store;
+    use crate::config::ConfigValue;
+    use std::time::{Duration, Instant};
+
+    if !std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("skipped: node not installed");
+        return;
+    }
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let block = data.path().join("block");
+    std::fs::create_dir_all(&block).unwrap();
+    let wrapper = fake_claude_test_wrapper(data.path(), Some(&block));
+    let host = bare_host_with(
+        data.path(),
+        &root,
+        &[
+            (
+                "agent.binary-path",
+                ConfigValue::String(wrapper.to_string_lossy().into_owned()),
+            ),
+            ("agent.effort", ConfigValue::String("high".into())),
+            ("features.gateway.enabled", ConfigValue::Bool(true)),
+        ],
+    );
+    let rt = super::runtime(&host).expect("the gateway runtime started");
+    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
+    let device_id = crate::device::existing_id(data.path()).unwrap();
+    let chat_id = host_owned_fixture_note(&root, data.path(), &device_id);
+    let sink: AgentSink = Arc::new(|_| {});
+    host_agent.open(
+        AgentOpen {
+            root: root.clone(),
+            label: crate::serve::SERVE_LABEL.to_string(),
+            chat_id: chat_id.clone(),
+            project_path: None,
+            backend: Some("claude".into()),
+            model: None,
+        },
+        sink,
+    );
+    host_agent.send(&chat_id, "hello").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let note = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if note.contains("FAKE-CLAUDE-REPLY: hello") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake turn never finished: {note}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(host_agent.has_session(&chat_id));
+    let before = chat_store::load(&root, &chat_id).unwrap().1;
+    let before_meta = chat_store::meta_from_text(&before).unwrap().unwrap();
+    assert_eq!(before_meta.owner.as_deref(), Some(device_id.as_str()));
+    assert_eq!(before_meta.owner_epoch, Some(1));
+    let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
+        std::sync::Arc::new(host.clone()),
+        data.path().to_path_buf(),
+        root.clone(),
+        Vec::new(),
+    ));
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let take_endpoint = crate::control::commands::find("ownership.take").unwrap();
+    let take_ctx =
+        crate::control::commands::control_ctx(&control_host, root.clone(), take_endpoint);
+    let take_call = crate::ipc::registry::Call::from_ctx(
+        take_ctx,
+        rmpv::Value::Nil,
+        crate::ipc::registry::Origin::Control {
+            device_id: "desk-1".into(),
+        },
+    );
+    let take_args = crate::control::protocol::OwnershipTakeArgs {
+        chat_id: chat_id.clone(),
+        request_id: Some("req-cancel".into()),
+    };
+    let take = tokio_rt.spawn(async move {
+        crate::control::commands::OwnershipTakeCmd
+            .call(take_call, take_args)
+            .await
+    });
+    let started = block.join("title.started");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the blocked summariser never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let cancel_endpoint = crate::control::commands::find("ownership.take_cancel").unwrap();
+    let cancel_ctx =
+        crate::control::commands::control_ctx(&control_host, root.clone(), cancel_endpoint);
+    let cancel_call = crate::ipc::registry::Call::from_ctx(
+        cancel_ctx,
+        rmpv::Value::Nil,
+        crate::ipc::registry::Origin::Control {
+            device_id: "desk-1".into(),
+        },
+    );
+    let ack = tokio_rt
+        .block_on(crate::control::commands::OwnershipTakeCancelCmd.call(
+            cancel_call,
+            crate::control::protocol::OwnershipTakeCancelArgs {
+                chat_id: chat_id.clone(),
+                request_id: "req-cancel".into(),
+            },
+        ))
+        .unwrap();
+    assert!(
+        ack.cancelled,
+        "the running take is cancelled before it writes"
+    );
+    std::fs::write(block.join("title.release"), b"").unwrap();
+    let result = tokio_rt.block_on(take).unwrap();
+    let err = result.expect_err("the cancelled take must not hand the chat off");
+    assert_eq!(
+        err.code,
+        crate::ipc::protocol::ErrorCode::Conflict,
+        "the take answers a typed cancelled error: {err:?}"
+    );
+    assert!(
+        err.message.contains("cancelled"),
+        "the error names the cancel: {err:?}"
+    );
+    let after = chat_store::load(&root, &chat_id).unwrap().1;
+    let after_meta = chat_store::meta_from_text(&after).unwrap().unwrap();
+    assert_eq!(after_meta.owner.as_deref(), Some(device_id.as_str()));
+    assert_eq!(after_meta.owner_epoch, Some(1));
+    assert_eq!(after, before, "a cancelled take writes nothing");
+    assert!(
+        host_agent.has_session(&chat_id),
+        "a cancelled take leaves the host session open"
+    );
+    // a cancel after the take finished is not acknowledged as cancelled
+    let cancel_call = crate::ipc::registry::Call::from_ctx(
+        crate::control::commands::control_ctx(&control_host, root.clone(), cancel_endpoint),
+        rmpv::Value::Nil,
+        crate::ipc::registry::Origin::Control {
+            device_id: "desk-1".into(),
+        },
+    );
+    let late = tokio_rt
+        .block_on(crate::control::commands::OwnershipTakeCancelCmd.call(
+            cancel_call,
+            crate::control::protocol::OwnershipTakeCancelArgs {
+                chat_id: chat_id.clone(),
+                request_id: "req-cancel".into(),
+            },
+        ))
+        .unwrap();
+    assert!(!late.cancelled);
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
 #[test]
 fn card_helpers_and_unknown_commands_are_scoped() {
     use super::core::test_support::pair_alice;

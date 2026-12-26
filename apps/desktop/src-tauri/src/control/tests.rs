@@ -3628,6 +3628,7 @@ fn ownership_and_follow_descriptors_cover_their_handlers() {
         "chat.read",
         "chat.action",
         "ownership.take",
+        "ownership.take_cancel",
         "ownership.give",
     ] {
         let endpoint = commands::find(name).unwrap_or_else(|| panic!("{name} missing"));
@@ -3705,6 +3706,7 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
             } else if cmd == "ownership.take" {
                 wire(&super::protocol::OwnershipTakeArgs {
                     chat_id: other_chat.clone(),
+                    request_id: None,
                 })
             } else {
                 wire(&super::protocol::FollowSubscribeArgs {
@@ -3915,6 +3917,7 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
             "desk-1",
             wire(&super::protocol::OwnershipTakeArgs {
                 chat_id: chat_id.clone(),
+                request_id: None,
             }),
         )
         .await
@@ -4049,6 +4052,7 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
             "desk-2",
             wire(&super::protocol::OwnershipTakeArgs {
                 chat_id: chat_id.clone(),
+                request_id: None,
             }),
         )
         .await
@@ -4077,6 +4081,7 @@ fn ownership_take_conflicts_while_a_handoff_gate_is_held() {
             "desk-1",
             wire(&super::protocol::OwnershipTakeArgs {
                 chat_id: chat_id.clone(),
+                request_id: None,
             }),
         )
         .await
@@ -4094,6 +4099,7 @@ fn ownership_take_conflicts_while_a_handoff_gate_is_held() {
             "desk-1",
             wire(&super::protocol::OwnershipTakeArgs {
                 chat_id: chat_id.clone(),
+                request_id: None,
             }),
         )
         .await

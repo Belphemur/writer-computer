@@ -105,9 +105,12 @@ const targetFor = (
     const reply = await ipc.chatAction(host.id, chatId, action, title ?? null);
     return { summary: reply.summary ?? undefined };
   },
-  async takeOver(chatId: string): Promise<RemoteTakeoverResult> {
-    const reply = await ipc.ownershipTake(host.id, chatId);
+  async takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult> {
+    const reply = await ipc.ownershipTake(host.id, chatId, requestId);
     return { markdown: reply.markdown, epoch: reply.epoch };
+  },
+  async cancelTakeOver(chatId: string, requestId: string): Promise<boolean> {
+    return ipc.ownershipTakeCancel(host.id, chatId, requestId);
   },
   async moveToServer(chatId: string): Promise<RemoteTakeoverResult> {
     const reply = await ipc.moveChatToHost(host.id, chatId);

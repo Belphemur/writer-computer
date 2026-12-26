@@ -2114,7 +2114,8 @@ use super::connection::PersistentClient;
 use super::connections::ConnectionRegistry;
 use crate::control::protocol::{
     ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, FollowSnapshot,
-    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeReply,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
+    OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 
 fn connections_of<R: Runtime>(
@@ -2235,6 +2236,7 @@ pub async fn server_chat_action<R: Runtime>(
 pub async fn server_ownership_take<R: Runtime>(
     host_id: String,
     chat_id: String,
+    request_id: String,
     app: tauri::AppHandle<R>,
 ) -> Result<OwnershipTakeReply, AppError> {
     blocking(move || {
@@ -2244,6 +2246,7 @@ pub async fn server_ownership_take<R: Runtime>(
                 "ownership.take",
                 Some(&OwnershipTakeArgs {
                     chat_id: chat_id.clone(),
+                    request_id: Some(request_id),
                 }),
                 Some(std::time::Duration::from_secs(205)),
             )
@@ -2251,6 +2254,32 @@ pub async fn server_ownership_take<R: Runtime>(
         super::connections::desktop_adopt_handoff(&app, &chat_id, &reply.markdown, reply.epoch)
             .map_err(AppError::Refused)?;
         Ok(reply)
+    })
+    .await
+}
+
+/// Cancel an in-flight `server_ownership_take` by the same request id: the host cancels before
+/// it writes the ownership change and answers whether the cancel took effect (false: too late).
+#[tauri::command]
+pub async fn server_ownership_take_cancel<R: Runtime>(
+    host_id: String,
+    chat_id: String,
+    request_id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<bool, AppError> {
+    blocking(move || {
+        let client = ensure_connection(&app, &host_id)?;
+        let reply = client
+            .call_typed::<OwnershipTakeCancelReply, _>(
+                "ownership.take_cancel",
+                Some(&OwnershipTakeCancelArgs {
+                    chat_id,
+                    request_id,
+                }),
+                None,
+            )
+            .map_err(control_err)?;
+        Ok(reply.cancelled)
     })
     .await
 }

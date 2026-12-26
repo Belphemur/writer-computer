@@ -116,8 +116,12 @@ describeFeatureIpc({
       args: { hostId: "h1", chatId: "c1", action: "pin", title: "Title" },
     },
     server_ownership_take: {
-      call: () => ipc.ownershipTake("h1", "c1"),
-      args: { hostId: "h1", chatId: "c1" },
+      call: () => ipc.ownershipTake("h1", "c1", "req-1"),
+      args: { hostId: "h1", chatId: "c1", requestId: "req-1" },
+    },
+    server_ownership_take_cancel: {
+      call: () => ipc.ownershipTakeCancel("h1", "c1", "req-1"),
+      args: { hostId: "h1", chatId: "c1", requestId: "req-1" },
     },
     server_ownership_give: {
       call: () => ipc.ownershipGive("h1", "c1", "md", 2),

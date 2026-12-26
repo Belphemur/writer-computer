@@ -36,6 +36,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_chat_read::<Wry>,
             commands::server_chat_action::<Wry>,
             commands::server_ownership_take::<Wry>,
+            commands::server_ownership_take_cancel::<Wry>,
             commands::server_ownership_give::<Wry>,
             commands::server_move_chat_to_host::<Wry>,
             commands::server_connection_status::<Wry>,

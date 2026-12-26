@@ -17,7 +17,8 @@ use super::identity;
 use super::protocol::{
     ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView,
     ControlArgs, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs,
-    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeReply,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
+    OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -252,7 +253,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 25] = [
+static TABLE: [&'static dyn Endpoint; 26] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -277,6 +278,7 @@ static TABLE: [&'static dyn Endpoint; 25] = [
     &CHAT_READ,
     &CHAT_ACTION,
     &OWNERSHIP_TAKE,
+    &OWNERSHIP_TAKE_CANCEL,
     &OWNERSHIP_GIVE,
 ];
 
@@ -1605,6 +1607,12 @@ impl Rpc for ChatActionCmd {
             let writes = host_writes(&ctx);
             let feature_host = ctx.host.feature_host();
             blocking(move || {
+                // archive/delete take the note as the final record: flush the host writer first
+                if matches!(action, ChatAction::Archive | ChatAction::Delete) {
+                    if let Some(feature_host) = feature_host.as_deref() {
+                        crate::features::flush_host_chat(feature_host, &chat_id);
+                    }
+                }
                 let host_device = host_device_id(&data_dir)?;
                 let (_summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
                 let meta = crate::agent::chat_store::meta_from_text(&markdown)
@@ -1680,7 +1688,13 @@ impl Rpc for OwnershipTakeCmd {
             let writes = host_writes(&ctx);
             let host = ctx.host.clone();
             let chat_id = args.chat_id;
+            let request_id = args
+                .request_id
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let take = crate::agent::handoff::begin_take(&root, &chat_id, &request_id);
+            let cancel = take.cancel_token();
             blocking(move || {
+                let _take = take;
                 let host_device = host_device_id(&data_dir)?;
                 let host_name = identity::load(&data_dir).ok().map(|i| i.name);
                 let feature_host = host.feature_host();
@@ -1693,6 +1707,7 @@ impl Rpc for OwnershipTakeCmd {
                     &host_device,
                     host_name.as_deref(),
                     &requester,
+                    &cancel,
                     crate::features::recovery::now_ms() as i64,
                     &writes,
                 )
@@ -1703,6 +1718,10 @@ impl Rpc for OwnershipTakeCmd {
                     crate::agent::handoff::TakeOverError::Conflict => IpcError::new(
                         crate::ipc::protocol::ErrorCode::Conflict,
                         "a handoff is already in progress for this chat",
+                    ),
+                    crate::agent::handoff::TakeOverError::Cancelled => IpcError::new(
+                        crate::ipc::protocol::ErrorCode::Conflict,
+                        "the take over was cancelled",
                     ),
                     crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
                         IpcError::new(ErrorCode::Internal, "the handoff summary failed")
@@ -1724,6 +1743,44 @@ static OWNERSHIP_TAKE: Adapted<OwnershipTakeCmd> = Adapted::new(
     CommandDescriptor {
         vault: VaultRule::MustBeOpen,
         timeout: OWNERSHIP_TAKE_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct OwnershipTakeCancelCmd;
+
+impl Rpc for OwnershipTakeCancelCmd {
+    type Args = OwnershipTakeCancelArgs;
+    type Reply = OwnershipTakeCancelReply;
+
+    fn name(&self) -> &'static str {
+        "ownership.take_cancel"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: OwnershipTakeCancelArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let root = call_vault_root(&ctx)?;
+            let chat_id = args.chat_id;
+            let request_id = args.request_id;
+            blocking(move || {
+                let cancelled = crate::agent::handoff::cancel_take(&root, &chat_id, &request_id);
+                Ok(OwnershipTakeCancelReply { cancelled })
+            })
+            .await
+        })
+    }
+}
+
+static OWNERSHIP_TAKE_CANCEL: Adapted<OwnershipTakeCancelCmd> = Adapted::new(
+    OwnershipTakeCancelCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
         feature: None,
         tools: &[],
     },

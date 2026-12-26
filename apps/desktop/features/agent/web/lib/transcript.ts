@@ -373,8 +373,9 @@ export type Chat = {
   sessionChanges?: SessionChangesState;
   /** The remote owner of a chat followed live (`SPECs/server-mode-spec.md` §3.4, §3.6). */
   remoteInfo?: RemoteChatInfo;
-  /** "Taking over…" / "Moving to server…" while a handoff is in flight (one pending label). */
-  remotePending?: "taking-over" | "moving-to-server";
+  /** "Taking over…" / "Cancelling…" / "Moving to server…" while a handoff is in flight (one
+   *  pending label). */
+  remotePending?: "taking-over" | "cancelling-take-over" | "moving-to-server";
   /** A short failure of the last remote operation. */
   remoteError?: string | null;
   /** Live follow is connected (the live dot). */

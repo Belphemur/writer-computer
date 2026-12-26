@@ -86,7 +86,8 @@ const tokenKey = (t: Trigger) => `${t.char}${t.start}:${t.query}`;
 
 export function placeholder(chat: Chat, startsBranch: boolean): string {
   // a remote-owned chat shows the follow/handoff state first (spec 3.4)
-  if (chat.remotePending === "taking-over") return "Taking over…";
+  if (chat.remotePending === "taking-over" || chat.remotePending === "cancelling-take-over")
+    return "Taking over…";
   if (chat.remotePending === "moving-to-server") return "Moving to server…";
   if (chat.remoteInfo) {
     if (chat.remoteInfo.state === "remote-online") return "Follow only — Take over to reply";

@@ -13,6 +13,7 @@ import {
 import {
   CHAT_OWNERSHIP_REFUSED,
   CHAT_OWNERSHIP_REFUSED_NOTICE,
+  flushAgentChat,
   savedModelChoice,
   useAgentStore,
 } from "./agent-store";
@@ -42,6 +43,9 @@ type Session = {
 
 const sessions = new Map<string, Session>();
 const pendingTokens = new Map<string, number>();
+/** The cancellation key of each in-flight Take over (`ownership.take` / `.take_cancel`). */
+const pendingRequests = new Map<string, string>();
+const cancelling = new Set<string>();
 
 type MoveState = { pending: boolean; error: string | null };
 export type MoveOutcome = { ok: true } | { ok: false; error: string };
@@ -399,13 +403,24 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
   const session = sessions.get(chatId);
   const target = session?.target;
   const current = useAgentStore.getState().chats[chatId];
-  if (!target || !current || current.remotePending === "taking-over") return;
+  if (
+    !target ||
+    !current ||
+    current.remotePending === "taking-over" ||
+    current.remotePending === "cancelling-take-over"
+  )
+    return;
   const token = (pendingTokens.get(chatId) ?? 0) + 1;
+  const requestId = crypto.randomUUID();
   pendingTokens.set(chatId, token);
+  pendingRequests.set(chatId, requestId);
   setChat(chatId, (chat) => ({ ...chat, remotePending: "taking-over", remoteError: null }));
   try {
-    const done = await target.takeOver(chatId);
+    const done = await target.takeOver(chatId, requestId);
     if (pendingTokens.get(chatId) !== token) return; // cancelled before the answer
+    pendingTokens.delete(chatId);
+    pendingRequests.delete(chatId);
+    cancelling.delete(chatId);
     stopFollow(chatId);
     sessions.delete(chatId);
     const doc = parseChatNote(done.markdown);
@@ -431,9 +446,11 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
         chatModels: choice ? { ...chatModels, [chatId]: choice } : chatModels,
       };
     });
-    pendingTokens.delete(chatId);
   } catch (e) {
     if (pendingTokens.get(chatId) !== token) return;
+    pendingTokens.delete(chatId);
+    pendingRequests.delete(chatId);
+    cancelling.delete(chatId);
     setChat(chatId, (chat) => ({
       ...chat,
       remotePending: undefined,
@@ -442,12 +459,37 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
   }
 }
 
-/** Cancel a pending Take over before it finishes: ownership stays with the owner. */
-export function cancelPendingRemote(chatId: string): void {
-  if (!pendingTokens.has(chatId)) return;
-  pendingTokens.set(chatId, (pendingTokens.get(chatId) ?? 0) + 1);
-  pendingTokens.delete(chatId);
-  setChat(chatId, (chat) => ({ ...chat, remotePending: undefined }));
+/** Cancel a pending Take over on the host before it writes ownership; the Cancel control stays
+ *  busy until the host acknowledges. A host that was already committing answers false and the
+ *  take's own reply lands normally. */
+export async function cancelPendingRemote(chatId: string): Promise<void> {
+  const token = pendingTokens.get(chatId);
+  const requestId = pendingRequests.get(chatId);
+  const target = sessions.get(chatId)?.target;
+  if (token === undefined || !requestId || !target || cancelling.has(chatId)) return;
+  cancelling.add(chatId);
+  setChat(chatId, (chat) => ({ ...chat, remotePending: "cancelling-take-over" }));
+  try {
+    const cancelled = await target.cancelTakeOver(chatId, requestId);
+    if (pendingTokens.get(chatId) !== token) return;
+    if (cancelled) {
+      pendingTokens.set(chatId, token + 1);
+      pendingTokens.delete(chatId);
+      pendingRequests.delete(chatId);
+      setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
+    } else {
+      setChat(chatId, (chat) => ({ ...chat, remotePending: "taking-over" }));
+    }
+  } catch (e) {
+    if (pendingTokens.get(chatId) !== token) return;
+    setChat(chatId, (chat) => ({
+      ...chat,
+      remotePending: "taking-over",
+      remoteError: errorText(e),
+    }));
+  } finally {
+    cancelling.delete(chatId);
+  }
 }
 
 function finishMove(chatId: string, error: string | null) {
@@ -475,6 +517,8 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
         finishMove(chatId, error);
         return { ok: false, error };
       }
+      // the open pane's debounced saver must land before the handoff reads the note
+      await flushAgentChat(chatId);
       const done = await target.moveToServer(chatId);
       if (useAgentStore.getState().chats[chatId]) {
         replaceTranscript(chatId, done.markdown, target);
@@ -520,6 +564,8 @@ export function resetRemoteChatsForTests(): void {
   for (const id of Array.from(sessions.keys())) stopFollow(id);
   sessions.clear();
   pendingTokens.clear();
+  pendingRequests.clear();
+  cancelling.clear();
   moveStates.clear();
   moveInFlight.clear();
 }

@@ -11,7 +11,146 @@ use super::chat_store::{
 use super::session::AgentSessions;
 use super::title::TitleAsker;
 use crate::features::host::Host;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// The state of one in-flight host take-over: a cancel may abort it until it commits the handoff
+/// write; once committing, ownership moves and the cancel answers not-cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeState {
+    Running,
+    Cancelled,
+    Committing,
+    Done,
+}
+
+struct TakeSlot {
+    state: Mutex<TakeState>,
+    cv: Condvar,
+}
+
+/// The cancellation token of one `ownership.take` (host-side), checked before the summary and
+/// before the final handoff write; `commit` makes the final check-and-write atomic against
+/// `cancel_take` (spec §3.4: a cancel before the summary finishes leaves ownership unchanged).
+#[derive(Clone)]
+pub struct TakeCancel {
+    slot: Arc<TakeSlot>,
+}
+
+/// Registers an in-flight take under `(root, chat_id, request_id)`; dropping it unregisters and
+/// marks the take done.
+pub struct TakeGuard {
+    key: (PathBuf, String, String),
+    slot: Arc<TakeSlot>,
+}
+
+type TakeKey = (PathBuf, String, String);
+
+static TAKES: OnceLock<Mutex<HashMap<TakeKey, Arc<TakeSlot>>>> = OnceLock::new();
+
+fn takes() -> &'static Mutex<HashMap<TakeKey, Arc<TakeSlot>>> {
+    TAKES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_key(root: &Path, chat_id: &str, request_id: &str) -> TakeKey {
+    (
+        root.to_path_buf(),
+        chat_id.to_string(),
+        request_id.to_string(),
+    )
+}
+
+/// Register an in-flight host take-over; its [`TakeGuard::cancel_token`] is passed to
+/// [`host_take_over`].
+pub fn begin_take(root: &Path, chat_id: &str, request_id: &str) -> TakeGuard {
+    let key = take_key(root, chat_id, request_id);
+    let slot = Arc::new(TakeSlot {
+        state: Mutex::new(TakeState::Running),
+        cv: Condvar::new(),
+    });
+    takes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), Arc::clone(&slot));
+    TakeGuard { key, slot }
+}
+
+impl TakeGuard {
+    pub fn cancel_token(&self) -> TakeCancel {
+        TakeCancel {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+}
+
+impl Drop for TakeGuard {
+    fn drop(&mut self) {
+        let mut map = takes().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+        {
+            map.remove(&self.key);
+        }
+        drop(map);
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != TakeState::Cancelled {
+            *state = TakeState::Done;
+        }
+        self.slot.cv.notify_all();
+    }
+}
+
+impl TakeCancel {
+    pub fn is_cancelled(&self) -> bool {
+        *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) == TakeState::Cancelled
+    }
+
+    /// Run the final handoff write unless the take was cancelled: the check and the commit are
+    /// one critical section against [`cancel_take`], which answers cancelled only while
+    /// `Running`, so an acknowledged cancel can never be followed by ownership moving.
+    fn commit<T>(&self, f: impl FnOnce() -> T) -> Result<T, TakeOverError> {
+        {
+            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if *state == TakeState::Cancelled {
+                return Err(TakeOverError::Cancelled);
+            }
+            *state = TakeState::Committing;
+        }
+        let out = f();
+        {
+            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            *state = TakeState::Done;
+            self.slot.cv.notify_all();
+        }
+        Ok(out)
+    }
+}
+
+/// Cancel an in-flight host take-over by its request id: `true` when the take was still running
+/// (or already cancelled) and will abort before writing ownership; `false` when it is already
+/// committing its handoff or is gone.
+pub fn cancel_take(root: &Path, chat_id: &str, request_id: &str) -> bool {
+    let key = take_key(root, chat_id, request_id);
+    let slot = takes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let Some(slot) = slot else {
+        return false;
+    };
+    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+    match *state {
+        TakeState::Running | TakeState::Cancelled => {
+            *state = TakeState::Cancelled;
+            slot.cv.notify_all();
+            true
+        }
+        TakeState::Committing | TakeState::Done => false,
+    }
+}
 
 /// What a handoff summary came from.
 #[derive(Debug, Clone)]
@@ -194,15 +333,12 @@ pub fn host_take_over(
     host_device: &str,
     host_name: Option<&str>,
     requester_device: &str,
+    cancel: &TakeCancel,
     now: i64,
     on_write: OnWrite,
 ) -> Result<HandoffOutcome, TakeOverError> {
-    let (_, markdown) = chat_store::load(root, chat_id).map_err(TakeOverError::Store)?;
-    let meta = chat_store::meta_from_text(&markdown)
-        .map_err(|_| TakeOverError::NotOwned)?
-        .ok_or(TakeOverError::NotOwned)?;
-    if meta.owner.as_deref() != Some(host_device) {
-        return Err(TakeOverError::NotOwned);
+    if cancel.is_cancelled() {
+        return Err(TakeOverError::Cancelled);
     }
     let _gate = match sessions {
         Some(s) => match s.begin_handoff(chat_id) {
@@ -211,22 +347,47 @@ pub fn host_take_over(
         },
         None => None,
     };
+    if cancel.is_cancelled() {
+        return Err(TakeOverError::Cancelled);
+    }
+    // a handoff must read the host note writer's finished turn, not its debounced disk copy
+    if let Some(host) = host {
+        crate::features::flush_host_chat(host, chat_id);
+    }
+    let (_, markdown) = chat_store::load(root, chat_id).map_err(TakeOverError::Store)?;
+    let meta = chat_store::meta_from_text(&markdown)
+        .map_err(|_| TakeOverError::NotOwned)?
+        .ok_or(TakeOverError::NotOwned)?;
+    if meta.owner.as_deref() != Some(host_device) {
+        return Err(TakeOverError::NotOwned);
+    }
     if let Some(s) = sessions {
         let _ = s.cancel(crate::serve::SERVE_LABEL, chat_id);
     }
+    if cancel.is_cancelled() {
+        return Err(TakeOverError::Cancelled);
+    }
     let summary =
         summarize_host_chat(host, sessions, root, chat_id).map_err(TakeOverError::SummaryFailed)?;
-    let outcome = handoff_chat(
-        root,
-        chat_id,
-        host_device,
-        host_name.map(str::to_string),
-        requester_device,
-        &summary,
-        now,
-        on_write,
-    )
-    .map_err(TakeOverError::Store)?;
+    if cancel.is_cancelled() {
+        return Err(TakeOverError::Cancelled);
+    }
+    // the ownership write is the point of no return: a cancel acknowledged before this is
+    // committed aborts here with the owner/epoch and session untouched
+    let outcome = cancel
+        .commit(|| {
+            handoff_chat(
+                root,
+                chat_id,
+                host_device,
+                host_name.map(str::to_string),
+                requester_device,
+                &summary,
+                now,
+                on_write,
+            )
+        })?
+        .map_err(TakeOverError::Store)?;
     // the chat's host session and gateway state are closed before the answer (spec 4.5) through
     // the feature's own AgentPort/close_chat seam
     if let Some(host) = host {
@@ -241,6 +402,8 @@ pub enum TakeOverError {
     NotOwned,
     /// Another handoff already holds the chat's per-chat gate (spec §3.3 step 2).
     Conflict,
+    /// The requester cancelled before the handoff write: ownership and session are unchanged.
+    Cancelled,
     SummaryFailed(String),
     Store(ChatStoreError),
 }

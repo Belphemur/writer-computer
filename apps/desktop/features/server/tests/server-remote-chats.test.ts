@@ -14,6 +14,7 @@ const ipc = vi.hoisted(() => ({
   chatRead: vi.fn(),
   chatAction: vi.fn(),
   ownershipTake: vi.fn(),
+  ownershipTakeCancel: vi.fn(),
   moveChatToHost: vi.fn(),
   connectionStatus: vi.fn(),
   hostInfo: vi.fn(),
@@ -86,6 +87,7 @@ beforeEach(() => {
   ipc.chatRead.mockResolvedValue({ markdown: "# note", summary: {} });
   ipc.chatAction.mockResolvedValue({ summary: { title: "Renamed" } });
   ipc.ownershipTake.mockResolvedValue({ markdown: "# taken", epoch: 3 });
+  ipc.ownershipTakeCancel.mockResolvedValue(true);
   ipc.moveChatToHost.mockResolvedValue({ markdown: "# moved", epoch: 1 });
   ipc.hostInfo.mockResolvedValue({
     version: "0.16.0",
@@ -229,11 +231,13 @@ describe("server agentRemoteChats contribution", () => {
     expect(await target!.action("c1", "rename", "Renamed")).toEqual({
       summary: { title: "Renamed" },
     });
-    expect(await target!.takeOver("c1")).toEqual({ markdown: "# taken", epoch: 3 });
+    expect(await target!.takeOver("c1", "req-1")).toEqual({ markdown: "# taken", epoch: 3 });
+    expect(await target!.cancelTakeOver("c1", "req-1")).toBe(true);
     expect(await target!.moveToServer("c1")).toEqual({ markdown: "# moved", epoch: 1 });
     expect(ipc.chatRead).toHaveBeenCalledWith("h1", "c1");
     expect(ipc.chatAction).toHaveBeenCalledWith("h1", "c1", "rename", "Renamed");
-    expect(ipc.ownershipTake).toHaveBeenCalledWith("h1", "c1");
+    expect(ipc.ownershipTake).toHaveBeenCalledWith("h1", "c1", "req-1");
+    expect(ipc.ownershipTakeCancel).toHaveBeenCalledWith("h1", "c1", "req-1");
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
     const move = await serverRemoteChats.moveTarget?.();
     expect(move?.ownerDeviceId).toBe(OWNER);

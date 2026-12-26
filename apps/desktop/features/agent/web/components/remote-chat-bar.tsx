@@ -10,7 +10,9 @@ export function RemoteChatBar({ chat }: { chat: Chat }) {
   const online = info.state === "remote-online";
   const name = info.ownerName ?? info.hostName ?? info.ownerDeviceId;
   const hostName = info.hostName ?? name;
-  const takingOver = chat.remotePending === "taking-over";
+  const takingOver =
+    chat.remotePending === "taking-over" || chat.remotePending === "cancelling-take-over";
+  const cancelling = chat.remotePending === "cancelling-take-over";
   const moving = chat.remotePending === "moving-to-server";
   const label = takingOver
     ? "Taking over…"
@@ -39,10 +41,11 @@ export function RemoteChatBar({ chat }: { chat: Chat }) {
         <button
           type="button"
           data-test="ownership-cancel"
-          onClick={() => cancelPendingRemote(chat.chatId)}
-          className="rounded-md border border-[var(--border-color)] px-2 py-0.5 text-[12px] text-[var(--text-primary)]"
+          disabled={cancelling}
+          onClick={() => void cancelPendingRemote(chat.chatId)}
+          className="rounded-md border border-[var(--border-color)] px-2 py-0.5 text-[12px] text-[var(--text-primary)] disabled:opacity-50"
         >
-          Cancel
+          {cancelling ? "Cancelling…" : "Cancel"}
         </button>
       ) : (
         online &&

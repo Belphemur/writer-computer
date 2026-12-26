@@ -127,6 +127,7 @@ function makeTarget(over: Partial<AgentRemoteChat<AgentEvent>> = {}) {
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({ summary: { chatId: RID, title: "Renamed" } })),
     takeOver: vi.fn(async () => ({ markdown: NOTE, epoch: 3 })),
+    cancelTakeOver: vi.fn(async () => true),
     moveToServer: vi.fn(async () => ({ markdown: NOTE, epoch: 1 })),
     ...over,
   };
@@ -605,16 +606,22 @@ The final answer.
 });
 
 describe("agent remote chats: handoff and action routing", () => {
-  it("take over has one pending label, duplicate clicks no-op, and cancel leaves ownership unchanged", async () => {
+  it("take over has one pending label, duplicate clicks no-op, and cancel asks the host before clearing", async () => {
     let resolveTake: (v: { markdown: string; epoch: number }) => void = () => {};
-    const made = makeTarget({
-      takeOver: vi.fn(
-        () =>
-          new Promise<{ markdown: string; epoch: number }>((resolve) => {
-            resolveTake = resolve;
-          }),
-      ),
-    });
+    let resolveCancel: (v: boolean) => void = () => {};
+    const takeOver = vi.fn(
+      (_chatId: string, _requestId: string) =>
+        new Promise<{ markdown: string; epoch: number }>((resolve) => {
+          resolveTake = resolve;
+        }),
+    );
+    const cancelTakeOver = vi.fn(
+      (_chatId: string, _requestId: string) =>
+        new Promise<boolean>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+    const made = makeTarget({ takeOver, cancelTakeOver });
     register({ remoteChat: () => made.target });
     seedChat();
     await attachRemoteChat(RID, OWNER);
@@ -625,13 +632,29 @@ describe("agent remote chats: handoff and action routing", () => {
       await Promise.resolve();
     });
     expect(made.target.takeOver).toHaveBeenCalledTimes(1);
+    const requestId = takeOver.mock.calls[0]![1];
+    expect(typeof requestId).toBe("string");
     expect(useAgentStore.getState().chats[RID]!.remotePending).toBe("taking-over");
-    act(() => root.render(<RemoteChatBar chat={useAgentStore.getState().chats[RID]!} />));
-    expect(container.textContent).toContain("Taking over…");
-    // cancel before the answer: ownership unchanged even when the answer lands
-    act(() => cancelPendingRemote(RID));
     await act(async () => {
-      resolveTake({ markdown: NOTE, epoch: 3 });
+      root.render(<RemoteChatBar chat={useAgentStore.getState().chats[RID]!} />);
+    });
+    expect(container.textContent).toContain("Taking over…");
+    // cancel asks the host and the button stays busy until the host acknowledges
+    await act(async () => {
+      void cancelPendingRemote(RID);
+      await Promise.resolve();
+    });
+    expect(cancelTakeOver).toHaveBeenCalledTimes(1);
+    expect(cancelTakeOver).toHaveBeenCalledWith(RID, requestId);
+    expect(useAgentStore.getState().chats[RID]!.remotePending).toBe("cancelling-take-over");
+    await act(async () => {
+      root.render(<RemoteChatBar chat={useAgentStore.getState().chats[RID]!} />);
+    });
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-test=ownership-cancel]")!.disabled,
+    ).toBe(true);
+    await act(async () => {
+      resolveCancel(true);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -639,6 +662,18 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(cancelled.remotePending).toBeUndefined();
     expect(cancelled.ownershipRefused).toBe(true);
     expect(cancelled.remoteInfo?.ownerDeviceId).toBe(OWNER);
+    expect(cancelled.remoteError ?? null).toBeNull();
+    // a late take reply after the cancel acknowledgement is never adopted
+    await act(async () => {
+      resolveTake({ markdown: NOTE, epoch: 3 });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const after = useAgentStore.getState().chats[RID]!;
+    expect(after.remotePending).toBeUndefined();
+    expect(after.ownershipRefused).toBe(true);
+    expect(after.remoteInfo?.ownerDeviceId).toBe(OWNER);
+    expect(made.stops[0]).not.toHaveBeenCalled();
   });
 
   it("take over success makes the chat editable, adopts the owner keys into the note and saves without the host session id", async () => {

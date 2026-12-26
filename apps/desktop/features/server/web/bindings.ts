@@ -48,7 +48,12 @@ export const commands = {
 	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
 	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
-	serverOwnershipTake: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId }, options),
+	serverOwnershipTake: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId, requestId }, options),
+	/**
+	 * Cancel an in-flight `server_ownership_take` by the same request id: the host cancels before
+	 * it writes the ownership change and answers whether the cancel took effect (false: too late).
+	 */
+	serverOwnershipTakeCancel: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_ownership_take_cancel", { hostId, chatId, requestId }, options),
 	serverOwnershipGive: (hostId: string, chatId: string, markdown: string, epoch: number, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipGiveReply>("plugin:server|server_ownership_give", { hostId, chatId, markdown, epoch }, options),
 	serverMoveChatToHost: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<MoveToServerReply>("plugin:server|server_move_chat_to_host", { hostId, chatId }, options),
 	serverConnectionStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_connection_status", { hostId }, options),

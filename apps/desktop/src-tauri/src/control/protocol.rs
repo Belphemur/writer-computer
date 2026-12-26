@@ -351,6 +351,9 @@ pub struct ChatActionReply {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OwnershipTakeArgs {
     pub chat_id: String,
+    /// The requester's cancellation key for this take (`ownership.take_cancel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -358,6 +361,19 @@ pub struct OwnershipTakeArgs {
 pub struct OwnershipTakeReply {
     pub markdown: String,
     pub epoch: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnershipTakeCancelArgs {
+    pub chat_id: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipTakeCancelReply {
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]

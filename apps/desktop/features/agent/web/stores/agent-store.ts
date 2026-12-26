@@ -1159,6 +1159,11 @@ export async function flushAgentChats(): Promise<void> {
   );
 }
 
+/** One chat's pending note, written now (before a handoff reads the note). */
+export async function flushAgentChat(chatId: ChatId): Promise<void> {
+  await persistence.saver().flush(chatId);
+}
+
 function scheduleOpenChatsSave() {
   if (!chatRestore.ready) return;
   if (chatRestore.timer) clearTimeout(chatRestore.timer);

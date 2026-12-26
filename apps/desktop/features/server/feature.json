@@ -38,6 +38,7 @@
       "server_chat_read",
       "server_chat_action",
       "server_ownership_take",
+      "server_ownership_take_cancel",
       "server_ownership_give",
       "server_move_chat_to_host",
       "server_connection_status",

@@ -39,6 +39,7 @@ const ipc = vi.hoisted(() => ({
   chatRead: vi.fn(),
   chatAction: vi.fn(),
   ownershipTake: vi.fn(),
+  ownershipTakeCancel: vi.fn(),
   ownershipGive: vi.fn(),
   moveChatToHost: vi.fn(),
   connectionStatus: vi.fn(),

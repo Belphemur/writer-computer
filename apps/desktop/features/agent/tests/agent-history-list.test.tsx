@@ -533,6 +533,7 @@ describe("HistoryList", () => {
           read: vi.fn(async () => ({ markdown: "", summary: {} })),
           action: vi.fn(async () => ({})),
           takeOver: vi.fn(async () => ({ markdown: "", epoch: 1 })),
+          cancelTakeOver: vi.fn(async () => true),
           moveToServer,
         }),
       });
