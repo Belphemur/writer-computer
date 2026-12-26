@@ -491,6 +491,11 @@ pub(super) fn args_allowed(program: &str, args: &[String]) -> bool {
         .is_some_and(|rule| rule.subcommands.is_empty() && flags_allowed(rule, args, None, None))
 }
 
+/// Is `program` one of the listed read-only programs (its flags are judged separately)?
+pub(super) fn is_read_only_program(program: &str) -> bool {
+    table().programs.contains_key(program)
+}
+
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
     segment_reads_with_home(segment, root, None)
 }

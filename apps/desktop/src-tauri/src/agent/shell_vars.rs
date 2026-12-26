@@ -118,24 +118,70 @@ fn value_of<'a>(raw: &str, known: &'a [Known]) -> Option<&'a str> {
     whole.then_some(value)
 }
 
-/// The segments with every read of a known literal variable (after the program) replaced by its
-/// value, in line order, plus every word and redirect target with all known literal reads
+/// The inspection view of one segment: each word and redirect target with known literal reads
 /// substituted in place and ANSI-C quoting decoded (the gateway vault-config guard's view, so a
-/// spelling the shell rewrites cannot hide `.obsidian`/`.git`). The byte ranges of the words stay
-/// those of the text, so a rewrite still replaces the Python command alone.
+/// spelling the shell rewrites cannot hide `.obsidian`/`.git`), in the segment's word and
+/// redirect order.
+#[derive(Debug)]
+pub(super) struct Inspected {
+    pub words: Vec<String>,
+    pub redirects: Vec<String>,
+}
+
+/// One word's guard view: the ANSI-C blocks decoded and quotes removed when the written word has
+/// any, known literal reads substituted in place (live words only).
+fn inspect_text(word: &str, raw: &str, live: bool, known: &[Known]) -> String {
+    let ansi = raw.contains("$'");
+    let base = if ansi {
+        super::shell_gate::unquote_shell_words(&decode_ansi_c_words(raw))
+    } else {
+        word.to_string()
+    };
+    if live || ansi {
+        expand_known(&base, known)
+    } else {
+        base
+    }
+}
+
+fn inspect_segment(seg: &Segment, whole: &str, known: &[Known]) -> Inspected {
+    let words = seg
+        .words
+        .iter()
+        .enumerate()
+        .map(|(w, word)| {
+            let raw = raw_word(seg, w, whole);
+            inspect_text(word, &raw, seg.word_live[w], known)
+        })
+        .collect();
+    let redirects = seg
+        .redirects
+        .iter()
+        .map(|redirect| {
+            let raw = super::bash_rules::redirect_target_raw(whole, redirect);
+            inspect_text(&redirect.target, raw, redirect.live, known)
+        })
+        .collect();
+    Inspected { words, redirects }
+}
+
+/// The segments with every read of a known literal variable (after the program) replaced by its
+/// value, in line order, plus the inspection view of each segment. The byte ranges of the words
+/// stay those of the text, so a rewrite still replaces the Python command alone.
 pub(super) fn resolve_literals_and_inspect(
     mut segments: Vec<Segment>,
     whole: &str,
-) -> (Vec<Segment>, Vec<String>) {
+) -> (Vec<Segment>, Vec<Inspected>) {
     let mut known: Vec<Known> = Vec::new();
     // an `&&` since the last `;` or line break
     let mut chained = false;
     // a keyword opened a compound command: nothing is read from there on
     let mut stopped = false;
-    let mut inspected: Vec<String> = Vec::new();
+    let mut inspected: Vec<Inspected> = Vec::with_capacity(segments.len());
     for i in 0..segments.len() {
         if stopped {
-            break;
+            inspected.push(inspect_segment(&segments[i], whole, &[]));
+            continue;
         }
         let before = if i == 0 {
             Joint::Edge
@@ -172,29 +218,7 @@ pub(super) fn resolve_literals_and_inspect(
                 }
             }
         }
-        // the inspection view: every literal read replaced anywhere in a word, ANSI-C decoded
-        for (w, word) in seg.words.iter().enumerate() {
-            let raw = raw_word(seg, w, whole);
-            inspected.push(if seg.word_live[w] {
-                expand_known(word, &known)
-            } else {
-                word.clone()
-            });
-            if raw.contains("$'") {
-                inspected.push(decode_ansi_c_words(&raw));
-            }
-        }
-        for redirect in &seg.redirects {
-            inspected.push(if redirect.live {
-                expand_known(&redirect.target, &known)
-            } else {
-                redirect.target.clone()
-            });
-            let raw = whole.get(redirect.start..redirect.end).unwrap_or("");
-            if raw.contains("$'") {
-                inspected.push(decode_ansi_c_words(raw));
-            }
-        }
+        inspected.push(inspect_segment(seg, whole, &known));
         let lead = first_command(seg);
         if seg
             .words
@@ -440,10 +464,15 @@ mod tests {
             "a=.obs; b=idian; printf x > ${a}${b}/app.json",
         ] {
             let segments = scan_gate(line).expect("scan");
-            let (_, words) = resolve_literals_and_inspect(segments, line);
+            let (_, inspected) = resolve_literals_and_inspect(segments, line);
             assert!(
-                words.iter().any(|w| w.contains(".obsidian")),
-                "{line}: {words:?}"
+                inspected.iter().any(|seg| {
+                    seg.words
+                        .iter()
+                        .chain(&seg.redirects)
+                        .any(|w| w.contains(".obsidian"))
+                }),
+                "{line}: {inspected:?}"
             );
         }
     }

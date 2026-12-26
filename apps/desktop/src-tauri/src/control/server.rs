@@ -644,8 +644,15 @@ pub struct AskHub {
     next: std::sync::atomic::AtomicU64,
     next_session: std::sync::atomic::AtomicU64,
     sessions: Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Outbound>)>>,
-    pending:
-        Mutex<HashMap<u64, std::sync::mpsc::SyncSender<Result<serde_json::Value, ControlError>>>>,
+    pending: Mutex<HashMap<u64, PendingAsk>>,
+}
+
+/// One outstanding host `Ask`: its target device, the chat it names (when it carries a `chatId`),
+/// and the channel its outcome is sent on.
+struct PendingAsk {
+    device_id: String,
+    chat_id: Option<String>,
+    tx: std::sync::mpsc::SyncSender<Result<serde_json::Value, ControlError>>,
 }
 
 /// Why an `Ask` to a paired desktop did not answer.
@@ -698,17 +705,39 @@ impl AskHub {
         }
     }
 
-    /// The desktop answered an Ask (`Reply { to: Ask, id }`). A late/unknown id is ignored.
-    pub fn complete(&self, id: u64, outcome: Result<rmpv::Value, ControlError>) {
-        let Some(tx) = self.pending.lock().remove(&id) else {
+    /// The desktop `device_id` answered an Ask (`Reply { to: Ask, id }`). A reply from any other
+    /// paired device or naming another chat is dropped, as is a late/unknown id; only the device
+    /// the ask was sent to resolves it.
+    pub fn complete(&self, id: u64, device_id: &str, outcome: Result<rmpv::Value, ControlError>) {
+        let mut pending = self.pending.lock();
+        let Some(entry) = pending.get(&id) else {
             return;
         };
+        if entry.device_id != device_id {
+            log::debug!(target: "control", "ignored ask reply from another device");
+            return;
+        }
+        if let Ok(value) = &outcome {
+            if let Some(json) = crate::ipc::protocol::value_to_json(value) {
+                if let (Some(expected), Some(got)) = (
+                    entry.chat_id.as_deref(),
+                    json.get("chatId").and_then(serde_json::Value::as_str),
+                ) {
+                    if got != expected {
+                        log::debug!(target: "control", "ignored ask reply for another chat");
+                        return;
+                    }
+                }
+            }
+        }
+        let entry = pending.remove(&id).expect("pending entry present");
+        drop(pending);
         let result = match outcome {
             Ok(value) => crate::ipc::protocol::value_to_json(&value)
                 .ok_or_else(|| ControlError::internal("invalid ask reply")),
             Err(error) => Err(error),
         };
-        let _ = tx.send(result);
+        let _ = entry.tx.send(result);
     }
 
     /// Ask the paired desktop `device_id` `cmd` with JSON `args`, waiting up to `timeout`.
@@ -734,7 +763,18 @@ impl AskHub {
             args: wire,
         });
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.pending.lock().insert(id, reply_tx);
+        let chat_id = args
+            .get("chatId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        self.pending.lock().insert(
+            id,
+            PendingAsk {
+                device_id: device_id.to_string(),
+                chat_id,
+                tx: reply_tx,
+            },
+        );
         if tx.send(Outbound::Ask { frame }).is_err() {
             self.pending.lock().remove(&id);
             return Err(AskError::Offline);
@@ -1191,7 +1231,7 @@ async fn session(
                 to: ReplyTo::Ask,
                 outcome,
             }) => {
-                host.ask_hub().complete(id, outcome);
+                host.ask_hub().complete(id, &auth.device_id, outcome);
             }
             ControlFrame::Reply(_)
             | ControlFrame::Pong(_)
@@ -1304,5 +1344,94 @@ mod subscribe_gate_tests {
         // after activation, events flow directly and duplicates are dropped
         assert!(gate.admit(env(1)).is_none());
         assert_eq!(gate.admit(env(3)).map(|e| e.seq), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod ask_hub_tests {
+    use super::*;
+    use crate::ipc::protocol::to_wire;
+
+    fn wire(value: serde_json::Value) -> rmpv::Value {
+        to_wire(&value).expect("a wire value")
+    }
+
+    /// Registered sessions for devices A and B: B's reply (even with the right id) is dropped,
+    /// and so is a reply echoing another chat; A's genuine reply resolves the ask.
+    #[test]
+    fn a_reply_resolves_only_the_ask_sent_to_that_device_and_chat() {
+        let hub = std::sync::Arc::new(AskHub::default());
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, _rx_b) = mpsc::unbounded_channel();
+        hub.register("A", tx_a);
+        hub.register("B", tx_b);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let asker = std::sync::Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let result = asker.ask(
+                "A",
+                "ownership.request",
+                serde_json::json!({
+                    "chatId": "chat-1",
+                    "hostDeviceId": "host",
+                    "requester": "host"
+                }),
+                Duration::from_secs(5),
+            );
+            let _ = done_tx.send(result);
+        });
+        let ask = loop {
+            match rx_a.blocking_recv() {
+                Some(Outbound::Ask {
+                    frame: ControlFrame::Ask(ask),
+                }) => break ask,
+                Some(_) => continue,
+                None => panic!("the ask channel closed"),
+            }
+        };
+        // B tries to answer A's ask.
+        hub.complete(
+            ask.id,
+            "B",
+            Ok(wire(
+                serde_json::json!({"accepted": false, "reason": "not mine"}),
+            )),
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "another device's reply must not resolve the ask"
+        );
+        // A answers, but names another chat.
+        hub.complete(
+            ask.id,
+            "A",
+            Ok(wire(serde_json::json!({
+                "accepted": true,
+                "markdown": "wrong chat",
+                "epoch": 2,
+                "chatId": "chat-other"
+            }))),
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "a reply naming another chat must not resolve the ask"
+        );
+        // A's genuine reply resolves it.
+        hub.complete(
+            ask.id,
+            "A",
+            Ok(wire(serde_json::json!({
+                "accepted": true,
+                "markdown": "note",
+                "epoch": 2,
+                "chatId": "chat-1"
+            }))),
+        );
+        let reply = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the ask resolves")
+            .expect("accepted");
+        assert_eq!(reply["accepted"], true);
+        assert_eq!(reply["epoch"], 2);
     }
 }

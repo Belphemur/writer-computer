@@ -4099,6 +4099,89 @@
       "expect": {
         "kind": "ask"
       }
+    },
+    {
+      "name": "gateway: an arithmetic argument to a plain write still asks",
+      "input": "printf '2 * 3\n' > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted question mark argument to a plain write still asks",
+      "input": "printf '%s\n' \"price?\" > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted markdown link argument to a plain write still asks",
+      "input": "echo \"see [docs](x)\" > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a glob in a non-config path segment still asks",
+      "input": "rm notes/temp[1].txt",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted bracket in a commit message still asks",
+      "input": "git commit -m \"fix [1]\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a skill rewrite with json args is offered as a card, not denied",
+      "input": "python3 .agents/skills/x/scripts/run.py go",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py args='[\"go\"]'",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline).",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "gateway: a python rewrite whose code has brackets is offered as a card, not denied",
+      "input": "python3 -c 'print([1,2])'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print([1,2])'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
     }
   ],
   "hostCtx": {

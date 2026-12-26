@@ -359,7 +359,7 @@ impl<'b> std::ops::Deref for Cx<'_, 'b> {
 
 /// Remove shell quotes and backslash escapes so concatenated spellings (`.ob""sidian`,
 /// `'.obsidian'`, `.\obsidian`) read as the word the shell will execute.
-fn unquote_shell_words(command: &str) -> String {
+pub(super) fn unquote_shell_words(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
@@ -420,25 +420,397 @@ fn names_vault_config(command: &str) -> bool {
     let Some(segments) = scan_gate(command) else {
         return false;
     };
-    super::shell_vars::resolve_literals_and_inspect(segments, command)
-        .1
-        .iter()
-        .any(|word| split(word))
+    let (_, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
+    inspected.iter().any(|seg| {
+        seg.words
+            .iter()
+            .chain(&seg.redirects)
+            .any(|word| split(word))
+    })
 }
 
-/// A write command with an unresolved shell expansion (glob, brace, command substitution) could
-/// spell `.obsidian`/`.git`; fail closed so it never becomes an approvable card.
-fn has_unresolved_expansion(command: &str) -> bool {
-    ["*", "?", "[", "]", "{", "}", "$(", "`"]
+/// The shell expansions that survive the scanner in a single path segment. A segment with one
+/// can expand to `.obsidian` or `.git` only if its pattern can spell one of those names
+/// (`temp[1].txt` cannot; `.obsidi?n`, `.*` and `.{obsidian}` can).
+fn segment_may_spell_vault_config(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    if names_vault_config_path(segment) {
+        return true;
+    }
+    if segment.contains("$(") || segment.contains('`') || segment.contains("${") {
+        return true;
+    }
+    if segment.contains(['{', '}']) {
+        return true;
+    }
+    let glob = segment.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'));
+    glob && (glob_segment_matches(segment, ".obsidian") || glob_segment_matches(segment, ".git"))
+}
+
+/// Does the shell glob `pattern` match `name` (`*`, `?`, `[...]` character classes)?
+fn glob_segment_matches(pattern: &str, name: &str) -> bool {
+    fn in_class(set: &[char], c: char) -> bool {
+        let mut i = 0;
+        while i < set.len() {
+            if i + 2 < set.len() && set[i + 1] == '-' {
+                if set[i] <= c && c <= set[i + 2] {
+                    return true;
+                }
+                i += 3;
+            } else {
+                if set[i] == c {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        false
+    }
+    fn rec(p: &[char], n: &[char]) -> bool {
+        if p.is_empty() {
+            return n.is_empty();
+        }
+        match p[0] {
+            '*' => (0..=n.len()).any(|i| rec(&p[1..], &n[i..])),
+            '?' => !n.is_empty() && rec(&p[1..], &n[1..]),
+            '[' => {
+                let Some(close) = p[1..].iter().position(|&c| c == ']').map(|i| i + 1) else {
+                    return !n.is_empty() && n[0] == '[' && rec(&p[1..], &n[1..]);
+                };
+                if n.is_empty() {
+                    return false;
+                }
+                let set = &p[1..close];
+                let (negated, set) = match set.first() {
+                    Some('!') | Some('^') => (true, &set[1..]),
+                    _ => (false, set),
+                };
+                if in_class(set, n[0]) == negated {
+                    return false;
+                }
+                rec(&p[close + 1..], &n[1..])
+            }
+            c => !n.is_empty() && n[0] == c && rec(&p[1..], &n[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    rec(&p, &n)
+}
+
+/// The first `{` that is a brace expansion (not a `${...}` parameter expansion).
+fn find_brace(word: &str) -> Option<usize> {
+    let bytes = word.as_bytes();
+    (0..bytes.len()).find(|&i| bytes[i] == b'{' && (i == 0 || bytes[i - 1] != b'$'))
+}
+
+/// The matching `}` of `word[open]` and its top-level comma alternatives (one alternative for a
+/// brace without a comma, so `.{obsidian}` reads as `.obsidian` too).
+fn matching_brace(word: &str, open: usize) -> Option<(usize, Vec<String>)> {
+    let bytes = word.as_bytes();
+    let mut depth = 0usize;
+    let mut alts = Vec::new();
+    let mut start = open + 1;
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if i == 0 || bytes[i - 1] != b'$' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    alts.push(word[start..i].to_string());
+                    return Some((i, alts));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                alts.push(word[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn brace_expansions(word: &str, budget: &mut usize) -> Option<Vec<String>> {
+    let Some(open) = find_brace(word) else {
+        return Some(vec![word.to_string()]);
+    };
+    let (close, alts) = matching_brace(word, open)?;
+    let prefix = &word[..open];
+    let suffix = &word[close + 1..];
+    let mut out = Vec::new();
+    for alt in alts {
+        let combined = format!("{alt}{suffix}");
+        for tail in brace_expansions(&combined, budget)? {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            out.push(format!("{prefix}{tail}"));
+        }
+    }
+    Some(out)
+}
+
+/// Could a word the shell expands (glob, brace, parameter or command substitution) spell
+/// `.obsidian` or `.git` in one of its path segments?
+fn word_may_spell_vault_config(word: &str) -> bool {
+    let marked = word
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '`'))
+        || word.contains("$(")
+        || word.contains("${");
+    if !marked {
+        return false;
+    }
+    let mut budget = 64;
+    let Some(alternatives) = brace_expansions(word, &mut budget) else {
+        return true;
+    };
+    alternatives
         .iter()
-        .any(|token| command.contains(token))
+        .any(|alt| alt.split(['/', '\\']).any(segment_may_spell_vault_config))
+}
+
+/// Is this the line Writer itself rewrote to run Python or a skill script? Its arguments are
+/// Writer's controlled output, judged by the original command, so the expansion guard reads only
+/// its redirections.
+fn is_writer_own_run(seg: &Segment, whole: &str, cx: &Cx) -> bool {
+    is_writer(seg, whole, cx)
+        && matches!(
+            seg.words.get(program_index(seg) + 1).map(String::as_str),
+            Some("run_python" | "skill_run")
+        )
+}
+
+/// Are this segment's own arguments a read-only command's (so only its redirections can write)?
+/// The check ignores the segment's redirections and unquoted expansion markers, which
+/// `is_read_only` refuses on their own.
+fn segment_is_read_only_program(seg: &Segment, ctx: &GateCtx) -> bool {
+    let mut synth = seg.clone();
+    synth.live.clear();
+    synth.redirects.clear();
+    synth.word_live = vec![false; seg.words.len()];
+    shell_readonly::segment_reads(&synth, Some(&ctx.root))
+}
+
+/// The raw words of a line the scanner cannot read (a command substitution, backtick or other
+/// syntax): the words in write position only — output redirection targets and arguments of a
+/// program that is not listed read-only.
+fn unreadable_write_candidates(command: &str) -> Vec<String> {
+    fn finish_word(
+        word: &mut String,
+        in_word: &mut bool,
+        segment_words: &mut Vec<String>,
+        out: &mut Vec<String>,
+        expect_target: &mut Option<bool>,
+    ) {
+        if !*in_word {
+            return;
+        }
+        let w = std::mem::take(word);
+        *in_word = false;
+        if let Some(write) = expect_target.take() {
+            if write {
+                out.push(w);
+            }
+            return;
+        }
+        segment_words.push(w);
+    }
+    fn finish_segment(
+        segment_words: &mut Vec<String>,
+        out: &mut Vec<String>,
+        expect_target: &mut Option<bool>,
+    ) {
+        *expect_target = None;
+        if let Some(program) = segment_words.first() {
+            let base = basename(program.trim_matches(['"', '\'']));
+            if !shell_readonly::is_read_only_program(base) {
+                out.extend(
+                    segment_words[1..]
+                        .iter()
+                        .filter(|w| !w.starts_with('-'))
+                        .cloned(),
+                );
+            }
+        }
+        segment_words.clear();
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    let mut segment_words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut expect_target: Option<bool> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        word.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            '\\' => {
+                in_word = true;
+                if i + 1 < chars.len() {
+                    word.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                in_word = true;
+                word.push('$');
+                word.push('(');
+                i += 2;
+                let mut depth = 1usize;
+                while i < chars.len() && depth > 0 {
+                    match chars[i] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '`' => {
+                in_word = true;
+                word.push('`');
+                i += 1;
+                while i < chars.len() && chars[i] != '`' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    word.push('`');
+                    i += 1;
+                }
+            }
+            '>' | '<' => {
+                finish_word(
+                    &mut word,
+                    &mut in_word,
+                    &mut segment_words,
+                    &mut out,
+                    &mut expect_target,
+                );
+                expect_target = Some(c == '>');
+                i += 1;
+                while i < chars.len() && matches!(chars[i], '>' | '<' | '&' | '|') {
+                    i += 1;
+                }
+            }
+            ';' | '&' | '|' | '\n' => {
+                finish_word(
+                    &mut word,
+                    &mut in_word,
+                    &mut segment_words,
+                    &mut out,
+                    &mut expect_target,
+                );
+                finish_segment(&mut segment_words, &mut out, &mut expect_target);
+                i += 1;
+            }
+            c if c == ' ' || c == '\t' || c == '\r' => {
+                finish_word(
+                    &mut word,
+                    &mut in_word,
+                    &mut segment_words,
+                    &mut out,
+                    &mut expect_target,
+                );
+                i += 1;
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+                i += 1;
+            }
+        }
+    }
+    finish_word(
+        &mut word,
+        &mut in_word,
+        &mut segment_words,
+        &mut out,
+        &mut expect_target,
+    );
+    finish_segment(&mut segment_words, &mut out, &mut expect_target);
+    out
+}
+
+/// A write command with an unresolved shell expansion in a write target (an output redirection
+/// target, or an argument of a file-writing command) could spell `.obsidian`/`.git`; fail closed
+/// so it never becomes an approvable card. Expansions in plain arguments (`printf '2 * 3' > a`)
+/// are text the writing program never turns into a path.
+fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
+    let Some(segments) = scan_gate(command) else {
+        return unreadable_write_candidates(command)
+            .iter()
+            .any(|word| word_may_spell_vault_config(word));
+    };
+    let (segments, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
+    for (seg, view) in segments.iter().zip(&inspected) {
+        for (redirect, target) in seg.redirects.iter().zip(&view.redirects) {
+            let op = command.get(redirect.start..redirect.end).unwrap_or("");
+            if redirect.heredoc.is_none()
+                && op.contains('>')
+                && redirect.live
+                && word_may_spell_vault_config(target)
+            {
+                return true;
+            }
+        }
+        if is_writer_own_run(seg, command, cx) {
+            continue;
+        }
+        if segment_is_read_only_program(seg, ctx) {
+            continue;
+        }
+        let p = program_index(seg);
+        for (i, word) in view.words.iter().enumerate().skip(p + 1) {
+            if seg.word_live.get(i).copied().unwrap_or(false)
+                && !seg.words[i].starts_with('-')
+                && word_may_spell_vault_config(word)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`, or a
-/// write carrying an expansion that could expand to it.
-fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
+/// write whose target carries an expansion that could expand to it.
+fn changes_vault_config(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
     !shell_readonly::is_read_only_with_home(command, Some(&ctx.root), ctx.home.as_deref())
-        && (names_vault_config(command) || has_unresolved_expansion(command))
+        && (names_vault_config(command) || has_unresolved_expansion(command, ctx, cx))
 }
 
 const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
@@ -470,7 +842,7 @@ pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
             // a rewrite yielding a vault-config write is denied too; other rewrites stay shown
             // on the card, and every shell call asks
             Decision::Rewrite { command, note, .. } => {
-                if changes_vault_config(&command, ctx) {
+                if changes_vault_config(&command, ctx, &cx) {
                     Decision::deny(VAULT_CONFIG_DENY, None)
                 } else {
                     Decision::Rewrite {
@@ -480,7 +852,7 @@ pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
                     }
                 }
             }
-            _ if changes_vault_config(command, ctx) => Decision::deny(VAULT_CONFIG_DENY, None),
+            _ if changes_vault_config(command, ctx, &cx) => Decision::deny(VAULT_CONFIG_DENY, None),
             _ => Decision::Ask,
         },
     };
@@ -3895,6 +4267,57 @@ mod tests {
         // a rewrite whose resulting line writes vault config is denied, not offered as a card
         let prompt = "python3 -c 'print(1)' > .ob\"\"sidian/app.json";
         assert!(matches!(gate.decide(prompt), Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn gateway_expansion_guard_checks_write_targets_only() {
+        let v = vectors();
+        let case = |input: &str| Case {
+            name: String::new(),
+            input: input.into(),
+            cwd: None,
+            network_on: None,
+            python: None,
+            policy: Some(CasePolicy::Gateway {
+                command_approvals: true,
+            }),
+            expect: None,
+        };
+        for line in [
+            "python3 .agents/skills/x/scripts/run.py go",
+            "python3 -c 'print([1,2])'",
+        ] {
+            let decision = run(&v, &case(line));
+            assert!(
+                matches!(decision, Decision::Rewrite { .. }),
+                "{line} must stay a rewrite card, got {decision:?}"
+            );
+        }
+        for line in [
+            "printf '2 * 3\\n' > notes/a.md",
+            "printf '%s\\n' \"price?\" > notes/a.md",
+            "echo \"see [docs](x)\" > notes/a.md",
+            "rm notes/temp[1].txt",
+            "git commit -m \"fix [1]\"",
+            "echo $(date) > notes/a.md",
+        ] {
+            assert_eq!(
+                run(&v, &case(line)),
+                Decision::Ask,
+                "{line} must ask under gateway approvals"
+            );
+        }
+        for line in [
+            "printf x > .obsidi?n/app.json",
+            "printf x > .{obsidian}/app.json",
+            "printf x > $(printf .obsidian)/app.json",
+            "rm .obsidi?n/app.json",
+        ] {
+            assert!(
+                matches!(run(&v, &case(line)), Decision::Deny { .. }),
+                "{line} must stay denied"
+            );
+        }
     }
 
     #[test]
