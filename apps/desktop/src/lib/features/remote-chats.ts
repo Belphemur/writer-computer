@@ -79,6 +79,8 @@ export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
   }): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
   /** A configured owner that can take a locally-owned chat (Move to server), if any. */
   moveTarget?(): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
+  /** Cheap check whether any owner is configured (no host probe or connection). */
+  hasHost?(): Promise<boolean> | boolean;
 }
 
 export type OwnedAgentRemoteChat = AgentRemoteChatContribution & { owner: string };

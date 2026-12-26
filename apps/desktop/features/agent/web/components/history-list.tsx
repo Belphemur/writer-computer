@@ -375,11 +375,22 @@ export function HistoryList({
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [moving, setMoving] = useState<string | null>(null);
+  const [canMove, setCanMove] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [regen, setRegen] = useState<Record<string, RegenState>>({});
   // the double-click guard: one title call per chat at a time, whatever the clicks do
   const regenerating = useRef(new Set<string>());
+
+  useEffect(() => {
+    let live = true;
+    void canMoveToServer().then((ok) => {
+      if (live) setCanMove(ok);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const reload = useCallback(async () => {
     try {
@@ -633,7 +644,7 @@ export function HistoryList({
                   onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
                   moving={moving === c.chatId}
-                  canMoveToServer={canMoveToServer()}
+                  canMoveToServer={canMove}
                   onMoveToServer={() => void moveToServer(c)}
                   onStartRename={() => setRenaming(c.chatId)}
                   onCancelRename={() => setRenaming(null)}

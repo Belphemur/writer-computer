@@ -105,8 +105,18 @@ export async function resolveMoveTarget(): Promise<EventTarget | null> {
   return null;
 }
 
-export function canMoveToServer(): boolean {
-  return agentRemoteChatContributions.list().some((c) => typeof c.moveTarget === "function");
+/** Whether a configured host can take a local chat (Move to server), resolving only the cheap
+ *  contribution predicate; a throwing contributor is contained. */
+export async function canMoveToServer(): Promise<boolean> {
+  for (const contribution of agentRemoteChatContributions.list()) {
+    if (typeof contribution.moveTarget !== "function") continue;
+    try {
+      if (contribution.hasHost ? await contribution.hasHost() : true) return true;
+    } catch {
+      // contained, like resolveMoveTarget
+    }
+  }
+  return false;
 }
 
 function setChat(chatId: string, patch: (chat: Chat) => Chat) {

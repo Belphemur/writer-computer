@@ -154,4 +154,8 @@ export const serverRemoteChats: AgentRemoteChatContribution = {
     }
     return fallback;
   },
+  async hasHost() {
+    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
+    return hosts.length > 0;
+  },
 };

@@ -21,6 +21,8 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../web/ipc", () => ipc);
 
 import type { RemoteFollowSnapshot } from "@/lib/features/remote-chats";
+import { agentRemoteChatContributions } from "@/lib/features/remote-chats";
+import { canMoveToServer } from "@features/agent/web/stores/remote-chat";
 import { serverRemoteChats } from "../web/remote-chats";
 
 const HOST = {
@@ -235,5 +237,23 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
     const move = await serverRemoteChats.moveTarget?.();
     expect(move?.ownerDeviceId).toBe(OWNER);
+  });
+
+  it("with no configured host there is no move target and no Move to server menu", async () => {
+    const remove = agentRemoteChatContributions.add("server.remote-chats.test", {
+      ...serverRemoteChats,
+      owner: "builtin:server",
+    });
+    try {
+      ipc.hostsList.mockResolvedValue([]);
+      expect(await serverRemoteChats.hasHost!()).toBe(false);
+      expect(await serverRemoteChats.moveTarget!()).toBeNull();
+      expect(await canMoveToServer()).toBe(false);
+      ipc.hostsList.mockResolvedValue([HOST]);
+      expect(await serverRemoteChats.hasHost!()).toBe(true);
+      expect(await canMoveToServer()).toBe(true);
+    } finally {
+      remove();
+    }
   });
 });
