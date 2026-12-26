@@ -26,7 +26,14 @@ import type {
 import { createFeatureHost, defineFeature } from "@/lib/features/registry";
 import { createChat } from "@features/agent/web/lib/reduce";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { useAgentStore } from "@features/agent/web/stores/agent-store";
+import {
+  configureChatPersistenceForTests,
+  flushAgentChats,
+  useAgentStore,
+} from "@features/agent/web/stores/agent-store";
+import { noteStateFromDoc } from "@features/agent/web/lib/chat-persist";
+import { parseChatNote } from "@features/agent/web/lib/chat-note";
+import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import {
   attachRemoteChat,
   cancelPendingRemote,
@@ -271,6 +278,26 @@ describe("agent remote chats: resolution and follow", () => {
     expect((made.target.read as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before + 1);
   });
 
+  it("a resync snapshot with afterSeq 0 folds the next event seq 1 without another read", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ resync: true, afterSeq: 0 }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const reads = (made.target.read as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(reads).toBe(1);
+    act(() => made.emitEvent(1, delta("live after resync")));
+    expect(JSON.stringify(useAgentStore.getState().chats[RID]!.turns)).toContain(
+      "live after resync",
+    );
+    expect((made.target.read as ReturnType<typeof vi.fn>).mock.calls.length).toBe(reads);
+  });
+
   it("ownership chip states and follow action rendering", async () => {
     const base = seedChat();
     act(() =>
@@ -354,10 +381,26 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(cancelled.remoteInfo?.ownerDeviceId).toBe(OWNER);
   });
 
-  it("take over success makes the chat editable and drops the remote chip", async () => {
-    const made = makeTarget({ takeOver: vi.fn(async () => ({ markdown: NOTE, epoch: 3 })) });
+  it("take over success makes the chat editable, adopts the owner keys into the note and saves without the host session id", async () => {
+    const DESKTOP = "desktop-device-id";
+    const STALE = NOTE.replace(
+      "writer-chat-backend: claude",
+      "writer-chat-backend: claude\nwriter-chat-session-id: host-session-id",
+    );
+    const TAKEN = NOTE.replace(`writer-chat-owner: ${OWNER}`, `writer-chat-owner: ${DESKTOP}`)
+      .replace("writer-chat-owner-epoch: 2", "writer-chat-owner-epoch: 3")
+      .replace(
+        "writer-chat-backend: claude",
+        "writer-chat-backend: claude\nwriter-chat-model: adopted-model",
+      );
+    const made = makeTarget({ takeOver: vi.fn(async () => ({ markdown: TAKEN, epoch: 3 })) });
     register({ remoteChat: () => made.target });
     seedChat();
+    // the pane loaded this chat while the host owned it: stale owner/epoch and the host session id
+    useAgentStore.setState({
+      notes: { [RID]: noteStateFromDoc(parseChatNote(STALE)) },
+      chatModels: { [RID]: { model: "old-model", effort: null } },
+    });
     await attachRemoteChat(RID, OWNER);
     await act(async () => {
       await takeOverRemoteChat(RID);
@@ -366,7 +409,48 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(chat.ownershipRefused).toBe(false);
     expect(chat.remoteInfo).toBeUndefined();
     expect(chat.remotePending).toBeUndefined();
+    expect(chat.session).toBeNull();
     expect(chat.turns.length).toBeGreaterThan(0);
+    const note = useAgentStore.getState().notes[RID]!;
+    expect(note.meta.owner).toBe(DESKTOP);
+    expect(note.meta.ownerEpoch).toBe(3);
+    expect(note.meta.sessionId ?? null).toBeNull();
+    expect(useAgentStore.getState().chatModels[RID]?.model).toBe("adopted-model");
+    // the next save carries the adopted owner/epoch and succeeds
+    const saves: { owner?: string | null; epoch?: number | null; markdown: string }[] = [];
+    const history = {
+      save: vi.fn(async (a: { markdown: string; owner?: string | null; epoch?: number | null }) => {
+        saves.push(a);
+        return {
+          chatId: RID,
+          path: "chats/remote.md",
+          title: "Remote chat",
+          projectPath: null,
+          sessionId: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+          turnCount: 1,
+          archived: false,
+          pinned: false,
+          titleSource: "none",
+          owner: a.owner ?? null,
+          ownerEpoch: a.epoch ?? null,
+        };
+      }),
+      load: vi.fn(async () => ({ summary: {}, markdown: TAKEN, readOnly: false })),
+    } as unknown as ChatHistoryClient;
+    configureChatPersistenceForTests({ history, delayMs: 1, reload: async () => false });
+    await act(async () => {
+      await useAgentStore.getState().setChatModel(null, null);
+      await flushAgentChats();
+    });
+    expect(saves.length).toBeGreaterThanOrEqual(1);
+    expect(saves[0]!.owner).toBe(DESKTOP);
+    expect(saves[0]!.epoch).toBe(3);
+    expect(saves[0]!.markdown).not.toContain("writer-chat-session-id");
+    const saved = useAgentStore.getState().chats[RID]!;
+    expect(saved.ownershipRefused).toBe(false);
+    expect(saved.saveError).toBeNull();
   });
 
   it("move to server hands the chat to the configured host and switches to following", async () => {

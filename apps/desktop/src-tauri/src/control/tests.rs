@@ -3651,19 +3651,21 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
         assert_eq!(json["events"].as_array().unwrap().len(), 0);
         assert_eq!(json["resync"], false);
 
-        // a follower ahead of an empty history asks for a resync
+        // a follower ahead of an empty history asks for a resync, answered with the host head (0)
         let ahead = call_cmd(
             &setup,
             "follow.subscribe",
             "desk-1",
             wire(&super::protocol::FollowSubscribeArgs {
                 chat_id: chat_id.clone(),
-                after_seq: Some(1),
+                after_seq: Some(50),
             }),
         )
         .await
         .unwrap();
-        assert_eq!(to_json(ahead)["resync"], true);
+        let ahead = to_json(ahead);
+        assert_eq!(ahead["resync"], true);
+        assert_eq!(ahead["afterSeq"], 0);
 
         // a non-host-owned chat is refused with bad_request: create a second note in the same
         // vault with another chat id by replacing the fixture id

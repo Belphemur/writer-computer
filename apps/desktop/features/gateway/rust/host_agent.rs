@@ -437,7 +437,7 @@ impl AgentPort for HostAgent {
                 },
             );
         }
-        if sessions.by_chat(chat_id).is_none() {
+        if sessions.by_chat(chat_id).is_none_or(|s| s.is_terminal()) {
             self.start_chat(&sessions, &open)?;
         }
         let handoff = sessions

@@ -802,6 +802,43 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         "an open chat's session survives another chat's archive"
     );
 
+    // archive -> /open -> a plain message is driven again: the closed (terminal) session must
+    // not suppress the fresh start
+    engine.handle_transport_event(
+        FakeHarness::bound_message("!ctrl", ALICE, &format!("/open {chat_id}")),
+        12,
+    );
+    engine.pump_local(12);
+    let reopened_room = transport
+        .sent()
+        .into_iter()
+        .rev()
+        .find_map(|(_, b)| b.strip_prefix("https://matrix.to/#/").map(str::to_string))
+        .expect("reopened room link");
+    engine.handle_transport_event(
+        FakeHarness::bound_message(&reopened_room, ALICE, "reopened"),
+        13,
+    );
+    engine.pump_local(13);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let note = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if note.contains("FAKE-CLAUDE-REPLY: reopened") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reopened chat never answered after its session closed: {note}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        host_agent.has_session(&chat_id),
+        "reopened chat has a live session again"
+    );
+
     let note2 = chat_store::find(&root, &chat2).unwrap().unwrap();
     std::fs::remove_file(&note2).unwrap();
     engine.reconcile_chats(11);

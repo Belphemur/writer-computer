@@ -928,6 +928,16 @@ impl Feature for Gateway {
         let agent = rt.inner.lock().host_agent.clone()?;
         agent.ensured_sessions()
     }
+
+    fn close_host_chat(&self, host: &dyn Host, chat_id: &str) {
+        let Some(rt) = runtime(host) else {
+            return;
+        };
+        let Some(agent) = rt.inner.lock().host_agent.clone() else {
+            return;
+        };
+        AgentPort::close_chat(agent.as_ref(), chat_id);
+    }
 }
 
 #[cfg(test)]

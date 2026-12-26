@@ -12,10 +12,12 @@ import {
 import {
   CHAT_OWNERSHIP_REFUSED,
   CHAT_OWNERSHIP_REFUSED_NOTICE,
+  savedModelChoice,
   useAgentStore,
 } from "./agent-store";
 import { reduceEvent } from "../lib/reduce";
 import { parseChatNote } from "../lib/chat-note";
+import { noteStateFromDoc } from "../lib/chat-persist";
 import { chatFromNote } from "../lib/chat-from-note";
 import type { AgentEvent, ChatSummary } from "../lib/events";
 import type { Chat, RemoteChatInfo } from "../lib/transcript";
@@ -153,7 +155,7 @@ function applySnapshot(chatId: string, target: EventTarget, snapshot: FollowSnap
     remoteError: null,
   }));
   if (snapshot.resync) {
-    void resyncFromNote(chatId, target);
+    void resyncFromNote(chatId, target, snapshot.afterSeq);
     return;
   }
   applyEvents(
@@ -177,11 +179,14 @@ function applySingleEvent(
   applyEvents(chatId, [envelope.event]);
 }
 
-async function resyncFromNote(chatId: string, target: EventTarget) {
+async function resyncFromNote(chatId: string, target: EventTarget, afterSeq: number) {
+  const session = sessions.get(chatId);
   try {
     const { markdown } = await target.read(chatId);
+    if (sessions.get(chatId) !== session) return;
     replaceTranscript(chatId, markdown, target);
     setChat(chatId, (chat) => ({ ...chat, remoteFollowing: true, remoteError: null }));
+    startFollow(chatId, target, afterSeq);
   } catch (e) {
     setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
   }
@@ -190,13 +195,7 @@ async function resyncFromNote(chatId: string, target: EventTarget) {
 async function resyncOnGap(chatId: string, target: EventTarget) {
   const session = sessions.get(chatId);
   const afterSeq = session?.lastSeq ?? 0;
-  try {
-    const { markdown } = await target.read(chatId);
-    replaceTranscript(chatId, markdown, target);
-    startFollow(chatId, target, afterSeq);
-  } catch (e) {
-    setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
-  }
+  await resyncFromNote(chatId, target, afterSeq);
 }
 
 /** Subscribe `chatId` to `target`'s follow stream; replaces any existing subscription. */
@@ -224,7 +223,7 @@ export function startFollow(chatId: string, target: EventTarget, afterSeq?: numb
         remoteError: null,
       }));
       if (snapshot.resync) {
-        void resyncFromNote(chatId, target);
+        void resyncFromNote(chatId, target, snapshot.afterSeq);
       } else {
         applyEvents(
           chatId,
@@ -318,13 +317,21 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
       const base = chatFromNote(doc, { projectPath: existing.projectPath });
       const next: Chat = {
         ...base,
+        session: null,
+        resumeSessionId: null,
         ownershipRefused: false,
         state: "idle",
         saveError: null,
         localNotice: null,
         remoteError: null,
       };
-      return { chats: { ...s.chats, [chatId]: next } };
+      const choice = savedModelChoice(doc.meta, base.backendId);
+      const { [chatId]: _oldModel, ...chatModels } = s.chatModels;
+      return {
+        chats: { ...s.chats, [chatId]: next },
+        notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
+        chatModels: choice ? { ...chatModels, [chatId]: choice } : chatModels,
+      };
     });
     pendingTokens.delete(chatId);
   } catch (e) {

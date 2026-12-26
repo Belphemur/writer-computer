@@ -1210,7 +1210,7 @@ function settingsEffortFor(backendId: string): ChatModelChoice["effort"] {
 /** The chat's saved model choice from its note: absent (the settings' default), an explicit
  *  Agent default (`model: null`, never the `agent.model` setting an absent choice uses), or a
  *  saved model id. */
-function savedModelChoice(
+export function savedModelChoice(
   meta: { model: string | null; modelDefault?: true },
   backendId: string,
 ): ChatModelChoice | null {

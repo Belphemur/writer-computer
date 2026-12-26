@@ -1427,7 +1427,7 @@ impl Rpc for FollowSubscribeCmd {
                         IpcError::new(ErrorCode::Internal, "the chat note could not be read")
                     })?;
                 let sessions = host.control_chat_sessions();
-                let (state, events, gap) = match &sessions {
+                let (state, events, gap, head) = match &sessions {
                     Some(sessions) => {
                         sessions.follow_snapshot(crate::serve::SERVE_LABEL, &chat_id, after)
                     }
@@ -1435,12 +1435,20 @@ impl Rpc for FollowSubscribeCmd {
                         crate::agent::events::AgentSessionState::Ended,
                         Vec::new(),
                         after > 0,
+                        0,
                     ),
                 };
                 let lagged = sessions
                     .as_ref()
                     .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
-                let after_seq = events.last().map(|e| e.seq).unwrap_or(after);
+                let resync = gap || lagged;
+                // a resync reports the host's head (0 on a fresh/absent log), never the
+                // client's stale `after`, so a follower restarts at the host's sequence
+                let after_seq = if resync {
+                    head
+                } else {
+                    events.last().map(|e| e.seq).unwrap_or(after)
+                };
                 Ok(FollowSnapshot {
                     chat_id,
                     owner_device_id: host_device,
@@ -1450,7 +1458,7 @@ impl Rpc for FollowSubscribeCmd {
                     session_id: meta.session_id,
                     after_seq,
                     events,
-                    resync: gap || lagged,
+                    resync,
                 })
             })
             .await

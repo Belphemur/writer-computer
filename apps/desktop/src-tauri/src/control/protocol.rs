@@ -296,7 +296,8 @@ pub struct FollowSnapshot {
     pub state: crate::agent::events::AgentSessionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Last `seq` carried in this snapshot (or the requested `after_seq` when no events).
+    /// Last `seq` carried in this snapshot (or the requested `after_seq` when no events); on a
+    /// `resync` snapshot, the host's head (0 when there is no session/fresh log).
     pub after_seq: u64,
     pub events: Vec<crate::agent::events::AgentEventEnvelope>,
     pub resync: bool,

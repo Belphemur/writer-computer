@@ -193,10 +193,6 @@ pub fn host_take_over(
     if meta.owner.as_deref() != Some(host_device) {
         return Err(TakeOverError::NotOwned);
     }
-    let label = crate::serve::SERVE_LABEL;
-    if let Some(s) = sessions {
-        let _ = s.cancel(label, chat_id);
-    }
     let summary =
         summarize_host_chat(host, sessions, root, chat_id).map_err(TakeOverError::SummaryFailed)?;
     let outcome = handoff_chat(
@@ -210,9 +206,10 @@ pub fn host_take_over(
         on_write,
     )
     .map_err(TakeOverError::Store)?;
-    // the host session for the chat is closed before the answer (spec 4.5)
-    if let Some(s) = sessions {
-        let _ = s.close(label, chat_id);
+    // the chat's host session and gateway state are closed before the answer (spec 4.5) through
+    // the feature's own AgentPort/close_chat seam
+    if let Some(host) = host {
+        crate::features::close_host_chat(host, chat_id);
     }
     Ok(outcome)
 }

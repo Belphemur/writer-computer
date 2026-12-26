@@ -5231,10 +5231,10 @@ impl Session {
     pub(crate) fn follow_snapshot(
         &self,
         after_seq: u64,
-    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool) {
+    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
         let state = self.inner.lock().state;
         let (events, gap) = self.log.snapshot_with_gap(after_seq);
-        (state, events, gap)
+        (state, events, gap, self.log.head())
     }
 
     /// Pushes `n` events of no meaning, to fill the ring past its cap.

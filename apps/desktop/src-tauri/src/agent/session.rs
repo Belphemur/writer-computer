@@ -188,6 +188,12 @@ impl EventLog {
         self.snapshot_with_gap(after_seq).0
     }
 
+    /// The highest seq the host has assigned (0 on a fresh log): what a resync snapshot reports
+    /// as `afterSeq` so a follower restarts from the host's head, never its stale `after`.
+    pub fn head(&self) -> u64 {
+        self.inner.lock().next_seq.saturating_sub(1)
+    }
+
     /// `(events after after_seq, resync)`: `resync` is true when the requested seq can no longer
     /// be continued from the ring (trimmed past `after_seq + 1`), or the client is ahead of the
     /// host's sequence. The ring holds the last [`RING_CAP`] events; the caller with no events
@@ -1104,17 +1110,18 @@ impl AgentSessions {
         Arc::clone(&self.shared.follow)
     }
 
-    /// Snapshot for a live follower: `(state, events after seq, resync)`. The ring trimmed or a
-    /// client ahead of the host asks for a note read, never a silent gap.
+    /// Snapshot for a live follower: `(state, events after seq, resync, host head)`. The ring
+    /// trimmed or a client ahead of the host asks for a note read, never a silent gap; the head
+    /// (0 when no session exists) is what a resync reports as `afterSeq`.
     pub fn follow_snapshot(
         &self,
         label: &str,
         chat_id: &str,
         after_seq: u64,
-    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool) {
+    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
         match self.get(label, chat_id) {
             Ok(s) => s.follow_snapshot(after_seq),
-            Err(_) => (AgentSessionState::Ended, Vec::new(), after_seq > 0),
+            Err(_) => (AgentSessionState::Ended, Vec::new(), after_seq > 0, 0),
         }
     }
 

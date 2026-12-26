@@ -462,6 +462,11 @@ pub trait Feature: Send + Sync {
         None
     }
 
+    /// Close a host-owned chat's agent session and drop its feature-side state (the gateway's
+    /// host agent: clears its opens/sinks/writer slots and closes the session). The neutral seam
+    /// the handoff uses instead of naming the feature's session store.
+    fn close_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
+
     /// Secret names an agent chat of this feature asked for and the host has not answered yet
     /// (names only, never values): the gateway's pending `SecretRequest`s for the control channel.
     fn pending_secret_names(&self, _host: &dyn Host) -> Vec<String> {
@@ -1743,6 +1748,23 @@ pub fn control_chat_sessions(
         }
     }
     None
+}
+
+/// Close a host-owned chat through whichever live host feature owns its agent session (the
+/// gateway's host agent): its `AgentPort::close_chat` cancels and closes the session and drops
+/// the feature's opens/sinks/writer state. No feature names are read here.
+pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
+    let Some(features) = host.features() else {
+        return;
+    };
+    for f in registry() {
+        let Some(id) = f.manifest().ok().map(|m| m.id) else {
+            continue;
+        };
+        if lifecycle::is_started(&features, &id) {
+            f.close_host_chat(host, chat_id);
+        }
+    }
 }
 
 /// The chat session store for a host chat lookup: the agent feature's own, else the first live
