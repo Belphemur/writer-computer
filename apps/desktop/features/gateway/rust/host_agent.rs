@@ -6,7 +6,7 @@
 
 use super::core::agent::{notification_from_event, AgentOpen, AgentPort, AgentSink};
 use crate::agent::backend::AgentModel;
-use crate::agent::chat_fold::{self, BuildChat, SentMessage, SessionFacts};
+use crate::agent::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::events::{
@@ -74,6 +74,14 @@ impl SourceIndex for HostVaultIndex {
     }
 }
 
+/// One message written mid-turn (`queue_line`) and waiting for its `MessageReceived` receipt:
+/// the note writer resolves the receipt through this accepted-send table (spec §3.5)
+/// instead of recording the user line before the turn ends (which would clear `pending`).
+struct AcceptedSend {
+    chat_id: String,
+    line: SentLine,
+}
+
 /// The gateway's real agent port for the headless host. `sessions` is built lazily on the first
 /// chat operation, so an idle/unconfigured gateway starts no agent threads or processes.
 pub struct HostAgent {
@@ -83,6 +91,9 @@ pub struct HostAgent {
     sessions: Mutex<Option<Arc<AgentSessions>>>,
     opens: Mutex<HashMap<String, AgentOpen>>,
     sinks: Mutex<HashMap<String, AgentSink>>,
+    /// Queued mid-turn sends (`message_id -> SentLine`), resolved when `MessageReceived`
+    /// arrives and dropped on delivery failure or chat close.
+    accepted: Arc<Mutex<HashMap<String, AcceptedSend>>>,
     /// The vault's chat-note writer (one per vault, one slot per chat), built lazily on the
     /// first chat operation (or installed directly by tests). `None` until then.
     writer: Mutex<Option<Arc<ChatNoteWriter>>>,
@@ -117,6 +128,7 @@ impl HostAgent {
             sessions: Mutex::new(None),
             opens: Mutex::new(HashMap::new()),
             sinks: Mutex::new(HashMap::new()),
+            accepted: Arc::new(Mutex::new(HashMap::new())),
             writer: Mutex::new(None),
             writer_factory: Mutex::new(None),
         }
@@ -263,6 +275,7 @@ impl HostAgent {
         }
         self.opens.lock().clear();
         self.sinks.lock().clear();
+        self.accepted.lock().clear();
         *self.writer_factory.lock() = None;
         if let Some(writer) = self.writer.lock().take() {
             writer.shutdown();
@@ -299,11 +312,28 @@ impl HostAgent {
         let chat_for_sink = open.chat_id.clone();
         let mapped = Arc::clone(&sink);
         let writer_for_sink = self.writer();
+        let accepted_for_sink = Arc::clone(&self.accepted);
         let event_sink: crate::agent::session::Sink = Arc::new(move |env| {
             // the chat note's fold sees every event (session id, messages, turns) before the
             // gateway's notification mapping
             if let Some(writer) = &writer_for_sink {
-                writer.event(&chat_for_sink, &env.event, chat_store::now_ms(), None);
+                let lookup = |message_id: &str| {
+                    accepted_for_sink
+                        .lock()
+                        .get(message_id)
+                        .map(|send| send.line.clone())
+                };
+                writer.event(
+                    &chat_for_sink,
+                    &env.event,
+                    chat_store::now_ms(),
+                    Some(&lookup),
+                );
+            }
+            if let crate::agent::events::AgentEvent::MessageReceived { message_id }
+            | crate::agent::events::AgentEvent::SteerUndelivered { message_id } = &env.event
+            {
+                accepted_for_sink.lock().remove(message_id);
             }
             let is_shell = |tool: &str| {
                 sessions_for_sink
@@ -488,6 +518,38 @@ impl AgentPort for HostAgent {
             .ok_or_else(|| "chat is not open".to_string())?;
         self.ensure_writer_slot(&open);
         let message_id = uuid::Uuid::new_v4().to_string();
+        // A message written while a turn runs goes through the queue path (as the pane does): the
+        // note must not record it yet (`record_send` clears the in-flight assistant events); the
+        // CLI's `message-received` receipt places it in order through the accepted-send table.
+        let busy = sessions
+            .by_chat(chat_id)
+            .is_some_and(|s| !s.is_terminal() && s.is_working());
+        if busy {
+            self.accepted.lock().insert(
+                message_id.clone(),
+                AcceptedSend {
+                    chat_id: chat_id.to_string(),
+                    line: SentLine {
+                        text: text.to_string(),
+                        context: Vec::new(),
+                    },
+                },
+            );
+            let handoff =
+                match sessions.queue_line(&open.label, chat_id, &message_id, text.to_string(), &[])
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.accepted.lock().remove(&message_id);
+                        return Err(e.0);
+                    }
+                };
+            if handoff.dropped.iter().any(|d| d == &message_id) {
+                self.accepted.lock().remove(&message_id);
+                return Err("the agent did not accept the message".into());
+            }
+            return Ok(());
+        }
         // record the accepted send in the chat note first (marked unsent), then clear the mark
         // when the backend takes it
         let writer = self.writer();
@@ -529,6 +591,9 @@ impl AgentPort for HostAgent {
         if let Some(writer) = self.existing_writer() {
             let _ = writer.close(chat_id);
         }
+        self.accepted
+            .lock()
+            .retain(|_, send| send.chat_id != chat_id);
         self.opens.lock().remove(chat_id);
         self.sinks.lock().remove(chat_id);
     }

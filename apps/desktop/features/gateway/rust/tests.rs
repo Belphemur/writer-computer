@@ -463,7 +463,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         Arc::new(crate::agent::chat_store::now_ms),
         Some(device_id.clone()),
     ));
-    host_agent.set_note_writer(writer);
+    host_agent.set_note_writer(Arc::clone(&writer));
     let transport = Arc::new(FakeTransport::new());
     let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
         Arc::new(Mutex::new(VecDeque::new()));
@@ -570,6 +570,58 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     assert_eq!(meta.backend.as_deref(), Some("claude"));
     assert!(text.contains("hello"));
     assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
+    // a message sent while the first turn runs must not call record_send (which clears the
+    // in-flight assistant events): it is queued and placed on its `message-received` receipt
+    // (the accepted-send table resolves the receipt), keeping the transcript in order
+    host_agent.send(&chat_id, "alpha-one [fake:slow]").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if writer
+            .note(&chat_id)
+            .is_some_and(|note| !note.pending.is_empty())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the slow turn never streamed events into the note writer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host_agent.send(&chat_id, "bravo-two").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        text = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if text.contains("\nbravo-two\n")
+            && text.contains("FAKE-CLAUDE-REPLY: bravo-two")
+            && text.matches("## assistant").count() >= 3
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the queued mid-turn message never reached the note: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let pos = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in the note: {text}"))
+    };
+    let p_alpha_user = pos("\nalpha-one [fake:slow]\n");
+    let p_bravo_user = pos("\nbravo-two\n");
+    let p_bravo_reply = pos("\nFAKE-CLAUDE-REPLY: bravo-two\n");
+    let between = &text[p_alpha_user..p_bravo_user];
+    assert!(
+        between.contains("## assistant") && between.contains("FAKE-CLAUDE-REPLY:"),
+        "the first reply must stay in the note before the queued user line: {text}"
+    );
+    assert!(
+        p_alpha_user < p_bravo_user && p_bravo_user < p_bravo_reply,
+        "the mid-turn message must keep user1, assistant1, user2, assistant2 in order: {text}"
+    );
     // /model sets the chat's model (persisted to the note after the debounce) but keeps the
     // host's configured effort (high)
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model m2"), 6);
