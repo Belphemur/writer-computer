@@ -519,17 +519,6 @@ async fn authenticate(
                 refuse(stream, ControlError::unauthorized(), write_timeout).await;
                 return None;
             }
-            let Ok(permit) = Arc::clone(session_permits).try_acquire_owned() else {
-                log::debug!(target: "control", "connection refused: the connection limit is reached");
-                let _ = send_error(
-                    stream,
-                    0,
-                    ControlError::unavailable("too many connections"),
-                    write_timeout,
-                )
-                .await;
-                return None;
-            };
             let code = code.to_string();
             let data_dir = data_dir.clone();
             let device_id = hello.device_id.clone();
@@ -619,6 +608,19 @@ async fn authenticate(
                     return None;
                 }
             }
+            // a session permit is taken only after the credential is verified (the pairing
+            // code claimed and the device stored), before the session's PairIssued frame
+            let Ok(permit) = Arc::clone(session_permits).try_acquire_owned() else {
+                log::debug!(target: "control", "connection refused: the connection limit is reached");
+                let _ = send_error(
+                    stream,
+                    0,
+                    ControlError::unavailable("too many connections"),
+                    write_timeout,
+                )
+                .await;
+                return None;
+            };
             let issued = ControlFrame::PairIssued(PairIssued {
                 token,
                 device_id: public.device_id.clone(),

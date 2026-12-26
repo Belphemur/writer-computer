@@ -4266,6 +4266,42 @@
       }
     },
     {
+      "name": "gateway: a perl hex-escaped .obsidian path is denied",
+      "input": "perl -e 'open(\"\\x2eobsidian/app.json\",\"w\")'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a perl dotted string-concatenated .obsidian path is denied",
+      "input": "perl -e 'open(\".ob\".\"sidian/app.json\",\"w\")'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: an awk hex-escaped .obsidian write target is denied",
+      "input": "awk 'BEGIN{print \"x\" > \"\\x2eobsidian/app.json\"}'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
       "name": "gateway: the rewritten run_python carrying a quoted .git path is denied",
       "input": "writer run_python online=true code='open('\\''.git/hooks/x'\\'','\\''w'\\'')'",
       "policy": {

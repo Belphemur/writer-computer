@@ -4019,3 +4019,80 @@ fn move_chat_to_host_offline_returns_without_waiting_the_call_timeout() {
         registry.stop_all();
     }
 }
+
+#[test]
+fn handoff_accepts_a_chat_owned_by_a_replaced_device_id() {
+    use crate::agent::chat_store;
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(vault.join("Projects/Demo")).unwrap();
+    let vault = vault.canonicalize().unwrap();
+    let appdata = dir.path().join("appdata");
+    std::fs::create_dir_all(&appdata).unwrap();
+    let old_id = "11111111-1111-4111-8111-111111111111";
+    let other_host = format!(
+        "other-host-{}",
+        crate::device::hostname().unwrap_or_default()
+    );
+    std::fs::write(
+        appdata.join(crate::device::ID_FILE),
+        format!("{old_id}\n{other_host}\n"),
+    )
+    .unwrap();
+    let mut context = test_context();
+    context.config_mut().app.app_directories_override = Some(
+        tauri::utils::config::AppDirectoriesOverride::Root(appdata.clone()),
+    );
+    let settings = crate::features::tests::settings_with(&appdata, &[]);
+    let mut app = mock_builder()
+        .setup(move |app| {
+            app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
+            app.manage(crate::state::AppState::new());
+            install_features(app.handle(), vec![&Server], &settings);
+            Ok(())
+        })
+        .build(context)
+        .unwrap();
+    #[allow(deprecated)]
+    app.run_iteration(|_, _| {});
+    with_main_window(&app);
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(vault.clone());
+    }
+    let current = crate::device::desktop_id(&appdata).unwrap();
+    assert_ne!(current, old_id);
+    assert_eq!(
+        crate::device::existing_identity(&appdata).unwrap().previous,
+        vec![old_id.to_string()]
+    );
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "22222222-2222-4222-8222-222222222222";
+    let fixed = note.replace(
+        &chat_store::meta_from_text(&note).unwrap().unwrap().chat_id,
+        chat_id,
+    );
+    chat_store::save(&vault, chat_id, &fixed, None).unwrap();
+    chat_store::claim_if_unowned(&vault, chat_id, old_id, 1_000, &chat_store::Quiet).unwrap();
+    assert_eq!(
+        call(&app, "server_can_move_chat", json!({"owner": old_id})).unwrap(),
+        true,
+        "the history list offers Move to server for a replaced-id chat"
+    );
+    let outcome =
+        connections::desktop_handoff_to_host_with(&app.handle().clone(), chat_id, "host-1", None)
+            .unwrap();
+    assert_eq!(outcome.epoch, 2);
+    let (summary, md) = chat_store::load(&vault, chat_id).unwrap();
+    assert_eq!(summary.owner.as_deref(), Some("host-1"));
+    assert_eq!(summary.owner_epoch, Some(2));
+    assert!(md.contains("<!-- writer:handoff "), "{md}");
+    assert!(md.contains(&format!("\"from\":\"{old_id}\"")), "{md}");
+}

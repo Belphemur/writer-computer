@@ -210,11 +210,21 @@ impl ChatNoteWriter {
         }
         let err = self.flush(chat_id);
         let mut g = self.shared.lock();
-        if g.slots
-            .get(chat_id)
-            .is_some_and(|s| s.state == SlotState::Closing)
-        {
-            g.slots.remove(chat_id);
+        let ownership_changed = matches!(&err, Some(ChatStoreError::OwnershipChanged { .. }));
+        if err.is_none() || ownership_changed {
+            if g.slots
+                .get(chat_id)
+                .is_some_and(|s| s.state == SlotState::Closing)
+            {
+                g.slots.remove(chat_id);
+            }
+        } else if let Some(slot) = g.slots.get_mut(chat_id) {
+            // a transient write failure keeps the dirty slot (with its backoff) so a later
+            // flush or shutdown retries the pending note content instead of losing it
+            if slot.state == SlotState::Closing {
+                slot.state = SlotState::Open;
+            }
+            slot.dirty = true;
         }
         if let Some(e) = &err {
             g.errors.insert(chat_id.to_string(), e.clone());

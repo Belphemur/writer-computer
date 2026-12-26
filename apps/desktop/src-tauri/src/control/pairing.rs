@@ -28,6 +28,13 @@ const RAW_BYTES: usize = 10;
 /// Process-wide lock around read-check-consume/issue of pairing.json.
 static PAIRING_LOCK: Mutex<()> = Mutex::new(());
 
+/// Test seam: hold the pairing lock to block a claim in flight while another connection
+/// checks that a wrong-code attempt never consumes a session permit.
+#[cfg(test)]
+pub(crate) fn lock_pairing_for_test() -> parking_lot::MutexGuard<'static, ()> {
+    PAIRING_LOCK.lock()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PairingDoc {

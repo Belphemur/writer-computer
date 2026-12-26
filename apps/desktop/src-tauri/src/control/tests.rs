@@ -5013,3 +5013,57 @@ fn a_lagged_followers_failed_resync_snapshot_still_sends_a_resync_subscribed() {
         setup.shutdown().await;
     });
 }
+
+#[test]
+fn a_wrong_pairing_code_does_not_take_a_session_permit_before_verification() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            max_connections: 1,
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let _issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let addr = setup.addr;
+        let pin = setup.identity.pin.clone();
+        let host_id = setup.identity.host_id.clone();
+        // hold the pairing lock so the wrong-code claim is in flight (blocked before verify)
+        let guard = pairing::lock_pairing_for_test();
+        let wrong = tokio::spawn(async move {
+            ControlClient::connect(
+                addr,
+                &pin,
+                &host_id,
+                Hello::with_pair_code("new-device", "New", "AAAAAAAA-AAAAAAAA"),
+                Duration::from_secs(3),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // with max_connections = 1 a paired desktop still connects: the wrong-code claim never
+        // held the only session permit
+        let paired = tokio::time::timeout(
+            Duration::from_secs(3),
+            ControlClient::connect(
+                setup.addr,
+                &setup.identity.pin,
+                &setup.identity.host_id,
+                Hello::with_token("desk-1", "Desk", &token),
+                Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("the paired connect does not time out")
+        .expect("a paired desktop connects while a wrong-code claim is blocked");
+        assert!(matches!(paired, Connected::Welcome { .. }));
+        drop(guard);
+        let wrong = tokio::time::timeout(Duration::from_secs(3), wrong)
+            .await
+            .expect("the wrong-code attempt finishes after the pairing lock is released")
+            .unwrap();
+        let error = wrong.unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::Unauthorized, "{error:?}");
+        setup.shutdown().await;
+    });
+}

@@ -407,18 +407,121 @@ pub fn names_vault_config_path(word: &str) -> bool {
         text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
             .any(|part| part == ".obsidian" || part == ".git")
     }
+    let decoded = decode_guard_escapes(word);
+    let word = decoded.as_str();
     if token_hit(word) {
         return true;
     }
-    // quote/escape/concatenation characters join a split spelling (`'.ob'+'sidian'`)
-    if word.contains(['\'', '"', '\\', '+', ',']) {
-        let joined: String = word
-            .chars()
-            .filter(|c| !matches!(c, '\'' | '"' | '\\' | '+' | ','))
-            .collect();
-        return token_hit(&joined);
+    // quote/escape/concatenation characters join a split spelling (`'.ob'+'sidian'`,
+    // `".ob"."sidian"`, `"\x2eobsidian"`)
+    if word.contains(['\'', '"', '\\', '+', ',', '.']) {
+        return token_hit(&joined_guard_view(word));
     }
     false
+}
+
+/// Decode the common program-level backslash escapes a quoted argument can hide a path behind:
+/// `\xHH`, `\uHHHH`/`\UHHHHHHHH`, `\NNN` octal and `\<char>` (the shell's own escapes).
+fn decode_guard_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(next) = chars.peek().copied() else {
+            out.push('\\');
+            break;
+        };
+        if next == 'x' {
+            chars.next();
+            let mut value = 0u32;
+            let mut digits = 0;
+            while digits < 2 {
+                match chars.peek().and_then(|&h| h.to_digit(16)) {
+                    Some(d) => {
+                        chars.next();
+                        value = value * 16 + d;
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            if digits == 0 {
+                out.push('x');
+            } else {
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            continue;
+        }
+        if next == 'u' || next == 'U' {
+            let max = if next == 'u' { 4 } else { 8 };
+            chars.next();
+            let mut value = 0u32;
+            let mut digits = 0;
+            while digits < max {
+                match chars.peek().and_then(|&h| h.to_digit(16)) {
+                    Some(d) => {
+                        chars.next();
+                        value = value * 16 + d;
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            if digits == 0 {
+                out.push(next);
+            } else {
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            continue;
+        }
+        if let Some(first) = next.to_digit(8) {
+            chars.next();
+            let mut value = first;
+            let mut digits = 1;
+            while digits < 3 {
+                match chars.peek().and_then(|&h| h.to_digit(8)) {
+                    Some(d) => {
+                        chars.next();
+                        value = value * 8 + d;
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            continue;
+        }
+        chars.next();
+        out.push(next);
+    }
+    out
+}
+
+/// The guard view of a concatenated spelling: quotes and program concatenation characters
+/// removed, and a `.` that sits between two quoted fragments (`".ob"."sidian"`) dropped so the
+/// fragments read as one path segment.
+fn joined_guard_view(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = String::with_capacity(word.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '\'' | '"' | '\\' | '+' | ',') {
+            continue;
+        }
+        if c == '.' {
+            let prev = chars[..i].iter().rev().find(|ch| !ch.is_whitespace());
+            let next = chars[i + 1..].iter().find(|ch| !ch.is_whitespace());
+            if prev.is_some_and(|&ch| ch == '\'' || ch == '"')
+                && next.is_some_and(|&ch| ch == '\'' || ch == '"')
+            {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by

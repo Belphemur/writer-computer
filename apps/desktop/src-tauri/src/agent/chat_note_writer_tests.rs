@@ -945,3 +945,35 @@ fn shutdown_flushes_a_transiently_failed_write_before_stopping() {
     let (_, md) = chat_store::load(&root, ID).unwrap();
     assert!(md.contains("Saved on stop."), "{md}");
 }
+
+#[test]
+fn close_keeps_a_dirty_slot_when_the_final_flush_fails_and_writes_later() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    let folder = root.join("Projects/Demo/.chats");
+    std::fs::write(&folder, "blocked").unwrap();
+    assert!(writer.send(ID, &msg("m-u1", "Survives a failed close.")));
+    let err = writer.close(ID);
+    assert!(err.is_some(), "the blocked final flush reports its error");
+    assert!(
+        writer.note(ID).is_some(),
+        "a transient write failure keeps the dirty slot instead of losing the note"
+    );
+    // the kept slot is Open again and accepts the next accepted message
+    assert!(writer.send(ID, &msg("m-u2", "Second message.")));
+    std::fs::remove_file(&folder).unwrap();
+    let flushed = writer.flush(ID);
+    assert!(flushed.is_none(), "{flushed:?}");
+    writer.shutdown();
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Survives a failed close."), "{md}");
+    assert!(md.contains("Second message."), "{md}");
+}

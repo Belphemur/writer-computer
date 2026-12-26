@@ -157,15 +157,13 @@ pub(crate) fn desktop_handoff_to_host_with<R: Runtime>(
         }
     }
     let (label, root) = found.ok_or_else(|| "the chat is not open in this window".to_string())?;
-    let (summary, markdown) = chat_store::load(&root, chat_id)
+    let (_, markdown) = chat_store::load(&root, chat_id)
         .map_err(|_| "the chat note could not be read".to_string())?;
     let meta = chat_store::meta_from_text(&markdown)
         .ok()
         .flatten()
         .ok_or_else(|| "the chat note could not be read".to_string())?;
-    if chat_store::owner_allows(&meta, Some(&device_id)).is_err()
-        || summary.owner.as_deref() != Some(device_id.as_str())
-    {
+    if chat_store::owner_allows(&meta, Some(&device_id)).is_err() {
         return Err("the chat is not owned by this device".to_string());
     }
     // the per-chat handoff gate (spec §3.3 step 2) spans quiesce → summarize → handoff; released
