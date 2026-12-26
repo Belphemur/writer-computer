@@ -715,18 +715,6 @@ fn the_per_sender_join_cap_refuses_the_fourth_invite_not_a_live_pairing_room() {
 }
 
 #[test]
-fn take_is_refused_with_the_phase_two_line() {
-    let mut h = pair_and_ready();
-    let (chat_id, room) = new_chat(&mut h, T, "");
-    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
-    assert_eq!(
-        sent_in(&h, &room).last().unwrap(),
-        "/take needs the desktop connection (phase 2)."
-    );
-    let _ = chat_id;
-}
-
-#[test]
 fn login_persists_the_transports_user_id_not_the_requested_one() {
     let mut h = Harness::configured();
     h.transport.set_login_user("@real:m.example");

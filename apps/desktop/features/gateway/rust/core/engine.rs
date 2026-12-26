@@ -3627,11 +3627,12 @@ impl Engine {
                     let exact = turns
                         .iter()
                         .position(|turn| turn.turn_id.as_deref() == Some(turn_id.as_str()));
+                    // legacy notifications without a turn id: the newest pending turn still
+                    // waiting for its changes takes it (real turns always carry the id)
                     let idx = exact.or_else(|| {
-                        (turns.len() == 1
-                            && turns[0].turn_id.is_none()
-                            && turns[0].changes.is_none())
-                        .then_some(0)
+                        turns
+                            .iter()
+                            .rposition(|turn| turn.turn_id.is_none() && turn.changes.is_none())
                     });
                     idx.map(|i| &mut turns[i])
                 });
