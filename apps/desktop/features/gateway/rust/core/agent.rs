@@ -203,18 +203,16 @@ pub fn list_projects(root: &Path) -> Vec<String> {
 /// The agent operations the gateway uses. Implemented by the feature glue over
 /// `AgentSessions` and by the fake in the tests.
 /// The answer of one host→desktop `ownership.request` Ask (`/take`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum OwnershipRequestResult {
-    Accepted { markdown: String, epoch: u32 },
+    Accepted {
+        markdown: String,
+        epoch: u32,
+    },
     Refused(String),
+    #[default]
     Offline,
     Failed,
-}
-
-impl Default for OwnershipRequestResult {
-    fn default() -> Self {
-        Self::Offline
-    }
 }
 
 pub trait AgentPort: Send + Sync {

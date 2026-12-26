@@ -547,7 +547,7 @@ pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
                     kept.push(candidate);
                     break;
                 }
-                cut = (cut * 3 / 4).max(0);
+                cut = cut * 3 / 4;
                 while cut > 0 && !source.is_char_boundary(cut) {
                     cut -= 1;
                 }

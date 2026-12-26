@@ -816,6 +816,7 @@ impl FollowGate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_follow_event(
     out_tx: &mpsc::UnboundedSender<Outbound>,
     server_id: u64,
