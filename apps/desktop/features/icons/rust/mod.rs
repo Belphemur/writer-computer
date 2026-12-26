@@ -25,9 +25,9 @@ mod commands;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
-use crate::features::{self, Feature, InvokeHandler, Manifest};
+use crate::features::{self, Feature, Host, InvokeHandler, Manifest, TauriFeature};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::Runtime;
 
 const MANIFEST: &str = include_str!("../feature.json");
 /// The event a window gets when its vault's icons changed on disk.
@@ -35,27 +35,22 @@ pub const CHANGED_EVENT: &str = "icons:changed";
 
 pub struct Icons;
 
-impl<R: Runtime> Feature<R> for Icons {
+impl Feature for Icons {
     fn manifest_source(&self) -> &'static str {
         MANIFEST
-    }
-
-    /// The three `plugin:icons|*` commands; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS
     }
 
-    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
         crate::icons::set_enabled(true);
-        let handle = app.clone();
+        let host = host.clone_host();
         scope
             .observe(Box::new(move |label, root, paths, _own| {
                 if paths.iter().any(|p| is_icons_file(root, p)) {
-                    let _ = handle.emit_to(label, CHANGED_EVENT, ());
+                    host.emit_to(label, CHANGED_EVENT, serde_json::Value::Null);
                 }
             }))
             .map_err(|e| e.to_string())
@@ -80,6 +75,13 @@ fn is_icons_file(root: &Path, path: &Path) -> bool {
 /// `config` file.
 pub fn apply_for_cli(data_dir: &Path) {
     crate::icons::set_enabled(features::cli_enabled(data_dir, &manifest().id));
+}
+
+impl<R: Runtime> TauriFeature<R> for Icons {
+    /// The three `plugin:icons|*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
+    }
 }
 
 #[cfg(test)]
@@ -109,7 +111,7 @@ mod tests {
     }
 
     fn app() -> tauri::App<MockRuntime> {
-        let features: Vec<&'static dyn Feature<MockRuntime>> = vec![&Icons];
+        let features: Vec<&'static dyn Feature> = vec![&Icons];
         let app = app_with(features);
         app.manage(AppState::new());
         app

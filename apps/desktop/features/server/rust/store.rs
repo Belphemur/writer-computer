@@ -1,0 +1,640 @@
+//! `<app data>/servers.json` and the keychain-backed host tokens (`SPECs/server-mode-spec.md`
+//! §4.1, §5.2, §7): metadata only in the file (0600, atomic), tokens and certificate pins in the
+//! OS keychain under the declared secret `features.server.host-tokens` as a JSON map
+//! `hostId -> { token, pin }` (at most 10 hosts, and the whole value fits the keychain's 2048-byte
+//! per-secret cap). Nothing here logs a token or pin.
+
+use crate::plugin_secrets::PluginSecrets;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The file name under the app data dir.
+pub const SERVERS_FILE: &str = "servers.json";
+/// The declared keychain secret holding every host's `{ token, pin }`.
+pub const HOST_TOKENS_KEY: &str = "features.server.host-tokens";
+pub const MAX_HOSTS: usize = 10;
+
+/// One configured host record (metadata only, never the device token or the pin).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostRecord {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub host_id: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub last_seen: Option<f64>,
+    /// Docker context used to start/stop this host (optional; absent for a manually added host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Docker container name this desktop started for the host; absent means the record carries
+    /// no Docker metadata (a manually added host), never a default container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_volume: Option<String>,
+    /// Named vault volume (absent when the vault is a bind-mounted host folder), for "Remove
+    /// host" with volume deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_volume: Option<String>,
+}
+
+/// Bounded logs of the last failed Docker start, captured before the failed container was
+/// removed so "Show logs" can still show the startup/pairing failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedContainerLogs {
+    pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsFile {
+    #[serde(default)]
+    pub hosts: Vec<HostRecord>,
+    /// Kept in the same metadata file (never a secret): the failed-start logs of the Docker
+    /// target, bounded at capture time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_container_logs: Option<FailedContainerLogs>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSecret {
+    pub token: String,
+    pub pin: String,
+}
+
+impl std::fmt::Debug for HostSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSecret")
+            .field("token", &"<redacted>")
+            .field("pin", &"<redacted>")
+            .finish()
+    }
+}
+
+pub type HostSecrets = std::collections::BTreeMap<String, HostSecret>;
+
+pub fn path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SERVERS_FILE)
+}
+
+fn read_file(data_dir: &Path) -> Result<HostsFile, String> {
+    crate::plugins::require_plain_dir(data_dir)
+        .map_err(|_| "the app data folder is not a plain directory".to_string())?;
+    match crate::plugins::plain_file_present(&path(data_dir)) {
+        Ok(false) => Ok(HostsFile::default()),
+        Ok(true) => {
+            let raw = std::fs::read(path(data_dir))
+                .map_err(|_| "servers.json is unreadable".to_string())?;
+            serde_json::from_slice(&raw).map_err(|_| "servers.json is unreadable".to_string())
+        }
+        Err(_) => Err("servers.json is not a plain file".to_string()),
+    }
+}
+
+fn write_file(data_dir: &Path, file: &HostsFile) -> Result<(), String> {
+    if file.hosts.len() > MAX_HOSTS {
+        return Err(format!("at most {MAX_HOSTS} hosts are kept"));
+    }
+    crate::plugins::ensure_plain_dir(data_dir)
+        .map_err(|_| "the app data folder is not a plain directory".to_string())?;
+    crate::plugins::make_private_dir(data_dir)
+        .map_err(|_| "the app data folder could not be restricted to its owner".to_string())?;
+    crate::plugins::plain_file_present(&path(data_dir))
+        .map_err(|_| "servers.json is not a plain file".to_string())?;
+    let bytes =
+        serde_json::to_vec(file).map_err(|_| "servers.json could not be encoded".to_string())?;
+    crate::plugins::write_atomic_private(data_dir, SERVERS_FILE, &bytes, 0o600)
+}
+
+pub fn load(data_dir: &Path) -> Result<Vec<HostRecord>, String> {
+    Ok(read_file(data_dir)?.hosts)
+}
+
+/// One mutex over every `servers.json` read-modify-write so concurrent metadata updates
+/// (`test_connection`, `update`, `remove`) serialize: a stale read can never resurrect a removed
+/// host or lose another call's metadata.
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn store_guard() -> std::sync::MutexGuard<'static, ()> {
+    STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn upsert_locked(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
+    let mut file = read_file(data_dir)?;
+    match file.hosts.iter_mut().find(|h| h.id == record.id) {
+        Some(existing) => *existing = record.clone(),
+        None => {
+            if file.hosts.len() >= MAX_HOSTS {
+                return Err(format!("at most {MAX_HOSTS} hosts are supported"));
+            }
+            file.hosts.push(record.clone());
+        }
+    }
+    write_file(data_dir, &file)?;
+    Ok(record)
+}
+
+#[cfg(test)]
+pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
+    let _guard = store_guard();
+    upsert_locked(data_dir, record)
+}
+
+fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
+    let id = id.trim();
+    let mut file = read_file(data_dir)?;
+    file.hosts.retain(|h| h.id != id);
+    write_file(data_dir, &file)
+}
+
+pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = store_guard();
+    remove_locked(data_dir, id)
+}
+
+/// Update one host record under the store lock; re-reads inside the lock and returns `Ok(None)`
+/// when the host was removed meanwhile (never resurrects it).
+pub fn update_host(
+    data_dir: &Path,
+    id: &str,
+    update: impl FnOnce(&mut HostRecord),
+) -> Result<Option<HostRecord>, String> {
+    let _guard = store_guard();
+    let id = id.trim();
+    let mut file = read_file(data_dir)?;
+    let Some(host) = file.hosts.iter_mut().find(|h| h.id == id) else {
+        return Ok(None);
+    };
+    update(host);
+    let updated = host.clone();
+    write_file(data_dir, &file)?;
+    Ok(Some(updated))
+}
+
+/// Store the bounded logs of a failed container start; `None` clears them (a fresh start).
+pub fn set_failed_logs(data_dir: &Path, logs: Option<FailedContainerLogs>) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    file.failed_container_logs = logs;
+    write_file(data_dir, &file)
+}
+
+/// The captured failed-start logs for the named container/context, when one was stored.
+pub fn failed_logs(
+    data_dir: &Path,
+    container: &str,
+    context: Option<&str>,
+) -> Result<Option<String>, String> {
+    let file = read_file(data_dir)?;
+    Ok(file
+        .failed_container_logs
+        .filter(|logs| logs.container == container && logs.context.as_deref() == context)
+        .map(|logs| logs.text))
+}
+
+/// Save a host record and its device secret as one failure-atomic step: the record goes first
+/// (a failed save never touches the keychain); if the secret write fails, the previous record is
+/// restored (or the new record removed) and the old secret stays. On success, a record whose
+/// `host_id` changed drops the previous `host_id`'s secret, whether or not a new secret is given.
+pub fn save_host_and_secret(
+    data_dir: &Path,
+    secrets: &PluginSecrets,
+    record: HostRecord,
+    secret: Option<(&str, &str)>,
+) -> Result<HostRecord, String> {
+    let _guard = store_guard();
+    let previous = find(data_dir, &record.id)?;
+    let saved = upsert_locked(data_dir, record)?;
+    if let Some((token, pin)) = secret {
+        if let Err(e) = store_host_secret(secrets, &saved.host_id, token, pin) {
+            let rollback = match previous {
+                Some(old) => upsert_locked(data_dir, old).map(|_| ()),
+                None => remove_locked(data_dir, &saved.id),
+            };
+            if let Err(r) = rollback {
+                log::warn!(target: "server", "rolling back the host record failed: {r}");
+            }
+            return Err(e);
+        }
+    }
+    if let Some(old) = previous {
+        if old.host_id != saved.host_id {
+            if let Err(e) = remove_host_secret(secrets, &old.host_id) {
+                log::warn!(target: "server", "removing the replaced host token failed: {e}");
+            }
+        }
+    }
+    Ok(saved)
+}
+
+/// Remove a host record and its device secret as one failure-atomic step: the record goes first
+/// (a failed save leaves the secret intact); if the secret removal fails the record is restored,
+/// so neither an orphan secret nor a credential-less record is left behind.
+pub fn remove_host_and_secret(
+    data_dir: &Path,
+    secrets: &PluginSecrets,
+    id: &str,
+) -> Result<(), String> {
+    let _guard = store_guard();
+    let Some(host) = find(data_dir, id)? else {
+        return remove_locked(data_dir, id);
+    };
+    remove_locked(data_dir, id)?;
+    if let Err(e) = remove_host_secret(secrets, &host.host_id) {
+        if let Err(r) = upsert_locked(data_dir, host) {
+            log::warn!(target: "server", "restoring the host record failed: {r}");
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn find(data_dir: &Path, id: &str) -> Result<Option<HostRecord>, String> {
+    let id = id.trim();
+    Ok(load(data_dir)?.into_iter().find(|h| h.id == id))
+}
+
+/// The stored `{ token, pin }` map. A missing secret is an empty map; a malformed document is an
+/// explicit error (never silently replaced by an empty map on the next write).
+pub fn load_secrets(secrets: &PluginSecrets) -> Result<HostSecrets, String> {
+    let Some(raw) = secrets
+        .feature_get(HOST_TOKENS_KEY)
+        .map_err(|_| "the stored host tokens could not be read".to_string())?
+    else {
+        return Ok(HostSecrets::new());
+    };
+    serde_json::from_str::<HostSecrets>(&raw)
+        .map_err(|_| "the stored host tokens are unreadable".to_string())
+}
+
+/// The stored `{ token, pin }` for a host: `Ok(None)` when the host has no token (or an unusable
+/// empty one), an explicit error when the stored document is malformed.
+pub fn host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<Option<HostSecret>, String> {
+    Ok(load_secrets(secrets)?
+        .get(host_id)
+        .filter(|secret| !secret.token.is_empty() && !secret.pin.is_empty())
+        .cloned())
+}
+
+fn encode_secrets(map: &HostSecrets) -> Result<String, String> {
+    let raw = serde_json::to_string(map)
+        .map_err(|_| "the host token could not be encoded".to_string())?;
+    if raw.len() > crate::plugin_secrets::MAX_SECRET_BYTES {
+        return Err(format!(
+            "the host tokens would exceed the keychain's {} byte secret limit; remove a host first",
+            crate::plugin_secrets::MAX_SECRET_BYTES
+        ));
+    }
+    Ok(raw)
+}
+
+pub fn store_host_secret(
+    secrets: &PluginSecrets,
+    host_id: &str,
+    token: &str,
+    pin: &str,
+) -> Result<(), String> {
+    let mut map = load_secrets(secrets)?;
+    if !map.contains_key(host_id) && map.len() >= MAX_HOSTS {
+        return Err(format!("at most {MAX_HOSTS} host tokens are kept"));
+    }
+    map.insert(
+        host_id.to_string(),
+        HostSecret {
+            token: token.to_string(),
+            pin: pin.to_string(),
+        },
+    );
+    let raw = encode_secrets(&map)?;
+    secrets
+        .feature_set(HOST_TOKENS_KEY, &raw)
+        .map_err(|_| "the host token could not be stored in the keychain".to_string())
+}
+
+pub fn remove_host_secret(secrets: &PluginSecrets, host_id: &str) -> Result<(), String> {
+    let mut map = load_secrets(secrets)?;
+    if map.remove(host_id).is_none() {
+        return Ok(());
+    }
+    if map.is_empty() {
+        secrets
+            .feature_delete(HOST_TOKENS_KEY)
+            .map_err(|_| "the host token could not be removed from the keychain".to_string())
+    } else {
+        let raw = encode_secrets(&map)?;
+        secrets
+            .feature_set(HOST_TOKENS_KEY, &raw)
+            .map_err(|_| "the host token could not be stored in the keychain".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin_secrets::MemoryBackend;
+
+    fn record(id: &str) -> HostRecord {
+        HostRecord {
+            id: id.into(),
+            name: "Studio".into(),
+            address: "127.0.0.1:8443".into(),
+            host_id: "h1".into(),
+            device_id: "d1".into(),
+            version: Some("0.16.0".into()),
+            last_seen: Some(1.0),
+            context: None,
+            container: None,
+            data_volume: None,
+            vault_volume: None,
+        }
+    }
+
+    #[test]
+    fn servers_json_round_trips_private_and_never_holds_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = record("host-1");
+        upsert(dir.path(), rec.clone()).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), vec![rec.clone()]);
+        let raw = std::fs::read_to_string(path(dir.path())).unwrap();
+        assert!(!raw.contains("token"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        remove(dir.path(), "host-1").unwrap();
+        assert!(load(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_tokens_live_only_in_the_secret_store_as_host_id_map() {
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        store_host_secret(&secrets, "host-1", "tok-sentinel", "pin-1").unwrap();
+        let got = host_secret(&secrets, "host-1").unwrap().unwrap();
+        assert_eq!(got.token, "tok-sentinel");
+        assert_eq!(got.pin, "pin-1");
+        let raw = secrets.feature_get(HOST_TOKENS_KEY).unwrap().unwrap();
+        assert!(raw.contains("host-1"));
+        remove_host_secret(&secrets, "host-1").unwrap();
+        assert!(secrets.feature_get(HOST_TOKENS_KEY).unwrap().is_none());
+    }
+    #[test]
+    fn real_sized_host_tokens_fit_ten_hosts_and_malformed_is_an_error() {
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        for i in 0..10u32 {
+            let host_id = format!("{i:032x}");
+            store_host_secret(&secrets, &host_id, &"a".repeat(64), &"b".repeat(64))
+                .unwrap_or_else(|e| panic!("host {i}: {e}"));
+        }
+        let err = store_host_secret(&secrets, &"f".repeat(32), &"a".repeat(64), &"b".repeat(64))
+            .unwrap_err();
+        assert!(err.contains("at most 10 host tokens"), "{err}");
+        // a value beyond the per-secret byte cap is refused before touching the store
+        let small = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        for i in 0..4u32 {
+            store_host_secret(
+                &small,
+                &format!("{i:032x}"),
+                &"a".repeat(256),
+                &"b".repeat(128),
+            )
+            .unwrap();
+        }
+        let err = store_host_secret(&small, &"f".repeat(32), &"a".repeat(256), &"b".repeat(128))
+            .unwrap_err();
+        assert!(err.contains("2048"), "{err}");
+        assert_eq!(load_secrets(&small).unwrap().len(), 4);
+        // a malformed stored map is an explicit error, never read as empty and overwritten
+        let broken = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        broken.feature_set(HOST_TOKENS_KEY, "{not json").unwrap();
+        assert!(load_secrets(&broken).is_err());
+        assert!(host_secret(&broken, "h1").is_err());
+        assert_eq!(host_secret(&secrets, "missing").unwrap(), None);
+        secrets
+            .feature_set(
+                HOST_TOKENS_KEY,
+                "{\"empty\":{\"token\":\"\",\"pin\":\"pin\"}}",
+            )
+            .unwrap();
+        assert_eq!(host_secret(&secrets, "empty").unwrap(), None);
+        assert!(store_host_secret(&broken, "h1", "tok", "pin").is_err());
+        assert_eq!(
+            broken.feature_get(HOST_TOKENS_KEY).unwrap().as_deref(),
+            Some("{not json")
+        );
+    }
+
+    #[test]
+    fn save_host_and_secret_rolls_back_the_record_when_the_secret_write_fails() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let old = record("host-1");
+        save_host_and_secret(dir.path(), &secrets, old.clone(), Some(("tok1", "pin1"))).unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        let mut replacement = old.clone();
+        replacement.name = "Renamed".into();
+        let err = save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok2", "pin2")))
+            .unwrap_err();
+        assert!(err.contains("keychain"), "{err}");
+        *flaky.fail.lock() = None;
+        assert_eq!(load(dir.path()).unwrap(), vec![old.clone()]);
+        assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok1");
+
+        // a brand new host's record is removed again when its secret cannot be written
+        let fresh_dir = tempfile::tempdir().unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        let err = save_host_and_secret(
+            fresh_dir.path(),
+            &secrets,
+            record("host-2"),
+            Some(("tok", "pin")),
+        )
+        .unwrap_err();
+        assert!(err.contains("keychain"), "{err}");
+        *flaky.fail.lock() = None;
+        assert!(load(fresh_dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pair_upsert_failure_leaves_no_orphan_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        for i in 0..MAX_HOSTS {
+            let mut r = record(&format!("host-{i}"));
+            r.host_id = format!("h{i}");
+            upsert(dir.path(), r).unwrap();
+        }
+        let mut extra = record("host-extra");
+        extra.host_id = "h-extra".into();
+        let err =
+            save_host_and_secret(dir.path(), &secrets, extra, Some(("tok", "pin"))).unwrap_err();
+        assert!(err.contains("at most 10 hosts"), "{err}");
+        assert!(secrets.feature_get(HOST_TOKENS_KEY).unwrap().is_none());
+    }
+
+    #[test]
+    fn remove_host_and_secret_restores_the_record_when_the_secret_delete_fails() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let rec = record("host-1");
+        save_host_and_secret(dir.path(), &secrets, rec.clone(), Some(("tok", "pin"))).unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        assert!(remove_host_and_secret(dir.path(), &secrets, "host-1").is_err());
+        *flaky.fail.lock() = None;
+        assert_eq!(load(dir.path()).unwrap(), vec![rec]);
+        assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
+    }
+
+    #[test]
+    fn remove_host_and_secret_keeps_the_secret_when_the_record_save_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        let rec = record("host-1");
+        store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
+        // 12 records make the rewrite after removal exceed MAX_HOSTS (a data check, not a
+        // directory permission: it fails identically as root), so the servers.json write fails
+        // while the existing file still loads.
+        let mut hosts = vec![rec];
+        for i in 2..=12 {
+            let mut other = record(&format!("host-{i}"));
+            other.host_id = format!("h{i}");
+            hosts.push(other);
+        }
+        let file = HostsFile {
+            hosts,
+            failed_container_logs: None,
+        };
+        std::fs::write(path(dir.path()), serde_json::to_vec(&file).unwrap()).unwrap();
+        let result = remove_host_and_secret(dir.path(), &secrets, "host-1");
+        assert!(
+            result.is_err(),
+            "a failed servers.json write must report an error"
+        );
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 12);
+        assert!(loaded.iter().any(|h| h.id == "host-1"), "record intact");
+        assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok");
+    }
+
+    #[test]
+    fn host_secret_debug_redacts_token_and_pin_and_serialization_is_unchanged() {
+        let secret = HostSecret {
+            token: "tok-sentinel-Zq93".into(),
+            pin: "pin-sentinel-Wk71".into(),
+        };
+        let debug = format!("{secret:?}");
+        assert!(debug.contains("token") && debug.contains("pin"), "{debug}");
+        assert!(!debug.contains("tok-sentinel-Zq93"), "{debug}");
+        assert!(!debug.contains("pin-sentinel-Wk71"), "{debug}");
+        let json = serde_json::to_value(&secret).unwrap();
+        assert_eq!(json["token"], "tok-sentinel-Zq93");
+        assert_eq!(json["pin"], "pin-sentinel-Wk71");
+        let back: HostSecret = serde_json::from_value(json).unwrap();
+        assert_eq!(back, secret);
+    }
+
+    #[test]
+    fn changing_host_id_drops_the_old_secret_with_or_without_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        let mut first = record("host-1");
+        first.host_id = "a".into();
+        save_host_and_secret(dir.path(), &secrets, first, Some(("tok-a", "pin-a"))).unwrap();
+        assert_eq!(host_secret(&secrets, "a").unwrap().unwrap().token, "tok-a");
+
+        // re-add with a new host_id and no token: the old host_id's secret is removed
+        let mut renamed = record("host-1");
+        renamed.host_id = "b".into();
+        let saved = save_host_and_secret(dir.path(), &secrets, renamed.clone(), None).unwrap();
+        assert_eq!(saved.host_id, "b");
+        assert_eq!(load(dir.path()).unwrap(), vec![renamed.clone()]);
+        assert_eq!(host_secret(&secrets, "a").unwrap(), None);
+        assert_eq!(host_secret(&secrets, "b").unwrap(), None);
+
+        // re-add with another host_id and a new token: old removed, new stored
+        let mut third = record("host-1");
+        third.host_id = "c".into();
+        save_host_and_secret(
+            dir.path(),
+            &secrets,
+            third.clone(),
+            Some(("tok-c", "pin-c")),
+        )
+        .unwrap();
+        assert_eq!(host_secret(&secrets, "b").unwrap(), None);
+        assert_eq!(host_secret(&secrets, "c").unwrap().unwrap().token, "tok-c");
+        assert_eq!(load(dir.path()).unwrap(), vec![third]);
+    }
+
+    #[test]
+    fn changing_host_id_with_a_failing_secret_write_rolls_back_and_keeps_the_old_secret() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let mut old = record("host-1");
+        old.host_id = "a".into();
+        save_host_and_secret(dir.path(), &secrets, old.clone(), Some(("tok-a", "pin-a"))).unwrap();
+        *flaky.fail.lock() = Some("locked".into());
+        let mut replacement = record("host-1");
+        replacement.host_id = "b".into();
+        let err = save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok-b", "pin-b")))
+            .unwrap_err();
+        assert!(err.contains("keychain"), "{err}");
+        *flaky.fail.lock() = None;
+        assert_eq!(load(dir.path()).unwrap(), vec![old]);
+        assert_eq!(host_secret(&secrets, "a").unwrap().unwrap().token, "tok-a");
+        assert_eq!(host_secret(&secrets, "b").unwrap(), None);
+    }
+
+    #[test]
+    fn failed_container_logs_round_trip_in_the_host_file_and_survive_host_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = FailedContainerLogs {
+            container: "writer-server".into(),
+            context: Some("ssh://builder".into()),
+            text: "boom".into(),
+        };
+        set_failed_logs(dir.path(), Some(logs.clone())).unwrap();
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", Some("ssh://builder")).unwrap(),
+            Some("boom".into())
+        );
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", None).unwrap(),
+            None
+        );
+        assert_eq!(
+            failed_logs(dir.path(), "other", Some("ssh://builder")).unwrap(),
+            None
+        );
+        upsert(dir.path(), record("host-1")).unwrap();
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", Some("ssh://builder")).unwrap(),
+            Some("boom".into())
+        );
+        set_failed_logs(dir.path(), None).unwrap();
+        assert_eq!(
+            failed_logs(dir.path(), "writer-server", Some("ssh://builder")).unwrap(),
+            None
+        );
+    }
+}

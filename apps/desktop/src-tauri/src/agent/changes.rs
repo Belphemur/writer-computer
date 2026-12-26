@@ -228,6 +228,13 @@ pub struct ClosedTurn {
     turn: OpenTurn,
 }
 
+impl ClosedTurn {
+    /// The turn's change-record id, matching the `TurnChanges` summary made from it.
+    pub fn turn_id(&self) -> &str {
+        &self.turn.id
+    }
+}
+
 /// A chat's first-touch version of one path.
 struct SessionFile {
     command: bool,
@@ -845,6 +852,15 @@ impl ChangeStore {
 
     /// Takes the chat's open turn out of the store, if any file was snapshotted or a shell ran.
     /// Cheap (no file IO): call it under the runner's lock, then [`ChangeStore::finish`] outside.
+    /// The open turn's change-record id for `chat_id` (the id the next `TurnChanges` carries).
+    pub fn open_turn_id(&self, chat_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .open
+            .get(chat_id)
+            .map(|turn| turn.id.clone())
+    }
+
     pub fn close_turn(&self, chat_id: &str) -> Option<ClosedTurn> {
         let mut g = self.inner.lock();
         g.own_writes.remove(chat_id);

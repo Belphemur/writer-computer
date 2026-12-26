@@ -48,7 +48,11 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
         .unwrap_or_default();
     let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
     Ok(ShellGate::new(
-        Arc::new(DiskGateSource { data_dir }),
+        Arc::new(DiskGateSource {
+            data_dir,
+            host_identity: None,
+            protect_data_dir: false,
+        }),
         root,
         cwd,
         python,

@@ -12,10 +12,12 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// The targets a view may ask for. A feature with logs worth seeing adds its target here.
-pub const WATCHABLE_TARGETS: &[&str] = &["git"];
+/// The targets a view may ask for. A feature with logs worth seeing adds its target here; the
+/// host logs (`serve`, `agent`, `gateway`, `control`) are read from `<data-dir>/logs` through the
+/// same pipeline.
+pub const WATCHABLE_TARGETS: &[&str] = &["git", "serve", "agent", "gateway", "control"];
 /// Most lines one `tail` returns.
 pub const TAIL_MAX_LINES: usize = 500;
 /// How much of the end of the file `tail` reads, however large the file is.
@@ -31,8 +33,10 @@ pub fn watchable(target: &str) -> bool {
     WATCHABLE_TARGETS.contains(&target)
 }
 
-/// One log entry as a view shows it.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+/// One log entry as a view shows it. The one type the host `logs.tail` reply serializes and the
+/// desktop `server` feature's `server_logs_tail` command deserializes (re-exported through
+/// `features/server/rust/control.rs`): a field added or renamed here reaches both sides.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
 pub struct LogLine {
     /// RFC 3339 UTC, as written.
     pub ts: String,
@@ -40,8 +44,10 @@ pub struct LogLine {
     pub level: String,
     pub target: String,
     pub message: String,
-    /// The structured fields other than the message, when there are any.
+    /// The structured fields other than the message, when there are any. Free-form on the wire,
+    /// `unknown` in the generated TypeScript.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<specta_typescript::Unknown>)]
     pub fields: Option<serde_json::Value>,
 }
 
@@ -419,6 +425,27 @@ mod tests {
         let idle = Hub::new();
         idle.publish(&json("INFO", "git", "x"), now);
         assert_eq!(idle.parsed(), 0);
+    }
+
+    #[test]
+    fn every_host_log_target_is_watchable_and_tailed_from_a_host_log_dir() {
+        for target in ["git", "serve", "agent", "gateway", "control"] {
+            assert!(watchable(target), "{target}");
+        }
+        assert!(!watchable("bogus"));
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().join("writer-data").join("logs");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let lines: Vec<String> = ["serve", "agent", "gateway", "control", "git"]
+            .iter()
+            .map(|t| json("INFO", t, &format!("{t} line")))
+            .collect();
+        write_log(&host_dir, "writer.2026-12-22.log", &lines);
+        for target in ["git", "serve", "agent", "gateway", "control"] {
+            let got = tail(&host_dir, target, 10);
+            assert_eq!(got.len(), 1, "{target}");
+            assert_eq!(got[0].message, format!("{target} line"));
+        }
     }
 
     #[test]

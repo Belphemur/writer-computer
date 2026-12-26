@@ -97,6 +97,49 @@ pub fn resolve_level(env: Option<&str>, setting: Option<&str>) -> LevelFilter {
         .unwrap_or(DEFAULT_LEVEL)
 }
 
+/// The one target filter: matrix-sdk's tracing spans and events carry Matrix user, room and
+/// device ids and request URIs, so those crates are silenced entirely (issue #121 M6); Writer's
+/// own lines pass under the level filter.
+#[derive(Clone, Copy, Debug)]
+struct LogFilter {
+    level: LevelFilter,
+}
+
+const SILENCED_TARGETS: [&str; 3] = ["matrix_sdk", "ruma", "vodozemac"];
+
+fn silenced_target(target: &str) -> bool {
+    SILENCED_TARGETS.iter().any(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('_'))
+    })
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogFilter {
+    fn register_callsite(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if !silenced_target(meta.target()) && self.level >= *meta.level() {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !silenced_target(meta.target()) && self.level >= *meta.level()
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(self.level)
+    }
+}
+
 type LevelSetter = Box<dyn Fn(LevelFilter) + Send + Sync>;
 static LEVEL_SETTER: OnceLock<LevelSetter> = OnceLock::new();
 static ENV_OVERRIDE: AtomicBool = AtomicBool::new(false);
@@ -401,7 +444,7 @@ pub fn build(dir: &Path, prefix: &str, level: LevelFilter) -> io::Result<Built> 
             inner: appender,
             pid: std::process::id(),
         });
-    let (filter, handle) = reload::Layer::<LevelFilter, Registry>::new(level);
+    let (filter, handle) = reload::Layer::<LogFilter, Registry>::new(LogFilter { level });
     let fmt = tracing_subscriber::fmt::layer()
         .json()
         .with_ansi(false)
@@ -411,7 +454,7 @@ pub fn build(dir: &Path, prefix: &str, level: LevelFilter) -> io::Result<Built> 
         dispatch: tracing::Dispatch::new(subscriber),
         guard,
         set_level: Box::new(move |l| {
-            let _ = handle.modify(|f| *f = l);
+            let _ = handle.modify(|f| *f = LogFilter { level: l });
         }),
     })
 }
@@ -461,7 +504,15 @@ pub(crate) fn test_records() -> Vec<String> {
 static GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-fn install(prefix: &str, panic_hook: bool) -> Option<PathBuf> {
+/// Where a host's log files live: `<data-dir>/logs/` (registered as `writer.<date>.log`).
+pub fn host_log_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+/// The one install path: `dir` is the log directory (`None` resolves the OS log dir for the
+/// desktop app and the CLI; a headless host passes its own through [`init_host`]). Keeping the
+/// one-shot [`INSTALLED`] guard means one process has one pipeline.
+fn install(dir: Option<&Path>, prefix: &str, panic_hook: bool) -> Option<PathBuf> {
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return None;
     }
@@ -472,19 +523,36 @@ fn install(prefix: &str, panic_hook: bool) -> Option<PathBuf> {
         Ordering::Relaxed,
     );
     let level = resolve_level(env.as_deref(), None);
-    let Some(dir) = log_dir() else {
+    let explicit = dir.is_some();
+    let Some(dir) = dir.map(Path::to_path_buf).or_else(log_dir) else {
         eprintln!("logging: no log directory for this OS; file logs are off");
         return None;
     };
-    let built = match std::fs::create_dir_all(&dir).and_then(|_| build(&dir, prefix, level)) {
+    let mut warnings: Vec<String> = Vec::new();
+    let prepared = if explicit {
+        prepare_host_log_dir(&dir, &mut warnings)
+    } else {
+        std::fs::create_dir_all(&dir)
+    };
+    let built = match prepared.and_then(|_| build(&dir, prefix, level)) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("logging: cannot write logs to {}: {e}", dir.display());
+            if explicit {
+                eprintln!("logging: cannot write host logs: {e}");
+            } else {
+                eprintln!("logging: cannot write logs to {}: {e}", dir.display());
+            }
             return None;
         }
     };
+    if explicit {
+        warnings.extend(harden_host_log_dir(&dir, prefix));
+    }
     if tracing::dispatcher::set_global_default(built.dispatch.clone()).is_err() {
         return None;
+    }
+    for warning in warnings {
+        tracing::warn!("{warning}");
     }
     // `log` macros (this crate, tauri, plugins) flow into the same subscriber.
     let _ = tracing_log::LogTracer::init();
@@ -501,7 +569,7 @@ fn install(prefix: &str, panic_hook: bool) -> Option<PathBuf> {
 
 /// App startup: call first thing in `run()`.
 pub fn init_app() {
-    if let Some(dir) = install(APP_PREFIX, true) {
+    if let Some(dir) = install(None, APP_PREFIX, true) {
         tracing::info!(
             target: "app",
             version = env!("CARGO_PKG_VERSION"),
@@ -514,7 +582,11 @@ pub fn init_app() {
 
 const RUNNING_FILE: &str = "writer.running";
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    // kill(0, 0) targets the caller's process group on Unix: pid 0 is never a live host.
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks that the process exists.
@@ -564,7 +636,69 @@ pub fn log_exit(stage: &str, code: Option<i32>) {
 
 /// `writer` CLI: same directory and retention, `cli.<date>.log`. Call [`shutdown`] before exit.
 pub fn init_cli() {
-    install(CLI_PREFIX, true);
+    install(None, CLI_PREFIX, true);
+}
+
+/// The host's own log folder is private (SPECs/server-mode-spec.md 2.1): a plain directory
+/// inside the data dir (never a symlink) and 0700 where the filesystem allows it; the one owner
+/// of the directory mode (the files are handled by [`harden_host_log_dir`]).
+fn prepare_host_log_dir(dir: &Path, warnings: &mut Vec<String>) -> std::io::Result<()> {
+    restrict_host_log_dir_with(dir, warnings, crate::plugins::make_private_dir)
+}
+
+fn restrict_host_log_dir_with(
+    dir: &Path,
+    warnings: &mut Vec<String>,
+    chmod: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    crate::plugins::ensure_plain_dir(dir)?;
+    if let Err(e) = chmod(dir) {
+        warnings.push(format!(
+            "the host log directory could not be restricted to its owner ({})",
+            e.kind()
+        ));
+    }
+    Ok(())
+}
+
+/// The host's own `prefix.*.log` files are 0600 (`harden_host_log_dir`); the directory mode is
+/// the permission boundary for a day file the rolling appender creates after the first rotation
+/// (it takes the process umask), and a filesystem that refuses a chmod is returned as a warning,
+/// never ignored. Only matching regular files are touched: a symlink or a non-file entry is
+/// skipped, never followed.
+fn harden_host_log_dir(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let prefix = format!("{prefix}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return warnings;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(&prefix) && name.ends_with(".log")) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {
+                if let Err(e) = crate::plugins::make_private_file(&path) {
+                    warnings.push(format!(
+                        "a host log file could not be restricted to its owner ({})",
+                        e.kind()
+                    ));
+                }
+            }
+            Ok(_) | Err(_) => {} // a link or a non-regular entry is not one of the host's log files
+        }
+    }
+    warnings
+}
+
+/// `writer serve`: the one pipeline writing `<data-dir>/logs/writer.<date>.log` (never the OS
+/// log dir / `$HOME`): the host owns its logging init, before the CLI's. Returns the log dir.
+pub fn init_host(data_dir: &Path, prefix: &str, panic_hook: bool) -> Option<PathBuf> {
+    let dir = host_log_dir(data_dir);
+    install(Some(&dir), prefix, panic_hook)
 }
 
 /// Flushes and stops the writer thread (process exit).
@@ -765,9 +899,105 @@ mod tests {
     }
 
     #[test]
+    fn harden_host_log_dir_restricts_regular_files_and_skips_links_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("writer.2026-12-23.log");
+        std::fs::write(&file, b"line\n").unwrap();
+        let nested = dir.path().join("writer.2026-12-22.log");
+        std::fs::create_dir_all(&nested).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let warnings = harden_host_log_dir(dir.path(), "writer");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+            // The directory mode belongs to `prepare_host_log_dir` (the one owner): harden
+            // never chmods the directory and reports no directory warning.
+            let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755, "{dir_mode:o}");
+            // A symlinked day file is skipped and its target stays untouched (never followed).
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("writer.1999-01-01.log");
+            std::fs::write(&target, b"keep\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join("writer.1999-01-01.log")).unwrap();
+            let warnings = harden_host_log_dir(dir.path(), "writer");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(target_mode, 0o644, "{target_mode:o}");
+        }
+    }
+
+    #[test]
+    fn prepare_host_log_dir_refuses_a_link_or_file_and_owns_the_dir_warning() {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("logs");
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.path(), &logs).unwrap();
+            let mut warnings = Vec::new();
+            assert!(prepare_host_log_dir(&logs, &mut warnings).is_err());
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            let mode = std::fs::metadata(outside.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "the link target was not chmodded");
+            std::fs::remove_file(&logs).unwrap();
+        }
+        // A plain file where the log folder belongs is refused (never replaced/followed).
+        std::fs::write(&logs, b"x").unwrap();
+        let mut warnings = Vec::new();
+        assert!(prepare_host_log_dir(&logs, &mut warnings).is_err());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(std::fs::read(&logs).unwrap(), b"x");
+        std::fs::remove_file(&logs).unwrap();
+
+        // A real directory is made plain and restricted; a refused chmod warns exactly once and
+        // `harden_host_log_dir` adds no second directory warning for the same folder.
+        std::fs::create_dir(&logs).unwrap();
+        let mut warnings = Vec::new();
+        assert!(
+            restrict_host_log_dir_with(&logs, &mut warnings, |_| Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))
+            .is_ok()
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("host log directory could not be restricted"),
+            "{warnings:?}"
+        );
+        assert!(harden_host_log_dir(&logs, "writer").is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut warnings = Vec::new();
+            prepare_host_log_dir(&logs, &mut warnings).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mode = std::fs::metadata(&logs).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{mode:o}");
+        }
+    }
+
+    #[test]
     fn running_marker_holds_our_pid_and_stale_pid_is_not_alive() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(RUNNING_FILE), "999999999").unwrap();
+        assert!(!pid_alive(0));
         assert!(!pid_alive(999_999_999));
         assert!(pid_alive(std::process::id()));
         mark_running(tmp.path());
@@ -1009,6 +1239,24 @@ mod tests {
         assert!(lines[0].contains("log warn via ~/x"), "{}", lines[0]);
         assert!(!lines[0].contains("abc12345"));
         assert!(lines[0].contains("plugin_proc"));
+    }
+
+    #[test]
+    fn matrix_sdk_targets_are_never_written_to_the_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = build(tmp.path(), "writer", LevelFilter::INFO).unwrap();
+        tracing::dispatcher::with_default(&built.dispatch, || {
+            tracing::info!(target: "matrix_sdk::authentication", "Logging in user: @bot:old.example");
+            tracing::warn!(target: "ruma_common::api", "room !secret:m.example");
+            tracing::info!(target: "vodozemac::olm", "device DEVICEID");
+            tracing::info!(target: "gateway", "gateway: counts ignored=1");
+        });
+        let lines = wait_lines(tmp.path(), 1);
+        drop(built);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("counts ignored=1"), "{}", lines[0]);
+        assert!(!lines[0].contains("old.example"));
+        assert!(!lines[0].contains("room"));
     }
 
     #[test]

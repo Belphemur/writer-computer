@@ -55,6 +55,24 @@ Repository secrets (Settings > Secrets and variables > Actions); no secret ever 
 
 **Ad-hoc macOS.** Until the Developer ID secrets exist the DMG is not notarized: the first launch needs right-click > Open (or `xattr -d com.apple.quarantine /Applications/Writer.app`). Say so in the release notes.
 
+## Server image (Docker)
+
+The same tag push also builds the self-hosted server image `ghcr.io/belphemur/writer-server:<version>` from the Linux `writer-desktop` binary and [`packaging/docker/Dockerfile`](../packaging/docker/Dockerfile); its entrypoint is [`packaging/docker/entrypoint.sh`](../packaging/docker/entrypoint.sh) (see SPECs/server-mode-spec.md §5.1). The **Build server image** job builds the image from the binary; the `Dockerfile` apt-installs the runtime libraries (no build toolchain is uploaded), and the job runs the `ldd` check against the binary's real output and starts the image to run `writer serve health` before pushing.
+
+- **On a tag push** (`v0.9.0` or `v0.9.0-rc.1`), the container job pushes only the version-pinned tag, with the ref suffix verbatim (`0.9.0`, `0.9.0-rc.1`). It never pushes `latest`: the image is pullable before the draft release is published.
+- **On `release: published`** (stable releases only; prereleases are skipped), [`image-publish.yml`](../.github/workflows/image-publish.yml) pulls the version tag, ensures it is present, and moves `latest` to it. It also runs from `workflow_dispatch` with a published `tag`, from `writer-computer-agents`.
+- **Cleanup when a release is dropped:** delete the draft and drop the tag (`git tag -d v<version> && git push origin :refs/tags/v<version>`), then delete the GHCR version tag: the package `writer-server` → Manage versions → delete the version tagged `<version>` (or the API: `DELETE /users/Belphemur/packages/container/writer-server/versions/<id>` with `delete:packages`; the UI's "Delete version" does the same). A published release is not deleted without asking; see "When things go wrong".
+- **Local development:** no image is built from an untagged commit for release. To try the image locally, stage the release binary next to the Dockerfile and build from that folder:
+  ```sh
+  cp apps/desktop/src-tauri/target/release/writer-desktop packaging/docker/
+  docker build -f packaging/docker/Dockerfile -t writer-server:dev packaging/docker
+  docker run -d --name writer-server-dev --hostname writer-server \
+    -p 127.0.0.1:8443:8443 -v writer-data-dev:/data -v "$PWD/vault":/data/vault writer-server:dev
+  docker exec --user writer-host:writer-agent writer-server-dev writer serve pair --data-dir /data/writer
+  docker exec --user writer-host:writer-agent writer-server-dev writer serve health --data-dir /data/writer
+  ```
+  Delete `packaging/docker/writer-desktop` after building (it is not committed). Every `docker exec` names `--user writer-host:writer-agent`: a bare `docker exec` runs as root and leaves files in `/data/writer` owned by root.
+
 ## Linux requirements
 
 Every Linux package (AppImage, `.deb`, `.rpm`, `pacman`) is built on Ubuntu 26.04, so the binary links that release's glibc: it runs on glibc 2.43 or newer (the Ubuntu 26.04 era) and needs WebKitGTK 2.40 or newer at run time. An older distribution cannot use any of them: the `.deb`/`.rpm`/`pacman` do not help, they carry the same binary. A build step prints the highest `GLIBC_` symbol the binary needs (`scripts/release.mjs glibc`, `objdump -T`) and fails when it is above `glibcFloor` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json), the one place the floor is kept; raising it is a decision, and this section and the README's Install list change with it. Supporting older distributions means building on an older base, which is not planned.

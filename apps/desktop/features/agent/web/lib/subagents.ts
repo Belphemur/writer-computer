@@ -26,6 +26,8 @@ import {
 } from "./tool-kinds";
 import type { Block, Chat, SubagentMeta, SubagentResume, ToolBlock, Turn } from "./transcript";
 import { rowLabel, writerCallOf } from "./writer-call";
+import { trimNoteWs } from "./chat-note";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 
 /** A launch call: the tool that starts a sub-agent (`Agent`, `Task`), or one that resumes an ended
  *  one (`SendMessage`, role `resume`), by the tools registry. */
@@ -110,10 +112,11 @@ export const isListed = (b: Block, reported: boolean): boolean =>
  *  in its place; less a text block equal to it (the sub-agent's closing text is its report: not
  *  shown twice). */
 function listedBlocks(blocks: readonly Block[], report: string): Block[] {
-  const shown = report.trim();
+  const shown = trimNoteWs(report);
   // the report is kept cut at the cap: the closing text is compared as it would be kept
   return blocks.filter(
-    (b) => isListed(b, shown !== "") && !(b.kind === "text" && keptReport(b.text).trim() === shown),
+    (b) =>
+      isListed(b, shown !== "") && !(b.kind === "text" && trimNoteWs(keptReport(b.text)) === shown),
   );
 }
 
@@ -166,7 +169,7 @@ export function subagentTask(run: SubagentSegmentData): string {
 /** The longest report a run keeps (the latest run's and each earlier run's), in the chat note and
  *  in the live chat alike, so a reopened chat reads like the live one. Counted in characters
  *  (code points, `Array.from`), so a cut never splits an emoji. */
-export const MAX_SUBAGENT_SUMMARY_CHARS = 16 * 1024;
+export const MAX_SUBAGENT_SUMMARY_CHARS = handoffSpec.subagentSummaryChars;
 
 /** A report as a run keeps it: whole up to [`MAX_SUBAGENT_SUMMARY_CHARS`] characters; a longer
  *  one cut there and ended with "…", so a cut report is one character longer than any whole one
@@ -187,13 +190,17 @@ export const REPORT_CUT_TEXT = `Report cut at ${MAX_SUBAGENT_SUMMARY_CHARS / 102
  *  else what the chat note kept, else the sub-agent's own closing text. Never read from a tool
  *  row. */
 export function subagentSummary(run: SubagentSegmentData): string {
-  if (run.meta?.summary?.trim()) return run.meta.summary.trim();
+  const summary = trimNoteWs(run.meta?.summary ?? "");
+  if (summary) return summary;
   // the latest run's own closing text: never an earlier run's (before the last restart)
   const parts = runParts(run);
   const latest = parts[parts.length - 1]!.blocks;
   for (let i = latest.length - 1; i >= 0; i--) {
     const b = latest[i]!;
-    if (b.kind === "text" && b.text.trim()) return b.text.trim();
+    if (b.kind === "text") {
+      const text = trimNoteWs(b.text);
+      if (text) return text;
+    }
   }
   return "";
 }

@@ -6,7 +6,7 @@
 //! the only guard, so it is mandatory for every registered feature. (The end-to-end IPC/ACL test
 //! under Tauri's mock runtime needs the `tauri` `test` feature and is pending approval.)
 
-use super::{fixture, registry, Feature, Manifest};
+use super::{fixture, registry, tauri_registry, Feature, Manifest};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -364,8 +364,8 @@ fn fixture_dir() -> PathBuf {
     crate_dir().join("tests/fixtures/features/fixture-hello")
 }
 
-fn fixture_def() -> &'static dyn Feature<Wry> {
-    fixture::registry::<Wry>().remove(0)
+fn fixture_def() -> &'static dyn Feature {
+    fixture::registry().remove(0)
 }
 
 fn fixture_checks(
@@ -409,24 +409,71 @@ fn check_namespaces(features: &[Namespaced]) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn every_registered_feature_matches_its_folder_capability_and_settings() {
-    let defs = registry::<Wry>();
-    let features_dir = crate_dir().join("../features");
-    let shared = shared_schema();
-    let merged_keys: Vec<String> = crate::config::settings_schema()
+/// The keys of the merged schema view for `features` (`config::schema_of`), for one host kind.
+fn schema_keys(features: &[&'static dyn Feature], host_kind: super::HostKind) -> Vec<String> {
+    crate::config::schema_of(features, host_kind)
         .into_iter()
         .map(|d| d.key)
+        .collect()
+}
+
+/// A feature's fragment must be merged exactly in the schema views of the hosts that run it
+/// (`HostKind::runs_feature`): a `hostOnly` feature or a child of a `hostOnly` parent is in the
+/// host view only when the host runs it and never in the desktop view; a desktop feature's
+/// fragment is in the desktop view and not in the host view. Returns the fragment's keys.
+fn check_fragment_views(
+    shared: &Value,
+    m: &Manifest,
+    own: &[Value],
+    desktop_keys: &[String],
+    host_keys: &[String],
+    all: &[Manifest],
+) -> Result<Vec<String>, String> {
+    let keys: Vec<String> = own
+        .iter()
+        .filter_map(|e| e["key"].as_str().map(String::from))
         .collect();
+    for (host_kind, view) in [
+        (super::HostKind::Desktop, ("desktop", desktop_keys)),
+        (super::HostKind::Host, ("host", host_keys)),
+    ] {
+        let (name, view) = view;
+        if host_kind.runs_feature(m, all) {
+            check_fragment_merged(shared, own, view)?;
+        } else if let Some(leaked) = keys.iter().find(|k| view.contains(k)) {
+            return Err(format!(
+                "{}: fragment key {leaked} leaked into the {name} schema",
+                m.id
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+#[test]
+fn every_registered_feature_matches_its_folder_capability_and_settings() {
+    let defs = registry();
+    let tauri = tauri_registry::<Wry>();
+    let features_dir = crate_dir().join("../features");
+    let shared = shared_schema();
+    let all = super::manifests_of(defs);
+    let desktop_keys = schema_keys(defs, super::HostKind::Desktop);
+    let host_keys = schema_keys(defs, super::HostKind::Host);
     let mut ids = BTreeSet::new();
     let mut namespaces: Vec<Namespaced> = Vec::new();
-    for def in &defs {
+    for def in defs {
         let m = def.manifest().expect("feature.json parses");
+        super::check_host_flags(&m).unwrap();
         assert!(ids.insert(m.id.clone()), "duplicate feature id {}", m.id);
         let dir = features_dir.join(&m.id);
         assert_eq!(read_json(&dir.join("feature.json"))["id"], json!(m.id));
         // A feature with hooks or events but no commands has no plugin and no ACL.
-        let plugin = def.invoke_handler().map(|h| super::plugin_of(&m.id, h));
+        let plugin = tauri
+            .iter()
+            .copied()
+            .find(|f| f.manifest().is_ok_and(|fm| fm.id == m.id))
+            .and_then(|f| f.invoke_handler())
+            .map(|h| super::plugin_of(&m.id, h));
         assert_eq!(
             plugin.is_some(),
             !m.rust.commands.is_empty(),
@@ -454,11 +501,8 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
         let mut keys = Vec::new();
         if let Some(raw) = def.settings_source() {
             let own = fragment_entries(&m, raw).unwrap();
-            check_fragment_merged(&shared, &own, &merged_keys).unwrap();
-            keys = own
-                .iter()
-                .filter_map(|e| e["key"].as_str().map(String::from))
-                .collect();
+            keys =
+                check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys, &all).unwrap();
         }
         namespaces.push((
             m.id.clone(),
@@ -482,6 +526,7 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
                 .unwrap()
                 .to_string();
             let m = read_manifest(&entry.path().join("feature.json"));
+            super::check_host_flags(&m).unwrap();
             if !m.has_rust() && !ids.contains(&id) {
                 assert!(
                     !entry.path().join("settings.schema.json").exists(),
@@ -512,10 +557,161 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
     }
 }
 
+/// The host-flag contract (SPECs/server-mode-spec.md 2.2): the desktop and host plans follow
+/// `host`/`hostOnly`, and a `hostOnly` fixture that ships a settings fragment passes the same
+/// schema-view checks as a registered feature.
+#[test]
+fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = super::tests::settings_with(dir.path(), &[]);
+    let ids = |kind: super::HostKind| -> Vec<String> {
+        super::plan(registry(), &settings, kind)
+            .into_iter()
+            .map(|f| f.manifest().unwrap().id)
+            .collect()
+    };
+    let desktop = ids(super::HostKind::Desktop);
+    for id in ["agent", "git", "skills", "python", "opencode"] {
+        assert!(
+            desktop.contains(&id.to_string()),
+            "{id} missing from desktop plan"
+        );
+    }
+    for f in registry() {
+        let m = f.manifest().unwrap();
+        if m.host_only {
+            assert!(
+                !desktop.contains(&m.id),
+                "{}: a hostOnly feature is planned on the desktop",
+                m.id
+            );
+        }
+    }
+    // The shipped `host: true` set today is `code-files` (top-level, planned alone) and `python`,
+    // nested under `agent` whose manifest has no `host` flag, plus the host-only `gateway` whose
+    // switch is off by default. The parent-chain rule keeps the `host: true` child of a non-host
+    // parent out of the host plan, so with the default settings the host plans only `code-files`.
+    let host = ids(super::HostKind::Host);
+    assert_eq!(host, ["code-files"]);
+    // With the gateway switch on, the host plans it last and the desktop still skips it.
+    let gateway_on = super::tests::settings_with(dir.path(), &[("features.gateway.enabled", true)]);
+    let host_on: Vec<String> = super::plan(registry(), &gateway_on, super::HostKind::Host)
+        .into_iter()
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    assert!(
+        host_on.contains(&"gateway".to_string()),
+        "the gateway is a host feature: {host_on:?}"
+    );
+    assert_eq!(host_on.last().map(String::as_str), Some("gateway"));
+    let desktop_on: Vec<String> = super::plan(registry(), &gateway_on, super::HostKind::Desktop)
+        .into_iter()
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    assert!(
+        !desktop_on.contains(&"gateway".to_string()),
+        "a hostOnly feature never loads on the desktop"
+    );
+    let all: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
+    let python = all.iter().find(|m| m.id == "python").unwrap();
+    let agent = all.iter().find(|m| m.id == "agent").unwrap();
+    let code_files = all.iter().find(|m| m.id == "code-files").unwrap();
+    assert!(python.host && !agent.host && python.parent.as_deref() == Some("agent"));
+    assert!(code_files.host && code_files.parent.is_none());
+    assert!(!super::HostKind::Host.runs_feature(python, &all));
+    assert!(super::HostKind::Host.runs_feature(code_files, &all));
+    for m in &all {
+        let expected =
+            super::HostKind::Host.runs_feature(m, &all) && super::is_enabled(&settings, m);
+        assert_eq!(
+            host.contains(&m.id),
+            expected,
+            "{}: host plan disagrees with host flags and switch",
+            m.id
+        );
+    }
+    // a `host: true` child whose parent is not host-flagged is not planned on the host
+    let with_child: Vec<&'static dyn Feature> =
+        vec![&fixture::FixtureHello, &fixture::FixtureHostChild];
+    let child_plan: Vec<String> = super::plan(&with_child, &settings, super::HostKind::Host)
+        .into_iter()
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    assert!(child_plan.is_empty(), "{child_plan:?}");
+
+    // a desktop-visible child of a hostOnly parent is not run on the desktop either: the same
+    // fixture pair the TS `desktopManifests` test pins
+    let pair = [
+        fixture::FixtureHostOnlyParent.manifest().unwrap(),
+        fixture::FixtureDesktopChild.manifest().unwrap(),
+        fixture::FixtureHello.manifest().unwrap(),
+    ];
+    assert!(
+        !super::HostKind::Desktop.runs_feature(&pair[1], &pair),
+        "a desktop child of a hostOnly parent must not run on the desktop"
+    );
+    assert!(super::HostKind::Desktop.runs_feature(&pair[2], &pair));
+
+    let shared = shared_schema();
+    let defs: Vec<&'static dyn Feature> = vec![&fixture::FixtureHostOnly];
+    let all = super::manifests_of(&defs);
+    let desktop_keys = schema_keys(&defs, super::HostKind::Desktop);
+    let host_keys = schema_keys(&defs, super::HostKind::Host);
+    let m = defs[0].manifest().unwrap();
+    super::check_host_flags(&m).unwrap();
+    let own = fragment_entries(&m, fixture::HOST_ONLY_SETTINGS).unwrap();
+    let keys = check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys, &all).unwrap();
+    assert_eq!(keys, ["fixture-host-only.mode"]);
+    assert!(host_keys.contains(&keys[0]));
+    assert!(!desktop_keys.contains(&keys[0]));
+    // The same check refuses a hostOnly fragment that leaks into the desktop schema.
+    let err = check_fragment_views(&shared, &m, &own, &host_keys, &host_keys, &all).unwrap_err();
+    assert!(err.contains("leaked into the desktop schema"), "{err}");
+}
+
+/// The production schema builder (`config::schema_of` → `features::settings_fragments_of`) runs the
+/// one host-kind rule: the fixture list's `hostOnly` fragment is in the host view only, a desktop
+/// child of the `hostOnly` parent has no key in either view, and the desktop fixture's fragment
+/// stays out of the host view.
+#[test]
+fn the_schema_builder_keeps_host_only_fragments_and_their_children_out_of_desktop() {
+    let features: Vec<&'static dyn Feature> = vec![
+        &fixture::FixtureHostOnlyParent,
+        &fixture::FixtureDesktopChild,
+        &fixture::FixtureHostOnly,
+        &fixture::FixtureHello,
+    ];
+    let all = super::manifests_of(&features);
+    let shared = shared_schema();
+    let desktop_keys = schema_keys(&features, super::HostKind::Desktop);
+    let host_keys = schema_keys(&features, super::HostKind::Host);
+    assert!(desktop_keys.contains(&"fixture-hello.greeting".to_string()));
+    assert!(!desktop_keys.contains(&"fixture-host-only.mode".to_string()));
+    assert!(!desktop_keys.contains(&"fixture-desktop-child.mode".to_string()));
+    assert!(host_keys.contains(&"fixture-host-only.mode".to_string()));
+    assert!(!host_keys.contains(&"fixture-hello.greeting".to_string()));
+    assert!(!host_keys.contains(&"fixture-desktop-child.mode".to_string()));
+    for (def, settings) in [
+        (
+            &fixture::FixtureHostOnly as &'static dyn Feature,
+            fixture::HOST_ONLY_SETTINGS,
+        ),
+        (
+            &fixture::FixtureDesktopChild as &'static dyn Feature,
+            fixture::DESKTOP_CHILD_SETTINGS,
+        ),
+    ] {
+        let m = def.manifest().unwrap();
+        super::check_host_flags(&m).unwrap();
+        let own = fragment_entries(&m, settings).unwrap();
+        check_fragment_views(&shared, &m, &own, &desktop_keys, &host_keys, &all).unwrap();
+    }
+}
+
 #[test]
 fn every_feature_names_its_file_kinds_in_the_manifest_and_gates_only_its_own() {
     use crate::index::kinds::Gate;
-    for def in registry::<Wry>() {
+    for def in registry() {
         let m = def.manifest().expect("feature.json parses");
         let declared: Vec<&str> = def.file_kinds().iter().map(|k| k.id).collect();
         assert_eq!(
@@ -776,7 +972,7 @@ fn a_contribution_id_must_be_namespaced_and_unique() {
 
 /// What a feature's socket commands must look like (`Feature::ipc_commands`): named `<id>:<name>`
 /// so two features and the core never share a name, and tied to the feature's own switch.
-fn check_ipc_commands(def: &dyn Feature<Wry>) -> Result<(), String> {
+fn check_ipc_commands(def: &dyn Feature) -> Result<(), String> {
     let m = def.manifest().map_err(|e| e.to_string())?;
     let core: Vec<&str> = crate::ipc::commands::CORE
         .iter()
@@ -807,10 +1003,7 @@ fn check_ipc_commands(def: &dyn Feature<Wry>) -> Result<(), String> {
 #[test]
 fn every_feature_socket_command_is_namespaced_unique_and_tied_to_its_feature() {
     let mut seen = BTreeSet::new();
-    for def in registry::<Wry>()
-        .into_iter()
-        .chain(fixture::registry::<Wry>())
-    {
+    for def in registry().iter().copied().chain(fixture::registry()) {
         check_ipc_commands(def).unwrap();
         for c in def.ipc_commands() {
             assert!(seen.insert(c.name()), "duplicate ipc command {}", c.name());
@@ -827,7 +1020,7 @@ fn a_socket_command_that_is_not_namespaced_or_names_another_feature_fails_the_co
     use crate::ipc::{boxed, IpcCommand, VaultRule};
     use std::time::Duration;
     struct Bad(&'static [IpcCommand]);
-    impl<R: tauri::Runtime> Feature<R> for Bad {
+    impl Feature for Bad {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"bad","name":"Bad"}"#
         }
@@ -964,10 +1157,7 @@ fn an_unknown_parent_a_two_level_chain_or_a_cycle_fails_the_contract() {
 
 #[test]
 fn every_parent_comes_before_its_children_in_the_registry() {
-    let manifests: Vec<Manifest> = registry::<Wry>()
-        .iter()
-        .map(|f| f.manifest().unwrap())
-        .collect();
+    let manifests: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
     for (i, m) in manifests.iter().enumerate() {
         if let Some(parent) = &m.parent {
             let at = manifests.iter().position(|p| &p.id == parent);
@@ -978,4 +1168,101 @@ fn every_parent_comes_before_its_children_in_the_registry() {
             );
         }
     }
+}
+
+/// The shipped host-only gateway fragment, its schema defaults/bounds and its round trip through
+/// the host settings path (SPECs/server-mode-spec.md §8).
+#[test]
+fn gateway_host_only_fragment_schema_defaults_and_bounds_are_contract_pinned() {
+    use super::HostKind;
+    use crate::config::{ConfigValue, Settings};
+
+    let gateway = registry()
+        .iter()
+        .copied()
+        .find(|f| f.manifest().is_ok_and(|m| m.id == "gateway"))
+        .expect("gateway feature is registered");
+    let manifest = gateway.manifest().unwrap();
+    assert!(manifest.host && manifest.host_only);
+    let fragment = gateway
+        .settings_source()
+        .expect("gateway ships a settings fragment");
+    assert_eq!(
+        fragment,
+        include_str!("../../../features/gateway/settings.schema.json")
+    );
+    assert!(super::settings_fragments_of(registry(), HostKind::Host).contains(&fragment));
+    assert!(!super::settings_fragments_of(registry(), HostKind::Desktop).contains(&fragment));
+
+    let desktop = crate::config::settings_schema();
+    assert!(
+        desktop.iter().all(|d| !d.key.starts_with("gateway.")),
+        "no gateway key leaks into the desktop schema"
+    );
+    let host = crate::config::settings_schema_with(HostKind::Host);
+    let timeout = host
+        .iter()
+        .find(|d| d.key == "gateway.approval-timeout")
+        .expect("host schema carries the gateway timeout");
+    assert_eq!(timeout.default, ConfigValue::Number(300.0));
+    assert_eq!(timeout.min, Some(10.0));
+    assert_eq!(timeout.max, Some(3600.0));
+    let approvals = host
+        .iter()
+        .find(|d| d.key == "gateway.command-approvals")
+        .expect("host schema carries command approvals");
+    assert_eq!(approvals.default, ConfigValue::Bool(false));
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::new_with_schema(dir.path().to_path_buf(), HostKind::Host).unwrap();
+    assert_eq!(
+        settings.get_global_or_default("gateway.command-approvals"),
+        Some(&ConfigValue::Bool(false))
+    );
+    assert_eq!(
+        settings.get_global_or_default("gateway.approval-timeout"),
+        Some(&ConfigValue::Number(300.0))
+    );
+
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host_settings =
+        Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+    let serve_host =
+        crate::serve::ServeHost::new(data.path().to_path_buf(), root, host_settings).unwrap();
+    assert_eq!(
+        crate::features::host::Host::global_setting(&serve_host, "gateway.command-approvals"),
+        Some(ConfigValue::Bool(false))
+    );
+    crate::features::host::Host::write_global_setting(
+        &serve_host,
+        "gateway.command-approvals",
+        ConfigValue::Bool(true),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::features::host::Host::global_setting(&serve_host, "gateway.command-approvals"),
+        Some(ConfigValue::Bool(true))
+    );
+
+    // non-vacuity: a desktop view carrying the gateway key fails the exclusion assertion
+    let all: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
+    let own = fragment_entries(&manifest, fragment).unwrap();
+    let host_keys: Vec<String> = host.iter().map(|d| d.key.clone()).collect();
+    let desktop_with_leak: Vec<String> = desktop
+        .iter()
+        .map(|d| d.key.clone())
+        .chain(std::iter::once("gateway.homeserver".to_string()))
+        .collect();
+    let err = check_fragment_views(
+        &shared_schema(),
+        &manifest,
+        &own,
+        &desktop_with_leak,
+        &host_keys,
+        &all,
+    )
+    .unwrap_err();
+    assert!(err.contains("leaked into the desktop schema"), "{err}");
 }

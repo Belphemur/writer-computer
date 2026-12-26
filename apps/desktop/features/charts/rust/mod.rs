@@ -32,7 +32,7 @@ mod table;
 mod wire;
 
 use crate::cli::registry::CommandSpec;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use crate::index::kinds::FileKind;
 use crate::ipc::IpcCommand;
 use crate::managed_skills::{BundledFile, BundledSkill};
@@ -50,14 +50,9 @@ static SKILLS: &[BundledSkill] = &[BundledSkill {
     }],
 }];
 
-impl<R: Runtime> Feature<R> for Charts {
+impl Feature for Charts {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
-    }
-
-    /// `plugin:charts|*`; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
     fn cli_commands(&self) -> &'static [CommandSpec] {
@@ -74,6 +69,13 @@ impl<R: Runtime> Feature<R> for Charts {
 
     fn skills(&self) -> &'static [BundledSkill] {
         SKILLS
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Charts {
+    /// `plugin:charts|*`; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 

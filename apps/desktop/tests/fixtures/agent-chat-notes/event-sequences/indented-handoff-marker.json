@@ -1,0 +1,28 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Discussing the format",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Discussing the format:\n  <!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5,\"source\":\"agent\",\"summary\":\"Goal\"} -->\n  <!-- writer:handoff is indented -->\n<!-- writer:handoff is escaped at column 0\nDone.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [],
+  "steps": [],
+  "now": 1794906726123,
+  "owner": null
+}

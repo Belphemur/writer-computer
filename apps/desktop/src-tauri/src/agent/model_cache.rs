@@ -72,8 +72,9 @@ pub fn ask_and_keep(
     program: &Path,
     data_dir: Option<&Path>,
     backend: &str,
+    injected: &[(String, String)],
 ) -> Result<Vec<AgentModel>, ModelsFailure> {
-    let models = ops.models(spawner, program)?;
+    let models = ops.models(spawner, program, injected)?;
     if let Some(dir) = data_dir {
         if let Err(e) = write(dir, backend, &models) {
             log::warn!(target: "agent", "agent: the model list was not kept: {e}");

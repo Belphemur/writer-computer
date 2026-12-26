@@ -6,17 +6,18 @@ use super::lifecycle_tests::{app_keeping, write_switch};
 use super::tests::settings_with;
 use super::*;
 use crate::managed_skills::BundledSkill;
+use parking_lot::Mutex;
 use tauri::test::MockRuntime;
 
 struct Mother;
-impl<R: Runtime> Feature<R> for Mother {
+impl Feature for Mother {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"nest-mother","name":"Mother"}"#
     }
 }
 
 struct Daughter;
-impl<R: Runtime> Feature<R> for Daughter {
+impl Feature for Daughter {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"nest-daughter","name":"Daughter","parent":"nest-mother"}"#
     }
@@ -33,7 +34,7 @@ impl<R: Runtime> Feature<R> for Daughter {
 static MOTHER: Mother = Mother;
 static DAUGHTER: Daughter = Daughter;
 
-fn pair() -> Vec<&'static dyn Feature<MockRuntime>> {
+fn pair() -> Vec<&'static dyn Feature> {
     vec![&MOTHER, &DAUGHTER]
 }
 
@@ -45,10 +46,14 @@ fn live(app: &AppHandle<MockRuntime>) -> (bool, bool) {
 fn the_plan_holds_a_child_whose_parent_or_own_switch_is_off() {
     let ids = |settings: &[(&str, bool)]| -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
-        plan(pair(), &settings_with(dir.path(), settings))
-            .into_iter()
-            .map(id_of)
-            .collect()
+        plan(
+            &pair(),
+            &settings_with(dir.path(), settings),
+            HostKind::Desktop,
+        )
+        .into_iter()
+        .map(id_of)
+        .collect()
     };
     assert_eq!(ids(&[]), ["nest-mother", "nest-daughter"]);
     assert_eq!(
@@ -147,7 +152,7 @@ fn with_the_agent_off_the_python_skill_is_held_whatever_its_own_switch() {
 static STOPS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 struct Recording(&'static str, &'static str);
-impl<R: Runtime> Feature<R> for Recording {
+impl Feature for Recording {
     fn manifest_source(&self) -> &'static str {
         self.1
     }
@@ -191,7 +196,7 @@ fn the_manifests_are_parsed_once_and_liveness_never_parses_again() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static PARSED: AtomicUsize = AtomicUsize::new(0);
     struct Counting;
-    impl<R: Runtime> Feature<R> for Counting {
+    impl Feature for Counting {
         fn manifest_source(&self) -> &'static str {
             PARSED.fetch_add(1, Ordering::SeqCst);
             r#"{"id":"nest-daughter","name":"Daughter","parent":"nest-mother"}"#
@@ -200,8 +205,9 @@ fn the_manifests_are_parsed_once_and_liveness_never_parses_again() {
     static COUNTING: Counting = Counting;
     let (app, _dir) = app_keeping(vec![&MOTHER, &COUNTING]);
     let h = app.handle();
+    let features = h.state::<Arc<Features>>();
     assert_eq!(
-        lifecycle::parent_of(h, "nest-daughter").as_deref(),
+        lifecycle::parent_of(&features, "nest-daughter").as_deref(),
         Some("nest-mother")
     );
     let before = PARSED.load(Ordering::SeqCst);

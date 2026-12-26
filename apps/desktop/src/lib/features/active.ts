@@ -5,10 +5,10 @@
 // (settings and health stores, the manifests): page-kind routing reads it at startup.
 import { useFeatureHealth, isOffForSession } from "@/stores/feature-health-store";
 import { useSettingsStore } from "@/stores/settings-store";
-import { FEATURE_MANIFESTS, isFeatureEnabled } from "./manifests";
+import { DESKTOP_MANIFESTS, isFeatureEnabled } from "./manifests";
 
 export function isFeatureActive(id: string): boolean {
-  const manifest = FEATURE_MANIFESTS.find((m) => m.id === id);
+  const manifest = DESKTOP_MANIFESTS.find((m) => m.id === id);
   if (!manifest) return false;
   return (
     isFeatureEnabled(manifest, useSettingsStore.getState().settings) &&

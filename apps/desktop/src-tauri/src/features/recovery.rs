@@ -21,6 +21,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Launches in a row that never became ready before the next launch is a safe-mode launch.
 pub const SAFE_MODE_AFTER: u32 = 2;
@@ -44,6 +45,10 @@ pub struct Marker {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setting: Option<String>,
+    /// The run that wrote the marker (see [`run_id`]): a marker from another run is a crash even
+    /// when the pid is the same, as PID 1 is after a container restart.
+    #[serde(default)]
+    pub run: String,
 }
 
 /// Native code of feature `id` that stays live in process `pid` until a clean exit.
@@ -54,6 +59,17 @@ pub struct Active {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setting: Option<String>,
+    /// The run that wrote the entry (see [`Marker::run`]).
+    #[serde(default)]
+    pub run: String,
+}
+
+/// This process's run id: one random value per launch, written into every crash marker and
+/// entry so recovery tells this run from an earlier one even when the pid is unchanged (PID 1
+/// in a container after a restart).
+pub fn run_id() -> &'static str {
+    static RUN: OnceLock<String> = OnceLock::new();
+    RUN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -83,11 +99,12 @@ pub struct Found {
     pub failed_startups: u32,
 }
 
-/// The decision, pure. A marker or active entry written by `own_pid` is ours, not a crash; one
-/// from another process is a crash of that feature, blamed on its narrowest setting unless
-/// `is_on(setting)` says it is already off (nothing to turn off, no notice). `failed_startups`
-/// counts earlier launches that never became ready.
-pub fn recover(found: &Found, own_pid: u32, is_on: &dyn Fn(&str) -> bool) -> Plan {
+/// The decision, pure. A marker or active entry written by this run (`own_run`, see [`run_id`])
+/// is ours, not a crash; one from any other run is a crash of that feature, blamed on its
+/// narrowest setting unless `is_on(setting)` says it is already off (nothing to turn off, no
+/// notice). The pid alone cannot tell: in a container every launch is PID 1.
+/// `failed_startups` counts earlier launches that never became ready.
+pub fn recover(found: &Found, own_run: &str, is_on: &dyn Fn(&str) -> bool) -> Plan {
     let mut plan = Plan {
         safe_mode: found.failed_startups >= SAFE_MODE_AFTER,
         ..Plan::default()
@@ -102,10 +119,10 @@ pub fn recover(found: &Found, own_pid: u32, is_on: &dyn Fn(&str) -> bool) -> Pla
             });
         }
     };
-    if let Some(m) = found.inside.as_ref().filter(|m| m.pid != own_pid) {
+    if let Some(m) = found.inside.as_ref().filter(|m| m.run != own_run) {
         blame(&m.id, &m.setting, &m.boundary);
     }
-    for a in found.active.iter().filter(|a| a.pid != own_pid) {
+    for a in found.active.iter().filter(|a| a.run != own_run) {
         blame(&a.id, &a.setting, "native");
     }
     plan
@@ -208,16 +225,17 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
-    const ME: u32 = 100;
-    const OTHER: u32 = 200;
+    const OWN: &str = "run-own";
+    const OTHER: &str = "run-other";
 
-    fn marker(id: &str, pid: u32, setting: Option<&str>) -> Marker {
+    fn marker(id: &str, run: &str, setting: Option<&str>) -> Marker {
         Marker {
             id: id.into(),
             boundary: "setup".into(),
-            pid,
+            pid: 100,
             at: 1,
             setting: setting.map(String::from),
+            run: run.into(),
         }
     }
 
@@ -231,7 +249,7 @@ mod tests {
             inside: Some(marker("fx-native", OTHER, None)),
             ..Found::default()
         };
-        let plan = recover(&found, ME, &all_on);
+        let plan = recover(&found, OWN, &all_on);
         assert_eq!(plan.disable.len(), 1);
         assert_eq!(plan.disable[0].id, "fx-native");
         assert_eq!(plan.disable[0].setting, "features.fx-native.enabled");
@@ -240,13 +258,25 @@ mod tests {
     }
 
     #[test]
-    fn an_own_pid_or_absent_marker_does_nothing() {
+    fn an_own_run_or_absent_marker_does_nothing_and_same_pid_other_run_is_a_crash() {
         let own = Found {
-            inside: Some(marker("a", ME, None)),
+            inside: Some(marker("a", OWN, None)),
             ..Found::default()
         };
-        assert_eq!(recover(&own, ME, &all_on), Plan::default());
-        assert_eq!(recover(&Found::default(), ME, &all_on), Plan::default());
+        assert_eq!(recover(&own, OWN, &all_on), Plan::default());
+        assert_eq!(recover(&Found::default(), OWN, &all_on), Plan::default());
+        // same pid, earlier run (a container restart is PID 1 again): still a crash
+        let same_pid_other_run = Found {
+            inside: Some(marker("a", OTHER, None)),
+            ..Found::default()
+        };
+        assert_eq!(recover(&same_pid_other_run, OWN, &all_on).disable.len(), 1);
+        // a legacy marker without a run id is from an earlier run too
+        let legacy = Found {
+            inside: Some(marker("a", "", None)),
+            ..Found::default()
+        };
+        assert_eq!(recover(&legacy, OWN, &all_on).disable.len(), 1);
     }
 
     #[test]
@@ -254,17 +284,18 @@ mod tests {
         let found = Found {
             active: vec![Active {
                 id: "fx-native".into(),
-                pid: OTHER,
+                pid: 100,
                 at: 1,
                 setting: Some("features.fx-native.native".into()),
+                run: OTHER.into(),
             }],
             ..Found::default()
         };
-        let plan = recover(&found, ME, &all_on);
+        let plan = recover(&found, OWN, &all_on);
         assert_eq!(plan.disable[0].setting, "features.fx-native.native");
         assert_eq!(plan.disable[0].boundary, "native");
         // already off: nothing to do and no notice
-        let off = recover(&found, ME, &|k| k != "features.fx-native.native");
+        let off = recover(&found, OWN, &|k| k != "features.fx-native.native");
         assert!(off.disable.is_empty());
     }
 
@@ -274,13 +305,14 @@ mod tests {
             inside: Some(marker("a", OTHER, Some("features.a.native"))),
             active: vec![Active {
                 id: "a".into(),
-                pid: OTHER,
+                pid: 100,
                 at: 1,
                 setting: Some("features.a.native".into()),
+                run: OTHER.into(),
             }],
             ..Found::default()
         };
-        assert_eq!(recover(&found, ME, &all_on).disable.len(), 1);
+        assert_eq!(recover(&found, OWN, &all_on).disable.len(), 1);
     }
 
     #[test]
@@ -289,10 +321,10 @@ mod tests {
             failed_startups: n,
             ..Found::default()
         };
-        assert!(!recover(&found(0), ME, &all_on).safe_mode);
-        assert!(!recover(&found(1), ME, &all_on).safe_mode);
-        assert!(recover(&found(2), ME, &all_on).safe_mode);
-        assert!(recover(&found(5), ME, &all_on).safe_mode);
+        assert!(!recover(&found(0), OWN, &all_on).safe_mode);
+        assert!(!recover(&found(1), OWN, &all_on).safe_mode);
+        assert!(recover(&found(2), OWN, &all_on).safe_mode);
+        assert!(recover(&found(5), OWN, &all_on).safe_mode);
 
         let dir = tempfile::tempdir().unwrap();
         let files = Files::new(dir.path());
@@ -307,13 +339,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::new(dir.path());
         assert!(files.read_all().inside.is_none());
-        let m = marker("a", ME, Some("features.a.native"));
+        let m = marker("a", OWN, Some("features.a.native"));
         files.write_inside(&m);
         let active = Active {
             id: "a".into(),
-            pid: ME,
+            pid: 100,
             at: 2,
             setting: None,
+            run: OWN.into(),
         };
         files.write_active(std::slice::from_ref(&active));
         let found = files.read_all();
@@ -335,6 +368,6 @@ mod tests {
         let found = files.read_all();
         assert!(found.inside.is_none() && found.active.is_empty());
         assert_eq!(found.failed_startups, 0);
-        assert_eq!(recover(&found, ME, &all_on), Plan::default());
+        assert_eq!(recover(&found, OWN, &all_on), Plan::default());
     }
 }

@@ -166,8 +166,9 @@ pub async fn plugins_set_trust(
 pub fn stop_vault_work(app: &tauri::AppHandle, root: &Path) {
     app.state::<StreamRegistry>().cancel_root(root);
     app.state::<ProcManager>().kill_root(root);
-    if let Some(agents) =
-        crate::features::state_of::<_, crate::agent::session::AgentSessions>(app, "agent")
+    if let Some(agents) = app
+        .try_state::<Arc<crate::features::runtime::Features>>()
+        .and_then(|features| crate::features::agent_sessions(&features))
     {
         agents.kill_root(root);
     }
@@ -175,14 +176,14 @@ pub fn stop_vault_work(app: &tauri::AppHandle, root: &Path) {
 
 /// A window closed or left its vault: stop what its plugins and the features started for it
 /// (`features::Feature::on_workspace_close`).
-pub fn stop_window_work(app: &tauri::AppHandle, label: &str) {
+pub fn stop_window_work<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     stop_window_work_with(app, label, None);
 }
 
 /// [`stop_window_work`] with the feature hooks bounded: for a window's own teardown thread
 /// (`lib.rs`, `Destroyed`). A vault switch passes `None`: ordered, inline, nothing cut.
-pub fn stop_window_work_with(
-    app: &tauri::AppHandle,
+pub fn stop_window_work_with<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     label: &str,
     hooks: Option<crate::close::Limit>,
 ) {

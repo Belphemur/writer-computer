@@ -17,7 +17,8 @@ use crate::agent::events::*;
 use crate::agent::model_cache;
 use crate::agent::ports::InjectAgentsMd;
 use crate::agent::project_context::SourceIndex;
-use crate::agent::session::{Sink, StartParams, StartedIds};
+use crate::agent::session::{Sink, StartedIds};
+use crate::agent::start_assembly::{assemble_start, StartInput};
 use crate::commands::blocking;
 use crate::error::AppError;
 use serde::Serialize;
@@ -118,8 +119,20 @@ pub async fn agent_detect_binary<R: Runtime>(
 ) -> Result<AgentBinaryInfo, AppError> {
     let override_path = binary_override
         .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
-    let spawner = super::super::sessions(&app)?.spawner();
-    blocking(move || Ok(binary::detect(&spawner, override_path.as_deref()))).await
+    let sessions = super::super::sessions(&app)?;
+    let spawner = sessions.spawner();
+    let injected = sessions
+        .ports()
+        .credentials()
+        .injected_env_for(crate::agent::api::BACKEND_CLAUDE);
+    blocking(move || {
+        Ok(binary::detect(
+            &spawner,
+            override_path.as_deref(),
+            &injected,
+        ))
+    })
+    .await
 }
 
 /// `{ backend?: string | null }` -> the models the backend's program says it can run (Claude's
@@ -152,19 +165,25 @@ pub async fn agent_list_models<R: Runtime>(
             override_path.as_deref().unwrap_or(""),
             kept,
             || {
+                let spawner = sessions.spawner();
+                let injected = sessions
+                    .ports()
+                    .credentials()
+                    .injected_env_for(backend.id);
                 let program = backend
                     .ops()
-                    .find(override_path.as_deref())
+                    .find(&spawner, override_path.as_deref())
                     .ok_or_else(|| {
                         log::warn!(target: "agent", "agent: model list failed: the program was not found");
                         AppError::Refused("the program was not found".into())
                     })?;
                 let models = model_cache::ask_and_keep(
                     backend.ops(),
-                    &sessions.spawner(),
+                    &spawner,
                     &program,
                     data_dir.as_deref(),
                     backend.id,
+                    &injected,
                 )
                 .map_err(|failure| {
                     log::warn!(target: "agent", "agent: model list failed: {}", failure.describe());
@@ -225,26 +244,25 @@ pub async fn agent_start<R: Runtime>(
     let label = webview.label().to_string();
     let project = project_path.clone();
     let backend_id = backend.clone();
-    let params = StartParams {
-        label: label.clone(),
-        root: root.clone(),
-        request: StartSessionRequest {
-            chat_id,
-            project_path,
-            resume_session_id,
-            settings,
-            append_system_prompt,
-            backend,
-        },
-        inject_agents_md: inject_setting(&app, &label),
-        cli_dir: None,
-        skills_bundle: None,
-        user_skills: None,
-        denied_skills: Vec::new(),
-        sources: None,
-        sink: sink_for(&app, &label),
+    let request = StartSessionRequest {
+        chat_id,
+        project_path,
+        resume_session_id,
+        settings,
+        append_system_prompt,
+        backend,
     };
+    let inject_agents_md = inject_setting(&app, &label);
+    let sink = sink_for(&app, &label);
     blocking(move || {
+        // spec 3.1: a note owned by another device is read-only here, so no session starts
+        let device = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| crate::device::desktop_id(&dir));
+        let note_exists =
+            super::chats::note_owner_gate(&root, &request.chat_id, device.as_deref())?;
         let (user_skills, denied_skills) =
             user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
         // a project's sources resolve through the window's index, as the preview does
@@ -259,15 +277,27 @@ pub async fn agent_start<R: Runtime>(
                 }
             }
         });
-        let params = StartParams {
-            cli_dir: launcher_dir(&app),
-            skills_bundle: skills_bundle(&app),
-            user_skills,
-            denied_skills,
-            sources,
-            ..params
-        };
-        let started = sessions(&app)?.start(params).map_err(AppError::from);
+        let sessions = sessions(&app)?;
+        let params = assemble_start(
+            sessions.ports(),
+            Arc::new(super::super::desktop_chats(&app)),
+            StartInput {
+                label,
+                root,
+                request,
+                inject_agents_md,
+                cli_dir: launcher_dir(&app),
+                skills_bundle: skills_bundle(&app),
+                user_skills,
+                denied_skills,
+                sources,
+                sink,
+                origin: crate::agent::session::SessionOrigin::Desktop,
+                credentials: Arc::new(crate::agent::ports::NoCredentials),
+                note_exists: Some(note_exists),
+            },
+        );
+        let started = sessions.start(params).map_err(AppError::from);
         log::info!(
             target: "agent",
             "agent: start for chat {short} returned in {}ms (ok {})",

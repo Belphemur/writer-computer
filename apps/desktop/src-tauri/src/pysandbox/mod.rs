@@ -125,6 +125,8 @@ pub struct Machine<'a> {
     pub find: &'a dyn Fn(&str) -> Option<PathBuf>,
     pub env: &'a [(String, String)],
     pub data_dir: &'a Path,
+    /// The owning scope's spawner when one exists (a host child runs with its identity).
+    pub spawner: Option<&'a crate::features::scope::Spawner>,
 }
 
 /// Can a run on a staged root start here: the python [`toolchain::staged`] picks (the setting's, a
@@ -133,7 +135,7 @@ pub struct Machine<'a> {
 pub fn staged_root_runs(m: &Machine) -> bool {
     toolchain::staged(m.settings.binary.as_deref(), m.find).is_ok_and(|python| {
         toolchain::prefix(&python, m.env, None, m.data_dir).is_ok()
-            && toolchain::interpreter_runs(&python)
+            && toolchain::interpreter_runs(&python, m.spawner)
     })
 }
 

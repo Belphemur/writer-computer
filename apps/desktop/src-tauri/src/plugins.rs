@@ -235,11 +235,90 @@ pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> 
     write_atomic_with(dir, name, bytes, None)
 }
 
-/// [`write_atomic`] for a file only its owner may use: `mode` (`0o600` for a secret such as the IPC
-/// token, `0o700` for a script) is given at creation on Unix, so there is no moment with wider
-/// permissions and none before the rename that puts the file in place.
-pub fn write_atomic_private(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+/// [`write_atomic`] with an explicit Unix mode (`0o644` for agent-readable bundle files, `0o600`
+/// for a secret such as the IPC token, `0o700` for a script). The mode is applied to the temp
+/// file at creation and forced again after creation, so the rename lands the file with exactly
+/// that mode regardless of the process umask.
+pub(crate) fn write_atomic_mode(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
     write_atomic_with(dir, name, bytes, Some(mode))
+}
+
+/// [`write_atomic_mode`] for a file only its owner may use.
+pub fn write_atomic_private(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_atomic_mode(dir, name, bytes, mode)
+}
+
+/// Best-effort mode change: a filesystem may refuse chmod; the owner-only mode is the contract
+/// and callers report the failure (never silently ignore it).
+#[cfg(unix)]
+fn set_private_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_private_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Makes `dir` owner-only (`0o700`) where the filesystem allows it, as the host data dir and
+/// its private folders are (SPECs/server-mode-spec.md 2.1). The error says why chmod was refused.
+pub(crate) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    set_private_mode(dir, 0o700)
+}
+
+/// Makes `file` owner-only (`0o600`) where the filesystem allows it, as the host's log files are.
+pub(crate) fn make_private_file(file: &Path) -> std::io::Result<()> {
+    set_private_mode(file, 0o600)
+}
+
+fn not_plain(kind: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("not a plain {kind}"),
+    )
+}
+
+/// Requires `path` to be a plain directory when it exists (never a symlink or a file); a missing
+/// entry passes. The confinement rule for the host data dir's child folders (`control`, `logs`):
+/// `symlink_metadata` does not follow a link.
+pub(crate) fn require_plain_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(not_plain("directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`require_plain_dir`] then create `path` as a plain directory when it is missing.
+pub(crate) fn ensure_plain_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(not_plain("directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => require_plain_dir(path),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `path` is an existing plain regular file (never a symlink): `Ok(false)` when absent,
+/// `Err` when it exists as anything else.
+pub(crate) fn plain_file_present(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(not_plain("file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn write_atomic_with(
@@ -260,6 +339,11 @@ fn write_atomic_with(
         #[cfg(not(unix))]
         let _ = mode; // the Windows profile folder is already per-user
         let mut f = options.open(&tmp)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);

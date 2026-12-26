@@ -33,6 +33,11 @@ interface ProjectsState {
    *  `agent_update_project`, then the list entry is replaced by what was written. `null` removes
    *  the key. Rejects with the backend's message. */
   setAppearance: (path: string, next: ProjectAppearance) => Promise<void>;
+  /** The one write of a project's default agent (`writer-project-agent`): the existing partial
+   *  update; `""` removes the key. Rejects with the backend's message. */
+  setProjectAgent: (path: string, agent: string) => Promise<ProjectDetail>;
+  /** Replaces a listed project with a freshly read detail (the project home's read). */
+  syncProject: (detail: ProjectDetail) => void;
   clear: () => void;
 }
 
@@ -40,6 +45,24 @@ let refreshSeq = 0;
 
 function folderPathsOf(root: string, projects: ProjectDetail[]): Map<string, ProjectAppearance> {
   return new Map(projects.map((p) => [`${root}/${p.path}`, appearanceOf(p)]));
+}
+
+/** Replaces `written` in the list it belongs to, keeping the sidebar badge map in step. */
+function replacedProject(
+  s: Pick<ProjectsState, "projects" | "archived" | "folderPaths">,
+  written: ProjectDetail,
+  root: string | null,
+): Pick<ProjectsState, "projects" | "archived" | "folderPaths"> {
+  const swap = (list: ProjectDetail[]) =>
+    list.some((p) => p.path === written.path)
+      ? list.map((p) => (p.path === written.path ? written : p))
+      : list;
+  const projects = swap(s.projects);
+  return {
+    projects,
+    archived: swap(s.archived),
+    folderPaths: root ? folderPathsOf(root, projects) : s.folderPaths,
+  };
 }
 
 export const useProjectsStore = create<ProjectsState>((set) => ({
@@ -80,13 +103,35 @@ export const useProjectsStore = create<ProjectsState>((set) => ({
       color: next.color ?? "",
     });
     const root = useWorkspaceStore.getState().root;
+    set((s) => replacedProject(s, written, root));
+  },
+  setProjectAgent: async (path, agent) => {
+    const written = await projectClient.update(path, { projectAgent: agent });
+    const root = useWorkspaceStore.getState().root;
+    set((s) => replacedProject(s, written, root));
+    return written;
+  },
+  syncProject: (detail) => {
+    const root = useWorkspaceStore.getState().root;
     set((s) => {
-      const projects = s.projects.map((p) => (p.path === path ? written : p));
-      return { projects, folderPaths: root ? folderPathsOf(root, projects) : s.folderPaths };
+      const listed =
+        s.projects.some((p) => p.path === detail.path) ||
+        s.archived.some((p) => p.path === detail.path);
+      return listed ? replacedProject(s, detail, root) : s;
     });
   },
   clear: () => set({ projects: [], archived: [], folderPaths: new Map(), loadedRoot: null }),
 }));
+
+/** The project's declared default agent (`writer-project-agent`) when the project is listed. */
+export function projectAgentOf(path: string | null): string | null {
+  if (!path) return null;
+  const s = useProjectsStore.getState();
+  return (
+    (s.projects.find((p) => p.path === path) ?? s.archived.find((p) => p.path === path))
+      ?.projectAgent ?? null
+  );
+}
 
 /** The icon and color of the project at a vault-relative path (none for a path that is not a
  *  listed project, such as the vault root). Selects the two strings, so a rename re-renders no

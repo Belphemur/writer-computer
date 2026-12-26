@@ -8,6 +8,7 @@ use super::secrets::Approver;
 use super::{Error, Limits, Request, Settings};
 use crate::features::scope::Spawner;
 use crate::platform::Os;
+use crate::spawn_identity::SpawnIdentity;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -126,19 +127,24 @@ impl Engine {
     }
 
     /// This machine's engine: the real lookup, the host's sandbox and the agent's environment.
-    pub fn system(data_dir: PathBuf) -> Result<Engine, Error> {
+    /// On the host `identity` builds the child environment (host dirs, the `ANTHROPIC_*`/
+    /// `CLAUDE_CODE_*` drop) and `home` through the one spawn seam; the desktop passes `None`.
+    pub fn system(data_dir: PathBuf, identity: Option<&SpawnIdentity>) -> Result<Engine, Error> {
         let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
         let os = Os::current();
         let sandbox = super::host(os, &find)?;
-        let env = crate::agent::env::child_env(
-            crate::host_env::vars_utf8().into_iter(),
+        let env = crate::agent::env::child_env_with(
+            identity,
+            &[],
             &crate::plugin_env::login_path(),
             None,
         );
         Ok(Engine {
             os,
             settings: settings_from_config(&data_dir),
-            home: crate::plugin_env::home_dir(),
+            home: identity
+                .map(|i| i.home.clone())
+                .or_else(crate::plugin_env::home_dir),
             data_dir,
             env,
             find: Arc::new(find),
@@ -235,5 +241,88 @@ mod tests {
         assert_eq!(failed_recently(&failed, &key, t0 + FAILURE_TTL), None);
         let other = (PathBuf::from("/other"), "bwrap");
         assert_eq!(failed_recently(&failed, &other, t0), None);
+    }
+
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_engine_uses_the_host_identity_env_and_home() {
+        let _guard = crate::cli::ENV_LOCK.lock();
+        // warm the cached login PATH before the dropped variables are set, so no login shell
+        // inherits them
+        let _ = crate::plugin_env::login_path();
+        let keys = [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ];
+        let _restore = EnvRestore(keys.iter().map(|k| (*k, std::env::var_os(k))).collect());
+        for k in keys {
+            std::env::set_var(k, "operator-secret");
+        }
+        let data = tempfile::tempdir().unwrap();
+        let identity = SpawnIdentity::for_host_data_dir(&data.path().join("writer"));
+        let value = |engine: &Engine, name: &str| {
+            engine
+                .env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        let host = Engine::system(data.path().to_path_buf(), Some(&identity))
+            .expect("the system engine builds");
+        assert_eq!(host.home, Some(identity.home.clone()));
+        for (name, expected) in [
+            ("HOME", &identity.home),
+            ("TMPDIR", &identity.tmp_dir),
+            ("CLAUDE_CONFIG_DIR", &identity.claude_dir),
+            ("XDG_DATA_HOME", &identity.opencode_dir.join("data")),
+        ] {
+            assert_eq!(
+                value(&host, name).as_deref(),
+                Some(expected.to_string_lossy().as_ref()),
+                "{name} comes from the identity"
+            );
+        }
+        assert!(
+            value(&host, "PATH")
+                .is_some_and(|p| { std::env::split_paths(&p).any(|dir| dir == identity.bin_dir) }),
+            "the identity's bin dir is on PATH"
+        );
+        for dropped in keys {
+            assert_eq!(
+                value(&host, dropped),
+                None,
+                "{dropped} reached the host engine"
+            );
+        }
+
+        let desktop =
+            Engine::system(data.path().to_path_buf(), None).expect("the system engine builds");
+        assert_eq!(desktop.home, crate::plugin_env::home_dir());
+        assert_eq!(
+            value(&desktop, "ANTHROPIC_API_KEY").as_deref(),
+            Some("operator-secret"),
+            "the desktop path keeps the operator's CLI credential"
+        );
+        assert_eq!(
+            desktop.env,
+            crate::agent::env::child_env(
+                crate::host_env::vars_utf8().into_iter(),
+                &crate::plugin_env::login_path(),
+                None,
+            )
+        );
     }
 }

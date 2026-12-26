@@ -365,6 +365,8 @@ describe("thinking, errors and session end", () => {
     // every state a chat can be left in accepts the next message, an ended one included
     expect(isComposerDisabled(closed)).toBe(false);
     expect(isComposerDisabled(killed)).toBe(false);
+    // a chat handed to another device is read-only: the composer is disabled
+    expect(isComposerDisabled({ ...closed, ownershipRefused: true })).toBe(true);
   });
 
   it("stop moves a running chat to cancelling and turn-finished returns it to idle", () => {

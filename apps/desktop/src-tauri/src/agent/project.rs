@@ -39,6 +39,10 @@ pub const KEY_EXCLUSIONS: &str = "copilot-project-exclusions";
 pub const KEY_WEB_URLS: &str = "copilot-project-web-urls";
 pub const KEY_YOUTUBE_URLS: &str = "copilot-project-youtube-urls";
 pub const KEY_AGENT_MODE: &str = "writer-agent-mode";
+/// The project's default agent backend id (`writer-project-agent`); a registered backend id.
+pub const KEY_PROJECT_AGENT: &str = "writer-project-agent";
+/// Warning recorded when a hand-written [`KEY_PROJECT_AGENT`] names no registered backend.
+pub const PROJECT_AGENT_WARNING: &str = "writer-project-agent is not a registered agent backend";
 pub const KEY_ICON: &str = "writer-project-icon";
 pub const KEY_COLOR: &str = "writer-project-color";
 
@@ -81,6 +85,14 @@ fn valid_icon(name: &str) -> bool {
 
 fn valid_color(name: &str) -> bool {
     project_colors().iter().any(|c| c == name)
+}
+
+/// Is `name` a registered agent backend id? The one registry (`features::registered_agent_backends`)
+/// is the canonical list; a stale id still in a project file is ignored on read.
+fn valid_project_agent(name: &str) -> bool {
+    crate::features::registered_agent_backends()
+        .iter()
+        .any(|id| id == name)
 }
 
 /// `project.md` larger than this is not read (a project file is a few lines).
@@ -156,6 +168,8 @@ pub struct ProjectDetail {
     pub youtube_urls: Vec<String>,
     /// `writer-agent-mode` (`manual` or `acceptEdits`), when set.
     pub agent_mode: Option<String>,
+    /// `writer-project-agent`: a registered agent backend id, when set and known.
+    pub project_agent: Option<String>,
     /// `writer-project-icon`: a Hugeicons export name, when set and well formed.
     pub icon: Option<String>,
     /// `writer-project-color`: one of `shared/project-colors.json`, when set and known.
@@ -187,6 +201,8 @@ pub struct ProjectUpdate {
     pub youtube_urls: Option<Vec<String>>,
     /// `Some("")` removes the key.
     pub agent_mode: Option<String>,
+    /// A registered agent backend id; `Some("")` removes the key.
+    pub project_agent: Option<String>,
     /// A Hugeicons export name; `Some("")` removes the key.
     pub icon: Option<String>,
     /// A name from `shared/project-colors.json`; `Some("")` removes the key.
@@ -207,6 +223,7 @@ impl ProjectUpdate {
             web_urls,
             youtube_urls,
             agent_mode,
+            project_agent,
             icon,
             color,
             touch_last_used,
@@ -219,6 +236,7 @@ impl ProjectUpdate {
             && web_urls.is_none()
             && youtube_urls.is_none()
             && agent_mode.is_none()
+            && project_agent.is_none()
             && icon.is_none()
             && color.is_none()
     }
@@ -293,10 +311,26 @@ fn reject_hidden(rel: &str) -> Res<()> {
     Ok(())
 }
 
+/// Plain confinement for a project read, update or chat start: an in-vault link that stays
+/// inside the vault is followed (like `fs_entry`); only escapes are refused (Decision 8 of
+/// issue #120; moves/archive use [`confine_dir_no_link`]).
 fn confine_dir(root: &Path, rel: &str) -> Res<vault_ops::Confined> {
     let c = vault_ops::confine(root, rel)?;
     reject_hidden(&c.rel)?;
     Ok(c)
+}
+
+/// The confinement of a project the caller is about to move or archive: a path that goes
+/// through any symlink is refused even when it stays inside the vault.
+fn confine_dir_no_link(root: &Path, rel: &str) -> Res<vault_ops::Confined> {
+    let lexical = vault_ops::lexical_rel(root, rel)?;
+    if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
+        return Err(ProjectError::Invalid(format!(
+            "{rel} goes through the link {}, which Writer does not write through",
+            link.display()
+        )));
+    }
+    confine_dir(root, rel)
 }
 
 /// The CLI's working directory for a chat: the vault root, or a project folder verified to be
@@ -533,6 +567,16 @@ pub fn parse_project_md(
             warnings.push(format!("{KEY_AGENT_MODE} must be manual or acceptEdits"));
         }
     }
+    let project_agent = text_value(props.get(KEY_PROJECT_AGENT))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .filter(|id| {
+            let ok = valid_project_agent(id);
+            if !ok {
+                warnings.push(PROJECT_AGENT_WARNING.to_string());
+            }
+            ok
+        });
     let icon = text_value(props.get(KEY_ICON))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -572,6 +616,7 @@ pub fn parse_project_md(
         web_urls: parse_urls(&text_value(props.get(KEY_WEB_URLS)).unwrap_or_default()),
         youtube_urls: parse_urls(&text_value(props.get(KEY_YOUTUBE_URLS)).unwrap_or_default()),
         agent_mode,
+        project_agent,
         icon,
         color,
         warnings,
@@ -1074,6 +1119,15 @@ pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<Pr
             }
         }
     }
+    if let Some(a) = &up.project_agent {
+        next = set_or_remove(
+            &next,
+            KEY_PROJECT_AGENT,
+            a,
+            valid_project_agent,
+            "a registered agent backend",
+        )?;
+    }
     if let Some(i) = &up.icon {
         next = set_or_remove(
             &next,
@@ -1134,7 +1188,7 @@ fn archive_plan(c_rel: &str, archive_folder: &str) -> Res<Option<String>> {
 /// What Archive would do with the project in folder `rel`: [`archive_plan`]. What the Archive
 /// dialog shows.
 pub fn archive_destination(root: &Path, rel: &str, archive_folder: &str) -> Res<Option<String>> {
-    let c = confine_dir(&root.canonicalize()?, rel)?;
+    let c = confine_dir_no_link(&root.canonicalize()?, rel)?;
     archive_plan(&c.rel, archive_folder)
 }
 
@@ -1149,6 +1203,7 @@ fn split_folder(rel: &str) -> (String, String) {
 /// The one move of a project folder: write `next` over `project.md`, rename the whole folder
 /// (chats, memory and all) to `<dest_parent>/<name>` (suffixed when taken, the parent created),
 /// and put `project.md` back as it was if the move fails. Returns the new vault-relative path.
+#[allow(clippy::too_many_arguments)] // the archive move's flat context, one line each
 fn move_project(
     root: &Path,
     index: Option<&crate::index::Index>,
@@ -1157,11 +1212,12 @@ fn move_project(
     next: &str,
     dest_parent: &str,
     name: &str,
+    device: Option<&str>,
 ) -> Res<String> {
     let parent_abs = if dest_parent.is_empty() {
         root.to_path_buf()
     } else {
-        confine_dir(root, dest_parent)?.abs
+        confine_dir_no_link(root, dest_parent)?.abs
     };
     if parent_abs.starts_with(&from.abs) {
         return Err(ProjectError::Invalid(
@@ -1180,12 +1236,13 @@ fn move_project(
                 if vault_ops::taken(&to) {
                     return Ok(None);
                 }
-                crate::relocate::move_path(
+                crate::relocate::move_path_filtered(
                     root,
                     index,
                     crate::relocate::MoveScope::Strict,
                     &from.abs.to_string_lossy(),
                     &to.to_string_lossy(),
+                    crate::relocate::LinkEdits::All(device),
                 )?;
                 Ok(Some(name.to_string()))
             })
@@ -1222,9 +1279,10 @@ pub fn archive(
     archived: bool,
     archive_folder: &str,
     now_ms: i64,
+    device: Option<&str>,
 ) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
-    let c = confine_dir(&root, rel)?;
+    let c = confine_dir_no_link(&root, rel)?;
     let text = read_project_md(&c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     let detail = parse_project_md(&text, &c.rel, &c.abs)?
@@ -1248,7 +1306,7 @@ pub fn archive(
         let next = remove_key(&remove_key(&text, KEY_ARCHIVED)?, KEY_ARCHIVED_FROM)?;
         let dest = match from.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
             // a recorded folder that is no longer a valid place falls back to the vault root
-            Some(f) => Some(match confine_dir(&root, f) {
+            Some(f) => Some(match confine_dir_no_link(&root, f) {
                 Ok(t) => split_folder(&t.rel),
                 Err(_) => (String::new(), name),
             }),
@@ -1258,7 +1316,9 @@ pub fn archive(
         (next, dest)
     };
     let new_rel = match dest {
-        Some((parent, name)) => move_project(&root, index, &c, &text, &next, &parent, &name)?,
+        Some((parent, name)) => {
+            move_project(&root, index, &c, &text, &next, &parent, &name, device)?
+        }
         None => {
             if next != text {
                 vault_ops::write_note_at(
@@ -1841,10 +1901,91 @@ custom: value\n---\nfree notes\n";
         .is_err());
     }
 
+    #[test]
+    fn project_agent_round_trips_keeps_unknown_keys_and_removes_on_empty() {
+        let (_d, root) = vault();
+        let dir = root.join("A");
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "---\nextra: [1, 2]   # keep\ncopilot-project-id: id1\ncopilot-project-name: A\ncustom: value\n";
+        std::fs::write(
+            dir.join("project.md"),
+            format!("{head}writer-project-agent: claude\n---\nbody\n"),
+        )
+        .unwrap();
+        let p = read(&root, "A").unwrap();
+        assert_eq!(p.project_agent.as_deref(), Some("claude"));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        // an unrelated update leaves the key and every other line byte-identical
+        let up = ProjectUpdate {
+            description: Some("Work".into()),
+            ..Default::default()
+        };
+        let p = update(&root, "A", &up, NOW).unwrap();
+        assert_eq!(p.project_agent.as_deref(), Some("claude"));
+        let after = std::fs::read_to_string(dir.join("project.md")).unwrap();
+        assert!(after.starts_with(head), "{after}");
+        assert!(after.contains("writer-project-agent: claude\n"));
+        assert!(after.ends_with("---\nbody\n"));
+        // empty removes the key, exactly like writer-agent-mode
+        let p = update(
+            &root,
+            "A",
+            &ProjectUpdate {
+                project_agent: Some(String::new()),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(p.project_agent, None);
+        let after = std::fs::read_to_string(dir.join("project.md")).unwrap();
+        assert!(!after.contains(KEY_PROJECT_AGENT));
+        assert!(after.starts_with(head), "{after}");
+        // a valid id writes back, an unknown one is refused
+        assert!(update(
+            &root,
+            "A",
+            &ProjectUpdate {
+                project_agent: Some("nope".into()),
+                ..Default::default()
+            },
+            NOW
+        )
+        .is_err());
+        let p = update(
+            &root,
+            "A",
+            &ProjectUpdate {
+                project_agent: Some("claude".into()),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(p.project_agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn an_unknown_project_agent_is_ignored_with_a_warning() {
+        let text = "---\ncopilot-project-id: x\nwriter-project-agent: nope\n---\n";
+        let d = parse_project_md(text, "X", Path::new("/nonexistent"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.project_agent, None);
+        assert_eq!(d.warnings, vec![PROJECT_AGENT_WARNING.to_string()]);
+        // a known registered backend is kept without a warning
+        let text = "---\ncopilot-project-id: x\nwriter-project-agent: claude\n---\n";
+        let d = parse_project_md(text, "X", Path::new("/nonexistent"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.project_agent.as_deref(), Some("claude"));
+        assert!(d.warnings.is_empty());
+    }
+
     const ARCH: &str = crate::archive::DEFAULT_FOLDER;
 
     fn archive_to_default(root: &Path, rel: &str, archived: bool, now: i64) -> Res<ProjectDetail> {
-        archive(root, None, rel, archived, ARCH, now)
+        archive(root, None, rel, archived, ARCH, now, None)
     }
 
     fn read_md(root: &Path, rel: &str) -> String {
@@ -2008,7 +2149,16 @@ custom: value\n---\nfree notes\n";
         let (_d, root) = vault();
         create(&root, &req("Arc"), NOW).unwrap();
         create(&root, &req("Two"), NOW).unwrap();
-        let p = archive(&root, None, "Projects/Arc", true, "Old/Stuff", NOW + 1).unwrap();
+        let p = archive(
+            &root,
+            None,
+            "Projects/Arc",
+            true,
+            "Old/Stuff",
+            NOW + 1,
+            None,
+        )
+        .unwrap();
         assert_eq!(p.info.path, "Old/Stuff/Projects/Arc");
         // a project elsewhere in the archive folder is only flagged, not moved
         std::fs::create_dir_all(root.join("Old/Stuff/Notes")).unwrap();
@@ -2020,6 +2170,7 @@ custom: value\n---\nfree notes\n";
             true,
             "Old/Stuff",
             NOW + 2,
+            None,
         )
         .unwrap();
         assert_eq!(p.info.path, "Old/Stuff/Notes/Two");
@@ -2043,7 +2194,16 @@ custom: value\n---\nfree notes\n";
             Err(ProjectError::Invalid(_))
         ));
         // the folder `archive` really moves into is the one shown
-        let moved = archive(&root, None, "Projects/Arc", true, "Old/Stuff", NOW + 1).unwrap();
+        let moved = archive(
+            &root,
+            None,
+            "Projects/Arc",
+            true,
+            "Old/Stuff",
+            NOW + 1,
+            None,
+        )
+        .unwrap();
         assert_eq!(moved.info.path, "Old/Stuff/Projects/Arc");
     }
 
@@ -2051,10 +2211,91 @@ custom: value\n---\nfree notes\n";
     fn an_archive_folder_inside_the_project_is_refused() {
         let (_d, root) = vault();
         create(&root, &req("Arc"), NOW).unwrap();
-        let err = archive(&root, None, "Projects/Arc", true, "Projects/Arc/old", NOW).unwrap_err();
+        let err = archive(
+            &root,
+            None,
+            "Projects/Arc",
+            true,
+            "Projects/Arc/old",
+            NOW,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, ProjectError::Invalid(_)));
         assert!(root.join("Projects/Arc").is_dir());
         assert!(!read_md(&root, "Projects/Arc").contains(KEY_ARCHIVED));
+    }
+
+    #[test]
+    fn archiving_a_project_rewrites_only_the_chat_notes_this_device_may_edit() {
+        let (_d, root) = vault();
+        create(&root, &req("Arc"), NOW).unwrap();
+        std::fs::write(root.join("Projects/Arc/Note.md"), "# Note\n").unwrap();
+        let own = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[Projects/Arc/Note]]\n";
+        let foreign = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Projects/Arc/Note]]\n";
+        let legacy = "---\nwriter-chat-id: 33333333-3333-4333-8333-333333333333\n---\n\n[[Projects/Arc/Note]]\n";
+        let chats = root.join("Projects/Arc/.chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(chats.join("2026-01-01-own-22222222.md"), own).unwrap();
+        std::fs::write(chats.join("2026-01-01-foreign-11111111.md"), foreign).unwrap();
+        std::fs::write(chats.join("2026-01-01-legacy-33333333.md"), legacy).unwrap();
+        let data = TempDir::new().unwrap();
+        let index = crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap();
+        let p = archive(
+            &root,
+            Some(&index),
+            "Projects/Arc",
+            true,
+            ARCH,
+            NOW + 1,
+            Some("dev-a"),
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Archive/Projects/Arc");
+        let moved = root.join("Archive/Projects/Arc/.chats");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("2026-01-01-own-22222222.md")).unwrap(),
+            own.replace("Projects/Arc/Note", "Archive/Projects/Arc/Note"),
+            "this device's own chat note follows the folder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("2026-01-01-foreign-11111111.md")).unwrap(),
+            foreign,
+            "another device's chat note is untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("2026-01-01-legacy-33333333.md")).unwrap(),
+            legacy.replace("Projects/Arc/Note", "Archive/Projects/Arc/Note"),
+            "a legacy/unowned chat note follows the folder"
+        );
+        // unarchive back: a fresh index sees the archived paths
+        let data2 = TempDir::new().unwrap();
+        let index2 = crate::index::Index::open_for_cli(&root, Some(data2.path())).unwrap();
+        let p = archive(
+            &root,
+            Some(&index2),
+            "Archive/Projects/Arc",
+            false,
+            ARCH,
+            NOW + 2,
+            Some("dev-a"),
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Projects/Arc");
+        assert_eq!(
+            std::fs::read_to_string(root.join("Projects/Arc/.chats/2026-01-01-own-22222222.md"))
+                .unwrap(),
+            own,
+            "the own chat note's link comes back with the folder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                root.join("Projects/Arc/.chats/2026-01-01-foreign-11111111.md")
+            )
+            .unwrap(),
+            foreign,
+            "the foreign chat note stays untouched on the way back"
+        );
     }
 
     #[test]
@@ -2216,5 +2457,102 @@ custom: value\n---\nfree notes\n";
         assert!(create_new_file(&root, &f, "one").unwrap());
         assert!(!create_new_file(&root, &f, "two").unwrap());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archiving_a_project_through_a_symlinked_folder_is_refused_and_changes_nothing() {
+        let (_d, root) = vault();
+        create(&root, &req("Demo"), NOW).unwrap();
+        std::fs::create_dir_all(root.join("Real")).unwrap();
+        std::fs::rename(root.join("Projects/Demo"), root.join("Real/Demo")).unwrap();
+        std::os::unix::fs::symlink(root.join("Real/Demo"), root.join("Projects/Demo")).unwrap();
+        let project_md = std::fs::read_to_string(root.join("Real/Demo/project.md")).unwrap();
+        assert!(matches!(
+            archive_destination(&root, "Projects/Demo", ARCH),
+            Err(ProjectError::Invalid(_))
+        ));
+        let err = archive(
+            &root,
+            None,
+            "Projects/Demo",
+            true,
+            ARCH,
+            NOW + 1,
+            Some("dev-a"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Invalid(ref m) if m.contains("link")),
+            "{err}"
+        );
+        assert!(root.join("Real/Demo").is_dir());
+        assert!(root
+            .join("Projects/Demo")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!root.join("Archive/Projects/Demo").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("Real/Demo/project.md")).unwrap(),
+            project_md
+        );
+        // a normal (non-symlinked) project folder still archives
+        create(&root, &req("Other"), NOW).unwrap();
+        let p = archive(
+            &root,
+            None,
+            "Projects/Other",
+            true,
+            ARCH,
+            NOW + 2,
+            Some("dev-a"),
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Archive/Projects/Other");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_project_through_an_in_vault_link_is_read_updated_and_started_but_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Real/Demo")).unwrap();
+        make(&root, "Real/Demo", false, 1000).unwrap();
+        std::fs::create_dir_all(root.join("Projects")).unwrap();
+        std::os::unix::fs::symlink(root.join("Real/Demo"), root.join("Projects/Demo")).unwrap();
+        // read through the in-vault link works (Decision 8: only moves/archive refuse a link)
+        let detail = read(&root, "Projects/Demo").unwrap();
+        assert_eq!(detail.info.name, "Demo");
+        // chat start / cwd resolves through the link to the real folder
+        let cwd = resolve_cwd(&root, Some("Projects/Demo")).unwrap();
+        assert_eq!(cwd, root.join("Real/Demo"));
+        // update through the link writes the project in place
+        update(
+            &root,
+            "Projects/Demo",
+            &ProjectUpdate {
+                description: Some("Updated".into()),
+                ..Default::default()
+            },
+            2000,
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(root.join("Real/Demo").join(PROJECT_FILE))
+                .unwrap()
+                .contains("Updated")
+        );
+        // archive still refuses the path through the link and changes nothing
+        let err = archive(&root, None, "Projects/Demo", true, "Archive", 3000, None).unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Invalid(ref m) if m.contains("link")),
+            "{err:?}"
+        );
+        assert!(root
+            .join("Projects/Demo")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink());
     }
 }

@@ -76,6 +76,9 @@ struct Builder {
     root: Option<YNode>,
     nodes: usize,
     error: Option<String>,
+    /// The chat note's TS semantics: duplicates and multiple documents are errors.
+    strict: bool,
+    documents: usize,
 }
 
 impl Builder {
@@ -98,9 +101,15 @@ impl Builder {
                     *pending = Some(key);
                 }
                 Some(key) => {
-                    // Duplicate keys: last one wins, keeping first position.
-                    if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = node;
+                    // Duplicate keys: last one wins, keeping first position. The chat note's
+                    // TS `yaml.parse` refuses them at every level instead.
+                    let dup = pairs.iter().position(|(k, _)| *k == key);
+                    if let Some(idx) = dup {
+                        if self.strict {
+                            self.fail(format!("Map keys must be unique: {key}"));
+                        } else {
+                            pairs[idx].1 = node;
+                        }
                     } else {
                         pairs.push((key, node));
                     }
@@ -132,7 +141,11 @@ impl MarkedEventReceiver for Builder {
         }
         match ev {
             Event::Scalar(value, style, anchor, tag) => {
-                let node = resolve_scalar(&value, style, tag.as_ref());
+                let node = if self.strict {
+                    resolve_scalar_chat(&value, style, tag.as_ref())
+                } else {
+                    resolve_scalar(&value, style, tag.as_ref())
+                };
                 self.attach(node, anchor);
             }
             Event::SequenceStart(anchor, _) => self.stack.push(Frame::Seq(Vec::new(), anchor)),
@@ -156,11 +169,13 @@ impl MarkedEventReceiver for Builder {
                 Some(node) => self.attach(node, 0),
                 None => self.fail("alias to unknown anchor"),
             },
-            Event::Nothing
-            | Event::StreamStart
-            | Event::StreamEnd
-            | Event::DocumentStart
-            | Event::DocumentEnd => {}
+            Event::DocumentStart => {
+                self.documents += 1;
+                if self.strict && self.documents > 1 {
+                    self.fail("Source contains multiple documents");
+                }
+            }
+            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
         }
     }
 }
@@ -172,6 +187,24 @@ pub fn parse(text: &str) -> Result<Option<YNode>, String> {
     let mut parser = Parser::new_from_str(super::frontmatter::strip_bom(text));
     parser
         .load(&mut builder, false)
+        .map_err(|e| format!("invalid YAML: {e}"))?;
+    if let Some(err) = builder.error {
+        return Err(err);
+    }
+    Ok(builder.root)
+}
+
+/// Parse a chat note's frontmatter with the desktop twin's `yaml.parse` semantics: the YAML 1.2
+/// core schema for plain scalars, and errors for duplicate mapping keys and multiple documents
+/// (the index's general [`parse`] stays last-wins and first-document, its callers rely on it).
+pub fn parse_chat(text: &str) -> Result<Option<YNode>, String> {
+    let mut builder = Builder {
+        strict: true,
+        ..Builder::default()
+    };
+    let mut parser = Parser::new_from_str(text);
+    parser
+        .load(&mut builder, true)
         .map_err(|e| format!("invalid YAML: {e}"))?;
     if let Some(err) = builder.error {
         return Err(err);
@@ -338,6 +371,137 @@ fn parse_number(s: &str) -> Option<YNode> {
     f.is_finite().then_some(YNode::Float(f))
 }
 
+/// The chat note's YAML 1.2 core-schema scalar resolution (npm `yaml` 2.9): quoted/block scalars
+/// stay strings; plain ones resolve null/bool/core int and float forms, with no date typing.
+fn resolve_scalar_chat(s: &str, style: TScalarStyle, tag: Option<&Tag>) -> YNode {
+    if style != TScalarStyle::Plain {
+        return YNode::Str {
+            s: s.to_string(),
+            quoted: true,
+        };
+    }
+    if let Some(tag) = tag {
+        if tag.suffix == "str" {
+            return YNode::Str {
+                s: s.to_string(),
+                quoted: true,
+            };
+        }
+    }
+    resolve_plain_chat(s)
+}
+
+fn resolve_plain_chat(s: &str) -> YNode {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => return YNode::Null,
+        "true" | "True" | "TRUE" => return YNode::Bool(true),
+        "false" | "False" | "FALSE" => return YNode::Bool(false),
+        _ => {}
+    }
+    if let Some(n) = parse_number_chat(s) {
+        return n;
+    }
+    YNode::Str {
+        s: s.to_string(),
+        quoted: false,
+    }
+}
+
+fn number_from_digits(radix: u32, digits: &str) -> Option<YNode> {
+    match u64::from_str_radix(digits, radix) {
+        Ok(n) if n <= i64::MAX as u64 => Some(YNode::Int(n as i64)),
+        _ => {
+            let f = digits.chars().fold(0.0f64, |acc, c| {
+                acc * radix as f64 + c.to_digit(radix).unwrap() as f64
+            });
+            Some(YNode::Float(f))
+        }
+    }
+}
+
+/// YAML 1.2 core schema numbers as npm `yaml` resolves them: decimal integers with any leading
+/// zeros and an optional sign, `0x`/`0o` unsigned ints, `.inf`/`.nan` specials (case variants of
+/// the core schema), and floats with a dot or exponent.
+fn parse_number_chat(s: &str) -> Option<YNode> {
+    let (sign, unsigned) = match s.as_bytes().first() {
+        Some(b'+') => (1.0, &s[1..]),
+        Some(b'-') => (-1.0, &s[1..]),
+        _ => (1.0, s),
+    };
+    match s {
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => {
+            return Some(YNode::Float(f64::INFINITY));
+        }
+        "-.inf" | "-.Inf" | "-.INF" => return Some(YNode::Float(f64::NEG_INFINITY)),
+        ".nan" | ".NaN" | ".NAN" => return Some(YNode::Float(f64::NAN)),
+        _ => {}
+    }
+    if let Some(hex) = s.strip_prefix("0x") {
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return number_from_digits(16, hex);
+        }
+        return None;
+    }
+    if let Some(oct) = s.strip_prefix("0o") {
+        if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return number_from_digits(8, oct);
+        }
+        return None;
+    }
+    if unsigned.is_empty() {
+        return None;
+    }
+    let all_digits = unsigned.bytes().all(|b| b.is_ascii_digit());
+    if all_digits {
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(YNode::Int(n));
+        }
+        let f: f64 = s.parse().ok()?;
+        return Some(YNode::Float(f));
+    }
+    // float grammar: digits/dot mantissa with at least one digit, optional exponent
+    let bytes = unsigned.as_bytes();
+    let mut i = 0;
+    let mut int_digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        int_digits += 1;
+    }
+    let mut frac_digits = 0;
+    let mut has_dot = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        has_dot = true;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            frac_digits += 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    let mut has_exp = false;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        has_exp = true;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    if i != bytes.len() || (!has_dot && !has_exp) {
+        return None;
+    }
+    let f: f64 = s.parse().ok()?;
+    Some(YNode::Float(if sign < 0.0 { -f.abs() } else { f }))
+}
+
 /// `YYYY-MM-DD`, as local-naive milliseconds. The grammar is the one of [`datetime::parse_date_parts`]
 /// (the Bases engine's, `shared/date-vectors.json`): the index types a value a date exactly when
 /// Bases reads it as one.
@@ -483,6 +647,115 @@ mod tests {
         assert!(parse("key: [unclosed").is_err());
         assert!(parse("a: b: c").is_err());
         assert_eq!(parse("").unwrap(), None);
+    }
+
+    #[test]
+    fn chat_parse_matches_yaml_1_2_core_numbers_and_refuses_strict_violations() {
+        let one = |src: &str| parse_chat(&format!("k: {src}")).unwrap().unwrap();
+        let YNode::Map(pairs) = one("007") else {
+            panic!()
+        };
+        assert_eq!(pairs[0].1, YNode::Int(7));
+        for (src, want) in [
+            ("0x10", YNode::Int(16)),
+            ("0o10", YNode::Int(8)),
+            ("-007", YNode::Int(-7)),
+            ("+1", YNode::Int(1)),
+            ("00", YNode::Int(0)),
+            ("00.5", YNode::Float(0.5)),
+            (".5", YNode::Float(0.5)),
+            ("5.", YNode::Float(5.0)),
+            ("1e3", YNode::Float(1000.0)),
+            ("1.0", YNode::Float(1.0)),
+            (
+                "1_000",
+                YNode::Str {
+                    s: "1_000".into(),
+                    quoted: false,
+                },
+            ),
+            (
+                "0b10",
+                YNode::Str {
+                    s: "0b10".into(),
+                    quoted: false,
+                },
+            ),
+            (
+                "0X10",
+                YNode::Str {
+                    s: "0X10".into(),
+                    quoted: false,
+                },
+            ),
+            (
+                "-0x10",
+                YNode::Str {
+                    s: "-0x10".into(),
+                    quoted: false,
+                },
+            ),
+            (
+                ".Nan",
+                YNode::Str {
+                    s: ".Nan".into(),
+                    quoted: false,
+                },
+            ),
+            ("true", YNode::Bool(true)),
+            ("TRUE", YNode::Bool(true)),
+            (
+                "yes",
+                YNode::Str {
+                    s: "yes".into(),
+                    quoted: false,
+                },
+            ),
+            ("null", YNode::Null),
+            (
+                "\"007\"",
+                YNode::Str {
+                    s: "007".into(),
+                    quoted: true,
+                },
+            ),
+        ] {
+            let YNode::Map(pairs) = one(src) else {
+                panic!()
+            };
+            assert_eq!(pairs[0].1, want, "{src}");
+        }
+        for (src, inf, neg) in [
+            (".inf", true, false),
+            ("+.INF", true, false),
+            ("-.Inf", true, true),
+        ] {
+            let YNode::Map(pairs) = one(src) else {
+                panic!()
+            };
+            match pairs[0].1 {
+                YNode::Float(f) => {
+                    assert!(inf && f.is_infinite(), "{src}");
+                    assert_eq!(f.is_sign_negative(), neg, "{src}");
+                }
+                ref other => panic!("{src}: {other:?}"),
+            }
+        }
+        for src in [".nan", ".NaN", ".NAN"] {
+            let YNode::Map(pairs) = one(src) else {
+                panic!()
+            };
+            assert!(matches!(pairs[0].1, YNode::Float(f) if f.is_nan()), "{src}");
+        }
+        assert!(parse_chat("a: 1\n  b: 1\n  b: 2\n").is_err());
+        assert!(parse_chat("a:\n  b: 1\n  b: 2\n").is_err());
+        assert!(parse_chat("a: {b: 1, b: 2}\n").is_err());
+        assert!(parse_chat("a: 1\na: 2\n").is_err());
+        assert!(parse_chat("a: 1\n...\ncustom: 1\n").is_err());
+        assert!(parse_chat("a: 1\n---\nc: 2\n").is_err());
+        assert!(parse_chat("a: 1\n...\n").is_ok());
+        // the index's general parser keeps its leniency
+        assert!(parse("a: 1\na: 2\n").is_ok());
     }
 
     #[test]

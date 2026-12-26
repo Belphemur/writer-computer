@@ -4,7 +4,7 @@
  * output is never stored, so it is absent.
  */
 import type { ChatNoteDoc, ChatNoteMessage, ChatNoteResume } from "./chat-note";
-import { selectionRefs, summaryRefs } from "./chat-note";
+import { selectionRefs, summaryRefs, trimNoteWs } from "./chat-note";
 import { chatFileRef } from "./chat-files";
 import type { ChatSummary, WriterShellCall } from "./events";
 import { chatIdIsSession, DEFAULT_BACKEND_ID } from "./backends";
@@ -183,7 +183,7 @@ export function chatFromNote(doc: ChatNoteDoc, summary: Pick<ChatSummary, "proje
     }
     const subagents = subagentsOf(m);
     if (subagents) current.subagents = { ...current.subagents, ...subagents };
-    if (m.text.trim()) {
+    if (trimNoteWs(m.text)) {
       current.blocks.push({
         kind: "text",
         id: `text:${m.id}:0`,

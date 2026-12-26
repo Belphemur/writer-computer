@@ -25,6 +25,13 @@ fn main() -> ExitCode {
     if is_cli_invocation(launched) {
         let argv: Vec<_> = std::env::args_os().collect();
         let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").into());
+        // `writer serve` owns its logging init (`logging::init_host` under `--data-dir`): dispatch
+        // it before `init_cli`, which would create the CLI log under `$HOME`.
+        if desktop_lib::serve::cli::handles(&argv) {
+            let code = desktop_lib::serve::cli::run(&argv, &cwd);
+            desktop_lib::logging::shutdown();
+            return code;
+        }
         desktop_lib::logging::init_cli();
         let code =
             desktop_lib::writer_cli::run(argv, &cwd, &desktop_lib::writer_cli::SystemLauncher);

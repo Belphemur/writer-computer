@@ -17,9 +17,11 @@ const EXIT_RUNTIME: u8 = 3;
 pub const USAGE: &str = "\
 Usage: writer [PATH]
        writer [vault=<name|id|path>] <command> [param=value ...] [flag ...]
+       writer serve --vault <path> --data-dir <dir> [--listen <addr:port>]
 
-Open a folder or markdown file in the Writer desktop app, or run a vault
-command (files, read, search, base:query, ...; see `writer help`).
+Open a folder or markdown file in the Writer desktop app, run a vault
+command (files, read, search, base:query, ...; see `writer help`), or run
+Writer as a headless host (`writer serve --help`).
 
 Arguments:
   PATH              Directory or .md/.markdown file to open. If omitted,

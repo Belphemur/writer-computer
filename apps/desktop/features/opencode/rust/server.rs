@@ -415,6 +415,24 @@ pub enum VersionIssue {
     NewerMajor,
 }
 
+impl VersionIssue {
+    /// The refusal wording carried by the backend's `VersionPolicy` (one source for the desktop
+    /// status and the host's `host.info` rows).
+    pub fn wording(self) -> String {
+        match self {
+            VersionIssue::TooOld => format!("Not supported: update to {MIN_VERSION} or newer"),
+            VersionIssue::NewerMajor => "Not supported yet".to_string(),
+        }
+    }
+
+    /// Classify a `VersionPolicy` refusal wording back to the enum the web renders.
+    pub fn from_wording(wording: &str) -> Option<Self> {
+        [VersionIssue::TooOld, VersionIssue::NewerMajor]
+            .into_iter()
+            .find(|issue| issue.wording() == wording)
+    }
+}
+
 /// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
 fn parse_version(v: &str) -> Option<([u64; 3], bool)> {
     let v = v.trim().trim_start_matches('v');
@@ -1681,6 +1699,8 @@ struct ChildProcess {
     child: Arc<Mutex<crate::features::scope::ScopedChild>>,
     pid: u32,
     exit: Arc<Mutex<Option<ExitInfo>>>,
+    /// The host spawn identity (children run as the agent uid; the host has no CAP_KILL).
+    identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
 
 impl Process for ChildProcess {
@@ -1703,10 +1723,15 @@ impl Process for ChildProcess {
             return;
         }
         #[cfg(unix)]
-        // SAFETY: signals the process group of the child this process started with
-        // `process_group(0)`; the group id is its pid and is not reused while it is not reaped.
-        unsafe {
-            libc::kill(-(self.pid as i32), libc::SIGTERM);
+        if let Err(e) = crate::spawn_identity::send_signal(
+            self.identity.as_deref(),
+            -(self.pid as i32),
+            libc::SIGTERM,
+        ) {
+            log::warn!(
+                target: "opencode",
+                "opencode: could not send SIGTERM to the server group: {e}"
+            );
         }
         for _ in 0..300 {
             if self.exited().is_some() {
@@ -1956,6 +1981,7 @@ impl Launcher for ProcessLauncher {
             child,
             pid,
             exit,
+            identity: self.spawner.identity(),
         };
         // what a start that failed says, to the log and to the chat (stderr tail redacted)
         let fail = |reason: &str, exit: Option<ExitInfo>| {

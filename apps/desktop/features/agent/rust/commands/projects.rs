@@ -159,6 +159,11 @@ pub async fn agent_archive_project<R: Runtime>(
         let index = crate::commands::index::window_index(&app, &webview)
             .ok()
             .map(|(_, index)| index);
+        let device = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| crate::device::desktop_id(&dir));
         project::archive(
             &root,
             index.as_deref(),
@@ -166,6 +171,7 @@ pub async fn agent_archive_project<R: Runtime>(
             archived,
             &folder,
             project::now_ms(),
+            device.as_deref(),
         )
         .map_err(map_err)
     })

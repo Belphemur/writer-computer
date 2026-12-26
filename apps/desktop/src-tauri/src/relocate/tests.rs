@@ -69,6 +69,59 @@ fn plan_lists_referrers_without_writing_and_apply_matches() {
 }
 
 #[test]
+fn move_path_filtered_except_chat_notes_skips_chat_referrers_and_edits_notes() {
+    let (_v, _d, root, index) = vault(&[
+        ("Old.md", "# Old\n"),
+        ("Home.md", "[[Old]]\n"),
+        (
+            ".writer/chats/2026-01-01-parent.md",
+            "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\n---\n\n[[Old]]\n",
+        ),
+        (
+            ".writer/chats/2026-01-01-foreign.md",
+            "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Old]]\n",
+        ),
+    ]);
+    // non-chat callers still rewrite a legacy/unowned chat-note referrer, but never a foreign-owned
+    // chat note (the default link policy is ownership-aware)
+    let full = plan(&root, &index, "Old.md", "New.md", true).unwrap();
+    assert_eq!(full.edits.len(), 2);
+    assert!(full
+        .edits
+        .iter()
+        .any(|e| e.rel == ".writer/chats/2026-01-01-parent.md"));
+    assert!(!full
+        .edits
+        .iter()
+        .any(|e| e.rel == ".writer/chats/2026-01-01-foreign.md"));
+    let moved = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Authorized,
+        "Old.md",
+        "New.md",
+        LinkEdits::ExceptChatNotes,
+    )
+    .unwrap();
+    assert!(moved.links_updated);
+    assert_eq!(moved.files, 1, "only the markdown referrer is edited");
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        "[[New]]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".writer/chats/2026-01-01-parent.md")).unwrap(),
+        "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\n---\n\n[[Old]]\n",
+        "the chat-note referrer is skipped"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".writer/chats/2026-01-01-foreign.md")).unwrap(),
+        "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Old]]\n",
+        "the foreign-owned chat note is never rewritten"
+    );
+}
+
+#[test]
 fn plan_rejects_collisions_escapes_and_obsidian() {
     let (_v, _d, root, index) = vault(&[("A.md", "a"), ("B.md", "b"), (".obsidian/x.json", "{}")]);
     assert!(plan(&root, &index, "A.md", "B.md", true).is_err());
@@ -731,4 +784,340 @@ fn an_authorized_rename_of_a_drawing_note_still_validates_its_name() {
     };
     assert!(go("a#b.excalidraw.md").is_err());
     assert!(go("fine.excalidraw.md").is_ok());
+}
+
+const FOREIGN_CHAT: &str = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[Old]]\n";
+const OWN_CHAT: &str = "---\nwriter-chat-id: 22222222-2222-4222-8222-222222222222\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\nOwn body.\n";
+const LEGACY_CHAT: &str =
+    "---\nwriter-chat-id: 33333333-3333-4333-8333-333333333333\n---\n\nLegacy body.\n";
+
+#[test]
+fn moving_a_foreign_owned_chat_note_is_refused_and_changes_nothing() {
+    let foreign = ".writer/chats/2026-01-01-foreign-11111111.md";
+    let (_v, _d, root, index) = vault(&[("Old.md", "o\n"), (foreign, FOREIGN_CHAT)]);
+    let message = crate::agent::chat_store::ownership_refused_message();
+    let target = ".writer/chats/2026-01-01-moved-11111111.md";
+    let err = plan_for_device(&root, &index, foreign, target, true, Some("dev-a")).unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "{err:?}"
+    );
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        foreign,
+        target,
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "{err:?}"
+    );
+    assert!(root.join(foreign).is_file() && !root.join(target).exists());
+    assert_eq!(
+        fs::read_to_string(root.join(foreign)).unwrap(),
+        FOREIGN_CHAT
+    );
+    assert_eq!(fs::read_to_string(root.join("Old.md")).unwrap(), "o\n");
+}
+
+#[test]
+fn moving_an_own_or_legacy_chat_note_succeeds_and_relinks_own_and_legacy_referrers() {
+    let own = ".writer/chats/2026-01-01-own-22222222.md";
+    let own_ref = ".writer/chats/2026-01-02-own-ref-44444444.md";
+    let legacy_ref = ".writer/chats/2026-01-03-legacy-ref-55555555.md";
+    let foreign_ref = ".writer/chats/2026-01-04-foreign-ref-66666666.md";
+    let own_referrer = "---\nwriter-chat-id: 44444444-4444-4444-8444-444444444444\nwriter-chat-owner: dev-a\nwriter-chat-owner-epoch: 1\n---\n\n[[2026-01-01-own-22222222]]\n";
+    let legacy_referrer = "---\nwriter-chat-id: 55555555-5555-4555-8555-555555555555\n---\n\n[[2026-01-01-own-22222222]]\n";
+    let foreign_referrer = "---\nwriter-chat-id: 66666666-6666-4666-8666-666666666666\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n[[2026-01-01-own-22222222]]\n";
+    let (_v, _d, root, index) = vault(&[
+        (own, OWN_CHAT),
+        (own_ref, own_referrer),
+        (legacy_ref, legacy_referrer),
+        (foreign_ref, foreign_referrer),
+        ("Home.md", "[[2026-01-01-own-22222222]]\n"),
+    ]);
+    let target = ".writer/chats/2026-01-05-renamed-22222222.md";
+    let moved = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        own,
+        target,
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap();
+    assert!(moved.links_updated);
+    assert!(root.join(target).is_file() && !root.join(own).exists());
+    let new_stem = "2026-01-05-renamed-22222222";
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        format!("[[{new_stem}]]\n")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(own_ref)).unwrap(),
+        own_referrer.replace("2026-01-01-own-22222222", new_stem),
+        "this device's own chat-note referrer is rewritten"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(legacy_ref)).unwrap(),
+        legacy_referrer.replace("2026-01-01-own-22222222", new_stem),
+        "a legacy chat-note referrer is rewritten"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(foreign_ref)).unwrap(),
+        foreign_referrer,
+        "a foreign chat-note referrer is untouched"
+    );
+    assert_eq!(
+        moved.foreign, 1,
+        "the foreign chat-note referrer is reported, not silently clean"
+    );
+
+    // a legacy/unowned chat note may be moved too
+    let legacy = ".writer/chats/2026-01-01-legacy-33333333.md";
+    let (_v2, _d2, root2, index2) = vault(&[(legacy, LEGACY_CHAT)]);
+    let target2 = ".writer/chats/2026-01-06-moved-33333333.md";
+    move_path_filtered(
+        &root2,
+        Some(&index2),
+        MoveScope::Strict,
+        legacy,
+        target2,
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap();
+    assert!(root2.join(target2).is_file() && !root2.join(legacy).exists());
+}
+
+#[test]
+fn except_chat_notes_refuses_an_owned_target_and_allows_a_legacy_one() {
+    let owned = ".writer/chats/2026-01-01-own-22222222.md";
+    let legacy = ".writer/chats/2026-01-01-legacy-33333333.md";
+    let (_v, _d, root, index) = vault(&[(owned, OWN_CHAT), (legacy, LEGACY_CHAT)]);
+    let message = crate::agent::chat_store::ownership_refused_message();
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        owned,
+        ".writer/chats/2026-01-02-moved-22222222.md",
+        LinkEdits::ExceptChatNotes,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "an owned note fails closed without a device id: {err:?}"
+    );
+    assert!(root.join(owned).is_file());
+    let target = ".writer/chats/2026-01-02-moved-33333333.md";
+    move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        legacy,
+        target,
+        LinkEdits::ExceptChatNotes,
+    )
+    .unwrap();
+    assert!(root.join(target).is_file() && !root.join(legacy).exists());
+}
+
+#[test]
+fn a_folder_move_containing_a_foreign_child_chat_note_still_succeeds() {
+    let child = "Project/.chats/2026-01-01-foreign-11111111.md";
+    let (_v, _d, root, index) = vault(&[
+        ("Project/project.md", "---\ncopilot-project-id: x\n---\n"),
+        (child, FOREIGN_CHAT),
+    ]);
+    move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        "Project",
+        "Moved",
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap();
+    assert!(!root.join("Project").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("Moved/.chats/2026-01-01-foreign-11111111.md")).unwrap(),
+        FOREIGN_CHAT
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chat_shaped_move_through_a_symlink_is_refused() {
+    let (_v, _d, root, index) = vault(&[
+        ("RealChats/note.md", OWN_CHAT),
+        ("RealChats/foreign.md", FOREIGN_CHAT),
+    ]);
+    fs::create_dir_all(root.join("Project")).unwrap();
+    std::os::unix::fs::symlink(root.join("RealChats"), root.join("Project/.chats")).unwrap();
+    for (from, to) in [
+        ("Project/.chats/note.md", ".writer/chats/out.md"),
+        ("Project/.chats/foreign.md", ".writer/chats/out.md"),
+        (".writer/chats/missing.md", "Project/.chats/out.md"),
+    ] {
+        if from == ".writer/chats/missing.md" {
+            // a symlinked destination is refused before the source is even checked
+            fs::create_dir_all(root.join(".writer/chats")).unwrap();
+            fs::write(root.join(".writer/chats/missing.md"), LEGACY_CHAT).unwrap();
+        }
+        let err = move_path_filtered(
+            &root,
+            Some(&index),
+            MoveScope::Authorized,
+            from,
+            to,
+            LinkEdits::All(Some("dev-a")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+            "{from} -> {to}: {err:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("RealChats/note.md")).unwrap(),
+        OWN_CHAT
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("RealChats/foreign.md")).unwrap(),
+        FOREIGN_CHAT
+    );
+    assert!(!root.join(".writer/chats/out.md").exists());
+    assert!(root.join("Project/.chats").is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_project_folder_through_a_symlink_is_refused() {
+    let (_v, _d, root, index) =
+        vault(&[("Real/Demo/project.md", "---\ncopilot-project-id: x\n---\n")]);
+    fs::create_dir_all(root.join("Projects")).unwrap();
+    std::os::unix::fs::symlink(root.join("Real/Demo"), root.join("Projects/Demo")).unwrap();
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Authorized,
+        "Projects/Demo",
+        "Archive/Projects/Demo",
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+        "{err:?}"
+    );
+    assert!(root.join("Real/Demo/project.md").is_file());
+    assert!(root.join("Projects/Demo").is_symlink());
+    assert!(!root.join("Archive/Projects/Demo").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_foreign_owned_chat_note_reached_through_a_folder_alias_is_refused() {
+    let foreign = ".writer/chats/x.md";
+    let (_v, _d, root, index) = vault(&[("Old.md", "o\n"), (foreign, FOREIGN_CHAT)]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Link")).unwrap();
+    let message = crate::agent::chat_store::ownership_refused_message();
+    let err =
+        plan_for_device(&root, &index, "Link/x.md", "moved.md", true, Some("dev-a")).unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "{err:?}"
+    );
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        "Link/x.md",
+        "moved.md",
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Refused(ref m) if m == message),
+        "{err:?}"
+    );
+    assert!(root.join(foreign).is_file() && !root.join("moved.md").exists());
+    assert_eq!(
+        fs::read_to_string(root.join(foreign)).unwrap(),
+        FOREIGN_CHAT
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_an_own_or_legacy_chat_note_through_a_folder_alias_is_refused_for_the_link() {
+    let own = ".writer/chats/own.md";
+    let legacy = ".writer/chats/legacy.md";
+    let (_v, _d, root, index) = vault(&[(own, OWN_CHAT), (legacy, LEGACY_CHAT)]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Link")).unwrap();
+    for from in ["Link/own.md", "Link/legacy.md"] {
+        let err = move_path_filtered(
+            &root,
+            Some(&index),
+            MoveScope::Strict,
+            from,
+            "moved.md",
+            LinkEdits::All(Some("dev-a")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+            "{from}: {err:?}"
+        );
+    }
+    assert!(root.join(own).is_file() && root.join(legacy).is_file());
+    assert!(!root.join("moved.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_note_to_a_chat_destination_through_a_folder_alias_is_refused() {
+    let (_v, _d, root, index) = vault(&[("Plain.md", "plain\n")]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("Link")).unwrap();
+    fs::create_dir_all(root.join(".writer/chats")).unwrap();
+    let err = plan_for_device(
+        &root,
+        &index,
+        "Plain.md",
+        "Link/out.md",
+        true,
+        Some("dev-a"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+        "{err:?}"
+    );
+    assert!(root.join("Plain.md").is_file());
+    assert!(!root.join(".writer/chats/out.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_folder_alias_to_a_chats_folder_is_refused() {
+    let (_v, _d, root, index) = vault(&[(".writer/chats/x.md", OWN_CHAT), ("Plain.md", "plain\n")]);
+    std::os::unix::fs::symlink(root.join(".writer/chats"), root.join("ChatsAlias")).unwrap();
+    let err = move_path_filtered(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        "ChatsAlias",
+        "MovedChats",
+        LinkEdits::All(Some("dev-a")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VaultOpError::Invalid(ref m) if m.contains("link")),
+        "{err:?}"
+    );
+    assert!(root.join(".writer/chats/x.md").is_file());
+    assert!(!root.join("MovedChats").exists());
 }

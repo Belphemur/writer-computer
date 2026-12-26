@@ -17,6 +17,7 @@ use super::changes::ChangeStore;
 use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
 use super::events::*;
 use super::files::{self, Outgoing};
+use super::follow::FollowHub;
 use super::mcp_menu::McpCache;
 use super::mcp_wiring;
 use super::memory;
@@ -36,7 +37,7 @@ use crate::managed_skills::{Bundle, UserSkills};
 use crate::plugin_proc::ProcManager;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Weak};
@@ -108,6 +109,9 @@ impl Default for Timing {
 
 struct LogInner {
     next_seq: u64,
+    /// The highest `seq` whose sink call returned: what has actually been published (to the
+    /// follow hub and the note writer), never events still queued in `outbox` or being delivered.
+    published: u64,
     outbox: VecDeque<AgentEventEnvelope>,
     ring: VecDeque<AgentEventEnvelope>,
     closed: bool,
@@ -128,6 +132,7 @@ impl EventLog {
             sink,
             inner: Mutex::new(LogInner {
                 next_seq: 1,
+                published: 0,
                 outbox: VecDeque::new(),
                 ring: VecDeque::new(),
                 closed: false,
@@ -184,13 +189,40 @@ impl EventLog {
     }
 
     pub fn snapshot(&self, after_seq: u64) -> Vec<AgentEventEnvelope> {
+        self.snapshot_with_gap(after_seq).0
+    }
+
+    /// The highest seq the host has **published** (0 on a fresh log; an event still queued in
+    /// the outbox or inside the sink is not published yet): what a resync snapshot reports as
+    /// `afterSeq` so a follower restarts from the host's head, never its stale `after`, and never
+    /// skips an event its note read has not seen.
+    pub fn head(&self) -> u64 {
+        self.inner.lock().published
+    }
+
+    /// `(events after after_seq, resync)`: `resync` is true when the requested seq can no longer
+    /// be continued from the ring (trimmed past `after_seq + 1`), or the client is ahead of the
+    /// host's sequence. The ring holds the last [`RING_CAP`] events; the caller with no events
+    /// and a gap reads the note (`chat.read`) and resumes from the snapshot's `after_seq`.
+    pub fn snapshot_with_gap(&self, after_seq: u64) -> (Vec<AgentEventEnvelope>, bool) {
         let g = self.inner.lock();
-        g.ring
+        let events: Vec<AgentEventEnvelope> = g
+            .ring
             .iter()
             .chain(g.outbox.iter())
             .filter(|e| e.seq > after_seq)
             .cloned()
-            .collect()
+            .collect();
+        let gap = if after_seq == 0 {
+            false
+        } else if let Some(first) = events.first() {
+            first.seq != after_seq.saturating_add(1)
+        } else {
+            // nothing new: a client ahead of the host's next seq needs a resync, while one at
+            // the current head is caught up
+            after_seq.saturating_add(1) > g.next_seq
+        };
+        (events, gap)
     }
 
     fn pump(&self) {
@@ -213,7 +245,9 @@ impl EventLog {
                 batch
             };
             for e in batch {
+                let seq = e.seq;
                 (self.sink)(e);
+                self.inner.lock().published = seq;
             }
         }
     }
@@ -246,6 +280,11 @@ pub(crate) struct Shared {
     pub probe: Arc<dyn McpProbe>,
     /// The model-list probe: one at a time in the agent, released with it (`model_cache.rs`).
     pub model_probes: Probes,
+    /// Live follow subscribers (`agent/follow.rs`), fed once by the wrapped session sink.
+    pub follow: Arc<FollowHub>,
+    /// The per-chat handoff gates (spec §3.3 step 2): a chat being handed off refuses new input
+    /// and starts; other chats are unaffected.
+    pub handoff_gates: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -403,6 +442,20 @@ pub struct AgentSessions {
     shared: Arc<Shared>,
 }
 
+/// Holds a chat's per-chat handoff gate (spec §3.3 step 2) until dropped: on failure or success
+/// the gate is released. While held, `start` and any send for that chat are refused with a
+/// conflict; other chats are unaffected, and `close`/`cancel` stay allowed.
+pub struct HandoffGuard {
+    shared: Arc<Shared>,
+    chat_id: String,
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        self.shared.handoff_gates.lock().remove(&self.chat_id);
+    }
+}
+
 impl Default for AgentSessions {
     fn default() -> Self {
         Self::with_timing(Timing::default())
@@ -439,6 +492,16 @@ impl std::fmt::Display for ProjectBusy {
     }
 }
 
+/// Who drives a session: the desktop window, or a host chat driven over the Matrix gateway or
+/// the control channel. Carried into the shell gate so host chats get the gateway policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionOrigin {
+    #[default]
+    Desktop,
+    HostGateway,
+    HostControl,
+}
+
 pub struct StartParams {
     /// Tauri window label, the owner of the chat.
     pub label: String,
@@ -462,6 +525,17 @@ pub struct StartParams {
     /// stands in while it is `None` or not ready).
     pub sources: Option<Arc<dyn SourceIndex + Send + Sync>>,
     pub sink: Sink,
+    /// The desktop or a host chat (gateway/control): the shell gate's policy carrier.
+    pub origin: SessionOrigin,
+    /// The start gate's answer whether the chat note exists (`Some(false)`: a new chat, so the
+    /// runner skips the fresh-start replay_seed walk; `None`: unknown).
+    pub note_exists: Option<bool>,
+}
+
+/// Is `name` a safe model name (the one predicate `set_model` and the spawn flags apply: no
+/// leading `-`, no NUL, no newline, non-empty)?
+pub fn valid_model_name(name: &str) -> bool {
+    super::claude_stream::is_safe_value(name)
 }
 
 impl AgentSessions {
@@ -505,7 +579,7 @@ impl AgentSessions {
     ) -> Result<Self, String> {
         let (config_tx, config_rx) = channel();
         let shared = Arc::new(Shared {
-            procs: Arc::new(ProcManager::default()),
+            procs: Arc::new(ProcManager::with_identity(spawn.identity())),
             ports: Arc::new(AgentPorts::default()),
             sessions: Mutex::new(HashMap::new()),
             gate: Mutex::new(()),
@@ -518,6 +592,8 @@ impl AgentSessions {
             mcp: McpCache::default(),
             probe: Arc::clone(&probe),
             model_probes: Probes::default(),
+            follow: Arc::new(FollowHub::new()),
+            handoff_gates: Mutex::new(HashSet::new()),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         let worker = Worker {
@@ -705,9 +781,11 @@ impl AgentSessions {
         let req = &p.request;
         let mut settings = req.settings.clone();
         let override_path = settings.binary_path.clone();
-        let mut info = backend
-            .ops()
-            .detect(&self.shared.spawn, override_path.as_deref());
+        let injected = self.shared.ports.credentials().injected_env_for(backend.id);
+        let mut info =
+            backend
+                .ops()
+                .detect(&self.shared.spawn, override_path.as_deref(), &injected);
         // a probe that read no version (a slow start) is not "too old": the last version this same
         // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
         if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {
@@ -845,7 +923,10 @@ impl AgentSessions {
         // the one decision about every shell call; Python is rewritten only while a Writer tool
         // replaces it (the features' denied commands name it)
         let shell_gate = super::shell_gate::ShellGate::new(
-            self.shared.ports.shell_gate(),
+            Arc::new(super::shell_gate::OriginGateSource {
+                inner: self.shared.ports.shell_gate(),
+                origin: p.origin,
+            }),
             p.root.clone(),
             cwd.to_path_buf(),
             guidance
@@ -958,9 +1039,11 @@ impl AgentSessions {
                 user_skills,
                 denied_skills,
                 shell_gate: Some(shell_gate),
+                origin: p.origin,
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
                 hook_answer_wait: self.shared.timing.hook_answer_wait,
+                injected_env: self.shared.ports.credentials().injected_env_for(backend.id),
             },
             missing,
         ))
@@ -997,9 +1080,11 @@ impl AgentSessions {
             user_skills: None,
             denied_skills: Vec::new(),
             shell_gate: None,
+            origin: SessionOrigin::Desktop,
             settings,
             restart_on_config_change: false,
             hook_answer_wait: super::transport::HOOK_ANSWER_WAIT,
+            injected_env: Vec::new(),
         };
         let session = Session::with_transport(
             SessionInit {
@@ -1010,6 +1095,7 @@ impl AgentSessions {
                 project_path: None,
                 session_id: session_id.into(),
                 resume: false,
+                note_missing: false,
                 shared: Arc::downgrade(&self.shared),
                 sink,
                 backend,
@@ -1045,7 +1131,67 @@ impl AgentSessions {
     /// Create (or find) the chat's session and make sure its process runs. Blocking: login
     /// shell, version probe. Spawn-class failures are `error` events of the
     /// chat; only bad input is `Err`.
-    pub fn start(&self, p: StartParams) -> Result<StartedIds, Rejected> {
+    /// The follow hub of this registry (`agent/follow.rs`): one hook on the session sink.
+    pub fn follow_hub(&self) -> Arc<FollowHub> {
+        Arc::clone(&self.shared.follow)
+    }
+
+    /// Snapshot for a live follower: `(state, events after seq, resync, host head)`. The ring
+    /// trimmed or a client ahead of the host asks for a note read, never a silent gap; the head
+    /// (0 when no session exists) is what a resync reports as `afterSeq`.
+    pub fn follow_snapshot(
+        &self,
+        label: &str,
+        chat_id: &str,
+        after_seq: u64,
+    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
+        match self.get(label, chat_id) {
+            Ok(s) => s.follow_snapshot(after_seq),
+            Err(_) => (AgentSessionState::Ended, Vec::new(), after_seq > 0, 0),
+        }
+    }
+
+    /// Acquire the per-chat handoff gate for `chat_id`; `None` when a handoff already holds it
+    /// (the caller answers a typed `conflict` without running a second summary).
+    pub fn begin_handoff(&self, chat_id: &str) -> Option<HandoffGuard> {
+        let mut gates = self.shared.handoff_gates.lock();
+        if !gates.insert(chat_id.to_string()) {
+            return None;
+        }
+        Some(HandoffGuard {
+            shared: Arc::clone(&self.shared),
+            chat_id: chat_id.to_string(),
+        })
+    }
+
+    fn handoff_held(&self, chat_id: &str) -> bool {
+        self.shared.handoff_gates.lock().contains(chat_id)
+    }
+
+    pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
+        if self.handoff_held(&p.request.chat_id) {
+            return Err(Rejected("a handoff is in progress for this chat".into()));
+        }
+        // The one follow hook: every envelope leaves the pump through the existing sink, so the
+        // hub sees the merged, seq-numbered stream in order.
+        let base_sink = Arc::clone(&p.sink);
+        let follow = Arc::clone(&self.shared.follow);
+        p.sink = Arc::new(move |env| {
+            follow.publish(&env);
+            base_sink(env);
+        });
+        // C5: a pending handoff comment matching this device/epoch ignores the resume id the
+        // pane sent (its local session is the old owner's), giving the new owner a fresh
+        // NoSession start whose seed is the handoff summary.
+        if p.request.resume_session_id.is_some()
+            && self
+                .shared
+                .ports
+                .chats()
+                .handoff_pending(&p.root, &p.request.chat_id)
+        {
+            p.request.resume_session_id = None;
+        }
         let req = &p.request;
         if !is_uuid(&req.chat_id) {
             return Err(Rejected("chat id must be a uuid".into()));
@@ -1149,9 +1295,11 @@ impl AgentSessions {
             user_skills: None,
             denied_skills: Vec::new(),
             shell_gate: None,
+            origin: SessionOrigin::Desktop,
             settings: req.settings.clone(),
             restart_on_config_change: false,
             hook_answer_wait: super::transport::HOOK_ANSWER_WAIT,
+            injected_env: Vec::new(),
         });
         let session = Session::new(
             SessionInit {
@@ -1165,6 +1313,7 @@ impl AgentSessions {
                     .clone()
                     .unwrap_or_else(|| req.chat_id.clone()),
                 resume: req.resume_session_id.is_some(),
+                note_missing: p.note_exists == Some(false),
                 shared: Arc::downgrade(&self.shared),
                 sink: Arc::clone(&p.sink),
                 backend: Arc::clone(backend),
@@ -1254,6 +1403,9 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
+        if self.handoff_held(chat_id) {
+            return Err(Rejected("a handoff is in progress for this chat".into()));
+        }
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;
         let files = files::load_parts(&s.root, context).map_err(Rejected)?;
@@ -1449,7 +1601,7 @@ impl AgentSessions {
         effort: Option<Effort>,
     ) -> Result<(), Rejected> {
         if let Some(m) = model.as_deref().filter(|m| !m.is_empty()) {
-            if !super::claude_stream::is_safe_value(m) {
+            if !valid_model_name(m) {
                 return Err(Rejected("invalid model name".into()));
             }
         }
@@ -1758,6 +1910,159 @@ mod tests {
         assert_eq!(
             tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
             (2006..=2010).collect::<Vec<u64>>()
+        );
+    }
+
+    struct BackendScopedCredentials;
+
+    impl crate::agent::ports::CredentialsPort for BackendScopedCredentials {
+        fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
+            if backend == crate::agent::api::BACKEND_CLAUDE {
+                vec![(
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    "sentinel-claude-only".to_string(),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    type SeenInjected = Vec<Vec<(String, String)>>;
+
+    struct RecordingOps {
+        seen: Arc<Mutex<SeenInjected>>,
+    }
+
+    impl crate::agent::backend::BackendOps for RecordingOps {
+        fn binary_setting(&self) -> &'static str {
+            "agent.recording.binary-path"
+        }
+        fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
+            None
+        }
+        fn detect(
+            &self,
+            _: &crate::features::scope::Spawner,
+            _: Option<&str>,
+            injected: &[(String, String)],
+        ) -> crate::agent::binary::AgentBinaryInfo {
+            self.seen.lock().push(injected.to_vec());
+            crate::agent::binary::AgentBinaryInfo {
+                found: false,
+                path: None,
+                version: None,
+                source: None,
+                searched: vec![],
+                authenticated: None,
+                account: None,
+                supported: None,
+                min_version: None,
+            }
+        }
+        fn skills_installed(&self, _: &Path) -> bool {
+            false
+        }
+        fn session_id_ok(&self, _: &str) -> bool {
+            false
+        }
+        fn mcp_switches(&self) -> Option<crate::agent::mcp_menu::SwitchSpec> {
+            None
+        }
+        fn mcp_list(
+            &self,
+            _: &crate::agent::backend::HelperCtx<'_>,
+            _: &dyn crate::agent::config_sync::McpProbe,
+        ) -> Result<Vec<crate::agent::events::McpServerStatus>, String> {
+            Ok(Vec::new())
+        }
+        fn connect(
+            &self,
+            _: crate::agent::transport::TransportInit,
+        ) -> Result<Arc<dyn crate::agent::transport::Transport>, String> {
+            Err("the recording backend does not connect".into())
+        }
+        fn titler<'a>(
+            &self,
+            _: &crate::agent::backend::HelperCtx<'a>,
+        ) -> Option<Box<dyn crate::agent::title::TitleAsker + 'a>> {
+            None
+        }
+    }
+
+    #[test]
+    fn config_for_asks_credentials_for_the_chats_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sessions = AgentSessions::with_timing(Timing::default());
+        sessions
+            .ports()
+            .set_credentials(Arc::new(BackendScopedCredentials));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let params = |chat_id: &str| StartParams {
+            label: "main".into(),
+            root: root.clone(),
+            request: StartSessionRequest {
+                chat_id: chat_id.into(),
+                project_path: None,
+                resume_session_id: None,
+                settings: AgentSettings {
+                    binary_path: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: AgentPermissionMode::Manual,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                    orchestrate: false,
+                    show_thinking: false,
+                    auto_reload: false,
+                    memory: AgentMemory::Default,
+                    tier_models: Default::default(),
+                },
+                append_system_prompt: None,
+                backend: None,
+            },
+            inject_agents_md: InjectAgentsMd::Auto,
+            cli_dir: None,
+            skills_bundle: None,
+            user_skills: None,
+            denied_skills: Vec::new(),
+            sources: None,
+            sink: Arc::new(|_| {}),
+            origin: SessionOrigin::Desktop,
+            note_exists: None,
+        };
+        let claude = crate::agent::backend::claude();
+        let (claude_config, _) = sessions
+            .config_for(
+                claude,
+                &params("5328964b-5fe4-4e06-8843-5cf92bdc9e7c"),
+                &root,
+            )
+            .unwrap();
+        assert_eq!(claude_config.injected_env.len(), 1);
+        let ops = RecordingOps {
+            seen: Arc::clone(&seen),
+        };
+        let other = Backend::new(
+            "other",
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Arc::new(ops),
+        );
+        let (other_config, _) = sessions
+            .config_for(
+                &other,
+                &params("6328964b-5fe4-4e06-8843-5cf92bdc9e7c"),
+                &root,
+            )
+            .unwrap();
+        assert!(other_config.injected_env.is_empty());
+        let calls = seen.lock();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].is_empty(),
+            "the other backend's detect got {:?}",
+            calls[0]
         );
     }
 

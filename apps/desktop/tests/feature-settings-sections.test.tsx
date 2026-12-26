@@ -35,9 +35,10 @@ vi.mock("../src/lib/preferences", () => ({
   setPreference: vi.fn(async () => {}),
 }));
 
-const { WITH_SECRET_ID, PLAIN_ID } = vi.hoisted(() => ({
+const { WITH_SECRET_ID, PLAIN_ID, HOST_ONLY_ID } = vi.hoisted(() => ({
   WITH_SECRET_ID: "fixture-secrets",
   PLAIN_ID: "plain-fixture",
+  HOST_ONLY_ID: "fixture-host-only",
 }));
 vi.mock("../src/lib/features/manifests", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/lib/features/manifests")>();
@@ -45,7 +46,20 @@ vi.mock("../src/lib/features/manifests", async (importOriginal) => {
     await import("../src-tauri/tests/fixtures/features/fixture-secrets/feature.json")
   ).default;
   const plain = { id: "plain-fixture", name: "Plain fixture", version: "0.0.0", description: "-" };
-  return { ...real, FEATURE_MANIFESTS: [...real.FEATURE_MANIFESTS, fixture, plain] };
+  const hostOnly = {
+    id: HOST_ONLY_ID,
+    name: "Host only fixture",
+    version: "0.0.0",
+    description: "-",
+    enabledByDefault: true,
+    host: true,
+    hostOnly: true,
+  };
+  return {
+    ...real,
+    FEATURE_MANIFESTS: [...real.FEATURE_MANIFESTS, fixture, plain, hostOnly],
+    DESKTOP_MANIFESTS: [...real.DESKTOP_MANIFESTS, fixture, plain],
+  };
 });
 vi.mock("../src/lib/settings-schema", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/lib/settings-schema")>();
@@ -57,7 +71,22 @@ vi.mock("../src/lib/settings-schema", async (importOriginal) => {
     type: "string",
     default: "hello",
   };
-  return { ...real, FEATURE_SETTINGS: { ...real.FEATURE_SETTINGS, [WITH_SECRET_ID]: [def] } };
+  const hostOnlyDef = {
+    key: `${HOST_ONLY_ID}.mode`,
+    label: "Host only mode",
+    description: "Test row.",
+    category: "Features",
+    type: "string",
+    default: "off",
+  };
+  return {
+    ...real,
+    FEATURE_SETTINGS: {
+      ...real.FEATURE_SETTINGS,
+      [WITH_SECRET_ID]: [def],
+      [HOST_ONLY_ID]: [hostOnlyDef],
+    },
+  };
 });
 
 import agentFeature from "../features/agent/web/index";
@@ -186,6 +215,14 @@ describe("a feature without a page of its own", () => {
     useFeatureHealth.setState({ sessionOff: { [WITH_SECRET_ID]: true } } as never);
     await flush();
     expect(tabs()).not.toContain("Fixture secrets");
+  });
+
+  it("has no Settings section and no Features row for a hostOnly manifest even with its switch on", async () => {
+    setSettings({ [`features.${HOST_ONLY_ID}.enabled`]: true });
+    await mount("editor");
+    expect(tabs()).not.toContain("Host only fixture");
+    await act(async () => root.render(<FeaturesSection />));
+    expect(q(`[data-feature="${HOST_ONLY_ID}"]`)).toBeNull();
   });
 
   it("is never shown on the Features page", async () => {

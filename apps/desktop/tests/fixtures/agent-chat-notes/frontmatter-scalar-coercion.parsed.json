@@ -1,0 +1,33 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "16",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": null,
+    "project": "0",
+    "projectPath": null,
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 1000,
+    "updatedAt": 1,
+    "turns": 7,
+    "pinned": true,
+    "archivedAt": null,
+    "usage": null,
+    "preview": null,
+    "branchMessage": "1_000",
+    "ownerAt": 8
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m1",
+      "at": 1794906720000,
+      "text": "Scalars."
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: \"16\"\nwriter-chat-project: \"0\"\nwriter-chat-created: 1000\nwriter-chat-updated: 1\nwriter-chat-turns: 7\nwriter-chat-pinned: true\nwriter-chat-owner-at: 8\nwriter-chat-branch-message: \"1_000\"\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m1\",\"at\":1794906720000} -->\n\nScalars.\n"
+}

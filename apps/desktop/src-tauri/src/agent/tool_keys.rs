@@ -32,11 +32,7 @@ pub fn random_key() -> String {
 
 /// `a == b` in time that does not depend on where they differ (lengths are not secret here).
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::hash::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
 /// The keys of one process start of a chat.

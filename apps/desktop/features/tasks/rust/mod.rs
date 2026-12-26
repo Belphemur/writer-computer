@@ -18,12 +18,12 @@ mod cli;
 mod commands;
 
 use crate::cli::registry::CommandSpec;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use tauri::Runtime;
 
 pub struct Tasks;
 
-impl<R: Runtime> Feature<R> for Tasks {
+impl Feature for Tasks {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
@@ -32,12 +32,14 @@ impl<R: Runtime> Feature<R> for Tasks {
         Some(include_str!("../settings.schema.json"))
     }
 
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
-    }
-
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Tasks {
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 
@@ -74,7 +76,7 @@ mod tests {
 
     #[test]
     fn every_command_is_allowed_from_main_and_workspace_windows_and_nowhere_else() {
-        let features: Vec<&'static dyn Feature<MockRuntime>> = vec![&Tasks];
+        let features: Vec<&'static dyn Feature> = vec![&Tasks];
         let app = app_with(features);
         app.manage(AppState::new());
         assert_eq!(manifest().id, "tasks");
@@ -94,7 +96,7 @@ mod tests {
 
     #[test]
     fn a_vault_command_without_a_vault_says_so() {
-        let features: Vec<&'static dyn Feature<MockRuntime>> = vec![&Tasks];
+        let features: Vec<&'static dyn Feature> = vec![&Tasks];
         let app = app_with(features);
         app.manage(AppState::new());
         let err = call(
@@ -122,7 +124,7 @@ mod tests {
 
     #[test]
     fn the_cli_commands_are_tagged_with_the_feature() {
-        let cmds = Feature::<MockRuntime>::cli_commands(&Tasks);
+        let cmds = Feature::cli_commands(&Tasks);
         assert_eq!(cmds.len(), 3);
         assert!(cmds.iter().all(|c| c.feature == Some("tasks")));
     }

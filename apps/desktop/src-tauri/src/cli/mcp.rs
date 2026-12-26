@@ -491,11 +491,11 @@ fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> 
 /// anything to say (ADR 2026-12-01). Programs are looked up on this process's own PATH (already the
 /// agent's child environment): answering `initialize` must not start the user's login shell.
 fn guidance_text(env: &Env) -> Option<String> {
-    guidance_text_of(&crate::features::registry::<tauri::Wry>(), env)
+    guidance_text_of(crate::features::registry(), env)
 }
 
 fn guidance_text_of(
-    features: &[&'static dyn crate::features::Feature<tauri::Wry>],
+    features: &[&'static dyn crate::features::Feature],
     env: &Env,
 ) -> Option<String> {
     let dir = env.data_dir().ok()?;
@@ -1074,7 +1074,7 @@ mod tests {
     /// A feature with a known guidance text.
     struct Voice;
 
-    impl crate::features::Feature<tauri::Wry> for Voice {
+    impl crate::features::Feature for Voice {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"mcp-voice","name":"x","version":"1.0.0","description":"x","enabledByDefault":true,
                 "memory":{"level":"low","note":"x"},"activation":["onStartup"]}"#

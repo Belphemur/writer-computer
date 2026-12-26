@@ -361,7 +361,7 @@ pub fn list(root: &Path, app_dir: &Path) -> Result<Listing, DeviceTabsError> {
     let ours = |id: &str| {
         identity
             .as_ref()
-            .is_some_and(|i| i.id == id || i.previous.as_deref() == Some(id))
+            .is_some_and(|i| i.id == id || i.previous.iter().any(|p| p == id))
     };
     let mut listing = Listing::default();
     for entry in entries.flatten() {
@@ -406,11 +406,11 @@ mod tests {
         vault: TempDir,
         a: TempDir,
         b: TempDir,
-        _globals: parking_lot::MutexGuard<'static, ()>,
+        _globals: device::GlobalsGuard,
     }
 
     fn rig() -> Rig {
-        let globals = device::lock_globals();
+        let globals = device::GlobalsGuard::new();
         device::set_sharing(true);
         device::set_configured("Laptop");
         Rig {

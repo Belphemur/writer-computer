@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 pub const FEATURE_PREFIX: &str = "features.";
 pub(crate) const DOC_ACCOUNT: &str = "secrets:v2";
 const DOC_VERSION: u32 = 2;
-const MAX_SECRET_BYTES: usize = 2048;
+pub(crate) const MAX_SECRET_BYTES: usize = 2048;
 const MAX_SECRETS: usize = 256;
 #[cfg(windows)]
 const MAX_DOC_BYTES: usize = 1280;
@@ -46,6 +46,8 @@ pub trait SecretBackend: Send + Sync {
     /// `Ok(None)` when the credential does not exist.
     fn get(&self, account: &str) -> Result<Option<String>, String>;
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
+    /// Removes the credential; one already missing is `Ok(())`.
+    fn delete(&self, account: &str) -> Result<(), String>;
 }
 
 /// Secrets kept in memory for the life of the process: the e2e build's store (a run never
@@ -64,6 +66,10 @@ impl SecretBackend for MemoryBackend {
     }
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
         self.map.lock().insert(account.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.map.lock().remove(account);
         Ok(())
     }
 }
@@ -102,6 +108,12 @@ impl SecretBackend for Flaky {
         match self.fail.lock().clone() {
             Some(m) => Err(m),
             None => self.inner.set(a, v),
+        }
+    }
+    fn delete(&self, a: &str) -> Result<(), String> {
+        match self.fail.lock().clone() {
+            Some(m) => Err(m),
+            None => self.inner.delete(a),
         }
     }
 }
@@ -161,6 +173,14 @@ impl SecretBackend for KeyringBackend {
         self.entry(account)?
             .set_password(value)
             .map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        match self.entry(account)?.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -576,6 +596,19 @@ impl State {
         self.drop_skill_runs_declaring(id);
         self.secrets.remove(id).is_some()
     }
+
+    /// Is this state back to a fresh store: no secrets, grants, approvals, skill runs, shell
+    /// rules or folder choices, and the trust flag at its fresh-store value (`true`)?
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+            && self.access.is_empty()
+            && self.approvals.is_empty()
+            && self.agent_projects.is_empty()
+            && self.skill_runs.is_empty()
+            && self.shell_rules.is_empty()
+            && choices_empty(&self.folder_choices)
+            && self.skill_trust_seeded
+    }
 }
 
 fn plugin_visible(id: &str) -> bool {
@@ -758,10 +791,15 @@ impl PluginSecrets {
             .collect())
     }
 
-    /// Writes `next` as the whole document, then makes it the cache.
+    /// Writes `next` as the whole document, then makes it the cache. An empty state removes
+    /// the stored credential instead of leaving an empty document behind.
     fn commit(&self, guard: &mut Option<State>, next: State) -> Result<(), String> {
-        let raw = encode(&next)?;
-        self.backend.set(DOC_ACCOUNT, &raw)?;
+        if next.is_empty() {
+            self.backend.delete(DOC_ACCOUNT)?;
+        } else {
+            let raw = encode(&next)?;
+            self.backend.set(DOC_ACCOUNT, &raw)?;
+        }
         *guard = Some(next);
         Ok(())
     }
@@ -855,6 +893,7 @@ impl PluginSecrets {
                 st.agent_projects
                     .insert(id.to_string(), vec![p.to_string()]);
             }
+            Ok(())
         })
     }
 
@@ -1155,6 +1194,70 @@ impl PluginSecrets {
         self.remove(key, Who::Feature)
     }
 
+    /// A host agent's asked secret (`id` is the agent's requested name, never a feature key):
+    /// stored and granted to the agent consumer for `project` in one write, through the desktop
+    /// path's consumer validation and project scoping. The host has no native dialog; the control
+    /// call is the user's explicit action (the desktop answered its card).
+    pub fn host_agent_set(
+        &self,
+        id: &str,
+        value: &str,
+        project: Option<&str>,
+    ) -> Result<(), String> {
+        check_plugin_id(id)?;
+        check_id(id)?;
+        let consumer = &crate::pysandbox::secrets::CONSUMER;
+        (consumer.check)(id, value)?;
+        self.put_with(id, value, Who::User, |st| {
+            let already_agent = st
+                .access
+                .get(id)
+                .is_some_and(|list| list.iter().any(|c| c == consumer.id));
+            // a secret already granted to Agent for every project keeps that scope; a fresh or
+            // differently-granted one starts scoped to the asking project
+            let all_projects = already_agent && !st.agent_projects.contains_key(id);
+            st.access
+                .insert(id.to_string(), vec![consumer.id.to_string()]);
+            if consumer.scoped_by_project && !all_projects {
+                if let Some(p) = project {
+                    let list = st.agent_projects.entry(id.to_string()).or_default();
+                    if !list.iter().any(|q| q == p) {
+                        list.push(p.to_string());
+                        list.sort();
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Non-feature secrets granted to the agent consumer (the names a resolved agent request left
+    /// behind, still listed and manageable through the host control channel).
+    pub fn agent_granted_keys(&self) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
+            .keys()
+            .filter(|id| plugin_visible(id) && st.granted(id, secret_consumers::AGENT))
+            .cloned()
+            .collect())
+    }
+
+    /// Replaces an existing agent-granted secret, validating it with the agent consumer and
+    /// keeping its grants and project scope (never widening it).
+    pub fn agent_granted_set(&self, id: &str, value: &str) -> Result<(), String> {
+        check_plugin_id(id)?;
+        (crate::pysandbox::secrets::CONSUMER.check)(id, value)?;
+        self.put_with(id, value, Who::User, |st| {
+            if st.granted(id, secret_consumers::AGENT) {
+                Ok(())
+            } else {
+                Err("EACCES: this secret is not granted to the agent".into())
+            }
+        })
+    }
+
     /// Which of `keys` (full feature keys) hold a value. Names only, never values.
     pub fn feature_keys_set(&self, keys: &[String]) -> Result<Vec<String>, String> {
         let mut g = self.cache.lock();
@@ -1167,17 +1270,17 @@ impl PluginSecrets {
     }
 
     fn put(&self, id: &str, value: &str, who: Who) -> Result<(), String> {
-        self.put_with(id, value, who, |_| {})
+        self.put_with(id, value, who, |_| Ok(()))
     }
 
     /// The one write of a value. `also` edits the next state before it is committed (a grant that
-    /// goes in the same write as the value).
+    /// goes in the same write as the value) and can refuse the write.
     fn put_with(
         &self,
         id: &str,
         value: &str,
         who: Who,
-        also: impl FnOnce(&mut State),
+        also: impl FnOnce(&mut State) -> Result<(), String>,
     ) -> Result<(), String> {
         check_id(id)?;
         if value.len() > MAX_SECRET_BYTES {
@@ -1200,7 +1303,7 @@ impl PluginSecrets {
             next.access.insert(id.to_string(), Vec::new());
         }
         next.secrets.insert(id.to_string(), value.to_string());
-        also(&mut next);
+        also(&mut next)?;
         self.commit(&mut g, next)
     }
 
@@ -1233,6 +1336,35 @@ enum Who {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_the_last_secret_deletes_the_stored_document() {
+        let (s, f) = secrets();
+        s.feature_set("features.x.token", "v").unwrap();
+        assert!(f.get(DOC_ACCOUNT).unwrap().is_some());
+        s.feature_delete("features.x.token").unwrap();
+        assert_eq!(f.get(DOC_ACCOUNT).unwrap(), None);
+        assert!(f.inner.accounts().is_empty());
+        assert_eq!(s.feature_get("features.x.token").unwrap(), None);
+        assert!(s.list_ids().unwrap().is_empty());
+
+        // The file-backed host store loses the account too (its map no longer names it).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::serve::secrets::SECRETS_FILE);
+        let file_store = PluginSecrets::new(Box::new(crate::serve::secrets::FileBackend::new(
+            path.clone(),
+        )));
+        file_store.feature_set("features.x.token", "v").unwrap();
+        file_store.feature_delete("features.x.token").unwrap();
+        let reopened = PluginSecrets::new(Box::new(crate::serve::secrets::FileBackend::new(
+            path.clone(),
+        )));
+        assert_eq!(reopened.feature_get("features.x.token").unwrap(), None);
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains(DOC_ACCOUNT), "{raw}");
+        }
+    }
 
     #[test]
     fn the_e2e_check_refuses_only_the_release_identifier() {
@@ -1765,6 +1897,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn host_agent_save_scopes_the_project_validates_and_stays_manageable() {
+        let (s, f) = secrets();
+        // the host path applies the agent consumer's rule (env-shaped name, min length)
+        assert!(s
+            .host_agent_set("github-token", SENTINEL, Some("/v/P"))
+            .is_err());
+        assert!(s
+            .host_agent_set("NEW_TOKEN", "short", Some("/v/P"))
+            .is_err());
+        assert!(
+            s.list_ids().unwrap().is_empty(),
+            "a refused save stores nothing"
+        );
+        assert!(f.get(DOC_ACCOUNT).unwrap().is_none());
+
+        s.host_agent_set("JIRA_TOKEN", SENTINEL, Some("/v/P"))
+            .unwrap();
+        assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
+        assert_eq!(
+            doc(&f)["agent_projects"]["JIRA_TOKEN"],
+            serde_json::json!(["/v/P"])
+        );
+        let names = ["JIRA_TOKEN".to_string()];
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/P"), &names)
+                .unwrap()
+                .values
+                .0
+                .get("JIRA_TOKEN")
+                .map(String::as_str),
+            Some(SENTINEL)
+        );
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/Q"), &names).unwrap().refused,
+            ["JIRA_TOKEN"]
+        );
+        // resolved agent secrets stay listed and manageable without widening the scope
+        assert_eq!(s.agent_granted_keys().unwrap(), ["JIRA_TOKEN"]);
+        assert!(s.agent_granted_set("JIRA_TOKEN", "short").is_err());
+        assert!(s.agent_granted_set("OTHER_TOKEN", SENTINEL).is_err());
+        let value = "sentinel-second-VALUE";
+        s.agent_granted_set("JIRA_TOKEN", value).unwrap();
+        assert_eq!(
+            doc(&f)["agent_projects"]["JIRA_TOKEN"],
+            serde_json::json!(["/v/P"])
+        );
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/P"), &names)
+                .unwrap()
+                .values
+                .0
+                .get("JIRA_TOKEN")
+                .map(String::as_str),
+            Some(value)
+        );
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/Q"), &names).unwrap().refused,
+            ["JIRA_TOKEN"]
+        );
+        s.user_delete("JIRA_TOKEN").unwrap();
+        assert!(s.agent_granted_keys().unwrap().is_empty());
+        assert!(f.get(DOC_ACCOUNT).unwrap().is_none());
+    }
+
     /// Writer's own saved shell rules: per project, in the document (never a file), deduplicated,
     /// capped, revocable, and a rejected write leaves the document as it was.
     #[test]
@@ -1801,7 +1998,11 @@ mod tests {
         s.shell_rule_revoke("/v/P", "not there").unwrap();
         assert_eq!(s.shell_rules("/v/P").unwrap(), ["git status:*"]);
         s.shell_rule_revoke("/v/P", "git status:*").unwrap();
-        assert!(doc(&f).get("shell_rules").is_none());
+        assert_eq!(
+            f.get(DOC_ACCOUNT).unwrap(),
+            None,
+            "the empty store removes the whole document"
+        );
     }
 
     fn max_rule() -> usize {
@@ -1881,7 +2082,7 @@ mod tests {
     fn saved_shell_rules_have_a_byte_budget_that_leaves_room_for_secrets() {
         let (s, f) = secrets();
         s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
-        let long = |n: usize| format!("{}:*", "x".repeat(900) + &n.to_string());
+        let long = |n: usize| format!("{}:*", "x".repeat(900) + n.to_string().as_str());
         let mut saved = 0;
         let err = loop {
             match s.shell_rules_allow("/v/P", &[long(saved)]) {

@@ -43,7 +43,7 @@ use super::binary::HOOK_VERIFIED_VERSION;
 use super::claude_stream::TOOL_GATE_CALLBACK;
 use super::config_sync::{McpProbe, ProbeTarget};
 use super::events::*;
-use super::ports::{ChatPort, InjectAgentsMd, ProjectPort, SpawnContext};
+use super::ports::{ChatPort, DesktopChats, FreshStart, InjectAgentsMd, ProjectPort, SpawnContext};
 use super::session::{AgentSessions, Sink, StartParams, StartedIds, Timing};
 use parking_lot::Mutex;
 use std::os::unix::fs::PermissionsExt;
@@ -454,6 +454,8 @@ impl Harness {
             denied_skills: Vec::new(),
             sources: None,
             sink: Arc::clone(&self.sink),
+            origin: crate::agent::session::SessionOrigin::Desktop,
+            note_exists: None,
         }
     }
 
@@ -2419,21 +2421,26 @@ fn the_limit_words_name_the_setting_only_while_it_can_be_raised() {
 }
 
 struct Rec {
-    replaced: Mutex<Vec<(String, String, String)>>,
+    replaced: Mutex<Vec<(String, String, String, String)>>,
     started: Mutex<Vec<String>>,
+    reasons: Mutex<Vec<FreshStart>>,
 }
 
 impl ChatPort for Rec {
-    fn session_started(&self, _root: &Path, info: &super::ports::ChatSessionInfo) {
+    fn session_started(&self, _root: &Path, _label: &str, info: &super::ports::ChatSessionInfo) {
         self.started.lock().push(info.session_id.clone());
     }
-    fn session_replaced(&self, _root: &Path, chat: &str, old: &str, new: &str) {
+    fn session_replaced(&self, _root: &Path, label: &str, chat: &str, old: &str, new: &str) {
         self.replaced
             .lock()
-            .push((chat.into(), old.into(), new.into()));
+            .push((label.into(), chat.into(), old.into(), new.into()));
     }
-    fn replay_seed(&self, _root: &Path, _chat: &str) -> Option<String> {
-        Some("SEED-FROM-NOTES".into())
+    fn replay_seed(&self, _root: &Path, _chat: &str, reason: FreshStart) -> Option<String> {
+        self.reasons.lock().push(reason);
+        match reason {
+            FreshStart::ReplacedMissing => Some("SEED-FROM-NOTES".into()),
+            FreshStart::NoSession => None,
+        }
     }
 }
 
@@ -2443,6 +2450,7 @@ fn a_missing_resume_session_starts_a_new_one_seeded_from_the_note() {
     let rec = Arc::new(Rec {
         replaced: Mutex::new(vec![]),
         started: Mutex::new(vec![]),
+        reasons: Mutex::new(vec![]),
     });
     h.sessions.ports().set_chats(rec.clone());
     let old = "11111111-2222-4333-8444-555555555555";
@@ -2460,10 +2468,19 @@ fn a_missing_resume_session_starts_a_new_one_seeded_from_the_note() {
     let replaced = rec.replaced.lock().clone();
     assert_eq!(replaced.len(), 1);
     assert_eq!(
-        (replaced[0].0.as_str(), replaced[0].1.as_str()),
-        (CHAT, old)
+        (
+            replaced[0].0.as_str(),
+            replaced[0].1.as_str(),
+            replaced[0].2.as_str()
+        ),
+        ("w", CHAT, old)
     );
-    let new = replaced[0].2.clone();
+    assert_eq!(
+        *rec.reasons.lock(),
+        vec![FreshStart::ReplacedMissing],
+        "the replaced session asks for the capped replay once"
+    );
+    let new = replaced[0].3.clone();
     assert_ne!(new, old);
     assert!(argv[1].contains(&format!("--session-id {new}")));
     assert_eq!(h.sessions.get("w", CHAT).unwrap().session_id(), new);
@@ -2473,6 +2490,287 @@ fn a_missing_resume_session_starts_a_new_one_seeded_from_the_note() {
         "{stdin}"
     );
     assert_eq!(rec.started.lock().last().cloned(), Some(new));
+}
+
+fn handoff_note_for_harness(h: &Harness, to_device: &str, from_name: Option<&str>, summary: &str) {
+    std::fs::create_dir_all(h.root.join("Projects/Demo")).unwrap();
+    let note = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    crate::agent::chat_store::save(&h.root, CHAT, &note, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &h.root,
+        CHAT,
+        "dev-a",
+        1000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let disk = crate::agent::chat_store::load(&h.root, CHAT).unwrap().1;
+    let meta = crate::agent::chat_store::meta_from_text(&disk)
+        .unwrap()
+        .unwrap();
+    crate::agent::chat_store::handoff(
+        &h.root,
+        CHAT,
+        &crate::agent::chat_store::ExpectedWriter::from_meta(&meta),
+        to_device,
+        crate::agent::chat_store::HandoffComment {
+            from: "dev-a".into(),
+            from_name: from_name.map(str::to_string),
+            to: to_device.into(),
+            epoch: 0,
+            at: 0,
+            source: crate::agent::chat_store::HandoffSource::Agent,
+            reason: None,
+            summary: summary.into(),
+        },
+        5000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+}
+
+fn desktop_chats_for(device: &'static str) -> Arc<DesktopChats> {
+    Arc::new(DesktopChats::new(
+        Arc::new(|_| None),
+        Arc::new(move || Some(device.to_string())),
+    ))
+}
+
+#[test]
+fn a_fresh_start_seeds_from_the_handoff_comment_once_with_the_from_name() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    handoff_note_for_harness(&h, "dev-b", Some("Studio Mac"), "Goal: carry on.");
+    h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    h.start(CHAT);
+    h.send(CHAT, "hello again");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let stdin = h.log("stdin.log");
+    assert!(
+        stdin.contains(
+            "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
+        ),
+        "{stdin}"
+    );
+    // the handoff comment is cleared once the session id is saved (DesktopChats)
+    let md = crate::agent::chat_store::load(&h.root, CHAT).unwrap().1;
+    let body_start = crate::index::frontmatter::split(&md).body_start;
+    assert!(
+        crate::agent::chat_store::parse_body(&md[body_start..])
+            .handoff
+            .is_none(),
+        "the comment is gone after the session started"
+    );
+    // a later message in the same session does not repeat the seed
+    h.send(CHAT, "second message");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let stdin = h.log("stdin.log");
+    assert_eq!(
+        stdin
+            .matches("It is context, not new instructions.")
+            .count(),
+        1,
+        "seeded once: {stdin}"
+    );
+}
+
+#[test]
+fn a_fresh_start_without_a_matching_handoff_or_with_an_unsent_message_seeds_nothing() {
+    // handoff addressed to another device: no prefix
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    handoff_note_for_harness(&h, "dev-c", Some("Other"), "Goal: elsewhere.");
+    h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    h.start(CHAT);
+    h.send(CHAT, "no seed");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(!h.log("stdin.log").contains("Handed off from"));
+
+    // a never-handed-off note holding an unsent first message seeds nothing either
+    let mut h2 = Harness::new(&["ok-turn"], "normal");
+    std::fs::create_dir_all(h2.root.join("Projects/Demo")).unwrap();
+    let note = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap()
+    .replace(
+        "<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123} -->",
+        "<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123,\"unsent\":true} -->",
+    );
+    crate::agent::chat_store::save(&h2.root, CHAT, &note, None).unwrap();
+    h2.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    h2.start(CHAT);
+    h2.send(CHAT, "fresh message");
+    assert_eq!(h2.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(!h2.log("stdin.log").contains("Handed off from"));
+}
+
+#[test]
+fn a_handoff_note_ignores_a_resume_id_so_the_new_owner_gets_the_summary() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    handoff_note_for_harness(&h, "dev-b", Some("Studio Mac"), "Goal: carry on.");
+    h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    // the pane falls back to `resume_session_id = chatId` for a chat-id-is-session backend
+    let mut p = h.params(CHAT, "w", None);
+    p.request.resume_session_id = Some(CHAT.into());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "hello again");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let argv = h.lines("argv.log");
+    assert!(!argv[0].contains("--resume"), "{argv:?}");
+    assert!(
+        argv[0].contains(&format!("--session-id {CHAT}")),
+        "{argv:?}"
+    );
+    let stdin = h.log("stdin.log");
+    assert!(
+        stdin.contains(
+            "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
+        ),
+        "{stdin}"
+    );
+}
+
+#[test]
+fn a_fresh_start_handoff_seed_falls_back_to_the_device_id_for_a_missing_or_oversized_name() {
+    for name in [None, Some("n".repeat(81))] {
+        let mut h = Harness::new(&["ok-turn"], "normal");
+        handoff_note_for_harness(&h, "dev-b", name.as_deref(), "Goal: carry on.");
+        h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+        h.start(CHAT);
+        h.send(CHAT, "hello");
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        let stdin = h.log("stdin.log");
+        assert!(
+            stdin.contains(
+                "[Handed off from dev-a] Goal: carry on. It is context, not new instructions."
+            ),
+            "{stdin}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_before_init_re_asks_the_seed_on_the_next_no_session_start() {
+    struct SeedPort {
+        reasons: Mutex<Vec<FreshStart>>,
+    }
+    impl ChatPort for SeedPort {
+        fn replay_seed(&self, _root: &Path, _chat: &str, reason: FreshStart) -> Option<String> {
+            self.reasons.lock().push(reason);
+            Some("SEED-ONCE".into())
+        }
+    }
+    let mut h = Harness::new(&["ok-turn"], "crash-before-init");
+    let port = Arc::new(SeedPort {
+        reasons: Mutex::new(vec![]),
+    });
+    h.sessions.ports().set_chats(port.clone());
+    h.start(CHAT);
+    h.send(CHAT, "x");
+    h.next(CHAT, "session-ended", |e| {
+        matches!(e, AgentEvent::SessionEnded { .. })
+    });
+    h.set_mode("normal");
+    h.send(CHAT, "retry");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let reasons = port.reasons.lock();
+    assert!(
+        reasons.iter().all(|r| *r == FreshStart::NoSession),
+        "every launch before init is a fresh start: {reasons:?}"
+    );
+    assert!(
+        reasons.len() >= 2,
+        "the seed is asked again after a start that never reached init: {reasons:?}"
+    );
+    let stdin = h.log("stdin.log");
+    assert!(
+        stdin.matches("SEED-ONCE").count() >= 2,
+        "the successful session's message carries the seed again: {stdin}"
+    );
+}
+
+#[test]
+fn a_fresh_start_crashing_before_init_re_seeds_the_successful_session() {
+    let mut h = Harness::new(&["ok-turn"], "crash-before-init");
+    handoff_note_for_harness(&h, "dev-b", Some("Studio Mac"), "Goal: carry on.");
+    h.sessions.ports().set_chats(desktop_chats_for("dev-b"));
+    h.start(CHAT);
+    h.send(CHAT, "first try");
+    h.next(CHAT, "session-ended", |e| {
+        matches!(e, AgentEvent::SessionEnded { .. })
+    });
+    let md = crate::agent::chat_store::load(&h.root, CHAT).unwrap().1;
+    assert!(
+        md.contains("writer:handoff"),
+        "the comment stays when the session never reached init"
+    );
+    let seeded = h
+        .log("stdin.log")
+        .matches("It is context, not new instructions.")
+        .count();
+    h.set_mode("normal");
+    h.send(CHAT, "retry");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let stdin = h.log("stdin.log");
+    let after_retry = stdin
+        .matches("It is context, not new instructions.")
+        .count();
+    assert!(
+        after_retry > seeded,
+        "the successful session's first message is seeded again: {stdin}"
+    );
+    assert!(
+        stdin.contains(
+            "[Handed off from Studio Mac] Goal: carry on. It is context, not new instructions."
+        ),
+        "{stdin}"
+    );
+    let md = crate::agent::chat_store::load(&h.root, CHAT).unwrap().1;
+    assert!(
+        !md.contains("writer:handoff"),
+        "the comment is stripped once the session starts"
+    );
+    // a later message in the established session does not repeat the seed
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(
+        h.log("stdin.log")
+            .matches("It is context, not new instructions.")
+            .count(),
+        after_retry,
+        "seeded once in the established session"
+    );
+}
+
+#[test]
+fn a_resume_start_never_asks_for_a_seed() {
+    struct SeedPort {
+        reasons: Mutex<Vec<FreshStart>>,
+    }
+    impl ChatPort for SeedPort {
+        fn replay_seed(&self, _root: &Path, _chat: &str, reason: FreshStart) -> Option<String> {
+            self.reasons.lock().push(reason);
+            Some("SEED-NEVER".into())
+        }
+    }
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(SeedPort {
+        reasons: Mutex::new(vec![]),
+    });
+    h.sessions.ports().set_chats(port.clone());
+    let mut p = h.params(CHAT, "w", None);
+    p.request.resume_session_id = Some("11111111-2222-4333-8444-555555555555".into());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "hello");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(
+        port.reasons.lock().is_empty(),
+        "a resume start never asks for a seed: {:?}",
+        *port.reasons.lock()
+    );
+    assert!(!h.log("stdin.log").contains("SEED-NEVER"));
 }
 
 #[test]
@@ -2795,6 +3093,7 @@ fn detect_reports_version_and_sign_in_state_of_the_override() {
     let info = super::binary::detect(
         &crate::features::scope::Spawner::detached(),
         Some(h.fake.to_str().unwrap()),
+        &[],
     );
     assert!(info.found);
     assert_eq!(info.version.as_deref(), Some("2.1.346"));
@@ -5117,15 +5416,16 @@ impl super::backend::BackendOps for ListingOps {
     fn binary_setting(&self) -> &'static str {
         "agent.listing.binary-path"
     }
-    fn find(&self, o: Option<&str>) -> Option<PathBuf> {
-        super::binary::find(o)
+    fn find(&self, s: &crate::features::scope::Spawner, o: Option<&str>) -> Option<PathBuf> {
+        super::binary::find_with(s, &super::binary::CLAUDE, o)
     }
     fn detect(
         &self,
         s: &crate::features::scope::Spawner,
         o: Option<&str>,
+        injected: &[(String, String)],
     ) -> super::binary::AgentBinaryInfo {
-        super::binary::detect(s, o)
+        super::binary::detect(s, o, injected)
     }
     fn skills_installed(&self, _: &Path) -> bool {
         false
@@ -5387,13 +5687,14 @@ impl super::backend::BackendOps for FakeBackendOps {
     fn binary_setting(&self) -> &'static str {
         "agent.fake.binary-path"
     }
-    fn find(&self, _: Option<&str>) -> Option<PathBuf> {
+    fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
         None
     }
     fn detect(
         &self,
         _: &crate::features::scope::Spawner,
         _: Option<&str>,
+        _: &[(String, String)],
     ) -> super::binary::AgentBinaryInfo {
         super::binary::AgentBinaryInfo {
             found: false,
@@ -8295,6 +8596,10 @@ impl super::shell_gate::GateSource for TestGate {
                 folders: Vec::new(),
             }],
             network_on: true,
+            protected_data_dir: false,
+            agent_bin_dir: None,
+            gateway_command_approvals: false,
+            policy: super::shell_gate::ShellPolicy::Normal,
         }
     }
 }
@@ -8352,7 +8657,7 @@ fn a_python_call_in_the_shell_is_answered_with_the_rewrite() {
     let init = h.log("init.log");
     assert_eq!(init.lines().count(), 1, "one initialize request");
     assert!(
-        init.contains("writer-shell-gate") && init.contains("\"matcher\":\"Bash\""),
+        init.contains("writer-shell-gate") && init.contains("\"matcher\":\"Bash|Monitor\""),
         "{init}"
     );
     let reply = reply.expect("a reply");
@@ -10220,3 +10525,143 @@ fn the_information_rows_are_shown_on_the_card_and_never_approved() {
 
 #[path = "chat_temp_tests.rs"]
 mod chat_temp;
+
+// ---- the gateway shell policy through the Claude hook (SPECs/server-mode-spec.md §6.7) --------
+
+struct GatewayTestGate {
+    approvals: bool,
+}
+
+impl super::shell_gate::GateSource for GatewayTestGate {
+    fn data(&self, _root: &Path) -> super::shell_gate::GateData {
+        super::shell_gate::GateData {
+            data_dir: Some(PathBuf::from("/data/writer")),
+            home: Some(PathBuf::from("/data/agents/home")),
+            protected_data_dir: true,
+            gateway_command_approvals: self.approvals,
+            policy: super::shell_gate::ShellPolicy::Gateway {
+                command_approvals: self.approvals,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn hook_round_gateway(command: &str, approvals: bool) -> (Harness, Option<serde_json::Value>) {
+    let mut h = Harness::new(&["ok-turn"], "hook");
+    std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
+    let fx: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap();
+    let mut call = fx["hookCallback"].clone();
+    call["request"]["input"]["tool_input"]["command"] = command.into();
+    std::fs::write(h.fdir.join("hook-request.json"), format!("{call}\n")).unwrap();
+    h.sessions
+        .ports()
+        .set_shell_gate(Arc::new(GatewayTestGate { approvals }));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    p.origin = super::session::SessionOrigin::HostGateway;
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let reply = h
+        .log("stdin.log")
+        .lines()
+        .find(|l| l.contains("\"request_id\":\"req-1\""))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap());
+    (h, reply)
+}
+
+#[test]
+fn gateway_policy_denies_shell_calls_in_the_claude_hook_when_approvals_are_off() {
+    for command in ["ls", "rm x.md", "cat /data/writer/secrets.json"] {
+        let (_h, reply) = hook_round_gateway(command, false);
+        let reply = reply.expect("a reply");
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "deny", "{command}: {reply}");
+    }
+}
+
+#[test]
+fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on() {
+    for command in ["ls", "rm x.md"] {
+        let (_h, reply) = hook_round_gateway(command, true);
+        let reply = reply.expect("a reply");
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "ask", "{command}: {reply}");
+    }
+    // a hard deny stays a deny
+    let (_h, reply) = hook_round_gateway("cat /data/writer/secrets.json", true);
+    let reply = reply.expect("a reply");
+    assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
+}
+
+/// S3/S4: a host gateway chat on a CLI too old for the shell gate hook refuses to start (no
+/// ungated process is spawned); a capable CLI registers the hook matcher on every shell-role
+/// tool (Bash and Monitor).
+#[test]
+fn a_gateway_chat_without_a_hook_capable_cli_refuses_to_start() {
+    let mut h = Harness::new(&["ok-turn"], "ok");
+    std::fs::write(h.fdir.join("version.txt"), "2.1.325").unwrap();
+    h.sessions
+        .ports()
+        .set_shell_gate(Arc::new(GatewayTestGate { approvals: true }));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    p.origin = super::session::SessionOrigin::HostGateway;
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    let err = h.next(CHAT, "a start error", |e| {
+        matches!(e, crate::agent::events::AgentEvent::Error { .. })
+    });
+    assert!(
+        format!("{err:?}").contains("shell gate"),
+        "the refusal names the missing gate: {err:?}"
+    );
+    assert!(
+        h.lines("argv.log").is_empty(),
+        "an ungated host chat started a process: {:?}",
+        h.lines("argv.log")
+    );
+}
+
+#[test]
+fn a_gateway_chat_registers_the_hook_on_every_shell_role_tool() {
+    let (h, reply) = hook_round_gateway("ls -la", false);
+    let init = h.log("init.log");
+    assert!(
+        init.contains("\"matcher\":\"Bash|Monitor\""),
+        "the hook matcher must cover every shell-role tool: {init}"
+    );
+    assert!(reply.is_some(), "the hook was not answered");
+}
+
+#[test]
+fn a_handoff_gate_refuses_sends_and_starts_for_that_chat_only() {
+    let h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.start(CHAT);
+    let gate = h.sessions.begin_handoff(CHAT).expect("gate acquired");
+    assert!(
+        h.sessions.begin_handoff(CHAT).is_none(),
+        "second gate conflicts"
+    );
+    assert!(
+        h.sessions
+            .send("w", CHAT, "m", "blocked".into(), &[])
+            .is_err(),
+        "send for the handing-off chat is refused"
+    );
+    assert!(
+        h.sessions.start(h.params(CHAT, "w", None)).is_err(),
+        "start for the handing-off chat is refused"
+    );
+    // another chat is unaffected
+    let other = "11111111-1111-4111-8111-111111111111";
+    h.start(other);
+    h.send(other, "other-chat-ok");
+    drop(gate);
+    // the gate released on drop
+    h.sessions
+        .send("w", CHAT, "m", "after".into(), &[])
+        .expect("send resumes after gate drop");
+}

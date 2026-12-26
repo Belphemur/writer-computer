@@ -10,26 +10,26 @@ use super::tests::settings_with;
 use super::*;
 use crate::config::ConfigValue;
 use crate::state::AppState;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tauri::test::{mock_builder, MockRuntime};
 use tauri::Listener;
 
-fn app_with(features: Vec<&'static dyn Feature<MockRuntime>>) -> tauri::App<MockRuntime> {
+fn app_with(features: Vec<&'static dyn Feature>) -> tauri::App<MockRuntime> {
     app_keeping(features).0
 }
 
 /// `features` and the registered features they are nested under (ADR 2026-12-02): a child is live
 /// only with its parent, so a test of one feature installs both.
-pub(super) fn with_parents(
-    features: Vec<&'static dyn Feature<MockRuntime>>,
-) -> Vec<&'static dyn Feature<MockRuntime>> {
+pub(super) fn with_parents(features: Vec<&'static dyn Feature>) -> Vec<&'static dyn Feature> {
     let parents: Vec<String> = features
         .iter()
         .filter_map(|f| f.manifest().ok()?.parent)
         .collect();
-    let mut all: Vec<_> = registry::<MockRuntime>()
-        .into_iter()
+    let mut all: Vec<&'static dyn Feature> = registry()
+        .iter()
+        .copied()
         .filter(|f| parents.contains(&id_of(*f)))
         .collect();
     all.extend(features);
@@ -38,7 +38,7 @@ pub(super) fn with_parents(
 
 /// [`app_with`] and the settings directory, which a test that writes a switch must keep alive.
 pub(super) fn app_keeping(
-    features: Vec<&'static dyn Feature<MockRuntime>>,
+    features: Vec<&'static dyn Feature>,
 ) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
@@ -70,7 +70,7 @@ pub(super) fn open_vault(
 /// "Convert to Base": the command `cmd` of `feature`, called with `args` in a vault that has the note
 /// `Notes/Plan.md`, makes `rel` as the window's own write, indexed and told to the window.
 pub(super) fn convert_makes_an_own_file(
-    feature: &'static dyn Feature<MockRuntime>,
+    feature: &'static dyn Feature,
     cmd: &str,
     args: serde_json::Value,
     rel: &str,
@@ -135,11 +135,24 @@ fn every_registered_feature_starts_and_stops_twice_and_leaves_nothing_alive() {
     let _icons = crate::icons::TEST_SWITCH.lock();
     // stopping code-files publishes the notes-only policy: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
-    let mut all = registry::<MockRuntime>();
-    all.extend(fixture::registry::<MockRuntime>());
+    let mut all = registry().to_vec();
+    all.extend(fixture::registry());
+    all.push(&fixture::FixtureHostOnly);
+    let manifests: Vec<Manifest> = all.iter().filter_map(|f| f.manifest().ok()).collect();
     for f in all {
         let id = id_of(f);
+        // a registered feature this host does not run (hostOnly on desktop) never starts
+        if !HostKind::Desktop.runs_feature(&f.manifest().unwrap(), &manifests) {
+            continue;
+        }
         let app = app_with(vec![f]);
+        if !is_started(app.handle(), &id) {
+            // a default-off registered feature starts once its switch is flipped on
+            write_switch(app.handle(), &id, true);
+            wait_for(&format!("{id} starts after its switch is flipped"), || {
+                is_started(app.handle(), &id)
+            });
+        }
         for round in 1..=2 {
             assert!(is_started(app.handle(), &id), "{id} round {round}: started");
             let scope = scope_of(app.handle(), &id).unwrap();
@@ -176,7 +189,7 @@ fn every_registered_feature_starts_and_stops_twice_and_leaves_nothing_alive() {
 
 #[test]
 fn started_and_stopped_are_announced_and_the_status_lists_started_ids() {
-    let app = app_with(fixture::registry::<MockRuntime>());
+    let app = app_with(fixture::registry());
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     for event in [lifecycle::STARTED_EVENT, lifecycle::STOPPED_EVENT] {
         let s = Arc::clone(&seen);
@@ -187,7 +200,7 @@ fn started_and_stopped_are_announced_and_the_status_lists_started_ids() {
     assert_eq!(status(app.handle()).started, ["fixture-hello"]);
     stop_feature(app.handle(), "fixture-hello", true);
     assert!(status(app.handle()).started.is_empty());
-    start_feature(app.handle(), fixture::registry::<MockRuntime>()[0]).unwrap();
+    start_feature(app.handle(), fixture::registry()[0]).unwrap();
     assert_eq!(status(app.handle()).started, ["fixture-hello"]);
     let seen = seen.lock().clone();
     assert_eq!(seen.len(), 2, "{seen:?}");
@@ -199,17 +212,17 @@ fn started_and_stopped_are_announced_and_the_status_lists_started_ids() {
 fn a_feature_started_after_launch_gets_open_workspace_hooks_and_a_stopped_one_none() {
     static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
     struct Hooked;
-    impl<R: Runtime> Feature<R> for Hooked {
+    impl Feature for Hooked {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"hooked","name":"Hooked"}"#
         }
-        fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
-            LOG.lock().push(format!("open({})", w.label));
+        fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+            LOG.lock().push(format!("open({label})"));
         }
-        fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+        fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
             LOG.lock().push(format!("close({label})"));
         }
-        fn stop(&self, _app: &AppHandle<R>) {
+        fn stop(&self, _host: &dyn Host) {
             LOG.lock().push("stop".into());
         }
     }
@@ -239,11 +252,11 @@ fn a_feature_started_after_launch_gets_open_workspace_hooks_and_a_stopped_one_no
 fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strike_it() {
     static ESCAPEE: AtomicUsize = AtomicUsize::new(0);
     struct Leaky;
-    impl<R: Runtime> Feature<R> for Leaky {
+    impl Feature for Leaky {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"leaky","name":"Leaky"}"#
         }
-        fn start(&self, _app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+        fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
             // a manager that reports something alive however often it is stopped
             scope.adopt(Kind::Process, || ESCAPEE.load(Ordering::SeqCst));
             Ok(())
@@ -251,8 +264,9 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
     }
     static LEAKY: Leaky = Leaky;
     let app = app_with(vec![&LEAKY]);
+    let fs = app.state::<Arc<Features>>();
     lifecycle::set_settle(
-        app.handle(),
+        &fs,
         Settle {
             delay: Duration::from_millis(20),
             enforce: true,
@@ -262,7 +276,8 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
     for strike in 1..=lifecycle::STRIKE_LIMIT {
         stop_feature(app.handle(), "leaky", true);
         wait_for("the stop check strikes", || {
-            app.state::<Containment>()
+            app.state::<Arc<Features>>()
+                .containment
                 .strikes
                 .lock()
                 .get("leaky")
@@ -270,20 +285,21 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
                 == Some(strike)
         });
         if strike < lifecycle::STRIKE_LIMIT {
-            assert!(!app.state::<Containment>().is_failed("leaky"));
+            assert!(!app.state::<Arc<Features>>().containment.is_failed("leaky"));
             start_feature(app.handle(), &LEAKY).unwrap();
         }
     }
     wait_for(
         "three strikes switch the feature off for the session",
-        || app.state::<Containment>().is_failed("leaky"),
+        || app.state::<Arc<Features>>().containment.is_failed("leaky"),
     );
     ESCAPEE.store(0, Ordering::SeqCst);
 }
 
 // ---------- one liveness, one reconcile (review fixes 1, 3, 4, 9) ----------
 
-use super::points::{self, Point, Points, Provider};
+use super::host::fake_host::TestHost;
+use super::points::{self, Point, Provider};
 
 fn wait_stopped(app: &tauri::App<MockRuntime>, id: &str) {
     wait_for(&format!("{id} released"), || !is_started(app.handle(), id));
@@ -296,11 +312,22 @@ fn is_live_agrees_with_started_through_start_stop_and_failure_for_every_feature(
     let _icons = crate::icons::TEST_SWITCH.lock();
     // stopping code-files publishes the notes-only policy: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
-    let mut all = registry::<MockRuntime>();
-    all.extend(fixture::registry::<MockRuntime>());
+    let mut all = registry().to_vec();
+    all.extend(fixture::registry());
+    all.push(&fixture::FixtureHostOnly);
+    let manifests: Vec<Manifest> = all.iter().filter_map(|f| f.manifest().ok()).collect();
     for f in all {
         let id = id_of(f);
+        if !HostKind::Desktop.runs_feature(&f.manifest().unwrap(), &manifests) {
+            continue;
+        }
         let (app, _dir) = app_keeping(with_parents(vec![f]));
+        if !is_started(app.handle(), &id) {
+            write_switch(app.handle(), &id, true);
+            wait_for(&format!("{id} starts after its switch is flipped"), || {
+                is_started(app.handle(), &id)
+            });
+        }
         let live = |app: &tauri::App<MockRuntime>| is_live(app.handle(), &id);
         assert!(is_started(app.handle(), &id) && live(&app), "{id}: started");
         stop_feature(app.handle(), &id, true);
@@ -329,18 +356,18 @@ static SAID: Point<&'static str> = Point::new("pt-owner.said", "pt-owner");
 static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Owner;
-impl<R: Runtime> Feature<R> for Owner {
+impl Feature for Owner {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"pt-owner","name":"Owner"}"#
     }
 }
 struct Listener1;
-impl<R: Runtime> Feature<R> for Listener1 {
+impl Feature for Listener1 {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"pt-listener","name":"Listener"}"#
     }
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
-        points::extend(app, &SAID, "pt-listener", |s| {
+    fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+        points::extend(host, &SAID, "pt-listener", |s| {
             HEARD.lock().push((*s).to_string())
         });
         Ok(())
@@ -352,7 +379,8 @@ impl<R: Runtime> Feature<R> for Listener1 {
 #[test]
 fn a_contributor_hears_its_owner_after_the_owner_is_switched_off_but_not_once_it_failed() {
     let (app, _dir) = app_keeping(vec![&Owner, &Listener1]);
-    let points = app.state::<Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     points.emit(&SAID, &"turn-started");
     write_switch(app.handle(), "pt-owner", false);
     assert!(!is_started(app.handle(), "pt-owner"));
@@ -370,23 +398,23 @@ fn a_contributor_hears_its_owner_after_the_owner_is_switched_off_but_not_once_it
 static ANSWER: Provider<(), &'static str> = Provider::new("pt-owner.answer", "pt-owner");
 
 struct Answerer1;
-impl<R: Runtime> Feature<R> for Answerer1 {
+impl Feature for Answerer1 {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"pt-answerer","name":"Answerer"}"#
     }
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
-        points::provide(app, &ANSWER, "pt-answerer", |_| Some("answered"));
+    fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+        points::provide(host, &ANSWER, "pt-answerer", |_| Some("answered"));
         Ok(())
     }
 }
 
 struct Panicker;
-impl<R: Runtime> Feature<R> for Panicker {
+impl Feature for Panicker {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"aa-panicker","name":"Panicker"}"#
     }
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
-        points::provide(app, &ANSWER, "aa-panicker", |_| panic!("no answer today"));
+    fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+        points::provide(host, &ANSWER, "aa-panicker", |_| panic!("no answer today"));
         Ok(())
     }
 }
@@ -396,7 +424,8 @@ impl<R: Runtime> Feature<R> for Panicker {
 #[test]
 fn a_provider_skips_a_panicking_or_failed_contributor_and_retracts_a_stopped_one() {
     let (app, _dir) = app_keeping(vec![&Owner, &Panicker, &Answerer1]);
-    let points = app.state::<Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     // `aa-panicker` is asked first (id order): it fails, the next contributor answers
     assert_eq!(points.ask(&ANSWER, &()), Some("answered"));
     assert!(!is_live(app.handle(), "aa-panicker"));
@@ -422,11 +451,11 @@ fn a_provider_skips_a_panicking_or_failed_contributor_and_retracts_a_stopped_one
 }
 
 struct Slow;
-impl<R: Runtime> Feature<R> for Slow {
+impl Feature for Slow {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"slow","name":"Slow"}"#
     }
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(15));
         Ok(())
     }
@@ -468,12 +497,12 @@ fn two_writers_of_a_switch_around_a_slow_start_end_in_the_state_it_says() {
 
 static FLAKY_STARTS: AtomicUsize = AtomicUsize::new(0);
 struct Flaky;
-impl<R: Runtime> Feature<R> for Flaky {
+impl Feature for Flaky {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"flaky","name":"Flaky"}"#
     }
     /// The first start has a thread that panics while `start` is still running.
-    fn start(&self, _app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
         if FLAKY_STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
             scope
                 .spawn("boom", |_| panic!("a thread fails during start"))
@@ -489,7 +518,8 @@ impl<R: Runtime> Feature<R> for Flaky {
 #[test]
 fn a_failure_while_start_runs_leaves_the_feature_stopped_and_turn_back_on_starts_it() {
     let (app, _dir) = app_keeping(vec![&Flaky]);
-    let c = app.state::<Containment>();
+    let fs = app.state::<Arc<Features>>();
+    let c = &fs.containment;
     assert!(!is_started(app.handle(), "flaky"), "not started");
     assert!(c.is_failed("flaky"));
     assert!(!is_live(app.handle(), "flaky"));
@@ -561,12 +591,13 @@ fn every_registered_backend_hands_over_the_bundle() {
     let user =
         crate::managed_skills::UserSkills::at("/synthetic/agent-skills/user-0123456789ab", &[]);
     let mut backends = vec![crate::agent::backend::claude_shared()];
-    for f in registry::<MockRuntime>() {
+    for f in registry().iter().copied() {
         let m = f.manifest().unwrap();
         if m.extends.iter().any(|p| p == BACKENDS.id) {
             let app = app_with(vec![f]);
             let backend = app
-                .state::<points::Points>()
+                .state::<Arc<Features>>()
+                .points
                 .ask(&BACKENDS, &m.id)
                 .unwrap_or_else(|| {
                     panic!("{} extends {} and answers for its id", m.id, BACKENDS.id)
@@ -606,4 +637,682 @@ fn every_registered_backend_hands_over_the_bundle() {
             b.id
         );
     }
+}
+
+/// The host-neutral runtime: a feature with plain hooks starts and stops on a Tauri-free
+/// `TestHost` through the same `Features` state the desktop manages.
+#[test]
+fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    struct Ping;
+    impl Feature for Ping {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"ping","name":"Ping"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            host.emit("ping:started", serde_json::json!({ "id": "ping" }));
+            Ok(())
+        }
+        fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+            OPENED.lock().push(label.to_string());
+        }
+        fn stop(&self, host: &dyn Host) {
+            host.emit("ping:stopped", serde_json::json!({}));
+        }
+    }
+    static PING: Ping = Ping;
+    let features = Arc::new(Features::new(Boot::none(), vec![&PING], HostKind::Desktop));
+    let host = TestHost::new(Arc::clone(&features));
+    host.set_window("serve", PathBuf::from("/vault"));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    assert!(is_live_host(&host, "ping"));
+    assert_eq!(*OPENED.lock(), ["serve"]);
+    assert!(host
+        .emitted()
+        .iter()
+        .any(|(_, event, _)| event == "ping:started"));
+    lifecycle::stop_feature(&features, &host, "ping", true);
+    assert!(!is_live_host(&host, "ping"));
+    assert!(host
+        .emitted()
+        .iter()
+        .any(|(_, event, _)| event == "ping:stopped"));
+}
+
+/// The staged Tauri bridge fails closed on a host without a Tauri app: a `host: true` feature
+/// whose `start` needs Tauri returns an explicit error and is contained (not started, not live),
+/// and its bridged hooks log one warning and do nothing.
+#[test]
+fn a_bridged_feature_start_fails_closed_on_a_test_host() {
+    struct Bridged;
+    impl Feature for Bridged {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"bridged","name":"Bridged","host":true,"spawnsAgentChildren":false}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            crate::features::with_tauri_app!(start, host, "bridged", _app => Ok(()))
+        }
+        fn on_exit(&self, host: &dyn Host) {
+            crate::features::with_tauri_app!("on_exit", host, "bridged", _app => ())
+        }
+    }
+    static BRIDGED: Bridged = Bridged;
+    let features = Arc::new(Features::new(Boot::none(), vec![&BRIDGED], HostKind::Host));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    assert!(!lifecycle::is_started(&features, "bridged"));
+    assert!(!is_live_host(&host, "bridged"));
+    assert!(features.containment.is_failed("bridged"));
+    let err = lifecycle::start_feature(&features, &host, &BRIDGED).unwrap_err();
+    assert!(err.contains("needs a Tauri host"), "{err}");
+    BRIDGED.on_exit(&host);
+}
+
+/// The feature switches are global settings, read without any window: a headless host has no
+/// `main` window, and a `TestHost` with no window still honours a global switch.
+#[test]
+fn a_global_switch_is_read_without_a_window_on_a_test_host() {
+    struct Switched;
+    impl Feature for Switched {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"switched","name":"Switched"}"#
+        }
+    }
+    static SWITCHED: Switched = Switched;
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&SWITCHED],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    let m = SWITCHED.manifest().unwrap();
+    assert!(super::switch_of(&features, &host, &m));
+    host.set_global("features.switched.enabled", ConfigValue::Bool(false));
+    assert!(!super::switch_of(&features, &host, &m));
+}
+
+/// The switch-default rule is one helper: an absent switch uses `enabledByDefault` identically
+/// through `is_enabled` (settings layer) and `own_switch` (live host).
+#[test]
+fn an_absent_switch_uses_the_manifest_default_through_both_paths() {
+    struct On;
+    impl Feature for On {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"switch-on","name":"On"}"#
+        }
+    }
+    struct Off;
+    impl Feature for Off {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"switch-off","name":"Off","enabledByDefault":false}"#
+        }
+    }
+    static ON: On = On;
+    static OFF: Off = Off;
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&ON, &OFF],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    for (f, expected) in [(&ON as &'static dyn Feature, true), (&OFF, false)] {
+        let m = f.manifest().unwrap();
+        assert_eq!(super::is_enabled(&settings, &m), expected, "{}", m.id);
+        assert_eq!(super::own_switch(&host, &m), expected, "{}", m.id);
+    }
+    // the CLI reads the same rule from the global config file: absent uses the default, a written
+    // false turns the feature off, a written true turns it on
+    let cli_dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        super::cli_off(cli_dir.path(), "git"),
+        None,
+        "absent uses default on"
+    );
+    let mut config = Settings::new(cli_dir.path().to_path_buf()).unwrap();
+    config
+        .set_global("features.git.enabled", ConfigValue::Bool(false))
+        .unwrap();
+    assert_eq!(
+        super::cli_off(cli_dir.path(), "git"),
+        Some(super::Off::Itself),
+        "written false is off"
+    );
+    config
+        .set_global("features.git.enabled", ConfigValue::Bool(true))
+        .unwrap();
+    assert_eq!(
+        super::cli_off(cli_dir.path(), "git"),
+        None,
+        "written true is on"
+    );
+}
+
+/// `TestHost` follows the same settings layer contract as `TauriHost`: schema defaults through
+/// `setting` and `global_setting`, a global write visible through both, a window value through
+/// `setting` only.
+#[test]
+fn a_test_host_reads_defaults_and_globals_like_the_settings_layer() {
+    let features = Arc::new(Features::new(Boot::none(), vec![], HostKind::Desktop));
+    let host = TestHost::new(Arc::clone(&features));
+    // a window that is not open answers None, like `TauriHost::setting`
+    assert_eq!(host.setting("main", "agent.pane-width"), None);
+    host.set_window("main", PathBuf::from("/vault"));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::new(dir.path().to_path_buf()).unwrap();
+    for key in [
+        "agent.pane-width",
+        "editor.font-size",
+        "features.agent.enabled",
+    ] {
+        assert_eq!(
+            host.setting("main", key),
+            settings.get(key).cloned(),
+            "{key} setting"
+        );
+        assert_eq!(
+            host.global_setting(key),
+            settings.get_global_or_default(key).cloned(),
+            "{key} global"
+        );
+    }
+    host.set_global("agent.pane-width", ConfigValue::Number(420.0));
+    assert_eq!(
+        host.global_setting("agent.pane-width"),
+        Some(ConfigValue::Number(420.0))
+    );
+    assert_eq!(
+        host.setting("main", "agent.pane-width"),
+        Some(ConfigValue::Number(420.0))
+    );
+    host.set_setting("main", "editor.font-size", ConfigValue::Number(22.0));
+    assert_eq!(
+        host.setting("main", "editor.font-size"),
+        Some(ConfigValue::Number(22.0))
+    );
+    assert_eq!(
+        host.global_setting("editor.font-size"),
+        settings.get_global_or_default("editor.font-size").cloned()
+    );
+}
+
+/// The host kind gates the live start path too, not only the launch plan: a global switch
+/// written at runtime never starts a feature this host does not run, and never fails it.
+#[test]
+fn a_runtime_switch_never_starts_a_feature_the_host_kind_excludes() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    // desktop: hostOnly stays off even when its switch is written on
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    install_roots(&host, &features, &settings);
+    assert!(!lifecycle::is_started(&features, "fixture-host-only"));
+    host.set_global(
+        "features.fixture-host-only.enabled",
+        ConfigValue::Bool(true),
+    );
+    lifecycle::settings_written(&features, &host, "features.fixture-host-only.enabled");
+    assert!(!lifecycle::is_started(&features, "fixture-host-only"));
+    assert!(!features.containment.is_failed("fixture-host-only"));
+    // host: a feature without `host` stays off even when its switch is written on
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHello],
+        HostKind::Host,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    install_roots(&host, &features, &settings);
+    assert!(!lifecycle::is_started(&features, "fixture-hello"));
+    host.set_global("features.fixture-hello.enabled", ConfigValue::Bool(true));
+    lifecycle::settings_written(&features, &host, "features.fixture-hello.enabled");
+    assert!(!lifecycle::is_started(&features, "fixture-hello"));
+    assert!(!features.containment.is_failed("fixture-hello"));
+}
+
+/// The host kind gates the explicit start path too, not only `plan` and `reconcile_locked`: a
+/// feature this host does not run cannot be started by a test or harness through `start_feature`.
+#[test]
+fn start_feature_respects_the_host_kind_gate() {
+    let desktop = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Desktop,
+    ));
+    lifecycle::set_settle(
+        &desktop,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&desktop));
+    let err = lifecycle::start_feature(&desktop, &host, &fixture::FixtureHostOnly).unwrap_err();
+    assert!(err.contains("cannot run on this host"), "{err}");
+    assert!(!lifecycle::is_started(&desktop, "fixture-host-only"));
+
+    let host_only = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHello],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &host_only,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&host_only));
+    let err = lifecycle::start_feature(&host_only, &host, &fixture::FixtureHello).unwrap_err();
+    assert!(err.contains("cannot run on this host"), "{err}");
+    assert!(!lifecycle::is_started(&host_only, "fixture-hello"));
+
+    let feasible = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &feasible,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&feasible));
+    lifecycle::start_feature(&feasible, &host, &fixture::FixtureHostOnly).unwrap();
+    assert!(lifecycle::is_started(&feasible, "fixture-host-only"));
+    lifecycle::stop_feature(&feasible, &host, "fixture-host-only", true);
+}
+
+/// A host-kind cycle on a Tauri-free `TestHost`: a `hostOnly` feature the Host runs starts, stops
+/// twice, and leaves nothing alive, like the desktop cycle test for the desktop's features.
+#[test]
+fn the_host_cycle_test_starts_and_stops_a_host_only_feature_twice() {
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&fixture::FixtureHostOnly],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &features,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&features));
+    host.set_window("serve", PathBuf::from("/vault"));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    assert!(is_live_host(&host, "fixture-host-only"));
+    for round in 1..=2 {
+        assert!(lifecycle::is_started(&features, "fixture-host-only"));
+        let scope = lifecycle::scope_of(&features, "fixture-host-only").unwrap();
+        let weaks = scope.state_weaks();
+        lifecycle::stop_feature(&features, &host, "fixture-host-only", true);
+        assert!(!lifecycle::is_started(&features, "fixture-host-only"));
+        wait_for(&format!("round {round}: nothing alive"), || {
+            scope.live_counts().is_empty()
+        });
+        let left = scope.live_counts();
+        assert!(left.is_empty(), "round {round}: {}", describe(&left));
+        assert!(
+            weaks.iter().all(|w| w.upgrade().is_none()),
+            "round {round}: a state handle is still alive"
+        );
+        assert!(scope.is_stopped());
+        assert!(
+            scope.spawn("late", |_| {}).is_err(),
+            "refuses after the stop"
+        );
+        if round == 1 {
+            lifecycle::start_feature(&features, &host, &fixture::FixtureHostOnly).unwrap();
+        }
+    }
+}
+
+/// The shipped `host: true` feature `python` starts on a Tauri-free host: its `start` needs only
+/// `Host::app_data_dir` and `FeatureScope::spawner()`, never a Tauri handle.
+#[test]
+fn a_host_marked_feature_starts_on_a_test_host_without_tauri() {
+    assert!(python::Python.manifest().unwrap().host);
+    let features = Arc::new(Features::new(Boot::none(), vec![], HostKind::Host));
+    let data = tempfile::tempdir().unwrap();
+    let stale = data.path().join("python").join("runs").join("earlier-boot");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("marker"), "stale").unwrap();
+    let host = TestHost::new(Arc::clone(&features)).with_data_dir(data.path().to_path_buf());
+    let scope = FeatureScope::new("python", None);
+    python::Python.start(&host, &scope).unwrap();
+    wait_for("the spawned sweep removes the stale run", || {
+        !stale.exists()
+    });
+    let left = scope.shutdown(super::scope::JOIN_WAIT);
+    assert!(left.is_empty(), "{}", describe(&left));
+}
+
+/// The host invariant (spec 2.2): after `install_roots(Host)`, every started feature is live,
+/// every planned feature is started-and-live or failed, and a `host: true` child of a non-host
+/// parent is skipped with one info line naming both ids.
+#[test]
+fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
+    // `install_roots` leaves every unstarted registered feature in its `off` state: keep the
+    // process-wide code-files policy and icons switch off the other tests' path.
+    let _icons = crate::icons::TEST_SWITCH.lock();
+    let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    // the shipped host plan is `code-files`; `python` stays out under its non-host `agent` parent
+    let shipped = Arc::new(Features::new(
+        Boot::none(),
+        registry().to_vec(),
+        HostKind::Host,
+    ));
+    let host = TestHost::new(Arc::clone(&shipped));
+    let shipped_planned: Vec<String> = plan(registry(), &settings, HostKind::Host)
+        .into_iter()
+        .map(id_of)
+        .collect();
+    assert_eq!(shipped_planned, ["code-files"]);
+    install_roots(&host, &shipped, &settings);
+    assert_eq!(lifecycle::started_ids(&shipped), ["code-files"]);
+    assert!(is_live_host(&host, "code-files"));
+    assert!(!lifecycle::is_started(&shipped, "python"));
+
+    // a fixture host child of a non-host parent is skipped; a plain host feature starts and is
+    // live; every started feature is live and every planned one is live or failed
+    let list: Vec<&'static dyn Feature> = vec![
+        &fixture::FixtureHello,
+        &fixture::FixtureHostOnly,
+        &fixture::FixtureHostChild,
+    ];
+    let features = Arc::new(Features::new(Boot::none(), list.clone(), HostKind::Host));
+    let host = TestHost::new(Arc::clone(&features));
+    let logged = super::containment_tests::captured_log(|| {
+        install_roots(&host, &features, &settings);
+    });
+    let planned: Vec<String> = plan(&list, &settings, HostKind::Host)
+        .into_iter()
+        .map(id_of)
+        .collect();
+    assert_eq!(planned, ["fixture-host-only"]);
+    assert_eq!(lifecycle::started_ids(&features), ["fixture-host-only"]);
+    assert!(is_live_host(&host, "fixture-host-only"));
+    assert!(!lifecycle::is_started(&features, "fixture-host-child"));
+    for f in plan(&list, &settings, HostKind::Host) {
+        let id = id_of(f);
+        assert!(
+            is_live_host(&host, &id) || features.containment.is_failed(&id),
+            "{id}: planned but neither live nor failed"
+        );
+    }
+    for id in lifecycle::started_ids(&features) {
+        assert!(is_live_host(&host, &id), "{id}: started but not live");
+    }
+    assert!(
+        logged.iter().any(
+            |l| l.contains("feature fixture-host-child skipped on the host")
+                && l.contains("fixture-hello")
+        ),
+        "the skip is logged with child and parent ids: {logged:?}"
+    );
+}
+
+/// §5.3/§5.4: the host spawn identity is attached only to features whose children are agent CLIs
+/// or sandboxes (`agent`, `opencode`, `skills`, `python`), never to host-owned `git`.
+#[test]
+fn host_spawn_identity_is_attached_only_to_agent_child_features() {
+    struct IdProbe {
+        manifest: &'static str,
+        seen: Arc<Mutex<Option<bool>>>,
+    }
+    impl Feature for IdProbe {
+        fn manifest_source(&self) -> &'static str {
+            self.manifest
+        }
+        fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+            *self.seen.lock() = Some(scope.spawner().identity().is_some());
+            Ok(())
+        }
+    }
+    let mut probes = Vec::new();
+    for id in ["git", "agent", "opencode", "skills", "python"] {
+        let spawns = matches!(id, "agent" | "opencode" | "skills" | "python");
+        let manifest: &'static str = Box::leak(
+            format!(
+                r#"{{"id":"{id}","name":"{id}","host":true,"enabledByDefault":true,"spawnsAgentChildren":{spawns}}}"#
+            )
+            .into_boxed_str(),
+        );
+        let seen = Arc::new(Mutex::new(None));
+        let feature: &'static dyn Feature = Box::leak(Box::new(IdProbe {
+            manifest,
+            seen: Arc::clone(&seen),
+        }));
+        probes.push((id, feature, seen));
+    }
+    let list: Vec<&'static dyn Feature> = probes.iter().map(|(_, f, _)| *f).collect();
+    let features = Arc::new(Features::new(Boot::none(), list, HostKind::Host));
+    let host = TestHost::new(Arc::clone(&features)).with_spawn_identity(
+        crate::spawn_identity::tests_support::identity_for_current_user(Path::new("/data/writer")),
+    );
+    for (id, feature, seen) in &probes {
+        lifecycle::start_feature(&features, &host, *feature).unwrap();
+        let expected = matches!(*id, "agent" | "opencode" | "skills" | "python");
+        assert_eq!((*seen.lock()).expect("started"), expected, "{id}");
+    }
+    let mut declared: Vec<String> = crate::features::registry()
+        .iter()
+        .filter(|f| lifecycle::spawns_agent_children(**f))
+        .map(|f| f.manifest().unwrap().id)
+        .collect();
+    declared.sort();
+    assert_eq!(
+        declared,
+        ["agent", "gateway", "opencode", "python", "skills"]
+    );
+}
+
+/// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an
+/// answer; `emit`/`ask` reach them while they are live and stop once the feature stops.
+#[test]
+fn points_extend_provide_and_retract_run_on_a_test_host() {
+    static POINT: Point<&'static str> = Point::new("host-owner.said", "host-owner");
+    static PROVIDER: Provider<(), &'static str> = Provider::new("host-owner.answer", "host-owner");
+    static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    struct Extender;
+    impl Feature for Extender {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"host-extender","name":"Extender"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            points::extend(host, &POINT, "host-extender", |s| {
+                HEARD.lock().push((*s).to_string())
+            });
+            Ok(())
+        }
+    }
+    struct Answerer;
+    impl Feature for Answerer {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"host-answerer","name":"Answerer"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            points::provide(host, &PROVIDER, "host-answerer", |_| Some("answered"));
+            Ok(())
+        }
+    }
+    static EXTENDER: Extender = Extender;
+    static ANSWERER: Answerer = Answerer;
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&EXTENDER, &ANSWERER],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    let points = host.points().unwrap();
+    points.emit(&POINT, &"hi");
+    assert_eq!(*HEARD.lock(), ["hi"]);
+    assert_eq!(points.ask(&PROVIDER, &()), Some("answered"));
+    lifecycle::stop_feature(&features, &host, "host-extender", true);
+    assert!(!points.extended_by(POINT.id, "host-extender"));
+    points.emit(&POINT, &"late");
+    assert_eq!(*HEARD.lock(), ["hi"]);
+    lifecycle::stop_feature(&features, &host, "host-answerer", true);
+    assert_eq!(points.ask(&PROVIDER, &()), None);
+}
+
+/// A feature that fails on a `TestHost` always runs the failure cleanup (its scope released and
+/// its point contributions retracted), through the passed runtime.
+#[test]
+fn a_failing_feature_on_a_test_host_runs_its_cleanup() {
+    static POINT: Point<()> = Point::new("fail-owner.said", "fail-owner");
+    struct Failing;
+    impl Feature for Failing {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"failing","name":"Failing"}"#
+        }
+        fn start(&self, host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            points::extend(host, &POINT, "failing", |_| {});
+            Ok(())
+        }
+    }
+    static FAILING: Failing = Failing;
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&FAILING],
+        HostKind::Desktop,
+    ));
+    let host = TestHost::new(Arc::clone(&features));
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    install_roots(&host, &features, &settings);
+    assert!(is_live_host(&host, "failing"));
+    assert!(features.points.extended_by(POINT.id, "failing"));
+    super::fail_with(&features, &host, "failing", "test", false);
+    wait_for("the failed feature is released", || {
+        !lifecycle::is_started(&features, "failing")
+    });
+    assert!(!features.points.extended_by(POINT.id, "failing"));
+}
+
+/// A host whose `Host::features()` reports `None` or a different runtime never has the failing
+/// runtime's feature reconciled (started a second time) on that foreign runtime.
+#[test]
+fn a_host_reporting_another_runtime_never_restarts_the_failing_feature() {
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    struct FailingStart;
+    impl Feature for FailingStart {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"failing-start","name":"Failing start"}"#
+        }
+        fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            Err("forced start error".into())
+        }
+    }
+    static FAILING_START: FailingStart = FailingStart;
+    for reported in ["fresh", "none"] {
+        STARTS.store(0, Ordering::SeqCst);
+        let features = Arc::new(Features::new(
+            Boot::none(),
+            vec![&FAILING_START],
+            HostKind::Desktop,
+        ));
+        let fresh = (reported == "fresh").then(|| {
+            Arc::new(Features::new(
+                Boot::none(),
+                vec![&FAILING_START],
+                HostKind::Desktop,
+            ))
+        });
+        let host = TestHost::new(Arc::clone(&features));
+        host.reporting_features(fresh.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_with(dir.path(), &[]);
+        install_roots(&host, &features, &settings);
+        // give any spawned cleanup thread time to act on a foreign runtime
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1, "{reported}: start once");
+        assert!(
+            !lifecycle::is_started(&features, "failing-start"),
+            "{reported}"
+        );
+        assert!(
+            features.containment.is_failed("failing-start"),
+            "{reported}"
+        );
+        if let Some(fresh) = fresh {
+            assert!(
+                !lifecycle::is_started(&fresh, "failing-start"),
+                "{reported}"
+            );
+        }
+    }
+}
+
+/// A host-only default-off shipped feature (the gateway): with its switch on the host starts and
+/// stops it twice, leaving nothing alive; the desktop never starts it.
+#[test]
+fn the_shipped_gateway_cycle_starts_and_stops_twice_on_the_host_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[("features.gateway.enabled", true)]);
+    let features = Arc::new(Features::new(
+        Boot::none(),
+        vec![&super::gateway::Gateway],
+        HostKind::Host,
+    ));
+    lifecycle::set_settle(
+        &features,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let host = TestHost::new(Arc::clone(&features)).with_data_dir(dir.path().to_path_buf());
+    host.set_window("serve", PathBuf::from("/vault"));
+    for _round in 1..=2 {
+        install_roots(&host, &features, &settings);
+        assert!(lifecycle::is_started(&features, "gateway"));
+        assert!(is_live_host(&host, "gateway"));
+        lifecycle::stop_feature(&features, &host, "gateway", true);
+        assert!(!lifecycle::is_started(&features, "gateway"));
+        assert_eq!(
+            features
+                .running
+                .scope("gateway")
+                .map(|s| s.live_counts())
+                .unwrap_or_default(),
+            Default::default()
+        );
+    }
+    let desktop = Arc::new(Features::new(
+        Boot::none(),
+        vec![&super::gateway::Gateway],
+        HostKind::Desktop,
+    ));
+    lifecycle::set_settle(
+        &desktop,
+        Settle {
+            delay: Duration::from_millis(10),
+            enforce: false,
+        },
+    );
+    let dhost = TestHost::new(Arc::clone(&desktop));
+    install_roots(&dhost, &desktop, &settings);
+    assert!(!lifecycle::is_started(&desktop, "gateway"));
 }

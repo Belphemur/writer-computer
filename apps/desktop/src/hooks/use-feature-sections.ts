@@ -2,7 +2,7 @@ import { useEffect, useMemo } from "react";
 import { preloadSections } from "@/lib/features/section-loader";
 import { generatedFeatureSection } from "@/components/settings-panel/generated-feature-section";
 import type { FeatureNavSection } from "@/components/settings-panel/settings-sections";
-import { FEATURE_MANIFESTS, isFeatureEnabled, isOffWithParent } from "@/lib/features/manifests";
+import { DESKTOP_MANIFESTS, isFeatureEnabled, isOffWithParent } from "@/lib/features/manifests";
 import { featureOfOwner } from "@/lib/features/id";
 import { agentBackendContributions } from "@/lib/features/agent-backends";
 import {
@@ -26,7 +26,7 @@ export function useFeatureSections(): FeatureNavSection[] {
 
   return useMemo(() => {
     const own = featuresWithOwnPage(contributed, backends);
-    const generated = FEATURE_MANIFESTS.filter(
+    const generated = DESKTOP_MANIFESTS.filter(
       (m) =>
         !own.has(m.id) &&
         isFeatureEnabled(m, settings) &&
@@ -36,7 +36,7 @@ export function useFeatureSections(): FeatureNavSection[] {
     // sidebar nests it; a feature that is not on has no page here at all
     const owned = contributed.map((c) => {
       const featureId = featureOfOwner(c.owner) ?? undefined;
-      const parentFeatureId = FEATURE_MANIFESTS.find((m) => m.id === featureId)?.parent;
+      const parentFeatureId = DESKTOP_MANIFESTS.find((m) => m.id === featureId)?.parent;
       return { ...c, featureId, parentFeatureId };
     });
     return [...owned, ...generated];

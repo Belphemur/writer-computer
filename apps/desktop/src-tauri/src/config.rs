@@ -220,9 +220,14 @@ pub fn remove_key_from_config(key: &str, original: &str) -> String {
     result
 }
 
-/// All settings with their defaults, derived from `settings.schema.json`.
+/// All desktop settings with their defaults, derived from `settings.schema.json`.
 pub fn default_settings() -> HashMap<String, ConfigValue> {
-    settings_schema()
+    default_settings_with(crate::features::HostKind::Desktop)
+}
+
+/// [`default_settings`] for one host kind's schema (the view `HostKind::runs_feature` gives it).
+pub fn default_settings_with(host_kind: crate::features::HostKind) -> HashMap<String, ConfigValue> {
+    settings_schema_with(host_kind)
         .into_iter()
         .map(|d| (d.key, d.default))
         .collect()
@@ -319,11 +324,20 @@ const CHAR_EM: f64 = 0.57;
 
 const SETTINGS_SCHEMA_JSON: &str = include_str!("../../shared/settings.schema.json");
 
-/// The core file followed by every feature's fragment (`features::settings_fragments`): the one
+/// The core file followed by every feature's fragment (`features::settings_fragments_of`): the one
 /// merged schema, read identically by `lib/settings-schema.ts`.
-fn load_schema() -> Vec<SettingDef> {
+fn load_schema(host_kind: crate::features::HostKind) -> Vec<SettingDef> {
+    schema_of(crate::features::registry(), host_kind)
+}
+
+/// The merged schema for `features`: the core file then the fragments of the features `host_kind`
+/// runs (`HostKind::runs_feature`, spec 2.2).
+pub(crate) fn schema_of(
+    features: &[&'static dyn crate::features::Feature],
+    host_kind: crate::features::HostKind,
+) -> Vec<SettingDef> {
     std::iter::once(SETTINGS_SCHEMA_JSON)
-        .chain(crate::features::settings_fragments())
+        .chain(crate::features::settings_fragments_of(features, host_kind))
         .flat_map(|raw| {
             let parsed: SettingsSchemaFile =
                 serde_json::from_str(raw).expect("settings schema is malformed");
@@ -332,8 +346,30 @@ fn load_schema() -> Vec<SettingDef> {
         .collect()
 }
 
+/// The desktop settings schema (the view `lib/settings-schema.ts` builds).
 pub fn settings_schema() -> Vec<SettingDef> {
-    load_schema()
+    load_schema(crate::features::HostKind::Desktop)
+}
+
+/// The settings schema of a host kind: the desktop view excludes `hostOnly` fragments and a
+/// child of a `hostOnly` parent; the host view includes only host-runnable features' fragments
+/// (gateway.* defaults, normalizers, enum options and bounds).
+pub fn settings_schema_with(host_kind: crate::features::HostKind) -> Vec<SettingDef> {
+    load_schema(host_kind)
+}
+
+/// The schema default of one setting from the merged feature schema (the desktop view carries
+/// every registered feature fragment): what a host reader uses for a feature setting while the
+/// feature is not host-runnable, from the one settings schema rather than a second parser.
+pub fn schema_default(key: &str) -> Option<ConfigValue> {
+    static DEFAULTS: std::sync::LazyLock<HashMap<String, ConfigValue>> =
+        std::sync::LazyLock::new(|| {
+            settings_schema_with(crate::features::HostKind::Desktop)
+                .into_iter()
+                .map(|d| (d.key, d.default))
+                .collect()
+        });
+    DEFAULTS.get(key).cloned()
 }
 
 /// One boolean of the global `config` file in `global_config_dir`, read without a [`Settings`]
@@ -437,6 +473,8 @@ pub fn global_number<R: tauri::Runtime>(
 
 /// Manages the three-layer settings: defaults → global → workspace.
 pub struct Settings {
+    /// Which host kind's schema view this settings value holds (`HostKind::runs_feature`).
+    host_kind: crate::features::HostKind,
     defaults: HashMap<String, ConfigValue>,
     normalizers: HashMap<String, SettingNormalization>,
     global_only: HashSet<String>,
@@ -474,8 +512,17 @@ impl WorkspaceSettingsLoader {
 
 impl Settings {
     pub fn new(global_config_dir: PathBuf) -> std::io::Result<Self> {
-        let defaults = default_settings();
-        let schema = settings_schema();
+        Self::new_with_schema(global_config_dir, crate::features::HostKind::Desktop)
+    }
+
+    /// Builds the settings for `host`'s schema view: `HostKind::Desktop` excludes `hostOnly`
+    /// fragments, `HostKind::Host` includes their defaults, normalizers, enums and bounds.
+    pub fn new_with_schema(
+        global_config_dir: PathBuf,
+        host_kind: crate::features::HostKind,
+    ) -> std::io::Result<Self> {
+        let defaults = default_settings_with(host_kind);
+        let schema = settings_schema_with(host_kind);
         let normalizers = schema
             .iter()
             .filter_map(|definition| {
@@ -494,6 +541,7 @@ impl Settings {
         let (global_raw, global) = Self::read_global(&global_path, &defaults)?;
 
         let mut settings = Self {
+            host_kind,
             defaults,
             normalizers,
             global_only,
@@ -640,7 +688,9 @@ impl Settings {
 
     /// The schema's `min`/`max` of a number setting.
     fn number_bounds(&self, key: &str) -> (f64, f64) {
-        let def = settings_schema().into_iter().find(|d| d.key == key);
+        let def = settings_schema_with(self.host_kind)
+            .into_iter()
+            .find(|d| d.key == key);
         let def = def.expect("setting is in the schema");
         (def.min.unwrap_or(f64::MIN), def.max.unwrap_or(f64::MAX))
     }
@@ -839,18 +889,37 @@ impl Settings {
 
     /// Set a value at the global scope, writing to disk.
     pub fn set_global(&mut self, key: &str, value: ConfigValue) -> std::io::Result<()> {
+        self.set_globals(&[(key.to_string(), value)])
+    }
+
+    /// Set several global values in one settings mutation (one serialization and one file
+    /// write), so a multi-key update is applied all at once.
+    pub fn set_globals(&mut self, entries: &[(String, ConfigValue)]) -> std::io::Result<()> {
         self.reload_global()?;
-        let value = self.normalize_value(key, value);
         let mut current = parse_config_with_defaults(&self.global_raw, Some(&self.defaults));
-        current.insert(key.to_string(), value);
-        let next_raw = serialize_config(&current, &self.global_raw);
-        if let Some(parent) = self.global_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        for (key, value) in entries {
+            let value = self.normalize_value(key, value.clone());
+            current.insert(key.clone(), value);
         }
-        std::fs::write(&self.global_path, &next_raw)?;
+        let next_raw = serialize_config(&current, &self.global_raw);
+        self.write_global_atomic(&next_raw)?;
         self.global = current;
         self.global_raw = next_raw;
         Ok(())
+    }
+
+    /// Replace the global `config` file atomically with the app's shared atomic-write helper
+    /// (unique temp file + fsync + rename), so a failed or interrupted write never truncates
+    /// the old settings.
+    fn write_global_atomic(&self, raw: &str) -> std::io::Result<()> {
+        let dir = self.global_path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the global config has no folder",
+            )
+        })?;
+        std::fs::create_dir_all(dir)?;
+        crate::plugins::write_atomic(dir, "config", raw.as_bytes()).map_err(std::io::Error::other)
     }
 
     /// Set a value at the workspace scope, writing to disk.
@@ -896,10 +965,7 @@ impl Settings {
         let mut current = parse_config_with_defaults(&self.global_raw, Some(&self.defaults));
         current.remove(key);
         let next_raw = remove_key_from_config(key, &self.global_raw);
-        if let Some(parent) = self.global_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.global_path, &next_raw)?;
+        self.write_global_atomic(&next_raw)?;
         self.global = current;
         self.global_raw = next_raw;
         Ok(())
@@ -943,6 +1009,70 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_and_desktop_schema_views_share_the_one_builder_and_build_settings() {
+        use crate::features::HostKind;
+        let desktop = settings_schema_with(HostKind::Desktop);
+        let host = settings_schema_with(HostKind::Host);
+        assert_eq!(
+            desktop.iter().map(|d| &d.key).collect::<Vec<_>>(),
+            settings_schema().iter().map(|d| &d.key).collect::<Vec<_>>(),
+            "settings_schema() is the production desktop view"
+        );
+        assert_eq!(
+            desktop.iter().map(|d| &d.key).collect::<Vec<_>>(),
+            schema_of(crate::features::registry(), HostKind::Desktop)
+                .iter()
+                .map(|d| &d.key)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            host.iter().map(|d| &d.key).collect::<Vec<_>>(),
+            schema_of(crate::features::registry(), HostKind::Host)
+                .iter()
+                .map(|d| &d.key)
+                .collect::<Vec<_>>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::new_with_schema(dir.path().to_path_buf(), HostKind::Host).unwrap();
+        assert_eq!(
+            settings.get_global_or_default("features.agent.enabled"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(default_settings_with(HostKind::Desktop), default_settings());
+        assert_eq!(
+            default_settings_with(HostKind::Desktop).len(),
+            desktop.len()
+        );
+        assert_eq!(default_settings_with(HostKind::Host).len(), host.len());
+    }
+
+    #[test]
+    fn schema_default_covers_each_agent_setting_type() {
+        assert_eq!(
+            schema_default("agent.orchestrate"),
+            Some(ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            schema_default("agent.memory"),
+            Some(ConfigValue::String("vault".into()))
+        );
+        assert_eq!(
+            schema_default("agent.max-concurrent-chats"),
+            Some(ConfigValue::Number(4.0))
+        );
+        assert_eq!(
+            schema_default("agent.effort"),
+            Some(ConfigValue::String("default".into()))
+        );
+        let tools = schema_default("agent.allowed-tools").unwrap();
+        let ConfigValue::List(tools) = tools else {
+            panic!("agent.allowed-tools is a list");
+        };
+        assert!(tools.contains(&"Bash(writer bases)".to_string()));
+        assert_eq!(schema_default("agent.not-a-setting"), None);
+    }
 
     #[test]
     fn test_parse_simple() {
@@ -1739,6 +1869,77 @@ mod tests {
             after_reset.get("workspace.default-terminal"),
             Some(&ConfigValue::String("Ghostty".into()))
         );
+    }
+
+    #[test]
+    fn global_config_writes_are_atomic_and_keep_the_old_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        settings
+            .set_globals(&[
+                (
+                    "workspace.default-terminal".into(),
+                    ConfigValue::String("Ghostty".into()),
+                ),
+                ("editor.font-size".into(), ConfigValue::Number(18.0)),
+            ])
+            .unwrap();
+        let before = std::fs::read_to_string(settings.global_path()).unwrap();
+        assert!(before.contains("workspace.default-terminal = Ghostty"));
+        assert!(before.contains("editor.font-size = 18"));
+        let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded.get("workspace.default-terminal"),
+            Some(&ConfigValue::String("Ghostty".into()))
+        );
+        assert_eq!(
+            reloaded.get("editor.font-size"),
+            Some(&ConfigValue::Number(18.0))
+        );
+
+        // Make the config folder unwritable: the write fails and the old bytes stay whole.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let original = std::fs::metadata(dir.path()).unwrap().permissions();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            let blocked = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.path().join("probe"))
+                .is_err();
+            let set_err = settings.set_globals(&[(
+                "workspace.default-terminal".into(),
+                ConfigValue::String("Alacritty".into()),
+            )]);
+            let reset_err = settings.reset_global("editor.font-size");
+            std::fs::set_permissions(dir.path(), original).unwrap();
+            if blocked {
+                assert!(set_err.is_err());
+                assert!(reset_err.is_err());
+                assert_eq!(
+                    std::fs::read_to_string(settings.global_path()).unwrap(),
+                    before
+                );
+                assert_eq!(
+                    settings.get("workspace.default-terminal"),
+                    Some(&ConfigValue::String("Ghostty".into()))
+                );
+                let after = Settings::new(dir.path().to_path_buf()).unwrap();
+                assert_eq!(
+                    after.get("workspace.default-terminal"),
+                    Some(&ConfigValue::String("Ghostty".into()))
+                );
+                assert_eq!(
+                    after.get("editor.font-size"),
+                    Some(&ConfigValue::Number(18.0))
+                );
+            } else {
+                eprintln!(
+                    "skipped unwritable folder assertion: directory permissions are not enforced"
+                );
+            }
+        }
     }
 
     #[test]

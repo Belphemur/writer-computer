@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Never sent.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906728123,
+    "updatedAt": 1794906728123,
+    "turns": 0,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "costUsd": 0
+    },
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-bad",
+      "at": 1794906727623,
+      "text": "Never sent.",
+      "steer": true,
+      "unsent": true
+    }
+  ]
+}

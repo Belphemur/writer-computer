@@ -2,10 +2,11 @@ use crate::config::Settings;
 use crate::error::AppError;
 use crate::ignore::WorkspaceIgnore;
 use crate::index::names::NameCache;
+use crate::index::Index;
 use crate::open_target::PendingOpenPayload;
 use crate::watcher::WatcherHandle;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -409,6 +410,23 @@ impl AppState {
         self.windows.read().get(label).cloned()
     }
 
+    /// Reload every window's global settings layer from the shared config file: a global write
+    /// from one window must be visible to the other windows' layers (and to `TauriHost`'s global
+    /// reads) before the write's reaction runs. Windows without a settings layer are skipped; a
+    /// read error keeps the in-memory layer (`Settings::reload_global`).
+    pub fn reload_global_settings(&self) {
+        let _global_guard = self.global_settings_file_lock.lock();
+        for label in self.labels() {
+            let Some(state) = self.get(&label) else {
+                continue;
+            };
+            let mut guard = state.settings.write();
+            if let Some(settings) = guard.as_mut() {
+                let _ = settings.reload_global();
+            }
+        }
+    }
+
     /// Runs `f` with the window's switch lock held (one switch, close or teardown of a window at
     /// a time). `None` without running `f` when the window is gone, checked again after the
     /// lock was taken: a teardown that ran while this waited removed it, and a switch must not
@@ -498,6 +516,38 @@ impl AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One index per label, bound to the workspace root and epoch it was opened for. A workspace
+/// switch (new epoch) replaces the entry. Host-neutral: both the desktop (`AppState`) and a
+/// headless host own one.
+#[derive(Default, Clone)]
+pub struct IndexRegistry {
+    inner: Arc<IndexRegistryInner>,
+}
+
+#[derive(Default)]
+struct IndexRegistryInner {
+    entries: Mutex<HashMap<String, IndexEntry>>,
+    /// Windows with an enum auto-add already scheduled (the debounce, see `schedule_enum_sync`).
+    enum_sync: Mutex<HashSet<String>>,
+}
+
+/// The vault index a label opened, with the root and epoch it belongs to.
+pub(crate) struct IndexEntry {
+    pub(crate) root: PathBuf,
+    pub(crate) epoch: u64,
+    pub(crate) index: Arc<Index>,
+}
+
+impl IndexRegistry {
+    pub(crate) fn entries_lock(&self) -> &Mutex<HashMap<String, IndexEntry>> {
+        &self.inner.entries
+    }
+
+    pub(crate) fn enum_sync_lock(&self) -> &Mutex<HashSet<String>> {
+        &self.inner.enum_sync
     }
 }
 

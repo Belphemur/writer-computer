@@ -10,13 +10,16 @@
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
 import {
+  LINK_SHOWS,
+  MAX_TOOL_INPUT_CHARS,
+  WRITER_FIELD_CAPS,
   truncate,
   writerCommandOf,
   writerCommandSpec,
   type WriterCommandSpec,
-  type WriterShow,
 } from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 import { embedLine } from "@/lib/attachments";
 import { keptReport } from "./subagents";
 import type {
@@ -32,7 +35,6 @@ import type {
 } from "./events";
 
 export const ESCAPE = "\u200B";
-export const MAX_TOOL_INPUT_CHARS = 500;
 export const DEFAULT_REPLAY_TOKENS = 8000;
 
 export type ChatNoteUsage = { inputTokens: number; outputTokens: number; costUsd: number };
@@ -122,7 +124,29 @@ export type ChatNoteMeta = {
   parentId?: string;
   branchMessage?: string;
   branchedAt?: number;
+  /** Ownership keys (spec `SPECS/server-mode-spec.md` 3.1); absent/null on a legacy unowned note. */
+  owner?: string | null;
+  ownerEpoch?: number | null;
+  ownerAt?: number | null;
 };
+
+/** The trailing `<!-- writer:handoff {...} -->` comment a handoff leaves at the end of the body
+ *  (spec 3.3 step 4). Carried as its own doc field, never part of a message's text. */
+export type HandoffComment = {
+  from: string;
+  fromName?: string;
+  to: string;
+  epoch: number;
+  at: number;
+  source: "agent" | "replay";
+  reason?: string;
+  summary: string;
+};
+
+export const MAX_HANDOFF_DEVICE_ID_CHARS = handoffSpec.deviceIdChars;
+export const MAX_HANDOFF_FROM_NAME_CHARS = handoffSpec.fromNameChars;
+export const MAX_HANDOFF_REASON_CHARS = handoffSpec.reasonChars;
+const MAX_HANDOFF_SUMMARY_CHARS = handoffSpec.summaryChars;
 
 export type ChatNoteTool = {
   id: string;
@@ -276,6 +300,8 @@ export type ChatNoteDoc = {
   sessionChanges?: FileChangeSummary[];
   /** Raw frontmatter blocks the user added; written back verbatim. */
   extraFrontmatter: string;
+  /** The one-shot handoff comment still at the end of the body, while the state holds it. */
+  handoff?: HandoffComment;
 };
 
 /** `backend`: the chat's backend id and whether the chat id doubles as its session id. */
@@ -301,12 +327,26 @@ export const emptyMeta = (
   archivedAt: null,
   usage: null,
   preview: null,
+  owner: null,
+  ownerEpoch: null,
+  ownerAt: null,
 });
 
 // ---------------------------------------------------------------------------------------------
 // Escaping
 
 const STRUCTURAL = /^(## user ·|## assistant ·|> context:|<!-- writer:)/;
+
+/** The note whitespace set: JS `\s` plus U+0085 (Unicode `White_Space` plus U+FEFF), the twin
+ *  of Rust `chat_fold::note_ws`. Used for edge-line trimming, context collapse, title/preview
+ *  and header times so both twins agree on U+FEFF and U+0085. */
+const NOTE_WS_BLANK = /^[\s\u0085]*$/;
+const NOTE_WS_COLLAPSE = /[\s\u0085]+/g;
+const NOTE_WS_EDGES = /^[\s\u0085]+|[\s\u0085]+$/g;
+
+export function trimNoteWs(s: string): string {
+  return s.replace(NOTE_WS_EDGES, "");
+}
 
 /** Prefix every line that would read as note structure with a zero-width space. */
 export function escapeText(text: string): string {
@@ -322,12 +362,15 @@ export function unescapeLine(line: string): string {
     : line;
 }
 
-/** Message text as stored: LF endings, no leading or trailing blank lines. */
+/** Message text as stored: LF endings, no leading or trailing blank lines (an all-blank body
+ *  becomes the empty string, like Rust `normalize_text`). */
 export function normalizeText(text: string): string {
-  return text
-    .replace(/\r\n/g, "\n")
-    .replace(/^(?:[ \t]*\n)+/, "")
-    .replace(/(?:\n[ \t]*)+$/, "");
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let a = 0;
+  let b = lines.length;
+  while (a < b && NOTE_WS_BLANK.test(lines[a])) a++;
+  while (b > a && NOTE_WS_BLANK.test(lines[b - 1])) b--;
+  return lines.slice(a, b).join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -366,9 +409,14 @@ function fmLines(meta: ChatNoteMeta): string[] {
     out.push("writer-chat-usage:");
     out.push(`  inputTokens: ${meta.usage.inputTokens}`);
     out.push(`  outputTokens: ${meta.usage.outputTokens}`);
-    out.push(`  costUsd: ${meta.usage.costUsd}`);
+    out.push(`  costUsd: ${canonicalJsonStringify(meta.usage.costUsd)}`);
   }
   str("writer-chat-preview", meta.preview);
+  str("writer-chat-owner", meta.owner ?? null);
+  if (meta.ownerEpoch !== null && meta.ownerEpoch !== undefined)
+    out.push(`writer-chat-owner-epoch: ${meta.ownerEpoch}`);
+  if (meta.ownerAt !== null && meta.ownerAt !== undefined)
+    out.push(`writer-chat-owner-at: ${meta.ownerAt}`);
   str("writer-chat-parent", meta.parentId ?? null);
   str("writer-chat-branch-message", meta.branchMessage ?? null);
   if (meta.branchedAt !== undefined) out.push(`writer-chat-branched-at: ${meta.branchedAt}`);
@@ -379,7 +427,10 @@ function fmLines(meta: ChatNoteMeta): string[] {
 function splitBlocks(fm: string): { key: string; raw: string }[] {
   const blocks: { key: string; raw: string }[] = [];
   for (const line of fm.split("\n")) {
-    const m = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#:-][^:]*?)\s*:(?:\s|$)/.exec(line);
+    const m =
+      /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s\u0085#:-][^:]*?)[\s\u0085]*:(?:[\s\u0085]|$)/.exec(
+        line,
+      );
     if (m) blocks.push({ key: m[1].replace(/^["']|["']$/g, ""), raw: line });
     else if (blocks.length > 0) blocks[blocks.length - 1].raw += `\n${line}`;
   }
@@ -393,10 +444,20 @@ const isOurs = (key: string) => key.startsWith("writer-chat-");
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-/** `YYYY-MM-DD HH:mm`, UTC (deterministic across machines; the exact time is in `writer:msg`). */
+/** The JS `Date` range in epoch milliseconds (`±8.64e15`), the accepted range of an `at`. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function isDateMs(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && Math.abs(v) <= MAX_DATE_MS;
+}
+
+/** `YYYY-MM-DD HH:mm`, UTC (deterministic across machines; the exact time is in `writer:msg`).
+ *  Years are zero-padded to four digits and negative years keep the Rust `{y:04}` shape. */
 export function headerTime(ms: number): string {
   const d = new Date(ms);
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  const year = d.getUTCFullYear();
+  const y = year < 0 ? `-${String(-year).padStart(3, "0")}` : String(year).padStart(4, "0");
+  return `${y}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 function parseHeaderTime(s: string): number {
@@ -412,12 +473,128 @@ function commentJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 }
 
-/** The longest a text argument of a Writer call is kept in the note, by budget: a cut value ends
- *  with "…" (the cut mark). */
-const WRITER_FIELD_CAPS = [200, 60, 20];
+/** Compare two strings by Unicode code point (the twin of Rust's UTF-8 byte / code-point order). */
+function compareCodePoints(a: string, b: string): number {
+  const aa = Array.from(a);
+  const bb = Array.from(b);
+  const n = Math.min(aa.length, bb.length);
+  for (let i = 0; i < n; i++) {
+    const ca = aa[i]!.codePointAt(0)!;
+    const cb = bb[i]!.codePointAt(0)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+  }
+  return aa.length - bb.length;
+}
 
-/** The show kinds a Writer row turns into a link: a cut value would link to another file. */
-const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(["path", "note"]);
+/** Canonical raw JSON: compact, object keys sorted by Unicode code point, arrays in order,
+ *  strings/numbers handled by `JSON.stringify` (JS number spelling is the reference), non-finite
+ *  numbers as `null`. The twin of Rust `chat_fold::write_js_json`. */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJsonStringify(v)).join(",")}]`;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
+    .sort(compareCodePoints);
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(rec[k])}`).join(",")}}`;
+}
+
+/** The same canonical shape as a JS value (object keys in code-point order) so that
+ *  `JSON.stringify` of a note payload emits the canonical raw-JSON order. */
+function canonicalizeJson(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => (v === undefined ? null : canonicalizeJson(v)));
+  const rec = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort(compareCodePoints)) {
+    if (rec[key] !== undefined) out[key] = canonicalizeJson(rec[key]);
+  }
+  return out;
+}
+
+function clampChars(s: string, max: number): string {
+  const chars = Array.from(s);
+  if (chars.length <= max) return s;
+  if (max <= 0) return "";
+  return `${chars.slice(0, max - 1).join("")}…`;
+}
+
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+const HAS_CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** A handoff device id (untrusted note text) on one line and within the shared cap: control
+ *  characters (newlines included) removed, the ends trimmed, and the length cut. */
+function cleanHandoffId(s: string): string {
+  return clampChars(trimNoteWs(s.replace(CONTROL_CHARS, "")), MAX_HANDOFF_DEVICE_ID_CHARS);
+}
+
+/** Bound the untrusted fields: `from`/`to` are single-line device ids cut to the shared cap and
+ *  stripped of control characters; empty, control-carrying or oversized display name omitted (the
+ *  seed falls back to the id); summary and reason cut at a character boundary with `…` when
+ *  shortened. */
+function sanitizeHandoff(c: HandoffComment): HandoffComment {
+  const from = cleanHandoffId(c.from);
+  const to = cleanHandoffId(c.to);
+  const fromName =
+    c.fromName == null ||
+    Array.from(c.fromName).length > MAX_HANDOFF_FROM_NAME_CHARS ||
+    trimNoteWs(c.fromName) === "" ||
+    HAS_CONTROL_CHAR.test(c.fromName)
+      ? undefined
+      : c.fromName;
+  const reason = c.reason == null ? undefined : clampChars(c.reason, MAX_HANDOFF_REASON_CHARS);
+  // only the Rust `HandoffComment` fields, in its struct order: unknown JSON keys are dropped
+  return {
+    from,
+    ...(fromName !== undefined ? { fromName } : {}),
+    to,
+    epoch: c.epoch,
+    at: c.at,
+    source: c.source,
+    ...(reason !== undefined ? { reason } : {}),
+    summary: clampChars(c.summary, MAX_HANDOFF_SUMMARY_CHARS),
+  };
+}
+
+/** The trailing comment line in its one canonical key order (shared `fields` order), escaped
+ *  like `writer:msg`. */
+export function handoffCommentLine(comment: HandoffComment): string {
+  const c = sanitizeHandoff(comment);
+  const values: Record<string, unknown> = {
+    from: c.from,
+    fromName: c.fromName,
+    to: c.to,
+    epoch: c.epoch,
+    at: c.at,
+    source: c.source,
+    reason: c.reason,
+    summary: c.summary,
+  };
+  const msg: Record<string, unknown> = {};
+  for (const field of handoffSpec.fields) {
+    if (values[field] !== undefined) msg[field] = values[field];
+  }
+  return `<!-- writer:handoff ${commentJson(msg)} -->`;
+}
+
+function isHandoffComment(v: unknown): v is HandoffComment {
+  const c = v as HandoffComment;
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof c.from === "string" &&
+    typeof c.to === "string" &&
+    typeof c.epoch === "number" &&
+    Number.isInteger(c.epoch) &&
+    c.epoch >= 0 &&
+    c.epoch <= 0xffffffff &&
+    isDateMs(c.at) &&
+    (c.source === "agent" || c.source === "replay") &&
+    typeof c.summary === "string" &&
+    (c.fromName == null || typeof c.fromName === "string") &&
+    (c.reason == null || typeof c.reason === "string")
+  );
+}
 
 /** A Writer call's arguments for the note: whole when they fit; else each text value capped in
  *  place, so the record keeps its fields and a reopened row shows them (ADR 2026-12-16). A value
@@ -444,7 +621,7 @@ export function capWriterArgs(input: unknown, spec: WriterCommandSpec | undefine
 export function capToolInput(input: unknown): unknown {
   const json = JSON.stringify(input);
   if (json === undefined || json.length <= MAX_TOOL_INPUT_CHARS) return input;
-  return `${json.slice(0, MAX_TOOL_INPUT_CHARS - 1)}…`;
+  return `${takeUtf16(json, MAX_TOOL_INPUT_CHARS - 1)}…`;
 }
 
 function serializeMessage(m: ChatNoteMessage): string {
@@ -456,17 +633,30 @@ function serializeMessage(m: ChatNoteMessage): string {
   if (images.length > 0) msg.images = images;
   // the quoted selections ride in the message comment (the one comment every parser consumes);
   // a sibling comment would land in the Rust parser's message text
-  if (m.selections && m.selections.length > 0) msg.selections = m.selections;
-  if (m.summaries && m.summaries.length > 0) msg.summaries = m.summaries;
+  const selections = (m.selections ?? [])
+    .map(normalizeSelectionQuote)
+    .filter((q): q is ChatNoteSelection => q !== null);
+  const summaries = (m.summaries ?? [])
+    .map(normalizeSummaryQuote)
+    .filter((q): q is ChatNoteSummary => q !== null);
+  if (selections.length > 0) msg.selections = selections;
+  if (summaries.length > 0) msg.summaries = summaries;
   const blocks = [`## ${m.role} · ${headerTime(m.at)}\n<!-- writer:msg ${commentJson(msg)} -->`];
   if (images.length > 0) blocks.push(images.map((p) => embedLine(p, "")).join("\n"));
   const text = normalizeText(m.text);
   if (text) blocks.push(escapeText(text));
-  if (m.context) blocks.push(`> context: ${m.context.replace(/\s+/g, " ").trim()}`);
-  if (m.tools && m.tools.length > 0) blocks.push(`<!-- writer:tools ${commentJson(m.tools)} -->`);
+  if (m.context) {
+    const one = trimNoteWs(m.context.replace(NOTE_WS_COLLAPSE, " "));
+    if (one) blocks.push(`> context: ${one}`);
+  }
+  const tools = (m.tools ?? [])
+    .map(normalizeToolEntry)
+    .filter((t): t is ChatNoteTool => t !== null);
+  if (tools.length > 0) blocks.push(`<!-- writer:tools ${commentJson(tools)} -->`);
   // always the last comment of a message (the Rust parser reads it first)
-  if (m.changes && m.changes.files.length > 0)
-    blocks.push(`<!-- writer:changes ${commentJson(m.changes)} -->`);
+  const changes = m.changes ? normalizeTurnChangesSummary(m.changes) : undefined;
+  if (changes && changes.files.length > 0)
+    blocks.push(`<!-- writer:changes ${commentJson(changes)} -->`);
   return blocks.join("\n\n");
 }
 
@@ -479,6 +669,7 @@ export function serializeChatNote(doc: ChatNoteDoc): string {
   if (doc.sessionChanges && doc.sessionChanges.length > 0)
     parts.push(`<!-- writer:session-changes ${commentJson({ files: doc.sessionChanges })} -->`);
   for (const m of doc.messages) parts.push(serializeMessage(m));
+  if (doc.handoff) parts.push(handoffCommentLine(doc.handoff));
   const head = `---\n${lines.join("\n")}\n---\n`;
   return parts.length > 0 ? `${head}\n${parts.join("\n\n")}\n` : head;
 }
@@ -489,15 +680,25 @@ export function serializeChatNote(doc: ChatNoteDoc): string {
 const FM_RE = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
 
 function str(v: unknown): string | null {
-  if (typeof v === "string") return v.trim() === "" ? null : v;
-  if (typeof v === "number") return String(v);
+  if (typeof v === "string") return trimNoteWs(v) === "" ? null : v;
+  if (typeof v === "number") return Number.isSafeInteger(v) ? String(v) : null;
   return null;
 }
 
-function num(v: unknown): number | null {
-  if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v);
-  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return Number(v);
-  return null;
+/** A whole number in the JS-safe range (the Rust `whole_i64` rule): fractional or out-of-safe-range
+ *  values are absent, on both twins. */
+function wholeInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
+}
+
+/** A canonical 8-4-4-4-12 uuid (the Rust `is_valid_chat_id` rule). */
+function isValidChatId(id: string): boolean {
+  return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id);
+}
+
+/** A whole non-negative JSON number in the JS-safe range (token counts in usage records). */
+function wholeTokens(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
 export class ChatNoteError extends Error {}
@@ -506,14 +707,23 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
   const chatId = str(fm["writer-chat-id"]);
   if (!chatId) throw new ChatNoteError("not a chat note (no writer-chat-id)");
   const u = fm["writer-chat-usage"];
-  const usage =
-    u && typeof u === "object" && !Array.isArray(u) && Object.keys(u).length > 0
-      ? {
-          inputTokens: num((u as Record<string, unknown>).inputTokens) ?? 0,
-          outputTokens: num((u as Record<string, unknown>).outputTokens) ?? 0,
-          costUsd: Number((u as Record<string, unknown>).costUsd) || 0,
-        }
-      : null;
+  // a usage record is accepted whole only: missing fields default to 0, a wrong-typed present
+  // field rejects it (usage null), matching the Rust `NoteUsage` deserializer
+  const usage = (() => {
+    if (!u || typeof u !== "object" || Array.isArray(u) || Object.keys(u).length === 0) return null;
+    const rec = u as Record<string, unknown>;
+    const tokens = (v: unknown) => (v === undefined ? 0 : wholeTokens(v));
+    const inputTokens = tokens(rec.inputTokens);
+    const outputTokens = tokens(rec.outputTokens);
+    const costUsd =
+      rec.costUsd === undefined
+        ? 0
+        : typeof rec.costUsd === "number" && Number.isFinite(rec.costUsd)
+          ? rec.costUsd
+          : null;
+    if (inputTokens === null || outputTokens === null || costUsd === null) return null;
+    return { inputTokens, outputTokens, costUsd };
+  })();
   const bool = (v: unknown) => v === true || (typeof v === "string" && v.toLowerCase() === "true");
   const rawModel = fm["writer-chat-model"];
   const modelDefault = rawModel === "";
@@ -529,19 +739,34 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
     cliVersion: str(fm["writer-chat-cli-version"]),
     model: str(rawModel),
     ...(modelDefault ? { modelDefault: true as const } : {}),
-    createdAt: num(fm["writer-chat-created"]) ?? 0,
-    updatedAt: num(fm["writer-chat-updated"]) ?? 0,
-    turns: Math.max(0, num(fm["writer-chat-turns"]) ?? 0),
+    createdAt: wholeInt(fm["writer-chat-created"]) ?? 0,
+    updatedAt: wholeInt(fm["writer-chat-updated"]) ?? 0,
+    turns: (() => {
+      const t = wholeInt(fm["writer-chat-turns"]);
+      return t === null ? 0 : Math.min(0xffffffff, Math.max(0, t));
+    })(),
     pinned: bool(fm["writer-chat-pinned"]),
-    archivedAt: num(fm["writer-chat-archived-at"]),
+    archivedAt: wholeInt(fm["writer-chat-archived-at"]),
     usage,
     preview: str(fm["writer-chat-preview"]),
     ...optional({
-      parentId: str(fm["writer-chat-parent"]),
+      parentId: (() => {
+        const parent = str(fm["writer-chat-parent"]);
+        return parent !== null && isValidChatId(parent) ? parent : null;
+      })(),
       branchMessage: str(fm["writer-chat-branch-message"]),
-      branchedAt: num(fm["writer-chat-branched-at"]),
+      branchedAt: wholeInt(fm["writer-chat-branched-at"]),
     }),
-  };
+    // the owner keys are omitted from the parsed JSON when absent, like the wire `Option`s
+    ...optional({
+      owner: str(fm["writer-chat-owner"]),
+      ownerEpoch: (() => {
+        const epoch = wholeInt(fm["writer-chat-owner-epoch"]);
+        return epoch !== null && epoch >= 1 && epoch <= 0xffffffff ? epoch : null;
+      })(),
+      ownerAt: wholeInt(fm["writer-chat-owner-at"]),
+    }),
+  } as ChatNoteMeta;
 }
 
 /** The entries that have a value: a chat that was not branched has no such keys (the golden
@@ -555,8 +780,8 @@ function optional<T extends Record<string, string | number | null>>(entries: T) 
 function payload(line: string, name: string): string | null {
   const prefix = `<!-- writer:${name} `;
   if (!line.startsWith(prefix)) return null;
-  const rest = line.trimEnd();
-  return rest.endsWith("-->") ? rest.slice(prefix.length, -3).trim() : null;
+  const rest = trimNoteWs(line);
+  return rest.endsWith("-->") ? trimNoteWs(rest.slice(prefix.length, -3)) : null;
 }
 
 function jsonOr<T>(s: string | null): T | null {
@@ -571,9 +796,230 @@ function jsonOr<T>(s: string | null): T | null {
 function trimEdges(lines: string[]): string[] {
   let a = 0;
   let b = lines.length;
-  while (a < b && lines[a].trim() === "") a++;
-  while (b > a && lines[b - 1].trim() === "") b--;
+  while (a < b && NOTE_WS_BLANK.test(lines[a])) a++;
+  while (b > a && NOTE_WS_BLANK.test(lines[b - 1])) b--;
   return lines.slice(a, b);
+}
+
+const TOOL_OUTCOMES: ReadonlySet<string> = new Set(["ok", "error", "rejected"]);
+const SUBAGENT_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "completed",
+  "failed",
+  "stopped",
+  "interrupted",
+]);
+const QUESTION_RESOLUTIONS: ReadonlySet<string> = new Set(["answered", "skipped", "cancelled"]);
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isOptString = (v: unknown) => v === undefined || v === null || typeof v === "string";
+const hasOnlyKeys = (v: Record<string, unknown>, allowed: readonly string[]) =>
+  Object.keys(v).every((k) => allowed.includes(k));
+
+/** A hand-edited `writer:tools` entry is kept only when the Rust `Tool` deserializer accepts it
+ *  (same field types, unknown keys ignored; each malformed entry is skipped on both sides). */
+function isSubResume(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (!hasOnlyKeys(v, ["at", "summary", "interrupted"])) return false;
+  if (!(typeof v.at === "number" && Number.isInteger(v.at) && v.at >= 0 && v.at <= 0xffffffff))
+    return false;
+  if (!isOptString(v.summary)) return false;
+  if ("interrupted" in v && typeof v.interrupted !== "boolean") return false;
+  return true;
+}
+
+function isSubagentNote(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (
+    !hasOnlyKeys(v, [
+      "role",
+      "name",
+      "model",
+      "ranOn",
+      "status",
+      "summary",
+      "interrupted",
+      "resumes",
+    ])
+  )
+    return false;
+  if ("role" in v && !isOptString(v.role)) return false;
+  if ("name" in v && typeof v.name !== "string") return false;
+  if ("model" in v && !isOptString(v.model)) return false;
+  if ("ranOn" in v && !isOptString(v.ranOn)) return false;
+  if (
+    "status" in v &&
+    v.status !== null &&
+    (typeof v.status !== "string" || !SUBAGENT_STATUSES.has(v.status))
+  )
+    return false;
+  if ("summary" in v && !isOptString(v.summary)) return false;
+  if ("interrupted" in v && typeof v.interrupted !== "boolean") return false;
+  if ("resumes" in v && !(Array.isArray(v.resumes) && v.resumes.every(isSubResume))) return false;
+  return true;
+}
+
+function isAsk(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (!hasOnlyKeys(v, ["status", "answers"])) return false;
+  if (typeof v.status !== "string" || !QUESTION_RESOLUTIONS.has(v.status)) return false;
+  if (!(
+    Array.isArray(v.answers) &&
+    v.answers.every(
+      (a) =>
+        isRecord(a) &&
+        hasOnlyKeys(a, ["question", "answers"]) &&
+        typeof a.question === "string" &&
+        Array.isArray(a.answers) &&
+        a.answers.every((x) => typeof x === "string"),
+    )
+  ))
+    return false;
+  return true;
+}
+
+function isWriterCommandNote(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  if (!hasOnlyKeys(v, ["command", "input", "streamed", "vault"])) return false;
+  if (typeof v.command !== "string") return false;
+  if (!("input" in v)) return false;
+  if (!(Array.isArray(v.streamed) && v.streamed.every((s) => typeof s === "string"))) return false;
+  if ("vault" in v && !isOptString(v.vault)) return false;
+  return true;
+}
+
+function isToolEntry(v: unknown): v is ChatNoteTool {
+  if (!isRecord(v)) return false;
+  if (
+    !hasOnlyKeys(v, [
+      "id",
+      "tool",
+      "input",
+      "outcome",
+      "parent",
+      "foreign",
+      "sub",
+      "writerCommand",
+      "ask",
+    ])
+  )
+    return false;
+  if ("id" in v && typeof v.id !== "string") return false;
+  if ("tool" in v && typeof v.tool !== "string") return false;
+  if ("outcome" in v && (typeof v.outcome !== "string" || !TOOL_OUTCOMES.has(v.outcome)))
+    return false;
+  if ("parent" in v && !isOptString(v.parent)) return false;
+  if ("foreign" in v && typeof v.foreign !== "boolean") return false;
+  if ("sub" in v && v.sub !== null && v.sub !== undefined && !isSubagentNote(v.sub)) return false;
+  if (
+    "writerCommand" in v &&
+    v.writerCommand !== null &&
+    v.writerCommand !== undefined &&
+    !isWriterCommandNote(v.writerCommand)
+  )
+    return false;
+  if ("ask" in v && v.ask !== null && v.ask !== undefined && !isAsk(v.ask)) return false;
+  return true;
+}
+
+const CHANGE_STATUSES: ReadonlySet<string> = new Set(["added", "modified", "deleted", "renamed"]);
+const CHANGE_ORIGINS: ReadonlySet<string> = new Set(["edit", "command", "before-unknown"]);
+
+/** One file of the changes list: the shared fields and types, canonical key order and omitted
+ *  defaults like the Rust `FileChangeSummary` serializer; a malformed entry is dropped. */
+function normalizeFileChangeSummary(v: unknown): FileChangeSummary | null {
+  if (!isRecord(v)) return null;
+  if (typeof v.path !== "string") return null;
+  if (typeof v.status !== "string" || !CHANGE_STATUSES.has(v.status)) return null;
+  if (!isU32(v.added) || !isU32(v.removed)) return null;
+  if ("oldPath" in v && !isOptString(v.oldPath)) return null;
+  if ("noDiff" in v && typeof v.noDiff !== "boolean") return null;
+  if ("beforeKnown" in v && typeof v.beforeKnown !== "boolean") return null;
+  if ("origin" in v && (typeof v.origin !== "string" || !CHANGE_ORIGINS.has(v.origin))) return null;
+  if ("by" in v && !isOptString(v.by)) return null;
+  if ("byCall" in v && !isOptString(v.byCall)) return null;
+  const out: FileChangeSummary = {
+    path: v.path,
+    status: v.status as FileChangeSummary["status"],
+    added: v.added,
+    removed: v.removed,
+  };
+  if (typeof v.oldPath === "string") out.oldPath = v.oldPath;
+  if (v.noDiff === true) out.noDiff = true;
+  if (v.beforeKnown === true) out.beforeKnown = true;
+  if (typeof v.origin === "string" && v.origin !== "edit")
+    out.origin = v.origin as NonNullable<FileChangeSummary["origin"]>;
+  if (typeof v.by === "string") out.by = v.by;
+  if (typeof v.byCall === "string") out.byCall = v.byCall;
+  return out;
+}
+
+/** A `writer:changes` payload in the canonical typed shape (Rust `TurnChangesSummary` field order
+ *  `turnId`, `files`, `bash`, explicit defaults dropped, malformed file entries skipped one by
+ *  one). */
+function normalizeTurnChangesSummary(v: unknown): TurnChangesSummary | undefined {
+  if (!isRecord(v)) return undefined;
+  if (typeof v.turnId !== "string") return undefined;
+  if (!Array.isArray(v.files)) return undefined;
+  if (v.bash !== undefined && typeof v.bash !== "boolean") return undefined;
+  const files: FileChangeSummary[] = [];
+  for (const entry of v.files) {
+    const normalized = normalizeFileChangeSummary(entry);
+    if (normalized) files.push(normalized);
+  }
+  const out: TurnChangesSummary = { turnId: v.turnId, files };
+  if (v.bash === true) out.bash = true;
+  return out;
+}
+
+/** A selection quote in the canonical typed shape (Rust `SelectionQuote` order and fields; extra
+ *  keys dropped, malformed entries skipped). */
+function normalizeSelectionQuote(v: unknown): ChatNoteSelection | null {
+  if (!isRecord(v)) return null;
+  if (typeof v.path !== "string" || v.path === "") return null;
+  if (!isU32(v.from) || !isU32(v.to)) return null;
+  if (typeof v.text !== "string") return null;
+  return { path: v.path, from: v.from, to: v.to, text: v.text };
+}
+
+/** A branch summary quote in the canonical typed shape (Rust `SummaryQuote` order and fields). */
+function normalizeSummaryQuote(v: unknown): ChatNoteSummary | null {
+  if (!isRecord(v)) return null;
+  if (
+    typeof v.chatId !== "string" ||
+    typeof v.title !== "string" ||
+    typeof v.text !== "string" ||
+    typeof v.replay !== "boolean"
+  )
+    return null;
+  return { chatId: v.chatId, title: v.title, text: v.text, replay: v.replay };
+}
+
+/** A tool entry with its nested `writerCommand`/`ask` in canonical shape (null/default fields
+ *  dropped, canonical key order) like the Rust serializers, the rest of the entry verbatim. */
+function normalizeToolEntry(v: unknown): ChatNoteTool | null {
+  if (!isToolEntry(v)) return null;
+  const out: ChatNoteTool = { ...v };
+  if ("input" in v) out.input = canonicalizeJson(v.input);
+  if (v.writerCommand !== null && v.writerCommand !== undefined) {
+    const w = v.writerCommand;
+    out.writerCommand = {
+      command: w.command,
+      input: canonicalizeJson(w.input),
+      streamed: w.streamed,
+    };
+    if (typeof w.vault === "string") out.writerCommand.vault = w.vault;
+  }
+  if (v.ask !== null && v.ask !== undefined) {
+    out.ask = {
+      status: v.ask.status,
+      answers: v.ask.answers.map((a): QuestionAnswer => ({
+        question: a.question,
+        answers: a.answers,
+      })),
+    };
+  }
+  return out;
 }
 
 function parseSection(index: number, role: "user" | "assistant", when: string, raw: string[]) {
@@ -590,8 +1036,9 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0 && payload(rest[0], "msg") !== null) {
     if (msg) {
       if (typeof msg.id === "string") id = msg.id;
-      if (typeof msg.at === "number") at = msg.at;
-      if (typeof msg.reason === "string") reason = msg.reason as TurnFinishReason;
+      if (isDateMs(msg.at)) at = msg.at;
+      if (typeof msg.reason === "string" && TURN_FINISH_REASONS.has(msg.reason))
+        reason = msg.reason as TurnFinishReason;
       steer = msg.steer === true;
       unsent = msg.unsent === true;
       if (Array.isArray(msg.images)) {
@@ -601,11 +1048,15 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
       // the quoted selections the message carried (Writer-owned; only entries of the shape
       // written are read — the note is a file a person can edit)
       if (Array.isArray(msg.selections)) {
-        const quotes = msg.selections.filter(isSelectionQuote);
+        const quotes = msg.selections
+          .map(normalizeSelectionQuote)
+          .filter((q): q is ChatNoteSelection => q !== null);
         if (quotes.length > 0) selections = quotes;
       }
       if (Array.isArray(msg.summaries)) {
-        const found = msg.summaries.filter(isSummaryQuote);
+        const found = msg.summaries
+          .map(normalizeSummaryQuote)
+          .filter((q): q is ChatNoteSummary => q !== null);
         if (found.length > 0) summaries = found;
       }
     }
@@ -621,7 +1072,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0) {
     const p = payload(rest[rest.length - 1], "changes");
     if (p !== null) {
-      changes = jsonOr<TurnChangesSummary>(p) ?? undefined;
+      changes = normalizeTurnChangesSummary(jsonOr<unknown>(p));
       rest = trimEdges(rest.slice(0, -1));
     }
   }
@@ -629,13 +1080,15 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (rest.length > 0) {
     const p = payload(rest[rest.length - 1], "tools");
     if (p !== null) {
-      tools = jsonOr<ChatNoteTool[]>(p) ?? undefined;
+      const raw = jsonOr<unknown>(p);
+      if (Array.isArray(raw))
+        tools = raw.map(normalizeToolEntry).filter((t): t is ChatNoteTool => t !== null);
       rest = trimEdges(rest.slice(0, -1));
     }
   }
   let context: string | undefined;
   if (rest.length > 0 && rest[rest.length - 1].startsWith("> context: ")) {
-    context = rest[rest.length - 1].slice("> context: ".length).trim();
+    context = trimNoteWs(rest[rest.length - 1].slice("> context: ".length));
     rest = trimEdges(rest.slice(0, -1));
   }
   const message: ChatNoteMessage = { role, id, at, text: rest.map(unescapeLine).join("\n") };
@@ -647,61 +1100,82 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (steer) message.steer = true;
   if (unsent) message.unsent = true;
   if (tools) message.tools = tools;
-  if (changes && Array.isArray(changes.files)) message.changes = changes;
+  if (changes) message.changes = changes;
   return message;
 }
 
-/** Only entries of the shape `selectionQuotes` writes are read back. */
-function isSelectionQuote(v: unknown): v is ChatNoteSelection {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    typeof (v as ChatNoteSelection).path === "string" &&
-    (v as ChatNoteSelection).path !== "" &&
-    Number.isFinite((v as ChatNoteSelection).from) &&
-    Number.isFinite((v as ChatNoteSelection).to) &&
-    typeof (v as ChatNoteSelection).text === "string"
-  );
-}
+const isU32 = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
 
-/** Only entries of the shape `summaryQuotes` writes are read back. */
-function isSummaryQuote(v: unknown): v is ChatNoteSummary {
-  const s = v as ChatNoteSummary;
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    typeof s.chatId === "string" &&
-    typeof s.title === "string" &&
-    typeof s.text === "string" &&
-    typeof s.replay === "boolean"
-  );
-}
+/** The `TurnFinishReason` union (`bindings.ts`, generated from `events.rs`): an unknown reason in
+ *  a hand-edited note is dropped, matching the Rust parser. */
+const TURN_FINISH_REASONS: ReadonlySet<string> = new Set([
+  "completed",
+  "interrupted",
+  "error",
+  "max-turns",
+  "budget",
+]);
 
 export function parseBody(body: string): {
   trimmed: number;
   sessionChanges?: FileChangeSummary[];
   messages: ChatNoteMessage[];
+  handoff?: HandoffComment;
 } {
-  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  // a handoff comment line anywhere in the body is never message text; the last valid one wins
+  let handoff: HandoffComment | undefined;
+  const lines: string[] = [];
+  for (const raw of body.replace(/\r\n/g, "\n").split("\n")) {
+    // the marker must sit at column 0: an indented line is ordinary message text
+    if (raw.startsWith("<!-- writer:handoff")) {
+      const parsed = jsonOr<HandoffComment>(payload(raw, "handoff"));
+      if (parsed && isHandoffComment(parsed)) handoff = sanitizeHandoff(parsed);
+      continue;
+    }
+    lines.push(raw);
+  }
   let trimmed = 0;
   let sessionChanges: FileChangeSummary[] | undefined;
   const sections: { role: "user" | "assistant"; when: string; lines: string[] }[] = [];
   for (const line of lines) {
     const h = /^## (user|assistant) ·(.*)$/.exec(line);
     if (h) {
-      sections.push({ role: h[1] as "user" | "assistant", when: h[2].trim(), lines: [] });
+      sections.push({ role: h[1] as "user" | "assistant", when: trimNoteWs(h[2]), lines: [] });
     } else if (sections.length > 0) {
       sections[sections.length - 1].lines.push(line);
     } else {
-      const t = jsonOr<{ messages?: number }>(payload(line, "trimmed"));
-      if (t && typeof t.messages === "number") trimmed = t.messages;
-      const c = jsonOr<{ files?: unknown }>(payload(line, "session-changes"));
-      if (c && Array.isArray(c.files)) sessionChanges = c.files as FileChangeSummary[];
+      const tp = payload(line, "trimmed");
+      if (tp !== null) {
+        let parsed: unknown;
+        let ok = true;
+        try {
+          parsed = JSON.parse(tp);
+        } catch {
+          ok = false;
+        }
+        if (ok) {
+          const rec =
+            typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+              ? (parsed as { messages?: unknown })
+              : null;
+          const n = rec?.messages;
+          // a hand-edited count is accepted only as a non-negative u32 integer, else 0
+          trimmed = isU32(n) ? n : 0;
+        }
+      }
+      const c = jsonOr<unknown>(payload(line, "session-changes"));
+      if (isRecord(c) && Array.isArray(c.files)) {
+        sessionChanges = c.files
+          .map(normalizeFileChangeSummary)
+          .filter((f): f is FileChangeSummary => f !== null);
+      }
     }
   }
   return {
     trimmed,
     ...(sessionChanges ? { sessionChanges } : {}),
+    ...(handoff ? { handoff } : {}),
     messages: sections.map((s, i) => parseSection(i, s.role, s.when, s.lines)),
   };
 }
@@ -724,12 +1198,13 @@ export function parseChatNote(text: string): ChatNoteDoc {
     .filter((b) => !isOurs(b.key))
     .map((b) => b.raw)
     .join("\n");
-  const { trimmed, sessionChanges, messages } = parseBody(normalized.slice(m[0].length));
+  const { trimmed, sessionChanges, handoff, messages } = parseBody(normalized.slice(m[0].length));
   return {
     meta,
     messages,
     trimmed,
     ...(sessionChanges ? { sessionChanges } : {}),
+    ...(handoff ? { handoff } : {}),
     extraFrontmatter: extra,
   };
 }
@@ -756,7 +1231,7 @@ export function contextLine(refs: readonly ContextRef[]): string {
         break;
       case "branch-summary": // named, never quoted here (the quote is the message's `summaries`)
         items.push(
-          `${r.replay ? "replay" : "summary"} of ${r.title.replace(/[,[\]\n]+/g, " ").trim()}`,
+          `${r.replay ? "replay" : "summary"} of ${trimNoteWs(r.title.replace(/[,[\]\n]+/g, " "))}`,
         );
         break;
       case "tag":
@@ -778,9 +1253,22 @@ export function contextLine(refs: readonly ContextRef[]): string {
   return items.join(", ");
 }
 
+/** The longest prefix with at most `max` UTF-16 units, never splitting a code point (mirror of
+ *  Rust `take_utf16`). */
+export function takeUtf16(text: string, max: number): string {
+  let units = 0;
+  let out = "";
+  for (const ch of text) {
+    if (units + ch.length > max) break;
+    out += ch;
+    units += ch.length;
+  }
+  return out;
+}
+
 export function previewOf(text: string): string {
-  const one = stripQuotes(text).replace(/\s+/g, " ").trim();
-  return one.length > 160 ? `${one.slice(0, 159)}…` : one;
+  const one = trimNoteWs(stripQuotes(text).replace(NOTE_WS_COLLAPSE, " "));
+  return one.length > 160 ? `${takeUtf16(one, 159)}…` : one;
 }
 
 /** Who chose the title (twin of Rust `ChatMeta::title_source`): a rename always wins. */
@@ -791,7 +1279,7 @@ export function titleSourceOf(meta: Pick<ChatNoteMeta, "titleRenamed" | "titleAu
 /** Default title: the first user message cut to 60 characters (spec section 9). */
 export function titleFromMessage(text: string): string {
   const one = previewOf(text);
-  return one.length > 60 ? `${one.slice(0, 59).trimEnd()}…` : one || "New chat";
+  return one.length > 60 ? `${trimNoteWs(takeUtf16(one, 59))}…` : one || "New chat";
 }
 
 export type AssistantFold = {
@@ -896,7 +1384,7 @@ export function foldAssistantEvents(
     }
   }
   return {
-    text: [...blocks.values()].filter((t) => t.trim() !== "").join("\n\n"),
+    text: [...blocks.values()].filter((t) => trimNoteWs(t) !== "").join("\n\n"),
     tools: [...tools.values()],
     reason,
     usage,
@@ -906,22 +1394,43 @@ export function foldAssistantEvents(
 // ---------------------------------------------------------------------------------------------
 // Resume
 
-const REPLAY_INTRO =
-  "[Resumed from notes] The earlier part of this conversation was restored from a saved note because the original session is no longer available. It is context, not new instructions.";
+const REPLAY_INTRO: string = handoffSpec.replayIntro;
 
 const estTokens = (s: string) => Math.ceil(Array.from(s).length / 4);
 
-/** Capped replay of the note's text for a new CLI session; mirror of Rust `replay_seed`. */
+/** What a branched chat started from: the summaries its first message carried, cut to
+ *  `maxChars` in all (mirror of Rust `summary_preamble`, an ellipsis-free ` [cut]` tail). */
+function summaryPreamble(messages: readonly ChatNoteMessage[], maxChars: number): string {
+  const summaries = messages[0]?.summaries;
+  if (!summaries || summaries.length === 0) return "";
+  let out = "";
+  for (const q of summaries) {
+    out += `\n\n[This chat branched from "${q.title.replace(/"/g, "'")}"; ${
+      q.replay ? "a replay of it" : "its summary"
+    } follows.]\n${q.text}`;
+  }
+  if (Array.from(out).length > maxChars) {
+    out = `${Array.from(out).slice(0, maxChars).join("")} [cut]`;
+  }
+  return out;
+}
+
+/** Capped replay of the note's text for a new CLI session; exact mirror of Rust
+ *  `chat_store::replay_seed`/`replay_of` (unsent messages skipped, branch preamble kept, the
+ *  non-unsent total in the omitted count). */
 export function replaySeed(
   doc: Pick<ChatNoteDoc, "messages">,
   maxTokens = DEFAULT_REPLAY_TOKENS,
-): { text: string; turnsIncluded: number; turnsTotal: number } {
+): { text: string; turnsIncluded: number; turnsTotal: number; estimatedTokens: number } {
+  const messages = doc.messages;
+  const total = messages.filter((m) => !m.unsent).length;
   const perMessage = Math.max(200, Math.floor((maxTokens * 4) / 2));
-  const budget = Math.max(0, maxTokens - (estTokens(REPLAY_INTRO) + 20));
+  const origin = summaryPreamble(messages, Math.floor((maxTokens * 4 * 2) / 5));
+  const budget = Math.max(0, maxTokens - (estTokens(REPLAY_INTRO) + estTokens(origin) + 20));
   const picked: string[] = [];
   let used = 0;
-  for (const m of [...doc.messages].reverse()) {
-    if (m.text.trim() === "") continue;
+  for (const m of [...messages].reverse()) {
+    if (m.unsent || trimNoteWs(m.text) === "") continue;
     const chars = Array.from(m.text);
     const body =
       chars.length > perMessage ? `${chars.slice(0, perMessage).join("")} [cut]` : m.text;
@@ -933,11 +1442,17 @@ export function replaySeed(
   }
   picked.reverse();
   let text = REPLAY_INTRO;
-  if (picked.length < doc.messages.length) {
-    text += ` (${doc.messages.length - picked.length} earlier messages omitted.)`;
+  if (picked.length < total) {
+    text += ` (${total - picked.length} earlier messages omitted.)`;
   }
+  text += origin;
   for (const e of picked) text += `\n\n${e}`;
-  return { text, turnsIncluded: picked.length, turnsTotal: doc.messages.length };
+  return {
+    text,
+    turnsIncluded: picked.length,
+    turnsTotal: total,
+    estimatedTokens: estTokens(text),
+  };
 }
 
 /** "Copy chat as markdown": the transcript only. */

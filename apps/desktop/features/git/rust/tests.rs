@@ -9,7 +9,7 @@ use crate::agent::api::{FileChange, FileChangeKind, TurnFinished, TurnStarted};
 use crate::cli::registry;
 use crate::config::ConfigValue;
 use crate::features::ipc_tests::{request, test_context, with_main_window};
-use crate::features::{install_features, Manifest};
+use crate::features::{install_features, Features, Manifest};
 use crate::state::AppState;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -24,8 +24,7 @@ fn emit_point<A: 'static>(
     point: &crate::features::points::Point<A>,
     args: &A,
 ) {
-    app.state::<crate::features::points::Points>()
-        .emit(point, args);
+    app.state::<Arc<Features>>().points.emit(point, args);
 }
 
 fn manifest() -> Manifest {
@@ -33,10 +32,7 @@ fn manifest() -> Manifest {
 }
 
 /// An app with the features installed from the given settings (`(key, on)` switches).
-fn app_with(
-    features: Vec<&'static dyn Feature<MockRuntime>>,
-    off: &[&str],
-) -> tauri::App<MockRuntime> {
+fn app_with(features: Vec<&'static dyn Feature>, off: &[&str]) -> tauri::App<MockRuntime> {
     let dir = tempfile::tempdir().unwrap();
     let switches: Vec<(&str, bool)> = off.iter().map(|k| (*k, false)).collect();
     let settings = crate::features::tests::settings_with(dir.path(), &switches);
@@ -765,7 +761,8 @@ fn ask_turn(
     turn: u64,
     path: &str,
 ) -> Option<Baseline> {
-    app.state::<crate::features::points::Points>()
+    app.state::<Arc<Features>>()
+        .points
         .ask(
             &TURN_BASELINE,
             &TurnBaseline {
@@ -1102,15 +1099,17 @@ fn agent_turn_baseline_is_owned_by_the_agent_provided_by_git_and_retracted_when_
     assert_eq!(TURN_BASELINE.owner, "agent");
     assert!(manifest().extends.iter().any(|p| p == TURN_BASELINE.id));
     let app = app_with(vec![&Git], &[]);
-    let points = app.state::<crate::features::points::Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     assert!(points.extended_by(TURN_BASELINE.id, "git"));
     assert_eq!(points.contributors(TURN_BASELINE.id), 1);
-    crate::features::lifecycle::stop_feature(app.handle(), "git", true);
+    crate::features::stop_feature(app.handle(), "git", true);
     assert_eq!(points.contributors(TURN_BASELINE.id), 0);
     // off from the start: never extended
     let off = app_with(vec![&Git], &["features.git.enabled"]);
     assert_eq!(
-        off.state::<crate::features::points::Points>()
+        off.state::<Arc<Features>>()
+            .points
             .contributors(TURN_BASELINE.id),
         0
     );
@@ -1124,10 +1123,12 @@ fn with_the_feature_off_nothing_is_set_up_and_no_point_has_a_subscriber() {
         "no state, no hooks"
     );
     assert!(!app
-        .state::<crate::features::points::Points>()
+        .state::<Arc<Features>>()
+        .points
         .extended_by(TURN_STARTED_POINT.id, "git"));
     assert!(!app
-        .state::<crate::features::points::Points>()
+        .state::<Arc<Features>>()
+        .points
         .extended_by(TURN_FINISHED_POINT.id, "git"));
     // its CLI commands answer "turned off" and its skill is held back
     assert!(crate::features::held_skills(|m| m.id != "git").contains(&"writer-git"));
@@ -1163,25 +1164,21 @@ fn a_panicking_contribution_fails_git_only_and_the_other_contributors_still_run(
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let app = app_with(vec![&Git], &[]);
-    points::extend(app.handle(), &TURN_FINISHED_POINT, "git", |_| {
-        panic!("boom")
-    });
-    app.state::<crate::features::points::Points>().extend_raw(
-        &TURN_FINISHED_POINT,
-        "zz-probe",
-        |a| {
+    let host = crate::features::TauriHost::from_app(app.handle()).unwrap();
+    points::extend(&host, &TURN_FINISHED_POINT, "git", |_| panic!("boom"));
+    app.state::<Arc<Features>>()
+        .points
+        .extend_raw(&TURN_FINISHED_POINT, "zz-probe", |a| {
             if a.root == Path::new("/nowhere") {
                 CALLS.fetch_add(1, Ordering::SeqCst);
             }
-        },
-    );
+        });
     emit_point(
         &app,
         &TURN_FINISHED_POINT,
         &finished(Path::new("/nowhere"), &[]),
     );
-    app.state::<crate::features::points::Points>()
-        .retract("zz-probe");
+    app.state::<Arc<Features>>().points.retract("zz-probe");
     assert_eq!(CALLS.load(Ordering::SeqCst), 1, "the next contributor ran");
     assert!(crate::features::containment(app.handle()).is_some_and(|c| c.is_failed("git")));
 }
@@ -1785,7 +1782,8 @@ fn closing_a_window_waits_for_its_sync_within_one_budget_and_never_runs_git_itse
     runtime::vaults(app.handle()).unwrap().open("main", &root);
     write(&root, "b.md", "pending");
     let start = Instant::now();
-    Git.on_workspace_close(app.handle(), "main");
+    let host = crate::features::TauriHost::from_app(app.handle()).unwrap();
+    Feature::on_workspace_close(&Git, &host, "main");
     let took = start.elapsed();
     assert!(
         took < sync::CLOSE_BUDGET + Duration::from_secs(3),
@@ -2026,8 +2024,7 @@ fn stopping_the_feature_kills_a_waiting_signer_and_counts_no_leak() {
     }
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(
-        app.state::<crate::features::Containment>()
-            .strikes_of("git"),
+        app.state::<Arc<Features>>().containment.strikes_of("git"),
         0,
         "no leak strike"
     );
@@ -2076,7 +2073,8 @@ fn while_commits_are_held_a_turn_start_commits_nothing_calls_no_signer_and_recor
 use crate::git::api::{IgnoreAnswer, IgnoreLines, IGNORE_LINES};
 
 fn answer_ignore_lines(app: &tauri::App<MockRuntime>, answer: Option<IgnoreAnswer>) {
-    let points = app.state::<crate::features::points::Points>();
+    let fs = app.state::<Arc<Features>>();
+    let points = &fs.points;
     match answer {
         Some(a) => points.provide_raw(&IGNORE_LINES, "probe-skills", move |_: &IgnoreLines| {
             Some(a.clone())

@@ -99,6 +99,7 @@ fn main() {
     // dependency explicit and covers the build script's own outputs.
     println!("cargo::rerun-if-env-changed=WRITER_POSTHOG_KEY");
     println!("cargo::rerun-if-env-changed=WRITER_POSTHOG_HOST");
+    println!("cargo::rerun-if-env-changed=WRITER_BUILD_VERSION");
 
     check_nesting();
     write_manifest_list();

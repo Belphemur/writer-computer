@@ -5,7 +5,7 @@
  *     `features/<id>/settings.schema.json` fragment
  *       The settings *contract*: keys, types, defaults, labels, descriptions,
  *       and CSS-var bindings. Read by Rust (`include_str!` in config.rs, fragments
- *       through `features::settings_fragments`) and imported here statically so
+ *       through `features::settings_fragments_of`) and imported here statically so
  *       TypeScript can derive literal types for the core keys.
  *
  *   - `apps/desktop/shared/themes/<slug>/{light,dark}.json`
@@ -21,6 +21,8 @@
 
 import schemaFile from "@shared/settings.schema.json";
 import { detectPlatform, type Platform } from "./platform";
+import { desktopManifests, FEATURE_MANIFESTS } from "./features/manifests";
+import type { FeatureManifest } from "./features/types";
 
 // ---------- Typed schema (contract) ----------
 
@@ -66,22 +68,59 @@ export type SettingDef = {
 
 /** The settings each built-in feature contributes, by feature id: `features/<id>/settings.schema.json`
  *  (same entry shape as the shared file). Rust appends the same fragments in `config.rs`
- *  (`features::settings_fragments`), so both sides read one merged schema. The Features section
+ *  (`features::settings_fragments_of`), so both sides read one merged schema. The Features section
  *  renders a feature's entries under it. */
-export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> = Object.fromEntries(
-  Object.entries(
-    import.meta.glob<{ settings: SettingDef[] }>("@features/*/settings.schema.json", {
-      eager: true,
-      import: "default",
-    }),
-  ).map(([path, fragment]) => [path.split("/").slice(-2)[0], fragment.settings]),
+export const ALL_FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> =
+  Object.fromEntries(
+    Object.entries(
+      import.meta.glob<{ settings: SettingDef[] }>("@features/*/settings.schema.json", {
+        eager: true,
+        import: "default",
+      }),
+    ).map(([path, fragment]) => [path.split("/").slice(-2)[0], fragment.settings]),
+  );
+
+/** The fragments of the desktop-visible manifests (`manifests` is the desktop list): the one place
+ *  the desktop settings schema keeps a feature's settings, so a `hostOnly` fragment never enters
+ *  it (SPECs/server-mode-spec.md 2.2). */
+export function desktopFeatureSettings(
+  all: Readonly<Record<string, readonly SettingDef[]>>,
+  manifests: readonly Pick<FeatureManifest, "id">[],
+): Readonly<Record<string, readonly SettingDef[]>> {
+  const ids = new Set(manifests.map((m) => m.id));
+  return Object.fromEntries(Object.entries(all).filter(([id]) => ids.has(id)));
+}
+
+/** The desktop settings view for `manifests`: the desktop-visible manifests' fragments (through
+ *  `desktopManifests` and `desktopFeatureSettings`) and the merged schema (core entries then those
+ *  fragments). One builder for `FEATURE_SETTINGS`/`SETTINGS_SCHEMA`, so the host-only filter is
+ *  exercised on any manifest list. */
+export function desktopSettingsView(
+  core: readonly SettingDef[],
+  all: Readonly<Record<string, readonly SettingDef[]>>,
+  manifests: readonly Pick<FeatureManifest, "id" | "hostOnly" | "parent">[],
+): {
+  featureSettings: Readonly<Record<string, readonly SettingDef[]>>;
+  schema: readonly SettingDef[];
+} {
+  const featureSettings = desktopFeatureSettings(all, desktopManifests(manifests));
+  return { featureSettings, schema: [...core, ...Object.values(featureSettings).flat()] };
+}
+
+const DESKTOP_SETTINGS_VIEW = desktopSettingsView(
+  schemaFile.settings,
+  ALL_FEATURE_SETTINGS,
+  FEATURE_MANIFESTS,
 );
 
-/** Core entries followed by every feature's fragment. */
-export const SETTINGS_SCHEMA: readonly SettingDef[] = [
-  ...schemaFile.settings,
-  ...Object.values(FEATURE_SETTINGS).flat(),
-];
+/** The settings each desktop-visible built-in feature contributes, by feature id. A `hostOnly`
+ *  manifest, and a child of one, is excluded through `desktopManifests`, so its keys never enter
+ *  the desktop schema. */
+export const FEATURE_SETTINGS: Readonly<Record<string, readonly SettingDef[]>> =
+  DESKTOP_SETTINGS_VIEW.featureSettings;
+
+/** Core entries followed by every desktop-visible feature's fragment. */
+export const SETTINGS_SCHEMA: readonly SettingDef[] = DESKTOP_SETTINGS_VIEW.schema;
 
 /** Which layer a row writes: a `workspace` entry belongs to the vault (its own `.writer/config`,
  *  so every device on the vault agrees), every other one to the user's global config. */

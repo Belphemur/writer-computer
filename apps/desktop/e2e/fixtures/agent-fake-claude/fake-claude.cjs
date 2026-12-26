@@ -147,6 +147,7 @@ const SCENARIO_FIXTURE = {
   interrupt: "interrupt",
   "multi-turn": "multi-turn-rule",
   "mcp-search": "tool-auto-allowed",
+  "in-process-call": "ok-turn",
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -355,6 +356,23 @@ function takeResponse(requestId) {
   return i >= 0 ? inbox.splice(i, 1)[0] : null;
 }
 
+// A request to Writer's in-process MCP server over the control channel (scenario
+// `in-process-call`): sends one `mcp_message` and waits for its `control_response`.
+async function mcpAskInProcess(prefix, message) {
+  const requestId = `${prefix}-${turnNo}-${Math.random().toString(36).slice(2, 8)}`;
+  out({
+    type: "control_request",
+    request_id: requestId,
+    request: { subtype: "mcp_message", server_name: "writer", message },
+  });
+  for (;;) {
+    const resp = takeResponse(requestId);
+    if (resp) return resp;
+    if (stdinClosed) throw new Error("fake claude: stdin closed waiting for an mcp answer");
+    await nextEvent();
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Persisted "always allow" (appendix A.5)
 
@@ -444,10 +462,40 @@ async function runTurn(prompt) {
   const turn = turnNo++;
   const scenario = scenarioFor(prompt);
   const delay = scenario === "slow" ? 250 : Number(env.FAKE_CLAUDE_DELAY_MS || 0);
-  const reply = `FAKE-CLAUDE-REPLY: ${prompt
+  let reply = `FAKE-CLAUDE-REPLY: ${prompt
     .replace(/\[fake:[a-z-]+\]/g, "")
     .trim()
     .slice(0, 60)}`;
+
+  if (scenario === "in-process-call") {
+    await mcpAskInProcess("hs0", {
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "fake-claude", version: VERSION },
+      },
+    });
+    await mcpAskInProcess("hs1", { jsonrpc: "2.0", method: "notifications/initialized" });
+    await mcpAskInProcess("hs2", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const tool = await mcpAskInProcess("call", {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "status",
+        arguments: {},
+        _meta: { "claudecode/toolUseId": "toolu_inproc" },
+      },
+    });
+    const mcpReply = tool.response?.response?.mcp_response;
+    const text =
+      (mcpReply?.result?.content || []).map((c) => c.text || "").join("") ||
+      JSON.stringify(mcpReply);
+    reply = `IN-PROCESS:${text}`;
+  }
 
   if (resumeMissing) {
     out(errorResult(`No conversation found with session ID: ${resumeId}`, undefined));
@@ -518,7 +566,12 @@ async function runTurn(prompt) {
     let line = adapt(
       raw,
       turn,
-      scenario === "plain" || scenario === "slow" || scenario === "crash" ? reply : null,
+      scenario === "plain" ||
+        scenario === "slow" ||
+        scenario === "crash" ||
+        scenario === "in-process-call"
+        ? reply
+        : null,
     );
     if (mcpResult) line = asMcpTurn(line, mcpInput, mcpResult);
     if (raw.type === "control_response" && interruptRequestId) {

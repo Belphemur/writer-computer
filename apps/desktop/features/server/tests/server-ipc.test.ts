@@ -1,0 +1,177 @@
+// The server IPC: every wrapper of `ipc.ts` goes through the generated bindings, and
+// `describeFeatureIpc` pins the route, every command, the camelCase argument names and the value
+// each argument carries.
+// @vitest-environment jsdom
+import { describeFeatureIpc } from "@tests/helpers/feature-ipc";
+import manifest from "../feature.json";
+import * as ipc from "../web/ipc";
+
+const host = {
+  id: "h1",
+  name: "Studio",
+  address: "127.0.0.1:8443",
+  hostId: "host-1",
+  deviceId: "dev-1",
+  version: "0.16.0",
+  lastSeen: 1,
+};
+const patch = { name: "Renamed" };
+const input = {
+  name: "Studio",
+  context: "desktop-linux",
+  vaultPath: "/srv/vault",
+  vaultVolume: null,
+  dataVolume: "writer-data",
+  port: 8443,
+  bind: "127.0.0.1",
+  address: null,
+  image: "img:1",
+};
+
+describeFeatureIpc({
+  id: manifest.id,
+  commands: manifest.rust.commands,
+  calls: {
+    server_hosts_list: { call: () => ipc.hostsList(), args: {} },
+    server_host_add: {
+      call: () => ipc.hostAdd(host, "tok1", "pin1"),
+      args: { host, token: "tok1", pin: "pin1" },
+    },
+    server_host_update: { call: () => ipc.hostUpdate("h1", patch), args: { id: "h1", patch } },
+    server_host_remove: { call: () => ipc.hostRemove("h1"), args: { id: "h1" } },
+    server_test_connection: { call: () => ipc.testConnection("h1"), args: { id: "h1" } },
+    server_info: { call: () => ipc.hostInfo("h1"), args: { id: "h1" } },
+    server_pair: {
+      call: () => ipc.pair("Studio", "127.0.0.1:8443", "pin1", "host-1", "CODE"),
+      args: {
+        name: "Studio",
+        address: "127.0.0.1:8443",
+        pin: "pin1",
+        hostId: "host-1",
+        code: "CODE",
+      },
+    },
+    server_logs_tail: {
+      call: () => ipc.logsTail("h1", "serve", 10),
+      args: { id: "h1", target: "serve", limit: 10 },
+    },
+    server_container_logs: {
+      call: () => ipc.containerLogs("writer-server", "ctx", 20),
+      args: { container: "writer-server", context: "ctx", lines: 20 },
+    },
+    server_devices_list: { call: () => ipc.devicesList("h1"), args: { id: "h1" } },
+    server_devices_revoke: {
+      call: () => ipc.devicesRevoke("h1", "dev-2"),
+      args: { id: "h1", deviceId: "dev-2" },
+    },
+    server_agents_install: {
+      call: () => ipc.agentsInstall("h1", "claude", true),
+      args: { id: "h1", backend: "claude", update: true },
+    },
+    server_credentials_status: {
+      call: () => ipc.credentialsStatus("h1", "opencode"),
+      args: { id: "h1", backend: "opencode" },
+    },
+    server_credentials_put: {
+      call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),
+      args: { id: "h1", backend: "claude", kind: "oauth-token", value: "secret1" },
+    },
+    server_forward_login: {
+      call: () => ipc.forwardLogin("h1", "opencode"),
+      args: { id: "h1", backend: "opencode" },
+    },
+    server_login_start: {
+      call: () => ipc.loginStart("h1", "claude"),
+      args: { id: "h1", backend: "claude" },
+    },
+    server_login_input: {
+      call: () => ipc.loginInput("login-1", "code-1234"),
+      args: { loginId: "login-1", line: "code-1234" },
+    },
+    server_login_stop: {
+      call: () => ipc.loginStop("login-1"),
+      args: { loginId: "login-1" },
+    },
+    server_docker_info: { call: () => ipc.dockerInfo(), args: {} },
+    server_start_and_pair: { call: () => ipc.startAndPair(input), args: { input } },
+    server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },
+    server_remove_host: {
+      call: () => ipc.removeHost("h1", true),
+      args: { id: "h1", deleteVolumes: true },
+    },
+    server_follow_subscribe: {
+      call: () => ipc.followSubscribe("h1", "c1", 5),
+      args: { hostId: "h1", chatId: "c1", afterSeq: 5 },
+    },
+    server_follow_unsubscribe: {
+      call: () => ipc.followUnsubscribe("h1", 7),
+      args: { hostId: "h1", subscriptionId: 7 },
+    },
+    server_chat_read: {
+      call: () => ipc.chatRead("h1", "c1"),
+      args: { hostId: "h1", chatId: "c1" },
+    },
+    server_chat_action: {
+      call: () => ipc.chatAction("h1", "c1", "pin", "Title"),
+      args: { hostId: "h1", chatId: "c1", action: "pin", title: "Title" },
+    },
+    server_ownership_take: {
+      call: () => ipc.ownershipTake("h1", "c1", "req-1"),
+      args: { hostId: "h1", chatId: "c1", requestId: "req-1" },
+    },
+    server_ownership_take_cancel: {
+      call: () => ipc.ownershipTakeCancel("h1", "c1", "req-1"),
+      args: { hostId: "h1", chatId: "c1", requestId: "req-1" },
+    },
+    server_ownership_give: {
+      call: () => ipc.ownershipGive("h1", "c1", "md", 2),
+      args: { hostId: "h1", chatId: "c1", markdown: "md", epoch: 2 },
+    },
+    server_move_chat_to_host: {
+      call: () => ipc.moveChatToHost("h1", "c1"),
+      args: { hostId: "h1", chatId: "c1" },
+    },
+    server_connection_status: {
+      call: () => ipc.connectionStatus("h1"),
+      args: { hostId: "h1" },
+    },
+    server_can_move_chat: {
+      call: () => ipc.canMoveChat("host-device"),
+      args: { owner: "host-device" },
+    },
+    server_gateway_config_get: {
+      call: () => ipc.gatewayConfigGet("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_config_set: {
+      call: () => ipc.gatewayConfigSet("h1", { enabled: true, defaultAgent: "claude" }),
+      args: { hostId: "h1", config: { enabled: true, defaultAgent: "claude" } },
+    },
+    server_gateway_login: {
+      call: () => ipc.gatewayLogin("h1", "https://matrix.example", "@bot:example", "pw", "tok"),
+      args: {
+        hostId: "h1",
+        homeserver: "https://matrix.example",
+        user: "@bot:example",
+        password: "pw",
+        accessToken: "tok",
+      },
+    },
+    server_gateway_pairing_code: {
+      call: () => ipc.gatewayPairingCode("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_status: {
+      call: () => ipc.gatewayStatus("h1"),
+      args: { hostId: "h1" },
+    },
+    server_gateway_verification_accept: {
+      call: () => ipc.gatewayVerificationAccept("h1", "flow-1"),
+      args: { hostId: "h1", flowId: "flow-1" },
+    },
+    server_gateway_verification_reject: {
+      call: () => ipc.gatewayVerificationReject("h1", "flow-1"),
+      args: { hostId: "h1", flowId: "flow-1" },
+    },
+  },
+});

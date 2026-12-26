@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "BOM note",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": null,
+    "project": null,
+    "projectPath": null,
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m1",
+      "at": 1794906720000,
+      "text": "Body with a BOM."
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: BOM note\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\ncustom: 1\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m1\",\"at\":1794906720000} -->\n\nBody with a BOM.\n"
+}

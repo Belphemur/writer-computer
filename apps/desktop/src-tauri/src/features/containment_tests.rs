@@ -9,6 +9,7 @@
 use super::recovery::{Active, Files, Marker};
 use super::tests::settings_with;
 use super::*;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::test::{get_ipc_response, mock_app, mock_builder, MockRuntime};
@@ -22,27 +23,27 @@ struct Boom {
     at: &'static str,
 }
 
-impl<R: Runtime> Feature<R> for Boom {
+impl Feature for Boom {
     fn manifest_source(&self) -> &'static str {
         self.manifest
     }
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         if self.at == "setup" {
             panic!("{PAYLOAD}");
         }
         Ok(())
     }
-    fn on_workspace_open(&self, _app: &AppHandle<R>, _w: &WindowCtx<'_>) {
+    fn on_workspace_open(&self, _host: &dyn Host, _label: &str, _root: &Path) {
         if self.at == "open" {
             panic!("{PAYLOAD}");
         }
     }
-    fn on_workspace_close(&self, _app: &AppHandle<R>, _label: &str) {
+    fn on_workspace_close(&self, _host: &dyn Host, _label: &str) {
         if self.at == "close" {
             panic!("{PAYLOAD}");
         }
     }
-    fn on_exit(&self, _app: &AppHandle<R>) {
+    fn on_exit(&self, _host: &dyn Host) {
         if self.at == "exit" {
             panic!("{PAYLOAD}");
         }
@@ -51,22 +52,22 @@ impl<R: Runtime> Feature<R> for Boom {
 
 /// Records its hooks into a log of its own (tests run in parallel).
 struct Calm(&'static Mutex<Vec<String>>);
-impl<R: Runtime> Feature<R> for Calm {
+impl Feature for Calm {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"calm","name":"Calm"}"#
     }
-    fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
-        self.0.lock().push(format!("open({})", w.label));
+    fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+        self.0.lock().push(format!("open({label})"));
     }
-    fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+    fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
         self.0.lock().push(format!("close({label})"));
     }
-    fn on_exit(&self, _app: &AppHandle<R>) {
+    fn on_exit(&self, _host: &dyn Host) {
         self.0.lock().push("exit".into());
     }
 }
 
-fn leak<F: Feature<MockRuntime> + 'static>(f: F) -> &'static dyn Feature<MockRuntime> {
+fn leak<F: Feature + 'static>(f: F) -> &'static dyn Feature {
     Box::leak(Box::new(f))
 }
 
@@ -80,7 +81,7 @@ fn failed_events(app: &tauri::App<MockRuntime>) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn is_failed(app: &tauri::App<MockRuntime>, id: &str) -> bool {
-    app.state::<Containment>().is_failed(id)
+    app.state::<Arc<Features>>().containment.is_failed(id)
 }
 
 /// Runs `f` with the real log pipeline captured (`log` bridged into a file subscriber on this
@@ -160,7 +161,7 @@ fn run_boundary(at: &'static str, boundary: &str) {
     let calm = calm_log.lock().clone();
     assert_eq!(calm, ["open(w-1)", "close(w-1)", "exit"], "{at}: {calm:?}");
     assert!(
-        app.try_state::<Running<MockRuntime>>().is_some(),
+        app.try_state::<Arc<Features>>().is_some(),
         "{at}: the app runs"
     );
 }
@@ -185,11 +186,11 @@ fn a_failed_feature_gets_no_further_hooks() {
     let events = failed_events(&app);
     static OPENS: AtomicUsize = AtomicUsize::new(0);
     struct Counts;
-    impl<R: Runtime> Feature<R> for Counts {
+    impl Feature for Counts {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"counts","name":"Counts"}"#
         }
-        fn on_workspace_open(&self, _app: &AppHandle<R>, _w: &WindowCtx<'_>) {
+        fn on_workspace_open(&self, _host: &dyn Host, _label: &str, _root: &Path) {
             OPENS.fetch_add(1, Ordering::SeqCst);
             panic!("{PAYLOAD}");
         }
@@ -254,11 +255,11 @@ fn a_panicking_command_is_contained_then_answers_feature_unavailable() {
 #[test]
 fn a_panic_in_a_scope_thread_fails_the_feature_stops_it_and_not_the_app() {
     struct Worker;
-    impl<R: Runtime> Feature<R> for Worker {
+    impl Feature for Worker {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"thread-boom","name":"Thread boom"}"#
         }
-        fn start(&self, _app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+        fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
             scope
                 .spawn("boom-worker", |_| panic!("{PAYLOAD}"))
                 .map_err(|e| e.to_string())
@@ -402,6 +403,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
         pid: other_pid(),
         at: 1,
         setting: Some("features.tables.enabled".into()),
+        run: "previous-run".into(),
     }]);
     files.write_inside(&Marker {
         id: "agent".into(),
@@ -409,6 +411,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
         pid: other_pid(),
         at: 2,
         setting: None,
+        run: "previous-run".into(),
     });
     let mut settings = settings_with(dir.path(), &[]);
     let booted = boot(dir.path(), &mut settings);
@@ -435,7 +438,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
     // code-files publishes its policy when it starts or stops: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let app = mock_app();
-    install_booted(app.handle(), registry::<MockRuntime>(), &settings, booted);
+    install_booted(app.handle(), registry().to_vec(), &settings, booted);
     let status = status(app.handle());
     let mut ids: Vec<&str> = status
         .crash_disabled
@@ -446,6 +449,27 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
     assert_eq!(ids, ["agent", "tables"]);
     assert!(!is_started(app.handle(), "agent"));
     assert!(!is_started(app.handle(), "tables"));
+}
+
+#[test]
+fn ready_resets_the_startup_counter_on_a_headless_host_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings_with(dir.path(), &[]);
+    assert!(!boot(dir.path(), &mut settings).safe_mode);
+    let second = boot(dir.path(), &mut settings);
+    assert!(!second.safe_mode);
+    assert_eq!(Files::new(dir.path()).read_all().failed_startups, 2);
+
+    let features = Arc::new(Features::new(second, Vec::new(), HostKind::Host));
+    let host = crate::features::host::fake_host::TestHost::new(features);
+    mark_ready_host(&host);
+
+    let third = boot(dir.path(), &mut settings);
+    assert!(
+        !third.safe_mode,
+        "mark_ready_host reset the counter so the next launch is not safe mode"
+    );
+    assert_eq!(Files::new(dir.path()).read_all().failed_startups, 1);
 }
 
 #[test]
@@ -467,7 +491,7 @@ fn two_failed_startups_start_safe_mode_and_ready_resets_the_counter() {
     // code-files publishes its policy when it starts or stops: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let app = mock_app();
-    install_booted(app.handle(), registry::<MockRuntime>(), &settings, booted);
+    install_booted(app.handle(), registry().to_vec(), &settings, booted);
     assert!(status(app.handle()).safe_mode);
     assert!(
         started_ids(app.handle()).is_empty(),

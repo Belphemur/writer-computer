@@ -314,9 +314,11 @@ fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
         user_skills: None,
         denied_skills: Vec::new(),
         shell_gate: None,
+        origin: crate::agent::session::SessionOrigin::Desktop,
         settings,
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),
+        injected_env: Vec::new(),
     }
 }
 
@@ -335,7 +337,18 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let (session, fake) = open_fake(&sessions, backend, CHAT, &root, session_id, sink, true);
+        let (session, fake) = open_fake(
+            &sessions,
+            backend,
+            FakeChat {
+                label: "w",
+                chat_id: CHAT,
+                session_id,
+            },
+            &root,
+            sink,
+            true,
+        );
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -375,23 +388,34 @@ impl Rig {
     }
 }
 
+/// The string identity of a chat opened on a [`Fake`] connection.
+struct FakeChat<'a> {
+    label: &'a str,
+    chat_id: &'a str,
+    session_id: &'a str,
+}
+
 /// A chat of window `w` on a [`Fake`] connection; `own_process`: what `holds_own_process` says.
 fn open_fake(
     sessions: &AgentSessions,
     backend: Arc<super::backend::Backend>,
-    chat_id: &str,
+    chat: FakeChat<'_>,
     root: &std::path::Path,
-    session_id: &str,
     sink: Sink,
     own_process: bool,
 ) -> (Arc<Session>, Arc<Fake>) {
+    let FakeChat {
+        label,
+        chat_id,
+        session_id,
+    } = chat;
     let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
     let keep = Arc::clone(&slot);
     let session = sessions
         .open_on_backend(
             backend,
             chat_id,
-            "w",
+            label,
             root,
             session_id,
             sink,
@@ -421,6 +445,29 @@ fn open_fake(
     (session, fake)
 }
 
+/// A session on the fake transport for another module's test (no process starts).
+pub(crate) fn open_test_session(
+    sessions: &AgentSessions,
+    label: &str,
+    chat_id: &str,
+    root: &std::path::Path,
+    sink: Sink,
+) -> Arc<Session> {
+    let (session, _fake) = open_fake(
+        sessions,
+        super::backend::claude_shared(),
+        FakeChat {
+            label,
+            chat_id,
+            session_id: chat_id,
+        },
+        root,
+        sink,
+        true,
+    );
+    session
+}
+
 fn started() -> AgentEvent {
     AgentEvent::SessionStarted {
         session_id: CHAT.into(),
@@ -445,6 +492,7 @@ fn finished(reason: TurnFinishReason) -> AgentEvent {
         result: None,
         session_id: Some(CHAT.into()),
         errors: vec![],
+        turn_id: None,
     }
 }
 
@@ -1075,7 +1123,18 @@ fn chats_on_a_shared_server_take_no_place_in_the_window() {
         } else {
             format!("ses_{chat}")
         };
-        open_fake(&sessions, backend, chat, &root, &id, Arc::clone(&sink), own)
+        open_fake(
+            &sessions,
+            backend,
+            FakeChat {
+                label: "w",
+                chat_id: chat,
+                session_id: &id,
+            },
+            &root,
+            Arc::clone(&sink),
+            own,
+        )
     };
     // four chats on the shared server: none counts, so the limit of one stays free
     let mut on_server = Vec::new();
@@ -1146,9 +1205,12 @@ impl Window {
         open_fake(
             &self.sessions,
             super::backend::claude_shared(),
-            &id,
+            FakeChat {
+                label: "w",
+                chat_id: &id,
+                session_id: &id,
+            },
             &self.root,
-            &id,
             Arc::new(|_| {}),
             true,
         )
@@ -2331,9 +2393,12 @@ fn a_close_answers_the_written_messages_nobody_took_once() {
         let (a, fa) = open_fake(
             &w.sessions,
             super::backend::claude_shared(),
-            id,
+            FakeChat {
+                label: "w",
+                chat_id: id,
+                session_id: id,
+            },
             &w.root,
-            id,
             Arc::new(|_| {}),
             own_process,
         );

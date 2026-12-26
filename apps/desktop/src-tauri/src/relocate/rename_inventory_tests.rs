@@ -57,6 +57,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "Move to .agents: a skill folder between two dot folders; links resolve by file name and no note links into a skill",
     ),
+    (
+        "features/gateway/rust/matrix/matrix_transport.rs",
+        5,
+        "the host-local Matrix store swap and rollback under <data-dir>/gateway/matrix on login (never a vault note)",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",
@@ -84,6 +89,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "atomic write of a managed skill file (never linked)",
     ),
     ("git/lfs.rs", 2, "atomic write of an LFS object"),
+    (
+        "control/pairing.rs",
+        2,
+        "claim/restore of the host's own control/pairing.json in its app data dir (never a vault note)",
+    ),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -183,7 +193,11 @@ fn only_relocate_renames_a_vault_file() {
             let rel = f
                 .strip_prefix(manifest.join("src"))
                 .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| f.to_string_lossy().into_owned());
+                .unwrap_or_else(|_| {
+                    f.strip_prefix(manifest.join("../features"))
+                        .map(|r| format!("features/{}", r.to_string_lossy()))
+                        .unwrap_or_else(|_| f.to_string_lossy().into_owned())
+                });
             found.insert(rel, n);
         }
     }

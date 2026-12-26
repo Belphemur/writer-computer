@@ -25,6 +25,7 @@ You are a senior full-stack engineer on Writer, a Tauri v2 desktop Markdown edit
 - **Obsidian clean-room**: never copy or inspect Obsidian's own code, CSS or binaries; work from public docs only. Never patch community plugins to make them work; fix the host shim. Never write into a vault's `.obsidian/` folder.
 - **Agent tests** use the fake `claude` binary and the goldens (`WRITER_UPDATE_GOLDEN=1 cargo test golden` to regenerate deliberately). The real `claude` CLI may run only inside a temporary directory to record real stream shapes as sanitized fixtures; never in the user's vault, never reading `~/.claude`.
 - **Rust**: Tauri-free cores (`index/`, `bases/`, `cli/`, `relocate/`, `agent/` mappers) stay free of `tauri` types; IPC handlers in `commands/` are thin and use `commands::blocking` for IO. Register new commands in `lib.rs` and keep the allowlist tests green.
+- **Rust toolchain: 1.101.0** (stable, released 2026-12-24; edition stays 2021). Check `rustc --version` before starting; run `rustup update stable` if it is older. In new code (or code you already touch), prefer the now-stable std items over hand-rolled fallbacks: `String::into_chars`, `Vec::try_remove`, `<[T]>::split_once`/`rsplit_once`, the `<uN>::funnel_shl`/`funnel_shr` family, `CStr::display`, the `fmt` builder `*_with` entry methods, const `len()`/`is_empty()` on collections, and `std::sync::SyncView` when state is shared across threads but read/mutated by one at a time. `#[optimize(size)]`, `#[optimize(speed)]` and `#[optimize(none)]` exist as per-function hints in optimized builds (use only with a measured reason). Cargo 1.101 adds `trim-paths` (privacy/reproducibility), `build.profile`/`install.profile` and fetches git dependencies through the `git` CLI by default. Do **not** churn existing code just to adopt these, and do not edit `Cargo.toml` profiles without an explicit go in the task.
 - **React/TS**: typed IPC through the existing `src/lib/tauri.ts` wrappers; selectors over whole-store subscriptions; side effects owned in one place.
 - **Settings**: a new setting goes in `apps/desktop/shared/settings.schema.json` (or its feature's `settings.schema.json` fragment) with a description and default, plus its settings section and tests (Rust count tests in `config.rs` included).
 - **UI text**: terse labels, no explanatory prose; at most a one-line hint.
@@ -42,6 +43,7 @@ pnpm exec vp test
 If you touched Rust, from `apps/desktop/src-tauri`:
 
 ```sh
+rustc --version   # must read 1.101.0; run `rustup update stable` if older
 cargo test && cargo fmt --check && cargo clippy
 ```
 

@@ -80,6 +80,26 @@ pub struct Ctx {
     pub wanted: Wanted,
 }
 
+impl Ctx {
+    /// The shared context of a control-channel call (SPECs/server-mode-spec.md 2.2): the control
+    /// `Rpc`'s own [`Adapted<T>`] endpoint is the required `command`; there is no envelope routing
+    /// on control, so [`Routing::default`] is used. The control server then builds the call with
+    /// [`Call::from_ctx`] and [`Origin::Control`].
+    pub fn for_control(
+        host: Arc<dyn Host>,
+        vault: Option<Vault>,
+        command: &'static dyn Endpoint,
+    ) -> Ctx {
+        Ctx {
+            host,
+            vault,
+            command,
+            routing: Routing::default(),
+            wanted: Wanted::default(),
+        }
+    }
+}
+
 /// Everything a handler gets: the shared context, the typed arguments as their wire value (for
 /// the call digest) and where the call came from.
 pub struct Call {
@@ -89,7 +109,8 @@ pub struct Call {
     pub command: &'static dyn Endpoint,
     /// Who the request says it is for (the envelope's `routing`, never an argument).
     pub routing: Routing,
-    /// The typed arguments as the named wire map (the call digest reads this).
+    /// The raw wire arguments for `Socket`/`InApp`; `rmpv::Value::Nil` for `Origin::Control` (its
+    /// decoded `T::Args` stays local to the handler).
     pub args: rmpv::Value,
     /// Who made the call: a process on the socket, or a tool the app serves in-process.
     pub origin: Origin,
@@ -97,7 +118,16 @@ pub struct Call {
 }
 
 impl Call {
+    /// Build a call from its context, the raw wire arguments and where it came from. A control
+    /// call keeps its decoded `T::Args` local to the handler and stores [`rmpv::Value::Nil`] in
+    /// [`Call::args`] (control has no local call digest, and nothing that formats `Call.args` may
+    /// print a secret); socket and in-app calls keep the raw value unchanged.
     pub fn from_ctx(ctx: Ctx, args: rmpv::Value, origin: Origin) -> Self {
+        let args = if matches!(origin, Origin::Control { .. }) {
+            rmpv::Value::Nil
+        } else {
+            args
+        };
         Call {
             host: ctx.host,
             vault: ctx.vault,
@@ -119,6 +149,9 @@ pub enum Origin {
     /// A tool the app serves to a chat in-process (ADR 2026-12-15): the call never left the app,
     /// so its chat is the one whose channel carried it, with no key and no peer to prove.
     InApp(InAppCaller),
+    /// A paired desktop over the host's control channel: told by the authenticated session, with
+    /// its device id (never an argument).
+    Control { device_id: String },
 }
 
 impl From<super::peer::Peer> for Origin {
@@ -177,6 +210,10 @@ impl Call {
         let refused = |why| IpcError::new(ErrorCode::NotFound, super::no_running_agent(why));
         let peer = match &self.origin {
             Origin::Socket(peer) => peer,
+            // a control call is not a chat-bound process call: it carries no key and no peer
+            Origin::Control { .. } => {
+                return Err(refused("a control call names no chat process"));
+            }
             // the app's own tool for a chat: the chat whose channel carried the call, the agent's
             // route, still of its vault
             Origin::InApp(caller) => {

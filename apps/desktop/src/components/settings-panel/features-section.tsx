@@ -1,8 +1,9 @@
 import { useFeatureHealth } from "@/stores/feature-health-store";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
 import {
+  DESKTOP_MANIFESTS,
+  desktopManifests,
   enabledKey,
-  FEATURE_MANIFESTS,
   nestUnderParent,
   ownSwitch,
   parentSwitchOn,
@@ -77,14 +78,16 @@ function FeatureRow({ manifest, depth }: { manifest: FeatureManifest; depth: 0 |
 
 /** Settings > Features: one row per built-in feature, generated from the manifests. */
 export function FeaturesSection({
-  manifests = FEATURE_MANIFESTS,
+  manifests = DESKTOP_MANIFESTS,
 }: {
   manifests?: readonly FeatureManifest[];
 }) {
   const settings = useAllSettings();
-  // a nested feature is listed under its parent and only while the parent is on
+  // a host-only feature has no desktop row even if a manifest list names it; a nested feature is
+  // listed under its parent and only while the parent is on
+  const visible = desktopManifests(manifests);
   const rows = nestUnderParent(
-    manifests.filter((m) => parentSwitchOn(m, settings, manifests)),
+    visible.filter((m) => parentSwitchOn(m, settings, visible)),
     (m) => m.id,
     (m) => m.parent,
   );

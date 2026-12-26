@@ -17,7 +17,7 @@ import {
   type OwnedAgentBackend,
 } from "@/lib/features/agent-backends";
 import type { AgentBinaryInfo, AgentModel } from "./events";
-import { agentSettingDefault } from "./setting-default";
+import backendsSpec from "@shared/agent-backends.json";
 import { claudeTierSettingKey, AGENT_TIERS } from "./agent-roles";
 import { createTauriAgentClient, createTauriModelsClient, type AgentClient } from "./client";
 
@@ -63,8 +63,14 @@ export type AgentBackendDescriptor = {
   owner?: string;
 };
 
-/** The backend a chat without a choice uses: the schema default of `agent.default-backend`. */
-export const DEFAULT_BACKEND_ID = agentSettingDefault("agent.default-backend") as string;
+/** The built-in Claude backend's own id, independent of which backend is the default. */
+export const CLAUDE_BACKEND_ID = "claude";
+
+/** The backend a chat without a choice uses (shared with the Rust fold via `agent-backends.json`). */
+export const DEFAULT_BACKEND_ID: string = backendsSpec.defaultBackendId;
+
+/** The backend ids whose chat id doubles as the CLI session id (shared with the Rust fold). */
+export const SESSION_BACKEND_IDS: ReadonlySet<string> = new Set(backendsSpec.sessionBackendIds);
 
 /** Claude's model as the shared list row: the effort levels it names, else all of them when it
  *  says it takes effort, else none (an absent `supportsEffort` is no). */
@@ -98,7 +104,7 @@ async function knownClaudeModels(): Promise<BackendModel[]> {
 }
 
 const CLAUDE: AgentBackendDescriptor = {
-  id: DEFAULT_BACKEND_ID,
+  id: CLAUDE_BACKEND_ID,
   label: "Claude",
   product: "Claude Code",
   glyph: "claude",
@@ -119,7 +125,7 @@ const CLAUDE: AgentBackendDescriptor = {
   blankModel: "backend-default",
   models: listClaudeModels,
   known: knownClaudeModels,
-  chatIdIsSession: true,
+  chatIdIsSession: SESSION_BACKEND_IDS.has(CLAUDE_BACKEND_ID),
   effortRestarts: true,
 };
 
@@ -136,7 +142,7 @@ const CODEX: AgentBackendDescriptor = {
   keys: { ...CLAUDE.keys, tiers: {} },
   modelsSource: "none",
   blankModel: "first-listed",
-  chatIdIsSession: false,
+  chatIdIsSession: SESSION_BACKEND_IDS.has("codex"),
   effortRestarts: false,
 };
 
@@ -154,7 +160,7 @@ const fromContribution = (c: OwnedAgentBackend): AgentBackendDescriptor => ({
   shellNote: c.shellNote,
   modelsSource: "live",
   blankModel: "first-listed",
-  chatIdIsSession: false,
+  chatIdIsSession: SESSION_BACKEND_IDS.has(c.backendId),
   effortRestarts: false,
   detect: c.detect,
   models: c.models,

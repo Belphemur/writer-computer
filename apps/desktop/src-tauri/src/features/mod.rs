@@ -10,18 +10,27 @@
 //! `src-tauri/capabilities/features/<id>.json` (picked up by tauri-build's default glob, no code)
 //! grants `<id>:default` to the windows `main` and `w-*`, and nothing else.
 //!
-//! Adding a feature touches this file in two adjacent places: the `#[path]` `mod` line and the
-//! entry in [`registry`] (`impl<R: Runtime> Feature<R> for WordCount`, see [`Feature`]):
+//! Adding a feature touches this file in up to three adjacent places: the `#[path]` `mod` line, the
+//! entry in [`registry`] (`impl Feature for WordCount`, see [`Feature`]), and — when the feature
+//! registers Tauri commands — the entry in [`tauri_registry`] (the contract test fails when either
+//! list misses a command feature):
 //!
 //! ```ignore
 //! #[path = "../../../features/word-count/rust/mod.rs"]
 //! mod word_count;
-//! // in registry():  &word_count::WordCount,
+//! // in REGISTRY:  &word_count::WordCount,
+//! // in tauri_registry::<R>():  &word_count::WordCount,   (when it has commands)
 //! ```
 //!
 //! Nothing else in Rust: not `lib.rs`, not `commands/mod.rs`, not `build.rs`. The contract test
 //! fails when the folder, the manifest, the handlers, the capability file or the settings
 //! fragment disagree.
+//!
+//! The trait is split for the headless host (SPECs/server-mode-spec.md 2.2, ADR 2026-12-22 "run
+//! Writer headless as a self-hosted server..."): [`Feature`] is object-safe and Tauri-free, and
+//! its hooks receive a [`host::Host`] (the desktop `TauriHost` or a headless host). Tauri-only
+//! registration (a feature's `invoke_handler`) lives on [`TauriFeature<R>`], and
+//! [`registry()`] / [`tauri_registry::<R>()`] serve the two halves.
 //!
 //! Rules every feature follows:
 //! - Events are named `<id>:<name>`: Tauri accepts only alphanumerics, `-`, `/`, `:` and `_`
@@ -41,17 +50,18 @@
 //!   "Failure containment and recovery"): the release profile unwinds, and every boundary goes
 //!   through [`guard`]: `start`, `stop`, the hooks, every command (the one wrapper is
 //!   [`contain`], applied where the plugin is built, so a feature declares a plain
-//!   [`Feature::invoke_handler`]) and every thread a feature starts (the scope's `spawn`). A panic is logged once (feature id and boundary,
-//!   never the payload: the panic hook logs that, redacted), the feature is `failed` for the
-//!   session, its commands answer `FeatureUnavailable`, its hooks are skipped, its scope is
-//!   released and the webview gets `features:failed`. What cannot unwind (an Objective-C exception, a segfault) is recovered on
-//!   the next launch from the crash markers in [`recovery`]; native code that stays live is
+//!   [`TauriFeature::invoke_handler`]) and every thread a feature starts (the scope's `spawn`).
+//!   A panic is logged once (feature id and boundary, never the payload: the panic hook logs
+//!   that, redacted), the feature is `failed` for the session, its commands answer
+//!   `FeatureUnavailable`, its hooks are skipped, its scope is released and the webview gets
+//!   `features:failed`. What cannot unwind (an Objective-C exception, a segfault) is recovered
+//!   on the next launch from the crash markers in [`recovery`]; native code that stays live is
 //!   declared through [`native`]. Features contain nothing themselves: no `catch_unwind` in
 //!   feature code.
 //! - Hooks ([`Feature::start`], `on_workspace_open`, `on_workspace_close`, `stop`, `on_exit`) are
 //!   called by this module's runner only for started features (enabled, and `start` succeeded);
-//!   a feature started after launch gets `on_workspace_open` for every open window, a stopped one
-//!   gets nothing; a failing hook is logged, never propagated. Teardown hooks run in reverse
+//!   a feature started after launch gets `on_workspace_open` for every open window, a stopped
+//!   one gets nothing; a failing hook is logged, never propagated. Teardown hooks run in reverse
 //!   order.
 //! - Pure contributions ([`Feature::cli_commands`], [`Feature::ipc_commands`],
 //!   [`Feature::skills`], [`Feature::index_ddl`], [`Feature::file_kinds`])
@@ -62,40 +72,78 @@
 //!   settings (a start after launch holds no lock).
 
 use crate::cli::registry::CommandSpec;
-use crate::config::Settings;
+use crate::config::{ConfigValue, Settings};
 use crate::error::AppError;
 use crate::index::kinds::FileKind;
 use crate::ipc::IpcCommand;
 use crate::managed_skills::BundledSkill;
-use crate::state::AppState;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::ipc::Invoke;
-use tauri::{AppHandle, Emitter, Manager, Runtime, Wry};
+use tauri::{AppHandle, Manager, Runtime};
 
 pub mod guidance;
-mod lifecycle;
+pub mod host;
+pub(crate) mod lifecycle;
 #[cfg(test)]
 mod nesting;
 pub mod points;
 pub mod recovery;
+pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
-#[cfg(test)]
-pub use lifecycle::exit;
+pub use host::{Host, HostKind, TauriHost};
 #[allow(unused_imports)]
-// the surface of the lifecycle for features and core; each is used somewhere
-pub use lifecycle::{
-    busy, exit_until, is_started, scope_of, settings_written, start_feature, started_ids, state_of,
-    stop_feature, workspace_close, workspace_close_bounded, workspace_open, Busy, Running,
-    STARTED_EVENT, STOPPED_EVENT,
-};
+pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
+#[allow(unused_imports)]
+pub use runtime::{Boot, Containment, Features, Running};
 use scope::FeatureScope;
+
+/// Runs `body` with the host's Tauri `AppHandle<R>` (Wry in builds, MockRuntime in tests).
+/// The temporary bridge for feature glue whose Tauri runtime is not yet extracted to the named
+/// host ports; it fails closed: a `start` without a Tauri host returns an error the lifecycle
+/// contains, and a hook logs one warning and does nothing.
+macro_rules! tauri_app_body {
+    ($host:expr, $app:ident => $body:expr) => {{
+        if let Some($app) = crate::features::host::tauri_app::<tauri::Wry>($host) {
+            Some($body)
+        } else {
+            #[cfg(test)]
+            {
+                crate::features::host::tauri_app::<tauri::test::MockRuntime>($host)
+                    .map(|$app| $body)
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        }
+    }};
+}
+pub(crate) use tauri_app_body;
+
+macro_rules! with_tauri_app {
+    (start, $host:expr, $id:expr, $app:ident => $body:expr) => {
+        match crate::features::tauri_app_body!($host, $app => $body) {
+            Some(result) => result,
+            None => Err(format!("feature {} needs a Tauri host", $id)),
+        }
+    };
+    ($hook:literal, $host:expr, $id:expr, $app:ident => $body:expr) => {
+        match crate::features::tauri_app_body!($host, $app => $body) {
+            Some(()) => {}
+            None => log::warn!(
+                "feature {}: {} skipped, a Tauri host is required",
+                $id,
+                $hook
+            ),
+        }
+    };
+}
+pub(crate) use with_tauri_app;
 
 /// Makes a stop look for leftovers after `delay`, with the release builds' enforcement (kill and
 /// strike): tests of a stop that must leave nothing alive.
@@ -104,13 +152,17 @@ pub(crate) fn enforce_settle_for_test<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     delay: std::time::Duration,
 ) {
-    lifecycle::set_settle(
-        app,
-        lifecycle::Settle {
-            delay,
-            enforce: true,
-        },
-    );
+    if let Some(host) = TauriHost::from_app(app) {
+        if let Some(features) = host.features() {
+            lifecycle::set_settle(
+                &features,
+                Settle {
+                    delay,
+                    enforce: true,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,7 +170,7 @@ mod containment_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
-mod core_names_no_feature_tests;
+pub(crate) mod core_names_no_feature_tests;
 #[cfg(test)]
 mod escape_hatch_tests;
 #[cfg(test)]
@@ -142,6 +194,8 @@ pub(crate) mod code_files;
 mod dataview;
 #[path = "../../../features/excalidraw/rust/mod.rs"]
 mod excalidraw;
+#[path = "../../../features/gateway/rust/mod.rs"]
+pub(crate) mod gateway;
 #[path = "../../../features/git/rust/mod.rs"]
 pub(crate) mod git;
 #[path = "../../../features/graph/rust/mod.rs"]
@@ -160,6 +214,8 @@ pub(crate) mod opencode;
 pub(crate) mod pdf;
 #[path = "../../../features/python/rust/mod.rs"]
 mod python;
+#[path = "../../../features/server/rust/mod.rs"]
+mod server;
 #[path = "../../../features/skills/rust/mod.rs"]
 mod skills;
 #[path = "../../../features/spellcheck/rust/mod.rs"]
@@ -200,6 +256,34 @@ pub struct Manifest {
     /// contract test and `build.rs` hold both.
     #[serde(default)]
     pub parent: Option<String>,
+    /// The feature runs on the headless host (`writer serve`) as well as the desktop
+    /// (SPECs/server-mode-spec.md 2.2).
+    #[serde(default)]
+    pub host: bool,
+    /// Host-only (implies `host`): the desktop must not load it, list it or merge its settings
+    /// fragment even when its switch is on.
+    #[serde(default)]
+    pub host_only: bool,
+    /// The feature's children are agent CLIs or sandboxes and therefore run with the host spawn
+    /// identity (`writer-agent`); host-owned features such as `git` set it to `false`.
+    /// A `host: true` manifest must state it explicitly (safe by default when omitted).
+    #[serde(default)]
+    pub spawns_agent_children: Option<bool>,
+}
+
+/// `hostOnly` implies `host` (SPECs/server-mode-spec.md 2.2); a manifest that breaks the rule is
+/// refused by the registry test (and skipped by the plan at runtime).
+pub fn check_host_flags(manifest: &Manifest) -> Result<(), String> {
+    if manifest.host_only && !manifest.host {
+        return Err(format!("{}: hostOnly requires host: true", manifest.id));
+    }
+    if manifest.host && manifest.spawns_agent_children.is_none() {
+        return Err(format!(
+            "{}: a host feature must state spawnsAgentChildren (true or false)",
+            manifest.id
+        ));
+    }
+    Ok(())
 }
 
 /// A point the feature owns: `id` is `<feature id>.<point>`, `kind` is `hook` (the only kind built).
@@ -299,20 +383,13 @@ impl Manifest {
     }
 }
 
-/// The window a workspace hook runs for.
-#[allow(dead_code)] // read by the first feature with a workspace hook (the agent pilot)
-pub struct WindowCtx<'a> {
-    pub label: &'a str,
-    pub root: Option<&'a Path>,
-}
-
 /// A feature's commands, as the closure Tauri's `invoke_handler` takes.
 pub type InvokeHandler<R> = Box<dyn Fn(Invoke<R>) -> bool + Send + Sync + 'static>;
 
-/// One first-party feature. Generic over the runtime so the same registry runs under Tauri's mock
-/// runtime in tests; implement it for every runtime (`impl<R: Runtime> Feature<R> for X`). Every
-/// method but `manifest_source` has a no-op default, so a feature states only what it needs.
-pub trait Feature<R: Runtime>: Send + Sync {
+/// One first-party feature, object-safe and Tauri-free so both the desktop and a headless host
+/// run the same registry. Every method but `manifest_source` has a default, so a feature states
+/// only what it needs.
+pub trait Feature: Send + Sync {
     /// `include_str!` of the feature's `feature.json` (the id, the kill-switch default, the
     /// commands and events).
     fn manifest_source(&self) -> &'static str;
@@ -321,33 +398,26 @@ pub trait Feature<R: Runtime>: Send + Sync {
         None
     }
 
-    /// The feature's commands as one invoke handler (`None` without commands). The runner builds
-    /// the Tauri plugin named after the id around it and wraps it in [`contain`]: the feature
-    /// never builds a plugin or guards a command itself.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        None
-    }
-
     /// The feature switches on: at launch, in Settings > Features, or "Turn back on". Build the
     /// state (`scope.manage`) and start whatever runs (`scope.spawn`, `process`, `timer`,
     /// `observe`, `listen`): the scope releases it all when the feature stops, so the feature
     /// keeps nothing in a static. An `Err` is logged and the feature is off for the session (no
     /// hook runs). At launch it runs while the settings read lock is held: never write settings.
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         Ok(())
     }
     /// The feature switches off or fails over, before its scope is dropped: flush what must not
     /// be lost (a pending save). Not called for a feature that failed, nor at app exit (`on_exit`).
-    fn stop(&self, _app: &AppHandle<R>) {}
+    fn stop(&self, _host: &dyn Host) {}
     /// A window now has a workspace root (open, switch or restore), and for every such window
     /// when the feature is started after launch.
     #[allow(dead_code)] // no feature uses it yet
-    fn on_workspace_open(&self, _app: &AppHandle<R>, _window: &WindowCtx<'_>) {}
+    fn on_workspace_open(&self, _host: &dyn Host, _label: &str, _root: &Path) {}
     /// A window was destroyed or left its workspace (and, at a stop, every window): stop what it
     /// started for `label`.
-    fn on_workspace_close(&self, _app: &AppHandle<R>, _label: &str) {}
+    fn on_workspace_close(&self, _host: &dyn Host, _label: &str) {}
     /// `RunEvent::Exit`.
-    fn on_exit(&self, _app: &AppHandle<R>) {}
+    fn on_exit(&self, _host: &dyn Host) {}
 
     /// The feature is not running: it did not start at launch (switched off, safe mode, a
     /// failed setup) or it stopped (switched off, failed). Put back the core flag it feeds
@@ -358,6 +428,82 @@ pub trait Feature<R: Runtime>: Send + Sync {
     /// feature runs: feed the core state that depends on settings other than the switch. Runs
     /// under the settings lock: read `settings`, never write it.
     fn apply_settings(&self, _settings: &Settings) {}
+
+    /// The feature's control surface (`gateway.*`): reached through the registry so the control
+    /// command table names no feature internals. `None` for every feature but the gateway.
+    fn control_call(
+        &self,
+        _host: &dyn Host,
+        _command: &str,
+        _args: &crate::control::protocol::ControlArgs,
+    ) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
+        None
+    }
+
+    /// Does this feature handle `command` on the control seam? Used to refuse a failed feature's
+    /// commands with `FeatureOff` without running its handler.
+    fn handles_control_command(&self, _command: &str) -> bool {
+        false
+    }
+
+    /// Does this feature still answer `command` when it failed this session (a read-only status
+    /// probe)? False for every mutating command.
+    fn control_call_when_failed(&self, _command: &str) -> bool {
+        false
+    }
+
+    /// The host's chat session store for control follow/ownership/actions, when this feature
+    /// owns one (the gateway's host agent). `None` for every other feature; the default keeps
+    /// the control channel free of feature names.
+    fn control_chat_sessions(
+        &self,
+        _host: &dyn Host,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
+
+    /// Close a host-owned chat's agent session and drop its feature-side state (the gateway's
+    /// host agent: clears its opens/sinks/writer slots and closes the session). The neutral seam
+    /// the handoff uses instead of naming the feature's session store.
+    fn close_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
+
+    /// Flush a host-owned chat's pending note write before the control channel reads the note
+    /// (the gateway's host agent flushes its `ChatNoteWriter` slot past the debounce). The
+    /// neutral seam beside [`close_host_chat`], walked the same way.
+    fn flush_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
+
+    /// A host-owned chat note changed through the control channel (archive/delete from a paired
+    /// desktop), where the write is marked as Writer's own and the watcher observer ignores it.
+    /// The feature that owns the chat reacts (the gateway reconciles its chat bindings).
+    fn host_chat_changed(&self, _host: &dyn Host, _chat_id: &str) {}
+
+    /// Secret names an agent chat of this feature asked for and the host has not answered yet
+    /// (names only, never values): the gateway's pending `SecretRequest`s for the control channel.
+    fn pending_secret_names(&self, _host: &dyn Host) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Every pending host-agent secret request for `name` as `(chat_id, request_id, project)`
+    /// in deterministic order (the agent consumer's grant scope; names only, never values).
+    fn pending_secret_targets(
+        &self,
+        _host: &dyn Host,
+        _name: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        Vec::new()
+    }
+
+    /// Store a host-agent secret value and answer the pending request of that name through the
+    /// agent core's normal secret path. False when no live chat of this feature asked for it.
+    fn answer_secret(&self, _host: &dyn Host, _name: &str) -> bool {
+        false
+    }
+
+    /// The agent session store a non-agent feature owns (the gateway's chats), for the host
+    /// chat lookup (issue #121 M4). `None` for features with no agent chats.
+    fn chat_sessions(&self, _host: &dyn Host) -> Option<Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
 
     /// `writer` CLI commands, appended to `cli::registry::COMMANDS`.
     fn cli_commands(&self) -> &'static [CommandSpec] {
@@ -404,44 +550,123 @@ pub trait Feature<R: Runtime>: Send + Sync {
     ) -> Option<guidance::Guidance> {
         None
     }
+    /// The version rule of one agent backend this feature owns, for a found version. Asked by
+    /// the headless host's `host.info` even when the feature itself is not started on that host
+    /// (and its `agent.backends` point therefore has no answer): `None` when this feature does
+    /// not own `backend`'s version rule.
+    fn agent_version_policy(
+        &self,
+        _backend: &str,
+        _version: Option<&str>,
+    ) -> Option<crate::agent::backend::VersionPolicy> {
+        None
+    }
 
     fn manifest(&self) -> Result<Manifest, serde_json::Error> {
         serde_json::from_str(self.manifest_source())
     }
 }
 
+/// The Tauri-only half of a feature: registration that needs a runtime (`invoke_handler`). A
+/// feature with commands implements this for every runtime; the desktop glue registers their
+/// plugins, and a headless host registers none. `manifest_source` and the pure data come from
+/// [`Feature`].
+pub trait TauriFeature<R: Runtime>: Feature {
+    /// The feature's commands as one invoke handler (`None` without commands). The runner builds
+    /// the Tauri plugin named after the id around it and wraps it in [`contain`]: the feature
+    /// never builds a plugin or guards a command itself.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        None
+    }
+}
+
+/// The registered features, in startup order (teardown runs reversed).
+static REGISTRY: &[&'static dyn Feature] = &[
+    &agent::Agent,
+    &bases::Bases,
+    &charts::Charts,
+    &code_files::CodeFiles,
+    &dataview::Dataview,
+    &excalidraw::Excalidraw,
+    &git::Git,
+    &graph::Graph,
+    &heading_colors::HeadingColors,
+    &icons::Icons,
+    &lint::Lint,
+    &obsidian_host::ObsidianHost,
+    &opencode::Opencode,
+    &pdf::Pdf,
+    &python::Python,
+    &server::Server,
+    &skills::Skills,
+    &spellcheck::Spellcheck,
+    &tasks::Tasks,
+    &gateway::Gateway,
+];
+
 /// Every registered first-party feature, in startup order (teardown runs reversed). A
 /// TypeScript-only feature is not listed: its manifest alone is enough.
-pub fn registry<R: Runtime>() -> Vec<&'static dyn Feature<R>> {
-    vec![
+pub fn registry() -> &'static [&'static dyn Feature] {
+    REGISTRY
+}
+
+/// The features of `features` that `host_kind` runs (`HostKind::runs_feature`), in order: the
+/// one host-kind filter for readers that walk a feature list (settings fragments, `apply_settings`,
+/// guidance).
+pub fn runnable(
+    features: &[&'static dyn Feature],
+    host_kind: HostKind,
+) -> Vec<&'static dyn Feature> {
+    let all = manifests_of(features);
+    features
+        .iter()
+        .copied()
+        .filter(|f| f.manifest().is_ok_and(|m| host_kind.runs_feature(&m, &all)))
+        .collect()
+}
+
+/// The features that register Tauri command plugins, in startup order. A headless host ignores
+/// this list (it registers no Tauri command handlers).
+#[allow(unused_mut)]
+pub fn tauri_registry<R: Runtime>() -> Vec<&'static dyn TauriFeature<R>> {
+    let mut list: Vec<&'static dyn TauriFeature<R>> = vec![
         &agent::Agent,
         &bases::Bases,
         &charts::Charts,
-        &code_files::CodeFiles,
         &dataview::Dataview,
         &excalidraw::Excalidraw,
         &git::Git,
         &graph::Graph,
-        &heading_colors::HeadingColors,
         &icons::Icons,
         &lint::Lint,
-        &obsidian_host::ObsidianHost,
         &opencode::Opencode,
-        &pdf::Pdf,
-        &python::Python,
+        &server::Server,
         &skills::Skills,
         &spellcheck::Spellcheck,
         &tasks::Tasks,
-    ]
+    ];
+    #[cfg(test)]
+    list.push(&fixture::FixtureHello);
+    list
+}
+
+/// The switch rule: `features.<id>.enabled` when it is a boolean, else the manifest default.
+/// One rule for the settings layer (`is_enabled`), the live host (`own_switch`) and the CLI.
+fn switch_bool(value: Option<bool>, manifest: &Manifest) -> bool {
+    value.unwrap_or(manifest.enabled_by_default)
+}
+
+fn switch_value(value: Option<&ConfigValue>, manifest: &Manifest) -> bool {
+    switch_bool(value.and_then(|v| v.as_bool()), manifest)
 }
 
 /// Is the feature switched on? `features.<id>.enabled` at the global scope (a vault's config can
 /// not switch a feature of the app), the manifest default when the setting is absent.
 pub fn is_enabled(settings: &Settings, manifest: &Manifest) -> bool {
-    settings
-        .get_global_or_default(&manifest.enabled_key())
-        .and_then(|v| v.as_bool())
-        .unwrap_or(manifest.enabled_by_default)
+    switch_value(
+        settings.get_global_or_default(&manifest.enabled_key()),
+        manifest,
+    )
 }
 
 /// Why a feature is switched off ([`off_reason`]).
@@ -454,7 +679,7 @@ pub enum Off {
 }
 
 /// The manifests of `features` (the unreadable are skipped).
-fn manifests_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<Manifest> {
+fn manifests_of(features: &[&'static dyn Feature]) -> Vec<Manifest> {
     features.iter().filter_map(|f| f.manifest().ok()).collect()
 }
 
@@ -484,15 +709,29 @@ pub fn switched_on(manifest: &Manifest, all: &[Manifest], own: impl Fn(&Manifest
 /// The features `install` sets up: enabled ones (and whose parent is) with a readable manifest.
 /// A setting for an id that is not in `features` is never looked at, so a stale
 /// `features.gone.enabled` is ignored.
-pub fn plan<R: Runtime>(
-    features: Vec<&'static dyn Feature<R>>,
+pub fn plan(
+    features: &[&'static dyn Feature],
     settings: &Settings,
-) -> Vec<&'static dyn Feature<R>> {
-    let all = manifests_of(&features);
+    host: HostKind,
+) -> Vec<&'static dyn Feature> {
+    let all = manifests_of(features);
     features
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|f| match f.manifest() {
-            Ok(m) => switched_on(&m, &all, |m| is_enabled(settings, m)),
+            Ok(m) => {
+                if let Err(e) = check_host_flags(&m) {
+                    log::error!("feature manifest host flags are invalid, feature skipped: {e}");
+                    false
+                } else if !host.runs_feature(&m, &all) {
+                    if switched_on(&m, &all, |m| is_enabled(settings, m)) {
+                        host.log_skipped(&m, &all);
+                    }
+                    false
+                } else {
+                    switched_on(&m, &all, |m| is_enabled(settings, m))
+                }
+            }
             Err(e) => {
                 log::error!("feature manifest is unreadable, feature skipped: {e}");
                 false
@@ -589,31 +828,13 @@ impl Boundary {
     }
 }
 
-/// What startup read from the last run and decided; handed to [`install`].
-pub struct Boot {
-    files: Option<recovery::Files>,
-    safe_mode: bool,
-    crashed: Vec<recovery::Disable>,
-}
-
-impl Boot {
-    /// No markers, no safe mode (tests, and the mock-runtime apps).
-    pub fn none() -> Self {
-        Self {
-            files: None,
-            safe_mode: false,
-            crashed: Vec::new(),
-        }
-    }
-}
-
 /// Reads what the last run left (markers, startup counter), turns off the setting of a feature
 /// the last run died in (through the one settings write path), counts this launch as not ready
 /// until [`mark_ready`], and clears the stale markers. Call before [`install`].
 pub fn boot(app_data_dir: &Path, settings: &mut Settings) -> Boot {
     let files = recovery::Files::new(app_data_dir);
     let found = files.read_all();
-    let plan = recovery::recover(&found, std::process::id(), &|key| {
+    let plan = recovery::recover(&found, recovery::run_id(), &|key| {
         settings
             .get_global_or_default(key)
             .and_then(|v| v.as_bool())
@@ -638,226 +859,73 @@ pub fn boot(app_data_dir: &Path, settings: &mut Settings) -> Boot {
     }
     files.clear_found();
     files.write_failed_startups(found.failed_startups.saturating_add(1));
-    Boot {
-        files: Some(files),
-        safe_mode: plan.safe_mode,
-        crashed: plan.disable,
-    }
+    Boot::from_parts(Some(files), plan.safe_mode, plan.disable)
 }
 
-/// Per-app containment state (managed): failed features, the marker stacks and the recovery report.
-pub struct Containment {
-    files: Option<recovery::Files>,
-    pid: u32,
-    safe_mode: bool,
-    crashed: Vec<recovery::Disable>,
-    failures: Mutex<BTreeMap<String, Failure>>,
-    /// Leaks per feature after a stop (`lifecycle::STRIKE_LIMIT` fail it for the session).
-    strikes: Mutex<BTreeMap<String, u32>>,
-    /// Close hooks per feature that have started and not finished (an overrun one included): the
-    /// exit does not start the feature's own exit hook while one is still going.
-    closing: Mutex<BTreeMap<String, u32>>,
-    /// Open `inside` markers, innermost last; the file holds the innermost.
-    inside: Mutex<Vec<(u64, recovery::Marker)>>,
-    active: Mutex<Vec<recovery::Active>>,
-    next_token: std::sync::atomic::AtomicU64,
-    ready: std::sync::atomic::AtomicBool,
-}
-
-impl Containment {
-    fn new(boot: Boot) -> Self {
-        Self {
-            files: boot.files,
-            pid: std::process::id(),
-            safe_mode: boot.safe_mode,
-            crashed: boot.crashed,
-            failures: Mutex::new(BTreeMap::new()),
-            strikes: Mutex::new(BTreeMap::new()),
-            closing: Mutex::new(BTreeMap::new()),
-            inside: Mutex::new(Vec::new()),
-            active: Mutex::new(Vec::new()),
-            next_token: std::sync::atomic::AtomicU64::new(0),
-            ready: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    pub fn is_failed(&self, id: &str) -> bool {
-        self.failures.lock().contains_key(id)
-    }
-
-    pub fn is_safe_mode(&self) -> bool {
-        self.safe_mode
-    }
-
-    /// The leak strikes counted against the feature (tests of a stop that must leave nothing).
-    #[cfg(test)]
-    pub(crate) fn strikes_of(&self, id: &str) -> u32 {
-        self.strikes.lock().get(id).copied().unwrap_or(0)
-    }
-
-    /// Counts a leak against the feature; returns its strikes so far.
-    fn strike(&self, id: &str) -> u32 {
-        let mut strikes = self.strikes.lock();
-        let n = strikes.entry(id.to_string()).or_insert(0);
-        *n += 1;
-        *n
-    }
-
-    /// The user turned the feature back on: its failure and its strikes are forgotten.
-    fn forget(&self, id: &str) {
-        self.failures.lock().remove(id);
-        self.strikes.lock().remove(id);
-    }
-
-    /// A close or exit hook of the feature overran a limit it was really given: it counts a
-    /// strike, and three fail the feature (as three leaks do).
-    fn overran<R: Runtime>(&self, app: &AppHandle<R>, id: &str) {
-        if self.strike(id) >= lifecycle::STRIKE_LIMIT {
-            fail(app, id, "close hook", true);
-        }
-    }
-
-    /// A close hook of the feature started (counted until [`Self::close_hook_ended`]).
-    fn close_hook_started(&self, id: &str) {
-        *self.closing.lock().entry(id.to_string()).or_insert(0) += 1;
-    }
-
-    fn close_hook_ended(&self, id: &str) {
-        let mut closing = self.closing.lock();
-        if let Some(n) = closing.get_mut(id) {
-            *n -= 1;
-            if *n == 0 {
-                closing.remove(id);
-            }
-        }
-    }
-
-    /// Is a close hook of the feature still going?
-    pub(crate) fn is_closing(&self, id: &str) -> bool {
-        self.closing.lock().contains_key(id)
-    }
-
-    fn record(&self, id: &str, boundary: &str) {
-        self.failures.lock().insert(
-            id.to_string(),
-            Failure {
-                id: id.to_string(),
-                boundary: boundary.to_string(),
-                at: recovery::now_ms(),
-            },
-        );
-    }
-
-    fn enter(&self, id: &str, boundary: &Boundary) -> u64 {
-        let token = self
-            .next_token
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let marker = recovery::Marker {
-            id: id.to_string(),
-            boundary: boundary.name(),
-            pid: self.pid,
-            at: recovery::now_ms(),
-            setting: boundary.setting(),
-        };
-        let mut stack = self.inside.lock();
-        if let Some(files) = &self.files {
-            files.write_inside(&marker);
-        }
-        stack.push((token, marker));
-        token
-    }
-
-    fn leave(&self, token: u64) {
-        let mut stack = self.inside.lock();
-        stack.retain(|(t, _)| *t != token);
-        if let Some(files) = &self.files {
-            match stack.last() {
-                Some((_, outer)) => files.write_inside(outer),
-                None => files.clear_inside(),
-            }
-        }
-    }
-
-    fn set_active(&self, id: &str, setting: &str) {
-        let mut list = self.active.lock();
-        list.retain(|a| !(a.id == id && a.setting.as_deref() == Some(setting)));
-        list.push(recovery::Active {
-            id: id.to_string(),
-            pid: self.pid,
-            at: recovery::now_ms(),
-            setting: Some(setting.to_string()),
-        });
-        if let Some(files) = &self.files {
-            files.write_active(&list);
-        }
-    }
-
-    /// A clean exit: nothing is live any more.
-    fn clean_exit(&self) {
-        self.active.lock().clear();
-        if let Some(files) = &self.files {
-            files.write_active(&[]);
-            files.clear_inside();
-        }
-    }
-
-    pub fn status(&self) -> Status {
-        Status {
-            safe_mode: self.safe_mode,
-            crash_disabled: self.crashed.clone(),
-            failures: self.failures.lock().values().cloned().collect(),
-            started: Vec::new(),
-            busy: Vec::new(),
-        }
-    }
-}
-
-fn containment<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::State<'_, Containment>> {
-    app.try_state::<Containment>()
+/// The Tauri-free runtime of an app whose features are installed (tests read its containment and
+/// points directly).
+#[cfg(test)]
+pub(crate) fn containment<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<Features>> {
+    app.try_state::<Arc<Features>>().map(|f| f.inner().clone())
 }
 
 /// The failures and recovery report, the started and the busy features, for the webview.
 pub fn status<R: Runtime>(app: &AppHandle<R>) -> Status {
-    let mut status = containment(app).map_or_else(
-        || Status {
+    let Some(host) = TauriHost::from_app(app) else {
+        return Status {
             safe_mode: false,
             crash_disabled: Vec::new(),
             failures: Vec::new(),
             started: Vec::new(),
             busy: Vec::new(),
-        },
-        |c| c.status(),
-    );
-    status.started = started_ids(app);
-    status.busy = busy(app);
+        };
+    };
+    let Some(features) = host.features() else {
+        return Status {
+            safe_mode: false,
+            crash_disabled: Vec::new(),
+            failures: Vec::new(),
+            started: Vec::new(),
+            busy: Vec::new(),
+        };
+    };
+    status_of(&features)
+}
+
+fn status_of(features: &Features) -> Status {
+    let mut status = features.containment.status();
+    status.started = lifecycle::started_ids(features);
+    status.busy = lifecycle::busy(features);
     status
 }
 
-/// The first window finished loading: this launch got far enough, the startup counter resets.
-/// Idempotent (it runs for every page load).
-pub fn mark_ready<R: Runtime>(app: &AppHandle<R>) {
-    let Some(c) = containment(app) else { return };
-    if c.ready.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
+/// The first finished start on any host: this launch got far enough, the startup counter resets.
+/// Idempotent (it runs for every desktop page load and once the headless host's vault is open).
+pub fn mark_ready_host(host: &dyn Host) {
+    if let Some(features) = host.features() {
+        features.containment.mark_ready();
     }
-    if let Some(files) = &c.files {
-        files.write_failed_startups(0);
+}
+
+/// The first window finished loading: this launch got far enough, the startup counter resets.
+/// Idempotent (it runs for every page load). The desktop host delegates to [`mark_ready_host`].
+pub fn mark_ready<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(host) = TauriHost::from_app(app) {
+        mark_ready_host(&host);
     }
 }
 
 /// "Restart normally" out of safe mode: the counter resets, the caller restarts the app.
 pub fn forget_failed_startups<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(files) = containment(app).and_then(|c| c.files.clone()) {
-        files.write_failed_startups(0);
+    if let Some(features) = app.try_state::<Arc<Features>>() {
+        features.containment.forget_failed_startups();
     }
 }
 
 /// Marks the feature failed for the session, logs it once (id and boundary only; the panic hook
 /// already logged the redacted payload) and tells the webview.
-fn fail<R: Runtime>(app: &AppHandle<R>, id: &str, boundary: &str, log: bool) {
-    if let Some(c) = containment(app) {
-        c.record(id, boundary);
-    }
+pub(crate) fn fail_with(features: &Features, host: &dyn Host, id: &str, boundary: &str, log: bool) {
+    features.containment.record(id, boundary);
     if log {
         log::error!("feature {id} failed in {boundary} and is turned off for this session");
     }
@@ -865,39 +933,57 @@ fn fail<R: Runtime>(app: &AppHandle<R>, id: &str, boundary: &str, log: bool) {
         id: id.to_string(),
         boundary: boundary.to_string(),
     };
-    if let Err(e) = app.emit(FAILED_EVENT, payload) {
-        log::warn!("feature {id}: could not announce its failure: {e}");
-    }
+    host.emit(
+        FAILED_EVENT,
+        serde_json::to_value(payload).unwrap_or_default(),
+    );
     // a failed feature keeps no processes, threads or state
-    lifecycle::stop_after_failure(app, id);
+    lifecycle::stop_after_failure(features, host, id);
 }
 
 /// The one guard every feature boundary runs through: `f` under `catch_unwind`. A panic marks the
 /// feature `failed`, is logged and announced, and comes back as an `Err`; the marker of a
 /// boundary that may crash natively is written before `f` and removed after it.
+pub(crate) fn guard_with<T>(
+    features: &Features,
+    host: &dyn Host,
+    id: &str,
+    boundary: Boundary,
+    f: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let token = boundary
+        .marks_inside()
+        .then(|| features.containment.enter(id, &boundary));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    if let Some(token) = token {
+        features.containment.leave(token);
+    }
+    match out {
+        Ok(v) => Ok(v),
+        Err(_payload) => {
+            let name = boundary.name();
+            fail_with(features, host, id, &name, true);
+            Err(format!("panic in {name}"))
+        }
+    }
+}
+
+/// [`guard_with`] for the Tauri app: resolves the host from `app`.
 pub fn guard<R: Runtime, T>(
     app: &AppHandle<R>,
     id: &str,
     boundary: Boundary,
     f: impl FnOnce() -> T,
 ) -> Result<T, String> {
-    let state = containment(app);
-    let token = state
-        .as_ref()
-        .filter(|_| boundary.marks_inside())
-        .map(|c| c.enter(id, &boundary));
-    let out = catch_unwind(AssertUnwindSafe(f));
-    if let (Some(c), Some(token)) = (&state, token) {
-        c.leave(token);
-    }
-    match out {
-        Ok(v) => Ok(v),
-        Err(_payload) => {
-            let name = boundary.name();
-            fail(app, id, &name, true);
-            Err(format!("panic in {name}"))
-        }
-    }
+    let Some(host) = TauriHost::from_app(app) else {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .map_err(|_| format!("panic in {}", boundary.name()));
+    };
+    let Some(features) = host.features() else {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .map_err(|_| format!("panic in {}", boundary.name()));
+    };
+    guard_with(&features, &host, id, boundary, f)
 }
 
 /// Declares native code of feature `id` that stays live until a clean exit (an event monitor, a
@@ -913,8 +999,8 @@ pub fn native<R: Runtime, T>(
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let installed = guard(app, id, Boundary::Native(setting), f)??;
-    if let Some(c) = containment(app) {
-        c.set_active(id, setting);
+    if let Some(features) = app.try_state::<Arc<Features>>() {
+        features.containment.set_active(id, setting);
     }
     Ok(installed)
 }
@@ -929,12 +1015,18 @@ pub fn contain<R: Runtime>(
     move |invoke| {
         let app = invoke.message.webview().app_handle().clone();
         let unavailable = || AppError::FeatureUnavailable(id.clone());
-        if containment(&app).is_some_and(|c| c.is_failed(&id)) {
+        let Some(host) = TauriHost::from_app(&app) else {
+            return handler(invoke);
+        };
+        let Some(features) = host.features() else {
+            return handler(invoke);
+        };
+        if features.containment.is_failed(&id) {
             invoke.resolver.reject(unavailable());
             return true;
         }
         let resolver = invoke.resolver.clone();
-        match guard(&app, &id, Boundary::Command, || handler(invoke)) {
+        match guard_with(&features, &host, &id, Boundary::Command, || handler(invoke)) {
             Ok(handled) => handled,
             Err(_) => {
                 resolver.reject(unavailable());
@@ -946,25 +1038,19 @@ pub fn contain<R: Runtime>(
 
 /// One manifest's own switch: `features.<id>.enabled` read live from the global settings (every
 /// window shares them), the manifest default while the settings are not loaded.
-fn own_switch<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> bool {
-    let Some(state) = app
-        .try_state::<AppState>()
-        .and_then(|s| s.get(crate::MAIN_WINDOW_LABEL))
-    else {
-        return manifest.enabled_by_default;
-    };
-    let settings = state.settings.read();
-    settings
-        .as_ref()
-        .map_or(manifest.enabled_by_default, |s| is_enabled(s, manifest))
+fn own_switch(host: &dyn Host, manifest: &Manifest) -> bool {
+    switch_value(
+        host.global_setting(&manifest.enabled_key()).as_ref(),
+        manifest,
+    )
 }
 
 /// Is the feature switched on, with its parent's switch ([`off_reason`])? The one read of the
 /// switches: the lifecycle decides to start or stop from it, and nothing else asks whether the
 /// feature is usable ([`is_live`] does).
-pub(crate) fn switch_of<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> bool {
-    switched_on(manifest, &lifecycle::all_manifests(app), |m| {
-        own_switch(app, m)
+pub(crate) fn switch_of(features: &Features, host: &dyn Host, manifest: &Manifest) -> bool {
+    switched_on(manifest, &lifecycle::all_manifests(features), |m| {
+        own_switch(host, m)
     })
 }
 
@@ -973,11 +1059,18 @@ pub(crate) fn switch_of<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> 
 /// the lifecycle starts and stops a feature from its switch and its parent's
 /// (`lifecycle::reconcile`), so a switch just written applies here once `settings_written` ran.
 /// Every Rust-side gate asks this (a gated command, a point, the IPC allowlist, held skills).
-pub fn is_live<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
-    let up = |id: &str| !containment(app).is_some_and(|c| c.is_failed(id)) && is_started(app, id);
-    !containment(app).is_some_and(|c| c.safe_mode)
+pub fn is_live_host(host: &dyn Host, id: &str) -> bool {
+    let Some(features) = host.features() else {
+        return false;
+    };
+    let up = |id: &str| !features.containment.is_failed(id) && lifecycle::is_started(&features, id);
+    !features.containment.is_safe_mode()
         && up(id)
-        && lifecycle::parent_of(app, id).is_none_or(|parent| up(&parent))
+        && lifecycle::parent_of(&features, id).is_none_or(|parent| up(&parent))
+}
+
+pub fn is_live<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
+    TauriHost::from_app(app).is_some_and(|host| is_live_host(&host, id))
 }
 
 /// Wraps the app's invoke handler for a feature whose commands stay registered by the app: a
@@ -1013,7 +1106,11 @@ pub fn gate<R: Runtime>(
 
 #[cfg(test)]
 pub(crate) fn fail_for_test<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    fail(app, id, "test", false);
+    if let Some(host) = TauriHost::from_app(app) {
+        if let Some(features) = host.features() {
+            fail_with(&features, &host, id, "test", false);
+        }
+    }
 }
 
 /// A feature's commands run only while the feature is started (its Rust half is up): otherwise
@@ -1045,88 +1142,126 @@ fn plugin_of<R: Runtime>(id: &str, handler: InvokeHandler<R>) -> tauri::plugin::
         .build()
 }
 
-fn id_of<R: Runtime>(f: &dyn Feature<R>) -> String {
+fn id_of(f: &dyn Feature) -> String {
     f.manifest().map(|m| m.id).unwrap_or_default()
 }
 
 /// Adds the plugin of every feature that has commands (started or not: a command of a feature
 /// that is off answers `FeatureUnavailable`, and one switched on later needs no restart), then
-/// starts the enabled ones through [`start_feature`], the path every later toggle takes too.
-/// Called once from `setup`, after the settings layer exists (the webview already exists too, as
-/// for the updater plugin). A feature whose `start` or plugin fails is logged and skipped; the
-/// app and the other features keep starting. In safe mode (`boot`) no feature starts.
+/// starts the planned features through [`lifecycle::start_planned`] → `reconcile`, the same
+/// single path every later toggle takes too. Called once from `setup`, after the settings layer
+/// exists (the webview already exists too, as for the updater plugin). A feature whose `start` or
+/// plugin fails is logged and skipped; the app and the other features keep starting. In safe mode
+/// (`boot`) no feature starts.
 pub fn install<R: Runtime>(app: &AppHandle<R>, settings: &Settings, boot: Boot) {
-    install_booted(app, registry::<R>(), settings, boot);
+    install_with(app, registry().to_vec(), settings, boot);
+}
+
+fn install_with<R: Runtime>(
+    app: &AppHandle<R>,
+    features: Vec<&'static dyn Feature>,
+    settings: &Settings,
+    boot: Boot,
+) {
+    let features = Arc::new(Features::new(boot, features, HostKind::Desktop));
+    app.manage(Arc::clone(&features));
+    let host = TauriHost::new(app.clone(), Arc::clone(&features));
+    let wanted: Vec<String> = features.all().iter().map(|f| id_of(*f)).collect();
+    let handlers: Vec<(&'static dyn TauriFeature<R>, String)> = tauri_registry::<R>()
+        .into_iter()
+        .map(|f| (f, id_of(f)))
+        .filter(|(_, id)| wanted.contains(id))
+        .collect();
+    add_plugins(app, &features, &host, handlers);
+    install_roots(&host, &features, settings);
 }
 
 #[cfg(test)]
 fn install_features<R: Runtime>(
     app: &AppHandle<R>,
-    features: Vec<&'static dyn Feature<R>>,
+    features: Vec<&'static dyn Feature>,
     settings: &Settings,
 ) {
     install_booted(app, features, settings, Boot::none());
 }
 
+#[cfg(test)]
 fn install_booted<R: Runtime>(
     app: &AppHandle<R>,
-    features: Vec<&'static dyn Feature<R>>,
+    features: Vec<&'static dyn Feature>,
     settings: &Settings,
     boot: Boot,
 ) {
-    let safe_mode = boot.safe_mode;
-    app.manage(Containment::new(boot));
-    app.manage(Running::new(features.clone()));
-    app.manage(points::Points::default());
-    for f in &features {
-        let id = id_of(*f);
-        let added = guard(app, &id, Boundary::Setup, || match f.invoke_handler() {
-            Some(handler) => app
-                .plugin(plugin_of(&id, handler))
-                .map_err(|e| e.to_string()),
-            None => Ok(()),
+    install_with(app, features, settings, boot);
+}
+
+fn add_plugins<R: Runtime>(
+    app: &AppHandle<R>,
+    features: &Features,
+    host: &TauriHost<R>,
+    handlers: Vec<(&'static dyn TauriFeature<R>, String)>,
+) {
+    for (f, id) in handlers {
+        let added = guard_with(features, host, &id, Boundary::Setup, || {
+            match f.invoke_handler() {
+                Some(handler) => app
+                    .plugin(plugin_of(&id, handler))
+                    .map_err(|e| e.to_string()),
+                None => Ok(()),
+            }
         })
         .and_then(|r| r);
         if let Err(e) = added {
             // a panic was announced by the guard; a plain error is announced here
             if !e.starts_with("panic in ") {
-                fail(app, &id, "setup", false);
+                fail_with(features, host, &id, "setup", false);
             }
             log::error!(
                 "feature {id} could not add its commands and is disabled for this session: {e}"
             );
         }
     }
+}
+
+/// The host-neutral install core: starts the planned features, leaves the off flags of the others
+/// in their off state, and refreshes the skill bundle. Shared by the desktop [`install`] and a
+/// headless host (no Tauri plugin registration). The host kind is the one `features` was built
+/// with, so the launch plan and the live lifecycle cannot disagree.
+pub fn install_roots(host: &dyn Host, features: &Arc<Features>, settings: &Settings) {
+    let safe_mode = features.containment.is_safe_mode();
     if !safe_mode {
-        for (id, error) in lifecycle::start_planned(app, plan(features.clone(), settings)) {
+        let planned = plan(features.all(), settings, features.host_kind);
+        for (id, error) in lifecycle::start_planned(features, host, planned) {
             log::error!("feature {id} failed to start and is disabled for this session: {error}");
         }
     }
     // a feature that is not running leaves its core flag in the off state
-    for f in features {
-        let id = id_of(f);
-        if !is_started(app, &id) {
-            let _ = guard(app, &id, Boundary::Stop, || f.off());
+    for f in features.all() {
+        let id = id_of(*f);
+        if !lifecycle::is_started(features, &id) {
+            let _ = guard_with(features, host, &id, Boundary::Stop, || f.off());
         }
     }
     // the skill bundle of this run, once every feature has its state, off the thread that runs
     // the setup (the app's setup names the folder; a test runtime has none and writes nothing).
     // A chat that starts before it is written simply has no bundle.
-    if app.try_state::<SkillsBundleHome>().is_some() {
-        let app = app.clone();
+    if host.skills_bundle_home().is_some() {
+        let host = host.clone_host();
         let spawned = std::thread::Builder::new()
             .name("skills-bundle".into())
             .spawn(move || {
                 // under the toggle lock, like every switch: the live set it reads is the one it
                 // writes, and a switch cannot slip in between and be overwritten by a stale set
-                lifecycle::under_toggle(&app, || {
-                    refresh_skills_bundle(&app, crate::managed_skills::Sweep::Startup);
-                    // no chat of this run exists yet: the folders of user skills left by earlier
-                    // runs go (ADR 2026-12-02)
-                    if let Some(home) = app.try_state::<SkillsBundleHome>() {
-                        crate::managed_skills::sweep_user_skills(&home.0);
-                    }
-                })
+                if let Some(features) = host.features() {
+                    lifecycle::under_toggle(&features, || {
+                        refresh_skills_bundle_host(&*host, crate::managed_skills::Sweep::Startup);
+                        // no chat of this run exists yet: the folders of user skills left by earlier
+                        // runs go (ADR 2026-12-02)
+                        if let Some(home) = host.skills_bundle_home() {
+                            crate::managed_skills::sweep_user_skills(&home);
+                        }
+                    });
+                }
             });
         if let Err(e) = spawned {
             log::warn!("skill bundle: could not start the writer thread: {e}");
@@ -1134,38 +1269,222 @@ fn install_booted<R: Runtime>(
     }
 }
 
-/// Feeds every feature's settings-dependent core state (`Feature::apply_settings`): at startup
-/// and after every global write, under the settings lock.
+/// Feeds every desktop feature's settings-dependent core state (`Feature::apply_settings`): at
+/// startup and after every global write, under the settings lock.
 pub fn apply_settings(settings: &Settings) {
-    for f in registry::<Wry>() {
+    apply_settings_of(registry(), settings, HostKind::Desktop);
+}
+
+/// [`apply_settings`] for the headless host's view (`HostKind::Host`, the one host-kind rule).
+pub fn apply_settings_host(settings: &Settings) {
+    apply_settings_of(registry(), settings, HostKind::Host);
+}
+
+fn apply_settings_of(features: &[&'static dyn Feature], settings: &Settings, host_kind: HostKind) {
+    for f in runnable(features, host_kind) {
         f.apply_settings(settings);
     }
 }
 
-// Contributions: pure data. The registry is read for `Wry` only because a runtime must be
-// named; none of these methods touch it.
-
 /// The joined guidance of the features that are on, for the agent's system block, the MCP
-/// `initialize` answer and the shell deny (ADR 2026-12-01).
+/// `initialize` answer and the shell deny (ADR 2026-12-01). Read for the desktop host.
 pub fn agent_guidance(data_dir: &Path, find: &guidance::Finder<'_>) -> guidance::Guidance {
-    guidance::collect(&registry::<Wry>(), data_dir, find)
+    agent_guidance_of(registry(), data_dir, find, HostKind::Desktop)
+}
+
+/// Backend ids a chat may name: Claude plus every registered feature extending
+/// `agent.backends` (the desktop's list; independent of which features are live on a host).
+pub fn registered_agent_backends() -> Vec<String> {
+    let mut out = vec![crate::agent::api::BACKEND_CLAUDE.to_string()];
+    for f in registry() {
+        let Ok(m) = f.manifest() else { continue };
+        if m.extends.iter().any(|p| p == "agent.backends") && !out.contains(&m.id) {
+            out.push(m.id);
+        }
+    }
+    out
+}
+
+/// Backend ids usable on `host`: Claude plus every registered `agent.backends` feature that is
+/// live on `host` and answers the point.
+pub fn live_agent_backends(
+    host: &dyn Host,
+    points: &crate::features::points::Points,
+) -> Vec<String> {
+    let mut out = vec![crate::agent::api::BACKEND_CLAUDE.to_string()];
+    for f in registry() {
+        let Ok(m) = f.manifest() else { continue };
+        if !m.extends.iter().any(|p| p == "agent.backends") {
+            continue;
+        }
+        if !is_live_host(host, &m.id) {
+            continue;
+        }
+        if points.ask(&crate::agent::api::BACKENDS, &m.id).is_some() && !out.contains(&m.id) {
+            out.push(m.id);
+        }
+    }
+    out
+}
+
+/// The default agent backend for a host chat: `agent.default-backend` when it is a live
+/// backend, else Claude (the twin of the web picker's `resolveDefaultBackend`).
+pub fn default_agent_backend(
+    host: &dyn Host,
+    points: Option<&crate::features::points::Points>,
+) -> String {
+    let live = match points {
+        Some(points) => live_agent_backends(host, points),
+        None => vec![crate::agent::api::BACKEND_CLAUDE.to_string()],
+    };
+    let wanted = host
+        .global_setting("agent.default-backend")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .unwrap_or_default();
+    if !wanted.is_empty() && live.iter().any(|id| id == &wanted) {
+        wanted
+    } else {
+        crate::agent::api::BACKEND_CLAUDE.to_string()
+    }
+}
+
+/// [`agent_guidance`] for a headless host (`HostKind::Host`), over the live registry: what the
+/// host's agent sessions tell the agent about the features' tools.
+pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {
+    let Some(features) = host.features() else {
+        return guidance::Guidance::default();
+    };
+    let Some(dir) = host.app_data_dir() else {
+        return guidance::Guidance::default();
+    };
+    let live = runnable(features.all(), HostKind::Host);
+    let find = |n: &str| crate::plugin_env::which(n).ok().flatten();
+    guidance::collect(&live, &dir, &find)
+}
+
+/// Route one feature control command (`gateway.*`) to the feature that handles it (its
+/// `Feature::control_call`), under the feature boundary guard. A feature that failed this
+/// session refuses every command except the read-only status probe with `FeatureOff` (nothing
+/// is written); a feature that is merely off still answers its config/status commands. `None`
+/// when no feature knows the command. The desktop never loads the gateway, so this is a host
+/// control path only.
+pub fn control_call(
+    host: &dyn Host,
+    command: &str,
+    args: &crate::control::protocol::ControlArgs,
+) -> Option<Result<serde_json::Value, crate::ipc::protocol::IpcError>> {
+    let features = host.features();
+    for f in registry() {
+        if let Some(fs) = &features {
+            let id = f.manifest().map(|m| m.id).unwrap_or_default();
+            if fs.containment.is_failed(&id) {
+                if !f.handles_control_command(command) {
+                    continue;
+                }
+                if !f.control_call_when_failed(command) {
+                    return Some(Err(crate::ipc::protocol::IpcError::new(
+                        crate::ipc::protocol::ErrorCode::FeatureOff,
+                        "the feature failed this session",
+                    )));
+                }
+            }
+        }
+        let outcome = match &features {
+            Some(fs) => {
+                let id = f.manifest().map(|m| m.id).unwrap_or_default();
+                guard_with(fs, host, &id, Boundary::Command, || {
+                    f.control_call(host, command, args)
+                })
+            }
+            None => Ok(f.control_call(host, command, args)),
+        };
+        match outcome {
+            Ok(Some(result)) => return Some(result),
+            Ok(None) => continue,
+            Err(message) => {
+                return Some(Err(crate::ipc::protocol::IpcError::new(
+                    crate::ipc::protocol::ErrorCode::Internal,
+                    message,
+                )))
+            }
+        }
+    }
+    None
+}
+
+/// Every live feature's pending host-agent secret request names (names only).
+pub fn pending_secret_names(host: &dyn Host) -> Vec<String> {
+    let mut names = Vec::new();
+    for f in registry() {
+        let id = f.manifest().map(|m| m.id).unwrap_or_default();
+        if !is_live_host(host, &id) {
+            continue;
+        }
+        names.extend(f.pending_secret_names(host));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Every pending host-agent secret request for `name` across the live host features, sorted
+/// deterministically.
+pub fn pending_secret_targets(
+    host: &dyn Host,
+    name: &str,
+) -> Vec<(String, String, Option<String>)> {
+    let mut targets = Vec::new();
+    for f in registry() {
+        let id = f.manifest().map(|m| m.id).unwrap_or_default();
+        if !is_live_host(host, &id) {
+            continue;
+        }
+        targets.extend(f.pending_secret_targets(host, name));
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// Answer the pending host-agent secret request `name` through the owning live feature.
+pub fn answer_secret(host: &dyn Host, name: &str) -> bool {
+    for f in registry() {
+        let id = f.manifest().map(|m| m.id).unwrap_or_default();
+        if !is_live_host(host, &id) {
+            continue;
+        }
+        if f.answer_secret(host, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn agent_guidance_of(
+    features: &[&'static dyn Feature],
+    data_dir: &Path,
+    find: &guidance::Finder<'_>,
+    host_kind: HostKind,
+) -> guidance::Guidance {
+    let live = runnable(features, host_kind);
+    guidance::collect(&live, data_dir, find)
 }
 
 /// Feature CLI commands, for `cli::registry`.
 pub fn cli_commands() -> Vec<&'static CommandSpec> {
-    cli_commands_of(&registry::<Wry>())
+    cli_commands_of(registry())
 }
 
-fn cli_commands_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'static CommandSpec> {
+fn cli_commands_of(features: &[&'static dyn Feature]) -> Vec<&'static CommandSpec> {
     features.iter().flat_map(|f| f.cli_commands()).collect()
 }
 
 /// File kinds of every registered feature, for `index::kinds`.
 pub fn file_kinds() -> Vec<&'static FileKind> {
-    file_kinds_of(&registry::<Wry>())
+    file_kinds_of(registry())
 }
 
-fn file_kinds_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'static FileKind> {
+fn file_kinds_of(features: &[&'static dyn Feature]) -> Vec<&'static FileKind> {
     features.iter().flat_map(|f| f.file_kinds()).collect()
 }
 
@@ -1173,7 +1492,7 @@ fn file_kinds_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'stat
 /// reads (`code_files::Policy::features_off`). `is_on` is the caller's way to read the switch
 /// (live settings in the app, [`cli_enabled`] in the CLI), like [`held_skills`].
 pub fn switched_off(is_on: impl Fn(&Manifest) -> bool) -> std::collections::HashSet<String> {
-    let all = manifests_of(&registry::<Wry>());
+    let all = manifests_of(registry());
     all.iter()
         .filter(|m| !switched_on(m, &all, &is_on))
         .map(|m| m.id.clone())
@@ -1185,7 +1504,7 @@ pub fn switched_off(is_on: impl Fn(&Manifest) -> bool) -> std::collections::Hash
 pub fn live_secret_consumers<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Vec<crate::secret_consumers::Consumer> {
-    registry::<R>()
+    registry()
         .iter()
         .filter(|f| {
             f.manifest()
@@ -1197,25 +1516,35 @@ pub fn live_secret_consumers<R: Runtime>(
 
 /// IPC commands of every registered feature, for the CLI client's per-command wait.
 pub fn ipc_commands() -> Vec<&'static IpcCommand> {
-    ipc_commands_of(&registry::<Wry>())
+    ipc_commands_of(registry())
 }
 
-fn ipc_commands_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'static IpcCommand> {
+fn ipc_commands_of(features: &[&'static dyn Feature]) -> Vec<&'static IpcCommand> {
     features.iter().flat_map(|f| f.ipc_commands()).collect()
 }
 
 /// The IPC commands of the features that are started: what the app's
 /// socket accepts besides the core commands. A feature that is off, or failed to start, adds none.
 pub fn running_ipc_commands<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static IpcCommand> {
-    app.try_state::<Running<R>>()
-        .map(|running| ipc_commands_of(&running.features()))
-        .unwrap_or_default()
+    let Some(features) = app.try_state::<Arc<Features>>() else {
+        return Vec::new();
+    };
+    ipc_commands_of(&lifecycle::running_features(&features))
 }
 
 /// A socket command of feature `id` panicked: the feature is failed for the session, like at any
 /// other boundary.
 pub fn fail_ipc_command<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    fail(app, id, "ipc", true);
+    if let Some(host) = TauriHost::from_app(app) {
+        fail_ipc_command_host(&host, id);
+    }
+}
+
+/// [`fail_ipc_command`] on any host (the headless host's `ipc::Host`).
+pub fn fail_ipc_command_host(host: &dyn Host, id: &str) {
+    if let Some(features) = host.features() {
+        fail_with(&features, host, id, "ipc", true);
+    }
 }
 
 /// Why feature `id` is off, for a process that has no settings layer (the `writer` CLI): reads
@@ -1223,9 +1552,12 @@ pub fn fail_ipc_command<R: Runtime>(app: &AppHandle<R>, id: &str) {
 /// else the manifest default), through [`off_reason`]. `None` when it is on, and for an id that
 /// is not a registered feature (the CLI never gates what is not a feature).
 pub fn cli_off(data_dir: &Path, id: &str) -> Option<Off> {
-    let all = manifests_of(&registry::<Wry>());
+    let all = manifests_of(registry());
     let own = |m: &Manifest| {
-        crate::config::read_global_bool(data_dir, &m.enabled_key()).unwrap_or(m.enabled_by_default)
+        switch_bool(
+            crate::config::read_global_bool(data_dir, &m.enabled_key()),
+            m,
+        )
     };
     off_reason(all.iter().find(|m| m.id == id)?, &all, own)
 }
@@ -1248,11 +1580,11 @@ pub fn cli_enabled(data_dir: &Path, id: &str) -> bool {
 /// updates them (what is already installed stays as it is). `is_on` is the caller's way to read
 /// the switch (live settings in the app, [`cli_enabled`] in the CLI).
 pub fn held_skills(is_on: impl Fn(&Manifest) -> bool) -> Vec<&'static str> {
-    held_skills_of(&registry::<Wry>(), is_on)
+    held_skills_of(registry(), is_on)
 }
 
-fn held_skills_of<R: Runtime>(
-    features: &[&'static dyn Feature<R>],
+fn held_skills_of(
+    features: &[&'static dyn Feature],
     is_on: impl Fn(&Manifest) -> bool,
 ) -> Vec<&'static str> {
     let all = manifests_of(features);
@@ -1270,6 +1602,10 @@ pub fn held_skills_live<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static str> {
     held_skills(|m| is_live(app, &m.id))
 }
 
+fn held_skills_live_host(host: &dyn Host) -> Vec<&'static str> {
+    held_skills(|m| is_live_host(host, &m.id))
+}
+
 /// Where the app keeps Writer's skill bundle (`managed_skills::ensure_bundle`): managed by the
 /// app's setup only, so a test runtime (which never sets it) never writes into an app data folder.
 pub struct SkillsBundleHome(pub PathBuf);
@@ -1281,50 +1617,61 @@ pub struct SkillsBundleHome(pub PathBuf);
 /// the bundle are one step. A running session keeps the folder it was given: a write adds a new
 /// folder and keeps the others (`managed_skills::bundle_dir`). Blocking, a few small files; failures are logged, never
 /// raised: a chat without the bundle still runs.
-pub fn refresh_skills_bundle<R: Runtime>(app: &AppHandle<R>, sweep: crate::managed_skills::Sweep) {
-    let Some(home) = app.try_state::<SkillsBundleHome>() else {
+pub fn refresh_skills_bundle_host(host: &dyn Host, sweep: crate::managed_skills::Sweep) {
+    let Some(home) = host.skills_bundle_home() else {
         return;
     };
-    let held = held_skills_live(app);
+    let held = held_skills_live_host(host);
     let live: Vec<&BundledSkill> = crate::managed_skills::all_skills()
         .filter(|s| !held.contains(&s.name))
         .collect();
-    match crate::managed_skills::ensure_bundle(&home.0, &live, sweep) {
+    match crate::managed_skills::ensure_bundle(&home, &live, sweep) {
         Ok((_, crate::managed_skills::BundleWritten::Unchanged)) => {}
         Ok((_, written)) => log::info!("skill bundle {written:?}: {} skills", live.len()),
         Err(e) => log::warn!("skill bundle not written: {e}"),
     }
 }
 
-/// Feature skills, for `managed_skills`.
-pub fn skills() -> Vec<&'static BundledSkill> {
-    skills_of(&registry::<Wry>())
+#[cfg(test)]
+pub fn refresh_skills_bundle<R: Runtime>(app: &AppHandle<R>, sweep: crate::managed_skills::Sweep) {
+    let Some(host) = TauriHost::from_app(app) else {
+        return;
+    };
+    refresh_skills_bundle_host(&host, sweep);
 }
 
-fn skills_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'static BundledSkill> {
+/// Feature skills, for `managed_skills`.
+pub fn skills() -> Vec<&'static BundledSkill> {
+    skills_of(registry())
+}
+
+fn skills_of(features: &[&'static dyn Feature]) -> Vec<&'static BundledSkill> {
     features.iter().flat_map(|f| f.skills()).collect()
 }
 
 /// Settings fragments (`settings.schema.json` of each feature), for `config::settings_schema`,
 /// which appends their entries to the core file. Every registered feature counts whatever its
 /// toggle: a setting must keep its default and its place in the UI while the feature is off.
-pub fn settings_fragments() -> Vec<&'static str> {
-    settings_fragments_of(&registry::<Wry>())
-}
-
-fn settings_fragments_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'static str> {
-    features
-        .iter()
+/// The settings fragments of the features `host_kind` runs (spec 2.2), in the order of
+/// `features`: the one host-kind rule (`HostKind::runs_feature`), so a `hostOnly` feature and a
+/// child of a `hostOnly` parent stay out of the desktop view, and only host features enter the
+/// host view.
+pub fn settings_fragments_of(
+    features: &[&'static dyn Feature],
+    host_kind: HostKind,
+) -> Vec<&'static str> {
+    runnable(features, host_kind)
+        .into_iter()
         .filter_map(|f| f.settings_source())
         .collect()
 }
 
 /// Feature DDL, for `index::schema`.
 pub fn index_ddl() -> Vec<&'static str> {
-    index_ddl_of(&registry::<Wry>())
+    index_ddl_of(registry())
 }
 
-fn index_ddl_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'static str> {
+fn index_ddl_of(features: &[&'static dyn Feature]) -> Vec<&'static str> {
     features.iter().filter_map(|f| f.index_ddl()).collect()
 }
 
@@ -1333,10 +1680,10 @@ fn index_ddl_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'stati
 /// and DDL (a changed table or a bumped contract version rebuilds the cache). Registered
 /// features count whatever their toggle, so switching one never rebuilds the index.
 pub fn index_schema_suffix() -> String {
-    index_schema_suffix_of(&registry::<Wry>())
+    index_schema_suffix_of(registry())
 }
 
-fn index_schema_suffix_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> String {
+fn index_schema_suffix_of(features: &[&'static dyn Feature]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325; // FNV-1a: stable across builds and platforms
     let mut any = false;
     for f in features {
@@ -1363,10 +1710,240 @@ fn index_schema_suffix_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> S
     }
 }
 
+// ---------- app-based lifecycle adapters ----------
+
+/// Is the feature started (its Rust half is up)?
+pub fn is_started<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
+    TauriHost::from_app(app).is_some_and(|host| {
+        host.features()
+            .is_some_and(|features| lifecycle::is_started(&features, id))
+    })
+}
+
+/// The ids of the started features.
+#[allow(dead_code)]
+pub fn started_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
+    app.try_state::<Arc<Features>>()
+        .map(|f| lifecycle::started_ids(&f))
+        .unwrap_or_default()
+}
+
+/// What the started features are busy with (those that are idle are absent).
+#[allow(dead_code)]
+pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
+    app.try_state::<Arc<Features>>()
+        .map(|f| lifecycle::busy(&f))
+        .unwrap_or_default()
+}
+
+/// The started feature's scope (any host: the desktop's `TauriHost` or the headless host).
+/// The agent feature's session store on any host (the one lookup that names the `agent` id).
+pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")
+}
+
+/// The host chat session store for control follow/ownership/chat actions: the first live host
+/// feature that answers [`Feature::control_chat_sessions`]. Unlike [`host_chat_sessions`] this is
+/// not called on tool lookups, so a host agent feature may lazily ensure its sessions.
+pub fn control_chat_sessions(
+    host: &dyn Host,
+) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+    let features = host.features()?;
+    for f in registry() {
+        let id = f.manifest().ok()?.id;
+        if lifecycle::is_started(&features, &id) {
+            if let Some(sessions) = f.control_chat_sessions(host) {
+                return Some(sessions);
+            }
+        }
+    }
+    None
+}
+
+/// Close a host-owned chat through whichever live host feature owns its agent session (the
+/// gateway's host agent): its `AgentPort::close_chat` cancels and closes the session and drops
+/// the feature's opens/sinks/writer state. No feature names are read here.
+pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
+    let Some(features) = host.features() else {
+        return;
+    };
+    for f in registry() {
+        let Some(id) = f.manifest().ok().map(|m| m.id) else {
+            continue;
+        };
+        if lifecycle::is_started(&features, &id) {
+            f.close_host_chat(host, chat_id);
+        }
+    }
+}
+
+/// Flush a host-owned chat's pending note write through whichever live host feature owns its
+/// note writer (the gateway's host agent). No feature names are read here.
+pub fn flush_host_chat(host: &dyn Host, chat_id: &str) {
+    let Some(features) = host.features() else {
+        return;
+    };
+    for f in registry() {
+        let Some(id) = f.manifest().ok().map(|m| m.id) else {
+            continue;
+        };
+        if lifecycle::is_started(&features, &id) {
+            f.flush_host_chat(host, chat_id);
+        }
+    }
+}
+
+/// Notify whichever live host feature owns `chat_id` that a control-channel chat action changed
+/// its note (archive/delete, marked as Writer's own write). No feature names are read here.
+pub fn host_chat_changed(host: &dyn Host, chat_id: &str) {
+    let Some(features) = host.features() else {
+        return;
+    };
+    for f in registry() {
+        let Some(id) = f.manifest().ok().map(|m| m.id) else {
+            continue;
+        };
+        if lifecycle::is_started(&features, &id) {
+            f.host_chat_changed(host, chat_id);
+        }
+    }
+}
+
+/// The chat session store for a host chat lookup: the agent feature's own, else the first live
+/// feature that owns agent chats (the gateway's shared store, issue #121 M4).
+pub fn host_chat_sessions(
+    features: &Features,
+    host: &dyn Host,
+) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    agent_sessions(features).or_else(|| {
+        features.all().iter().find_map(|f| {
+            let id = f.manifest().ok()?.id;
+            lifecycle::is_started(features, &id)
+                .then(|| f.chat_sessions(host))
+                .flatten()
+        })
+    })
+}
+
+/// The Python feature's scope on any host (its spawner owns an in-app run's processes).
+pub fn python_scope(features: &Features) -> Option<FeatureScope> {
+    lifecycle::scope_of(features, "python")
+}
+
+/// The started feature's scope.
+pub fn scope_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<FeatureScope> {
+    app.try_state::<Arc<Features>>()
+        .and_then(|f| lifecycle::scope_of(&f, id))
+}
+
+/// The state of type `T` that feature `id` keeps in its scope (`FeatureScope::manage`): `None`
+/// while the feature is not started. Commands and core code reach a feature's state only here.
+pub fn state_of<R: Runtime, T: Send + Sync + 'static>(
+    app: &AppHandle<R>,
+    id: &str,
+) -> Option<Arc<T>> {
+    app.try_state::<Arc<Features>>()
+        .and_then(|f| lifecycle::state_of::<T>(&f, id))
+}
+
+/// Runs `f` under the toggle lock. Not reentrant: never call it from `f` or from a function that
+/// already holds the lock.
+#[allow(dead_code)]
+pub(crate) fn under_toggle<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce()) {
+    if let Some(features) = app.try_state::<Arc<Features>>() {
+        lifecycle::under_toggle(&features, f);
+    } else {
+        f();
+    }
+}
+
+/// Starts feature `f`: the explicit path of tests; the app goes through `reconcile`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn start_feature<R: Runtime>(
+    app: &AppHandle<R>,
+    f: &'static dyn Feature,
+) -> Result<(), String> {
+    let Some(host) = TauriHost::from_app(app) else {
+        return Err("features are not installed".into());
+    };
+    let Some(features) = host.features() else {
+        return Err("features are not installed".into());
+    };
+    lifecycle::start_feature(&features, &host, f)
+}
+
+/// Stops feature `id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn stop_feature<R: Runtime>(app: &AppHandle<R>, id: &str, graceful: bool) {
+    let Some(host) = TauriHost::from_app(app) else {
+        return;
+    };
+    let Some(features) = host.features() else {
+        return;
+    };
+    lifecycle::stop_feature(&features, &host, id, graceful);
+}
+
+/// A global setting was written: when it is a feature's switch, start or stop that feature to
+/// match (turning it on also forgets a failure and the strikes: "Turn back on"). Call it after
+/// the write, with no settings lock held; it can take seconds when a feature stops.
+pub fn settings_written<R: Runtime>(app: &AppHandle<R>, key: &str) {
+    let Some(host) = TauriHost::from_app(app) else {
+        return;
+    };
+    let Some(features) = host.features() else {
+        return;
+    };
+    lifecycle::settings_written(&features, &host, key);
+}
+
+/// A window now has a workspace root (the desktop hook runner; the headless host and desktop
+/// both open vaults through [`crate::workspace::open_host`]).
+#[cfg(test)]
+pub fn workspace_open<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path) {
+    if let Some(host) = TauriHost::from_app(app) {
+        lifecycle::workspace_open(&host, label, root);
+    }
+}
+
+/// A window left its workspace for another: ordered, inline, nothing cut, so the next vault's
+/// open never meets a late hook of this one.
+pub fn workspace_close<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if let Some(host) = TauriHost::from_app(app) {
+        lifecycle::workspace_close(&host, label);
+    }
+}
+
+/// A window was destroyed (on its teardown thread): the same hooks, each bounded.
+pub fn workspace_close_bounded<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    limit: crate::close::Limit,
+) {
+    if let Some(host) = TauriHost::from_app(app) {
+        lifecycle::workspace_close_bounded(&host, label, limit);
+    }
+}
+
+/// The app is exiting (tests: under the default deadline; `lib.rs` uses [`exit_until`]):
+/// `on_exit` hooks in reverse, then every scope is released without waiting.
+#[cfg(test)]
+pub fn exit<R: Runtime>(app: &AppHandle<R>) {
+    exit_until(app, std::time::Instant::now() + crate::close::CLOSE_TOTAL);
+}
+
+/// [`exit`] under a deadline the caller already started.
+pub fn exit_until<R: Runtime>(app: &AppHandle<R>, until: std::time::Instant) {
+    if let Some(host) = TauriHost::from_app(app) {
+        lifecycle::exit_until(&host, until);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ConfigValue;
+    use crate::state::AppState;
     use std::sync::Mutex;
     use tauri::test::mock_app;
 
@@ -1409,18 +1986,16 @@ mod tests {
         }
 
         fn note(&self, what: &str) {
-            let id = Feature::<tauri::test::MockRuntime>::manifest(self)
-                .unwrap()
-                .id;
+            let id = Feature::manifest(self).unwrap().id;
             self.log.lock().unwrap().push(format!("{what}:{id}"));
         }
     }
 
-    impl<R: Runtime> Feature<R> for Probe {
+    impl Feature for Probe {
         fn manifest_source(&self) -> &'static str {
             self.manifest
         }
-        fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+        fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
             self.note("setup");
             match self.mode {
                 Mode::Ok | Mode::HangOnClose | Mode::SlowOnClose => Ok(()),
@@ -1428,14 +2003,14 @@ mod tests {
                 Mode::Panic => panic!("forced setup panic"),
             }
         }
-        fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
-            self.note(&format!("open({})", w.label));
+        fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+            self.note(&format!("open({label})"));
         }
-        fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+        fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
             self.note(&format!("close({label})"));
             self.hang_if_asked(label);
         }
-        fn on_exit(&self, _app: &AppHandle<R>) {
+        fn on_exit(&self, _host: &dyn Host) {
             self.note("exit");
             self.hang_if_asked("exit");
         }
@@ -1452,8 +2027,138 @@ mod tests {
     }
 
     #[test]
+    fn every_command_feature_is_in_the_tauri_registry_and_the_fixture_exercises_both_traits() {
+        let tauri_ids: Vec<String> = tauri_registry::<tauri::Wry>()
+            .iter()
+            .map(|f| id_of(*f))
+            .collect();
+        let with_commands: Vec<String> = registry()
+            .iter()
+            .filter(|f| f.manifest().is_ok_and(|m| !m.rust.commands.is_empty()))
+            .map(|f| id_of(*f))
+            .collect();
+        for id in &with_commands {
+            assert!(
+                tauri_ids.contains(id),
+                "{id}: feature.json lists commands but tauri_registry has no handler entry"
+            );
+        }
+        assert!(tauri_ids.contains(&"fixture-hello".to_string()));
+        assert!(
+            !registry().iter().any(|f| id_of(*f) == "fixture-hello"),
+            "the fixture is not a shipped registry entry"
+        );
+        let as_feature: &'static dyn Feature = &fixture::FixtureHello;
+        assert_eq!(as_feature.ipc_commands().len(), fixture::IPC_COMMANDS.len());
+        let handler: Option<InvokeHandler<tauri::Wry>> =
+            <fixture::FixtureHello as TauriFeature<tauri::Wry>>::invoke_handler(
+                &fixture::FixtureHello,
+            );
+        assert!(handler.is_some());
+    }
+
+    #[test]
+    fn the_plan_skips_host_only_on_desktop_and_runs_host_features_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let list: Vec<&'static dyn Feature> = vec![
+            &fixture::FixtureHello,
+            &fixture::FixtureOff,
+            &fixture::FixtureHostOnly,
+        ];
+        let ids = |kind: HostKind, settings: &Settings| -> Vec<String> {
+            plan(&list, settings, kind).into_iter().map(id_of).collect()
+        };
+        assert_eq!(
+            ids(HostKind::Desktop, &s),
+            ["fixture-hello"],
+            "hostOnly never loads on the desktop"
+        );
+        assert_eq!(
+            ids(HostKind::Host, &s),
+            ["fixture-host-only"],
+            "the host runs only host: true features; the default-off fixture stays off"
+        );
+        let on = settings_with(
+            dir.path(),
+            &[
+                ("features.fixture-off.enabled", true),
+                ("features.fixture-host-only.enabled", true),
+            ],
+        );
+        assert_eq!(
+            ids(HostKind::Desktop, &on),
+            ["fixture-hello", "fixture-off"],
+            "hostOnly stays out of the desktop plan even with its switch on"
+        );
+        assert_eq!(
+            ids(HostKind::Host, &on),
+            ["fixture-off", "fixture-host-only"],
+            "fixture-hello has no host: true flag"
+        );
+        let shipped: Vec<String> = plan(registry(), &on, HostKind::Desktop)
+            .into_iter()
+            .map(id_of)
+            .collect();
+        for id in ["agent", "git", "skills", "python", "opencode"] {
+            assert!(shipped.contains(&id.to_string()), "{id} missing");
+        }
+        assert!(!shipped.iter().any(|id| id.starts_with("gateway")));
+    }
+
+    #[test]
+    fn host_only_implies_host_and_every_registered_manifest_follows_the_rule() {
+        let bad: Manifest =
+            serde_json::from_str(r#"{"id":"bad","name":"Bad","hostOnly":true}"#).unwrap();
+        assert!(check_host_flags(&bad)
+            .unwrap_err()
+            .contains("hostOnly requires host: true"));
+        let missing: Manifest =
+            serde_json::from_str(r#"{"id":"missing","name":"Missing","host":true}"#).unwrap();
+        assert!(check_host_flags(&missing)
+            .unwrap_err()
+            .contains("must state spawnsAgentChildren"));
+        for f in registry().iter().copied().chain(fixture::registry()) {
+            let m = f.manifest().unwrap();
+            assert_eq!(check_host_flags(&m), Ok(()), "{}: bad host flags", m.id);
+        }
+        let host_only = fixture::FixtureHostOnly.manifest().unwrap();
+        assert!(host_only.host && host_only.host_only);
+        let child = fixture::FixtureHostChild.manifest().unwrap();
+        assert_eq!(check_host_flags(&child), Ok(()));
+    }
+
+    #[test]
+    fn host_only_fragments_are_in_the_host_schema_and_out_of_the_desktop_view() {
+        let list: Vec<&'static dyn Feature> = vec![
+            &fixture::FixtureHostOnlyParent,
+            &fixture::FixtureDesktopChild,
+            &fixture::FixtureHostOnly,
+            &fixture::FixtureHello,
+        ];
+        assert_eq!(
+            settings_fragments_of(&list, HostKind::Desktop),
+            [fixture::SETTINGS]
+        );
+        assert_eq!(
+            settings_fragments_of(&list, HostKind::Host),
+            [fixture::HOST_ONLY_SETTINGS]
+        );
+        let desktop = crate::config::schema_of(&list, HostKind::Desktop);
+        assert!(desktop.iter().any(|d| d.key.starts_with("fixture-hello.")));
+        assert!(!desktop.iter().any(|d| d.key == "fixture-host-only.mode"));
+        assert!(!desktop
+            .iter()
+            .any(|d| d.key == "fixture-desktop-child.mode"));
+        let host = crate::config::schema_of(&list, HostKind::Host);
+        assert!(host.iter().any(|d| d.key == "fixture-host-only.mode"));
+        assert!(!host.iter().any(|d| d.key.starts_with("fixture-hello.")));
+        assert!(!host.iter().any(|d| d.key == "fixture-desktop-child.mode"));
+    }
+
+    #[test]
     fn the_registry_lists_the_features_and_every_entry_has_a_valid_manifest() {
-        let ids: Vec<String> = registry::<Wry>()
+        let ids: Vec<String> = registry()
             .iter()
             .map(|f| f.manifest().expect("manifest parses").id)
             .collect();
@@ -1475,20 +2180,25 @@ mod tests {
                 "opencode",
                 "pdf",
                 "python",
+                "server",
                 "skills",
                 "spellcheck",
-                "tasks"
+                "tasks",
+                "gateway"
             ]
         );
     }
 
     #[test]
     fn fragments_are_read_from_every_registered_feature_whatever_its_toggle() {
-        let all = settings_fragments();
+        let all = settings_fragments_of(registry(), HostKind::Desktop);
         assert!(all.iter().any(|f| f.contains("\"agent.binary-path\"")));
         // the core defaults include the agent's, so a disabled feature keeps its settings
         assert!(crate::config::default_settings().contains_key("agent.pane-width"));
-        assert_eq!(settings_fragments_of(&fixture::registry::<Wry>()).len(), 1);
+        assert_eq!(
+            settings_fragments_of(&fixture::registry(), HostKind::Desktop).len(),
+            1
+        );
     }
 
     #[test]
@@ -1496,14 +2206,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let on = settings_with(dir.path(), &[]);
         assert_eq!(
-            plan(fixture::registry::<Wry>(), &on).len(),
+            plan(&fixture::registry(), &on, HostKind::Desktop).len(),
             1,
             "default is on"
         );
 
         let dir = tempfile::tempdir().unwrap();
         let off = settings_with(dir.path(), &[("features.fixture-hello.enabled", false)]);
-        assert!(plan(fixture::registry::<Wry>(), &off).is_empty());
+        assert!(plan(&fixture::registry(), &off, HostKind::Desktop).is_empty());
     }
 
     #[test]
@@ -1516,7 +2226,7 @@ mod tests {
                 ("features.fixture-hello.enabled", true),
             ],
         );
-        assert_eq!(plan(fixture::registry::<Wry>(), &s).len(), 1);
+        assert_eq!(plan(&fixture::registry(), &s, HostKind::Desktop).len(), 1);
     }
 
     #[test]
@@ -1528,9 +2238,9 @@ mod tests {
         assert!(!crate::config::default_settings().contains_key("features.mouse-buttons.enabled"));
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            plan(registry::<Wry>(), &reloaded).len(),
-            18,
-            "the agent, bases, charts, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, skills, spellcheck and tasks still start"
+            plan(registry(), &reloaded, HostKind::Desktop).len(),
+            19,
+            "the agent, bases, charts, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, server, skills, spellcheck and tasks still start"
         );
         // an unrelated write keeps the line instead of tripping over it
         s.set_global(
@@ -1553,8 +2263,8 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let s = settings_with(dir.path(), &[]);
-        let features: Vec<&'static dyn Feature<Wry>> = vec![&BROKEN];
-        assert!(plan(features, &s).is_empty());
+        let features: Vec<&'static dyn Feature> = vec![&BROKEN];
+        assert!(plan(&features, &s, HostKind::Desktop).is_empty());
     }
 
     #[test]
@@ -1628,15 +2338,17 @@ mod tests {
     /// A feature whose close hook is slow and removes its window's entry: late, it would remove
     /// the next vault's.
     struct Switch;
-    impl<R: Runtime> Feature<R> for Switch {
+    impl Feature for Switch {
         fn manifest_source(&self) -> &'static str {
             A
         }
-        fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
-            let root = w.root.map(|r| r.display().to_string()).unwrap_or_default();
-            SWITCH_MAP.lock().unwrap().insert(w.label.to_string(), root);
+        fn on_workspace_open(&self, _host: &dyn Host, label: &str, root: &Path) {
+            let root = Some(root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_default();
+            SWITCH_MAP.lock().unwrap().insert(label.to_string(), root);
         }
-        fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+        fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
             std::thread::sleep(std::time::Duration::from_millis(250));
             SWITCH_MAP.lock().unwrap().remove(label);
         }
@@ -1829,7 +2541,8 @@ mod tests {
             lines.iter().filter(|l| l.contains("took over")).count() >= 2,
             "{lines:?}"
         );
-        let c = app.state::<Containment>();
+        let fs = app.state::<Arc<Features>>();
+        let c = &fs.containment;
         assert_eq!((c.strikes_of("probe-a"), c.strikes_of("probe-b")), (1, 1));
         assert_eq!(c.strikes_of("probe-c"), 0);
         // a second window: the hooks run again (strikes, not a skip list)
@@ -1889,7 +2602,8 @@ mod tests {
             workspace_close_bounded(&handle, "w-1", Limit::until(until));
         });
         // the slow close hook is running
-        let c = app.state::<Containment>();
+        let fs = app.state::<Arc<Features>>();
+        let c = &fs.containment;
         let t0 = Instant::now();
         while !c.is_closing("probe-a") && t0.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
@@ -1933,7 +2647,12 @@ mod tests {
             "{:?}",
             entries(&LOG)
         );
-        assert_eq!(app.state::<Containment>().strikes_of("probe-a"), 0);
+        assert_eq!(
+            app.state::<Arc<Features>>()
+                .containment
+                .strikes_of("probe-a"),
+            0
+        );
     }
 
     #[test]
@@ -2043,7 +2762,7 @@ mod tests {
             mode: Mode::Ok,
             ddl: Some("CREATE TABLE feature_b(id INTEGER);"),
         };
-        let plain: Vec<&'static dyn Feature<Wry>> = vec![&PLAIN];
+        let plain: Vec<&'static dyn Feature> = vec![&PLAIN];
         assert!(cli_commands_of(&plain).is_empty());
         assert!(skills_of(&plain).is_empty());
         assert!(index_ddl_of(&plain).is_empty());
@@ -2053,12 +2772,12 @@ mod tests {
             "no DDL: the core schema version is unchanged"
         );
 
-        let with: Vec<&'static dyn Feature<Wry>> = vec![&PLAIN, &WITH_DDL];
+        let with: Vec<&'static dyn Feature> = vec![&PLAIN, &WITH_DDL];
         assert_eq!(index_ddl_of(&with), ["CREATE TABLE feature_b(id INTEGER);"]);
         let suffix = index_schema_suffix_of(&with);
         assert!(suffix.starts_with('+') && suffix.len() == 17, "{suffix}");
         assert_eq!(suffix, index_schema_suffix_of(&with), "stable");
-        let v2: Vec<&'static dyn Feature<Wry>> = vec![&WITH_DDL_V2];
+        let v2: Vec<&'static dyn Feature> = vec![&WITH_DDL_V2];
         assert_ne!(
             suffix,
             index_schema_suffix_of(&v2),
@@ -2204,6 +2923,54 @@ mod tests {
         assert!(
             cli_enabled(dir.path(), "not-a-feature"),
             "only features are gated"
+        );
+    }
+
+    #[test]
+    fn desktop_readers_skip_a_host_only_feature_and_the_host_runs_them() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static APPLIED: AtomicBool = AtomicBool::new(false);
+        struct HostOnlyProbe;
+        impl Feature for HostOnlyProbe {
+            fn manifest_source(&self) -> &'static str {
+                fixture::HOST_ONLY_MANIFEST
+            }
+            fn apply_settings(&self, _settings: &Settings) {
+                APPLIED.store(true, Ordering::SeqCst);
+            }
+            fn agent_guidance(
+                &self,
+                _data_dir: &Path,
+                _find: &guidance::Finder<'_>,
+            ) -> Option<guidance::Guidance> {
+                Some(guidance::Guidance {
+                    instructions: vec!["Use the gateway.".into()],
+                    ..guidance::Guidance::default()
+                })
+            }
+        }
+        static PROBE: HostOnlyProbe = HostOnlyProbe;
+        let list: [&'static dyn Feature; 1] = [&PROBE];
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_with(dir.path(), &[]);
+        let find = |_: &str| None;
+
+        APPLIED.store(false, Ordering::SeqCst);
+        apply_settings_of(&list, &settings, HostKind::Desktop);
+        assert!(
+            !APPLIED.load(Ordering::SeqCst),
+            "the desktop skips a hostOnly feature"
+        );
+        assert!(agent_guidance_of(&list, dir.path(), &find, HostKind::Desktop).is_empty());
+
+        apply_settings_of(&list, &settings, HostKind::Host);
+        assert!(
+            APPLIED.load(Ordering::SeqCst),
+            "the host runs its apply_settings"
+        );
+        assert_eq!(
+            agent_guidance_of(&list, dir.path(), &find, HostKind::Host).instructions,
+            ["Use the gateway."]
         );
     }
 }

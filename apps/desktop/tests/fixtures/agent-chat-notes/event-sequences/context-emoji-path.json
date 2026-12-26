@@ -1,0 +1,49 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Check the emoji path.",
+      "context": [
+        {
+          "kind": "note",
+          "path": "Notes/🎉"
+        },
+        {
+          "kind": "active-note",
+          "path": "Notes/🎉",
+          "inline": false
+        },
+        {
+          "kind": "selection",
+          "path": "Notes/🎉",
+          "text": "selected",
+          "fromLine": 1,
+          "toLine": 2
+        },
+        {
+          "kind": "note",
+          "path": "Notes/plan.md"
+        }
+      ],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [],
+  "steps": [],
+  "now": 1794906726123,
+  "owner": null
+}

@@ -1,0 +1,80 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Plan the review.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [
+    {
+      "ts": 1794906725623,
+      "event": {
+        "type": "usage",
+        "scope": "turn",
+        "inputTokens": 100,
+        "outputTokens": 40,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "costUsd": 0.01,
+        "contextWindow": 200000,
+        "model": null
+      }
+    },
+    {
+      "ts": 1794906726123,
+      "event": {
+        "type": "text",
+        "messageId": "a1",
+        "blockIndex": 0,
+        "text": "Done."
+      }
+    },
+    {
+      "ts": 1794906726623,
+      "event": {
+        "type": "usage",
+        "scope": "turn",
+        "inputTokens": 20,
+        "outputTokens": 5,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "costUsd": 0.0023,
+        "contextWindow": 200000,
+        "model": null
+      }
+    },
+    {
+      "ts": 1794906727123,
+      "event": {
+        "type": "turn-finished",
+        "reason": "completed",
+        "durationMs": 1200,
+        "apiDurationMs": 900,
+        "numTurns": 1,
+        "isError": false,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "steps": [],
+  "now": 1794906728123,
+  "owner": null
+}

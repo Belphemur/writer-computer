@@ -4,13 +4,15 @@
 //! feature stops). The servers run against the fake OpenCode of `fake_server_tests.rs`, in a
 //! temporary data folder: no test starts the real program or writes the user's folders.
 
+use std::sync::Arc;
+
 use super::fake_server_tests::{wait_for, FakeLauncher};
 use super::servers::{vault_id, Env, Servers, BINARY_SETTING};
 use super::*;
 use crate::agent::api::BACKENDS;
 use crate::config::{ConfigValue, Settings};
-use crate::features::points::Points;
 use crate::features::scope::Spawner;
+use crate::features::Features;
 use crate::features::{
     exit, install_features, is_started, stop_feature, workspace_close, Manifest,
 };
@@ -30,12 +32,14 @@ fn settings(on: Option<bool>) -> (tempfile::TempDir, Settings) {
     (dir, s)
 }
 
-fn opencode() -> Vec<&'static dyn Feature<MockRuntime>> {
+fn opencode() -> Vec<&'static dyn Feature> {
     vec![&Opencode]
 }
 
 fn ask(app: &tauri::App<MockRuntime>, id: &str) -> Option<Arc<crate::agent::backend::Backend>> {
-    app.state::<Points>().ask(&BACKENDS, &id.to_string())
+    app.state::<Arc<Features>>()
+        .points
+        .ask(&BACKENDS, &id.to_string())
 }
 
 #[test]
@@ -78,6 +82,51 @@ fn on_it_answers_the_backends_point_for_its_own_id_and_no_other() {
     assert!(ask(&app, "codex").is_none());
 }
 
+/// The host `host.info` status rows ask this backend through `agent.backends` and copy its own
+/// version policy and wording for both a too-old and a newer-major version.
+#[test]
+fn host_status_rows_copy_the_backends_version_policy_and_wording() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, s) = settings(None);
+    let app = mock_app();
+    install_features(app.handle(), opencode(), &s);
+    let points = app.state::<Arc<Features>>().points.clone();
+    let backend = ask(&app, "opencode").expect("the backend answers the point");
+    for (version, expected_issue) in [
+        (
+            "1.0.0",
+            format!(
+                "Not supported: update to {} or newer",
+                super::opencode_api::MIN_VERSION
+            ),
+        ),
+        ("99.0.0", "Not supported yet".to_string()),
+    ] {
+        let tmp = crate::spawn_identity::tests_support::host_test_tempdir();
+        let data = tmp.path().join("writer");
+        std::fs::create_dir_all(&data).unwrap();
+        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
+        let opencode = id.bin_dir.join("opencode");
+        std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rows = crate::serve::agents::statuses(Some(&id), None, Some(&points));
+        let row = rows
+            .iter()
+            .find(|r| r.backend == "opencode")
+            .expect("the opencode row");
+        let policy = backend.ops().version_policy(Some(version));
+        assert_eq!(row.version.as_deref(), Some(version));
+        assert_eq!(row.supported, policy.supported);
+        assert_eq!(
+            row.min_version.as_deref(),
+            Some(super::opencode_api::MIN_VERSION)
+        );
+        assert_eq!(row.version_issue.as_deref(), Some(expected_issue.as_str()));
+        assert_eq!(row.version_issue, policy.version_issue);
+    }
+}
+
 #[test]
 fn it_is_busy_only_while_a_turn_runs() {
     let (_dir, s) = settings(None);
@@ -97,7 +146,12 @@ fn off_there_is_no_state_no_answer_and_the_hooks_do_nothing() {
     assert!(!is_started(app.handle(), "opencode"));
     assert!(servers_if_started(app.handle()).is_none());
     assert!(ask(&app, "opencode").is_none());
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 0);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        0
+    );
     workspace_close(app.handle(), "main");
     exit(app.handle());
 }
@@ -108,11 +162,21 @@ fn stopping_it_retracts_the_point_and_refuses_every_later_server() {
     let app = mock_app();
     install_features(app.handle(), opencode(), &s);
     let servers = servers_if_started(app.handle()).expect("state is in the scope");
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 1);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        1
+    );
     stop_feature(app.handle(), "opencode", true);
     assert!(servers_if_started(app.handle()).is_none());
     assert!(ask(&app, "opencode").is_none());
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 0);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        0
+    );
     // a chat that still holds the old state cannot start a server on it
     let err = servers.server("main", Path::new("/vault")).err().unwrap();
     assert!(err.contains("switched off"), "{err}");
@@ -125,7 +189,12 @@ fn starting_twice_gives_one_answer_and_a_fresh_state() {
     install_features(app.handle(), opencode(), &s);
     stop_feature(app.handle(), "opencode", true);
     crate::features::start_feature(app.handle(), &Opencode).unwrap();
-    assert_eq!(app.state::<Points>().contributors(BACKENDS.id), 1);
+    assert_eq!(
+        app.state::<Arc<Features>>()
+            .points
+            .contributors(BACKENDS.id),
+        1
+    );
     assert!(ask(&app, "opencode").is_some());
     assert_eq!(servers_if_started(app.handle()).unwrap().count(), 0);
 }
@@ -586,6 +655,7 @@ fn opencode_lists_its_mcp_servers_through_its_server_and_never_runs_a_cli_list()
                 cwd: &root,
                 label: "main",
                 root: &root,
+                injected_env: &[],
             },
             &NeverRun,
         )
@@ -611,6 +681,7 @@ fn the_title_call_uses_a_throwaway_session_on_the_cheap_model_and_removes_it() {
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .expect("a server is up for the call");
     let messages = [
@@ -708,6 +779,7 @@ fn title_with_waits(
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .unwrap();
     let messages = [TitleMessage {
@@ -771,12 +843,14 @@ fn title_a_saved_chat(
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .unwrap();
     let result = crate::agent::title::title_chat(
         &*asker,
         &root,
         TITLE_CHAT,
+        None,
         None,
         match action {
             ChatAction::RegenerateTitle => TitleRequest::Regenerate { hint: None },
@@ -1197,6 +1271,7 @@ fn the_text_call_uses_a_throwaway_session_on_the_handoff_agent_denies_everything
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .expect("a server is up for the call");
     let text = asker
@@ -1459,6 +1534,40 @@ fn a_version_of_another_major_is_found_but_not_supported() {
         Some(format!("{}-beta.1", super::opencode_api::MIN_VERSION).as_str())
     );
     assert_eq!(pre.supported, Some(false));
+    // detected through the Driver seam: a caller passing another backend's injected vars never
+    // reaches OpenCode's `--version` probe
+    {
+        let log = dir.path().join("opencode.env");
+        let script_path = dir.path().join("env-probe");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{}'\necho {}\n",
+                log.display(),
+                super::opencode_api::MIN_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Rig { servers, data, .. } = rig();
+        let backend = super::driver::backend(Arc::new(servers));
+        let info = crate::agent::backend::BackendOps::detect(
+            backend.ops(),
+            &Spawner::detached(),
+            Some(script_path.to_str().unwrap()),
+            &[(
+                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                "sentinel-other-backend".to_string(),
+            )],
+        );
+        assert!(info.found);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "absent",
+            "OpenCode's detect ignores another backend's injected env"
+        );
+        drop(data);
+    }
     // not found: nothing to say about a version
     let missing = super::driver::detect(&spawner, Some("/nonexistent/opencode"));
     assert!(!missing.found);
@@ -1545,6 +1654,7 @@ fn the_mcp_list_holds_the_servers_the_policies_keep_off_as_disabled_rows() {
         cwd: &root,
         label: "main",
         root: &root,
+        injected_env: &[],
     };
     let got = backend
         .ops()
@@ -1629,6 +1739,7 @@ fn applying_a_switch_renders_the_config_again_and_reloads_once() {
             cwd: &root,
             label: "main",
             root: &root,
+            injected_env: &[],
         })
         .unwrap();
     assert_eq!(reloads(), before + 1);

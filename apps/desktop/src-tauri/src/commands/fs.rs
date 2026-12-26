@@ -1093,6 +1093,9 @@ pub struct RelocateResult {
     pub skipped: usize,
     /// Files whose kind could not read them (a damaged drawing): kept as they are, links not updated.
     pub unreadable: usize,
+    /// Chat notes owned by another device whose links to the file were not rewritten (read-only
+    /// on this device; reported so a rename never looks clean while such links stay broken).
+    pub foreign: usize,
     /// False when the vault index was still building: the file was moved but
     /// links were not updated (a partial link graph would miss referrers).
     pub links_updated: bool,
@@ -1104,6 +1107,7 @@ fn vault_err(e: crate::vault_ops::VaultOpError) -> AppError {
         V::NotFound(m) => AppError::NotFound(m),
         V::Invalid(m) if m.ends_with("already exists") => AppError::AlreadyExists(m),
         V::Invalid(m) => AppError::InvalidPath(m),
+        V::Refused(m) => AppError::Refused(m),
         other => AppError::Io(other.to_string()),
     }
 }
@@ -1117,15 +1121,62 @@ pub(crate) fn relocate_in(
     index: Option<&crate::index::Index>,
     old_path: &str,
     new_path: &str,
+    device: Option<&str>,
 ) -> Result<RelocateResult, AppError> {
+    relocate_in_filtered(
+        root,
+        index,
+        old_path,
+        new_path,
+        crate::relocate::LinkEdits::All(device),
+    )
+}
+
+/// This device's id resolved from the app data folder (minted once, rotated when the host name
+/// changed): the one identity the link-rewriting commands act as.
+fn local_device_id<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| crate::device::desktop_id(&dir))
+}
+
+/// [`relocate_in`] with the link pass admitting `edits`: production callers pass the acting
+/// device (`LinkEdits::All(device)`); `LinkEdits::ExceptChatNotes` is the test-only skip-all
+/// policy that leaves every chat-note referrer untouched.
+pub(crate) fn relocate_in_filtered(
+    root: &Path,
+    index: Option<&crate::index::Index>,
+    old_path: &str,
+    new_path: &str,
+    edits: crate::relocate::LinkEdits<'_>,
+) -> Result<RelocateResult, AppError> {
+    let root = &root
+        .canonicalize()
+        .map_err(|e| AppError::Io(e.to_string()))?;
+    for p in [old_path, new_path] {
+        let lexical = crate::vault_ops::lexical_rel(root, p).map_err(vault_err)?;
+        let resolved = crate::vault_ops::confine_unprotected(root, p).map_err(vault_err)?;
+        if crate::agent::chat_store::is_chat_shaped_path(&lexical)
+            || crate::agent::chat_store::is_chat_shaped_path(&resolved.rel)
+        {
+            if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
+                return Err(vault_err(crate::vault_ops::VaultOpError::Invalid(format!(
+                    "{p} goes through the link {}, which Writer does not write through",
+                    link.display()
+                ))));
+            }
+        }
+    }
     let scope = crate::relocate::MoveScope::Authorized;
-    let moved =
-        crate::relocate::move_path(root, index, scope, old_path, new_path).map_err(vault_err)?;
+    let moved = crate::relocate::move_path_filtered(root, index, scope, old_path, new_path, edits)
+        .map_err(vault_err)?;
     Ok(RelocateResult {
         links: moved.links,
         files: moved.files,
         skipped: moved.skipped,
         unreadable: moved.unreadable,
+        foreign: moved.foreign,
         links_updated: moved.links_updated,
     })
 }
@@ -1142,7 +1193,8 @@ pub async fn relocate_entry(
     let state = authorized_state(&app, &webview, &[&old_path, &new_path])?;
     blocking(move || {
         let index = crate::commands::index::window_index(&app, &webview).map(|(_, i)| i);
-        relocate_window(&state, index, &old_path, &new_path)
+        let device = local_device_id(&app);
+        relocate_window(&state, index, &old_path, &new_path, device.as_deref())
     })
     .await
 }
@@ -1155,6 +1207,7 @@ pub(crate) fn relocate_window(
     index: Result<Arc<crate::index::Index>, AppError>,
     old_path: &str,
     new_path: &str,
+    device: Option<&str>,
 ) -> Result<RelocateResult, AppError> {
     let index = index.ok();
     let root = match &index {
@@ -1165,7 +1218,7 @@ pub(crate) fn relocate_window(
             .clone()
             .ok_or(AppError::NoWorkspace)?,
     };
-    relocate_in(&root, index.as_deref(), old_path, new_path)
+    relocate_in(&root, index.as_deref(), old_path, new_path, device)
 }
 
 /// What [`retitle_note`] did (or, for a dry run, would do).
@@ -1201,9 +1254,16 @@ pub async fn retitle_note(
         let (_, index) = crate::commands::index::window_index(&app, &webview)?;
         let links_updated = update_links && index.is_ready();
         let root = index.root().canonicalize()?;
-        let r =
-            crate::relocate::retitle::plan(&root, &index, &path, title.as_deref(), links_updated)
-                .map_err(vault_err)?;
+        let device = local_device_id(&app);
+        let r = crate::relocate::retitle::plan(
+            &root,
+            &index,
+            &path,
+            title.as_deref(),
+            links_updated,
+            device.as_deref(),
+        )
+        .map_err(vault_err)?;
         let changed = !r.plan.edits.is_empty();
         if changed && !dry_run {
             crate::relocate::apply(&r.plan).map_err(|e| AppError::Io(e.to_string()))?;
@@ -2442,6 +2502,7 @@ mod tests {
             None,
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
+            None,
         )
         .unwrap();
 
@@ -2464,10 +2525,11 @@ mod tests {
             None,
             &p(".obsidian/plugins/x/data.tmp"),
             &p(".obsidian/plugins/x/data.json"),
+            None,
         )
         .unwrap();
         assert!(root.join(".obsidian/plugins/x/data.json").is_file());
-        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png")).unwrap();
+        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png"), None).unwrap();
         assert!(root.join("c#d.png").is_file() && !root.join("a#b.png").exists());
     }
 
@@ -2483,6 +2545,7 @@ mod tests {
             Err(AppError::NoWorkspace),
             &root.join("a.md").to_string_lossy(),
             &root.join("b.md").to_string_lossy(),
+            None,
         );
         assert!(matches!(none, Err(AppError::NoWorkspace)));
         *state.workspace_root.write() = Some(root.clone());
@@ -2491,6 +2554,7 @@ mod tests {
             Err(AppError::Io("the index failed".into())),
             &root.join("a.md").to_string_lossy(),
             &root.join("b.md").to_string_lossy(),
+            None,
         )
         .unwrap();
         assert!(!r.links_updated);
@@ -2505,6 +2569,7 @@ mod tests {
             None,
             &dir.path().join("old.md").to_string_lossy(),
             &dir.path().join("new.md").to_string_lossy(),
+            None,
         );
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
     }
@@ -2522,6 +2587,7 @@ mod tests {
             None,
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
+            None,
         );
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
     }

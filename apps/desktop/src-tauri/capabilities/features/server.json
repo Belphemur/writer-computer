@@ -1,0 +1,6 @@
+{
+  "identifier": "feature-server",
+  "description": "Grants the server feature's commands to every Writer window.",
+  "windows": ["main", "w-*"],
+  "permissions": ["server:default"]
+}

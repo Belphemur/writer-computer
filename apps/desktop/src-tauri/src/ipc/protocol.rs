@@ -52,6 +52,8 @@ pub enum ErrorCode {
     /// Writer is busy (too many connections) or the window did not answer.
     Unavailable,
     Internal,
+    /// Control-channel state conflict (ownership/handoff); never returned over the local socket.
+    Conflict,
 }
 
 impl ErrorCode {
@@ -70,6 +72,7 @@ impl ErrorCode {
             Self::TooLarge => "too_large",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
+            Self::Conflict => "conflict",
         }
     }
 }
@@ -317,18 +320,26 @@ pub fn value_to_json(value: &rmpv::Value) -> Option<serde_json::Value> {
     }
 }
 
-/// The declared payload length of a frame header, refused before any buffer is allocated when it
-/// is over [`MAX_MESSAGE_BYTES`].
-pub fn declared_len(header: [u8; FRAME_HEADER_BYTES]) -> Result<usize, IpcError> {
+/// [`declared_len`] with the caller's cap and refusal sentence: the socket uses
+/// [`MAX_MESSAGE_BYTES`], the control channel uses `control::MAX_CONTROL_FRAME_BYTES`
+/// (SPECs/server-mode-spec.md 4.2) through the same check.
+pub fn declared_len_with(
+    header: [u8; FRAME_HEADER_BYTES],
+    max: usize,
+    too_large: &'static str,
+) -> Result<usize, IpcError> {
     let len = u32::from_le_bytes(header) as usize;
-    if len > MAX_MESSAGE_BYTES {
-        Err(IpcError::new(
-            ErrorCode::TooLarge,
-            "the request is too large",
-        ))
+    if len > max {
+        Err(IpcError::new(ErrorCode::TooLarge, too_large))
     } else {
         Ok(len)
     }
+}
+
+/// The declared payload length of a frame header, refused before any buffer is allocated when it
+/// is over [`MAX_MESSAGE_BYTES`].
+pub fn declared_len(header: [u8; FRAME_HEADER_BYTES]) -> Result<usize, IpcError> {
+    declared_len_with(header, MAX_MESSAGE_BYTES, "the request is too large")
 }
 
 /// One MessagePack payload value (without its length prefix).
@@ -354,16 +365,23 @@ fn frame_of<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
     Ok(frame)
 }
 
-/// One whole frame: length prefix plus payload, refused when the payload is over the cap.
-pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+/// [`encode_frame`] with the caller's cap and refusal sentence (the control channel's 4 MiB
+/// frame, SPECs/server-mode-spec.md 4.2): one encoder, one check.
+pub fn encode_frame_with<T: Serialize>(
+    value: &T,
+    max: usize,
+    too_large: &'static str,
+) -> Result<Vec<u8>, IpcError> {
     let frame = frame_of(value)?;
-    if frame.len() - FRAME_HEADER_BYTES > MAX_MESSAGE_BYTES {
-        return Err(IpcError::new(
-            ErrorCode::TooLarge,
-            "the message is too large",
-        ));
+    if frame.len() - FRAME_HEADER_BYTES > max {
+        return Err(IpcError::new(ErrorCode::TooLarge, too_large));
     }
     Ok(frame)
+}
+
+/// One whole frame: length prefix plus payload, refused when the payload is over the cap.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+    encode_frame_with(value, MAX_MESSAGE_BYTES, "the message is too large")
 }
 
 /// The test seam for a frame whose declared length is over the cap: the reader refuses it before
@@ -415,11 +433,7 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
 
 /// Constant-time token comparison (the length of a token is not secret, its bytes are).
 pub fn token_matches(expected: &str, given: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), given.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::hash::constant_time_eq(expected.as_bytes(), given.as_bytes())
 }
 
 #[cfg(test)]

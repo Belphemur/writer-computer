@@ -39,6 +39,12 @@ mod commands;
 mod ipc;
 pub(crate) mod runtime;
 pub(crate) mod sync;
+impl<R: Runtime> TauriFeature<R> for Git {
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -46,9 +52,10 @@ use crate::agent::api::{TURN_BASELINE, TURN_FINISHED, TURN_STARTED};
 use crate::cli::registry::CommandSpec;
 use crate::features::points;
 use crate::features::scope::FeatureScope;
-use crate::features::{Feature, InvokeHandler, WindowCtx};
+use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
 use crate::ipc::IpcCommand;
 use crate::managed_skills::{BundledFile, BundledSkill};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Runtime};
@@ -74,17 +81,13 @@ static SKILLS: &[BundledSkill] = &[BundledSkill {
     }],
 }];
 
-impl<R: Runtime> Feature<R> for Git {
+impl Feature for Git {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
 
     fn settings_source(&self) -> Option<&'static str> {
         Some(include_str!("../settings.schema.json"))
-    }
-
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
     fn cli_commands(&self) -> &'static [CommandSpec] {
@@ -99,80 +102,110 @@ impl<R: Runtime> Feature<R> for Git {
         ipc::COMMANDS
     }
 
-    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
-        // the Git feature answers which notes a sync could not settle, for the stamp keys' owner
-        // (`note_stamp::provide_conflicts`); retracted when the feature stops
-        crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
-        scope.on_stop(|| crate::note_stamp::provide_conflicts(None));
-        // and where a core command may save its work as a version (`cli::versions`)
-        crate::cli::versions::provide(Some(cli::versions_live));
-        scope.on_stop(|| crate::cli::versions::provide(None));
-        let vaults = scope.manage(runtime::Vaults::default());
-        let weak = Arc::downgrade(&vaults);
-        scope.on_stop({
-            let (w, app) = (weak.clone(), app.clone());
-            move || {
-                if let Some(v) = w.upgrade() {
-                    // the stampers go: the index reads `updated_at` from the files again
-                    let labels = v.labels();
-                    v.shutdown();
-                    for label in labels {
-                        crate::commands::index::stamp_switch_changed(&app, &label);
-                    }
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        crate::features::with_tauri_app!(start, host, "git", app => start_in(app, host, scope))
+    }
+
+    fn on_workspace_open(&self, host: &dyn Host, label: &str, root: &Path) {
+        crate::features::with_tauri_app!(
+            "on_workspace_open",
+            host,
+            "git",
+            app => on_open_in(app, label, root)
+        )
+    }
+
+    fn on_workspace_close(&self, host: &dyn Host, label: &str) {
+        crate::features::with_tauri_app!(
+            "on_workspace_close",
+            host,
+            "git",
+            app => on_close_in(app, label)
+        )
+    }
+
+    fn on_exit(&self, host: &dyn Host) {
+        crate::features::with_tauri_app!("on_exit", host, "git", app => on_exit_in(app))
+    }
+}
+
+fn start_in<R: Runtime>(
+    app: &AppHandle<R>,
+    host: &dyn Host,
+    scope: &FeatureScope,
+) -> Result<(), String> {
+    // the Git feature answers which notes a sync could not settle, for the stamp keys' owner
+    // (`note_stamp::provide_conflicts`); retracted when the feature stops
+    crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+    scope.on_stop(|| crate::note_stamp::provide_conflicts(None));
+    // and where a core command may save its work as a version (`cli::versions`)
+    crate::cli::versions::provide(Some(cli::versions_live));
+    scope.on_stop(|| crate::cli::versions::provide(None));
+    let vaults = scope.manage(runtime::Vaults::default());
+    let weak = Arc::downgrade(&vaults);
+    scope.on_stop({
+        let (w, app) = (weak.clone(), app.clone());
+        move || {
+            if let Some(v) = w.upgrade() {
+                // the stampers go: the index reads `updated_at` from the files again
+                let labels = v.labels();
+                v.shutdown();
+                for label in labels {
+                    crate::commands::index::stamp_switch_changed(&app, &label);
                 }
             }
-        });
-        scope.busy_probe({
-            let w = weak.clone();
-            move || {
-                w.upgrade()
-                    .and_then(|v| v.busy_reason())
-                    .map(str::to_string)
-            }
-        });
-        let handle = app.clone();
-        points::extend(app, &TURN_STARTED, runtime::ID, move |args| {
-            runtime::turn_started(&handle, args)
-        });
-        let handle = app.clone();
-        points::provide(app, &TURN_BASELINE, runtime::ID, move |query| {
-            runtime::turn_baseline(&handle, query)
-        });
-        let handle = app.clone();
-        points::extend(app, &TURN_FINISHED, runtime::ID, move |args| {
-            runtime::turn_finished(&handle, args)
-        });
-        // every write in the vault, Writer's own included, resets the quiet timer
-        scope
-            .observe(Box::new(move |label, root, paths, _own| {
-                if let Some(v) = weak.upgrade() {
-                    v.written(label, root, &paths, Instant::now());
-                }
-            }))
-            .map_err(|e| e.to_string())
-    }
-
-    fn on_workspace_open(&self, app: &AppHandle<R>, window: &WindowCtx<'_>) {
-        let (Some(root), Some(v)) = (window.root, runtime::vaults(app)) else {
-            return;
-        };
-        v.open(window.label, root);
-        runtime::start_ticker(app);
-    }
-
-    fn on_workspace_close(&self, app: &AppHandle<R>, label: &str) {
-        runtime::flush(app, label);
-        if let Some(v) = runtime::vaults(app) {
-            v.close(label);
         }
-    }
-
-    fn on_exit(&self, app: &AppHandle<R>) {
-        if let Some(v) = runtime::vaults(app) {
-            for label in v.labels() {
-                runtime::flush(app, &label);
-            }
-            v.shutdown();
+    });
+    scope.busy_probe({
+        let w = weak.clone();
+        move || {
+            w.upgrade()
+                .and_then(|v| v.busy_reason())
+                .map(str::to_string)
         }
+    });
+    let handle = app.clone();
+    points::extend(host, &TURN_STARTED, runtime::ID, move |args| {
+        runtime::turn_started(&handle, args)
+    });
+    let handle = app.clone();
+    points::provide(host, &TURN_BASELINE, runtime::ID, move |query| {
+        runtime::turn_baseline(&handle, query)
+    });
+    let handle = app.clone();
+    points::extend(host, &TURN_FINISHED, runtime::ID, move |args| {
+        runtime::turn_finished(&handle, args)
+    });
+    // every write in the vault, Writer's own included, resets the quiet timer
+    scope
+        .observe(Box::new(move |label, root, paths, _own| {
+            if let Some(v) = weak.upgrade() {
+                v.written(label, root, &paths, Instant::now());
+            }
+        }))
+        .map_err(|e| e.to_string())
+}
+
+fn on_open_in<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path) {
+    let Some(v) = runtime::vaults(app) else {
+        return;
+    };
+    v.open(label, root);
+    runtime::start_ticker(app);
+}
+
+fn on_close_in<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    runtime::flush(app, label);
+    if let Some(v) = runtime::vaults(app) {
+        v.close(label);
+    }
+}
+
+fn on_exit_in<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(v) = runtime::vaults(app) {
+        for label in v.labels() {
+            runtime::flush(app, &label);
+        }
+        v.shutdown();
     }
 }

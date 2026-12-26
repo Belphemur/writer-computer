@@ -158,6 +158,19 @@ pub struct SkillFolder {
 /// Reads a script's text (the packages its header declares).
 pub type ScriptText<'a> = dyn Fn(&Path) -> Option<String> + 'a;
 
+/// The shell policy a session's origin carries (SPECs/server-mode-spec.md §6.7):
+/// `Normal` is the desktop's own rules and permission modes; `Gateway { command_approvals }`
+/// is a host chat (Matrix gateway or control): every shell/command tool is denied before a
+/// permission request when approvals are off, or asked (a card) when on, whatever the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellPolicy {
+    #[default]
+    Normal,
+    Gateway {
+        command_approvals: bool,
+    },
+}
+
 /// What the gate knows. Plain data: the caller fills it from the app's state.
 #[derive(Default)]
 pub struct GateCtx<'a> {
@@ -168,6 +181,11 @@ pub struct GateCtx<'a> {
     pub home: Option<PathBuf>,
     /// The app data folder (its `ipc/` holds the token).
     pub data_dir: Option<PathBuf>,
+    /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
+    pub protected_data_dir: bool,
+    /// Host mode: the agents `bin` dir (`/data/agents/bin`) holding the `writer` launcher symlink,
+    /// recognised alongside the desktop `<data>/bin/writer` spelling.
+    pub agent_bin_dir: Option<PathBuf>,
     pub skills: Vec<SkillFolder>,
     /// `run_python` is there to take shell Python: it is rewritten (or refused where it cannot be
     /// read). False leaves Python to the usual rules; skill scripts keep theirs.
@@ -179,6 +197,8 @@ pub struct GateCtx<'a> {
     pub denied: Vec<String>,
     /// The text of a skill's script, to name the `--with` packages its header does not declare.
     pub script_text: Option<&'a ScriptText<'a>>,
+    /// The session's shell policy (`Normal` desktop, `Gateway` host chats).
+    pub policy: ShellPolicy,
 }
 
 /// The Writer tool a refusal points at.
@@ -337,24 +357,661 @@ impl<'b> std::ops::Deref for Cx<'_, 'b> {
     }
 }
 
+/// Remove shell quotes and backslash escapes so concatenated spellings (`.ob""sidian`,
+/// `'.obsidian'`, `.\obsidian`) read as the word the shell will execute.
+pub(super) fn unquote_shell_words(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for n in chars.by_ref() {
+                    if n == '\'' {
+                        break;
+                    }
+                    out.push(n);
+                }
+            }
+            '"' => {
+                while let Some(n) = chars.next() {
+                    if n == '"' {
+                        break;
+                    }
+                    if n == '\\' {
+                        if let Some(esc) = chars.next() {
+                            out.push(esc);
+                        }
+                    } else {
+                        out.push(n);
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Does any path segment of `word` name Writer's vault configuration (`.obsidian` or `.git`)?
+/// Tokens break on anything outside `[A-Za-z0-9._-]` (path separators, shell quotes and
+/// escapes, program punctuation like `,`, `+`, `:`), so a quoted or concatenated spelling inside
+/// a program argument (`open('.git/hooks/x')`, `'.ob'+'sidian/app.json'`) still reads as the
+/// directory name.
+pub fn names_vault_config_path(word: &str) -> bool {
+    fn token_hit(text: &str) -> bool {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .any(|part| part == ".obsidian" || part == ".git")
+    }
+    let decoded = decode_guard_escapes(word);
+    let word = decoded.as_str();
+    if token_hit(word) {
+        return true;
+    }
+    // quote/escape/concatenation characters join a split spelling (`'.ob'+'sidian'`,
+    // `".ob"."sidian"`, `"\x2eobsidian"`)
+    if word.contains(['\'', '"', '\\', '+', ',', '.']) {
+        return token_hit(&joined_guard_view(word));
+    }
+    false
+}
+
+/// Decode the common program-level backslash escapes a quoted argument can hide a path behind:
+/// `\xHH`, `\uHHHH`/`\UHHHHHHHH`, `\NNN` octal and `\<char>` (the shell's own escapes).
+fn decode_guard_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(next) = chars.peek().copied() else {
+            out.push('\\');
+            break;
+        };
+        if next == 'x' {
+            chars.next();
+            let mut value = 0u32;
+            let mut digits = 0;
+            while digits < 2 {
+                match chars.peek().and_then(|&h| h.to_digit(16)) {
+                    Some(d) => {
+                        chars.next();
+                        value = value * 16 + d;
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            if digits == 0 {
+                out.push('x');
+            } else {
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            continue;
+        }
+        if next == 'u' || next == 'U' {
+            let max = if next == 'u' { 4 } else { 8 };
+            chars.next();
+            let mut value = 0u32;
+            let mut digits = 0;
+            while digits < max {
+                match chars.peek().and_then(|&h| h.to_digit(16)) {
+                    Some(d) => {
+                        chars.next();
+                        value = value * 16 + d;
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            if digits == 0 {
+                out.push(next);
+            } else {
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            continue;
+        }
+        if let Some(first) = next.to_digit(8) {
+            chars.next();
+            let mut value = first;
+            let mut digits = 1;
+            while digits < 3 {
+                match chars.peek().and_then(|&h| h.to_digit(8)) {
+                    Some(d) => {
+                        chars.next();
+                        value = value * 8 + d;
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            continue;
+        }
+        chars.next();
+        out.push(next);
+    }
+    out
+}
+
+/// The guard view of a concatenated spelling: quotes and program concatenation characters
+/// removed, and a `.` that sits between two quoted fragments (`".ob"."sidian"`) dropped so the
+/// fragments read as one path segment.
+fn joined_guard_view(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = String::with_capacity(word.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '\'' | '"' | '\\' | '+' | ',') {
+            continue;
+        }
+        if c == '.' {
+            let prev = chars[..i].iter().rev().find(|ch| !ch.is_whitespace());
+            let next = chars[i + 1..].iter().find(|ch| !ch.is_whitespace());
+            if prev.is_some_and(|&ch| ch == '\'' || ch == '"')
+                && next.is_some_and(|&ch| ch == '\'' || ch == '"')
+            {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
+/// the gateway policy: an unattended shell call must not change them. Judged on the scanner's
+/// resolved words and redirect targets too, so literal variable concatenations and ANSI-C
+/// quoting (`${a}${b}/app.json`, `$'\x2eobsidian/app.json'`) cannot hide the folder.
+fn names_vault_config(command: &str) -> bool {
+    if names_vault_config_path(&unquote_shell_words(command)) {
+        return true;
+    }
+    let Some(segments) = scan_gate(command) else {
+        return false;
+    };
+    let (_, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
+    inspected.iter().any(|seg| {
+        seg.words
+            .iter()
+            .chain(&seg.redirects)
+            .any(|word| names_vault_config_path(word))
+    })
+}
+
+/// The shell expansions that survive the scanner in a single path segment. A segment with one
+/// can expand to `.obsidian` or `.git` only if its pattern can spell one of those names
+/// (`temp[1].txt` cannot; `.obsidi?n`, `.*` and `.{obsidian}` can).
+fn segment_may_spell_vault_config(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    if names_vault_config_path(segment) {
+        return true;
+    }
+    if segment.contains("$(") || segment.contains('`') || segment.contains("${") {
+        return true;
+    }
+    if segment.contains(['{', '}']) {
+        return true;
+    }
+    let glob = segment.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'));
+    glob && (glob_segment_matches(segment, ".obsidian") || glob_segment_matches(segment, ".git"))
+}
+
+/// Does the shell glob `pattern` match `name` (`*`, `?`, `[...]` character classes)?
+fn glob_segment_matches(pattern: &str, name: &str) -> bool {
+    fn in_class(set: &[char], c: char) -> bool {
+        let mut i = 0;
+        while i < set.len() {
+            if i + 2 < set.len() && set[i + 1] == '-' {
+                if set[i] <= c && c <= set[i + 2] {
+                    return true;
+                }
+                i += 3;
+            } else {
+                if set[i] == c {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        false
+    }
+    fn rec(p: &[char], n: &[char]) -> bool {
+        if p.is_empty() {
+            return n.is_empty();
+        }
+        match p[0] {
+            '*' => (0..=n.len()).any(|i| rec(&p[1..], &n[i..])),
+            '?' => !n.is_empty() && rec(&p[1..], &n[1..]),
+            '[' => {
+                let Some(close) = p[1..].iter().position(|&c| c == ']').map(|i| i + 1) else {
+                    return !n.is_empty() && n[0] == '[' && rec(&p[1..], &n[1..]);
+                };
+                if n.is_empty() {
+                    return false;
+                }
+                let set = &p[1..close];
+                let (negated, set) = match set.first() {
+                    Some('!') | Some('^') => (true, &set[1..]),
+                    _ => (false, set),
+                };
+                if in_class(set, n[0]) == negated {
+                    return false;
+                }
+                rec(&p[close + 1..], &n[1..])
+            }
+            c => !n.is_empty() && n[0] == c && rec(&p[1..], &n[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    rec(&p, &n)
+}
+
+/// The first `{` that is a brace expansion (not a `${...}` parameter expansion).
+fn find_brace(word: &str) -> Option<usize> {
+    let bytes = word.as_bytes();
+    (0..bytes.len()).find(|&i| bytes[i] == b'{' && (i == 0 || bytes[i - 1] != b'$'))
+}
+
+/// The matching `}` of `word[open]` and its top-level comma alternatives (one alternative for a
+/// brace without a comma, so `.{obsidian}` reads as `.obsidian` too).
+fn matching_brace(word: &str, open: usize) -> Option<(usize, Vec<String>)> {
+    let bytes = word.as_bytes();
+    let mut depth = 0usize;
+    let mut alts = Vec::new();
+    let mut start = open + 1;
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if i == 0 || bytes[i - 1] != b'$' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    alts.push(word[start..i].to_string());
+                    return Some((i, alts));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                alts.push(word[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn brace_expansions(word: &str, budget: &mut usize) -> Option<Vec<String>> {
+    let Some(open) = find_brace(word) else {
+        return Some(vec![word.to_string()]);
+    };
+    let (close, alts) = matching_brace(word, open)?;
+    let prefix = &word[..open];
+    let suffix = &word[close + 1..];
+    let mut out = Vec::new();
+    for alt in alts {
+        let combined = format!("{alt}{suffix}");
+        for tail in brace_expansions(&combined, budget)? {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            out.push(format!("{prefix}{tail}"));
+        }
+    }
+    Some(out)
+}
+
+/// Replace the home expansions the shell resolves from the running environment (`$HOME`,
+/// `${HOME}` and a leading `~`) with `home`; every other expansion stays as written.
+fn resolve_home_expansions(word: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.and_then(|h| h.to_str()) else {
+        return word.to_string();
+    };
+    let home = home.trim_end_matches('/');
+    let mut out = String::with_capacity(word.len());
+    let bytes = word.as_bytes();
+    let mut i = 0usize;
+    if word == "~" || word.starts_with("~/") {
+        out.push_str(home);
+        i = 1;
+    }
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if word[i..].starts_with("${HOME}") {
+                out.push_str(home);
+                i += "${HOME}".len();
+                continue;
+            }
+            if word[i..].starts_with("$HOME") {
+                let end = i + "$HOME".len();
+                let continues = word[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !continues {
+                    out.push_str(home);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let c = word[i..].chars().next().expect("char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Could a word the shell expands (glob, brace, parameter, variable read or command
+/// substitution) spell `.obsidian` or `.git` in one of its path segments?
+fn word_may_spell_vault_config(word: &str, home: Option<&Path>) -> bool {
+    let resolved = resolve_home_expansions(word, home);
+    // an unresolved variable read or command substitution may spell anything
+    if resolved.contains('$') {
+        return true;
+    }
+    let marked = resolved
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '`'));
+    if !marked {
+        return names_vault_config_path(&resolved);
+    }
+    let mut budget = 64;
+    let Some(alternatives) = brace_expansions(&resolved, &mut budget) else {
+        return true;
+    };
+    alternatives
+        .iter()
+        .any(|alt| alt.split(['/', '\\']).any(segment_may_spell_vault_config))
+}
+
+/// Are this segment's own arguments a read-only command's (so only its redirections can write)?
+/// The check ignores the segment's redirections and unquoted expansion markers, which
+/// `is_read_only` refuses on their own.
+fn segment_is_read_only_program(seg: &Segment, ctx: &GateCtx) -> bool {
+    let mut synth = seg.clone();
+    synth.live.clear();
+    synth.redirects.clear();
+    synth.word_live = vec![false; seg.words.len()];
+    shell_readonly::segment_reads(&synth, Some(&ctx.root))
+}
+
+/// The raw words of a line the scanner cannot read (a command substitution, backtick or other
+/// syntax): the words in write position only — output redirection targets and arguments of a
+/// program that is not listed read-only.
+fn unreadable_write_candidates(command: &str) -> Vec<String> {
+    fn finish_word(
+        word: &mut String,
+        in_word: &mut bool,
+        segment_words: &mut Vec<String>,
+        out: &mut Vec<String>,
+        expect_target: &mut Option<bool>,
+    ) {
+        if !*in_word {
+            return;
+        }
+        let w = std::mem::take(word);
+        *in_word = false;
+        if let Some(write) = expect_target.take() {
+            if write {
+                out.push(w);
+            }
+            return;
+        }
+        segment_words.push(w);
+    }
+    fn finish_segment(
+        segment_words: &mut Vec<String>,
+        out: &mut Vec<String>,
+        expect_target: &mut Option<bool>,
+    ) {
+        *expect_target = None;
+        if let Some(program) = segment_words.first() {
+            let base = basename(program.trim_matches(['"', '\'']));
+            if !shell_readonly::is_read_only_program(base) {
+                out.extend(
+                    segment_words[1..]
+                        .iter()
+                        .filter(|w| !w.starts_with('-'))
+                        .cloned(),
+                );
+            }
+        }
+        segment_words.clear();
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    let mut segment_words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut expect_target: Option<bool> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        word.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        word.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            '\\' => {
+                in_word = true;
+                if i + 1 < chars.len() {
+                    word.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                in_word = true;
+                word.push('$');
+                word.push('(');
+                i += 2;
+                let mut depth = 1usize;
+                while i < chars.len() && depth > 0 {
+                    match chars[i] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '`' => {
+                in_word = true;
+                word.push('`');
+                i += 1;
+                while i < chars.len() && chars[i] != '`' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    word.push('`');
+                    i += 1;
+                }
+            }
+            '>' | '<' => {
+                finish_word(
+                    &mut word,
+                    &mut in_word,
+                    &mut segment_words,
+                    &mut out,
+                    &mut expect_target,
+                );
+                expect_target = Some(c == '>');
+                i += 1;
+                while i < chars.len() && matches!(chars[i], '>' | '<' | '&' | '|') {
+                    i += 1;
+                }
+            }
+            ';' | '&' | '|' | '\n' => {
+                finish_word(
+                    &mut word,
+                    &mut in_word,
+                    &mut segment_words,
+                    &mut out,
+                    &mut expect_target,
+                );
+                finish_segment(&mut segment_words, &mut out, &mut expect_target);
+                i += 1;
+            }
+            c if c == ' ' || c == '\t' || c == '\r' => {
+                finish_word(
+                    &mut word,
+                    &mut in_word,
+                    &mut segment_words,
+                    &mut out,
+                    &mut expect_target,
+                );
+                i += 1;
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+                i += 1;
+            }
+        }
+    }
+    finish_word(
+        &mut word,
+        &mut in_word,
+        &mut segment_words,
+        &mut out,
+        &mut expect_target,
+    );
+    finish_segment(&mut segment_words, &mut out, &mut expect_target);
+    out
+}
+
+/// A write command with an unresolved shell expansion in a write target (an output redirection
+/// target, or an argument of a file-writing command) could spell `.obsidian`/`.git`; fail closed
+/// so it never becomes an approvable card. Expansions in plain arguments (`printf '2 * 3' > a`)
+/// are text the writing program never turns into a path.
+fn has_unresolved_expansion(command: &str, ctx: &GateCtx) -> bool {
+    let home = ctx.home.as_deref();
+    let Some(segments) = scan_gate(command) else {
+        return unreadable_write_candidates(command)
+            .iter()
+            .any(|word| word_may_spell_vault_config(word, home));
+    };
+    let (segments, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
+    for (seg, view) in segments.iter().zip(&inspected) {
+        for (redirect, target) in seg.redirects.iter().zip(&view.redirects) {
+            let op = command.get(redirect.start..redirect.end).unwrap_or("");
+            if redirect.heredoc.is_none()
+                && op.contains('>')
+                && redirect.live
+                && word_may_spell_vault_config(target, home)
+            {
+                return true;
+            }
+        }
+        if segment_is_read_only_program(seg, ctx) {
+            continue;
+        }
+        let p = program_index(seg);
+        for (i, word) in view.words.iter().enumerate().skip(p + 1) {
+            if seg.word_live.get(i).copied().unwrap_or(false)
+                && !seg.words[i].starts_with('-')
+                && word_may_spell_vault_config(word, home)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`, or a
+/// write whose target carries an expansion that could expand to it.
+fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
+    !shell_readonly::is_read_only_with_home(command, Some(&ctx.root), ctx.home.as_deref())
+        && (names_vault_config(command) || has_unresolved_expansion(command, ctx))
+}
+
+const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
+
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
-/// text.
+/// text. The origin policy is composed on top of the normal gate: a hard `Deny` always wins,
+/// a gateway call only turns what the normal gate allows or asks into an approval card.
 pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
     let cx = Cx {
         ctx,
         pinned: home_pinned(command, ctx),
     };
     let v = judge(command, &cx, &ctx.cwd, 0);
-    if !matches!(v.decision, Decision::Allow | Decision::Ask) {
+    let normal = v.decision;
+    let decision = match ctx.policy {
+        ShellPolicy::Normal => normal,
+        ShellPolicy::Gateway {
+            command_approvals: false,
+        } => Decision::Deny {
+            reason: "Shell commands are disabled for unattended chats; run it on the desktop"
+                .into(),
+            redirect: None,
+        },
+        ShellPolicy::Gateway {
+            command_approvals: true,
+        } => match normal {
+            // hard rules stay hard: the policy never turns a deny into an approvable card
+            odd @ Decision::Deny { .. } => odd,
+            // a rewrite yielding a vault-config write is denied too; other rewrites stay shown
+            // on the card, and every shell call asks
+            Decision::Rewrite { command, note, .. } => {
+                if changes_vault_config(&command, ctx) {
+                    Decision::deny(VAULT_CONFIG_DENY, None)
+                } else {
+                    Decision::Rewrite {
+                        command,
+                        note,
+                        rest: Rest::Ask,
+                    }
+                }
+            }
+            _ if changes_vault_config(command, ctx) => Decision::deny(VAULT_CONFIG_DENY, None),
+            _ => Decision::Ask,
+        },
+    };
+    if !matches!(decision, Decision::Allow | Decision::Ask) {
         log::info!(
             target: "agent",
             "shell gate: {} by rule {} (program {})",
-            v.decision.kind(),
+            decision.kind(),
             v.rule,
             v.program.as_deref().unwrap_or("-")
         );
     }
-    v.decision
+    decision
 }
 
 /// What the gate needs from the app, read at each call: a listing is a directory scan, cheap, and
@@ -365,6 +1022,14 @@ pub struct GateData {
     pub home: Option<PathBuf>,
     pub skills: Vec<SkillFolder>,
     pub network_on: bool,
+    /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
+    pub protected_data_dir: bool,
+    /// Host mode: the agents `bin` dir (`/data/agents/bin`) with the `writer` launcher symlink.
+    pub agent_bin_dir: Option<PathBuf>,
+    /// The configured `gateway.command-approvals` (host settings), read at each call.
+    pub gateway_command_approvals: bool,
+    /// Set by the per-session origin wrapper: `Normal` on the desktop, `Gateway` on host chats.
+    pub policy: ShellPolicy,
 }
 
 /// Where [`ShellGate`] reads its [`GateData`] (the app answers it; the core has none).
@@ -379,6 +1044,27 @@ pub struct NoGateData;
 impl GateSource for NoGateData {
     fn data(&self, _root: &Path) -> GateData {
         GateData::default()
+    }
+}
+
+/// A session's origin wrapper: turns the base facts into the origin's shell policy
+/// (`Desktop` keeps `Normal`; `HostGateway`/`HostControl` get the gateway policy).
+pub struct OriginGateSource {
+    pub inner: std::sync::Arc<dyn GateSource>,
+    pub origin: super::session::SessionOrigin,
+}
+
+impl GateSource for OriginGateSource {
+    fn data(&self, root: &Path) -> GateData {
+        let mut data = self.inner.data(root);
+        data.policy = match self.origin {
+            super::session::SessionOrigin::Desktop => ShellPolicy::Normal,
+            super::session::SessionOrigin::HostGateway
+            | super::session::SessionOrigin::HostControl => ShellPolicy::Gateway {
+                command_approvals: data.gateway_command_approvals,
+            },
+        };
+        data
     }
 }
 
@@ -494,9 +1180,36 @@ impl ShellGate {
     ///   decides as it would alone: read-only runs (the run is the app's own card), anything else
     ///   is the card, over the rewritten line, unless a saved rule covers that line.
     pub fn answer_ask(&self, typed: &str, resources: &[String]) -> Asked {
-        match self.decide(typed) {
+        let d = self.decide_policy(typed);
+        self.answer_with(d.decision, d.gateway, typed, resources)
+    }
+
+    /// [`Self::answer_ask`] where the caller already read the gateway flag from the same policy
+    /// snapshot it used to pick the step (OpenCode's permission step), still one decision read.
+    pub fn answer_ask_with_gateway(
+        &self,
+        typed: &str,
+        resources: &[String],
+        gateway: bool,
+    ) -> Asked {
+        let decision = self.decide(typed);
+        self.answer_with(decision, gateway, typed, resources)
+    }
+
+    fn answer_with(
+        &self,
+        decision: Decision,
+        gateway: bool,
+        typed: &str,
+        resources: &[String],
+    ) -> Asked {
+        match decision {
             Decision::Deny { reason, .. } => Asked::Reject(reason),
+            // the gateway policy puts every shell call on a card when approvals are on: a mode
+            // or a saved rule never answers it
+            Decision::Allow if gateway => Asked::Card { command: None },
             Decision::Allow => Asked::Once,
+            Decision::Ask if gateway => Asked::Card { command: None },
             Decision::Ask => {
                 if self.saved_rule_covers(typed, false) {
                     Asked::Once
@@ -508,6 +1221,10 @@ impl ShellGate {
                 let applied = rewritten_resources_ok(&command, resources);
                 if !applied {
                     Asked::Reject(NOT_REWRITTEN.to_string())
+                } else if gateway {
+                    Asked::Card {
+                        command: Some(command),
+                    }
                 } else if rest == Rest::Allow || self.saved_rule_covers(&command, true) {
                     Asked::Once
                 } else {
@@ -564,8 +1281,47 @@ impl ShellGate {
         self.python
     }
 
-    pub fn decide(&self, command: &str) -> Decision {
+    /// Does this gate's origin ask for an explicit card for every shell call (`Gateway` policy
+    /// with approvals on)? The Claude hook turns `Ask` into `permissionDecision: "ask"` then.
+    pub fn forces_ask(&self) -> bool {
+        matches!(
+            self.source.data(&self.root).policy,
+            ShellPolicy::Gateway {
+                command_approvals: true
+            }
+        )
+    }
+
+    /// Is this gate a host chat's gateway policy (either approval setting)? A gateway gate asks
+    /// for the card on every shell call when approvals are on and refuses them all when off; a
+    /// mode, the chat's rules or a saved rule never answers a shell call on its behalf.
+    pub fn is_gateway(&self) -> bool {
+        matches!(
+            self.source.data(&self.root).policy,
+            ShellPolicy::Gateway { .. }
+        )
+    }
+
+    /// The decision and the policy flags from ONE GateData read (issue #121 S9): the Claude hook
+    /// needs both together so a live approvals toggle can never split them.
+    pub fn decide_policy(&self, command: &str) -> ShellDecision {
         let data = self.source.data(&self.root);
+        let force_ask = matches!(
+            data.policy,
+            ShellPolicy::Gateway {
+                command_approvals: true
+            }
+        );
+        let gateway = matches!(data.policy, ShellPolicy::Gateway { .. });
+        let decision = self.decide_with_data(data, command);
+        ShellDecision {
+            decision,
+            force_ask,
+            gateway,
+        }
+    }
+
+    fn decide_with_data(&self, data: GateData, command: &str) -> Decision {
         let read = |p: &Path| {
             let meta = std::fs::metadata(p).ok()?;
             // a regular file only: opening a FIFO would wait for a writer
@@ -578,14 +1334,29 @@ impl ShellGate {
             cwd: self.cwd.clone(),
             home: data.home,
             data_dir: data.data_dir,
+            protected_data_dir: data.protected_data_dir,
+            agent_bin_dir: data.agent_bin_dir,
             skills: data.skills,
             python: self.python,
             network_on: data.network_on,
             denied: self.denied.clone(),
             script_text: Some(&read),
+            policy: data.policy,
         };
         decide(command, &ctx)
     }
+
+    pub fn decide(&self, command: &str) -> Decision {
+        self.decide_policy(command).decision
+    }
+}
+
+/// A shell decision together with the origin policy flags it was taken under (S9).
+#[derive(Debug, Clone)]
+pub struct ShellDecision {
+    pub decision: Decision,
+    pub force_ask: bool,
+    pub gateway: bool,
 }
 
 /// The verbatim text of each command of `line` as a backend lists it in a permission ask: from
@@ -1190,6 +1961,29 @@ fn fold(text: &str) -> String {
     text.to_lowercase()
 }
 
+/// Does `text` name `path` as a path (not as a prefix of a longer name: `/data/writer` is not
+/// mentioned by `/data/writer-old`)?
+fn mentions_path(text: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(i) = text[from..].find(path) {
+        let at = from + i;
+        let end = at + path.len();
+        let next = text[end..].chars().next();
+        // Inverted boundary (issue #120 D1): the path matched unless the next character can
+        // continue a file name (letter/digit, `-` or `_`; `.` still separates a sibling file
+        // name). So `path.join("<ipc>","ipc.token")`, `'<ipc>'+…`, a heredoc body and
+        // `/data/writer-old` all behave: the first three name the folder, the last does not.
+        if !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
 /// Writer's IPC folder or a keychain tool, named anywhere in the text.
 fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     let flat = unquote(text)
@@ -1201,14 +1995,24 @@ fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     }
     let mut forms: Vec<String> = data_dir_spellings(ctx)
         .into_iter()
-        .map(|s| format!("{}/ipc", s.text))
+        .map(|s| {
+            if ctx.protected_data_dir {
+                s.text
+            } else {
+                format!("{}/ipc", s.text)
+            }
+        })
         .collect();
-    // a relative form, once the shell has moved somewhere the gate cannot follow
-    if let Some(leaf) = data_dir_leaf(ctx) {
-        forms.push(format!("{leaf}/ipc"));
+    // a relative form, once the shell has moved somewhere the gate cannot follow. Desktop only:
+    // on the host the data dir's leaf is the plain word `writer` (the CLI on PATH), so relative
+    // paths into the data dir are caught by `word_in_protected_data` instead.
+    if !ctx.protected_data_dir {
+        if let Some(leaf) = data_dir_leaf(ctx) {
+            forms.push(format!("{leaf}/ipc"));
+        }
     }
     let flat = fold(&flat);
-    forms.iter().any(|f| flat.contains(&fold(f)))
+    forms.iter().any(|f| mentions_path(&flat, &fold(f)))
 }
 
 /// The data folder's own name (`computer.writer.app`).
@@ -1217,6 +2021,69 @@ fn data_dir_leaf<'a>(ctx: &'a GateCtx) -> Option<&'a str> {
         .as_ref()
         .and_then(|d| d.file_name())
         .and_then(|n| n.to_str())
+}
+
+/// Does an unreadable line name the app data folder: its canonical path (or a home spelling),
+/// matched as a path, and on the desktop its leaf name too. On the host the leaf is the plain
+/// word `writer`, so only the full data-dir path counts.
+fn names_data_dir(text: &str, ctx: &GateCtx) -> bool {
+    let flat = fold(text);
+    data_dir_spellings(ctx)
+        .iter()
+        .any(|s| mentions_path(&flat, &fold(&s.text)))
+        || (!ctx.protected_data_dir
+            && data_dir_leaf(ctx).is_some_and(|leaf| mentions_path(&flat, &fold(leaf))))
+}
+
+/// Where the data-dir leaf ends in a folded shell word, matched at a path-component boundary
+/// (before: start or `/`; after: end, `/` or a glob wildcard). On the host the leaf `writer` is
+/// a plain word too, so it counts only on a path (a `/` before or after it): a bare word or a
+/// file named `writer.md` is not the data dir.
+fn data_leaf_end(word: &str, leaf: &str, host: bool) -> Option<usize> {
+    if leaf.is_empty() {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(rel) = word[from..].find(leaf) {
+        let at = from + rel;
+        let end = at + leaf.len();
+        let before = word[..at].chars().next_back();
+        let after = word[end..].chars().next();
+        // expansion and glob characters around the leaf still name the folder (issue #121 S5):
+        // `*computer.writer.app`, `computer.writer.app{,}`, `computer.writer.app$E`,
+        // `/data/writer{,}/...`, `/data/*writer/...` (leading glob) and similar shell spellings
+        let before_ok =
+            before.is_none_or(|c| matches!(c, '/' | '*' | '?' | '[' | ']' | '}' | '{' | '$' | '`'));
+        let after_ok = after.is_none_or(|c| {
+            matches!(
+                c,
+                '/' | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '$'
+                    | '`'
+                    | ':'
+                    | ','
+                    | ')'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '>'
+            )
+        });
+        let host_path = !host
+            || before == Some('/')
+            || matches!(after, Some('/' | '{' | '}'))
+            || after == Some('/');
+        if before_ok && after_ok && host_path {
+            return Some(end);
+        }
+        from = end;
+    }
+    None
 }
 
 /// One way a shell word spells the app data folder.
@@ -1282,7 +2149,11 @@ fn is_writer_launcher(word: &str, raw: &str, ctx: &GateCtx, pinned: bool) -> boo
         same_path(word, &format!("{}/bin/writer", s.text))
             && s.raw_starts
                 .is_none_or(|starts| pinned && starts.iter().any(|p| raw.starts_with(p)))
-    })
+    }) || ctx
+        .agent_bin_dir
+        .as_ref()
+        .and_then(|bin| bin.to_str())
+        .is_some_and(|bin| same_path(word, &format!("{}/writer", bin.trim_end_matches('/'))))
 }
 
 /// A word that starts with `~` but is written quoted or escaped (`'~/x'`, `\\~/x`) is no tilde
@@ -1385,7 +2256,8 @@ fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWor
         .filter(|(_, live)| *live)
         .find_map(|(w, _)| {
             let w = fold(w);
-            let rest = &w[w.find(&leaf)? + leaf.len()..];
+            let end = data_leaf_end(&w, &leaf, ctx.protected_data_dir)?;
+            let rest = &w[end..];
             Some(if rest.starts_with("/ip") {
                 DataWord::Ipc
             } else {
@@ -1405,6 +2277,36 @@ fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
         resolve(w, cwd, ctx).is_some_and(|p| {
             Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&ipc.to_string_lossy()))
         })
+    })
+}
+
+/// Host mode: is this a relative word the gate cannot resolve because the shell moved to an
+/// unknown directory (`cd "$D"`)? Any relative spelling (not absolute, not `~`, not a `-` flag)
+/// is refused: it could name the protected data dir (SPECs/server-mode-spec.md §5.4: any
+/// unresolved relative spelling is denied). A plain `notes.md` in a known cwd still resolves
+/// normally and is not touched by this rule.
+fn unresolved_relative(word: &str) -> bool {
+    if word.is_empty() || word.contains('\0') || word.starts_with('/') || word.starts_with('~') {
+        return false;
+    }
+    !word.starts_with('-')
+}
+
+/// Host mode: does a word, resolved from `cwd`, lead into the protected host data dir
+/// (`/data/writer`, read-only commands included)?
+fn word_in_protected_data(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
+    if !ctx.protected_data_dir {
+        return false;
+    }
+    let Some(data) = &ctx.data_dir else {
+        return false;
+    };
+    let value = word.split_once('=').map_or(word, |(_, v)| v);
+    [word, value].iter().any(|w| match resolve(w, cwd, ctx) {
+        Some(p) => {
+            Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&data.to_string_lossy()))
+        }
+        None => cwd.is_none() && unresolved_relative(w),
     })
 }
 
@@ -2065,6 +2967,19 @@ fn is_writer(seg: &Segment, whole: &str, ctx: &Cx) -> bool {
     })
 }
 
+/// Is this `writer` CLI call a read-only registered command (its second word names a shell
+/// command with `writes == false`)? A bare `writer` / `--help` asks. Used only by the host's
+/// plain-writer allow rule (D2/Decision 6).
+fn writer_cli_read_only(seg: &Segment) -> bool {
+    let Some(sub) = seg.words.get(1) else {
+        return false;
+    };
+    if sub.contains('=') || sub.starts_with('-') || seg.word_live.get(1).copied().unwrap_or(false) {
+        return false;
+    }
+    crate::cli::registry::shell_commands().any(|c| c.name == sub && !c.writes)
+}
+
 /// A `writer ...` call is Writer's tool, not a skill script: its arguments (`files=` a skill's
 /// folder, `code=@x.py`) are data for that tool, which checks them itself (`run_python` runs a
 /// skill's script as the skill, `skill_run`, the grants). The one thing the shell adds is
@@ -2556,7 +3471,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     // for the questions asked of the text itself, not of the scanner's words
     let joined = join_continued_lines(command);
     let Some(segments) = scan_gate(command) else {
-        return if data_dir_leaf(ctx).is_some_and(|l| fold(&joined).contains(&fold(l))) {
+        return if names_data_dir(&joined, ctx) {
             // a line the gate cannot read that names the data folder: not told from its token
             Verdict::new(Decision::deny(DATA_FOLDER_LIVE, None), "secrets", None)
         } else if names_gated(command, ctx) {
@@ -2585,17 +3500,46 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     let mut program: Option<String> = None;
     let mut rule = "ask";
     let mut prev: Option<&Segment> = None;
+    // On the host a `writer` CLI call or a `cd` is a plain PATH step only when the shell adds
+    // nothing around it: no redirection and no live expansion (`writer $(cmd)`, `writer help >
+    // out`, `cd /tmp > out` are not the documented read-only route).
+    let plain_writer = |s: &Segment| {
+        // D2 (Decision 6): on the host a `writer` segment is the plain documented PATH route
+        // only when the program is the very first word (no `VAR=…`, `env`, `LD_PRELOAD` or
+        // wrapper), nothing is redirected, no word is live, and the CLI command itself is a
+        // read-only one (writing commands such as `delete`/`move`/`title set=` go through the
+        // normal gateway policy)
+        is_writer(s, command, ctx)
+            && program_index(s) == 0
+            && !s.word_live.first().copied().unwrap_or(false)
+            && s.redirects.is_empty()
+            && !s.word_live.iter().any(|live| *live)
+            && writes_files(s, command) == Rest::Allow
+            && writer_cli_read_only(s)
+    };
+    let plain_cd =
+        |s: &Segment| is_cd(s) && s.redirects.is_empty() && !s.word_live.iter().any(|live| *live);
     for (index, seg) in segments.iter().enumerate() {
         let start = first_command(seg);
         let name = seg.words.get(start).map(|w| basename(w).to_string());
         if program.is_none() {
             program = name.clone();
         }
+        let prog_index = program_index(seg);
         let words_in_ipc = seg
             .words
             .iter()
-            .chain(seg.redirects.iter().map(|r| &r.target))
-            .any(|w| word_in_ipc(w, at.as_deref(), ctx));
+            .enumerate()
+            .map(|(i, w)| (w, i == prog_index))
+            .chain(seg.redirects.iter().map(|r| (&r.target, false)))
+            .any(|(w, is_program)| {
+                // a bare program name (no path separator) is the CLI on PATH, not a literal
+                // path for the protected-data check; argument words like `writer/secrets.json`
+                // are still checked
+                word_in_ipc(w, at.as_deref(), ctx)
+                    || (!(is_program && !w.contains('/'))
+                        && word_in_protected_data(w, at.as_deref(), ctx))
+            });
         let program_live = seg
             .word_live
             .get(program_index(seg))
@@ -2701,12 +3645,26 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
         let moved = is_cd(seg).then(|| after_cd(seg, at.as_deref(), ctx));
         if !replaced {
             // a command the gate did not replace has to be read-only, or the line asks
-            let readonly = if let Some(to) = &moved {
+            let readonly = if ctx.protected_data_dir && is_writer(seg, command, ctx) {
+                // on the host a plain `writer ...` call is the CLI on PATH, the documented shell
+                // route, not an access to the data dir (the CLI checks its own arguments); a
+                // redirect or live expansion around it is not a plain call
+                plain_writer(seg)
+            } else if let Some(to) = &moved {
                 // a `cd` reads nothing itself, but what follows runs where it went
                 cd_stays_inside(seg, to.as_deref(), &ctx.root)
             } else {
-                segment_text(seg, command)
-                    .is_none_or(|t| shell_readonly::is_read_only(t, Some(&ctx.root)))
+                segment_text(seg, command).is_none_or(|t| {
+                    shell_readonly::is_read_only_with_home(
+                        t,
+                        Some(&ctx.root),
+                        if ctx.protected_data_dir {
+                            ctx.home.as_deref()
+                        } else {
+                            None
+                        },
+                    )
+                })
             } && writes_files(seg, command) == Rest::Allow;
             if runs || asks || !readonly {
                 rest = Rest::Ask;
@@ -2748,7 +3706,30 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             program,
         );
     }
-    if !asks && shell_readonly::is_read_only(command, Some(&ctx.root)) {
+    // on the host the plain `writer` CLI on PATH is the documented shell route, allowed as a
+    // command of its own (the CLI checks its arguments; data-dir accesses were already denied)
+    // even after a `cd` outside the vault (the PATH-vs-data-dir split does not depend on cwd)
+    let host_writer_cli = ctx.protected_data_dir
+        && segments.iter().any(&plain_writer)
+        && segments.iter().all(|s| {
+            plain_writer(s)
+                || plain_cd(s)
+                || segment_text(s, command).is_some_and(|t| {
+                    shell_readonly::is_read_only_with_home(t, Some(&ctx.root), ctx.home.as_deref())
+                })
+        });
+    if !asks
+        && (host_writer_cli
+            || shell_readonly::is_read_only_with_home(
+                command,
+                Some(&ctx.root),
+                if ctx.protected_data_dir {
+                    ctx.home.as_deref()
+                } else {
+                    None
+                },
+            ))
+    {
         return Verdict::new(Decision::Allow, "readonly", program);
     }
     Verdict::new(Decision::Ask, "ask", program)
@@ -2982,6 +3963,8 @@ mod tests {
         python: bool,
         denied: Vec<String>,
         scripts: HashMap<String, String>,
+        #[serde(default)]
+        agent_bin_dir: Option<String>,
     }
 
     #[derive(Deserialize, Debug, Default)]
@@ -2997,6 +3980,20 @@ mod tests {
     }
 
     #[derive(Deserialize)]
+    #[serde(
+        tag = "kind",
+        rename_all = "camelCase",
+        rename_all_fields = "camelCase"
+    )]
+    enum CasePolicy {
+        Normal,
+        Gateway {
+            #[serde(default)]
+            command_approvals: bool,
+        },
+    }
+
+    #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Case {
         name: String,
@@ -3004,6 +4001,8 @@ mod tests {
         network_on: Option<bool>,
         python: Option<bool>,
         cwd: Option<String>,
+        #[serde(default)]
+        policy: Option<CasePolicy>,
         #[serde(default)]
         expect: Option<Expect>,
     }
@@ -3082,6 +4081,8 @@ mod tests {
             cwd: case.cwd.clone().unwrap_or_else(|| v.ctx.cwd.clone()).into(),
             home: Some(v.ctx.home.clone().into()),
             data_dir: Some(v.ctx.data_dir.clone().into()),
+            protected_data_dir: false,
+            agent_bin_dir: v.ctx.agent_bin_dir.clone().map(PathBuf::from),
             skills: v
                 .ctx
                 .skills
@@ -3098,6 +4099,12 @@ mod tests {
             python: case.python.unwrap_or(v.ctx.python),
             denied: v.ctx.denied.clone(),
             script_text: Some(&read),
+            policy: match case.policy {
+                None | Some(CasePolicy::Normal) => ShellPolicy::Normal,
+                Some(CasePolicy::Gateway { command_approvals }) => {
+                    ShellPolicy::Gateway { command_approvals }
+                }
+            },
         };
         decide(&case.input, &ctx)
     }
@@ -3143,6 +4150,7 @@ mod tests {
             cwd: None,
             network_on: None,
             python: None,
+            policy: None,
             expect: None,
         };
         let skill = run(&v, &case("python3 .agents/skills/aws/scripts/run.py"));
@@ -3183,6 +4191,48 @@ mod tests {
         }
     }
 
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HostVectors {
+        host_ctx: CtxJson,
+        host_cases: Vec<Case>,
+    }
+
+    /// The host shell-gate vectors (SPECs/server-mode-spec.md §5.4/§8): the protected data dir
+    /// and the agent child's HOME. A read-only command inside `/data/writer` is denied; `~` is
+    /// `/data/agents/home`.
+    #[test]
+    fn the_host_vectors_pin_the_protected_data_dir_and_child_home() {
+        let raw = std::fs::read_to_string(FILE).unwrap();
+        let v: HostVectors = serde_json::from_str(&raw).expect("host vectors parse");
+        assert!(v.host_cases.len() >= 5);
+        for case in &v.host_cases {
+            let read = |p: &Path| v.host_ctx.scripts.get(p.to_str()?).cloned();
+            let ctx = GateCtx {
+                root: v.host_ctx.root.clone().into(),
+                cwd: case
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| v.host_ctx.cwd.clone())
+                    .into(),
+                home: Some(v.host_ctx.home.clone().into()),
+                data_dir: Some(v.host_ctx.data_dir.clone().into()),
+                protected_data_dir: true,
+                agent_bin_dir: v.host_ctx.agent_bin_dir.clone().map(PathBuf::from),
+                skills: Vec::new(),
+                network_on: v.host_ctx.network_on,
+                python: case.python.unwrap_or(v.host_ctx.python),
+                denied: Vec::new(),
+                script_text: Some(&read),
+                policy: ShellPolicy::Normal,
+            };
+            let got = describe(&decide(&case.input, &ctx));
+            let want = case.expect.as_ref().expect("expect");
+            assert_eq!(got.kind, want.kind, "{}: {got:?}", case.name);
+            assert_eq!(got.reason, want.reason, "{}", case.name);
+        }
+    }
+
     /// The one table of the gate (`shared/shell-gate-vectors.json`): every case's outcome, the
     /// exact rewritten command, reason and note.
     #[test]
@@ -3208,5 +4258,246 @@ mod tests {
             assert_eq!(got.rest, want.rest, "{}", case.name);
         }
         assert!(dump.is_empty(), "no expectation:\n{}", dump.join("\n"));
+    }
+    // ---- gateway shell policy (SPECs/server-mode-spec.md §6.7) ----
+
+    struct PolicySource {
+        approvals: bool,
+        host: bool,
+    }
+
+    impl GateSource for PolicySource {
+        fn data(&self, _root: &Path) -> GateData {
+            if self.host {
+                GateData {
+                    data_dir: Some(PathBuf::from("/data/writer")),
+                    home: Some(PathBuf::from("/data/agents/home")),
+                    protected_data_dir: true,
+                    gateway_command_approvals: self.approvals,
+                    ..GateData::default()
+                }
+            } else {
+                GateData {
+                    gateway_command_approvals: self.approvals,
+                    ..GateData::default()
+                }
+            }
+        }
+    }
+
+    fn policy_gate(origin: crate::agent::session::SessionOrigin, approvals: bool) -> ShellGate {
+        let source = std::sync::Arc::new(OriginGateSource {
+            inner: std::sync::Arc::new(PolicySource {
+                approvals,
+                host: false,
+            }),
+            origin,
+        });
+        ShellGate::new(
+            source,
+            PathBuf::from("/vault"),
+            PathBuf::from("/vault"),
+            false,
+            Vec::new(),
+        )
+    }
+
+    /// A host-chat gate over the host data dir facts (`/data/writer` protected, child HOME
+    /// `/data/agents/home`).
+    fn host_policy_gate(approvals: bool) -> ShellGate {
+        let source = std::sync::Arc::new(OriginGateSource {
+            inner: std::sync::Arc::new(PolicySource {
+                approvals,
+                host: true,
+            }),
+            origin: crate::agent::session::SessionOrigin::HostGateway,
+        });
+        ShellGate::new(
+            source,
+            PathBuf::from("/data/vault"),
+            PathBuf::from("/data/vault"),
+            true,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn gateway_origins_deny_every_shell_call_when_command_approvals_are_off() {
+        use crate::agent::session::SessionOrigin;
+        for origin in [SessionOrigin::HostGateway, SessionOrigin::HostControl] {
+            let gate = policy_gate(origin, false);
+            assert!(!gate.forces_ask());
+            for command in ["ls", "cat a.md", "rm a.md"] {
+                assert!(
+                    matches!(gate.decide(command), Decision::Deny { .. }),
+                    "{command} must be denied with command approvals off"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_origins_ask_for_every_shell_call_when_command_approvals_are_on() {
+        use crate::agent::session::SessionOrigin;
+        for origin in [SessionOrigin::HostGateway, SessionOrigin::HostControl] {
+            let gate = policy_gate(origin, true);
+            assert!(gate.forces_ask());
+            for command in ["ls", "cat a.md", "rm a.md"] {
+                assert_eq!(
+                    gate.decide(command),
+                    Decision::Ask,
+                    "{command} must ask with command approvals on"
+                );
+            }
+            let encoded = crate::agent::claude_stream::encode_hook_answer_with(
+                "req-1",
+                &Decision::Ask,
+                &serde_json::json!({"command": "ls"}),
+                true,
+            );
+            assert!(
+                encoded.contains("\"permissionDecision\":\"ask\""),
+                "{encoded}"
+            );
+            let plain = crate::agent::claude_stream::encode_hook_answer(
+                "req-1",
+                &Decision::Ask,
+                &serde_json::json!({"command": "ls"}),
+            );
+            assert!(!plain.contains("permissionDecision"), "{plain}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_origin_keeps_the_normal_gate_rules_even_with_gateway_approvals_on() {
+        use crate::agent::session::SessionOrigin;
+        let gate = policy_gate(SessionOrigin::Desktop, true);
+        assert!(!gate.forces_ask());
+        assert!(!gate.is_gateway());
+        assert_eq!(gate.decide("ls"), Decision::Allow);
+        assert_eq!(gate.decide("rm a.md"), Decision::Ask);
+    }
+
+    #[test]
+    fn gateway_approvals_never_turn_a_hard_deny_into_an_approvable_card() {
+        let gate = host_policy_gate(true);
+        assert!(gate.is_gateway());
+        assert!(gate.forces_ask());
+        for command in [
+            "cat /data/writer/secrets.json",
+            "cd /data && cat writer/secrets.json",
+            "pip install x",
+            "printf x > .obsidian/app.json",
+        ] {
+            assert!(
+                matches!(gate.decide(command), Decision::Deny { .. }),
+                "{command} must stay denied under gateway approvals on"
+            );
+        }
+        assert_eq!(gate.decide("ls"), Decision::Ask);
+        // quoted / concatenated / escaped spellings cannot slip past the vault-config deny
+        for command in [
+            "printf x > .ob\"\"sidian/app.json",
+            "printf x > '.obsidian/app.json'",
+            "printf x > .\\obsidian/app.json",
+            "printf x > .git/config",
+            "a=.obs; b=idian; printf x > ${a}${b}/app.json",
+            "a=.obs; b=idian; mkdir -p ${a}${b}",
+            "printf x > $'\\x2eobsidian/app.json'",
+        ] {
+            assert!(
+                matches!(gate.decide(command), Decision::Deny { .. }),
+                "{command} must be denied under gateway approvals on"
+            );
+        }
+        // a rewrite whose resulting line writes vault config is denied, not offered as a card
+        let prompt = "python3 -c 'print(1)' > .ob\"\"sidian/app.json";
+        assert!(matches!(gate.decide(prompt), Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn gateway_expansion_guard_checks_write_targets_only() {
+        let v = vectors();
+        let case = |input: &str| Case {
+            name: String::new(),
+            input: input.into(),
+            cwd: None,
+            network_on: None,
+            python: None,
+            policy: Some(CasePolicy::Gateway {
+                command_approvals: true,
+            }),
+            expect: None,
+        };
+        for line in [
+            "python3 .agents/skills/x/scripts/run.py go",
+            "python3 -c 'print([1,2])'",
+        ] {
+            let decision = run(&v, &case(line));
+            assert!(
+                matches!(decision, Decision::Rewrite { .. }),
+                "{line} must stay a rewrite card, got {decision:?}"
+            );
+        }
+        for line in [
+            "printf '2 * 3\\n' > notes/a.md",
+            "printf '%s\\n' \"price?\" > notes/a.md",
+            "echo \"see [docs](x)\" > notes/a.md",
+            "rm notes/temp[1].txt",
+            "git commit -m \"fix [1]\"",
+            "echo $(date) > notes/a.md",
+        ] {
+            assert_eq!(
+                run(&v, &case(line)),
+                Decision::Ask,
+                "{line} must ask under gateway approvals"
+            );
+        }
+        for line in [
+            "printf x > .obsidi?n/app.json",
+            "printf x > .{obsidian}/app.json",
+            "printf x > $(printf .obsidian)/app.json",
+            "rm .obsidi?n/app.json",
+        ] {
+            assert!(
+                matches!(run(&v, &case(line)), Decision::Deny { .. }),
+                "{line} must stay denied"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decision_reads_its_policy_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting {
+            source: PolicySource,
+            reads: std::sync::Arc<AtomicUsize>,
+        }
+        impl GateSource for Counting {
+            fn data(&self, root: &Path) -> GateData {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.source.data(root)
+            }
+        }
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let gate = ShellGate::new(
+            std::sync::Arc::new(Counting {
+                source: PolicySource {
+                    approvals: false,
+                    host: false,
+                },
+                reads: std::sync::Arc::clone(&reads),
+            }),
+            PathBuf::from("/v"),
+            PathBuf::from("/v"),
+            false,
+            Vec::new(),
+        );
+        let decided = gate.decide_policy("ls");
+        assert!(!decided.force_ask);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        reads.store(0, Ordering::SeqCst);
+        let _ = gate.answer_ask("ls", &[]);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }

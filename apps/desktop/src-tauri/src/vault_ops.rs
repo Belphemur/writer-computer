@@ -218,6 +218,67 @@ fn confine_by(root: &Path, input: &str, rules: &Rules<'_>) -> Result<Confined, V
     })
 }
 
+/// The lexical (before any symlink resolution) vault-relative form of `input`: `/`-separated
+/// plain components, refusing `..`, absolute paths outside `root` and the vault root itself.
+/// `root` must be canonical for absolute inputs using its real spelling.
+pub fn lexical_rel(root: &Path, input: &str) -> Result<String, VaultOpError> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(VaultOpError::Invalid("empty path".into()));
+    }
+    let p = Path::new(input);
+    let owned: PathBuf;
+    let rel: &Path = if p.is_absolute() {
+        if let Ok(rel) = p.strip_prefix(root) {
+            owned = rel.to_path_buf();
+        } else {
+            let canon = root
+                .canonicalize()
+                .map_err(|e| VaultOpError::Io(e.to_string()))?;
+            if let Ok(rel) = p.strip_prefix(&canon) {
+                owned = rel.to_path_buf();
+            } else {
+                // An absolute path spelled through a symlinked ancestor (macOS `/tmp` →
+                // `/private/tmp`, a vault reached through an alias): the outermost ancestor
+                // whose canonical form is the canonical root keeps the spelling's relative
+                // part. `..` is refused first, and the vault-relative result is validated by
+                // `plain_parts`.
+                if p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(VaultOpError::Invalid(format!(
+                        "{input} has ..: paths are relative to the vault root, never the working directory"
+                    )));
+                }
+                let mut matched: Option<PathBuf> = None;
+                for anc in p.ancestors().skip(1) {
+                    if anc.canonicalize().ok().as_deref() == Some(canon.as_path()) {
+                        matched = Some(p.strip_prefix(anc).unwrap_or(p).to_path_buf());
+                    }
+                }
+                match matched {
+                    Some(rel) => owned = rel,
+                    None => {
+                        return Err(VaultOpError::Invalid(format!(
+                            "{input} is outside the vault"
+                        )))
+                    }
+                }
+            }
+        }
+        &owned
+    } else {
+        p
+    };
+    let parts = plain_parts(input, rel)?;
+    if parts.is_empty() {
+        return Err(VaultOpError::Invalid(format!(
+            "{input} is the vault root, not a file"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
 fn protected(input: &str, name: &str) -> VaultOpError {
     VaultOpError::Invalid(format!(
         "{input} is inside {name}, which Writer never reads or writes"
@@ -1624,6 +1685,28 @@ mod tests {
         assert_eq!(std::fs::read(&abs).unwrap(), b"two");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lexical_rel_strips_an_absolute_alias_ancestor_and_refuses_dot_dot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("real/vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Home.md"), "x").unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        // absolute path spelled through the alias resolves to the same vault-relative path
+        assert_eq!(
+            lexical_rel(&root, alias.join("Home.md").to_str().unwrap()).unwrap(),
+            "Home.md"
+        );
+        // `..` in the alias spelling is refused, never resolved
+        let traversal = format!("{}/../vault/Home.md", alias.display());
+        assert!(lexical_rel(&root, &traversal).is_err());
+        // outside the vault is still refused
+        assert!(lexical_rel(&root, base.join("elsewhere.md").to_str().unwrap()).is_err());
+    }
+
     #[test]
     fn accepts_relative_and_absolute_inside() {
         let (_d, r) = root();
@@ -2759,7 +2842,7 @@ mod tests {
             ("telemetry.rs", (1, "app data: the consent record")),
             ("updater.rs", (1, "app data: the updater state")),
             ("logging.rs", (1, "app log folder: a pid file")),
-            ("config.rs", (4, "settings files (global and `.writer/config`)")),
+            ("config.rs", (2, "workspace settings files (`.writer/config`)")),
             ("spellcheck/dictionaries.rs", (3, "app data: downloaded dictionaries")),
             ("commands/recents.rs", (1, "app data: the recents list")),
             ("commands/workspace.rs", (2, "app data: window and workspace state")),
@@ -2830,6 +2913,10 @@ mod tests {
             (
                 "features/excalidraw/rust/cli.rs",
                 (2, "a drawing, not eligible"),
+            ),
+            (
+                "features/gateway/rust/core/test_support.rs",
+                (1, "test fakes writing inside a tempdir only"),
             ),
         ]);
         for (file, n) in &found {

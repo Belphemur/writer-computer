@@ -1,0 +1,103 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Plan the Q4 review",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": "Demo",
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 120,
+      "outputTokens": 45,
+      "costUsd": 0.0123
+    },
+    "preview": "Summarise the notes tagged #client."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-user-1",
+      "at": 1794906725123,
+      "text": "> [from @a.md, lines 4294967296-4294967297]\n> quoted line\n> [from @\"a\"x, lines 1-2]\n> quoted line\n\nHello malformed.",
+      "selections": [
+        {
+          "path": "A.md",
+          "from": 1,
+          "to": 2,
+          "text": "ok"
+        },
+        {
+          "path": "D.md",
+          "from": 0,
+          "to": 4294967295,
+          "text": "max"
+        }
+      ],
+      "summaries": [
+        {
+          "chatId": "p1",
+          "title": "Parent",
+          "text": "sum",
+          "replay": true
+        },
+        {
+          "chatId": "p4",
+          "title": "FalseReplay",
+          "text": "sum",
+          "replay": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "id": "m-asst-1",
+      "at": 1794906785123,
+      "text": "Reply with a valid reason.",
+      "reason": "max-turns",
+      "tools": [
+        {
+          "id": "toolu_1",
+          "tool": "Bash",
+          "input": {
+            "command": "ls"
+          },
+          "outcome": "ok"
+        },
+        {
+          "id": "toolu_2",
+          "tool": "Read",
+          "input": {
+            "file_path": "a.md"
+          },
+          "outcome": "ok",
+          "sub": {
+            "role": null,
+            "name": "worker",
+            "model": null,
+            "status": "completed",
+            "summary": ""
+          }
+        }
+      ]
+    }
+  ],
+  "sessionChanges": [
+    {
+      "path": "Second.md",
+      "status": "added",
+      "added": 2,
+      "removed": 0
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Plan the Q4 review\nwriter-chat-session-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-project: Demo\nwriter-chat-project-path: Projects/Demo\nwriter-chat-cli-version: \"2.1.325\"\nwriter-chat-model: claude-sonnet-5-5\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\nwriter-chat-usage:\n  inputTokens: 120\n  outputTokens: 45\n  costUsd: 0.0123\nwriter-chat-preview: \"Summarise the notes tagged #client.\"\n---\n\n<!-- writer:session-changes {\"files\":[{\"path\":\"Second.md\",\"status\":\"added\",\"added\":2,\"removed\":0}]} -->\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123,\"selections\":[{\"path\":\"A.md\",\"from\":1,\"to\":2,\"text\":\"ok\"},{\"path\":\"D.md\",\"from\":0,\"to\":4294967295,\"text\":\"max\"}],\"summaries\":[{\"chatId\":\"p1\",\"title\":\"Parent\",\"text\":\"sum\",\"replay\":true},{\"chatId\":\"p4\",\"title\":\"FalseReplay\",\"text\":\"sum\",\"replay\":false}]} -->\n\n> [from @a.md, lines 4294967296-4294967297]\n> quoted line\n> [from @\"a\"x, lines 1-2]\n> quoted line\n\nHello malformed.\n\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {\"id\":\"m-asst-1\",\"at\":1794906785123,\"reason\":\"max-turns\"} -->\n\nReply with a valid reason.\n\n<!-- writer:tools [{\"id\":\"toolu_1\",\"tool\":\"Bash\",\"input\":{\"command\":\"ls\"},\"outcome\":\"ok\"},{\"id\":\"toolu_2\",\"tool\":\"Read\",\"input\":{\"file_path\":\"a.md\"},\"outcome\":\"ok\",\"sub\":{\"role\":null,\"name\":\"worker\",\"model\":null,\"status\":\"completed\",\"summary\":\"\"}}] -->\n"
+}

@@ -867,11 +867,9 @@ fn a_note_edited_while_writer_was_closed_is_a_candidate_of_the_first_scan_after_
 
 #[test]
 fn the_git_feature_opens_before_the_index_scan_of_a_window() {
-    let src = include_str!("../commands/workspace.rs");
-    let open = src.find("on_workspace_open(").expect("the feature hook");
-    let scan = src
-        .find("ensure_index_with(&handle")
-        .expect("the index open");
+    let src = include_str!("../workspace.rs");
+    let open = src.find("workspace_open(").expect("the feature hook");
+    let scan = src.find("ensure_index_with(").expect("the index open");
     assert!(open < scan, "register the stamper before the first scan");
 }
 

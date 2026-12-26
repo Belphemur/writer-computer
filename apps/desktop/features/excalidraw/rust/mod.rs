@@ -30,7 +30,7 @@ mod lint;
 mod lz;
 
 use crate::cli::registry::CommandSpec;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, InvokeHandler, TauriFeature};
 use crate::index::kinds::FileKind;
 use crate::ipc::IpcCommand;
 use crate::managed_skills::{BundledFile, BundledSkill};
@@ -65,18 +65,13 @@ static SKILLS: &[BundledSkill] = &[
     },
 ];
 
-impl<R: Runtime> Feature<R> for Excalidraw {
+impl Feature for Excalidraw {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
 
     fn settings_source(&self) -> Option<&'static str> {
         Some(include_str!("../settings.schema.json"))
-    }
-
-    /// `plugin:excalidraw|*`; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
     fn cli_commands(&self) -> &'static [CommandSpec] {
@@ -93,6 +88,13 @@ impl<R: Runtime> Feature<R> for Excalidraw {
 
     fn skills(&self) -> &'static [BundledSkill] {
         SKILLS
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Excalidraw {
+    /// `plugin:excalidraw|*`; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 

@@ -1,0 +1,168 @@
+// The `server` feature's `agentRemoteChats` entry (SPECs/server-mode-spec.md §3.6): a chat owned
+// by a configured host resolves to a remote chat target whose follow/read/ction/handoff methods
+// run over the persistent control connection. Off or with no matching host configured it returns
+// null (the pane stays local-only).
+import type {
+  AgentRemoteChat,
+  AgentRemoteChatContribution,
+  RemoteActionReply,
+  RemoteEventEnvelope,
+  RemoteFollowEvent,
+  RemoteFollowHandlers,
+  RemoteFollowSnapshot,
+  RemoteReadResult,
+  RemoteTakeoverResult,
+} from "@/lib/features/remote-chats";
+import * as ipc from "./ipc";
+
+type ServerRemoteChat = AgentRemoteChat<RemoteFollowEvent>;
+
+const snapshotOf = (raw: ipc.FollowSnapshot): RemoteFollowSnapshot => ({
+  chatId: raw.chatId,
+  ownerDeviceId: raw.ownerDeviceId,
+  ownerEpoch: raw.ownerEpoch,
+  ...(raw.summary ? { summary: raw.summary } : {}),
+  state: raw.state,
+  ...(raw.sessionId ? { sessionId: raw.sessionId } : {}),
+  afterSeq: raw.afterSeq,
+  events: raw.events.map((e) => ({
+    chatId: e.chatId,
+    seq: e.seq,
+    event: e.event as unknown as RemoteFollowEvent,
+  })),
+  resync: raw.resync,
+});
+
+const targetFor = (
+  host: ipc.HostRecord,
+  state: "remote-online" | "remote-offline",
+  hostName: string,
+): ServerRemoteChat => ({
+  ownerDeviceId: host.deviceId,
+  ownerName: hostName,
+  hostName: host.name,
+  state,
+  async follow(
+    opts: { chatId: string; afterSeq?: number },
+    handlers: RemoteFollowHandlers<RemoteFollowEvent>,
+  ): Promise<() => void> {
+    let subscriptionId: number | null = null;
+    const pendingEvents: ipc.FollowEventPayload[] = [];
+    const pendingResyncs: ipc.FollowResyncPayload[] = [];
+    const deliverEvent = (p: ipc.FollowEventPayload) => {
+      if (p.hostId !== host.id) return;
+      if (subscriptionId === null) {
+        pendingEvents.push(p);
+        return;
+      }
+      if (p.subscriptionId !== subscriptionId) return;
+      const envelope: RemoteEventEnvelope = {
+        chatId: opts.chatId,
+        seq: p.seq,
+        event: p.event as unknown as RemoteFollowEvent,
+      };
+      handlers.onEvent(envelope);
+    };
+    const deliverResync = (p: ipc.FollowResyncPayload) => {
+      if (p.hostId !== host.id) return;
+      if (subscriptionId === null) {
+        pendingResyncs.push(p);
+        return;
+      }
+      if (p.subscriptionId !== subscriptionId) return;
+      handlers.onResync(snapshotOf(p.snapshot));
+    };
+    const offEvent = await ipc.listenFollowEvent(deliverEvent);
+    const offResync = await ipc.listenFollowResync(deliverResync);
+    let reply: ipc.FollowSubscribeReply;
+    try {
+      reply = await ipc.followSubscribe(host.id, opts.chatId, opts.afterSeq ?? null);
+    } catch (e) {
+      offEvent();
+      offResync();
+      throw e;
+    }
+    subscriptionId = reply.subscriptionId;
+    handlers.onSnapshot(snapshotOf(reply.snapshot));
+    for (const p of pendingEvents) deliverEvent(p);
+    for (const p of pendingResyncs) deliverResync(p);
+    let stopped = false;
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      offEvent();
+      offResync();
+      if (subscriptionId !== null) {
+        void ipc.followUnsubscribe(host.id, subscriptionId).catch(() => {});
+      }
+    };
+  },
+  async read(chatId: string): Promise<RemoteReadResult> {
+    const reply = await ipc.chatRead(host.id, chatId);
+    return { markdown: reply.markdown, summary: reply.summary };
+  },
+  async action(chatId: string, action: string, title?: string): Promise<RemoteActionReply> {
+    const reply = await ipc.chatAction(host.id, chatId, action, title ?? null);
+    return { summary: reply.summary ?? undefined };
+  },
+  async takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult> {
+    const reply = await ipc.ownershipTake(host.id, chatId, requestId);
+    return { markdown: reply.markdown, epoch: reply.epoch };
+  },
+  async cancelTakeOver(chatId: string, requestId: string): Promise<boolean> {
+    return ipc.ownershipTakeCancel(host.id, chatId, requestId);
+  },
+  async moveToServer(chatId: string): Promise<RemoteTakeoverResult> {
+    const reply = await ipc.moveChatToHost(host.id, chatId);
+    return { markdown: reply.markdown, epoch: reply.epoch };
+  },
+});
+
+const onlineState = async (host: ipc.HostRecord): Promise<"remote-online" | "remote-offline"> => {
+  try {
+    const check = await ipc.testConnection(host.id);
+    return check.status === "connected" ? "remote-online" : "remote-offline";
+  } catch {
+    return "remote-offline";
+  }
+};
+
+export const serverRemoteChats: AgentRemoteChatContribution = {
+  id: "server.remote-chats",
+  async remoteChat({ ownerDeviceId }) {
+    if (!ownerDeviceId) return null;
+    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
+    const host = hosts.find((h) => h.deviceId === ownerDeviceId);
+    if (!host) return null;
+    const check = await ipc.testConnection(host.id).catch(() => null);
+    const online = check?.status === "connected";
+    return targetFor(
+      host,
+      online ? "remote-online" : "remote-offline",
+      check?.hostName ?? host.name,
+    );
+  },
+  async moveTarget() {
+    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
+    let fallback: ServerRemoteChat | null = null;
+    for (const host of hosts) {
+      const info = await ipc.hostInfo(host.id).catch(() => null);
+      // the host can only drive a moved chat when a host feature owning agent sessions is live
+      const live = (info?.features ?? []).some((f) => f === "gateway" || f === "agent");
+      if (!info || !live) continue;
+      const state = await onlineState(host);
+      const target = targetFor(host, state, host.name);
+      if (state === "remote-online") return target;
+      fallback ??= target;
+    }
+    return fallback;
+  },
+  async hasHost() {
+    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
+    return hosts.length > 0;
+  },
+  async canMoveChat({ owner }) {
+    if (!owner) return true;
+    return ipc.canMoveChat(owner).catch(() => false);
+  },
+};

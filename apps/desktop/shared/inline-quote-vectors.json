@@ -120,6 +120,41 @@
       "name": "a path with a space, unquoted",
       "text": "> [from @a b.md, lines 1-1]\n> x\nok",
       "stripped": "> [from @a b.md, lines 1-1] > x ok"
+    },
+    {
+      "name": "a line number beyond u32 is not a quote header",
+      "text": "> [from @a.md, lines 4294967296-1]\n> x\nok",
+      "stripped": "> [from @a.md, lines 4294967296-1] > x ok"
+    },
+    {
+      "name": "the max u32 line numbers are a quote",
+      "text": "> [from @a.md, lines 0-4294967295]\n> x\ncomment",
+      "stripped": "comment"
+    },
+    {
+      "name": "a quoted mention with trailing text is not a mention token",
+      "text": "> [from @\"a\"x, lines 1-2]\n> x\nok",
+      "stripped": "> [from @\"a\"x, lines 1-2] > x ok"
+    },
+    {
+      "name": "a quoted mention with trailing punctuation is not a mention token",
+      "text": "> [from @\"a\",, lines 1-2]\n> x\nok",
+      "stripped": "> [from @\"a\",, lines 1-2] > x ok"
+    },
+    {
+      "name": "a path split at a U+FEFF is not one mention token",
+      "text": "> [from @a\uFEFFb.md, lines 1-1]\n> x\nkept",
+      "stripped": "> [from @a b.md, lines 1-1] > x kept"
+    },
+    {
+      "name": "a path split at a U+0085 is not one mention token",
+      "text": "> [from @a\u0085b.md, lines 1-1]\n> x\nkept",
+      "stripped": "> [from @a b.md, lines 1-1] > x kept"
+    },
+    {
+      "name": "a quoted path keeps a U+FEFF inside the quote",
+      "text": "> [from @\"a\uFEFFb.md\", lines 1-1]\n> x\ncomment",
+      "stripped": "comment"
     }
   ]
 }

@@ -706,7 +706,7 @@ fn a_native_skill_is_loaded_once_and_an_off_or_invalid_one_is_refused_in_the_lau
     // them from, not a copy), then the skills'
     let keychain: Vec<String> = shell_deny_patterns(None)
         .iter()
-        .map(|p| format!("Bash({p})"))
+        .flat_map(|p| ["Bash", "Monitor"].map(|s| format!("{s}({p})")))
         .collect();
     let mut want: Vec<&str> = vec!["WebFetch"];
     want.extend(keychain.iter().map(String::as_str));

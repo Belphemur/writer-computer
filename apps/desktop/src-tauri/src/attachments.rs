@@ -22,6 +22,7 @@ struct Shared {
     import_extensions: Vec<String>,
     render_extensions: Vec<String>,
     document_extensions: Vec<String>,
+    wikilink_breakers: Vec<String>,
     document_max_bytes: u64,
     mime_extensions: std::collections::HashMap<String, String>,
     default_folder: String,
@@ -137,6 +138,15 @@ pub fn document_extensions() -> &'static [String] {
 /// The largest document the reader opens (`documentMaxBytes`): a PDF is read whole into the webview.
 pub fn document_max_bytes() -> u64 {
     SHARED.document_max_bytes
+}
+
+/// The characters that end or split a wikilink (`wikilinkBreakers`): a path holding one is
+/// embedded as a markdown image, not a `![[...]]` link.
+pub fn has_wikilink_breaker(s: &str) -> bool {
+    SHARED
+        .wikilink_breakers
+        .iter()
+        .any(|c| s.contains(c.as_str()))
 }
 
 /// Is `name` one of the document types of [`document_extensions`] (case-blind)?

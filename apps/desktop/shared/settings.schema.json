@@ -1,5 +1,5 @@
 {
-  "$comment": "Settings contract: keys, types, defaults, labels, descriptions, and CSS-var bindings. Read by Rust (apps/desktop/src-tauri/src/config.rs) via include_str! and by the frontend via a static import (lib/settings-schema.ts). Theme preset *values* are not part of the contract — they live in shared/themes/*.json, one file per preset. Built-in features add their own entries from apps/desktop/features/<id>/settings.schema.json, merged by Rust (features::settings_fragments) and TypeScript (lib/settings-schema.ts); the generated features.<id>.enabled kill switches stay in this file. Per docs/consolidation.md: do not declare defaults, labels, or types anywhere else.",
+  "$comment": "Settings contract: keys, types, defaults, labels, descriptions, and CSS-var bindings. Read by Rust (apps/desktop/src-tauri/src/config.rs) via include_str! and by the frontend via a static import (lib/settings-schema.ts). Theme preset *values* are not part of the contract — they live in shared/themes/*.json, one file per preset. Built-in features add their own entries from apps/desktop/features/<id>/settings.schema.json, merged by Rust (features::settings_fragments_of) and TypeScript (lib/settings-schema.ts); the generated features.<id>.enabled kill switches stay in this file. Per docs/consolidation.md: do not declare defaults, labels, or types anywhere else.",
   "settings": [
     {
       "key": "editor.font-size",
@@ -731,6 +731,15 @@
       "scope": "global"
     },
     {
+      "key": "features.server.enabled",
+      "label": "Server",
+      "description": "Turns the Server feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": true,
+      "scope": "global"
+    },
+    {
       "key": "features.tables.enabled",
       "label": "Tables",
       "description": "Turns the Tables feature on or off.",
@@ -746,6 +755,15 @@
       "category": "Features",
       "type": "boolean",
       "default": true,
+      "scope": "global"
+    },
+    {
+      "key": "features.gateway.enabled",
+      "label": "Matrix gateway",
+      "description": "Turns the Matrix gateway feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": false,
       "scope": "global"
     }
   ]

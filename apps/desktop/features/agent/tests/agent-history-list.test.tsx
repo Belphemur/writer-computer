@@ -18,13 +18,30 @@ vi.mock("@/hooks/editor-api", async (importOriginal) => {
   };
 });
 
+const refusal = vi.hoisted(() => ({ calls: [] as string[] }));
+vi.mock("@features/agent/web/stores/agent-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@features/agent/web/stores/agent-store")>();
+  return {
+    ...actual,
+    applyOwnershipRefusal: (chatId: string) => {
+      refusal.calls.push(chatId);
+      actual.applyOwnershipRefusal(chatId);
+    },
+  };
+});
+
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { pickDropdownValue } from "@tests/helpers/dropdown";
+import { CHAT_OWNERSHIP_REFUSED } from "@features/agent/web/stores/agent-store";
 import { HistoryList } from "@features/agent/web/components/history-list";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { serializeChatNote, emptyMeta } from "@features/agent/web/lib/chat-note";
 import type { RegenerateOutcome } from "@features/agent/web/lib/auto-title";
 import type { ChatSummary } from "@features/agent/web/lib/events";
+import {
+  agentRemoteChatContributions,
+  notifyRemoteHostsChanged,
+} from "@/lib/features/remote-chats";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -247,6 +264,68 @@ describe("HistoryList", () => {
     await act(async () => button(bar, "Move 1 to Trash").click());
     await flush();
     expect(calls).toEqual(["delete:delta"]);
+    expect(container.textContent).toContain("Moved 1 old chat to the Trash.");
+  });
+
+  it("counts only the chats it moved when an ownership refusal skips one", async () => {
+    refusal.calls.length = 0;
+    chats = [
+      mk("old1", { updatedAt: NOW - 120 * DAY }),
+      mk("old2", { updatedAt: NOW - 120 * DAY, owner: "dev-b", ownerEpoch: 1 }),
+    ];
+    vi.mocked(client.action).mockImplementation(async (chatId, action) => {
+      calls.push(`${action}:${chatId}`);
+      if (chatId === "old2") throw new Error(CHAT_OWNERSHIP_REFUSED);
+      chats = chats.filter((c) => c.chatId !== chatId);
+      return null;
+    });
+    await mount({ keepDays: 90 });
+    const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+    await act(async () => button(bar, "Clean up").click());
+    await act(async () => button(bar, "Move 2 to Trash").click());
+    await flush();
+    expect(refusal.calls).toEqual(["old2"]);
+    expect(container.textContent).toContain(
+      "Moved 1 old chat to the Trash; 1 kept (owned elsewhere).",
+    );
+  });
+
+  it("resets the clean-up bar after a non-ownership failure", async () => {
+    chats = [
+      mk("old1", { updatedAt: NOW - 120 * DAY }),
+      mk("old2", { updatedAt: NOW - 120 * DAY }),
+    ];
+    client = {
+      ...client,
+      action: vi.fn(async (chatId: string, action: string) => {
+        calls.push(`${action}:${chatId}`);
+        if (chatId === "old2") throw new Error("disk full");
+        chats = chats.filter((c) => c.chatId !== chatId);
+        return null;
+      }),
+    } as unknown as ChatHistoryClient;
+    await mount({ keepDays: 90 });
+    const bar = () => container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+    await act(async () => button(bar(), "Clean up").click());
+    await act(async () => button(bar(), "Move 2 to Trash").click());
+    await flush();
+    expect(container.textContent).toContain("disk full");
+    expect(bar().textContent).toContain("Clean up");
+    expect(bar().textContent).not.toContain("Move 2 to Trash");
+    expect(container.textContent).not.toContain("Moved");
+  });
+
+  it("reports every moved chat when a multi-chat clean-up succeeds", async () => {
+    chats = [
+      mk("old1", { updatedAt: NOW - 120 * DAY }),
+      mk("old2", { updatedAt: NOW - 120 * DAY }),
+    ];
+    await mount({ keepDays: 90 });
+    const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+    await act(async () => button(bar, "Clean up").click());
+    await act(async () => button(bar, "Move 2 to Trash").click());
+    await flush();
+    expect(container.textContent).toContain("Moved 2 old chats to the Trash.");
   });
 
   it("surfaces a load error", async () => {
@@ -434,6 +513,104 @@ describe("HistoryList", () => {
       expect(regenerateTitle).toHaveBeenCalledTimes(1);
       await act(async () => d.resolve(done("alpha", "Once")));
       await flush();
+    });
+  });
+
+  describe("Move to server", () => {
+    const registerHost = (
+      hasHost: () => boolean,
+      moveToServer = vi.fn(async () => ({ markdown: "# moved", epoch: 1 })),
+    ) => {
+      const remove = agentRemoteChatContributions.add("test.remote-chats", {
+        owner: "test",
+        id: "test.remote-chats",
+        remoteChat: () => null,
+        hasHost,
+        canMoveChat: ({ owner }: { chatId: string; owner: string | null }) =>
+          owner !== "host-device",
+        moveTarget: async () => ({
+          ownerDeviceId: "host-device",
+          state: "remote-online" as const,
+          follow: vi.fn(async () => () => {}),
+          read: vi.fn(async () => ({ markdown: "", summary: {} })),
+          action: vi.fn(async () => ({})),
+          takeOver: vi.fn(async () => ({ markdown: "", epoch: 1 })),
+          cancelTakeOver: vi.fn(async () => true),
+          moveToServer,
+        }),
+      });
+      return { remove, moveToServer };
+    };
+    const menuLabels = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].map(
+        (b) => b.textContent,
+      );
+    const openRowMenu = async () =>
+      act(async () =>
+        rows()[0].querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
+      );
+
+    it("re-evaluates Move to server when the host list changes", async () => {
+      let hasHost = false;
+      const { remove } = registerHost(() => hasHost);
+      try {
+        await mount();
+        await openRowMenu();
+        expect(menuLabels()).not.toContain("Move to server");
+        await act(async () =>
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+        );
+        hasHost = true;
+        await act(async () => notifyRemoteHostsChanged());
+        await flush();
+        await openRowMenu();
+        expect(menuLabels()).toContain("Move to server");
+      } finally {
+        remove();
+      }
+    });
+
+    it("hides Move to server on a chat owned by another device or host", async () => {
+      chats = [
+        mk("hosted", { title: "Hosted", owner: "host-device", updatedAt: NOW }),
+        mk("local", { title: "Local", updatedAt: NOW - 1 }),
+      ];
+      const { remove } = registerHost(() => true);
+      try {
+        await mount();
+        await openRowMenu();
+        expect(menuLabels()).not.toContain("Move to server");
+        await act(async () =>
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+        );
+        const local = rows().find((r) => r.dataset.agentHistoryRow === "local")!;
+        await act(async () =>
+          local.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
+        );
+        expect(menuLabels()).toContain("Move to server");
+      } finally {
+        remove();
+      }
+    });
+
+    it("reloads the list after a successful move", async () => {
+      let listCalls = 0;
+      vi.mocked(client.list).mockImplementation(async () => {
+        listCalls++;
+        return chats;
+      });
+      const { remove, moveToServer } = registerHost(() => true);
+      try {
+        await mount();
+        expect(listCalls).toBe(1);
+        await pick(rows()[0], "Move to server");
+        for (let i = 0; i < 5 && listCalls < 2; i++) await flush();
+        expect(moveToServer).toHaveBeenCalledWith("alpha");
+        expect(listCalls).toBe(2);
+        expect(container.textContent).toContain("Moved");
+      } finally {
+        remove();
+      }
     });
   });
 });

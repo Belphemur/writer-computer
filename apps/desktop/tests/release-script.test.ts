@@ -1,7 +1,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, test } from "vite-plus/test";
+import { parse as parseYaml } from "yaml";
 
 // scripts/release.mjs is the release workflow's logic (ADR 2026-11-23): the tag/version check,
 // the changelog notes, the asset collection and the latest.json merge.
@@ -426,5 +428,116 @@ describe("CI: which pull requests build the Linux bundles", () => {
 
   test("a moved file is seen at its old path", () => {
     expect(ci).toContain("git diff --no-renames --name-only");
+  });
+});
+
+describe("server image container verification", () => {
+  const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
+
+  test("release.yml runs the container verification script before pushing the image", () => {
+    const workflow = read(".github/workflows/release.yml");
+    const verify = workflow.indexOf("packaging/docker/verify-container.sh");
+    const push = workflow.indexOf("docker push");
+    expect(verify).toBeGreaterThan(-1);
+    expect(push).toBeGreaterThan(verify);
+  });
+
+  test("every docker exec names a non-root --user", () => {
+    const files = [
+      ".github/workflows/release.yml",
+      "packaging/docker/verify-container.sh",
+      "packaging/docker/verify-vault-group-write.sh",
+    ];
+    for (const file of files) {
+      const lines: string[] = read(file).split("\n");
+      const offenders = lines
+        .filter((line: string) => !line.trimStart().startsWith("#"))
+        .filter((line: string) => /docker exec\b/.test(line) && !/--user\b/.test(line));
+      expect(offenders, file).toEqual([]);
+    }
+  });
+
+  test("the ldd check captures its output so a failed docker run or ldd fails the step", () => {
+    const workflow = read(".github/workflows/release.yml");
+    expect(workflow).toContain(
+      'ldd_out=$(docker run --rm --entrypoint ldd "${image}:${version}" /usr/local/bin/writer-desktop)',
+    );
+    expect(workflow).not.toMatch(/missing=\$\(docker run[^\n]*\|\| true/);
+    expect(workflow).toMatch(
+      /missing=\$\(printf '%s\\n' "\$ldd_out" \| grep 'not found' \|\| true\)/,
+    );
+  });
+
+  test("release.yml parses as YAML with the version-pinned image job and its handoff", () => {
+    const workflow = parseYaml(read(".github/workflows/release.yml")) as {
+      on: { push: { tags: string[] } };
+      jobs: Record<
+        string,
+        {
+          needs: string[];
+          permissions: Record<string, string>;
+          steps: { name?: string; run?: string; uses?: string; with?: Record<string, string> }[];
+        }
+      >;
+    };
+    expect(workflow.on.push.tags).toEqual(["v*"]);
+    const image = workflow.jobs.image;
+    expect(image.needs).toEqual(["prepare", "build"]);
+    expect(image.permissions).toEqual({ contents: "read", packages: "write" });
+    const download = image.steps.find((step) => step.uses?.startsWith("actions/download-artifact"));
+    expect(download?.with?.name).toBe("linux-binary");
+    const build = image.steps.find((step) => step.name === "Build the version-pinned image");
+    expect(build?.run).toContain('version="${GITHUB_REF_NAME#v}"');
+    expect(build?.run).toContain('image="ghcr.io/belphemur/writer-server"');
+    expect(build?.run).toContain('docker build -t "${image}:${version}"');
+    expect(build?.run).not.toContain("latest");
+    const push = image.steps.find((step) => step.name === "Push the version-pinned image");
+    expect(push?.run).toContain('docker push "${image}:${version}"');
+    expect(push?.run).toContain("ghcr.io/belphemur/writer-server");
+    expect(push?.run).not.toContain("latest");
+    expect(JSON.stringify(image)).not.toContain(":latest");
+    const verifyIndex = image.steps.findIndex((step) =>
+      step.run?.includes("packaging/docker/verify-container.sh"),
+    );
+    const pushIndex = image.steps.findIndex(
+      (step) => step.name === "Push the version-pinned image",
+    );
+    expect(verifyIndex).toBeGreaterThan(-1);
+    expect(pushIndex).toBeGreaterThan(verifyIndex);
+    expect(JSON.stringify(image.steps.slice(0, pushIndex))).not.toContain("docker push");
+  });
+
+  test("image-publish.yml only moves latest for a published stable release or a guarded dispatch", () => {
+    const workflow = parseYaml(read(".github/workflows/image-publish.yml")) as {
+      on: { release: { types: string[] }; workflow_dispatch: { inputs: Record<string, unknown> } };
+      jobs: Record<string, { if: string; steps: { name?: string; if?: string; run?: string }[] }>;
+    };
+    expect(workflow.on.release.types).toEqual(["published"]);
+    expect(workflow.on.workflow_dispatch.inputs.tag).toBeTruthy();
+    const job = workflow.jobs.publish;
+    expect(job.if).toContain("github.repository == 'Belphemur/writer-computer'");
+    expect(job.if).toContain("!github.event.release.prerelease");
+    expect(job.if).toContain("github.event_name == 'release'");
+    const guard = job.steps.find(
+      (step) => step.name === "Manual dispatch must name a stable published release",
+    );
+    expect(guard?.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(guard?.run).toContain("^v[0-9]+\\.[0-9]+\\.[0-9]+$");
+    expect(guard?.run).toContain("gh api");
+    expect(guard?.run).toContain("releases/tags/$TAG");
+    expect(guard?.run).toContain(".prerelease");
+    expect(guard?.run).toContain("prerelease");
+    const push = job.steps.find((step) => step.name === "Push latest for the published version");
+    expect(push?.run).toContain("docker pull");
+    expect(push?.run).toContain("docker tag");
+    expect(push?.run).toContain("docker push");
+    expect(push?.run).toContain(":latest");
+  });
+
+  test("the container script self-check passes (and fails on broken fixtures)", () => {
+    const script = join(ROOT, "packaging/docker/verify-container.sh");
+    expect(execFileSync("sh", [script, "--self-check"], { encoding: "utf8" })).toContain(
+      "verify-container self-check",
+    );
   });
 });

@@ -13,6 +13,7 @@ use crate::cli::vault::VAULT_ENV;
 use crate::cli::{CHAT_ENV, CHAT_KEY_ENV};
 use crate::platform::Os;
 use crate::plugin_env::secret_looking;
+use crate::spawn_identity::SpawnIdentity;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -53,13 +54,21 @@ fn shim_dirs(os: Os, home: Option<&OsStr>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `launcher` first (so a stale user-installed shim never wins), then `login` entries, then `app`,
+/// `launcher` first (so a stale user-installed shim never wins), then the host identity's extra
+/// dirs (`/data/agents/bin`, SPECs/server-mode-spec.md §5.3), then `login` entries, then `app`,
 /// then the `shim` dirs: absolute and unique.
-fn merge_path(launcher: Option<&Path>, login: &str, app: &str, shim: Vec<PathBuf>) -> String {
+fn merge_path(
+    launcher: Option<&Path>,
+    extra: &[PathBuf],
+    login: &str,
+    app: &str,
+    shim: Vec<PathBuf>,
+) -> String {
     let mut seen = HashSet::new();
     let dirs: Vec<_> = launcher
         .map(Path::to_path_buf)
         .into_iter()
+        .chain(extra.iter().cloned())
         .chain(std::env::split_paths(login))
         .chain(std::env::split_paths(app))
         .chain(shim)
@@ -85,8 +94,39 @@ fn child_env_on(
     login_path: &str,
     launcher_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
+    child_env_on_with(os, vars, login_path, launcher_dir, None, &[])
+}
+
+/// The one builder of a child's environment with the host spawn identity (HOME/XDG/config dirs
+/// and extra PATH dirs) and the credentials injected through the host `CredentialsPort`. Injected
+/// vars are an explicit parameter: never read from the process environment and never written to
+/// it (SPECs/server-mode-spec.md §5.4).
+pub fn child_env_with(
+    identity: Option<&SpawnIdentity>,
+    injected: &[(String, String)],
+    login_path: &str,
+    launcher_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    child_env_on_with(
+        Os::current(),
+        crate::host_env::vars_utf8().into_iter(),
+        login_path,
+        launcher_dir,
+        identity,
+        injected,
+    )
+}
+
+fn child_env_on_with(
+    os: Os,
+    vars: impl Iterator<Item = (String, String)>,
+    login_path: &str,
+    launcher_dir: Option<&Path>,
+    identity: Option<&SpawnIdentity>,
+    injected: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut app_path = String::new();
-    let mut home = None;
+    let mut home: Option<String> = None;
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in vars {
         if v.contains('\0') {
@@ -98,15 +138,37 @@ fn child_env_on(
             if k == "HOME" {
                 home = Some(v.clone());
             }
-            if allowed(&k) {
+            // the host's operator-exported CLI credentials (CLAUDE_CODE_* / ANTHROPIC_* and the
+            // rest of the CLI's secret family) never reach a host child: the host's own secret
+            // store supplies them only through `injected` (SPECs/server-mode-spec.md §5.4)
+            let host_drops_cli_secret =
+                identity.is_some() && (cli_needs(&k) || k.starts_with("ANTHROPIC_"));
+            if allowed(&k) && !host_drops_cli_secret {
                 out.push((k, v));
             }
         }
     }
+    if let Some(identity) = identity {
+        for (k, v) in &identity.env {
+            out.retain(|(name, _)| name != k);
+            out.push((k.clone(), v.clone()));
+            if k == "HOME" {
+                home = Some(v.clone());
+            }
+        }
+    }
+    for (k, v) in injected {
+        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+            continue;
+        }
+        out.retain(|(name, _)| name != k);
+        out.push((k.clone(), v.clone()));
+    }
+    let extra = identity.map(|i| i.extra_path.as_slice()).unwrap_or(&[]);
     let shim = shim_dirs(os, home.as_deref().map(OsStr::new));
     out.push((
         "PATH".into(),
-        merge_path(launcher_dir, login_path, &app_path, shim),
+        merge_path(launcher_dir, extra, login_path, &app_path, shim),
     ));
     out.push(("TERM".into(), "dumb".into()));
     out.sort();
@@ -178,6 +240,21 @@ pub fn current(launcher_dir: Option<&Path>) -> Vec<(String, String)> {
     )
 }
 
+/// [`current`] with the host spawn identity and explicitly injected credential variables (the
+/// desktop passes `None` and `&[]`, unchanged).
+pub fn current_with(
+    identity: Option<&SpawnIdentity>,
+    injected: &[(String, String)],
+    launcher_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    child_env_with(
+        identity,
+        injected,
+        &crate::plugin_env::login_path(),
+        launcher_dir,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +318,95 @@ mod tests {
             assert!(n.contains(&kept), "{kept} missing");
         }
         assert_eq!(e.iter().find(|(k, _)| k == "TERM").unwrap().1, "dumb");
+    }
+
+    #[test]
+    fn host_children_never_inherit_operator_exported_cli_credentials() {
+        let identity = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        let vars = [
+            ("HOME", "/operator/home"),
+            ("LANG", "en_US.UTF-8"),
+            ("PATH", "/usr/bin"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-operator-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-api-key"),
+            ("ANTHROPIC_AUTH_TOKEN", "auth-token"),
+            ("ANTHROPIC_BASE_URL", "https://proxy.example"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: secret"),
+            ("CLOUD_ML_REGION", "us-east5"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/g"),
+        ];
+        let env = |identity: Option<&SpawnIdentity>, injected: &[(&str, &str)]| {
+            let injected: Vec<(String, String)> = injected
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            child_env_on_with(
+                Os::Linux,
+                vars.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+                "/login/bin",
+                None,
+                identity,
+                &injected,
+            )
+        };
+        let host = env(Some(&identity), &[]);
+        let n = names(&host);
+        for dropped in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLOUD_ML_REGION",
+            "AWS_SECRET_ACCESS_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(!n.contains(&dropped), "{dropped} reached a host child");
+        }
+        // the identity's own variables and the plain process environment still pass
+        assert_eq!(
+            host.iter().find(|(k, _)| k == "HOME").unwrap().1,
+            "/data/agents/home"
+        );
+        assert!(n.contains(&"LANG"));
+        // the explicit injected list is the one way a credential reaches a host child
+        let injected = env(
+            Some(&identity),
+            &[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-injected"),
+                ("ANTHROPIC_BASE_URL", "https://injected.example"),
+            ],
+        );
+        assert_eq!(
+            injected
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+                .unwrap()
+                .1,
+            "sk-ant-injected"
+        );
+        assert_eq!(
+            injected
+                .iter()
+                .find(|(k, _)| k == "ANTHROPIC_BASE_URL")
+                .unwrap()
+                .1,
+            "https://injected.example"
+        );
+        assert!(!names(&injected).contains(&"ANTHROPIC_API_KEY"));
+        assert!(!names(&injected).contains(&"ANTHROPIC_CUSTOM_HEADERS"));
+        // the desktop (no identity) keeps its process environment as before
+        let desktop = env(None, &[]);
+        assert_eq!(
+            desktop
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+                .unwrap()
+                .1,
+            "sk-ant-operator-secret"
+        );
+        assert!(names(&desktop).contains(&"ANTHROPIC_API_KEY"));
     }
 
     #[test]

@@ -1,0 +1,770 @@
+//! The host spawn identity (SPECs/server-mode-spec.md §5.3–5.4): agent children on the headless
+//! host run as `writer-agent` (uid 1000, gid 1000) with every capability set cleared before
+//! `exec`, while the host process itself runs as `writer-host` (uid 1001) holding only
+//! `CAP_SETUID` + `CAP_SETGID`. On the desktop no identity is supplied and children run as the
+//! user, unchanged.
+//!
+//! One seam: [`SpawnIdentity::apply`] is called by the scope's process spawner, the detached
+//! spawner, `ProcManager::spawn` and every host runner through the shared [`crate::features::scope::Spawner`].
+//! A uid change from 1001 to 1000 does not clear Linux capabilities (only a transition away from
+//! uid 0 does), so the child explicitly clears its ambient, inheritable, permitted and effective
+//! sets before `exec`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Where the host keeps its agent-owned folders and the identity its agent children run as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnIdentity {
+    pub uid: u32,
+    pub gid: u32,
+    /// The agent child's `HOME` (`/data/agents/home` on the image).
+    pub home: PathBuf,
+    /// `CLAUDE_CONFIG_DIR` (`/data/agents/claude`).
+    pub claude_dir: PathBuf,
+    /// The OpenCode data/config tree (`/data/agents/opencode`).
+    pub opencode_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    /// `/data/agents/bin`, first extra directory on the child's PATH and program discovery.
+    pub bin_dir: PathBuf,
+    /// `/data/agents/skills`, Writer's skill bundle readable by writer-agent.
+    pub skills_dir: PathBuf,
+    /// The host's private data dir (`/data/writer`), protected by the shell gate on the host.
+    pub data_dir: PathBuf,
+    /// Environment variables the host identity pins for every agent child.
+    pub env: Vec<(String, String)>,
+    /// Directories placed on the child's PATH after the launcher directory.
+    pub extra_path: Vec<PathBuf>,
+}
+
+/// The explicit container-mode signal `packaging/docker/entrypoint.sh` exports for `writer serve`.
+pub const CONTAINER_IDENTITY_ENV: &str = "WRITER_SERVER_CONTAINER_IDENTITY";
+/// The image's host uid and primary gid (`writer-host`/`writer-agent`); agent children run 1000.
+const HOST_UID: u32 = 1001;
+const HOST_GID: u32 = 1000;
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+
+/// The inputs the one host identity resolver decides on (injected in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostIdentityInputs {
+    pub linux: bool,
+    pub container_requested: bool,
+    pub euid: u32,
+    pub egid: u32,
+    pub effective_caps: u64,
+}
+
+impl HostIdentityInputs {
+    /// The running process's real inputs: Linux, the entrypoint signal (when set) and the
+    /// effective uid/gid plus `CapEff` from `/proc/self/status`.
+    pub fn current() -> Self {
+        let container_requested = std::env::var(CONTAINER_IDENTITY_ENV)
+            .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid/getegid are always-safe libc calls.
+            let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            let effective_caps = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim() == "CapEff")
+                            .then(|| u64::from_str_radix(value.trim(), 16).ok())
+                            .flatten()
+                    })
+                })
+                .unwrap_or(0);
+            Self {
+                linux: true,
+                container_requested,
+                euid,
+                egid,
+                effective_caps,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                linux: false,
+                container_requested,
+                euid: 0,
+                egid: 0,
+                effective_caps: 0,
+            }
+        }
+    }
+}
+
+/// The one resolver decision (pure): `Ok(true)` selects the container identity (children uid/gid
+/// 1000 with cleared caps), `Ok(false)` leaves children as the caller (a bare-machine
+/// `writer serve`), `Err` refuses startup when container mode is requested but the process lacks
+/// the image's uid/gid/capabilities (never silently run children with the caller's groups).
+pub fn decide_host_identity(inputs: HostIdentityInputs) -> Result<bool, String> {
+    if !inputs.linux {
+        if inputs.container_requested {
+            return Err(format!(
+                "container host identity requested ({CONTAINER_IDENTITY_ENV}) but the spawn identity is Linux-only"
+            ));
+        }
+        return Ok(false);
+    }
+    let has_ids = inputs.euid == HOST_UID && inputs.egid == HOST_GID;
+    let has_caps = inputs.effective_caps & (CAP_SETUID | CAP_SETGID) == (CAP_SETUID | CAP_SETGID);
+    if inputs.container_requested {
+        if !(has_ids && has_caps) {
+            return Err(format!(
+                "container host identity requested ({CONTAINER_IDENTITY_ENV}) but the process is uid {} gid {} with effective caps {:#x}; it must be writer-host uid {HOST_UID} gid {HOST_GID} with CAP_SETUID+CAP_SETGID",
+                inputs.euid, inputs.egid, inputs.effective_caps
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(has_ids && has_caps)
+}
+
+/// The one resolver shared by `ServeHost` and every control command: `Some(identity)` only in
+/// container mode (the image's writer-host uid with CAP_SETUID+CAP_SETGID, or the explicit
+/// entrypoint signal), `None` on a bare machine (children run as the caller), an error when
+/// container mode is requested without the ids/caps.
+pub fn resolve_host_identity(data_dir: &Path) -> Result<Option<SpawnIdentity>, String> {
+    match decide_host_identity(HostIdentityInputs::current())? {
+        true => Ok(Some(SpawnIdentity::for_host_data_dir(data_dir))),
+        false => Ok(None),
+    }
+}
+
+impl SpawnIdentity {
+    /// The host identity for a host `--data-dir` (`/data/writer` → agents under `/data/agents`).
+    pub fn for_host_data_dir(data_dir: &Path) -> Self {
+        let base = data_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/data"));
+        let root = base.join("agents");
+        let home = root.join("home");
+        let claude_dir = root.join("claude");
+        let opencode_dir = root.join("opencode");
+        let tmp_dir = root.join("tmp");
+        let bin_dir = root.join("bin");
+        let skills_dir = root.join("skills");
+        let env = vec![
+            ("HOME".to_string(), path(&home)),
+            (
+                "XDG_DATA_HOME".to_string(),
+                path(&opencode_dir.join("data")),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                path(&opencode_dir.join("config")),
+            ),
+            ("CLAUDE_CONFIG_DIR".to_string(), path(&claude_dir)),
+            ("TMPDIR".to_string(), path(&tmp_dir)),
+        ];
+        Self {
+            uid: 1000,
+            gid: 1000,
+            home,
+            claude_dir,
+            opencode_dir,
+            tmp_dir,
+            bin_dir: bin_dir.clone(),
+            skills_dir,
+            data_dir: data_dir.to_path_buf(),
+            env,
+            extra_path: vec![bin_dir],
+        }
+    }
+
+    /// Apply the identity to a child `Command` before it is spawned. On the desktop no identity
+    /// is attached to a command, so this is only called on the host (or by host tests). The
+    /// uid/gid/capability transition exists only on Linux; on other OSes this is a no-op (the
+    /// host identity resolver never selects container mode there).
+    pub fn apply(&self, cmd: &mut Command) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io;
+            use std::os::unix::process::CommandExt;
+            let uid = self.uid;
+            let gid = self.gid;
+            // SAFETY: the closure runs in the forked child before exec; it only makes the
+            // setgroups/setresgid/setresuid/capset/prctl syscalls and returns an io::Error on
+            // failure (no allocation, no locks, no logging).
+            unsafe {
+                cmd.pre_exec(move || {
+                    let same_ids = libc::geteuid() == uid && libc::getegid() == gid;
+                    if !same_ids {
+                        if libc::setgroups(0, std::ptr::null()) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::setresgid(gid, gid, gid) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::setresuid(uid, uid, uid) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    clear_capabilities()
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cmd;
+        }
+    }
+}
+
+fn path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Sends `signal` to `target` (a pid, or the process group `-pid` when negative). The host uid
+/// holds no `CAP_KILL` and its children run as the agent uid (1000), so on the host the signal
+/// is sent from a short-lived helper that takes the same agent identity through
+/// [`SpawnIdentity::apply`] (the existing seam, no new capability). Without an identity (the
+/// desktop / a bare host) the signal is sent directly. Returns the refusal (e.g. EPERM) so the
+/// caller can log it; never panics.
+#[cfg(unix)]
+pub fn send_signal(
+    identity: Option<&SpawnIdentity>,
+    target: i32,
+    signal: i32,
+) -> Result<(), String> {
+    let Some(identity) = identity else {
+        // SAFETY: kill(2) takes two integers and never dereferences memory.
+        let rc = unsafe { libc::kill(target, signal) };
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        };
+    };
+    let name = match signal {
+        libc::SIGKILL => "KILL",
+        libc::SIGTERM => "TERM",
+        libc::SIGINT => "INT",
+        libc::SIGHUP => "HUP",
+        other => return Err(format!("unsupported signal {other}")),
+    };
+    let mut cmd = std::process::Command::new("/bin/sh");
+    crate::host_env::apply(&mut cmd);
+    cmd.arg("-c")
+        .arg("kill -s \"$1\" -- \"$2\"")
+        .arg("sh")
+        .arg(name)
+        .arg(target.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    identity.apply(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("the signal helper could not start ({})", e.kind()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        format!("the {name} signal was refused ({})", out.status)
+    } else {
+        stderr
+    })
+}
+
+#[cfg(not(unix))]
+pub fn send_signal(
+    _identity: Option<&SpawnIdentity>,
+    _target: i32,
+    _signal: i32,
+) -> Result<(), String> {
+    Err("signals are not supported on this system".into())
+}
+
+/// Clear the child's ambient, inheritable, permitted and effective capability sets before exec.
+#[cfg(target_os = "linux")]
+fn clear_capabilities() -> std::io::Result<()> {
+    use std::io;
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+
+    // Ambient caps first (clearing ambient once inheritable is zeroed is harmless, and on an
+    // already-empty process it is a no-op).
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The capability sets every agent child must have cleared. Shared by the spawn-identity tests so
+/// each named set is compared by its exact 16-hex value, never by a substring of the whole file.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) const CLEARED_CAPABILITY_SETS: [&str; 4] = ["CapEff", "CapPrm", "CapInh", "CapAmb"];
+
+/// The value of one `Cap*:` line from a `/proc/self/status` dump, `None` when the line is absent.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn capability_value(proc_status: &str, cap: &str) -> Option<String> {
+    proc_status.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == cap).then(|| value.trim().to_string())
+    })
+}
+
+/// Helpers shared by the tests that spawn an identity-applying child: one reachability decision
+/// (with its pure table so a uid-1001 CI runner is covered without being uid 1001) and one
+/// visibly-skipping guard, plus traversable temp folders for a root-run suite (its children are
+/// uid 1000).
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub(crate) const CAP_SETGID_BIT: u64 = 1 << 6;
+    pub(crate) const CAP_SETUID_BIT: u64 = 1 << 7;
+
+    /// Tests whose subject IS the uid/gid-1000 transition (they assert `uid=1000 gid=1000` or
+    /// cleared capability sets). The guard may skip only these, and the scan test below keeps
+    /// this list equal to every `skip_unless_host_ids` call in the source.
+    pub(crate) const TRANSITION_TESTS: &[&str] = &[
+        "apply_sets_the_uid_gid_and_clears_every_capability_set",
+        "host_spawn_seams_run_as_writer_agent_with_cleared_capabilities",
+        "claude_install_finds_the_host_program_and_runs_as_the_agent_uid",
+    ];
+
+    /// A host identity that runs the test child as the current uid/gid (only the capability
+    /// clearing still applies). Tests whose subject is not the uid transition use this so they
+    /// run on any uid (a uid-1001 CI runner included).
+    pub(crate) fn identity_for_current_user(data_dir: &Path) -> SpawnIdentity {
+        let mut identity = SpawnIdentity::for_host_data_dir(data_dir);
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid/getegid are always-safe libc calls.
+            identity.uid = unsafe { libc::geteuid() };
+            identity.gid = unsafe { libc::getegid() };
+        }
+        identity
+    }
+
+    /// Write a line straight to stderr, bypassing libtest's per-test capture so it shows in a
+    /// normal `cargo test` run.
+    fn visible_stderr(line: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// Can this process make the uid/gid-1000 transition (or is it already at the target ids)?
+    /// Root can; uid/gid 1000 skips the transition and only clears capabilities; the image's
+    /// writer-host (uid 1001, gid 1000) can only with CAP_SETUID+CAP_SETGID in its effective set.
+    pub(crate) fn host_ids_reachable_for(euid: u32, egid: u32, effective_caps: u64) -> bool {
+        euid == 0
+            || (euid == 1000 && egid == 1000)
+            || (euid == 1001
+                && egid == 1000
+                && effective_caps & (CAP_SETUID_BIT | CAP_SETGID_BIT)
+                    == (CAP_SETUID_BIT | CAP_SETGID_BIT))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_effective_caps() -> u64 {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        status
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.trim() == "CapEff")
+                    .then(|| u64::from_str_radix(value.trim(), 16).ok())
+                    .flatten()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether this process can spawn an identity-applying child in a unit test.
+    pub(crate) fn host_ids_reachable() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let euid = unsafe { libc::geteuid() };
+            let egid = unsafe { libc::getegid() };
+            host_ids_reachable_for(euid, egid, current_effective_caps())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Guard reserved for the uid/gid-1000 transition tests (listed in [`TRANSITION_TESTS`]):
+    /// returns `true` when the test may run, else prints a visible SKIP line (straight to stderr,
+    /// so a normal `cargo test` run shows it, never a silent pass).
+    pub(crate) fn skip_unless_host_ids(test: &str) -> bool {
+        assert!(
+            TRANSITION_TESTS.contains(&test),
+            "{test} is guarded by skip_unless_host_ids but not in TRANSITION_TESTS; only tests \
+             asserting the uid=1000/caps transition may skip, others use identity_for_current_user"
+        );
+        if host_ids_reachable() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let euid = unsafe { libc::geteuid() };
+            let egid = unsafe { libc::getegid() };
+            visible_stderr(&format!(
+                "SKIP {test}: needs root, uid/gid 1000, or writer-host uid 1001 gid 1000 \
+                 with CAP_SETUID+CAP_SETGID to transition (running as uid {euid} gid {egid})"
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            visible_stderr(&format!(
+                "SKIP {test}: the host spawn identity is Linux-only"
+            ));
+        }
+        false
+    }
+
+    /// A temp root traversable and writable by an identity-applying test child (uid 1000) when
+    /// the suite runs as root (a 0700 root-owned tempdir would hide every fixture).
+    pub(crate) fn host_test_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777));
+        }
+        dir
+    }
+
+    /// Create the host identity's standard agent directories, traversable by the test child when
+    /// the test runs as root.
+    pub(crate) fn host_identity_dirs(identity: &SpawnIdentity) -> std::io::Result<()> {
+        for d in [
+            &identity.home,
+            &identity.claude_dir,
+            &identity.opencode_dir,
+            &identity.tmp_dir,
+            &identity.bin_dir,
+            &identity.skills_dir,
+        ] {
+            std::fs::create_dir_all(d)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o777))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_ids_reachable_decision_covers_runner_uids_and_caps() {
+        assert!(host_ids_reachable_for(0, 0, 0));
+        assert!(host_ids_reachable_for(0, 127, 0));
+        assert!(host_ids_reachable_for(1000, 1000, 0));
+        assert!(!host_ids_reachable_for(1000, 127, 0));
+        assert!(host_ids_reachable_for(
+            1001,
+            1000,
+            CAP_SETUID_BIT | CAP_SETGID_BIT
+        ));
+        assert!(!host_ids_reachable_for(1001, 1000, CAP_SETUID_BIT));
+        assert!(!host_ids_reachable_for(1001, 1000, CAP_SETGID_BIT));
+        assert!(!host_ids_reachable_for(1001, 1000, 0));
+        assert!(!host_ids_reachable_for(
+            1001,
+            127,
+            CAP_SETUID_BIT | CAP_SETGID_BIT
+        ));
+        assert!(!host_ids_reachable_for(
+            1002,
+            1000,
+            CAP_SETUID_BIT | CAP_SETGID_BIT
+        ));
+        // a standard GitHub runner is 1001:1001 with no caps: still unreachable
+        assert!(!host_ids_reachable_for(1001, 1001, 0));
+    }
+
+    fn guarded_names(source: &str) -> Vec<String> {
+        let needle = concat!("skip_unless_host_ids", "(");
+        let mut names = Vec::new();
+        let mut rest = source;
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let trimmed = rest.trim_start();
+            let Some(after_quote) = trimmed.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end) = after_quote.find('"') else {
+                continue;
+            };
+            names.push(after_quote[..end].to_string());
+        }
+        names
+    }
+
+    /// The guarded-test allowlist must equal every guarded test name passed to the guard in the
+    /// source, so a newly guarded (silently skipping) test fails CI until it is either listed as
+    /// a real transition test or switched to `identity_for_current_user`. The message is printed
+    /// straight to stderr so a normal `cargo test` run shows which tests skip, and why.
+    #[test]
+    fn host_identity_guarded_tests_match_the_transition_allowlist() {
+        let sources = [
+            ("spawn_identity.rs", include_str!("spawn_identity.rs")),
+            ("serve/tests.rs", include_str!("serve/tests.rs")),
+            ("serve/agents.rs", include_str!("serve/agents.rs")),
+            ("control/tests.rs", include_str!("control/tests.rs")),
+        ];
+        let mut found: Vec<String> = Vec::new();
+        for (_, source) in sources {
+            found.extend(guarded_names(source));
+        }
+        found.sort();
+        found.dedup();
+        let mut allowed: Vec<String> = TRANSITION_TESTS.iter().map(|s| s.to_string()).collect();
+        allowed.sort();
+        assert_eq!(
+            found, allowed,
+            "every skip_unless_host_ids call must be a listed transition test"
+        );
+        #[cfg(target_os = "linux")]
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        #[cfg(not(target_os = "linux"))]
+        let (euid, egid) = (0, 0);
+        if host_ids_reachable() {
+            visible_stderr(&format!(
+                "host-identity transition tests: running {} (process uid {euid} gid {egid})",
+                allowed.join(", ")
+            ));
+        } else {
+            visible_stderr(&format!(
+                "SKIP host-identity transition tests (needs root, uid/gid 1000, or writer-host \
+                 1001:1000 with CAP_SETUID+CAP_SETGID; running uid {euid} gid {egid}): {}",
+                allowed.join(", ")
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_identity_derives_the_image_layout_from_the_data_dir() {
+        let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        assert_eq!((id.uid, id.gid), (1000, 1000));
+        assert_eq!(id.home, Path::new("/data/agents/home"));
+        assert_eq!(id.claude_dir, Path::new("/data/agents/claude"));
+        assert_eq!(id.opencode_dir, Path::new("/data/agents/opencode"));
+        assert_eq!(id.tmp_dir, Path::new("/data/agents/tmp"));
+        assert_eq!(id.bin_dir, Path::new("/data/agents/bin"));
+        assert_eq!(id.skills_dir, Path::new("/data/agents/skills"));
+        assert_eq!(id.data_dir, Path::new("/data/writer"));
+        assert_eq!(id.extra_path, [PathBuf::from("/data/agents/bin")]);
+        let env: std::collections::HashMap<_, _> = id.env.iter().cloned().collect();
+        assert_eq!(env["HOME"], "/data/agents/home");
+        assert_eq!(env["XDG_DATA_HOME"], "/data/agents/opencode/data");
+        assert_eq!(env["XDG_CONFIG_HOME"], "/data/agents/opencode/config");
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/data/agents/claude");
+        assert_eq!(env["TMPDIR"], "/data/agents/tmp");
+        // a temp data dir in tests gets its sibling agents root, never /data
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("writer");
+        let id = SpawnIdentity::for_host_data_dir(&data);
+        assert_eq!(id.skills_dir, tmp.path().join("agents/skills"));
+    }
+
+    #[test]
+    fn host_identity_resolver_decides_by_explicit_mode_ids_and_caps() {
+        let inputs = |linux, container_requested, euid, egid, effective_caps| HostIdentityInputs {
+            linux,
+            container_requested,
+            euid,
+            egid,
+            effective_caps,
+        };
+        // bare machine: not uid 1001 or no caps -> children as the caller
+        assert_eq!(
+            decide_host_identity(inputs(true, false, 1000, 1000, 0)),
+            Ok(false)
+        );
+        assert_eq!(
+            decide_host_identity(inputs(true, false, 1001, 1000, 0)),
+            Ok(false)
+        );
+        // the image's writer-host uid with both caps: container identity (auto or explicit)
+        assert_eq!(
+            decide_host_identity(inputs(true, false, 1001, 1000, 0xc0)),
+            Ok(true)
+        );
+        assert_eq!(
+            decide_host_identity(inputs(true, true, 1001, 1000, 0xc0)),
+            Ok(true)
+        );
+        // requested but ids/caps missing: fail at startup
+        for bad in [
+            (0, 0, 0),
+            (1001, 1000, 0x80),
+            (1001, 1000, 0x40),
+            (1001, 127, 0xc0),
+            (1000, 1000, 0xc0),
+        ] {
+            let err = decide_host_identity(inputs(true, true, bad.0, bad.1, bad.2)).unwrap_err();
+            assert!(err.contains("WRITER_SERVER_CONTAINER_IDENTITY"), "{err}");
+            assert!(err.contains("CAP_SETUID+CAP_SETGID"), "{err}");
+        }
+        // other OSes never select container mode
+        assert_eq!(
+            decide_host_identity(inputs(false, false, 1001, 1000, 0xc0)),
+            Ok(false)
+        );
+        assert!(decide_host_identity(inputs(false, true, 1001, 1000, 0xc0)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capability_value_compares_the_named_line_only() {
+        let status = "Name:\tprobe\nCapInh:\t0000000000000000\nCapPrm:\t00000000000000c0\nCapEff:\t00000000000000c0\nCapAmb:\t0000000000000000\n";
+        assert_eq!(
+            capability_value(status, "CapInh").as_deref(),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            capability_value(status, "CapPrm").as_deref(),
+            Some("00000000000000c0")
+        );
+        assert_eq!(capability_value(status, "CapBnd"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_signal_kills_a_child_through_the_identity_seam_and_reports_a_bad_target() {
+        let id = tests_support::identity_for_current_user(Path::new("/tmp/writer-test/writer"));
+        for identity in [None, Some(&id)] {
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 60")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            send_signal(identity, pid, libc::SIGKILL).unwrap();
+            let status = child.wait().unwrap();
+            assert!(!status.success(), "{pid} was not killed through the helper");
+        }
+        let err = send_signal(None, i32::MAX, libc::SIGKILL).unwrap_err();
+        assert!(
+            err.contains("No such process") || err.contains("os error"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_signal_kills_a_process_group_through_the_identity_seam() {
+        use std::os::unix::process::CommandExt;
+        let id = tests_support::identity_for_current_user(Path::new("/tmp/writer-test/writer"));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("sleep 60 & echo $!; wait");
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        {
+            use std::io::BufRead;
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            out.read_line(&mut line).unwrap();
+        }
+        let grandchild: i32 = line.trim().parse().unwrap();
+        send_signal(Some(&id), -(child.id() as i32), libc::SIGKILL).unwrap();
+        let _ = child.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 only checks existence.
+            let alive = unsafe { libc::kill(grandchild, 0) } == 0;
+            if !alive || std::time::Instant::now() >= deadline {
+                assert!(!alive, "the grandchild outlived the group signal");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn apply_is_a_no_op_off_linux() {
+        let id = tests_support::identity_for_current_user(Path::new("/data/writer"));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("printf ok");
+        id.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ok");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_sets_the_uid_gid_and_clears_every_capability_set() {
+        use std::os::unix::fs::PermissionsExt;
+        if !tests_support::skip_unless_host_ids(
+            "apply_sets_the_uid_gid_and_clears_every_capability_set",
+        ) {
+            return;
+        }
+        let dir = tests_support::host_test_tempdir();
+        let script = dir.path().join("probe.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho uid=$(id -u) gid=$(id -g)\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
+        let mut cmd = Command::new(&script);
+        id.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("uid=1000 gid=1000"), "{text}");
+        for cap in CLEARED_CAPABILITY_SETS {
+            assert_eq!(
+                capability_value(&text, cap).as_deref(),
+                Some("0000000000000000"),
+                "{cap} not cleared: {text}"
+            );
+        }
+    }
+}

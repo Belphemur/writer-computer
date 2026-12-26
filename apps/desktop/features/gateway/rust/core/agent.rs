@@ -1,0 +1,412 @@
+//! The agent seam the gateway core drives (SPECs/server-mode-spec.md §6.1, §6.6–§6.8): a narrow
+//! synchronous port over the agent core's `AgentSessions`. The real implementation lives in the
+//! feature glue; tests use a fake. The core never holds a second session state machine.
+
+use crate::agent::events::{
+    AgentEvent, PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnChangesSummary,
+};
+use crate::features::gateway::core::render::ChangeEntry;
+use std::path::Path;
+use std::sync::Arc;
+
+/// One registered chat launch: where the chat lives and which backend/project it uses. Called on
+/// `/new` and `/open`; the real port starts no process until the first message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOpen {
+    pub root: std::path::PathBuf,
+    pub label: String,
+    pub chat_id: String,
+    pub project_path: Option<String>,
+    pub backend: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Events the agent sends the gateway for one chat (the final text only, never streaming deltas).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentNotification {
+    /// One final assistant text block (`AgentEvent::Text`).
+    Text {
+        text: String,
+    },
+    /// The turn ended (`AgentEvent::TurnFinished`). The engine waits for the following
+    /// `TurnChanges` or its flush tick before sending the turn's final message.
+    TurnFinished {
+        is_error: bool,
+        errors: Vec<String>,
+        result: Option<String>,
+        /// The turn's change-record id, pairing it with its following `TurnChanges`.
+        turn_id: Option<String>,
+    },
+    /// The turn's changed paths (`AgentEvent::TurnChanges`).
+    TurnChanges {
+        turn_id: String,
+        files: Vec<ChangeEntry>,
+    },
+    PermissionRequest {
+        request_id: String,
+        tool: String,
+        input: serde_json::Value,
+        description: Option<String>,
+        shell: bool,
+    },
+    PermissionResolved {
+        request_id: String,
+        allowed: bool,
+    },
+    QuestionRequest {
+        request_id: String,
+        questions: Vec<Question>,
+    },
+    QuestionResolved {
+        request_id: String,
+        answered: bool,
+    },
+    SecretRequest {
+        request_id: String,
+        names: Vec<String>,
+    },
+    SecretResolved {
+        request_id: String,
+    },
+    Error {
+        message: String,
+    },
+    /// The off-pump answer to a `/take` ownership request (the thread that ran
+    /// [`AgentPort::request_ownership`] posts it back through the engine's notification queue).
+    OwnershipAnswered {
+        room_id: String,
+        owner_device_id: String,
+        result: OwnershipRequestResult,
+    },
+}
+
+pub type AgentSink = Arc<dyn Fn(AgentNotification) + Send + Sync>;
+
+/// Map one agent event to a gateway notification. `is_shell` comes from the chat's backend tool
+/// table (the one shared table, never a hardcoded name). Streaming deltas, tool rows and usage
+/// are dropped.
+pub fn notification_from_event(
+    ev: &AgentEvent,
+    is_shell: &dyn Fn(&str) -> bool,
+) -> Option<AgentNotification> {
+    match ev {
+        AgentEvent::Text { text, .. } => Some(AgentNotification::Text { text: text.clone() }),
+        AgentEvent::TurnFinished {
+            is_error,
+            errors,
+            result,
+            turn_id,
+            ..
+        } => Some(AgentNotification::TurnFinished {
+            is_error: *is_error,
+            errors: errors.clone(),
+            result: result.clone(),
+            turn_id: turn_id.clone(),
+        }),
+        AgentEvent::TurnChanges(summary) => Some(AgentNotification::TurnChanges {
+            turn_id: summary.turn_id.clone(),
+            files: change_entries(summary),
+        }),
+        AgentEvent::PermissionRequest {
+            request_id,
+            tool,
+            input,
+            description,
+            ..
+        } => Some(AgentNotification::PermissionRequest {
+            request_id: request_id.clone(),
+            tool: tool.clone(),
+            input: input.clone(),
+            description: description.clone(),
+            shell: is_shell(tool),
+        }),
+        AgentEvent::PermissionResolved {
+            request_id,
+            resolution,
+        } => Some(AgentNotification::PermissionResolved {
+            request_id: request_id.clone(),
+            allowed: *resolution == crate::agent::events::PermissionResolution::Allowed,
+        }),
+        AgentEvent::QuestionRequest {
+            request_id,
+            questions,
+            ..
+        } => Some(AgentNotification::QuestionRequest {
+            request_id: request_id.clone(),
+            questions: questions.clone(),
+        }),
+        AgentEvent::QuestionResolved {
+            request_id,
+            resolution,
+            ..
+        } => Some(AgentNotification::QuestionResolved {
+            request_id: request_id.clone(),
+            answered: *resolution == crate::agent::events::QuestionResolution::Answered,
+        }),
+        AgentEvent::SecretRequest {
+            request_id,
+            secrets,
+            ..
+        } => Some(AgentNotification::SecretRequest {
+            request_id: request_id.clone(),
+            names: secrets.iter().map(|s| s.name.clone()).collect(),
+        }),
+        AgentEvent::SecretResolved { request_id, .. } => Some(AgentNotification::SecretResolved {
+            request_id: request_id.clone(),
+        }),
+        AgentEvent::Error { message, .. } => Some(AgentNotification::Error {
+            message: message.clone(),
+        }),
+        AgentEvent::SteerUndelivered { .. } => Some(AgentNotification::Error {
+            message: "The agent did not receive the message.".into(),
+        }),
+        _ => None,
+    }
+}
+
+pub fn change_entries(summary: &TurnChangesSummary) -> Vec<ChangeEntry> {
+    summary
+        .files
+        .iter()
+        .map(|f| ChangeEntry {
+            path: f.path.clone(),
+            added: f.added,
+            removed: f.removed,
+        })
+        .collect()
+}
+
+/// What a named project resolves to for `/new` (`path` is vault-relative, forward slashes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub name: String,
+    pub path: Option<String>,
+    /// The project's `writer-project-agent`, when it names a registered backend.
+    pub agent: Option<String>,
+    /// The project declared a `writer-project-agent` that names no registered backend.
+    pub unknown_agent: bool,
+}
+
+/// Resolve a project by name or path, case-insensitive, from the vault's project library.
+pub fn resolve_project(root: &Path, name: &str) -> Result<ProjectChoice, String> {
+    let needle = name.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err("project name is blank".into());
+    }
+    let projects = crate::agent::project::list(root, false)
+        .map_err(|_| "the project list could not be read".to_string())?;
+    projects
+        .into_iter()
+        .find(|p| p.info.name.to_lowercase() == needle || p.info.path.to_lowercase() == needle)
+        .map(|p| ProjectChoice {
+            name: p.info.name,
+            path: Some(p.info.path),
+            agent: p.project_agent,
+            unknown_agent: p
+                .warnings
+                .iter()
+                .any(|w| w == crate::agent::project::PROJECT_AGENT_WARNING),
+        })
+        .ok_or_else(|| format!("No such project: {}", name.trim()))
+}
+
+pub fn list_projects(root: &Path) -> Vec<String> {
+    crate::agent::project::list(root, false)
+        .map(|list| list.into_iter().map(|p| p.info.name).collect())
+        .unwrap_or_default()
+}
+
+/// The agent operations the gateway uses. Implemented by the feature glue over
+/// `AgentSessions` and by the fake in the tests.
+/// The answer of one host→desktop `ownership.request` Ask (`/take`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OwnershipRequestResult {
+    Accepted {
+        markdown: String,
+        epoch: u32,
+    },
+    Refused(String),
+    #[default]
+    Offline,
+    Failed,
+}
+
+pub trait AgentPort: Send + Sync {
+    /// Record a chat's launch parameters and its event sink; no process starts yet.
+    fn open(&self, request: AgentOpen, sink: AgentSink);
+
+    /// Is `chat_id` still open on this port? The engine caches its open chats (`opened`), and
+    /// when the port closed one behind its back (a desktop take-over through the neutral
+    /// `close_host_chat` seam) the next message re-opens it here.
+    fn is_open(&self, _chat_id: &str) -> bool {
+        true
+    }
+
+    /// Ask the paired desktop `owner_device_id` to hand the chat to this host
+    /// (`ownership.request`, SPECs/server-mode-spec.md §4.5). The default has no control path
+    /// (offline).
+    fn request_ownership(
+        &self,
+        _chat_id: &str,
+        _host_device_id: &str,
+        _owner_device_id: &str,
+        _cancel: &crate::features::scope::CancelToken,
+    ) -> OwnershipRequestResult {
+        OwnershipRequestResult::Offline
+    }
+
+    /// The chat was archived or deleted: flush and drop its note writer slot (the default does
+    /// nothing for a port without one).
+    fn close_chat(&self, _chat_id: &str) {}
+
+    /// Send a user message (queued during a running turn, never an implicit steer). Starting the
+    /// session lazily on the first message is the port's job.
+    fn send(&self, chat_id: &str, text: &str) -> Result<(), String>;
+
+    /// Cancel the running turn.
+    fn cancel(&self, chat_id: &str) -> Result<(), String>;
+
+    /// Answer a permission request with Allow once or Deny.
+    fn permission(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), String>;
+
+    /// Answer an open question card (`None` declines/skips it).
+    fn answer_question(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        answers: Option<Vec<QuestionAnswer>>,
+    ) -> Result<(), String>;
+
+    /// One row of an open secret request was stored or granted in the host secret store: the
+    /// same agent-core path the desktop's secret card answers through.
+    fn finish_secret_row(
+        &self,
+        _chat_id: &str,
+        _request_id: &str,
+        _name: &str,
+        _outcome: SecretOutcome,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Set or clear (`None`) the chat's model.
+    fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String>;
+
+    /// Bounded diff lines of one turn's Changes card (`+`/`-` prefixed), or `None`.
+    fn changes_excerpt(&self, chat_id: &str, turn_id: &str) -> Option<Vec<String>>;
+
+    /// The default agent backend id (`claude` unless a deployment says otherwise).
+    fn default_agent(&self) -> String;
+
+    /// Known backend ids (for `/agent`).
+    fn list_agents(&self) -> Vec<String>;
+
+    /// Model ids a backend lists (for `/model`); empty when it lists none.
+    fn list_models(&self, _backend: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::events::*;
+
+    #[test]
+    fn maps_final_text_turn_end_changes_cards_and_secrets_only() {
+        let is_shell = |t: &str| t == "Bash";
+        assert_eq!(
+            notification_from_event(
+                &AgentEvent::Text {
+                    message_id: "m".into(),
+                    block_index: 0,
+                    text: "hello".into()
+                },
+                &is_shell
+            ),
+            Some(AgentNotification::Text {
+                text: "hello".into()
+            })
+        );
+        let changes = TurnChangesSummary {
+            turn_id: "t1".into(),
+            files: vec![FileChangeSummary {
+                path: "a.md".into(),
+                status: ChangeStatus::Modified,
+                added: 2,
+                removed: 1,
+                old_path: None,
+                no_diff: false,
+                before_known: false,
+                origin: ChangeOrigin::Edit,
+                by: None,
+                by_call: None,
+            }],
+            bash: false,
+        };
+        assert_eq!(
+            notification_from_event(&AgentEvent::TurnChanges(changes), &is_shell),
+            Some(AgentNotification::TurnChanges {
+                turn_id: "t1".into(),
+                files: vec![ChangeEntry {
+                    path: "a.md".into(),
+                    added: 2,
+                    removed: 1
+                }]
+            })
+        );
+        let perm = AgentEvent::PermissionRequest {
+            request_id: "r1".into(),
+            tool_call_id: None,
+            tool: "Bash".into(),
+            display_name: None,
+            input: serde_json::json!({"command": "ls"}),
+            description: None,
+            decision_reason: None,
+            suggestions: vec![],
+            by: None,
+            foreign: false,
+        };
+        match notification_from_event(&perm, &is_shell) {
+            Some(AgentNotification::PermissionRequest { shell, tool, .. }) => {
+                assert!(shell);
+                assert_eq!(tool, "Bash");
+            }
+            other => panic!("expected permission request: {other:?}"),
+        }
+        // streaming deltas and tool rows are dropped
+        assert_eq!(
+            notification_from_event(
+                &AgentEvent::TextDelta {
+                    message_id: "m".into(),
+                    block_index: 0,
+                    text: "x".into()
+                },
+                &is_shell
+            ),
+            None
+        );
+        let secret = AgentEvent::SecretRequest {
+            request_id: "s1".into(),
+            secrets: vec![SecretRow {
+                name: "github-token".into(),
+                reason: String::new(),
+                hint: None,
+                exists: false,
+                update: false,
+            }],
+        };
+        assert_eq!(
+            notification_from_event(&secret, &is_shell),
+            Some(AgentNotification::SecretRequest {
+                request_id: "s1".into(),
+                names: vec!["github-token".into()]
+            })
+        );
+    }
+}

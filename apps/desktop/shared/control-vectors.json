@@ -1,0 +1,140 @@
+{
+  "description": "Golden control-channel frame shapes (SPECs/server-mode-spec.md §4.2, §8). Each entry is one named-map frame in the wire shape used by src/control/protocol.rs; the Rust tests decode these fixtures with the real codec and pin the Call/Ask id 1 Reply discriminator collision.",
+  "version": 1,
+  "frames": [
+    {
+      "name": "hello with token",
+      "frame": {
+        "frame": "hello",
+        "v": 1,
+        "device_id": "desk-1",
+        "device_name": "Desk",
+        "token": "tok-sentinel-1"
+      }
+    },
+    {
+      "name": "hello with pair_code",
+      "frame": {
+        "frame": "hello",
+        "v": 1,
+        "device_id": "desk-2",
+        "device_name": "New desk",
+        "pair_code": "ABCDEFGH-23456723"
+      }
+    },
+    {
+      "name": "welcome",
+      "frame": {
+        "frame": "welcome",
+        "v": 1,
+        "host_id": "0123456789abcdef0123456789abcdef",
+        "host_name": "Host",
+        "host_version": "0.16.0",
+        "device_id": "host-device",
+        "paired": true
+      }
+    },
+    {
+      "name": "call",
+      "frame": {
+        "frame": "call",
+        "id": 7,
+        "cmd": "host.info",
+        "args": {}
+      }
+    },
+    {
+      "name": "ask",
+      "frame": {
+        "frame": "ask",
+        "id": 1,
+        "cmd": "ownership.request",
+        "args": {}
+      }
+    },
+    {
+      "name": "reply to call",
+      "frame": {
+        "frame": "reply",
+        "id": 7,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "ok": true
+          }
+        }
+      }
+    },
+    {
+      "name": "reply to ask",
+      "frame": {
+        "frame": "reply",
+        "id": 1,
+        "to": "ask",
+        "outcome": {
+          "Err": {
+            "code": "conflict",
+            "message": "the note is owned by another device"
+          }
+        }
+      }
+    },
+    {
+      "name": "error",
+      "frame": {
+        "frame": "reply",
+        "id": 0,
+        "to": "call",
+        "outcome": {
+          "Err": {
+            "code": "unauthorized",
+            "message": "unauthorized"
+          }
+        }
+      }
+    },
+    {
+      "name": "subscribe",
+      "frame": {
+        "frame": "subscribe",
+        "id": 9,
+        "topic": "follow",
+        "args": {}
+      }
+    },
+    {
+      "name": "event",
+      "frame": {
+        "frame": "event",
+        "id": 9,
+        "seq": 3,
+        "event": {
+          "chatId": "chat-1",
+          "kind": "message"
+        }
+      }
+    },
+    {
+      "name": "reply discriminator collision: call id 1",
+      "frame": {
+        "frame": "reply",
+        "id": 1,
+        "to": "call",
+        "outcome": {
+          "Ok": "call-result"
+        }
+      }
+    },
+    {
+      "name": "reply discriminator collision: ask id 1",
+      "frame": {
+        "frame": "reply",
+        "id": 1,
+        "to": "ask",
+        "outcome": {
+          "Ok": "ask-result"
+        }
+      }
+    }
+  ]
+}

@@ -30,9 +30,13 @@ pub const FALLBACK_TOKENS: usize = chat_store::DEFAULT_REPLAY_TOKENS;
 /// per-call wait ([`TEXT_TIMEOUT`]) or what is left, whichever is less.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 180 });
 /// A reply shorter than this is not a summary (an agent that answered like a title).
-const MIN_SUMMARY_CHARS: usize = 120;
-/// A reply is cut here: a summary is a page, and the card is edited by hand.
-const MAX_SUMMARY_CHARS: usize = 16_000;
+// used by phase 4 host handoff (the host summary step reads it; TODOS.md server mode)
+pub const MIN_SUMMARY_CHARS: usize = 120;
+/// A reply is cut here: a summary is a page, and the card is edited by hand. One source: the
+/// shared `agent-chat-handoff.json` through `chat_store::max_handoff_summary_chars`.
+pub fn max_summary_chars() -> usize {
+    chat_store::max_handoff_summary_chars()
+}
 
 /// The system prompt of the call, for every backend (a backend that cannot replace its system
 /// prompt puts it in front of the request).
@@ -122,7 +126,10 @@ pub fn reason(e: &BranchError) -> &'static str {
 /// The request: the capped transcript up to the branch point, Writer's list of the chat's notes,
 /// the instruction. `None` when no message has text.
 pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String> {
-    if !turns.iter().any(|t| !t.text.trim().is_empty()) {
+    if !turns
+        .iter()
+        .any(|t| !super::chat_fold::trim_note_ws(&t.text).is_empty())
+    {
         return None;
     }
     let transcript = chat_store::replay_of(turns, MAX_INPUT_TOKENS, "").text;
@@ -130,7 +137,7 @@ pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String
         "Conversation to summarize (\"{}\", {} messages):\n{}\n",
         title.replace('"', "'"),
         turns.len(),
-        transcript.trim_end()
+        super::chat_fold::trim_note_ws_end(&transcript)
     );
     if !notes.is_empty() {
         p.push_str("\nNotes of the conversation (Writer's own list; it is appended to your summary under \"## Notes\", so do not write that section. Where you name a note, cite it with exactly these [[links]] and invent no other links):\n");
@@ -143,11 +150,38 @@ pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String
 
 /// A reply that reads as a summary: long enough and cut to the cap.
 fn usable(text: &str) -> Option<String> {
-    let t = text.trim();
+    let t = super::chat_fold::trim_note_ws(text);
     if t.chars().count() < MIN_SUMMARY_CHARS {
         return None;
     }
-    Some(t.chars().take(MAX_SUMMARY_CHARS).collect())
+    Some(t.chars().take(max_summary_chars()).collect())
+}
+
+/// The handoff summary stored in the note: the agent's (or the replay's) text plus Writer's
+/// `## Notes` list, bounded at [`max_summary_chars`] in all, cutting the Notes list first (and at a
+/// line boundary so a heading or bullet is never cut in half).
+// used by phase 4 host handoff (the host handoff writer calls it; TODOS.md server mode)
+pub fn handoff_summary(text: &str, notes: &Notes) -> String {
+    let base = super::chat_fold::trim_note_ws_end(text);
+    let section = notes.section();
+    let base_n = base.chars().count();
+    let max = max_summary_chars();
+    if base_n + section.chars().count() <= max {
+        return format!("{base}{section}");
+    }
+    if base_n >= max {
+        return base.chars().take(max).collect();
+    }
+    let room = max - base_n;
+    let prefix: String = section.chars().take(room).collect();
+    let kept = if prefix.chars().count() == section.chars().count() {
+        prefix
+    } else if let Some(i) = prefix.rfind('\n') {
+        prefix[..i].to_string()
+    } else {
+        prefix
+    };
+    format!("{base}{kept}")
 }
 
 /// The models to try: the asker's own list (the cheap tier, then the chat's) with the chat's own
@@ -158,7 +192,10 @@ fn candidates(
     chat_model: Option<&str>,
 ) -> Vec<Option<String>> {
     let mut all = asker.candidates(setting, chat_model);
-    if let Some(m) = chat_model.map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = chat_model
+        .map(super::chat_fold::trim_note_ws)
+        .filter(|m| !m.is_empty())
+    {
         if let Some(i) = all.iter().position(|c| c.as_deref() == Some(m)) {
             let own = all.remove(i);
             all.insert(0, own);

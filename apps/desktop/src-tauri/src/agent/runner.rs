@@ -22,7 +22,7 @@ use super::events::*;
 use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::{allow_rules, updated_permissions};
-use super::ports::{AgentPorts, ChatSessionInfo};
+use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
@@ -110,6 +110,8 @@ pub(crate) struct SessionInit {
     pub session_id: String,
     /// The first spawn resumes `session_id` instead of creating it.
     pub resume: bool,
+    /// The note does not exist yet (a new chat): no fresh-start seed can exist, skip the walk.
+    pub note_missing: bool,
     pub shared: Weak<Shared>,
     pub sink: Sink,
     /// The agent this chat runs on.
@@ -629,6 +631,14 @@ struct Inner {
     /// The first turn ended while a message was unacknowledged: `turn_active` is held for it.
     echo_hold: bool,
     seed: Option<String>,
+    /// The fresh-start seed was already asked of the chat port and its fresh session was
+    /// established (`SessionStarted`); a start that ends before init leaves it false so the next
+    /// `NoSession` start asks again.
+    fresh_seed_done: bool,
+    /// The note did not exist when the chat started (new chat): the first `session_started`
+    /// chat-port write is skipped (no note to update; the pane/host writer saves the session
+    /// id from the event), avoiding another vault walk (C8).
+    note_missing: bool,
     /// Why the shell is the route of Writer's tools in this chat: Claude's `init` said Writer's
     /// MCP server is not connected (`tool_route`, ADR 2026-12-02). `None` while MCP is the route,
     /// and the one answer to "may a `writer <tool>` command be served from the shell" (the app
@@ -752,6 +762,7 @@ pub(crate) struct RecheckTarget {
     pub cwd: PathBuf,
     pub root: PathBuf,
     pub label: String,
+    pub injected_env: Vec<(String, String)>,
 }
 
 /// Turn numbers of one session are `base + 1, base + 2, ...`; this many per session, so the
@@ -981,6 +992,8 @@ impl Session {
                 unechoed: Vec::new(),
                 echo_hold: false,
                 seed: None,
+                fresh_seed_done: init.note_missing,
+                note_missing: init.note_missing,
                 shell_route: None,
                 route_note: None,
                 route_told: false,
@@ -1309,6 +1322,22 @@ impl Session {
             self.inner.lock().spawning = false;
             return Err(e);
         }
+        // A fresh start (no resume) asks the chat port once for the seed (a handoff summary on a
+        // new owner, or nothing); the call runs outside the session lock.
+        let fresh_seed = if used_resume {
+            None
+        } else {
+            let needed = !self.inner.lock().fresh_seed_done;
+            if needed {
+                Some(self.ports.chats().replay_seed(
+                    &self.root,
+                    &self.chat_id,
+                    FreshStart::NoSession,
+                ))
+            } else {
+                None
+            }
+        };
         let gen = {
             let mut g = self.inner.lock();
             if g.terminal {
@@ -1329,6 +1358,11 @@ impl Session {
             g.used_resume = used_resume;
             g.init_seen = false;
             g.pid = None;
+            if let Some(seed) = fresh_seed {
+                if !g.fresh_seed_done {
+                    g.seed = seed;
+                }
+            }
             // a start for a message is activity; a restart Writer makes itself with nothing to
             // send (an idle config reload) is not: it keeps the idle deadline
             if for_message {
@@ -1850,6 +1884,15 @@ impl Session {
                 {
                     *by = g.subs.author_of(tool_call_id.as_deref()).map(|a| a.label);
                 }
+                // the turn's change record id pairs this TurnFinished with its TurnChanges
+                if let AgentEvent::TurnFinished { turn_id, .. } = &mut ev {
+                    if turn_id.is_none() {
+                        *turn_id = closed
+                            .as_ref()
+                            .map(|c| c.turn_id().to_string())
+                            .or_else(|| self.changes.open_turn_id(&self.chat_id));
+                    }
+                }
                 // a resume goes first: it marks where in the run's calls it restarted
                 for r in resumes {
                     self.apply(&mut g, r, &mut started);
@@ -1886,7 +1929,17 @@ impl Session {
             self.push_session_changes();
         }
         if let Some(info) = started {
-            self.ports.chats().session_started(&self.root, &info);
+            let skip = {
+                let mut g = self.inner.lock();
+                let skip = g.note_missing;
+                g.note_missing = false;
+                skip
+            };
+            if !skip {
+                self.ports
+                    .chats()
+                    .session_started(&self.root, &self.label, &info);
+            }
         }
         if resume {
             self.resume_with_notes();
@@ -2067,6 +2120,9 @@ impl Session {
                     });
                 }
                 g.init_seen = true;
+                if !g.used_resume {
+                    g.fresh_seed_done = true;
+                }
                 g.session_model = model.clone();
                 g.resume_next = true;
                 if !session_id.is_empty() {
@@ -2082,7 +2138,6 @@ impl Session {
                     session_id: g.session_id.clone(),
                     cli_version: g.launch.cli_version.clone(),
                     model: model.clone(),
-                    project_path: self.project_path.clone(),
                 });
             }
             AgentEvent::TextDelta { .. }
@@ -2754,6 +2809,7 @@ impl Session {
                             });
                             if init_seen {
                                 // the interrupted turn is over for the transcript
+                                let turn_id = self.changes.open_turn_id(&self.chat_id);
                                 self.log.push(AgentEvent::TurnFinished {
                                     reason: TurnFinishReason::Error,
                                     duration_ms: 0,
@@ -2763,6 +2819,7 @@ impl Session {
                                     result: None,
                                     session_id: Some(g.session_id.clone()),
                                     errors: vec![self.transport.phrases().ended_in_turn.into()],
+                                    turn_id,
                                 });
                             }
                             respawn = Some(None);
@@ -2818,11 +2875,12 @@ impl Session {
         if let Some(old) = replaced_from {
             let new = self.session_id();
             let chats = self.ports.chats();
-            chats.session_replaced(&self.root, &self.chat_id, &old, &new);
-            let seed = chats.replay_seed(&self.root, &self.chat_id);
+            chats.session_replaced(&self.root, &self.label, &self.chat_id, &old, &new);
+            let seed = chats.replay_seed(&self.root, &self.chat_id, FreshStart::ReplacedMissing);
             let mut g = self.inner.lock();
             g.seed = seed;
             g.reseeding = false;
+            g.fresh_seed_done = true;
             // a process a later send started meanwhile is waiting for this
             if !g.queue.is_empty() {
                 self.flush_queue(&mut g);
@@ -3835,12 +3893,12 @@ impl Session {
     /// What the MCP re-check asks, `None` when there is no process (or the chat ended): the chat's
     /// backend lists its own servers (`BackendOps::mcp_list`), in the chat's own folder.
     pub(crate) fn probe_target(&self) -> Option<RecheckTarget> {
-        let program = {
+        let (program, injected_env) = {
             let g = self.inner.lock();
             if g.terminal || g.live_gen.is_none() {
                 return None;
             }
-            g.launch.program.clone()?
+            (g.launch.program.clone()?, g.launch.injected_env.clone())
         };
         Some(RecheckTarget {
             backend: Arc::clone(&self.backend),
@@ -3848,6 +3906,7 @@ impl Session {
             cwd: self.cwd.clone(),
             root: self.root.clone(),
             label: self.label.clone(),
+            injected_env,
         })
     }
 
@@ -3940,6 +3999,7 @@ impl Session {
             if !g.terminal {
                 self.set_state(&mut g, AgentSessionState::Idle, "cancel");
             }
+            let turn_id = self.changes.open_turn_id(&self.chat_id);
             self.log.push(AgentEvent::TurnFinished {
                 reason: TurnFinishReason::Interrupted,
                 duration_ms: 0,
@@ -3949,6 +4009,7 @@ impl Session {
                 result: None,
                 session_id: Some(g.session_id.clone()),
                 errors: Vec::new(),
+                turn_id,
             });
             return answer(true);
         }
@@ -4914,6 +4975,12 @@ impl Session {
         self.transport.set_permission_mode(mode);
     }
 
+    /// The session's configured effort (tests: `/model` keeps the host's `agent.effort`).
+    #[cfg(test)]
+    pub(crate) fn effort(&self) -> Option<Effort> {
+        self.inner.lock().launch.settings.effort
+    }
+
     /// Live model switch where the backend can do it. A changed effort is a spawn flag for the
     /// CLI, so it (or a refused or impossible request) restarts with `--resume` at the next idle
     /// moment.
@@ -5172,6 +5239,15 @@ impl Session {
     pub(crate) fn snapshot(&self, after_seq: u64) -> (AgentSessionState, Vec<AgentEventEnvelope>) {
         let state = self.inner.lock().state;
         (state, self.log.snapshot(after_seq))
+    }
+
+    pub(crate) fn follow_snapshot(
+        &self,
+        after_seq: u64,
+    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
+        let state = self.inner.lock().state;
+        let (events, gap) = self.log.snapshot_with_gap(after_seq);
+        (state, events, gap, self.log.head())
     }
 
     /// Pushes `n` events of no meaning, to fill the ring past its cap.

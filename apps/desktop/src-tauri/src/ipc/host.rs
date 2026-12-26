@@ -41,6 +41,12 @@ pub trait Host: Send + Sync + 'static {
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
         None
     }
+    /// Secret names (`features.<id>.<key>`) that live built-in features declare for the control
+    /// channel's `secrets.*` commands (`SPECs/server-mode-spec.md` §4.3, §5.4). Empty on the
+    /// desktop and on a host with no declarations yet.
+    fn declared_host_secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The user's folder choices (writable beyond Writer's list, sockets), which a run's folders
     /// are resolved with; none where the host has no store or it cannot be read (the strictest
     /// answer). Reads the keyring the first time: call from blocking code.
@@ -52,6 +58,12 @@ pub trait Host: Send + Sync + 'static {
     /// Writer's app data folder, where the Python engine keeps its runs and environments. `None`
     /// where the host has none (a test host).
     fn data_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The host's resolved spawn identity (`None` on the desktop and on a bare-machine
+    /// `writer serve`: children run as the caller). The one value `ServeHost` resolved at start
+    /// is answered by every control command, never recomputed per call.
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         None
     }
     /// An engine for online Python runs, when the host has one to give (a test's fake). `None`:
@@ -94,6 +106,49 @@ pub trait Host: Send + Sync + 'static {
     /// of that server sends: its context carries the session, not the chat). `None` when no live
     /// chat has it.
     fn chat_for_session(&self, _session: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {
+        None
+    }
+    /// Route a feature control command (`gateway.*`) through the feature registry
+    /// (`features::control_call`). `None` on a host without a feature that handles it.
+    fn control_call(
+        &self,
+        _command: &str,
+        _args: &crate::control::protocol::ControlArgs,
+    ) -> Option<Result<Value, IpcError>> {
+        None
+    }
+    /// Secret names a host agent chat asked for and the host has not answered yet (names only):
+    /// accepted by `secrets.put`/`secrets.list` beside the declared host secrets.
+    fn pending_secret_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Every pending host agent secret request for `name`: `(chat_id, request_id, project)`
+    /// sorted (the agent grant's scope for each waiting chat).
+    fn pending_secret_targets(&self, _name: &str) -> Vec<(String, String, Option<String>)> {
+        Vec::new()
+    }
+    /// Answer the pending host agent secret request `name` (the value was already stored).
+    fn answer_agent_secret(&self, _name: &str) -> bool {
+        false
+    }
+    /// The host's chat session store for control follow/ownership/actions (`None` when no host
+    /// agent feature is live): the gateway's `AgentSessions`, ensured lazily on demand.
+    fn control_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
+    /// The workspace state of window `label`, for the host control channel's own-write marks.
+    fn host_workspace_state(
+        &self,
+        _label: &str,
+    ) -> Option<std::sync::Arc<crate::state::WorkspaceState>> {
+        None
+    }
+    /// The composition-root host port (the `features::host::Host` of the headless host), for
+    /// control handoff summaries that ask the chat's backend for one-shot output. `None` on a
+    /// test host and on the desktop.
+    fn feature_host(&self) -> Option<std::sync::Arc<dyn crate::features::host::Host>> {
         None
     }
 }

@@ -16,6 +16,36 @@ export const FEATURE_MANIFESTS: readonly FeatureManifest[] = Object.values(files
   a.name.localeCompare(b.name),
 );
 
+/** Is this manifest desktop-visible? A `hostOnly` feature never loads, lists or contributes
+ *  settings on the desktop even when its switch is on (SPECs/server-mode-spec.md 2.2). */
+export function isDesktopManifest(manifest: Pick<FeatureManifest, "hostOnly">): boolean {
+  return !manifest.hostOnly;
+}
+
+/** The manifests a desktop build sees: `hostOnly` features never load, list or contribute settings
+ *  there even when their switch is on, and neither does a desktop-visible child of a `hostOnly`
+ *  parent (the Rust twin is `HostKind::runs_feature`). The parent chain is resolved to a fixed
+ *  point so a child listed before its parent is handled too (SPECs/server-mode-spec.md 2.2). */
+export function desktopManifests<T extends Pick<FeatureManifest, "id" | "hostOnly" | "parent">>(
+  manifests: readonly T[],
+): T[] {
+  let kept = manifests.filter(isDesktopManifest);
+  let changed = true;
+  while (changed) {
+    const keptIds = new Set(kept.map((m) => m.id));
+    const next = kept.filter(
+      (m) => !m.parent || !manifests.some((p) => p.id === m.parent) || keptIds.has(m.parent),
+    );
+    changed = next.length !== kept.length;
+    kept = next;
+  }
+  return kept;
+}
+
+/** The one desktop-visible manifest list: what the settings schema, the generated Settings pages
+ *  and Settings > Features read. */
+export const DESKTOP_MANIFESTS: readonly FeatureManifest[] = desktopManifests(FEATURE_MANIFESTS);
+
 export const enabledKey = (id: string) => `features.${id}.enabled`;
 
 /** Does the feature have a Rust half (commands, events, hooks, or commands the app registers and

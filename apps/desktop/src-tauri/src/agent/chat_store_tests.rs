@@ -49,6 +49,7 @@ fn golden_notes_parse_to_the_shared_json() {
     for name in [
         "basic",
         "escape",
+        "indented-marker",
         "props",
         "changes",
         "images",
@@ -57,6 +58,7 @@ fn golden_notes_parse_to_the_shared_json() {
         "queued",
         "unsent",
         "branched",
+        "canonical-json",
     ] {
         let (meta, body) = parse_note(&fixture(&format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(&fixture(&format!("{name}.parsed.json"))).unwrap();
@@ -76,6 +78,25 @@ fn golden_notes_parse_to_the_shared_json() {
             "{name} trimmed"
         );
     }
+}
+
+#[test]
+fn handoff_comment_null_fields_and_zero_owner_epoch_parse_like_the_ts_twin() {
+    let (_, body) = parse_note(&fixture("handoff-null-fields.md")).unwrap();
+    let c = body.handoff.expect("handoff comment");
+    assert_eq!(c.from, "dev-a");
+    assert_eq!(c.from_name, None);
+    assert_eq!(c.to, "dev-b");
+    assert_eq!(c.epoch, 2);
+    assert_eq!(c.reason, None);
+    assert_eq!(c.summary, "Goal: carry on.");
+    let line = c.comment_line();
+    assert!(!line.contains("\"fromName\":null"), "{line}");
+    assert!(!line.contains("\"reason\":null"), "{line}");
+
+    let (meta, _) = parse_note(&fixture("owner-epoch-zero.md")).unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+    assert_eq!(meta.owner_epoch, None, "epoch 0 is absent");
 }
 
 #[test]
@@ -164,6 +185,20 @@ fn save_creates_in_the_project_and_loads_back() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn chats_dir_trims_the_shared_note_whitespace_set_from_the_project_path() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join("Projects/Demo/.chats")).unwrap();
+    assert_eq!(
+        chats_dir(&root, Some("\u{FEFF}Projects/Demo")).unwrap(),
+        chats_dir(&root, Some("Projects/Demo")).unwrap()
+    );
+    assert_eq!(
+        chats_dir(&root, Some("\u{0085}")).unwrap(),
+        chats_dir(&root, None).unwrap()
+    );
 }
 
 #[test]
@@ -451,6 +486,41 @@ fn notes_are_bounded_oldest_first() {
 }
 
 #[test]
+fn bound_note_saturates_a_hand_edited_trimmed_count() {
+    let mut t = note(ID, Some("Projects/Demo"), "Big", 1);
+    let first = t.find("\n## user").unwrap();
+    t.insert_str(
+        first,
+        "\n<!-- writer:trimmed {\"messages\":4294967295} -->\n",
+    );
+    for i in 0..5 {
+        t.push_str(&format!(
+            "\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"u{i}\",\"at\":{i}}} -->\n\n{}\n",
+            "x".repeat(2000)
+        ));
+    }
+    let b = bound_note(&t, 20_000).unwrap();
+    assert!(b.len() <= 20_000);
+    assert!(
+        b.contains("writer:trimmed {\"messages\":4294967295}"),
+        "the count stays at u32::MAX"
+    );
+    assert_eq!(parse_note(&b).unwrap().1.trimmed, u32::MAX);
+
+    // the tight branch (the front-matter reserve leaves no room for the marker's 80-byte
+    // padding) saturates the same way
+    let head = &t[..crate::index::frontmatter::split(&t).body_start];
+    let tight = format!(
+        "{head}\n<!-- writer:trimmed {{\"messages\":4294967295}} -->\n\n## user · 2026-11-17 09:12\n"
+    );
+    let max = head.len() + 79;
+    let b = bound_note(&tight, max).unwrap();
+    assert!(b.len() <= max);
+    assert!(b.contains("writer:trimmed {\"messages\":4294967295}"));
+    assert_eq!(parse_note(&b).unwrap().1.trimmed, u32::MAX);
+}
+
+#[test]
 fn a_single_oversized_message_is_cut_not_dropped() {
     let mut t = note(ID, None, "One", 1);
     t.push_str(&format!(
@@ -567,6 +637,21 @@ fn the_replay_seed_leaves_out_a_message_the_backend_never_took() {
         seed.text
     );
     assert_eq!((seed.turns_included, seed.turns_total), (2, 2));
+}
+
+#[test]
+fn replay_seed_matches_the_shared_goldens_generated_by_the_ts_twin() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/agent-chat-notes/replay-seed");
+    for name in ["unsent", "branched"] {
+        let md = std::fs::read_to_string(dir.join(format!("{name}.md")))
+            .unwrap_or_else(|e| panic!("{name}.md: {e}"));
+        let expected =
+            std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_else(|e| {
+                panic!("{name}.txt: {e} (run the TS test with WRITER_UPDATE_GOLDEN=1)")
+            });
+        assert_eq!(replay_seed(&md, 1_000).text, expected, "{name}");
+    }
 }
 
 #[test]
@@ -863,7 +948,7 @@ fn a_refused_chat_save_does_not_record_a_write() {
     let md = format!("{prefix}big: \"{}\"\n{suffix}", "x".repeat(pad));
     let wrote = std::cell::RefCell::new(Vec::<std::path::PathBuf>::new());
     let on_write = |p: &std::path::Path| wrote.borrow_mut().push(p.to_path_buf());
-    let e = save_with(&root, ID2, &md, None, &on_write).unwrap_err();
+    let e = save_with(&root, ID2, &md, None, &ExpectedWriter::none(), &on_write).unwrap_err();
     assert!(e.to_string().contains("front matter"), "{e}");
     assert!(wrote.borrow().is_empty(), "a refused save wrote nothing");
 }
@@ -947,7 +1032,8 @@ fn the_parent_property_round_trips_through_the_note_and_the_summary() {
     );
 }
 
-/// The app's rename of a chat file: `relocate::move_path` over the vault's index.
+/// The app's rename of a chat file: `relocate::move_path_filtered` over the vault's index,
+/// skipping chat-note referrers (their links are the ownership-aware `relink_children`'s).
 struct Relocating<'a> {
     root: &'a Path,
     index: &'a crate::index::Index,
@@ -955,13 +1041,14 @@ struct Relocating<'a> {
 
 impl Writes for Relocating<'_> {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
-        crate::relocate::move_path(
+    fn rename(&self, _: &Path, from: &Path, to: &Path, _: Option<&str>) -> std::io::Result<bool> {
+        crate::relocate::move_path_filtered(
             self.root,
             Some(self.index),
             crate::relocate::MoveScope::Authorized,
             &from.to_string_lossy(),
             &to.to_string_lossy(),
+            crate::relocate::LinkEdits::ExceptChatNotes,
         )
         .map(|m| m.links_updated)
         .map_err(std::io::Error::other)
@@ -1021,6 +1108,8 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         ChatAction::Rename,
         Some("A better name"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap()
@@ -1051,6 +1140,8 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         ChatAction::Rename,
         Some("Renamed child"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap();
@@ -1085,7 +1176,7 @@ fn a_replay_of_turns_up_to_a_message_is_capped_like_the_resume_replay() {
     // the one cap: the resume replay is the same function over every turn
     assert_eq!(
         replay_seed(&md, 8_000),
-        replay_of(&all, 8_000, REPLAY_INTRO)
+        replay_of(&all, 8_000, replay_intro())
     );
 }
 
@@ -1189,7 +1280,7 @@ struct MovedThenFailed;
 
 impl Writes for MovedThenFailed {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(&self, _: &Path, from: &Path, to: &Path, _: Option<&str>) -> std::io::Result<bool> {
         std::fs::rename(from, to)?;
         Err(std::io::Error::other("rollback failed"))
     }
@@ -1205,6 +1296,8 @@ fn a_move_that_went_through_before_it_failed_is_remembered_at_its_new_name() {
         ChatAction::Rename,
         Some("New name"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &MovedThenFailed,
     )
     .unwrap()
@@ -1244,7 +1337,7 @@ fn cli_move(root: &Path, index: &crate::index::Index, from: &str, to: &str) {
 
 fn body_text(root: &Path) -> String {
     let t = load(root, ID).unwrap().1;
-    t[frontmatter::split(&t).body_start..].to_string()
+    t[crate::index::frontmatter::split(&t).body_start..].to_string()
 }
 
 #[test]
@@ -1455,6 +1548,8 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         ChatAction::Rename,
         Some("Fresh name"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap()
@@ -1471,4 +1566,78 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         link_of(&load(&root, ID).unwrap().1),
         format!("[[{new_stem}]]")
     );
+}
+
+#[test]
+fn create_owned_folds_one_owned_note_in_one_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting(AtomicUsize);
+    impl Writes for Counting {
+        fn wrote(&self, _: &Path) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn window(&self) -> &str {
+            "serve"
+        }
+    }
+    let (_d, root) = vault();
+    let writes = Counting(AtomicUsize::new(0));
+    let meta = create_owned(
+        &root,
+        ID,
+        Some("Demo"),
+        Some("Projects/Demo"),
+        Some("claude"),
+        Some("m2"),
+        "host-device-1",
+        1_000,
+        &writes,
+    )
+    .unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("host-device-1"));
+    assert_eq!(meta.owner_epoch, Some(1));
+    assert_eq!(meta.owner_at, Some(1_000));
+    assert_eq!(meta.backend.as_deref(), Some("claude"));
+    assert_eq!(meta.project_path.as_deref(), Some("Projects/Demo"));
+    assert_eq!(meta.model.as_deref(), Some("m2"));
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1, "one note write");
+    let (summary, text) = load(&root, ID).unwrap();
+    assert_eq!(summary.title, "New chat");
+    let parsed = meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(parsed.owner, meta.owner);
+    assert_eq!(parsed.owner_epoch, Some(1));
+    // keys the shared fold emits (never hand-written by the gateway)
+    assert!(text.contains("writer-chat-created: 1000"));
+    assert!(text.contains("writer-chat-turns: 0"));
+    assert!(text.contains("writer-chat-pinned: false"));
+    // creating the same id again is refused
+    assert!(create_owned(
+        &root,
+        ID,
+        None,
+        None,
+        Some("claude"),
+        None,
+        "host-device-1",
+        2_000,
+        &writes,
+    )
+    .is_err());
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn window_writes_marks_paths_and_reports_its_label() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let writes = WindowWrites::new(
+        "main",
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    writes.wrote(Path::new("a.md"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(writes.window(), "main");
 }

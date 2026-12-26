@@ -51,17 +51,18 @@
 //! ([`MAX_NOTE_BYTES`]): the oldest messages are dropped first and counted in a
 //! `writer:trimmed` marker. Nothing here logs note content.
 
-use super::events::{ChatSummary, TitleSource};
-use crate::index::frontmatter::{self, fm_span};
+use super::events::{
+    ChatSummary, FileChangeSummary, TitleSource, TurnChangesSummary, TurnFinishReason,
+};
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // The hidden folders (a project's `.chats`, the vault's `.writer/chats`) are `code_files`'s, the
@@ -100,6 +101,56 @@ pub const K_PINNED: &str = "writer-chat-pinned";
 pub const K_ARCHIVED_AT: &str = "writer-chat-archived-at";
 pub const K_USAGE: &str = "writer-chat-usage";
 pub const K_PREVIEW: &str = "writer-chat-preview";
+/// Ownership (spec `SPECs/server-mode-spec.md` 3.1): the device id of the one writer, the fencing
+/// epoch (>= 1) and when it acquired the chat (UTC ms). Only `claim_if_unowned` and `handoff`
+/// write them.
+pub const K_OWNER: &str = "writer-chat-owner";
+pub const K_OWNER_EPOCH: &str = "writer-chat-owner-epoch";
+pub const K_OWNER_AT: &str = "writer-chat-owner-at";
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatHandoffFile {
+    device_id_chars: usize,
+    from_name_chars: usize,
+    reason_chars: usize,
+    summary_chars: usize,
+    fields: Vec<String>,
+    replay_intro: String,
+}
+
+/// The shared handoff-comment rules: `shared/agent-chat-handoff.json` (twin `chat-note.ts`).
+fn handoff_file() -> &'static ChatHandoffFile {
+    static FILE: OnceLock<ChatHandoffFile> = OnceLock::new();
+    FILE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/agent-chat-handoff.json"))
+            .expect("shared/agent-chat-handoff.json is valid")
+    })
+}
+
+/// The device-id cap on the untrusted `from`/`to` of a handoff comment.
+pub fn max_handoff_device_id_chars() -> usize {
+    handoff_file().device_id_chars
+}
+
+/// The display-only name a handoff comment may carry (an oversized name is omitted).
+pub fn max_handoff_from_name_chars() -> usize {
+    handoff_file().from_name_chars
+}
+
+/// The untrusted `reason` of a handoff comment is cut to this many characters.
+pub fn max_handoff_reason_chars() -> usize {
+    handoff_file().reason_chars
+}
+
+/// The cap on the handoff summary (and the branch summary it comes from).
+pub fn max_handoff_summary_chars() -> usize {
+    handoff_file().summary_chars
+}
+
+/// The canonical field order of the handoff comment JSON (shared with `chat-note.ts`).
+pub fn handoff_field_order() -> &'static [String] {
+    &handoff_file().fields
+}
 /// The parent's chat id of a branched chat (its identity; the link below is its mirror).
 pub const K_PARENT: &str = "writer-chat-parent";
 /// The message a chat branched after; absent: the end of the parent.
@@ -115,7 +166,7 @@ pub const PROP_BRANCHED_FROM: &str = "branched-from";
 /// overwrites them, so a stale pane cannot undo a rename or a pin made from the history list.
 const ACTION_OWNED: [&str; 5] = [K_RENAMED, K_TITLE_AUTO, K_PINNED, K_ARCHIVED_AT, K_TITLE];
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ChatStoreError {
     #[error("{0}")]
     Invalid(String),
@@ -123,6 +174,11 @@ pub enum ChatStoreError {
     NotFound(String),
     #[error("{0}")]
     Io(String),
+    #[error("ownership changed (owner {}, epoch {})", owner.as_deref().unwrap_or("none"), epoch.map_or("none".to_string(), |e| e.to_string()))]
+    OwnershipChanged {
+        owner: Option<String>,
+        epoch: Option<u32>,
+    },
 }
 
 impl From<std::io::Error> for ChatStoreError {
@@ -149,6 +205,36 @@ impl From<PatchError> for ChatStoreError {
     fn from(e: PatchError) -> Self {
         ChatStoreError::Invalid(e.to_string())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatErrorsFile {
+    ownership_refused: String,
+    not_found: String,
+}
+
+/// The stable refusal text the pane matches when a note on disk is owned by another device
+/// (spec 3.1). One shared source: `shared/agent-chat-errors.json`.
+pub fn ownership_refused_message() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| chat_errors().ownership_refused.clone())
+}
+
+/// The shared error text for a chat note that no longer exists on disk (deleted elsewhere or
+/// lost in a sync): never reported as an ownership handoff (spec 3.1). One source:
+/// `shared/agent-chat-errors.json`, twin `chatErrors.notFound`.
+pub fn chat_missing_message() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| chat_errors().not_found.clone())
+}
+
+fn chat_errors() -> &'static ChatErrorsFile {
+    static FILE: OnceLock<ChatErrorsFile> = OnceLock::new();
+    FILE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/agent-chat-errors.json"))
+            .expect("shared/agent-chat-errors.json is valid")
+    })
 }
 
 type Result<T> = std::result::Result<T, ChatStoreError>;
@@ -189,6 +275,69 @@ pub struct ChatMeta {
     pub branch_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branched_at: Option<i64>,
+    /// Ownership (`writer-chat-owner`/`-owner-epoch`/`-owner-at`); absent on a legacy note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_epoch: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_at: Option<i64>,
+}
+
+/// The complete ownership-key shape (spec 3.1): an owned note has both owner and epoch
+/// (`owner-at` is optional on older notes); a legacy note has none of the three. A lone owner,
+/// epoch or `-owner-at` is malformed.
+fn ownership_shape_ok(meta: &ChatMeta) -> bool {
+    (meta.owner.is_some() && meta.owner_epoch.is_some())
+        || (meta.owner.is_none() && meta.owner_epoch.is_none() && meta.owner_at.is_none())
+}
+
+/// Whether `device` may write a note with `meta` (spec 3.1): a legacy note (no owner) is writable
+/// by any device; an owned note only by its owner. The one device-owner rule every write entry
+/// point calls.
+/// A device id is no identity unless it is a clean one-line id (see [`valid_owner_id`]): an
+/// empty, whitespace-carrying or malformed id is refused wherever a device is supplied.
+fn blank_device_id(device: Option<&str>) -> bool {
+    device.is_some_and(|d| !valid_owner_id(d))
+}
+
+pub fn owner_allows(meta: &ChatMeta, device: Option<&str>) -> Result<()> {
+    if !ownership_shape_ok(meta) {
+        return Err(ownership_changed(meta));
+    }
+    // an empty/whitespace device id is no identity: never write a legacy note under it
+    if blank_device_id(device) {
+        return Err(ownership_changed(meta));
+    }
+    match meta.owner.as_deref() {
+        None => Ok(()),
+        Some(owner)
+            if device == Some(owner)
+                || device.is_some_and(|d| crate::device::is_own_replaced_id(d, owner)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(ownership_changed(meta)),
+    }
+}
+
+/// Refuse a host writer whose device does not own the note on disk (`owner_allows`): a missing
+/// note is allowed (a new chat starts from the unowned expectation path); a malformed or half-owned
+/// note and a foreign-owned note are refused with `OwnershipChanged`.
+pub fn check_device_owner(root: &Path, chat_id: &str, device: Option<&str>) -> Result<()> {
+    if blank_device_id(device) {
+        return Err(ChatStoreError::OwnershipChanged {
+            owner: None,
+            epoch: None,
+        });
+    }
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(());
+    };
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    owner_allows(&meta, device)
 }
 
 impl ChatMeta {
@@ -223,11 +372,24 @@ impl Role {
 }
 
 /// One message of the transcript.
+/// One quoted selection of a user message (its `writer:msg` comment's `selections`): what was
+/// sent, so a reopened chat renders the same blockquote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionQuote {
+    pub path: String,
+    pub from: u32,
+    pub to: u32,
+    pub text: String,
+}
+
 /// A branch summary a user message carried (its `writer:msg` comment's `summaries`): the summary of
 /// the parent chat the new chat started from. Kept for the replay, so a resumed branched chat
 /// still knows where it came from.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SummaryQuote {
+    pub chat_id: String,
     pub title: String,
     pub text: String,
     /// The text is a replay of the parent, not a summary the agent wrote.
@@ -266,9 +428,13 @@ pub struct Turn {
     #[specta(type = Option<specta_typescript::Unknown>)]
     pub changes: Option<Value>,
     /// The branch summaries of a user message (the pane reads them from the note itself).
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     #[specta(skip)]
     pub summaries: Vec<SummaryQuote>,
+    /// The quoted selections of a user message (its `writer:msg` comment's `selections`).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[specta(skip)]
+    pub selections: Vec<SelectionQuote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
@@ -277,6 +443,249 @@ pub struct ParsedBody {
     /// Messages dropped by the size bound (`<!-- writer:trimmed {"messages":N} -->`).
     pub trimmed: u32,
     pub turns: Vec<Turn>,
+    /// The trailing handoff comment (`<!-- writer:handoff {...} -->`), when the note carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffComment>,
+}
+
+/// Where a handoff comment came from: the owner's agent summary or the capped replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffSource {
+    Agent,
+    Replay,
+}
+
+/// The one-shot handoff comment stored at the end of a chat note's body (spec 3.3 step 4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffComment {
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    pub to: String,
+    #[serde(deserialize_with = "deserialize_whole_u32")]
+    pub epoch: u32,
+    #[serde(deserialize_with = "deserialize_date_ms")]
+    pub at: i64,
+    pub source: HandoffSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub summary: String,
+}
+
+impl HandoffComment {
+    /// The comment line as stored: one line of JSON inside the HTML comment, escaped like the
+    /// formatter's other comments (`<`/`>` as unicode escapes, so `-->` cannot close it early).
+    pub fn comment_line(&self) -> String {
+        let c = self.clone().sanitized();
+        // the key order is the shared table's (`handoff_field_order`, twin of the TS
+        // `handoffCommentLine`), not the struct declaration order; an unknown field name in the
+        // shared table is skipped (a test pins that every shared field is known and emitted)
+        let mut map = serde_json::Map::new();
+        for field in handoff_field_order() {
+            let value = match field.as_str() {
+                "from" => Some(Value::String(c.from.clone())),
+                "fromName" => c.from_name.clone().map(Value::String),
+                "to" => Some(Value::String(c.to.clone())),
+                "epoch" => Some(Value::from(c.epoch)),
+                "at" => Some(Value::from(c.at)),
+                "source" => Some(serde_json::to_value(c.source).unwrap_or(Value::Null)),
+                "reason" => c.reason.clone().map(Value::String),
+                "summary" => Some(Value::String(c.summary.clone())),
+                _ => {
+                    log::warn!(
+                        target: "agent",
+                        "agent: unknown handoff field name in the shared table"
+                    );
+                    None
+                }
+            };
+            if let Some(value) = value {
+                map.insert(field.clone(), value);
+            }
+        }
+        let json = serde_json::to_string(&Value::Object(map)).unwrap_or_default();
+        format!("<!-- writer:handoff {} -->", comment_json(&json))
+    }
+
+    /// Bound the untrusted fields: `from`/`to` are single-line device ids cut to the shared cap and
+    /// stripped of control characters; an empty, control-carrying or oversized display name is
+    /// omitted (the seed falls back to the device id); `summary` is cut to the branch summary cap
+    /// and `reason` to [`max_handoff_reason_chars()`], both at a character boundary with `…` when
+    /// shortened.
+    pub fn sanitized(mut self) -> Self {
+        self.from = clean_handoff_id(&self.from);
+        self.to = clean_handoff_id(&self.to);
+        if self.from_name.as_deref().is_some_and(|n| {
+            n.chars().count() > max_handoff_from_name_chars()
+                || super::chat_fold::trim_note_ws(n).is_empty()
+                || n.chars().any(char::is_control)
+        }) {
+            self.from_name = None;
+        }
+        self.summary = clamp_chars(&self.summary, max_handoff_summary_chars());
+        self.reason = self
+            .reason
+            .as_deref()
+            .map(|r| clamp_chars(r, max_handoff_reason_chars()));
+        self
+    }
+}
+
+/// A handoff device id (untrusted note text) on one line and within the shared cap: control
+/// characters (newlines included) are removed, the ends trimmed with the shared note whitespace
+/// set ([`super::chat_fold::trim_note_ws`], which includes U+FEFF like JS `String.prototype.trim`
+/// and U+0085 is already gone as a control character), and the length cut.
+fn clean_handoff_id(s: &str) -> String {
+    let one_line: String = s.chars().filter(|c| !c.is_control()).collect();
+    clamp_chars(
+        super::chat_fold::trim_note_ws(&one_line),
+        max_handoff_device_id_chars(),
+    )
+}
+
+/// A real device id for an ownership write or check: non-empty, within the shared handoff cap,
+/// no whitespace or control characters, already clean, and the alphanumeric/hyphen shape
+/// [`crate::device::valid_id`] mints (the only ids Writer ever writes).
+pub(crate) fn valid_owner_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= max_handoff_device_id_chars()
+        && !id
+            .chars()
+            .any(|c| super::chat_fold::note_ws(c) || c.is_control())
+        && id == clean_handoff_id(id)
+        && crate::device::valid_id(id)
+}
+
+use super::chat_fold::JS_MAX_SAFE_INTEGER;
+
+/// A JS safe-integer bound: both twins reject a JSON comment timestamp beyond it, e.g. a
+/// hand-edited `9007199254740993`.
+/// The JS `Date` range in epoch milliseconds (`±8.64e15`): a timestamp outside it is not a
+/// serialisable header time (`new Date(ms)` is `NaN`), so both twins reject it as an `at`.
+const MAX_DATE_MS: i64 = 8_640_000_000_000_000;
+
+/// A JSON number read as a whole `u64`: an unsigned integer, or an integral float (the TS twin's
+/// `JSON.parse` cannot tell `2.0` from `2`, so both accept it). Strings, fractions and numbers
+/// beyond the JS safe-integer range fail.
+pub(crate) fn whole_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return (n <= JS_MAX_SAFE_INTEGER as u64).then_some(n);
+    }
+    let f = v.as_f64()?;
+    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= JS_MAX_SAFE_INTEGER as f64)
+        .then_some(f as u64)
+}
+
+/// A JSON number read as a whole `i64` (see [`whole_u64`]): signed integers and integral floats
+/// within the JS safe-integer range, so both twins reject the same out-of-range values.
+pub(crate) fn whole_i64(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return (-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER)
+            .contains(&n)
+            .then_some(n);
+    }
+    let f = v.as_f64()?;
+    (f.is_finite()
+        && f.fract() == 0.0
+        && f >= -JS_MAX_SAFE_INTEGER as f64
+        && f <= JS_MAX_SAFE_INTEGER as f64)
+        .then_some(f as i64)
+}
+
+pub(crate) fn deserialize_whole_u32<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
+    let v = Value::deserialize(d)?;
+    whole_u64(&v)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| serde::de::Error::custom("expected a non-negative 32-bit integer"))
+}
+
+/// A JSON timestamp in the JS `Date` range (`±8.64e15` ms), beyond the bare safe-integer range.
+fn whole_date_ms(v: &Value) -> Option<i64> {
+    whole_i64(v).filter(|n| n.abs() <= MAX_DATE_MS)
+}
+
+fn deserialize_date_ms<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    let v = Value::deserialize(d)?;
+    whole_date_ms(&v)
+        .ok_or_else(|| serde::de::Error::custom("expected a timestamp in the JS Date range"))
+}
+
+/// One `FileChangeSummary` entry of a note's changes list: the shared fields and types (integral
+/// floats accepted for the u32 counts, like the TS twin), unknown keys ignored, canonical output.
+pub(crate) fn parse_file_change_summary(v: &Value) -> Option<FileChangeSummary> {
+    let obj = v.as_object()?;
+    let mut normalized = obj.clone();
+    for key in ["added", "removed"] {
+        let n = whole_u64(normalized.get(key)?).filter(|n| *n <= u64::from(u32::MAX))?;
+        normalized.insert(key.to_string(), json!(n as u32));
+    }
+    serde_json::from_value::<FileChangeSummary>(Value::Object(normalized)).ok()
+}
+
+/// A `writer:changes` payload: one canonical `TurnChangesSummary` (the same field order and
+/// default-dropping rules the Rust serializer writes, the TS `parseTurnChangesSummary` rule).
+/// `turnId` must be a string, `files` an array whose malformed entries are skipped one by one
+/// (a valid sibling stays), and `bash` a boolean when present; anything else drops the summary.
+pub(crate) fn parse_turn_changes_summary(v: &Value) -> Option<TurnChangesSummary> {
+    let obj = v.as_object()?;
+    let turn_id = obj.get("turnId")?.as_str()?.to_string();
+    let raw_files = obj.get("files")?.as_array()?;
+    let bash = match obj.get("bash") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return None,
+    };
+    Some(TurnChangesSummary {
+        turn_id,
+        files: raw_files
+            .iter()
+            .filter_map(parse_file_change_summary)
+            .collect(),
+        bash,
+    })
+}
+
+/// The canonical JSON value of a `writer:changes` payload ([`parse_turn_changes_summary`]).
+pub(crate) fn parse_turn_changes(v: &Value) -> Option<Value> {
+    let summary = parse_turn_changes_summary(v)?;
+    serde_json::to_value(summary).ok()
+}
+
+/// `s` cut to at most `max` characters (never inside a character), ending in `…` when cut.
+pub fn clamp_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// JSON that is safe inside an HTML comment: `<` and `>` become unicode escapes. One owner for
+/// both note folds (`chat_fold::comment_json` delegates here).
+pub fn comment_json(json: &str) -> String {
+    json.replace('<', "\\u003c").replace('>', "\\u003e")
+}
+
+fn parse_handoff_comment(line: &str) -> Option<HandoffComment> {
+    let payload = comment_payload(line, "handoff")?;
+    let mut c: HandoffComment = serde_json::from_str(payload).ok()?;
+    c = c.sanitized();
+    Some(c)
+}
+
+/// The one predicate for a handoff-comment line: the marker must start at column 0 (an indented
+/// line is ordinary message text and stays byte-identical). The parser skips every such line
+/// (whether or not its JSON is valid), so the stripper removes the same set.
+fn is_handoff_comment_line(line: &str) -> bool {
+    line.starts_with("<!-- writer:handoff")
 }
 
 fn is_structural(line: &str) -> bool {
@@ -323,16 +732,18 @@ fn header_role(line: &str) -> Option<Role> {
 fn comment_payload<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let rest = line.strip_prefix("<!-- writer:")?.strip_prefix(name)?;
     let rest = rest.strip_prefix(' ')?;
-    rest.trim_end().strip_suffix("-->").map(str::trim)
+    super::chat_fold::trim_note_ws(rest)
+        .strip_suffix("-->")
+        .map(super::chat_fold::trim_note_ws)
 }
 
 fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
     let mut a = 0;
     let mut b = lines.len();
-    while a < b && lines[a].trim().is_empty() {
+    while a < b && super::chat_fold::trim_note_ws(lines[a]).is_empty() {
         a += 1;
     }
-    while b > a && lines[b - 1].trim().is_empty() {
+    while b > a && super::chat_fold::trim_note_ws(lines[b - 1]).is_empty() {
         b -= 1;
     }
     &lines[a..b]
@@ -342,21 +753,38 @@ fn trim_blank_edges<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
 /// `writer:msg` comment still yields its messages (synthetic id and the header time).
 pub fn parse_body(body: &str) -> ParsedBody {
     let body = body.replace("\r\n", "\n");
-    let lines: Vec<&str> = body.split('\n').collect();
+    let raw_lines: Vec<&str> = body.split('\n').collect();
+    // a handoff comment line anywhere in the body is never message text; the last valid one wins
+    let mut handoff = None;
+    let mut lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        if is_handoff_comment_line(line) {
+            if let Some(comment) = parse_handoff_comment(line) {
+                handoff = Some(comment);
+            }
+            continue;
+        }
+        lines.push(line);
+    }
     let mut trimmed = 0u32;
     let mut sections: Vec<(Role, &str, Vec<&str>)> = Vec::new();
     for line in &lines {
         if let Some(role) = header_role(line) {
             let when = line
-                .split_once("· ")
-                .map(|(_, t)| t.trim())
+                .split_once('·')
+                .map(|(_, t)| super::chat_fold::trim_note_ws(t))
                 .unwrap_or_default();
             sections.push((role, when, Vec::new()));
         } else if let Some(cur) = sections.last_mut() {
             cur.2.push(line);
         } else if let Some(p) = comment_payload(line, "trimmed") {
             if let Ok(v) = serde_json::from_str::<Value>(p) {
-                trimmed = v.get("messages").and_then(Value::as_u64).unwrap_or(0) as u32;
+                // a hand-edited count is accepted only as a non-negative u32 integer, else 0
+                trimmed = v
+                    .get("messages")
+                    .and_then(whole_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
             }
         }
     }
@@ -365,7 +793,11 @@ pub fn parse_body(body: &str) -> ParsedBody {
         .enumerate()
         .map(|(i, (role, when, lines))| parse_section(i, role, when, &lines))
         .collect();
-    ParsedBody { trimmed, turns }
+    ParsedBody {
+        trimmed,
+        turns,
+        handoff,
+    }
 }
 
 fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
@@ -377,20 +809,30 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut steer = false;
     let mut unsent = false;
     let mut summaries: Vec<SummaryQuote> = Vec::new();
+    let mut selections: Vec<SelectionQuote> = Vec::new();
     if let Some(first) = rest.first() {
         if let Some(p) = comment_payload(first, "msg") {
             if let Ok(v) = serde_json::from_str::<Value>(p) {
                 if let Some(s) = v.get("id").and_then(Value::as_str) {
                     id = s.to_string();
                 }
-                if let Some(n) = v.get("at").and_then(Value::as_i64) {
+                if let Some(n) = v.get("at").and_then(whole_date_ms) {
                     at = n;
                 }
-                reason = v.get("reason").and_then(Value::as_str).map(String::from);
+                if let Some(r) = v.get("reason").and_then(Value::as_str) {
+                    if parse_finish_reason(r).is_some() {
+                        reason = Some(r.to_string());
+                    }
+                }
                 summaries = v
                     .get("summaries")
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(summary_quote).collect())
+                    .unwrap_or_default();
+                selections = v
+                    .get("selections")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(selection_quote).collect())
                     .unwrap_or_default();
                 steer = v.get("steer").and_then(Value::as_bool) == Some(true);
                 unsent = v.get("unsent").and_then(Value::as_bool) == Some(true);
@@ -421,21 +863,26 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut changes = None;
     if let Some(last) = rest.last() {
         if let Some(p) = comment_payload(last, "changes") {
-            changes = serde_json::from_str::<Value>(p).ok();
+            changes = serde_json::from_str::<Value>(p)
+                .ok()
+                .and_then(|v| parse_turn_changes(&v));
             rest = trim_blank_edges(&rest[..rest.len() - 1]);
         }
     }
     let mut tools = None;
     if let Some(last) = rest.last() {
         if let Some(p) = comment_payload(last, "tools") {
-            tools = serde_json::from_str::<Value>(p).ok();
+            // a hand-edited list keeps its well-formed entries and skips a malformed one
+            tools = serde_json::from_str::<Value>(p)
+                .ok()
+                .and_then(|v| super::chat_fold::filter_tool_entries(&v));
             rest = trim_blank_edges(&rest[..rest.len() - 1]);
         }
     }
     let mut context = None;
     if let Some(last) = rest.last() {
         if let Some(c) = last.strip_prefix("> context: ") {
-            context = Some(c.trim().to_string());
+            context = Some(super::chat_fold::trim_note_ws(c).to_string());
             rest = trim_blank_edges(&rest[..rest.len() - 1]);
         }
     }
@@ -457,29 +904,73 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
         tools,
         changes,
         summaries,
+        selections,
     }
+}
+
+/// The `TurnFinishReason` union: one validator for both note parsers (a hand-edited unknown
+/// reason is dropped; the TS twin validates against the same union).
+pub(crate) fn parse_finish_reason(s: &str) -> Option<TurnFinishReason> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
 }
 
 fn summary_quote(v: &Value) -> Option<SummaryQuote> {
     Some(SummaryQuote {
+        chat_id: v.get("chatId")?.as_str()?.to_string(),
         title: v.get("title")?.as_str()?.to_string(),
         text: v.get("text")?.as_str()?.to_string(),
-        replay: v.get("replay").and_then(Value::as_bool) == Some(true),
+        // required boolean, matching the TS twin's `typeof replay === "boolean"`
+        replay: v.get("replay")?.as_bool()?,
     })
 }
 
-/// `2026-11-17 09:12` (UTC) to epoch milliseconds.
+fn selection_quote(v: &Value) -> Option<SelectionQuote> {
+    let path = v.get("path")?.as_str()?.to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let from = u32::try_from(whole_u64(v.get("from")?)?).ok()?;
+    let to = u32::try_from(whole_u64(v.get("to")?)?).ok()?;
+    let text = v.get("text")?.as_str()?.to_string();
+    Some(SelectionQuote {
+        path,
+        from,
+        to,
+        text,
+    })
+}
+
+/// The `YYYY-MM-DD HH:mm` prefix of a header time to epoch milliseconds (UTC), exactly the TS
+/// twin's `/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/` + `Date.UTC`: exact widths, ASCII digits,
+/// years 0..=99 mapped to 1900..=1999, and month/day/hour/minute roll-over. `None` when the
+/// prefix does not match; checked arithmetic so hand-edited text can never overflow.
 fn parse_header_time(s: &str) -> Option<i64> {
-    let (date, time) = s.split_once(' ')?;
-    let mut d = date.split('-');
-    let (y, m, day): (i64, i64, i64) = (
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-    );
-    let mut t = time.split(':');
-    let (hh, mm): (i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?);
-    Some((days_from_civil(y, m, day) * 86_400 + hh * 3600 + mm * 60) * 1000)
+    let b = s.as_bytes();
+    if b.len() < 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' {
+        return None;
+    }
+    let digits = |start: usize, end: usize| -> Option<i64> {
+        let part = s.get(start..end)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i64>().ok()
+    };
+    let y = digits(0, 4)?;
+    let m = digits(5, 7)?;
+    let d = digits(8, 10)?;
+    let hh = digits(11, 13)?;
+    let mm = digits(14, 16)?;
+    let y = if y < 100 { y + 1900 } else { y };
+    let months = y.checked_mul(12)?.checked_add(m - 1)?;
+    let year = months.div_euclid(12);
+    let month0 = months.rem_euclid(12);
+    let days = days_from_civil(year, month0 + 1, 1).checked_add(d - 1)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hh.checked_mul(3_600)?)?
+        .checked_add(mm.checked_mul(60)?)?;
+    secs.checked_mul(1000)
 }
 
 // Howard Hinnant's civil-date algorithms (public domain); no chrono dependency.
@@ -505,6 +996,18 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// `YYYY-MM-DD HH:mm` (UTC) of an epoch-millisecond timestamp (a message header time).
+pub(crate) fn header_time(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
 /// `YYYY-MM-DD-HHmm` (UTC) of an epoch-millisecond timestamp.
 fn file_stamp(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
@@ -517,7 +1020,7 @@ fn file_stamp(ms: i64) -> String {
     )
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -532,19 +1035,17 @@ fn prop<'a>(props: &'a [NoteProperty], name: &str) -> Option<&'a Value> {
 }
 
 fn prop_str(props: &[NoteProperty], name: &str) -> Option<String> {
-    match prop(props, name)? {
-        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
+    let v = prop(props, name)?;
+    match v {
+        Value::String(s) if !super::chat_fold::trim_note_ws(s).is_empty() => Some(s.clone()),
+        // a number coerces only when it is a whole JS-safe integer, matching the TS twin
+        Value::Number(_) => whole_i64(v).map(|n| n.to_string()),
         _ => None,
     }
 }
 
 fn prop_i64(props: &[NoteProperty], name: &str) -> Option<i64> {
-    match prop(props, name)? {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
+    prop(props, name).and_then(whole_i64)
 }
 
 fn prop_bool(props: &[NoteProperty], name: &str) -> bool {
@@ -555,51 +1056,138 @@ fn prop_bool(props: &[NoteProperty], name: &str) -> bool {
     }
 }
 
+/// The TS chat-note frontmatter rule (`chat-note.ts` `FM_RE`): a leading BOM is skipped and
+/// CRLF line endings read as LF; line 1 must be exactly `---`, and the block closes on a line
+/// that is `---` followed only by spaces or tabs (never `...`), which must itself follow a
+/// newline (an empty block is `---\n\n---`). `fm` is the block text with LF line endings, and
+/// `body_start` the byte offset after the closing fence line (or `text.len()` when the fence ends
+/// the file). `None` when no such block opens and closes.
+pub struct ChatFrontmatter<'a> {
+    pub fm: std::borrow::Cow<'a, str>,
+    pub body_start: usize,
+}
+
+pub(crate) fn chat_frontmatter(text: &str) -> Option<ChatFrontmatter<'_>> {
+    let bom = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let after = &text[bom..];
+    let open_nl = after.find('\n')?;
+    let open_raw = &after[..open_nl];
+    let open_line = open_raw.strip_suffix('\r').unwrap_or(open_raw);
+    if open_line != "---" {
+        return None;
+    }
+    let fm_start = bom + open_nl + 1;
+    let tail = &text[fm_start..];
+    if !tail.contains('\r') {
+        let end = crate::index::frontmatter::ts_closing_fence_end(tail)?;
+        let close_start = end + 1;
+        let body_start = match tail[close_start..].find('\n') {
+            Some(i) => fm_start + close_start + i + 1,
+            None => text.len(),
+        };
+        return Some(ChatFrontmatter {
+            fm: std::borrow::Cow::Borrowed(&tail[..end]),
+            body_start,
+        });
+    }
+    let mut line_start = fm_start;
+    let mut first = true;
+    loop {
+        let rest = &text[line_start..];
+        let rel_nl = rest.find('\n');
+        let line_raw = match rel_nl {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        let line = match rel_nl {
+            Some(_) => line_raw.strip_suffix('\r').unwrap_or(line_raw),
+            None => line_raw,
+        };
+        if !first && line.trim_end_matches([' ', '\t']) == "---" {
+            let fm_raw = &text[fm_start..line_start - 1];
+            let fm_raw = fm_raw.strip_suffix('\r').unwrap_or(fm_raw);
+            let fm = if fm_raw.contains("\r\n") {
+                std::borrow::Cow::Owned(fm_raw.replace("\r\n", "\n"))
+            } else {
+                std::borrow::Cow::Borrowed(fm_raw)
+            };
+            let body_start = rel_nl.map_or(text.len(), |i| line_start + i + 1);
+            return Some(ChatFrontmatter { fm, body_start });
+        }
+        line_start += rel_nl? + 1;
+        first = false;
+    }
+}
+
+/// The properties of a chat note's frontmatter under the TS fence and YAML rules (empty when
+/// absent): strict scalars, duplicate keys and multiple documents refused like `yaml.parse`.
+pub(crate) fn chat_properties(text: &str) -> Result<Vec<NoteProperty>> {
+    match chat_frontmatter(text) {
+        Some(c) => Ok(patch::chat_properties_from_fm(c.fm.as_ref())?),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// The chat metadata of a note, or `None` when it has no `writer-chat-id` (not a chat note).
 pub fn meta_from_text(text: &str) -> Result<Option<ChatMeta>> {
-    let props = patch::read_properties(text)?;
-    let Some(chat_id) = prop_str(&props, K_ID) else {
-        return Ok(None);
-    };
-    let usage = match prop(&props, K_USAGE) {
-        Some(v @ Value::Object(m)) if !m.is_empty() => Some(v.clone()),
+    Ok(meta_from_props(&chat_properties(text)?))
+}
+
+fn meta_from_props(props: &[NoteProperty]) -> Option<ChatMeta> {
+    let chat_id = prop_str(props, K_ID)?;
+    let usage = match prop(props, K_USAGE) {
+        Some(v @ Value::Object(m)) if !m.is_empty() => super::chat_fold::normalize_note_usage(v),
         _ => None,
     };
-    Ok(Some(ChatMeta {
-        title: prop_str(&props, K_TITLE).unwrap_or_else(|| "New chat".into()),
-        title_renamed: prop_bool(&props, K_RENAMED),
-        title_auto: prop_bool(&props, K_TITLE_AUTO),
-        backend: prop_str(&props, K_BACKEND),
-        session_id: prop_str(&props, K_SESSION),
-        project: prop_str(&props, K_PROJECT),
-        project_path: prop_str(&props, K_PROJECT_PATH),
-        cli_version: prop_str(&props, K_CLI_VERSION),
-        model: prop_str(&props, K_MODEL),
-        created_at: prop_i64(&props, K_CREATED).unwrap_or(0),
-        updated_at: prop_i64(&props, K_UPDATED).unwrap_or(0),
-        turns: prop_i64(&props, K_TURNS).unwrap_or(0).max(0) as u32,
-        pinned: prop_bool(&props, K_PINNED),
-        archived_at: prop_i64(&props, K_ARCHIVED_AT),
+    Some(ChatMeta {
+        title: prop_str(props, K_TITLE).unwrap_or_else(|| "New chat".into()),
+        title_renamed: prop_bool(props, K_RENAMED),
+        title_auto: prop_bool(props, K_TITLE_AUTO),
+        backend: prop_str(props, K_BACKEND),
+        session_id: prop_str(props, K_SESSION),
+        project: prop_str(props, K_PROJECT),
+        project_path: prop_str(props, K_PROJECT_PATH),
+        cli_version: prop_str(props, K_CLI_VERSION),
+        model: prop_str(props, K_MODEL),
+        created_at: prop_i64(props, K_CREATED).unwrap_or(0),
+        updated_at: prop_i64(props, K_UPDATED).unwrap_or(0),
+        turns: prop_i64(props, K_TURNS)
+            .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+            .unwrap_or(0),
+        pinned: prop_bool(props, K_PINNED),
+        archived_at: prop_i64(props, K_ARCHIVED_AT),
         usage,
-        preview: prop_str(&props, K_PREVIEW),
-        parent_id: prop_str(&props, K_PARENT).filter(|p| is_valid_chat_id(p)),
-        branch_message: prop_str(&props, K_BRANCH_MESSAGE),
-        branched_at: prop_i64(&props, K_BRANCHED_AT),
+        preview: prop_str(props, K_PREVIEW),
+        parent_id: prop_str(props, K_PARENT).filter(|p| is_valid_chat_id(p)),
+        branch_message: prop_str(props, K_BRANCH_MESSAGE),
+        branched_at: prop_i64(props, K_BRANCHED_AT),
+        owner: prop_str(props, K_OWNER),
+        owner_epoch: prop_i64(props, K_OWNER_EPOCH)
+            .filter(|n| *n >= 1)
+            .and_then(|n| u32::try_from(n).ok()),
+        owner_at: prop_i64(props, K_OWNER_AT),
         chat_id,
-    }))
+    })
 }
 
 /// A whole note: metadata plus transcript.
 pub fn parse_note(text: &str) -> Result<(ChatMeta, ParsedBody)> {
-    let meta = meta_from_text(text)?
+    let Some(chat) = chat_frontmatter(text) else {
+        return Err(ChatStoreError::Invalid(
+            "a chat note needs frontmatter".into(),
+        ));
+    };
+    let props = patch::chat_properties_from_fm(chat.fm.as_ref())?;
+    let meta = meta_from_props(&props)
         .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
-    let body = &text[frontmatter::split(text).body_start..];
+    let body = &text[chat.body_start..];
     Ok((meta, parse_body(body)))
 }
 
 fn clean_title(s: &str) -> String {
     let one: String = s
-        .split_whitespace()
+        .split(super::chat_fold::note_ws)
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -675,20 +1263,53 @@ fn rel_string(root: &Path, abs: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Confine a vault-relative chat path with the store's no-links rule: any symlink component
+/// (`.writer`, a project folder, `.chats`, the note leaf) is refused, never followed. One seam
+/// for every chat read and write.
+fn confine_chat(root: &Path, rel: &str) -> Result<PathBuf> {
+    let c = vault_ops::confine_with(root, rel, &[])?;
+    if vault_ops::is_protected_rel(&c.rel) {
+        return Err(ChatStoreError::Invalid(
+            "a chat path is inside a protected folder".into(),
+        ));
+    }
+    Ok(c.abs)
+}
+
+/// [`confine_chat`] for a path the store holds absolute.
+fn confine_chat_abs(root: &Path, abs: &Path) -> Result<PathBuf> {
+    let rel = rel_string(root, abs)
+        .ok_or_else(|| ChatStoreError::Invalid("a chat path is outside the vault".into()))?;
+    confine_chat(root, &rel)
+}
+
 /// The chats folder for a project (vault-relative folder, confined and existing) or for the
 /// vault root. `root` must be canonical. The folder itself is not created here.
 pub fn chats_dir(root: &Path, project_path: Option<&str>) -> Result<PathBuf> {
-    match project_path.map(str::trim).filter(|p| !p.is_empty()) {
-        None => Ok(root.join(VAULT_CHATS_DIR)),
+    match project_path
+        .map(super::chat_fold::trim_note_ws)
+        .filter(|p| !p.is_empty())
+    {
+        None => confine_chat(root, VAULT_CHATS_DIR),
         Some(p) => {
-            let c = vault_ops::confine(root, p)?;
+            if Path::new(p).is_absolute() {
+                return Err(ChatStoreError::Invalid(
+                    "writer-chat-project-path must be vault-relative".into(),
+                ));
+            }
+            let c = vault_ops::confine_with(root, p, &[])?;
+            if vault_ops::is_protected_rel(&c.rel) {
+                return Err(ChatStoreError::Invalid(
+                    "a chat path is inside a protected folder".into(),
+                ));
+            }
             if !c.abs.is_dir() {
                 return Err(ChatStoreError::NotFound(format!(
                     "project folder {} does not exist",
                     c.rel
                 )));
             }
-            Ok(c.abs.join(PROJECT_CHATS_DIR))
+            confine_chat(root, &format!("{}/{}", c.rel, PROJECT_CHATS_DIR))
         }
     }
 }
@@ -701,11 +1322,28 @@ fn project_of_dir(root: &Path, dir: &Path) -> Option<String> {
     rel_string(root, dir.parent()?)
 }
 
-/// Whether the vault-relative path (forward slashes) is a chat note: the one rule is
+/// Whether the vault-relative path is a chat note: the one rule is
 /// `code_files::is_chat_note_shape`. The rule other features ask through
 /// [`super::api::is_chat_note`] (the Git history commits chat notes apart from the user's).
 pub fn is_chat_note_path(rel: &str) -> bool {
     crate::code_files::is_chat_note_shape(rel)
+}
+
+/// A chat-shaped path: a chat note ([`is_chat_note_path`]) or any path inside the vault's
+/// `.writer/chats` folder or a project's `.chats` folder (ASCII case-folded, like
+/// [`is_chat_note_path`]). Callers decide on both the lexical path and the resolved one
+/// (`confine`'s `rel`), never the lexical spelling alone; no-links checks and the chat-note
+/// ownership fence use it.
+pub fn is_chat_shaped_path(rel: &str) -> bool {
+    is_chat_note_path(rel)
+        || rel.eq_ignore_ascii_case(VAULT_CHATS_DIR)
+        || rel
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(PROJECT_CHATS_DIR))
+        || {
+            let lower = rel.to_ascii_lowercase();
+            lower.starts_with(&format!("{VAULT_CHATS_DIR}/"))
+        }
 }
 
 /// Every chats folder in the vault: the vault's own plus each `<folder>/.chats`. Hidden folders
@@ -713,9 +1351,10 @@ pub fn is_chat_note_path(rel: &str) -> bool {
 /// walk is bounded.
 pub fn all_chat_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let own = root.join(VAULT_CHATS_DIR);
-    if own.is_dir() {
-        out.push(own);
+    if let Ok(own) = confine_chat(root, VAULT_CHATS_DIR) {
+        if own.is_dir() {
+            out.push(own);
+        }
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
@@ -730,13 +1369,15 @@ pub fn all_chat_dirs(root: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_dir() {
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if name == PROJECT_CHATS_DIR {
-                out.push(entry.path());
+                if let Ok(chats) = confine_chat_abs(root, &entry.path()) {
+                    out.push(chats);
+                }
             } else if crate::vault_ops::is_hidden_name(name) {
                 continue;
             } else if depth < MAX_WALK_DEPTH {
@@ -757,6 +1398,9 @@ fn cache() -> &'static Mutex<HashMap<(PathBuf, String), PathBuf>> {
 }
 
 fn remember(root: &Path, id: &str, abs: &Path) {
+    if let Some(map) = MISSING_HINTS.lock().as_mut() {
+        map.remove(&(root.to_path_buf(), id.to_string()));
+    }
     cache()
         .lock()
         .insert((root.to_path_buf(), id.to_string()), abs.to_path_buf());
@@ -810,12 +1454,16 @@ fn read_whole(path: &Path) -> Result<String> {
 }
 
 /// Metadata of the note at `abs` reading only its head when the frontmatter fits.
-fn read_meta(abs: &Path) -> Result<Option<ChatMeta>> {
+pub fn meta_at(abs: &Path) -> Result<Option<ChatMeta>> {
     let head = read_head(abs, HEAD_BYTES)?;
-    if fm_span(&head).is_some() {
+    if chat_frontmatter(&head).is_some() {
         return meta_from_text(&head);
     }
     meta_from_text(&read_whole(abs)?)
+}
+
+fn read_meta(abs: &Path) -> Result<Option<ChatMeta>> {
+    meta_at(abs)
 }
 
 fn summary_of(root: &Path, abs: &Path, meta: &ChatMeta) -> ChatSummary {
@@ -836,6 +1484,8 @@ fn summary_of(root: &Path, abs: &Path, meta: &ChatMeta) -> ChatSummary {
         parent_id: meta.parent_id.clone(),
         branch_message: meta.branch_message.clone(),
         branched_at: meta.branched_at,
+        owner: meta.owner.clone(),
+        owner_epoch: meta.owner_epoch,
     }
 }
 
@@ -931,7 +1581,7 @@ pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
     if !is_chat_note_path(rel) {
         return Err(ChatStoreError::NotFound("not a chat note".into()));
     }
-    let abs = vault_ops::confine(root, rel)?.abs;
+    let abs = confine_chat(root, rel)?;
     let meta = read_meta(&abs)?
         .filter(|m| is_valid_chat_id(&m.chat_id))
         .ok_or_else(|| ChatStoreError::NotFound("not a chat note".into()))?;
@@ -939,49 +1589,102 @@ pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
     Ok(summary_of(root, &abs, &meta))
 }
 
+/// A start gate's "this note does not exist" answer, consumed by the first save so a brand-new
+/// chat is not looked up by a second full vault walk (C8). Expires after a minute and is dropped
+/// on any remember; a stale hint can never survive a successful lookup.
+static MISSING_HINTS: Mutex<Option<HashMap<(PathBuf, String), std::time::Instant>>> =
+    Mutex::new(None);
+const MISSING_HINT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn note_missing_hint(root: &Path, chat_id: &str) {
+    let mut guard = MISSING_HINTS.lock();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.retain(|_, at| at.elapsed() < MISSING_HINT_TTL);
+    map.insert(
+        (root.to_path_buf(), chat_id.to_string()),
+        std::time::Instant::now(),
+    );
+}
+
+fn take_missing_hint(root: &Path, chat_id: &str) -> bool {
+    MISSING_HINTS
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&(root.to_path_buf(), chat_id.to_string())))
+        .is_some_and(|at| at.elapsed() < MISSING_HINT_TTL)
+}
+
 /// The note of `chat_id`, or `None`. Uses the location cache, then the vault's own chats folder,
 /// then a walk; candidates are matched by the `-<id8>.md` suffix and confirmed by the id in the
 /// frontmatter.
 pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
     check_id(chat_id)?;
-    if let Some(p) = cache()
+    let cached = cache()
         .lock()
         .get(&(root.to_path_buf(), chat_id.to_string()))
-        .cloned()
-    {
-        if p.is_file() {
-            log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
-            return Ok(Some(p));
+        .cloned();
+    if let Some(p) = cached {
+        if let Ok(safe) = confine_chat_abs(root, &p) {
+            if safe.is_file() {
+                log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
+                return Ok(Some(safe));
+            }
         }
         forget(root, chat_id);
     }
     let began = std::time::Instant::now();
     let suffix = format!("-{}.md", id8(chat_id));
-    let dirs = all_chat_dirs(root);
-    log::debug!(
-        target: "agent",
-        "agent: chat {} not cached, looking in {} folder(s) ({}ms to list them)",
-        id8(chat_id),
-        dirs.len(),
-        began.elapsed().as_millis()
-    );
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+    // The vault's own chats folder first (cheap; a vault-root chat lives only there), then the
+    // project chats folders found by the walk (C8: no full vault walk for the common case).
+    // A symlinked or unreadable vault chats folder is refused, not an error for the lookup:
+    // find keeps to the vault's own folder and the project folders the walk reaches safely.
+    let own = chats_dir(root, None).ok();
+    log::debug!(target: "agent", "agent: chat {} not cached, trying the vault chats folder", id8(chat_id));
+    let scan = |dir: &Path| -> Option<PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name();
             if !name.to_str().is_some_and(|n| n.ends_with(&suffix)) {
                 continue;
             }
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let path = entry.path();
+            let Ok(path) = confine_chat_abs(root, &path) else {
+                continue;
+            };
             if let Ok(Some(meta)) = read_meta(&path) {
                 if meta.chat_id.eq_ignore_ascii_case(chat_id) {
-                    remember(root, chat_id, &path);
-                    log::debug!(target: "agent", "agent: chat {} found by the walk in {}ms", id8(chat_id), began.elapsed().as_millis());
-                    return Ok(Some(path));
+                    return Some(path);
                 }
             }
+        }
+        None
+    };
+    if let Some(own) = &own {
+        if let Some(path) = scan(own) {
+            remember(root, chat_id, &path);
+            log::debug!(target: "agent", "agent: chat {} found in the vault chats folder in {}ms", id8(chat_id), began.elapsed().as_millis());
+            return Ok(Some(path));
+        }
+    }
+    let dirs: Vec<PathBuf> = all_chat_dirs(root)
+        .into_iter()
+        .filter(|d| Some(d) != own.as_ref())
+        .collect();
+    log::debug!(
+        target: "agent",
+        "agent: chat {} not in the vault folder, looking in {} project folder(s) ({}ms so far)",
+        id8(chat_id),
+        dirs.len(),
+        began.elapsed().as_millis()
+    );
+    for dir in dirs {
+        if let Some(path) = scan(&dir) {
+            remember(root, chat_id, &path);
+            log::debug!(target: "agent", "agent: chat {} found by the walk in {}ms", id8(chat_id), began.elapsed().as_millis());
+            return Ok(Some(path));
         }
     }
     Ok(None)
@@ -1007,6 +1710,395 @@ fn set(text: &str, name: &str, value: &Value) -> Result<String> {
     Ok(patch::set_property(text, name, value, None)?)
 }
 
+fn remove_optional_key(text: &str, name: &str) -> Result<String> {
+    match patch::remove_property(text, name) {
+        Err(PatchError::NotFound(_)) => Ok(text.to_string()),
+        other => Ok(other?),
+    }
+}
+
+/// Write the note at `abs` through the one note write path with the store's size bound and own-write
+/// mark; returns the exact text committed (after the bound and any stamping).
+fn write_store_note(
+    root: &Path,
+    abs: &Path,
+    text: &str,
+    origin: vault_ops::Origin,
+    on_write: OnWrite,
+) -> Result<String> {
+    let confined = confine_chat_abs(root, abs)?;
+    let abs = confined.as_path();
+    let mut final_text: Option<String> = None;
+    let mut shape = |stamped: String| -> std::result::Result<String, VaultOpError> {
+        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
+            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        let bounded = keep_unchanged_stamp(abs, bounded);
+        on_write.wrote(abs);
+        final_text = Some(bounded.clone());
+        Ok(bounded)
+    };
+    vault_ops::write_note_at_shaped(root, abs, text, origin, &mut shape)?;
+    Ok(final_text.unwrap_or_else(|| text.to_string()))
+}
+
+/// What [`update_session_fields_result`] wrote: the refreshed summary and, when the note's text
+/// changed, the exact final text now on disk (the pane baseline's authority).
+pub struct SessionFieldsUpdate {
+    pub summary: ChatSummary,
+    pub text: Option<String>,
+}
+
+/// Update the session keys of an existing note under the store's write lock: the one fenced
+/// read-modify-write `ChatPort::session_started` / `session_replaced` use, so a concurrent pane
+/// save's body is never lost and a stale expectation or non-owner device writes nothing. When
+/// `strip_handoff` is set, every handoff-comment line is removed (the parser's predicate). A
+/// patch that changes nothing writes nothing and calls no own-write mark.
+#[allow(clippy::too_many_arguments)]
+pub fn update_session_fields(
+    root: &Path,
+    chat_id: &str,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
+    session_id: &str,
+    cli_version: Option<&str>,
+    strip_handoff: bool,
+    on_write: OnWrite,
+) -> Result<Option<ChatSummary>> {
+    Ok(update_session_fields_result(
+        root,
+        chat_id,
+        expected,
+        device,
+        session_id,
+        cli_version,
+        strip_handoff,
+        on_write,
+    )?
+    .map(|u| u.summary))
+}
+
+/// [`update_session_fields`] that also returns the exact final text when this call changed it
+/// (`None` on a no-op write), so the session-start ports can refresh the pane baseline without a
+/// lossy re-read.
+#[allow(clippy::too_many_arguments)]
+pub fn update_session_fields_result(
+    root: &Path,
+    chat_id: &str,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
+    session_id: &str,
+    cli_version: Option<&str>,
+    strip_handoff: bool,
+    on_write: OnWrite,
+) -> Result<Option<SessionFieldsUpdate>> {
+    check_id(chat_id)?;
+    let _guard = write_lock().lock();
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(None);
+    };
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    owner_allows(&meta, device)?;
+    check_writer(&meta, expected)?;
+    let mut next = if strip_handoff {
+        strip_handoff_comment(&text)
+    } else {
+        text.clone()
+    };
+    if meta.session_id.as_deref() != Some(session_id) {
+        next = set(&next, K_SESSION, &json!(session_id))?;
+    }
+    if meta.cli_version.as_deref() != cli_version {
+        next = match cli_version {
+            Some(v) => set(&next, K_CLI_VERSION, &json!(v))?,
+            None => remove_optional_key(&next, K_CLI_VERSION)?,
+        };
+    }
+    if next == text {
+        remember(root, chat_id, &abs);
+        let summary = finish(root, &abs)?;
+        return Ok(Some(SessionFieldsUpdate {
+            summary,
+            text: None,
+        }));
+    }
+    let final_text = write_store_note(root, &abs, &next, vault_ops::Origin::Mechanical, on_write)?;
+    remember(root, chat_id, &abs);
+    let summary = finish(root, &abs)?;
+    Ok(Some(SessionFieldsUpdate {
+        summary,
+        text: Some(final_text),
+    }))
+}
+
+/// Claim a legacy (unowned) note for `device_id`: set the owner keys with epoch 1. Idempotent
+/// when the note already names `device_id`; `OwnershipChanged` when another device owns it or the
+/// epoch is missing.
+pub fn claim_if_unowned(
+    root: &Path,
+    chat_id: &str,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<ChatSummary> {
+    check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the claiming device id is not a valid one-line device id".into(),
+        ));
+    }
+    let _guard = write_lock().lock();
+    let abs = require(root, chat_id)?;
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    if meta.owner.is_none() {
+        // the one ownership-shape rule: a half-owned note (an epoch or `owner-at` without an
+        // owner) is refused, never claimed
+        owner_allows(&meta, Some(device_id))?;
+        let mut t = set(&text, K_OWNER, &json!(device_id))?;
+        t = set(&t, K_OWNER_EPOCH, &json!(1))?;
+        t = set(&t, K_OWNER_AT, &json!(now))?;
+        let t = finish_newline(&t);
+        write_store_note(root, &abs, &t, vault_ops::Origin::Mechanical, on_write)?;
+        remember(root, chat_id, &abs);
+        return finish(root, &abs);
+    }
+    if meta.owner.as_deref() == Some(device_id) && meta.owner_epoch.is_some() {
+        return finish(root, &abs);
+    }
+    Err(ownership_changed(&meta))
+}
+
+/// Rewrite a note owned by one of this device's replaced ids (`device::Identity.previous`) to
+/// the current device id with the epoch bumped once (`spec 3.1`): the fence a host-name change
+/// leaves. Returns `None` when the note is not owned by a replaced id (nothing written). The
+/// write is mechanical (ownership only, not a content edit).
+pub fn reclaim_replaced_owner(
+    root: &Path,
+    chat_id: &str,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<Option<ChatSummary>> {
+    check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the claiming device id is not a valid one-line device id".into(),
+        ));
+    }
+    let _guard = write_lock().lock();
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(None);
+    };
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    let Some(owner) = meta.owner.as_deref() else {
+        return Ok(None);
+    };
+    if owner == device_id || !crate::device::is_own_replaced_id(device_id, owner) {
+        return Ok(None);
+    }
+    reclaim_meta(root, &abs, &meta, device_id, now, on_write)?;
+    finish(root, &abs).map(Some)
+}
+
+/// The ownership patch behind [`reclaim_replaced_owner`] and an action on a replaced-owner note:
+/// the caller holds the store write lock.
+fn reclaim_meta(
+    root: &Path,
+    abs: &Path,
+    meta: &ChatMeta,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<ChatMeta> {
+    if !ownership_shape_ok(meta) || meta.owner.is_none() || meta.owner_epoch.is_none() {
+        return Err(ownership_changed(meta));
+    }
+    let epoch = meta
+        .owner_epoch
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| ownership_changed(meta))?;
+    let text = read_whole(abs)?;
+    let mut t = set(&text, K_OWNER, &json!(device_id))?;
+    t = set(&t, K_OWNER_EPOCH, &json!(epoch))?;
+    t = set(&t, K_OWNER_AT, &json!(now))?;
+    let t = finish_newline(&t);
+    write_store_note(root, abs, &t, vault_ops::Origin::Mechanical, on_write)?;
+    remember(root, &meta.chat_id, abs);
+    let updated = meta_from_text(&t)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    Ok(updated)
+}
+
+/// The one ownership-change write (`handoff`): under the write lock re-read the disk note,
+/// re-check the exact `(owner, epoch)` expectation, bump the epoch, move ownership to
+/// `to_device_id`, drop the machine-local session id / CLI version, append the handoff comment and
+/// bump the updated time. Returns the exact final note text and the new epoch.
+pub fn handoff(
+    root: &Path,
+    chat_id: &str,
+    expected: &ExpectedWriter,
+    to_device_id: &str,
+    comment: HandoffComment,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<(String, u32)> {
+    check_id(chat_id)?;
+    // One rule at the write boundary: the target id must be a real device id (one line, the
+    // device alphanumeric/hyphen shape, trimmed, within the shared cap). A whitespace-,
+    // control- or slash-carrying or oversized id is refused, never silently cleaned, so
+    // `writer-chat-owner` and the comment's `to` always name the same real device id.
+    if !valid_owner_id(to_device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the handoff target device id is not a valid one-line device id".into(),
+        ));
+    }
+    let target = to_device_id.to_string();
+    let _guard = write_lock().lock();
+    let abs = require(root, chat_id)?;
+    let text = read_whole(&abs)?;
+    let meta = meta_from_text(&text)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    // the expected owner is the `from` of the handoff comment and must itself be a real device
+    // id: a hand-edited note naming a malformed owner (or a caller passing one) is refused
+    // before the exact comparison
+    if !expected.owner.as_deref().is_some_and(valid_owner_id) {
+        return Err(ChatStoreError::Invalid(
+            "the expected owner id is not a valid device id".into(),
+        ));
+    }
+    check_exact(&meta, expected)?;
+    let new_epoch = meta
+        .owner_epoch
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| ChatStoreError::Invalid("the chat owner epoch is at its maximum".into()))?;
+    // assign the validated ids before sanitizing so the stored comment is always exactly the
+    // validated `from`/`to`
+    let mut c = comment;
+    c.from = expected.owner.clone().unwrap_or_default();
+    c.to = target.clone();
+    c.epoch = new_epoch;
+    c.at = now;
+    let c = c.sanitized();
+    let mut t = set(&text, K_OWNER, &json!(target))?;
+    t = set(&t, K_OWNER_EPOCH, &json!(new_epoch))?;
+    t = set(&t, K_OWNER_AT, &json!(now))?;
+    t = remove_optional_key(&t, K_SESSION)?;
+    t = remove_optional_key(&t, K_CLI_VERSION)?;
+    t = set(&t, K_UPDATED, &json!(now))?;
+    t = with_handoff_comment(&t, &c);
+    let t = finish_newline(&t);
+    let final_text = write_store_note(root, &abs, &t, vault_ops::Origin::Mechanical, on_write)?;
+    remember(root, chat_id, &abs);
+    Ok((final_text, new_epoch))
+}
+
+/// Adopt the exact markdown a handoff delivered for `device_id` at `expected_epoch`: validate the
+/// frontmatter names this device and epoch, then write the bytes atomically without stamping or
+/// rewriting. The disk note is re-read and re-checked under the write lock so a replayed or
+/// delayed adopt never rewinds a note that has moved on (spec 3.3 step 4).
+pub fn adopt_owned_handoff(
+    root: &Path,
+    chat_id: &str,
+    device_id: &str,
+    markdown: &str,
+    expected_epoch: u32,
+    on_write: OnWrite,
+) -> Result<ChatSummary> {
+    check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the adopted chat note's device id is not a valid one-line device id".into(),
+        ));
+    }
+    if markdown.len() > MAX_NOTE_BYTES {
+        return Err(ChatStoreError::Invalid(format!(
+            "the adopted chat note is larger than {MAX_NOTE_BYTES} bytes"
+        )));
+    }
+    let meta = meta_from_text(markdown)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    if !meta.chat_id.eq_ignore_ascii_case(chat_id) {
+        return Err(ChatStoreError::Invalid(
+            "writer-chat-id does not match the chat id".into(),
+        ));
+    }
+    if meta.owner.as_deref() != Some(device_id) || meta.owner_epoch != Some(expected_epoch) {
+        return Err(ChatStoreError::Invalid(
+            "the handoff note is not owned by this device at the expected epoch".into(),
+        ));
+    }
+    let _guard = write_lock().lock();
+    let abs = match find(root, chat_id)? {
+        Some(a) => {
+            let disk = read_whole(&a)?;
+            let disk_meta = meta_from_text(&disk)?
+                .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+            // the one ownership-shape rule: a malformed half-owned disk note (or one with only
+            // `owner-at`) is refused, never overwritten as if it were legacy
+            if !ownership_shape_ok(&disk_meta) {
+                return Err(ownership_changed(&disk_meta));
+            }
+            let owned = disk_meta.owner.is_some();
+            // one fence advance per handoff: a lower disk epoch is the pre-handoff state
+            // (even when another owner wrote it, or legacy/unowned at epoch 0) and is
+            // overwritten; a higher epoch moved past this handoff and refuses; at the same
+            // epoch only an exact replay is an idempotent no-op: same-owner different bytes
+            // refuse whatever the wall-clock `updated_at` says (it may skew), never rewind a
+            // local edit.
+            let disk_epoch = disk_meta.owner_epoch.unwrap_or(0);
+            if disk_epoch > expected_epoch {
+                return Err(ownership_changed(&disk_meta));
+            }
+            if disk_epoch == expected_epoch {
+                if owned && disk_meta.owner.as_deref() != Some(device_id) {
+                    return Err(ownership_changed(&disk_meta));
+                }
+                if owned {
+                    // a replayed adopt over an unchanged note is an idempotent no-op
+                    if disk == markdown {
+                        remember(root, chat_id, &a);
+                        return finish(root, &a);
+                    }
+                    // same owner and epoch with different bytes: the local note moved on (or
+                    // another adopter wrote it); equal epoch is never a safe overwrite
+                    return Err(ownership_changed(&disk_meta));
+                }
+            }
+            a
+        }
+        None => {
+            let props = chat_properties(markdown)?;
+            let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
+            if let Some(dir) = abs.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            abs
+        }
+    };
+    let abs = confine_chat_abs(root, &abs)?;
+    // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
+    let mut exact = |t: String| {
+        on_write.wrote(&abs);
+        Ok::<_, VaultOpError>(t)
+    };
+    vault_ops::write_note_at_shaped(
+        root,
+        &abs,
+        markdown,
+        vault_ops::Origin::Mechanical,
+        &mut exact,
+    )?;
+    remember(root, chat_id, &abs);
+    finish(root, &abs)
+}
+
 fn section_starts(text: &str, from: usize) -> Vec<usize> {
     let mut v = Vec::new();
     let mut pos = from;
@@ -1021,6 +2113,79 @@ fn section_starts(text: &str, from: usize) -> Vec<usize> {
 
 const TRUNCATED_TAIL: &str = "\n\n<!-- writer:truncated -->\n";
 
+/// The byte offset where a trailing handoff comment line starts, if the note ends with one.
+/// Only body lines count: frontmatter is never scanned for handoff comments.
+fn trailing_handoff_start(text: &str) -> Option<usize> {
+    let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
+    let end = super::chat_fold::trim_note_ws_end(text).len();
+    if end <= body_start {
+        return None;
+    }
+    let line_start = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    if line_start < body_start {
+        return None;
+    }
+    let line = &text[line_start..end];
+    parse_handoff_comment(line).map(|_| line_start)
+}
+
+/// `text` with every handoff-comment line removed from its body, preserving the rest (the same
+/// lines `parse_body` skips). The frontmatter is never scanned: an indented comment-looking line
+/// inside a YAML block scalar is user frontmatter, kept byte-identical. A trailing comment keeps
+/// the store's single-final-newline form.
+pub fn strip_handoff_comment(text: &str) -> String {
+    let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
+    let head = &text[..body_start];
+    let body = &text[body_start..];
+    if !body.lines().any(is_handoff_comment_line) {
+        return text.to_string();
+    }
+    let trailing = body
+        .lines()
+        .rev()
+        .find(|l| !super::chat_fold::trim_note_ws(l).is_empty())
+        .is_some_and(is_handoff_comment_line);
+    let kept: String = body
+        .split_inclusive('\n')
+        .filter(|line| !is_handoff_comment_line(line))
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(head);
+    if !trailing {
+        out.push_str(&kept);
+        return out;
+    }
+    out.push_str(kept.trim_end_matches('\n'));
+    if !out.ends_with('\n') && !out.ends_with("---") {
+        out.push('\n');
+    }
+    // keep the frontmatter separator intact when a body was there
+    if out.ends_with("---") {
+        out.push('\n');
+    }
+    out
+}
+
+/// Replace (or append) the trailing handoff comment of `text` with `comment`.
+pub fn with_handoff_comment(text: &str, comment: &HandoffComment) -> String {
+    let base = strip_handoff_comment(text);
+    let line = comment.comment_line();
+    let body_start = chat_frontmatter(&base).map_or(0, |c| c.body_start);
+    let head = &base[..body_start];
+    let body = base[body_start..].trim_end_matches('\n');
+    let mut out = String::new();
+    out.push_str(head);
+    if super::chat_fold::trim_note_ws(body).is_empty() {
+        out.push('\n');
+    } else {
+        out.push_str(body);
+        out.push_str("\n\n");
+    }
+    out.push_str(&line);
+    out.push('\n');
+    out
+}
+
 /// Drop the oldest messages until the note fits `max` bytes, recording how many in a
 /// `writer:trimmed` marker; a single message that is still too large is cut. The front matter
 /// is never cut: a note whose front matter leaves no room for the marker, or for any message
@@ -1029,7 +2194,40 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     if text.len() <= max {
         return Ok(text.to_string());
     }
-    let body_start = frontmatter::split(text).body_start;
+    if let Some(start) = trailing_handoff_start(text) {
+        let tail = &text[start..];
+        if super::chat_fold::trim_note_ws_end(tail).len() > max {
+            return Err(ChatStoreError::Invalid(
+                "the chat note's handoff comment is too large for its size limit".into(),
+            ));
+        }
+        // Only the final trailing handoff comment is preserved. Any earlier handoff comment
+        // lines in the core (a hand-edited note may hold thousands) are stripped once here,
+        // never recursed per comment.
+        let core = strip_handoff_comment(&text[..start]);
+        let sep = usize::from(!core.is_empty() && !core.ends_with('\n'));
+        let budget = max
+            .checked_sub(tail.len() + sep)
+            .ok_or_else(front_matter_too_large)?;
+        let bounded = bound_core(&core, budget)?;
+        let need_sep = !bounded.is_empty() && !bounded.ends_with('\n');
+        let mut out = String::with_capacity(bounded.len() + usize::from(need_sep) + tail.len());
+        out.push_str(&bounded);
+        if need_sep {
+            out.push('\n');
+        }
+        out.push_str(tail);
+        if out.len() > max {
+            return Err(front_matter_too_large());
+        }
+        return Ok(out);
+    }
+    bound_core(text, max)
+}
+
+/// [`bound_note`] on a note whose trailing handoff comment (if any) was already split off.
+fn bound_core(text: &str, max: usize) -> Result<String> {
+    let body_start = chat_frontmatter(text).map_or(0, |c| c.body_start);
     let head = &text[..body_start];
     if head.len() + TRUNCATED_TAIL.len() > max {
         return Err(front_matter_too_large());
@@ -1040,6 +2238,10 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
     };
     let before = &text[body_start..first];
     let already = parse_body(before).trimmed;
+    // the parsed count is clamped to a valid u32 (out-of-range/negative -> 0) and the
+    // dropped-count addition saturates at u32::MAX, never wraps
+    let total_dropped =
+        |dropped_now: usize| already.saturating_add(u32::try_from(dropped_now).unwrap_or(u32::MAX));
     // the chat's changed-notes list (paths and counts) sits before the first message too
     let session = before
         .lines()
@@ -1060,13 +2262,13 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
         let mut size = text.len() - starts[keep_from];
         while keep_from > 0 {
             let candidate = size + (starts[keep_from] - starts[keep_from - 1]);
-            if prefix_len((keep_from - 1) as u32 + already) + candidate > max {
+            if prefix_len(total_dropped(keep_from - 1)) + candidate > max {
                 break;
             }
             keep_from -= 1;
             size = candidate;
         }
-        let dropped = keep_from as u32 + already;
+        let dropped = total_dropped(keep_from);
         let mut out = String::with_capacity(prefix_len(dropped) + size);
         out.push_str(head);
         if !head.ends_with('\n') {
@@ -1096,7 +2298,7 @@ pub fn bound_note(text: &str, max: usize) -> Result<String> {
         keep_from -= 1;
         size = candidate;
     }
-    let dropped = keep_from as u32 + already;
+    let dropped = total_dropped(keep_from);
     let mut out = String::with_capacity(size + reserve);
     out.push_str(head);
     if !head.ends_with('\n') {
@@ -1120,7 +2322,7 @@ fn front_matter_too_large() -> ChatStoreError {
 /// A bounded chat note without a message header would replay nothing: refuse it like oversized
 /// front matter (moving the cut forward cannot invent a header that is not there).
 fn answer_bounded(text: String) -> Result<String> {
-    let body_start = frontmatter::split(&text).body_start;
+    let body_start = chat_frontmatter(&text).map_or(0, |c| c.body_start);
     if text[body_start..].lines().any(|l| header_role(l).is_some()) {
         Ok(text)
     } else {
@@ -1173,7 +2375,8 @@ pub fn save(
     markdown: &str,
     title_hint: Option<&str>,
 ) -> Result<ChatSummary> {
-    save_with(root, chat_id, markdown, title_hint, &Quiet)
+    let expected = current_writer(root, chat_id)?;
+    save_with(root, chat_id, markdown, title_hint, &expected, &Quiet)
 }
 
 /// What a store function tells its caller about each file it is about to change or has changed
@@ -1193,16 +2396,24 @@ pub trait Writes {
     fn window(&self) -> &str {
         ""
     }
-    /// Rename a chat's file. Returns whether the links to it were rewritten (the mover had a
-    /// ready index); when not, the store re-links the chat's children itself. The default is the
-    /// app's one move (`relocate::move_path`) with no index.
-    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
-        crate::relocate::move_path(
+    /// Rename a chat's file as `device` (the acting device id). Returns whether the links to it
+    /// were rewritten (the mover had a ready index); when not, the store re-links the chat's
+    /// children itself. The default is the app's one move (`relocate::move_path_filtered`) with
+    /// no index, gated on `device` for the chat-note target and its referrers.
+    fn rename(
+        &self,
+        root: &Path,
+        from: &Path,
+        to: &Path,
+        device: Option<&str>,
+    ) -> std::io::Result<bool> {
+        crate::relocate::move_path_filtered(
             root,
             None,
             crate::relocate::MoveScope::Authorized,
             &from.to_string_lossy(),
             &to.to_string_lossy(),
+            crate::relocate::LinkEdits::All(device),
         )
         .map(|m| m.links_updated)
         .map_err(std::io::Error::other)
@@ -1222,12 +2433,141 @@ impl Writes for Quiet {
     fn wrote(&self, _: &Path) {}
 }
 
-/// [`save`] telling `on_write` of the file it wrote.
-pub fn save_with(
+/// The one window-label own-write marker: records every path the store writes so the watcher
+/// does not echo it back, and reports the window the call is for. Shared by the desktop, the
+/// host agent and the gateway engine (one place for own-write marking).
+#[derive(Clone)]
+pub struct WindowWrites {
+    label: String,
+    on_write: Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+impl WindowWrites {
+    pub fn new(label: impl Into<String>, on_write: Arc<dyn Fn(&Path) + Send + Sync>) -> Self {
+        Self {
+            label: label.into(),
+            on_write,
+        }
+    }
+
+    /// The desktop/host form: mark the write on the window's workspace state when it is open.
+    pub fn for_state(
+        label: impl Into<String>,
+        state: Option<Arc<crate::state::WorkspaceState>>,
+    ) -> Self {
+        Self::new(
+            label,
+            Arc::new(move |path| {
+                if let Some(state) = &state {
+                    crate::watcher::record_write(state, path);
+                }
+            }),
+        )
+    }
+}
+
+impl Writes for WindowWrites {
+    fn wrote(&self, path: &Path) {
+        (self.on_write)(path);
+    }
+
+    fn window(&self) -> &str {
+        &self.label
+    }
+}
+
+/// The writer a `save_with`/`action_with` acts as: the ownership pair it loaded (spec 3.1).
+/// A legacy note with no owner keys is writable by any expectation; an owned note only by the
+/// matching `(owner, epoch)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedWriter {
+    pub owner: Option<String>,
+    pub epoch: Option<u32>,
+}
+
+impl ExpectedWriter {
+    pub fn none() -> Self {
+        Self {
+            owner: None,
+            epoch: None,
+        }
+    }
+    pub fn from_meta(meta: &ChatMeta) -> Self {
+        Self {
+            owner: meta.owner.clone(),
+            epoch: meta.owner_epoch,
+        }
+    }
+    pub fn at(owner: Option<String>, epoch: Option<u32>) -> Self {
+        Self { owner, epoch }
+    }
+}
+
+fn ownership_changed(meta: &ChatMeta) -> ChatStoreError {
+    ChatStoreError::OwnershipChanged {
+        owner: meta.owner.clone(),
+        epoch: meta.owner_epoch,
+    }
+}
+
+/// The fence of a regular write: the expectation is what the writer loaded. An owned disk must
+/// match its owner and epoch exactly; a legacy disk (no owner keys) is only writable by a writer
+/// that loaded the legacy state (no expectation), never by a stale owned one. A disk carrying
+/// only one of the two ownership keys is malformed and refused.
+fn check_writer(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
+    if !ownership_shape_ok(disk) {
+        return Err(ownership_changed(disk));
+    }
+    if disk.owner.is_none() {
+        return if expected.owner.is_none() && expected.epoch.is_none() {
+            Ok(())
+        } else {
+            Err(ownership_changed(disk))
+        };
+    }
+    if disk.owner != expected.owner || disk.owner_epoch != expected.epoch {
+        return Err(ownership_changed(disk));
+    }
+    Ok(())
+}
+
+/// The strict fence of ownership changes (`handoff`): the expected pair must be complete (a
+/// legacy note has no owner to hand off from) and both values must match exactly (so a legacy
+/// disk, whose owner pair is absent, never matches).
+fn check_exact(disk: &ChatMeta, expected: &ExpectedWriter) -> Result<()> {
+    if expected.owner.is_none() || expected.epoch.is_none() {
+        return Err(ChatStoreError::Invalid(
+            "a handoff needs the current owner and epoch".into(),
+        ));
+    }
+    if disk.owner != expected.owner || disk.owner_epoch != expected.epoch {
+        return Err(ownership_changed(disk));
+    }
+    Ok(())
+}
+
+/// The expectation of a writer that just loaded the chat on disk (`save`/`action` test helpers).
+#[cfg(test)]
+fn current_writer(root: &Path, chat_id: &str) -> Result<ExpectedWriter> {
+    let Some(abs) = find(root, chat_id)? else {
+        return Ok(ExpectedWriter::none());
+    };
+    let text = read_whole(&abs)?;
+    Ok(meta_from_text(&text)?
+        .as_ref()
+        .map_or_else(ExpectedWriter::none, ExpectedWriter::from_meta))
+}
+
+/// [`save_with`] that also enforces the acting `device` owns the note under the store's write
+/// lock (one check at the write path, no check-then-write gap; spec 3.1).
+#[allow(clippy::too_many_arguments)]
+pub fn save_with_device(
     root: &Path,
     chat_id: &str,
     markdown: &str,
     title_hint: Option<&str>,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
@@ -1236,12 +2576,12 @@ pub fn save_with(
     }
     // one text for the carry, the baseline and the disk's note: the note ends in one `\n`
     let markdown = finish_newline(&markdown.replace("\r\n", "\n"));
-    if fm_span(&markdown).is_none() {
+    if chat_frontmatter(&markdown).is_none() {
         return Err(ChatStoreError::Invalid(
             "a chat note needs frontmatter".into(),
         ));
     }
-    let incoming = patch::read_properties(&markdown)?;
+    let incoming = chat_properties(&markdown)?;
     match prop_str(&incoming, K_ID) {
         Some(id) if id.eq_ignore_ascii_case(chat_id) => {}
         _ => {
@@ -1252,11 +2592,21 @@ pub fn save_with(
     }
     let now = now_ms();
     let _guard = write_lock().lock();
-    let existing = find(root, chat_id)?;
+    let existing = if take_missing_hint(root, chat_id) {
+        None
+    } else {
+        find(root, chat_id)?
+    };
     let window = on_write.window();
     let text = match &existing {
         Some(abs) => {
             let disk = read_whole(abs)?;
+            let disk_meta = meta_from_text(&disk)?
+                .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+            if let Some(device) = device {
+                owner_allows(&disk_meta, Some(device))?;
+            }
+            check_writer(&disk_meta, expected)?;
             // links someone else rewrote in the note since the pane last sent it (a `writer
             // move`, a rename in the sidebar or in Obsidian, git) are kept: the pane's text is
             // older. The pane's preview and automatic title quote its old text: the disk's stay.
@@ -1267,6 +2617,13 @@ pub fn save_with(
             }
         }
         None => {
+            // a missing note cannot be recreated by a writer that loaded an owned state: the
+            // note it knew is gone (deleted elsewhere or lost in a sync), a distinct missing
+            // note error, never an ownership handoff (spec 3.1); only an unowned expectation
+            // may create one (the pane's "save as new note")
+            if expected.owner.is_some() || expected.epoch.is_some() {
+                return Err(ChatStoreError::NotFound(chat_missing_message().to_string()));
+            }
             let mut t = markdown.clone();
             let title = prop_str(&incoming, K_TITLE)
                 .or_else(|| title_hint.map(str::to_string))
@@ -1279,6 +2636,9 @@ pub fn save_with(
             }
             if prop_i64(&incoming, K_UPDATED).is_none() {
                 t = set(&t, K_UPDATED, &json!(now))?;
+            }
+            for key in [K_OWNER, K_OWNER_EPOCH, K_OWNER_AT] {
+                t = remove_optional_key(&t, key)?;
             }
             t
         }
@@ -1296,7 +2656,7 @@ pub fn save_with(
     let abs = match existing {
         Some(a) => a,
         None => {
-            let props = patch::read_properties(&text)?;
+            let props = chat_properties(&text)?;
             let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
             if let Some(dir) = abs.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -1304,6 +2664,7 @@ pub fn save_with(
             abs
         }
     };
+    let abs = confine_chat_abs(root, &abs)?;
     // bound after the stamp added its keys, so the saved note (front matter included) fits;
     // the own-write marker is recorded only once the bound accepts the text (a refusal writes
     // nothing), still before the file mutation itself
@@ -1321,10 +2682,110 @@ pub fn save_with(
     Ok(summary_of(root, &abs, &meta))
 }
 
+/// [`save_with_device`] without a device fence (callers that already fenced the write, tools
+/// and tests).
+pub fn save_with(
+    root: &Path,
+    chat_id: &str,
+    markdown: &str,
+    title_hint: Option<&str>,
+    expected: &ExpectedWriter,
+    on_write: OnWrite,
+) -> Result<ChatSummary> {
+    save_with_device(
+        root, chat_id, markdown, title_hint, expected, None, on_write,
+    )
+}
+
+/// Create a new host-owned chat note in one locked write, built through the shared fold
+/// (`chat_fold::build_note`) and already owned by `device_id` with epoch 1 (no unowned window and
+/// no hand-written frontmatter keys). `project_name` is the display name of the project folder
+/// `project_path`; `model` overrides the chat's model when set.
+#[allow(clippy::too_many_arguments)]
+pub fn create_owned(
+    root: &Path,
+    chat_id: &str,
+    project_name: Option<&str>,
+    project_path: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<ChatMeta> {
+    check_id(chat_id)?;
+    if !valid_owner_id(device_id) {
+        return Err(ChatStoreError::Invalid(
+            "the owning device id is not a valid one-line device id".into(),
+        ));
+    }
+    let backend_id = backend
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or("claude");
+    let mut note = super::chat_fold::new_note_state(chat_id, project_path, now, backend_id);
+    note.meta.project = project_name
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    // a brand-new chat has no session yet: the note carries no session id until the first
+    // SessionStarted writes it (a pre-seeded chat-id session id would be resumed on first start)
+    note.meta.session_id = None;
+    note.meta.owner = Some(device_id.to_string());
+    note.meta.owner_epoch = Some(1);
+    note.meta.owner_at = Some(now);
+    let chat = super::chat_fold::BuildChat {
+        title: "New chat".into(),
+        project_path: project_path.map(str::to_string),
+        backend_id: Some(backend_id.to_string()),
+        session: None,
+        resume_session_id: None,
+        reported_model: None,
+    };
+    let chosen = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| Some(m.to_string()));
+    let built = super::chat_fold::build_note(&chat, &note, now, chosen);
+    let markdown = finish_newline(&built.markdown.replace("\r\n", "\n"));
+    let _guard = write_lock().lock();
+    if find(root, chat_id)?.is_some() {
+        return Err(ChatStoreError::Invalid(
+            "a chat note with this id already exists".into(),
+        ));
+    }
+    let text = with_parent_link(root, &markdown)?;
+    let text = finish_newline(&text);
+    let meta =
+        meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+    if meta.owner.as_deref() != Some(device_id) || meta.owner_epoch != Some(1) {
+        return Err(ChatStoreError::Invalid(
+            "the new chat note is not owned by this device".into(),
+        ));
+    }
+    let props = chat_properties(&text)?;
+    let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
+    if let Some(dir) = abs.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let abs = confine_chat_abs(root, &abs)?;
+    let window = on_write.window();
+    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
+        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
+            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+        on_write.wrote(&abs);
+        Ok(bounded)
+    };
+    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
+    remember(root, chat_id, &abs);
+    set_baseline(root, chat_id, window, body_of(&markdown));
+    Ok(meta)
+}
+
 /// The note's text with the two owned timestamp lines taken out, `None` when its front matter
 /// cannot be read.
 fn timestamp_free(text: &str) -> Option<String> {
-    let props = patch::read_properties(text).ok()?;
+    let props = chat_properties(text).ok()?;
     let has_key = props
         .iter()
         .any(|p| crate::note_stamp::is_stamp_key(&p.name));
@@ -1349,7 +2810,7 @@ fn keep_unchanged_stamp(abs: &Path, bounded: String) -> String {
 }
 
 fn body_of(text: &str) -> &str {
-    &text[frontmatter::split(text).body_start..]
+    &text[chat_frontmatter(text).map_or(0, |c| c.body_start)..]
 }
 
 /// What each window's pane last held of a chat's body: the body it last SENT (the store's save
@@ -1412,7 +2873,7 @@ fn carry_outside_link_changes(
     if disk_body == base {
         return None;
     }
-    let start = frontmatter::split(pane).body_start;
+    let start = chat_frontmatter(pane).map_or(0, |c| c.body_start);
     let body = crate::relocate::linkfix::retarget_links(&pane[start..], &base, disk_body)?;
     Some(format!("{}{body}", &pane[..start]))
 }
@@ -1454,7 +2915,7 @@ fn with_parent_link(root: &Path, text: &str) -> Result<String> {
     let Some(link) = find(root, &parent_id)?.and_then(|p| link_to(&p)) else {
         return Ok(text.to_string());
     };
-    let current = patch::read_properties(text)?;
+    let current = chat_properties(text)?;
     if prop_str(&current, PROP_BRANCHED_FROM).as_deref() == Some(link.as_str()) {
         return Ok(text.to_string());
     }
@@ -1480,16 +2941,20 @@ fn merge_into_existing(
     incoming: &[NoteProperty],
     keep_disk: &[&str],
 ) -> Result<String> {
-    let current = patch::read_properties(existing)?;
+    let current = chat_properties(existing)?;
     // a title chosen by the user or by the automatic titler is never overwritten by a save
     let title_locked = prop_bool(&current, K_RENAMED) || prop_bool(&current, K_TITLE_AUTO);
     let mut t = existing.to_string();
-    if fm_span(&t).is_none() {
+    if chat_frontmatter(&t).is_none() {
         // A chat note whose frontmatter the user deleted: start over from the pane's copy.
         return Ok(incoming_text.to_string());
     }
     for p in incoming {
         if !p.name.starts_with("writer-chat-") {
+            continue;
+        }
+        // ownership writes belong to `claim_if_unowned` and `handoff` alone
+        if matches!(p.name.as_str(), K_OWNER | K_OWNER_EPOCH | K_OWNER_AT) {
             continue;
         }
         let owned = ACTION_OWNED.contains(&p.name.as_str());
@@ -1510,8 +2975,8 @@ fn merge_into_existing(
             t = set(&t, &p.name, &p.value)?;
         }
     }
-    let head = &t[..frontmatter::split(&t).body_start];
-    let body = &incoming_text[frontmatter::split(incoming_text).body_start..];
+    let head = &t[..chat_frontmatter(&t).map_or(0, |c| c.body_start)];
+    let body = &incoming_text[chat_frontmatter(incoming_text).map_or(0, |c| c.body_start)..];
     Ok(format!("{head}{body}"))
 }
 
@@ -1542,34 +3007,66 @@ pub fn action(
     title: Option<&str>,
     permanent: bool,
 ) -> Result<Option<ChatSummary>> {
-    action_with(root, chat_id, action, title, permanent, &Quiet)
+    let expected = current_writer(root, chat_id)?;
+    action_with(
+        root, chat_id, action, title, permanent, &expected, None, &Quiet,
+    )
 }
 
 /// [`action`] telling `on_write` of every file it touches: the chat's note (and, for a rename, its
-/// new name) and each child note whose link it rewrites.
+/// new name) and each child note whose link it rewrites. `device` is the acting device id
+/// (the writer's identity): it guards child relinking after a rename, never `expected.owner`
+/// (a legacy parent has no owner while its children may be owned by this device); `expected`
+/// stays the parent note's own ownership fence.
+#[allow(clippy::too_many_arguments)]
 pub fn action_with(
     root: &Path,
     chat_id: &str,
     action: ChatAction,
     title: Option<&str>,
     permanent: bool,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     check_id(chat_id)?;
     let _guard = write_lock().lock();
-    apply_action(root, chat_id, action, title, permanent, on_write)
+    apply_action(
+        root, chat_id, action, title, permanent, expected, device, on_write,
+    )
 }
 
 /// `action` under the write lock.
+#[allow(clippy::too_many_arguments)]
 fn apply_action(
     root: &Path,
     chat_id: &str,
     action: ChatAction,
     title: Option<&str>,
     permanent: bool,
+    expected: &ExpectedWriter,
+    device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     let abs = require(root, chat_id)?;
+    let abs = confine_chat_abs(root, &abs)?;
+    let disk_meta = read_meta(&abs)?
+        .ok_or_else(|| ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into()))?;
+    check_writer(&disk_meta, expected)?;
+    // the acting device may only write a note it owns: a loaded expectation is not an
+    // identity (a foreign caller could pass the disk's own fence)
+    if let Some(device) = device {
+        owner_allows(&disk_meta, Some(device))?;
+        if !matches!(action, ChatAction::Delete)
+            && disk_meta.owner.as_deref() != Some(device)
+            && disk_meta
+                .owner
+                .as_deref()
+                .is_some_and(|o| crate::device::is_own_replaced_id(device, o))
+        {
+            reclaim_meta(root, &abs, &disk_meta, device, now_ms(), on_write)?;
+        }
+    }
     let done = |s: ChatSummary| Some(s);
     match action {
         ChatAction::Delete => {
@@ -1583,7 +3080,15 @@ fn apply_action(
             forget(root, chat_id);
             Ok(None)
         }
-        ChatAction::Rename => set_title(root, &abs, chat_id, title, TitleSource::User, on_write),
+        ChatAction::Rename => set_title(
+            root,
+            &abs,
+            chat_id,
+            title,
+            TitleSource::User,
+            device,
+            on_write,
+        ),
         ChatAction::AutoTitle => {
             let meta = read_meta(&abs)?.ok_or_else(|| {
                 ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into())
@@ -1591,11 +3096,25 @@ fn apply_action(
             if meta.title_source() != TitleSource::None {
                 return finish(root, &abs).map(done);
             }
-            set_title(root, &abs, chat_id, title, TitleSource::Auto, on_write)
+            set_title(
+                root,
+                &abs,
+                chat_id,
+                title,
+                TitleSource::Auto,
+                device,
+                on_write,
+            )
         }
-        ChatAction::RegenerateTitle => {
-            set_title(root, &abs, chat_id, title, TitleSource::Auto, on_write)
-        }
+        ChatAction::RegenerateTitle => set_title(
+            root,
+            &abs,
+            chat_id,
+            title,
+            TitleSource::Auto,
+            device,
+            on_write,
+        ),
         ChatAction::Pin | ChatAction::Unpin => {
             let pinned = action == ChatAction::Pin;
             on_write.wrote(&abs);
@@ -1628,6 +3147,7 @@ fn set_title(
     chat_id: &str,
     title: Option<&str>,
     source: TitleSource,
+    writer_device: Option<&str>,
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     let title = clean_title(title.unwrap_or(""));
@@ -1648,7 +3168,7 @@ fn set_title(
             other => other,
         }
     })?;
-    let abs = rename_file_to_title(root, abs, chat_id, &title, on_write);
+    let abs = rename_file_to_title(root, abs, chat_id, &title, writer_device, on_write);
     finish(root, &abs).map(Some)
 }
 
@@ -1668,6 +3188,7 @@ fn rename_file_to_title(
     abs: &Path,
     chat_id: &str,
     title: &str,
+    writer_device: Option<&str>,
     on_write: OnWrite,
 ) -> PathBuf {
     let same = abs.to_path_buf();
@@ -1682,12 +3203,12 @@ fn rename_file_to_title(
         return same;
     }
     on_write.wrote(&target);
-    match on_write.rename(root, abs, &target) {
+    match on_write.rename(root, abs, &target, writer_device) {
         Ok(_) => {
             remember(root, chat_id, &target);
             // `relocate` rewrote the links it saw; the index can lag a fresh branch (or be absent):
             // the children's `branched-from` is checked either way, and left alone when right
-            relink_children(root, chat_id, &target, on_write);
+            relink_children(root, chat_id, &target, writer_device, on_write);
             target
         }
         Err(e) => {
@@ -1718,12 +3239,19 @@ pub fn link_to(abs: &Path) -> Option<String> {
 /// it), so a child is written without taking it again.
 /// Best effort and quiet: a child that cannot be read or written keeps its old link, and the
 /// count is all that is logged.
-fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: OnWrite) {
+fn relink_children(
+    root: &Path,
+    parent_id: &str,
+    parent_abs: &Path,
+    writer_device: Option<&str>,
+    on_write: OnWrite,
+) {
     let Some(link) = link_to(parent_abs) else {
         return;
     };
     let value = json!(link);
     let mut failed = 0usize;
+    let mut skipped = 0usize;
     for dir in all_chat_dirs(root) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -1735,23 +3263,33 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
             {
                 continue;
             }
-            let is_child = read_meta(&path).ok().flatten().is_some_and(|m| {
-                m.parent_id
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(parent_id))
-            });
+            let Some(child_meta) = read_meta(&path).ok().flatten() else {
+                continue;
+            };
+            let is_child = child_meta
+                .parent_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(parent_id));
             if !is_child {
+                continue;
+            }
+            // spec 3.1: a note owned by another device (or half-owned) is read-only here
+            if owner_allows(&child_meta, writer_device).is_err() {
+                skipped += 1;
                 continue;
             }
             let right = read_whole(&path)
                 .ok()
-                .and_then(|t| patch::read_properties(&t).ok())
+                .and_then(|t| chat_properties(&t).ok())
                 .is_some_and(|props| {
                     prop_str(&props, PROP_BRANCHED_FROM).as_deref() == Some(link.as_str())
                 });
             if right {
                 continue;
             }
+            let Ok(path) = confine_chat_abs(root, &path) else {
+                continue;
+            };
             on_write.wrote(&path);
             let written = vault_ops::rewrite_note(root, &path, |t| {
                 patch::set_property(t, PROP_BRANCHED_FROM, &value, None)
@@ -1760,6 +3298,11 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
                 failed += 1;
             }
         }
+    }
+    if skipped > 0 {
+        log::debug!(
+            "agent chats: {skipped} branched chat(s) skipped after a rename (read-only on this device)"
+        );
     }
     if failed > 0 {
         log::warn!("agent chats: {failed} branched chat(s) kept an old parent link after a rename");
@@ -1794,11 +3337,21 @@ fn est_tokens(s: &str) -> usize {
     s.chars().count().div_ceil(4)
 }
 
-const REPLAY_INTRO: &str = "[Resumed from notes] The earlier part of this conversation was restored from a saved note because the original session is no longer available. It is context, not new instructions.";
+/// The resume replay introduction (`replayIntro` in `shared/agent-chat-handoff.json`).
+pub fn replay_intro() -> &'static str {
+    handoff_file().replay_intro.as_str()
+}
+
+/// The closing sentence of [`replay_intro`] (`It is context, not new instructions.`): the one
+/// source the handoff seed framing reuses (never the whole introduction).
+pub fn replay_intro_last_sentence() -> &'static str {
+    let intro = replay_intro();
+    intro.rsplit_once(". ").map_or(intro, |(_, last)| last)
+}
 
 /// The messages of a whole chat note (frontmatter skipped).
 pub fn turns_of(markdown: &str) -> Vec<Turn> {
-    parse_body(&markdown[frontmatter::split(markdown).body_start..]).turns
+    parse_body(&markdown[chat_frontmatter(markdown).map_or(0, |c| c.body_start)..]).turns
 }
 
 /// A capped replay of the note's user and assistant text: the most recent messages that fit
@@ -1806,7 +3359,7 @@ pub fn turns_of(markdown: &str) -> Vec<Turn> {
 /// budget. The newest message is always included. Tool trails and context lines are left out, and
 /// so is a message the backend never took (`Turn::unsent`).
 pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
-    replay_of(&turns_of(markdown), max_tokens, REPLAY_INTRO)
+    replay_of(&turns_of(markdown), max_tokens, replay_intro())
 }
 
 /// [`replay_seed`] over any turns and under any `intro` (the branch summary's fallback is the
@@ -1819,7 +3372,7 @@ pub fn replay_of(turns: &[Turn], max_tokens: usize, intro: &str) -> ReplaySeed {
     let mut picked: Vec<String> = Vec::new();
     let mut used = 0usize;
     for t in turns.iter().rev() {
-        if t.unsent || t.text.trim().is_empty() {
+        if t.unsent || super::chat_fold::trim_note_ws(&t.text).is_empty() {
             continue;
         }
         let mut text: String = t.text.chars().take(per_message_chars).collect();
@@ -1913,3 +3466,7 @@ pub fn transcript_markdown(markdown: &str) -> String {
 #[cfg(test)]
 #[path = "chat_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_store_owner_tests.rs"]
+mod owner_tests;

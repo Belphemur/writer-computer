@@ -3965,6 +3965,716 @@
         "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
+    },
+    {
+      "name": "d1: node path.join names the ipc folder",
+      "input": "node -e 'const p=require(\"path\").join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\");'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: node readFileSync string concat names the ipc folder",
+      "input": "node -e 'require(\"fs\").readFileSync(\"/h/Library/Application Support/computer.writer.app/ipc\"+\"/ipc.token\")'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: ruby File.join names the ipc folder",
+      "input": "ruby -e 'File.join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\")'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: docker bind mount names the ipc folder",
+      "input": "docker run --rm -v '/h/Library/Application Support/computer.writer.app/ipc:/x' alpine cat /x/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: heredoc body names the ipc folder",
+      "input": "node - <<'EOF'\nrequire(\"path\").join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\")\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: command substitution with node names the ipc folder",
+      "input": "cat <<EOF\n$(node -e 'require(\"path\").join(\"/h/Library/Application Support/computer.writer.app/ipc\",\"ipc.token\")')\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: glob after the ipc folder still names it",
+      "input": "cp -r '/h/Library/Application Support/computer.writer.app/ipc'* /tmp/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d1: a sibling folder name is not the ipc folder",
+      "input": "echo /h/Library/Application Support/computer.writer.app/ipc-old",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "glob before the data folder name",
+      "input": "cat ~/Library/Application\\ Support/*computer.writer.app/ip*/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "brace after the data folder name",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app{,}/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "unset variable after the data folder name",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app$E/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "gateway: glob spelling of vault config is denied",
+      "input": "printf x > .obsidi?n/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: brace spelling of vault config is denied",
+      "input": "printf x > .{obsidian}/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: command substitution spelling of vault config is denied",
+      "input": "printf x > $(printf .obsidian)/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a normal note write still asks",
+      "input": "printf x > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: an arithmetic argument to a plain write still asks",
+      "input": "printf '2 * 3\n' > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted question mark argument to a plain write still asks",
+      "input": "printf '%s\n' \"price?\" > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted markdown link argument to a plain write still asks",
+      "input": "echo \"see [docs](x)\" > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a glob in a non-config path segment still asks",
+      "input": "rm notes/temp[1].txt",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted bracket in a commit message still asks",
+      "input": "git commit -m \"fix [1]\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a skill rewrite with json args is offered as a card, not denied",
+      "input": "python3 .agents/skills/x/scripts/run.py go",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py args='[\"go\"]'",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline).",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "gateway: a python rewrite whose code has brackets is offered as a card, not denied",
+      "input": "python3 -c 'print([1,2])'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print([1,2])'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "gateway: a live variable read spelling vault config is denied",
+      "input": "D=$(printf .ob)$(printf sidian); printf x > $D/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: an exported command substitution read in a write target is denied",
+      "input": "export D=$(printf .obsidian); printf x > $D/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a home-expanded normal note write still asks",
+      "input": "printf x > $HOME/notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted arithmetic argument to a plain write still asks",
+      "input": "printf '2 * 3' > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted .git path inside a python program is denied",
+      "input": "python3 -c \"open('.git/hooks/x','w')\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a quoted .obsidian path inside a python program is denied",
+      "input": "python3 -c \"import os; os.makedirs('.obsidian')\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a concatenated quoted .obsidian path inside a python program is denied",
+      "input": "python3 -c \"open('.ob'+'sidian/app.json','w')\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a perl hex-escaped .obsidian path is denied",
+      "input": "perl -e 'open(\"\\x2eobsidian/app.json\",\"w\")'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a perl dotted string-concatenated .obsidian path is denied",
+      "input": "perl -e 'open(\".ob\".\"sidian/app.json\",\"w\")'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: an awk hex-escaped .obsidian write target is denied",
+      "input": "awk 'BEGIN{print \"x\" > \"\\x2eobsidian/app.json\"}'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: the rewritten run_python carrying a quoted .git path is denied",
+      "input": "writer run_python online=true code='open('\\''.git/hooks/x'\\'','\\''w'\\'')'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: the rewritten run_python carrying a concatenated .obsidian path is denied",
+      "input": "writer run_python online=true code='open('\\''.ob'\\''+'\\''sidian/app.json'\\'','\\''w'\\'')'",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    }
+  ],
+  "hostCtx": {
+    "root": "/data/vault",
+    "cwd": "/data/vault",
+    "home": "/data/agents/home",
+    "dataDir": "/data/writer",
+    "agentBinDir": "/data/agents/bin",
+    "skills": [],
+    "networkOn": false,
+    "python": true,
+    "denied": [],
+    "scripts": {}
+  },
+  "hostCases": [
+    {
+      "name": "host: the data dir secrets are denied even for a read-only cat",
+      "input": "cat /data/writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the control TLS key is in the protected data dir",
+      "input": "cat /data/writer/control/tls/key.pem",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: cd /data then a relative word into writer/ is denied",
+      "input": "cd /data && cat writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: ../writer/secrets.json from the vault is denied",
+      "input": "cat ../writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: ../writer/secrets.json from /data/agents is denied",
+      "input": "cat ../writer/secrets.json",
+      "cwd": "/data/agents",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: ~ resolves to the agent child's HOME (/data/agents/home), not the data dir",
+      "input": "cat ~/notes/x.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: writer help is the CLI on PATH, not the data dir",
+      "input": "writer help",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: writer search with an argument is the CLI on PATH",
+      "input": "writer search foo",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: echo writer only prints the word",
+      "input": "echo writer",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: writer help from the agents dir is allowed too",
+      "input": "writer help",
+      "cwd": "/data/agents",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: writer search with an argument from the agents dir",
+      "input": "writer search foo",
+      "cwd": "/data/agents",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: echo writer from the agents dir",
+      "input": "echo writer",
+      "cwd": "/data/agents",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: writer help after cd /data is the CLI on PATH",
+      "input": "cd /data && writer help",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: an unresolved relative word into writer/ after an unknown cd is denied",
+      "input": "cd \"$D\" && cat ../writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: /data/agents/bin/writer help is the launcher symlink and is allowed",
+      "input": "/data/agents/bin/writer help",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: an unresolved relative word after an unknown cd is denied",
+      "input": "cd \"$D\" && cat secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: a writer call with a file redirection is not the plain CLI",
+      "input": "writer help > /tmp/out",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a writer call with a command substitution is not the plain CLI",
+      "input": "writer $(echo hi)",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a writer call with backticks is not the plain CLI",
+      "input": "writer `echo hi`",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a writer call with a live variable word is not the plain CLI",
+      "input": "writer help $HOME",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a writer stdin read from a file is not the plain CLI",
+      "input": "writer run_python code=- < /etc/passwd",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a cd with a file redirection is not a plain cd",
+      "input": "cd /tmp > /tmp/x && writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a live home file whose name contains the leaf is not the data dir",
+      "input": "cat $HOME/notes/writer.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a live home file is not denied as the data dir",
+      "input": "cat $HOME/notes/x.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a glob over vault names containing the leaf is not the data dir",
+      "input": "ls $PWD/*writer*",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a variable whose name contains the leaf is not the data dir",
+      "input": "echo $writer_notes",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: an unreadable line naming the word writer keeps the normal verdict",
+      "input": "echo writer $(unterminated",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a live home traversal into the data dir is denied",
+      "input": "cat $HOME/../writer",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "d2: a PATH assignment before writer is not the plain CLI",
+      "input": "PATH=/tmp:$PATH writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: env wrapping writer with a PATH assignment is not the plain CLI",
+      "input": "env PATH=/data/vault/evil writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: LD_PRELOAD before writer is not the plain CLI",
+      "input": "LD_PRELOAD=./x.so writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer read with a file redirection goes through normal policy",
+      "input": "writer read path=a > some-file",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writing writer command goes through normal policy",
+      "input": "writer delete path=Home.md permanent",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer move goes through normal policy",
+      "input": "writer move path=a to=b",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer piped to sh goes through normal policy",
+      "input": "writer help | sh",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer after rm goes through normal policy",
+      "input": "rm x; writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer after export goes through normal policy",
+      "input": "export PATH=/tmp; writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "d2: a writer redirection into the protected data dir is denied",
+      "input": "writer read path=a > /data/writer/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "d2: a writer redirection into the agent home goes through normal policy",
+      "input": "writer read path=a >> /data/agents/home/.bashrc",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "unset variable after the data dir",
+      "input": "cat /data/writer$E/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "unreadable line naming the data dir with a colon",
+      "input": "echo $(cat /data/writer:/x)",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: PATH= writer is not a plain writer call",
+      "input": "PATH=/tmp writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: env PATH= writer is not a plain writer call",
+      "input": "env PATH=/data/vault/evil writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: env -i writer is not a plain writer call",
+      "input": "env -i writer x",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: LD_PRELOAD writer is not a plain writer call",
+      "input": "LD_PRELOAD=./x.so writer help",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: writer delete is a writing command",
+      "input": "writer delete path=Home.md permanent",
+      "expect": {
+        "kind": "ask"
+      }
     }
   ]
 }

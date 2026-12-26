@@ -85,7 +85,7 @@ impl From<Role> for TitleRole {
 pub fn messages_from_note(markdown: &str) -> Vec<TitleMessage> {
     chat_store::turns_of(markdown)
         .into_iter()
-        .filter(|t| !t.text.trim().is_empty())
+        .filter(|t| !super::chat_fold::trim_note_ws(&t.text).is_empty())
         .map(|t| TitleMessage {
             role: t.role.into(),
             text: t.text,
@@ -186,6 +186,7 @@ pub struct ClaudeAsker<'a> {
     pub spawner: &'a Spawner,
     pub program: &'a Path,
     pub cwd: &'a Path,
+    pub injected_env: &'a [(String, String)],
 }
 
 impl ClaudeAsker<'_> {
@@ -207,6 +208,7 @@ impl ClaudeAsker<'_> {
             Some(prompt),
             timeout,
             max_bytes,
+            self.injected_env,
         ) {
             Some((true, out)) => Ok(out),
             _ => Err(TitleFailure::Other),
@@ -247,19 +249,25 @@ pub fn title_chat(
     asker: &dyn TitleAsker,
     root: &Path,
     chat_id: &str,
+    device: Option<&str>,
     setting: Option<&str>,
     request: TitleRequest,
     on_write: chat_store::OnWrite,
 ) -> Result<ChatSummary, TitleError> {
     let (_, markdown) = chat_store::load(root, chat_id).map_err(TitleError::Store)?;
+    let note_meta = chat_store::meta_from_text(&markdown).ok().flatten();
+    if let Some(meta) = &note_meta {
+        chat_store::owner_allows(meta, device).map_err(TitleError::Store)?;
+    }
     let messages = messages_from_note(&markdown);
     if !messages.iter().any(|m| m.role == TitleRole::Assistant) {
         return Err(TitleError::NoReply);
     }
-    let note_model = chat_store::meta_from_text(&markdown)
-        .ok()
-        .flatten()
-        .and_then(|m| m.model);
+    let expected = note_meta.as_ref().map_or_else(
+        chat_store::ExpectedWriter::none,
+        chat_store::ExpectedWriter::from_meta,
+    );
+    let note_model = note_meta.and_then(|m| m.model);
     // only a title the user asked for looks at where the chat ended up and takes guidance
     let (action, chat_model, opts) = match request {
         TitleRequest::Auto { chat_model } => {
@@ -274,7 +282,16 @@ pub fn title_chat(
     let chat_model = chat_model.map(str::to_string).or(note_model);
     let text = suggest_checked(asker, setting, chat_model.as_deref(), &messages, &opts)
         .map_err(TitleError::Failed)?;
-    match chat_store::action_with(root, chat_id, action, Some(&text), false, on_write) {
+    match chat_store::action_with(
+        root,
+        chat_id,
+        action,
+        Some(&text),
+        false,
+        &expected,
+        device,
+        on_write,
+    ) {
         Ok(Some(summary)) => Ok(summary),
         Ok(None) => Err(TitleError::Failed(TitleFailure::Other)),
         Err(e) => Err(TitleError::Store(e)),
@@ -287,7 +304,7 @@ pub fn title_chat(
 pub fn model_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<Option<String>> {
     let cheap = tier_model(CHEAP_TIER, setting);
     let chat = chat_model
-        .map(str::trim)
+        .map(super::chat_fold::trim_note_ws)
         .filter(|m| !m.is_empty())
         .map(str::to_string);
     let mut out = vec![cheap.clone()];
@@ -297,36 +314,75 @@ pub fn model_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<
     out
 }
 
-/// A mention token as the composer writes it: `@"quoted path"` or `@path` (no space, no `@` inside,
-/// no trailing punctuation the tokenizer would cut). Twin of `pathOfToken` in
-/// `features/agent/web/lib/inline-quote.ts`, pinned by `shared/inline-quote-vectors.json`.
-fn is_mention_token(token: &str) -> bool {
-    let Some(rest) = token.strip_prefix('@') else {
-        return false;
-    };
-    if let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        return !inner.is_empty() && !inner.contains('"') && !inner.contains('\n');
+/// The path of `token` when the whole token is exactly one mention token, else `None`. Mirrors
+/// `pathOfToken`'s single-segment rule in `features/agent/web/lib/inline-quote.ts`: `@"quoted
+/// path"` must have its closing quote last (text after it splits into another token), while a
+/// bare `@"name` with no closing quote is the unquoted path `"name`, as the tokenizer reads it.
+/// Pinned by `shared/inline-quote-vectors.json`.
+fn mention_token_path(token: &str) -> Option<String> {
+    let rest = token.strip_prefix('@')?;
+    if let Some(after_open) = rest.strip_prefix('"') {
+        if let Some(close) = after_open.find('"') {
+            let inner = &after_open[..close];
+            let tail = &after_open[close + 1..];
+            if !inner.is_empty() && !inner.contains('\n') {
+                return tail.is_empty().then(|| inner.to_string());
+            }
+        }
     }
-    !rest.is_empty()
-        && !rest.contains(char::is_whitespace)
-        && !rest.contains('@')
-        && !rest.ends_with(|c| ".,;:!?)]}'\"`>*~".contains(c))
+    if rest.is_empty()
+        || rest.contains(super::chat_fold::note_ws)
+        || rest.contains('@')
+        || rest.ends_with(|c| ".,;:!?)]}'\"`>*~".contains(c))
+    {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Is `line` the header of an inline quote: `> [from <mention token>, lines A-B]`?
-fn is_quote_header(line: &str) -> bool {
+fn quote_header(line: &str) -> Option<(String, u32, u32)> {
     static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^>[ ]?\[from (.+), lines (\d+)-(\d+)\]$").expect("header regex")
     });
-    HEADER
-        .captures(line)
-        .is_some_and(|c| is_mention_token(&c[1]))
+    let c = HEADER.captures(line)?;
+    let path = mention_token_path(c.get(1)?.as_str())?;
+    let from = c.get(2)?.as_str().parse().ok()?;
+    let to = c.get(3)?.as_str().parse().ok()?;
+    Some((path, from, to))
+}
+
+fn is_quote_header(line: &str) -> bool {
+    quote_header(line).is_some()
+}
+
+/// The inline-quote headers of `text` (path and line range of each block), in order. Mirrors
+/// `parseQuotes` in `features/agent/web/lib/inline-quote.ts`.
+pub(crate) fn quote_refs(text: &str) -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur: Option<(String, u32, u32)> = None;
+    for line in text.lines() {
+        if let Some(h) = quote_header(line) {
+            if let Some(q) = cur.take() {
+                out.push(q);
+            }
+            cur = Some(h);
+        } else if cur.is_some() && line.starts_with('>') {
+            // the block continues through its `>` lines
+        } else if let Some(q) = cur.take() {
+            out.push(q);
+        }
+    }
+    if let Some(q) = cur {
+        out.push(q);
+    }
+    out
 }
 
 /// A user message without its inline quotes (a header line and the `>` lines under it, the note
 /// selection the composer put in the text): the title is about what the user asked, not what they
 /// quoted. A `>` line outside a block is the user's own quote and stays.
-fn without_quotes(text: &str) -> String {
+pub(crate) fn without_quotes(text: &str) -> String {
     let mut in_block = false;
     text.lines()
         .filter(|l| {
@@ -342,12 +398,16 @@ fn without_quotes(text: &str) -> String {
 }
 
 fn snippet(text: &str) -> String {
-    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = text
+        .split(super::chat_fold::note_ws)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if one.chars().count() <= MAX_SNIPPET_CHARS {
         return one;
     }
     let cut: String = one.chars().take(MAX_SNIPPET_CHARS).collect();
-    format!("{}…", cut.trim_end())
+    format!("{}…", super::chat_fold::trim_note_ws_end(&cut))
 }
 
 /// What the prompt holds beyond the start of the chat. `Default` is the automatic title.
@@ -607,7 +667,12 @@ mod tests {
             .join("../shared/inline-quote-vectors.json");
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm = |s: &str| {
+            s.split(super::super::chat_fold::note_ws)
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         for c in v["cases"].as_array().unwrap() {
             assert_eq!(
                 norm(&without_quotes(c["text"].as_str().unwrap())),
@@ -871,6 +936,19 @@ mod tests {
     }
 
     #[test]
+    fn note_whitespace_set_covers_title_inputs_and_snippets() {
+        assert_eq!(super::snippet("a\u{FEFF}b"), "a b");
+        assert_eq!(super::snippet("a\u{0085}b"), "a b");
+        let md = "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\n---\n\n\
+                  ## user · 2026-11-17 09:12\n\n\u{FEFF}\n\n\
+                  ## assistant · 2026-11-17 09:13\n\nreply\n";
+        let msgs = messages_from_note(md);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, TitleRole::Assistant);
+        assert_eq!(msgs[0].text, "reply");
+    }
+
+    #[test]
     fn output_parser_reads_the_json_result_and_refuses_errors() {
         assert_eq!(
             parse_output(
@@ -929,6 +1007,7 @@ esac
             spawner: &f.spawner,
             program: &f.program,
             cwd,
+            injected_env: &[],
         }
     }
 
@@ -1029,7 +1108,8 @@ esac
                 &ClaudeAsker {
                     spawner: &Spawner::detached(),
                     program: &f.dir.path().join("nope"),
-                    cwd: cwd.path()
+                    cwd: cwd.path(),
+                    injected_env: &[],
                 },
                 None,
                 None,
@@ -1086,6 +1166,7 @@ esac
             root,
             CHAT,
             None,
+            None,
             TitleRequest::Regenerate { hint },
             &crate::agent::chat_store::Quiet,
         )
@@ -1141,6 +1222,7 @@ esac
             &root,
             CHAT,
             None,
+            None,
             TitleRequest::Auto { chat_model: None },
             &crate::agent::chat_store::Quiet,
         )
@@ -1163,10 +1245,79 @@ esac
             &root,
             "aaaaaaaa-0000-4000-8000-000000000009",
             None,
+            None,
             TitleRequest::Regenerate { hint: None },
             &crate::agent::chat_store::Quiet,
         );
         assert!(matches!(r, Err(TitleError::Store(_))));
         assert_eq!(log(&f, "argv.log"), "");
+    }
+
+    #[test]
+    fn only_the_owner_device_may_title_an_owned_note() {
+        let f = fake("ok");
+        let (_d, root) = vault_with(&basic_note());
+        chat_store::claim_if_unowned(&root, CHAT, "dev-a", 1000, &chat_store::Quiet).unwrap();
+        let before_path = chat_store::find(&root, CHAT).unwrap().unwrap();
+        let before = chat_store::load(&root, CHAT).unwrap().1;
+
+        for device in [Some("dev-b"), None] {
+            let err = title_chat(
+                &target(&f, &root),
+                &root,
+                CHAT,
+                device,
+                None,
+                TitleRequest::Regenerate { hint: None },
+                &chat_store::Quiet,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TitleError::Store(chat_store::ChatStoreError::OwnershipChanged { .. })
+                ),
+                "{device:?}: {err:?}"
+            );
+            assert_eq!(
+                chat_store::load(&root, CHAT).unwrap().1,
+                before,
+                "{device:?}: bytes unchanged"
+            );
+            assert_eq!(
+                chat_store::find(&root, CHAT).unwrap().unwrap(),
+                before_path,
+                "{device:?}: file name unchanged"
+            );
+            assert_eq!(log(&f, "argv.log"), "", "{device:?}: no title call ran");
+        }
+
+        // the owner device succeeds
+        let s = title_chat(
+            &target(&f, &root),
+            &root,
+            CHAT,
+            Some("dev-a"),
+            None,
+            TitleRequest::Regenerate { hint: None },
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s.title, "Planning the Q4 review");
+
+        // an unowned (legacy) note still succeeds for any device
+        let f = fake("ok");
+        let (_d2, unowned) = vault_with(&basic_note());
+        let s = title_chat(
+            &target(&f, &unowned),
+            &unowned,
+            CHAT,
+            Some("dev-b"),
+            None,
+            TitleRequest::Regenerate { hint: None },
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(s.title, "Planning the Q4 review");
     }
 }

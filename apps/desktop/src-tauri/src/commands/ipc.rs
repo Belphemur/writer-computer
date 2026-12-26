@@ -57,11 +57,43 @@ fn report_panic(feature: Option<&'static str>, fail: impl FnOnce(&'static str)) 
     }
 }
 
-struct TauriHost {
-    app: AppHandle,
+// The four app-state reads of the IPC host, generic over the runtime so the test runtime can
+// exercise them.
+fn app_version_of<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
+    app.package_info().version.to_string()
 }
 
-impl TauriHost {
+fn data_dir_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    app.path().app_data_dir().ok()
+}
+
+fn secrets_of<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<&crate::plugin_secrets::PluginSecrets> {
+    app.try_state::<crate::plugin_secrets::PluginSecrets>()
+        .map(|s| s.inner())
+}
+
+fn points_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<features::points::Points> {
+    app.try_state::<std::sync::Arc<features::Features>>()
+        .map(|f| f.points.clone())
+}
+
+/// The composed feature runtime managed by the app (None before the features are installed).
+fn features_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Arc<features::Features>> {
+    app.try_state::<Arc<features::Features>>()
+        .map(|f| f.inner().clone())
+}
+
+struct TauriIpcHost<R: tauri::Runtime> {
+    app: AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> TauriIpcHost<R> {
+    fn new(app: &AppHandle<R>) -> Self {
+        Self { app: app.clone() }
+    }
+
     fn label_of(&self, root: &Path) -> Result<String, IpcError> {
         self.app
             .state::<AppState>()
@@ -72,9 +104,9 @@ impl TauriHost {
     }
 }
 
-impl Host for TauriHost {
+impl<R: tauri::Runtime> Host for TauriIpcHost<R> {
     fn app_version(&self) -> String {
-        self.app.package_info().version.to_string()
+        app_version_of(&self.app)
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
@@ -86,42 +118,28 @@ impl Host for TauriHost {
     }
 
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
-        self.app
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .map(|s| s.inner())
+        secrets_of(&self.app)
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
-        self.app.path().app_data_dir().ok()
+        data_dir_of(&self.app)
     }
 
     fn points(&self) -> Option<features::points::Points> {
-        self.app
-            .try_state::<features::points::Points>()
-            .map(|p| p.inner().clone())
+        points_of(&self.app)
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
-        features::scope_of::<tauri::Wry>(&self.app, "python").map(|s| s.spawner())
+        crate::ipc::chat::python_spawner(features_of(&self.app).as_deref())
     }
 
     /// A chat with a live agent only: a session that ended is not a chat that can ask.
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        let session = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
-            &self.app, "agent",
-        )?
-        .by_chat(chat_id)
-        .filter(|s| s.is_live())?;
-        Some(Arc::new(SessionChat(session)))
+        crate::ipc::chat::live_chat(features_of(&self.app).as_deref(), chat_id)
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        let session = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
-            &self.app, "agent",
-        )?
-        .by_backend_session(session)
-        .filter(|s| s.is_live())?;
-        Some(Arc::new(SessionChat(session)))
+        crate::ipc::chat::live_chat_for_session(features_of(&self.app).as_deref(), session)
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {
@@ -194,7 +212,7 @@ impl Host for TauriHost {
 /// socket and says why in the log (never a path).
 pub fn start(app: &AppHandle) {
     let registry = Registry::new(features::running_ipc_commands(app));
-    let host: Arc<dyn Host> = Arc::new(TauriHost { app: app.clone() });
+    let host: Arc<dyn Host> = Arc::new(TauriIpcHost::new(app));
     let dispatcher = Arc::new(Dispatcher::new(registry, host));
     app.manage(InAppIpc(Arc::clone(&dispatcher)));
     let Ok(dir) = app.path().app_data_dir() else {
@@ -224,7 +242,7 @@ pub fn stop(app: &AppHandle) {
 }
 
 /// A window was destroyed: forget its readiness and fail what it still owed.
-pub fn window_gone(app: &AppHandle, label: &str) {
+pub fn window_gone<R: tauri::Runtime>(app: &AppHandle<R>, label: &str) {
     if let Some(bridge) = app.try_state::<WindowBridge>() {
         bridge.forget(label);
     }
@@ -256,132 +274,6 @@ pub async fn ipc_reply(
     };
     bridge.reply(window.label(), &id, answer);
     Ok(())
-}
-
-/// A chat's live session as the socket sees it ([`crate::ipc::ChatHandle`]).
-struct SessionChat(Arc<crate::agent::runner::Session>);
-
-impl crate::ipc::ChatHandle for SessionChat {
-    fn id(&self) -> String {
-        self.0.chat_id.clone()
-    }
-
-    fn project(&self) -> PathBuf {
-        self.0.project_dir().to_path_buf()
-    }
-
-    fn root(&self) -> PathBuf {
-        let root = self.0.root_dir();
-        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
-    }
-
-    fn agent_results(&self, home: &std::path::Path) -> Option<PathBuf> {
-        self.0.saved_results(home)
-    }
-
-    fn temp_root(&self) -> Option<crate::pysandbox::chat_tmp::TempRoot> {
-        self.0.temp_root()
-    }
-
-    fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
-        self.0.approve_run_as(
-            run.route,
-            run.names,
-            run.folders,
-            run.online,
-            run.digest,
-            run.input.clone(),
-            run.tool_call.clone(),
-            std::time::Instant::now(),
-            run.owner,
-            run.info,
-        )
-    }
-
-    fn ask_secrets(
-        &self,
-        rows: &[crate::ipc::SecretRow],
-    ) -> Result<crate::ipc::CardWaiter, String> {
-        self.0.ask_secrets(rows).map(|(_, waiter)| waiter)
-    }
-
-    fn wait_card(
-        &self,
-        card: &str,
-        command: &str,
-        tool_call: Option<String>,
-    ) -> crate::ipc::CardWaiter {
-        self.0.wait_card(card, command, tool_call)
-    }
-
-    fn note_run_lost(&self) {
-        // only a note: it rides with the user's next message or the end of a turn, never starts
-        // one (a Stop must stay stopped), and no send runs in a Drop on an async worker
-        self.0.note_lost_run();
-    }
-
-    fn expire_run_card(&self, request_id: &str) {
-        self.0.expire_run_card(request_id);
-    }
-
-    fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
-        self.0.note_vault_writes(rels)
-    }
-
-    fn note_late(&self, text: String) {
-        self.0.note_late(text);
-    }
-
-    fn begin_run(&self) -> Result<Option<crate::ipc::RunLease>, String> {
-        self.0.begin_run().map(Some)
-    }
-
-    fn count_secret_prompt(&self) -> Result<(), String> {
-        self.0.take_entry_prompt()
-    }
-
-    fn skill_chat_allowance(&self, key: &str) -> Option<crate::plugin_secrets::SkillRun> {
-        self.0.skill_chat_allowance(key)
-    }
-
-    fn route_of_key(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
-        self.0.tool_route(key)
-    }
-
-    fn shell_route_open(&self) -> bool {
-        self.0.shell_route_open()
-    }
-
-    fn backend_pid(&self) -> Option<u32> {
-        self.0.backend_pid()
-    }
-
-    fn agent_levels(&self) -> usize {
-        self.0.agent_levels()
-    }
-
-    fn serve_plugin_call(
-        &self,
-        session: &str,
-        call: &str,
-        tool: &str,
-        digest: &str,
-    ) -> Option<String> {
-        self.0.serve_plugin_call(session, call, tool, digest)
-    }
-
-    fn plugin_call_ready<'a>(
-        &'a self,
-        session: &'a str,
-        call: &'a str,
-        presented: Option<(&'a str, &'a str)>,
-    ) -> crate::ipc::BoxFuture<'a, ()> {
-        self.0.plugin_call_ready(session, call, presented)
-    }
-
-    fn tools_starting(&self) -> bool {
-        self.0.tools_starting()
-    }
 }
 
 #[cfg(test)]
@@ -436,12 +328,109 @@ mod tests {
         assert_eq!(failed, ["git"]);
     }
 
+    /// The IPC host reads the app's state directly, so it answers the same whether features are
+    /// installed (and their runtime managed) or not; only `points` appears once installed.
+    #[test]
+    fn the_ipc_host_answers_the_same_with_and_without_features_installed() {
+        let app = tauri::test::mock_app();
+        let version = app_version_of(app.handle());
+        let data_dir = data_dir_of(app.handle());
+        let secrets_none = secrets_of(app.handle()).is_none();
+        assert!(points_of(app.handle()).is_none());
+
+        let features = Arc::new(crate::features::Features::new(
+            crate::features::Boot::none(),
+            vec![],
+            crate::features::HostKind::Desktop,
+        ));
+        app.manage(Arc::clone(&features));
+        assert_eq!(app_version_of(app.handle()), version);
+        assert_eq!(data_dir_of(app.handle()), data_dir);
+        assert_eq!(secrets_of(app.handle()).is_none(), secrets_none);
+        assert!(points_of(app.handle()).is_some());
+    }
+
     fn call() -> InAppCall {
         InAppCall {
             chat: "5328964b-5fe4-4e06-8843-5cf92bdc9e7c".into(),
             tool_call: None,
             alive: Arc::new(|| true),
         }
+    }
+
+    struct FakeAgentFeature;
+
+    impl crate::features::Feature for FakeAgentFeature {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"agent","name":"Agent","version":"0.0.0","description":"test","enabledByDefault":true,"host":true}"#
+        }
+        fn start(
+            &self,
+            _host: &dyn crate::features::host::Host,
+            scope: &crate::features::scope::FeatureScope,
+        ) -> Result<(), String> {
+            scope.manage(crate::agent::session::AgentSessions::with_timing(
+                Default::default(),
+            ));
+            Ok(())
+        }
+    }
+    static FAKE_AGENT: FakeAgentFeature = FakeAgentFeature;
+
+    struct FakePythonFeature;
+
+    impl crate::features::Feature for FakePythonFeature {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"python","name":"Python","version":"0.0.0","description":"test","enabledByDefault":true,"host":true}"#
+        }
+    }
+    static FAKE_PYTHON: FakePythonFeature = FakePythonFeature;
+
+    /// M1: the shared chat/python lookups resolve the feature runtime's state through both
+    /// `ipc::Host` implementations (desktop Tauri host and headless `ServeHost`).
+    #[test]
+    fn the_shared_chat_and_spawner_lookups_resolve_a_state_on_both_hosts() {
+        let features = Arc::new(crate::features::Features::new(
+            crate::features::Boot::none(),
+            vec![&FAKE_AGENT, &FAKE_PYTHON],
+            crate::features::HostKind::Host,
+        ));
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let settings = crate::config::Settings::new_with_schema(
+            data.path().to_path_buf(),
+            crate::features::HostKind::Host,
+        )
+        .unwrap();
+        let serve_host =
+            crate::serve::ServeHost::new(data.path().to_path_buf(), root, settings).unwrap();
+        serve_host.set_features(Arc::clone(&features));
+        crate::features::lifecycle::start_feature(&features, &serve_host, &FAKE_AGENT).unwrap();
+        crate::features::lifecycle::start_feature(&features, &serve_host, &FAKE_PYTHON).unwrap();
+        let expected = crate::features::agent_sessions(&features).expect("fake agent state");
+
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&features));
+        let tauri_host = TauriIpcHost::new(app.handle());
+
+        // Both hosts feed the shared helper their own feature runtime.
+        let serve_features = crate::features::Host::features(&serve_host).unwrap();
+        let tauri_features = features_of(app.handle()).unwrap();
+        for runtime in [&serve_features, &tauri_features] {
+            let resolved = crate::ipc::chat::agent_sessions(Some(runtime)).unwrap();
+            assert!(Arc::ptr_eq(&resolved, &expected));
+            assert!(crate::ipc::chat::python_spawner(Some(runtime)).is_some());
+        }
+        assert!(Host::python_spawner(&serve_host).is_some());
+        assert!(Host::python_spawner(&tauri_host).is_some());
+        assert!(Host::chat(&serve_host, "missing").is_none());
+        assert!(Host::chat(&tauri_host, "missing").is_none());
+        assert!(Host::chat_for_session(&serve_host, "missing").is_none());
+        assert!(Host::chat_for_session(&tauri_host, "missing").is_none());
+
+        crate::features::lifecycle::stop_feature(&features, &serve_host, "agent", false);
+        crate::features::lifecycle::stop_feature(&features, &serve_host, "python", false);
     }
 
     /// ADR 2026-12-15: the agent's link in the app is the launch's dispatcher once it is managed
@@ -474,5 +463,217 @@ mod tests {
             .unwrap();
         let v = crate::cli::cmd_app::wire_to_json(v);
         assert_eq!(v["version"], "1.2.3");
+    }
+}
+
+#[cfg(test)]
+mod control_registry_tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::features::HostKind;
+    use crate::ipc::protocol;
+    use crate::ipc::registry::{
+        Adapted, Call, CommandDescriptor, Ctx, Endpoint, InAppCaller, Origin, Rpc, Vault, VaultRule,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::time::Duration;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProbeArgs {
+        value: String,
+    }
+
+    struct ProbeRpc;
+
+    impl Rpc for ProbeRpc {
+        type Args = ProbeArgs;
+        type Reply = serde_json::Value;
+
+        fn name(&self) -> &'static str {
+            "test:probe"
+        }
+
+        fn call(
+            &self,
+            call: Call,
+            args: ProbeArgs,
+        ) -> crate::ipc::BoxFuture<'static, Result<Self::Reply, crate::ipc::IpcError>> {
+            crate::ipc::boxed(async move {
+                let args_nil = call.args == rmpv::Value::Nil;
+                let origin = match &call.origin {
+                    Origin::Control { device_id } => {
+                        serde_json::json!({ "control": device_id })
+                    }
+                    Origin::InApp(caller) => serde_json::json!({ "inApp": caller.chat }),
+                    Origin::Socket(_) => serde_json::json!({ "socket": true }),
+                };
+                Ok(serde_json::json!({
+                    "value": args.value,
+                    "argsNil": args_nil,
+                    "origin": origin,
+                    "routingDefault": call.routing == protocol::Routing::default(),
+                    "vault": call.vault.as_ref().map(|v| v.root.to_string_lossy().into_owned()),
+                    "command": call.command.name(),
+                    "feature": call.command.descriptor().feature,
+                }))
+            })
+        }
+    }
+
+    const fn probe_descriptor() -> CommandDescriptor {
+        CommandDescriptor {
+            vault: VaultRule::Optional,
+            timeout: Duration::from_secs(5),
+            feature: None,
+            tools: &[],
+        }
+    }
+
+    static PROBE: Adapted<ProbeRpc> = Adapted::new(ProbeRpc, probe_descriptor());
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn raw_probe() -> rmpv::Value {
+        protocol::to_wire(&serde_json::json!({ "value": "secret-token" })).unwrap()
+    }
+
+    #[test]
+    fn one_rpc_runs_over_control_and_desktop_hosts_through_adapted() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let settings =
+            Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+        let serve = crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings)
+            .unwrap();
+        let serve_host: Arc<dyn crate::ipc::Host> = Arc::new(serve);
+
+        let ctx = Ctx::for_control(
+            serve_host,
+            Some(Vault {
+                root: root.clone(),
+                open: true,
+            }),
+            &PROBE,
+        );
+        let reply = rt()
+            .block_on(PROBE.call_dyn(
+                ctx,
+                raw_probe(),
+                Origin::Control {
+                    device_id: "desk-1".into(),
+                },
+            ))
+            .unwrap();
+        let reply = crate::cli::cmd_app::wire_to_json(reply);
+        assert_eq!(reply["value"], "secret-token");
+        assert_eq!(reply["argsNil"], true);
+        assert_eq!(reply["origin"]["control"], "desk-1");
+        assert_eq!(reply["routingDefault"], true);
+        assert_eq!(reply["vault"], root.to_string_lossy().as_ref());
+        assert_eq!(reply["command"], "test:probe");
+        assert_eq!(reply["feature"], serde_json::Value::Null);
+
+        let app = tauri::test::mock_app();
+        let desktop_host: Arc<dyn crate::ipc::Host> = Arc::new(TauriIpcHost::new(app.handle()));
+        let ctx = Ctx {
+            host: Arc::clone(&desktop_host),
+            vault: Some(Vault {
+                root: root.clone(),
+                open: true,
+            }),
+            command: &PROBE,
+            routing: protocol::Routing::default(),
+            wanted: Default::default(),
+        };
+        let reply = rt()
+            .block_on(PROBE.call_dyn(
+                ctx,
+                raw_probe(),
+                Origin::InApp(InAppCaller {
+                    chat: "chat-1".into(),
+                    tool_call: None,
+                }),
+            ))
+            .unwrap();
+        let reply = crate::cli::cmd_app::wire_to_json(reply);
+        assert_eq!(reply["value"], "secret-token");
+        assert_eq!(reply["argsNil"], false);
+        assert_eq!(reply["origin"]["inApp"], "chat-1");
+        assert_eq!(reply["routingDefault"], true);
+    }
+
+    #[test]
+    fn call_args_is_nil_for_control_and_keeps_the_raw_value_for_socket_and_in_app() {
+        let app = tauri::test::mock_app();
+        let host: Arc<dyn crate::ipc::Host> = Arc::new(TauriIpcHost::new(app.handle()));
+        let raw = raw_probe();
+
+        let control = Call::from_ctx(
+            Ctx::for_control(Arc::clone(&host), None, &PROBE),
+            raw.clone(),
+            Origin::Control {
+                device_id: "desk-1".into(),
+            },
+        );
+        assert_eq!(control.args, rmpv::Value::Nil);
+        assert!(matches!(
+            control.origin,
+            Origin::Control { ref device_id } if device_id == "desk-1"
+        ));
+        // nothing on the call carries what the handler decoded
+        let shown = format!("{:?}", control.args);
+        assert!(!shown.contains("secret-token"), "{shown}");
+
+        let in_app = Call::from_ctx(
+            Ctx::for_control(Arc::clone(&host), None, &PROBE),
+            raw.clone(),
+            Origin::InApp(InAppCaller {
+                chat: "chat-1".into(),
+                tool_call: None,
+            }),
+        );
+        assert_eq!(in_app.args, raw);
+
+        let socket = Call::from_ctx(
+            Ctx::for_control(Arc::clone(&host), None, &PROBE),
+            raw.clone(),
+            Origin::Socket(crate::ipc::peer::Peer {
+                id: None,
+                procs: Arc::new(crate::ipc::peer::SystemProcesses),
+                launcher: None,
+            }),
+        );
+        assert_eq!(socket.args, raw);
+    }
+
+    #[test]
+    fn control_origin_cannot_address_a_chat() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let settings =
+            Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
+        let serve = crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings)
+            .unwrap();
+        let host: Arc<dyn crate::ipc::Host> = Arc::new(serve);
+        let call = Call::from_ctx(
+            Ctx::for_control(host, Some(Vault { root, open: true }), &PROBE),
+            raw_probe(),
+            Origin::Control {
+                device_id: "desk-1".into(),
+            },
+        );
+        let err = match call.chat_routed() {
+            Ok(_) => panic!("a control call must not route to a chat"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, protocol::ErrorCode::NotFound);
     }
 }

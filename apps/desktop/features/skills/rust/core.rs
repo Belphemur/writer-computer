@@ -857,9 +857,9 @@ mod tests {
         for e in fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
             if p.is_dir() {
-                out += &all_text(&p);
+                out += all_text(&p).as_str();
             } else {
-                out += &fs::read_to_string(&p).unwrap_or_default();
+                out += fs::read_to_string(&p).unwrap_or_default().as_str();
             }
         }
         out

@@ -60,14 +60,28 @@ pub fn normalize_title(new: Option<&str>) -> Result<Option<String>, VaultOpError
 }
 
 /// Compute (without writing) the edits that give `file` the display title `new` (`None` clears
-/// it). `update_links: false` changes only the note's own frontmatter.
+/// it). `update_links: false` changes only the note's own frontmatter. `device` is the acting
+/// device identity: a chat-note referrer is rewritten only when that device owns it (or it is
+/// legacy/unowned), and a chat note the device does not own cannot be retitled at all (refused
+/// with the shared ownership-refusal message, like the chat store's writes).
 pub fn plan(
     root: &Path,
     index: &Index,
     file: &str,
     new: Option<&str>,
     update_links: bool,
+    device: Option<&str>,
 ) -> Result<Retitle, VaultOpError> {
+    let lexical = vault_ops::lexical_rel(root, file)?;
+    let lexical_shaped = crate::agent::chat_store::is_chat_shaped_path(&lexical);
+    if lexical_shaped {
+        if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
+            return Err(VaultOpError::Invalid(format!(
+                "{file} goes through the link {}, which Writer does not write through",
+                link.display()
+            )));
+        }
+    }
     let src = vault_ops::confine_markdown(root, file)?;
     if !src.abs.is_file() {
         return Err(VaultOpError::NotFound(format!(
@@ -75,8 +89,24 @@ pub fn plan(
             src.rel
         )));
     }
+    // the resolved spelling can be chat-shaped through a folder or leaf alias that is not
+    let resolved_shaped = crate::agent::chat_store::is_chat_shaped_path(&src.rel);
     let new = normalize_title(new)?;
     let text = vault_ops::read_text(&src.abs)?;
+    let is_chat = crate::agent::chat_store::is_chat_note_path(&lexical)
+        || crate::agent::chat_store::is_chat_note_path(&src.rel);
+    if is_chat && !super::chat_note_allows(&text, device) {
+        return Err(VaultOpError::Refused(
+            crate::agent::chat_store::ownership_refused_message().to_string(),
+        ));
+    }
+    if (lexical_shaped || resolved_shaped)
+        && crate::fs_entry::symlink_in_path(root, Path::new(&lexical)).is_some()
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "{file} goes through a link, which Writer does not write through"
+        )));
+    }
     let old = read_title(&text);
     let mut plan = Plan {
         root: root.to_path_buf(),
@@ -92,6 +122,7 @@ pub fn plan(
         edits: Vec::new(),
         skipped: 0,
         unreadable: Vec::new(),
+        foreign: Vec::new(),
     };
     if old == new {
         return Ok(Retitle { plan, old, new });
@@ -110,7 +141,8 @@ pub fn plan(
                 .backlinks(&src.rel)
                 .map_err(|e| VaultOpError::Io(e.to_string()))?
                 .into_iter()
-                // every note, chat notes included, like a move
+                // every note, chat notes included, like a move; chat-note referrers are gated by
+                // ownership below
                 .map(|b| b.source),
         );
     }
@@ -120,10 +152,20 @@ pub fn plan(
             continue;
         }
         let is_self = s == src.rel;
+        let is_chat = crate::agent::chat_store::is_chat_note_path(&s);
+        let chat_shaped = crate::agent::chat_store::is_chat_shaped_path(&s);
         let before = if is_self {
             text.clone()
         } else {
-            match vault_ops::read_text(&vault_ops::confine(root, &s)?.abs) {
+            let abs = if chat_shaped {
+                match vault_ops::confine_with(root, &s, &[]) {
+                    Ok(c) => c.abs,
+                    Err(_) => continue,
+                }
+            } else {
+                vault_ops::confine(root, &s)?.abs
+            };
+            match vault_ops::read_text(&abs) {
                 Ok(t) => t,
                 Err(_) => {
                     plan.unreadable.push(s);
@@ -131,6 +173,11 @@ pub fn plan(
                 }
             }
         };
+        // a chat-note referrer is rewritten only when the acting device owns it (or it is
+        // legacy/unowned); the target itself was checked above
+        if is_chat && !is_self && !super::chat_note_allows(&before, device) {
+            continue;
+        }
         let base = if is_self {
             own_after.clone()
         } else {

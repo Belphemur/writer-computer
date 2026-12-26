@@ -30,18 +30,23 @@ jobs:
   # secrets test 1.7 min. clippy and cargo test build different artifacts (check metadata against
   # test binaries), so one job with `cargo test --no-run` would save nothing: they stay two jobs.
 
-  # cargo fmt reads source only: no toolchain setup, no build, no cache.
+  # cargo fmt reads source only: no build, no cache — but it still installs the latest stable
+  # toolchain so fmt follows the same rustc as the test/lint jobs (setup-writer's `stable`).
   rust-fmt:
     name: Rust fmt
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+          rustc --version
       - name: cargo fmt
         working-directory: apps/desktop/src-tauri
-        run: |
-          rustup component add rustfmt
-          cargo fmt --check
+        run: cargo fmt --check
 
   rust-test:
     name: Rust tests

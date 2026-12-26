@@ -30,7 +30,7 @@ pub const VERIFIED_VERSION: &str = "2.1.325";
 /// start that waits on the server is "the server did not start" (the hooks kept, the shell route),
 /// and a start answered without the server's handshake leaves no handshake (the shell route).
 pub const HOOK_VERIFIED_VERSION: &str = "2.1.335";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
@@ -140,6 +140,19 @@ pub fn locate_program(
     login: &str,
     home: Option<&Path>,
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
+    locate_program_with_dirs(program, override_path, app, login, home, &[])
+}
+
+/// [`locate_program`] with extra absolute candidate directories (the host's `/data/agents/bin`,
+/// SPECs/server-mode-spec.md §5.3), searched before the known install folders.
+pub fn locate_program_with_dirs(
+    program: &Program,
+    override_path: Option<&str>,
+    app: &str,
+    login: &str,
+    home: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
     if let Some(o) = override_path.map(str::trim).filter(|o| !o.is_empty()) {
         let found = Path::new(o)
             .is_absolute()
@@ -154,7 +167,13 @@ pub fn locate_program(
     }
     let app_dirs: Vec<PathBuf> = std::env::split_paths(app).collect();
     let login_dirs: Vec<PathBuf> = std::env::split_paths(login).collect();
-    let mut dirs = plugin_env::search_dirs(login, app, home);
+    // host-provided dirs (the server image's /data/agents/bin) win over the user's environment
+    let mut dirs: Vec<PathBuf> = extra_dirs.to_vec();
+    for d in plugin_env::search_dirs(login, app, home) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
     if let Some(h) = home {
         for extra in program.extra_dirs {
             let d = h.join(extra);
@@ -162,6 +181,24 @@ pub fn locate_program(
                 dirs.push(d);
             }
         }
+    }
+    // Test builds never search the developer's real install dirs (B19/S7): only the caller's
+    // extra dirs (a host identity's bin_dir) and temp-dir paths are searched, so a test can
+    // never start the real claude/opencode found on the machine.
+    #[cfg(test)]
+    {
+        let temp = std::env::temp_dir();
+        let home_temp = home.is_some_and(|h| h.starts_with(&temp));
+        dirs.retain(|d| {
+            if d == Path::new("/usr/local/bin") || d == Path::new("/opt/homebrew/bin") {
+                return false;
+            }
+            extra_dirs.contains(d)
+                || d.starts_with(&temp)
+                || (home_temp && home.is_some_and(|h| d.starts_with(h)))
+                // a path that does not exist cannot start a program and stays listed
+                || !d.exists()
+        });
     }
     let hit = plugin_env::which_in(program.name, &dirs).ok().flatten();
     let Some(hit) = hit else {
@@ -238,8 +275,12 @@ static PROBES: Mutex<Option<HashMap<ProbeKey, Probed>>> = Mutex::new(None);
 const PROBE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// `claude --version`, cached per (path, size, mtime). Blocks up to 5 s: blocking thread only.
-pub fn probe_version(spawner: &Spawner, program: &Path) -> Option<String> {
-    probe_version_within(spawner, program, PROBE_TIMEOUT, PROBE_RETRY_AFTER)
+pub fn probe_version(
+    spawner: &Spawner,
+    program: &Path,
+    injected: &[(String, String)],
+) -> Option<String> {
+    probe_version_within(spawner, program, PROBE_TIMEOUT, PROBE_RETRY_AFTER, injected)
 }
 
 /// [`probe_version`] with its limits. An answer is cached for good; a probe that did not finish
@@ -251,6 +292,7 @@ fn probe_version_within(
     program: &Path,
     timeout: Duration,
     retry_after: Duration,
+    injected: &[(String, String)],
 ) -> Option<String> {
     let key = std::fs::metadata(program)
         .ok()
@@ -262,7 +304,7 @@ fn probe_version_within(
             _ => {}
         }
     }
-    let probed = match probe_capture(spawner, program, &["--version"], timeout) {
+    let probed = match probe_capture(spawner, program, &["--version"], timeout, injected) {
         Some((ok, out)) => Probed::Answered(ok.then(|| parse_version(&out)).flatten()),
         None => Probed::Unfinished(Instant::now()),
     };
@@ -292,6 +334,7 @@ fn probe_version_within(
 /// scope stops. Returns whether it exited 0 and its stdout, whatever the exit status, or `None`
 /// when it could not start, timed out or was stopped. The one place Writer runs a fixed,
 /// short-lived `claude` command outside a chat session (version, sign-in, chat title).
+#[allow(clippy::too_many_arguments)]
 pub fn run_capture(
     spawner: &Spawner,
     program: &Path,
@@ -300,8 +343,11 @@ pub fn run_capture(
     stdin_text: Option<&str>,
     timeout: Duration,
     max_out: u64,
+    injected: &[(String, String)],
 ) -> Option<(bool, String)> {
-    let (cmd, opts) = capture_command(program, args, cwd, stdin_text, timeout, max_out);
+    let (cmd, opts) = capture_command(
+        spawner, program, args, cwd, stdin_text, timeout, max_out, injected,
+    );
     let out = process_run::run(spawner, cmd, &opts).ok()?;
     Some((out.ok(), out.stdout))
 }
@@ -310,6 +356,7 @@ pub fn run_capture(
 /// model list: it answers, then waits): what it printed is returned even when the timeout ended
 /// it, the first and the last bytes when more than `max_out` (the answer is first). `None` only
 /// when it could not start or was stopped.
+#[allow(clippy::too_many_arguments)]
 pub fn run_capture_partial(
     spawner: &Spawner,
     program: &Path,
@@ -318,8 +365,11 @@ pub fn run_capture_partial(
     stdin_text: Option<&str>,
     timeout: Duration,
     max_out: u64,
+    injected: &[(String, String)],
 ) -> Option<String> {
-    let (cmd, opts) = capture_command(program, args, cwd, stdin_text, timeout, max_out);
+    let (cmd, opts) = capture_command(
+        spawner, program, args, cwd, stdin_text, timeout, max_out, injected,
+    );
     // a wrapper that answers, leaves a background process holding the pipe and exits must still
     // give its answer: the group is ended with the program
     let opts = opts.kill_group_on_exit();
@@ -329,18 +379,25 @@ pub fn run_capture_partial(
 
 /// The one command line of a fixed, short-lived `claude` run: the filtered environment, no
 /// stderr, the stdin text when there is one.
+#[allow(clippy::too_many_arguments)]
 fn capture_command(
+    spawner: &Spawner,
     program: &Path,
     args: &[String],
     cwd: &Path,
     stdin_text: Option<&str>,
     timeout: Duration,
     max_out: u64,
+    injected: &[(String, String)],
 ) -> (Command, RunOptions) {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
-        .envs(super::env::current(None))
+        .envs(super::env::current_with(
+            spawner.identity().as_deref(),
+            injected,
+            None,
+        ))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -358,6 +415,7 @@ fn probe_capture(
     program: &Path,
     args: &[&str],
     timeout: Duration,
+    injected: &[(String, String)],
 ) -> Option<(bool, String)> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     run_capture(
@@ -368,29 +426,50 @@ fn probe_capture(
         None,
         timeout,
         16 * 1024,
+        injected,
     )
 }
 
 const AUTH_TTL: Duration = Duration::from_secs(10);
-type AuthKey = PathBuf;
+/// (program, fingerprint of the injected env): a changed credential asks the CLI again at once.
+type AuthKey = (PathBuf, u64);
 static AUTH_PROBES: Mutex<Option<HashMap<AuthKey, (Instant, AuthStatus)>>> = Mutex::new(None);
+
+fn env_fingerprint(injected: &[(String, String)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    injected.hash(&mut h);
+    h.finish()
+}
 
 /// `claude auth status --json`, cached for a few seconds per program so "Re-detect" after
 /// signing in is fresh but a burst of calls is one process. Blocking (up to 5 s).
-pub fn probe_auth(spawner: &Spawner, program: &Path) -> AuthStatus {
-    probe_auth_with(spawner, program, PROBE_TIMEOUT)
+pub fn probe_auth(spawner: &Spawner, program: &Path, injected: &[(String, String)]) -> AuthStatus {
+    probe_auth_with(spawner, program, PROBE_TIMEOUT, injected)
 }
 
-fn probe_auth_with(spawner: &Spawner, program: &Path, timeout: Duration) -> AuthStatus {
-    if let Some((at, st)) = AUTH_PROBES.lock().as_ref().and_then(|m| m.get(program)) {
+fn probe_auth_with(
+    spawner: &Spawner,
+    program: &Path,
+    timeout: Duration,
+    injected: &[(String, String)],
+) -> AuthStatus {
+    let key = (program.to_path_buf(), env_fingerprint(injected));
+    if let Some((at, st)) = AUTH_PROBES.lock().as_ref().and_then(|m| m.get(&key)) {
         if at.elapsed() < AUTH_TTL {
             return st.clone();
         }
     }
     // exit status is 1 when signed out, so only the printed JSON counts
-    let status = probe_capture(spawner, program, &["auth", "status", "--json"], timeout)
-        .map(|(_, out)| parse_auth_status(&out))
-        .unwrap_or_default();
+    let status = probe_capture(
+        spawner,
+        program,
+        &["auth", "status", "--json"],
+        timeout,
+        injected,
+    )
+    .map(|(_, out)| parse_auth_status(&out))
+    .unwrap_or_default();
     // never the account label, never the output
     log::info!(
         target: "agent",
@@ -401,7 +480,7 @@ fn probe_auth_with(spawner: &Spawner, program: &Path, timeout: Duration) -> Auth
     AUTH_PROBES
         .lock()
         .get_or_insert_with(HashMap::new)
-        .insert(program.to_path_buf(), (Instant::now(), status.clone()));
+        .insert(key, (Instant::now(), status.clone()));
     status
 }
 
@@ -426,20 +505,57 @@ fn locate_here(
     )
 }
 
-/// The `claude` program alone, without the version and sign-in probes (a one-shot helper call
-/// that must not wait for them). Blocking (login shell).
-pub fn find(override_path: Option<&str>) -> Option<PathBuf> {
-    find_program(&CLAUDE, override_path)
+/// [`locate_here`] with the host home and extra candidate directories (`/data/agents/bin`). The
+/// host has no login shell to ask and never searches the desktop account's home; the process PATH
+/// is filtered of any directory under the desktop home.
+fn locate_host(
+    program: &Program,
+    override_path: Option<&str>,
+    home: &Path,
+    extra_dirs: &[PathBuf],
+) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
+    let desktop_home = plugin_env::home_dir();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&crate::plugin_env::app_path())
+        .filter(|d| desktop_home.as_deref().is_none_or(|h| !d.starts_with(h)))
+        .collect();
+    let app = std::env::join_paths(dirs)
+        .ok()
+        .and_then(|p| p.into_string().ok())
+        .unwrap_or_default();
+    locate_program_with_dirs(program, override_path, &app, "", Some(home), extra_dirs)
 }
 
-/// [`find`] for any backend's program.
-pub fn find_program(program: &Program, override_path: Option<&str>) -> Option<PathBuf> {
-    locate_here(program, override_path).0.map(|(path, _)| path)
+/// Program discovery for a spawn: when the spawner carries a host identity, the host's home and
+/// extra dirs (`/data/agents/bin`); on the desktop, the user's home and search dirs.
+pub fn locate_with(
+    spawner: &Spawner,
+    program: &Program,
+    override_path: Option<&str>,
+) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
+    match spawner.identity() {
+        Some(identity) => locate_host(program, override_path, &identity.home, &identity.extra_path),
+        None => locate_here(program, override_path),
+    }
+}
+
+/// [`locate_with`]'s path alone, without any probe. Blocking (login shell on the desktop).
+pub fn find_with(
+    spawner: &Spawner,
+    program: &Program,
+    override_path: Option<&str>,
+) -> Option<PathBuf> {
+    locate_with(spawner, program, override_path)
+        .0
+        .map(|(path, _)| path)
 }
 
 /// The `agent_detect_binary` result. Blocking (login shell, version probe).
-pub fn detect(spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo {
-    detect_program(spawner, &CLAUDE, override_path, true)
+pub fn detect(
+    spawner: &Spawner,
+    override_path: Option<&str>,
+    injected: &[(String, String)],
+) -> AgentBinaryInfo {
+    detect_program(spawner, &CLAUDE, override_path, true, injected)
 }
 
 /// [`detect`] for any backend's program. `probe_sign_in` runs `claude auth status`, which only
@@ -449,18 +565,30 @@ pub fn detect_program(
     program: &Program,
     override_path: Option<&str>,
     probe_sign_in: bool,
+    injected: &[(String, String)],
 ) -> AgentBinaryInfo {
-    let (found, searched) = locate_here(program, override_path);
+    let (found, searched) = locate_with(spawner, program, override_path);
+    detect_located(spawner, program, found, searched, probe_sign_in, injected)
+}
+
+fn detect_located(
+    spawner: &Spawner,
+    _program: &Program,
+    found: Option<(PathBuf, BinarySource)>,
+    searched: Vec<String>,
+    probe_sign_in: bool,
+    injected: &[(String, String)],
+) -> AgentBinaryInfo {
     match found {
         Some((path, source)) => {
             let auth = if probe_sign_in {
-                probe_auth(spawner, &path)
+                probe_auth(spawner, &path, injected)
             } else {
                 AuthStatus::default()
             };
             AgentBinaryInfo {
                 found: true,
-                version: probe_version(spawner, &path),
+                version: probe_version(spawner, &path, injected),
                 authenticated: auth.authenticated,
                 account: auth.account,
                 path: Some(path.to_string_lossy().into_owned()),
@@ -631,8 +759,13 @@ mod tests {
             "#!/bin/sh\n[ \"$1 $2 $3\" = \"auth status --json\" ] && echo '{\"loggedIn\":false}' && exit 1\nexit 2\n",
         );
         assert_eq!(
-            probe_auth_with(&Spawner::detached(), &signed_out, Duration::from_secs(5))
-                .authenticated,
+            probe_auth_with(
+                &Spawner::detached(),
+                &signed_out,
+                Duration::from_secs(5),
+                &[],
+            )
+            .authenticated,
             Some(false)
         );
         let signed_in = d.path().join("in/claude");
@@ -640,7 +773,12 @@ mod tests {
             &signed_in,
             "#!/bin/sh\necho '{\"loggedIn\":true,\"authMethod\":\"apiKey\"}'\n",
         );
-        let st = probe_auth_with(&Spawner::detached(), &signed_in, Duration::from_secs(5));
+        let st = probe_auth_with(
+            &Spawner::detached(),
+            &signed_in,
+            Duration::from_secs(5),
+            &[],
+        );
         assert_eq!(
             (st.authenticated, st.account.as_deref()),
             (Some(true), Some("apiKey"))
@@ -648,7 +786,7 @@ mod tests {
         let garbage = d.path().join("garbage/claude");
         exe(&garbage, "#!/bin/sh\necho 'what'\n");
         assert_eq!(
-            probe_auth_with(&Spawner::detached(), &garbage, Duration::from_secs(5)),
+            probe_auth_with(&Spawner::detached(), &garbage, Duration::from_secs(5), &[],),
             AuthStatus::default()
         );
         // a hang is killed at the timeout and is unknown
@@ -656,7 +794,7 @@ mod tests {
         exe(&hang, "#!/bin/sh\nsleep 30\n");
         let t = Instant::now();
         assert_eq!(
-            probe_auth_with(&Spawner::detached(), &hang, Duration::from_millis(300)),
+            probe_auth_with(&Spawner::detached(), &hang, Duration::from_millis(300), &[],),
             AuthStatus::default()
         );
         assert!(t.elapsed() < Duration::from_secs(5));
@@ -665,7 +803,8 @@ mod tests {
             probe_auth_with(
                 &Spawner::detached(),
                 &d.path().join("missing"),
-                Duration::from_secs(1)
+                Duration::from_secs(1),
+                &[],
             ),
             AuthStatus::default()
         );
@@ -696,12 +835,12 @@ mod tests {
             "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo '2.1.325 (Claude Code)'\n",
         );
         assert_eq!(
-            probe_version(&Spawner::detached(), &fake).as_deref(),
+            probe_version(&Spawner::detached(), &fake, &[]).as_deref(),
             Some("2.1.325")
         );
         let broken = d.path().join("broken");
         exe(&broken, "#!/bin/sh\nexit 1\n");
-        assert_eq!(probe_version(&Spawner::detached(), &broken), None);
+        assert_eq!(probe_version(&Spawner::detached(), &broken, &[]), None);
     }
 
     /// A probe that did not finish in time is not remembered as "no version" for the run: it
@@ -724,22 +863,22 @@ mod tests {
         let sp = Spawner::detached();
         let (short, long) = (Duration::from_secs(1), Duration::from_secs(30));
         assert_eq!(
-            probe_version_within(&sp, &fake, short, Duration::from_secs(600)),
+            probe_version_within(&sp, &fake, short, Duration::from_secs(600), &[]),
             None
         );
         std::fs::remove_file(&slow).unwrap();
         // inside the window: not asked again, even though it would answer now
         assert_eq!(
-            probe_version_within(&sp, &fake, long, Duration::from_secs(600)),
+            probe_version_within(&sp, &fake, long, Duration::from_secs(600), &[]),
             None
         );
         // past it: asked again, and the answer is kept
         assert_eq!(
-            probe_version_within(&sp, &fake, long, Duration::ZERO).as_deref(),
+            probe_version_within(&sp, &fake, long, Duration::ZERO, &[]).as_deref(),
             Some("2.1.335")
         );
         assert_eq!(
-            probe_version_within(&sp, &fake, long, Duration::from_secs(600)).as_deref(),
+            probe_version_within(&sp, &fake, long, Duration::from_secs(600), &[]).as_deref(),
             Some("2.1.335")
         );
     }
@@ -771,5 +910,25 @@ mod tests {
         assert!(!shared
             .iter()
             .any(|d| d.to_string_lossy().contains(".other-agent")));
+    }
+    #[test]
+    fn test_discovery_never_searches_the_developers_real_install_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let id =
+            crate::spawn_identity::SpawnIdentity::for_host_data_dir(&home.path().join("writer"));
+        crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
+        let spawner = Spawner::for_host(std::sync::Arc::new(id));
+        let (found, searched) = locate_with(&spawner, &CLAUDE, None);
+        let searched_all: Vec<String> = searched.clone();
+        assert!(
+            found.is_none(),
+            "no claude in the temp host identity: {found:?}"
+        );
+        for d in searched_all {
+            assert!(
+                !d.starts_with("/usr/local/bin") && !d.starts_with("/opt/homebrew/bin"),
+                "a test build searched a real developer install dir: {d}"
+            );
+        }
     }
 }

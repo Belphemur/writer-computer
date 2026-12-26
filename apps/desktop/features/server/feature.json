@@ -1,0 +1,75 @@
+{
+  "id": "server",
+  "name": "Server",
+  "version": "1.0.0",
+  "description": "Run Writer on your own machine as a server: the host list, the Docker setup wizard, agent install and login forwarding, and the control connection to paired hosts.",
+  "enabledByDefault": true,
+  "activation": ["onStartup"],
+  "memory": {
+    "level": "low",
+    "note": "Settings > Server shows the host list in servers.json; the feature keeps one persistent control connection per configured host while the app runs (opened lazily on the first follow, action, handoff or gateway call), plus on-demand setup connections."
+  },
+  "rust": {
+    "commands": [
+      "server_hosts_list",
+      "server_host_add",
+      "server_host_update",
+      "server_host_remove",
+      "server_test_connection",
+      "server_info",
+      "server_pair",
+      "server_logs_tail",
+      "server_container_logs",
+      "server_devices_list",
+      "server_devices_revoke",
+      "server_agents_install",
+      "server_credentials_status",
+      "server_credentials_put",
+      "server_forward_login",
+      "server_login_stop",
+      "server_login_input",
+      "server_login_start",
+      "server_docker_info",
+      "server_start_and_pair",
+      "server_stop_host",
+      "server_remove_host",
+      "server_follow_subscribe",
+      "server_follow_unsubscribe",
+      "server_chat_read",
+      "server_chat_action",
+      "server_ownership_take",
+      "server_ownership_take_cancel",
+      "server_ownership_give",
+      "server_move_chat_to_host",
+      "server_connection_status",
+      "server_can_move_chat",
+      "server_gateway_config_get",
+      "server_gateway_config_set",
+      "server_gateway_login",
+      "server_gateway_pairing_code",
+      "server_gateway_status",
+      "server_gateway_verification_accept",
+      "server_gateway_verification_reject"
+    ],
+    "events": [
+      "server:login-output",
+      "server:login-finished",
+      "server:follow-event",
+      "server:follow-resync",
+      "server:connection-status",
+      "server:chat-moved",
+      "server:hosts-changed"
+    ],
+    "hooks": ["start"]
+  },
+  "contributes": {
+    "agentRemoteChats": ["server.remote-chats"],
+    "secrets": [
+      {
+        "key": "features.server.host-tokens",
+        "label": "Server host tokens",
+        "description": "Per-host device tokens and pinned certificate fingerprints for the paired servers."
+      }
+    ]
+  }
+}
