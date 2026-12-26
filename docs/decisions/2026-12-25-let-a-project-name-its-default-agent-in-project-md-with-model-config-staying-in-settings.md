@@ -6,7 +6,7 @@ decision-makers: Writer maintainers
 
 # Let a project name its default agent in `project.md`, model config staying in settings
 
-> **Status: planned (phase 9) — not built.** No code parses `writer-project-agent` or resolves a project default agent yet; the Implementation Plan and unchecked Verification checklist below are the future work, not an as-built record. Earlier notes called this phase 4; the spec and campaign now number it phase 9.
+> **Status: accepted — as built (phase 9, 2026-12-27).** `writer-project-agent` is parsed, validated and written in `agent/project.rs`; the desktop project detail has the Default agent dropdown and resolves new chats through `resolveNewChatBackend`; the gateway `/new` resolves explicit argument → project key → `gateway.default-agent` → Claude and names the resolved agent. The model configuration stays in the settings. Earlier notes called this phase 4; the spec and campaign now number it phase 9.
 
 Specs: [`SPECs/native-agent-spec.md`](../../SPECs/native-agent-spec.md) ("Projects"), [`SPECs/server-mode-spec.md`](../../SPECs/server-mode-spec.md) §6.5, §9.2 (phase 9). Related ADRs: [projects are vault folders with project.md and AGENTS.md](2026-11-17-projects-are-vault-folders-with-project-md-and-agents-md-compatible-with-copilots-format.md), [run Writer headless as a self-hosted server with a Matrix gateway and a desktop control channel](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md).
 
@@ -72,10 +72,10 @@ Chosen option 1: the project note names its default agent; everything about the 
 
 ### Verification
 
-- [ ] A `project.md` with `writer-project-agent: opencode` round-trips through read/update byte-identically elsewhere (unknown keys kept); an unknown id is ignored with a warning; removing the key falls back to the global default.
-- [ ] Desktop: a new chat started from such a project is created on that backend and the model set in settings; changing the global default backend does not change it; an unknown backend falls back to the global default.
-- [ ] Gateway: `/new` in that project's room and `/new <project>` use the project's agent; with no project it still uses `gateway.default-agent`; `/agent` overrides per chat without touching `project.md`.
-- [ ] `node scripts/check-adr.cjs --dir docs/decisions` passes.
+- [x] A `project.md` with `writer-project-agent: opencode` round-trips through read/update byte-identically elsewhere (unknown keys kept); an unknown id is ignored with a warning; removing the key falls back to the global default. (`agent/project.rs` tests: `project_agent_round_trips_keeps_unknown_keys_and_removes_on_empty`, `an_unknown_project_agent_is_ignored_with_a_warning`.)
+- [x] Desktop: a new chat started from such a project is created on that backend and the model set in settings; changing the global default backend does not change it; an unknown backend falls back to the global default. (`features/agent/tests/project-default-agent.test.tsx`; the model config is never read or written by the project key.)
+- [x] Gateway: `/new` in that project's room and `/new <project>` use the project's agent; with no project it still uses `gateway.default-agent`; `/agent` overrides per chat without touching `project.md`. (`features/gateway/rust/core/tests.rs`: `new_uses_the_projects_default_agent_and_names_it`, `explicit_agent_argument_overrides_the_project_key`, `new_uses_the_default_projects_agent_and_gateway_default_agent_without_a_project`, `an_unknown_project_agent_falls_back_to_the_default_agent_with_a_reply_note`, `agent_command_changes_the_default_without_writing_project_md`.)
+- [x] `node scripts/check-adr.cjs --dir docs/decisions` passes.
 
 ## Pros and Cons of the Options
 
