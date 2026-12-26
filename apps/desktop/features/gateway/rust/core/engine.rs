@@ -752,9 +752,12 @@ impl Engine {
     }
 
     /// The chat's agent slot was closed elsewhere (desktop take-over through the neutral
-    /// `close_host_chat` seam): drop the cached open entry so the next message opens it again.
+    /// `close_host_chat` seam): drop the cached open entry and every per-chat gateway state
+    /// (pending cards, requested secrets, queued turns/text/error and pending error posts) so
+    /// nothing from the chat the host no longer owns can resolve or be delivered.
     pub fn forget_chat(&mut self, chat_id: &str) {
         self.opened.remove(chat_id);
+        self.reset_chat_state(chat_id);
     }
 
     #[cfg(test)]
@@ -1803,15 +1806,13 @@ impl Engine {
             })
             .collect();
         for chat_id in removed {
-            self.clear_chat_cards(&chat_id);
+            self.reset_chat_state(&chat_id);
             self.outbox.push_back(EngineAction::CancelAgent {
                 chat_id: chat_id.clone(),
                 error_room: None,
             });
             self.opened.remove(&chat_id);
-            self.pending_turns.remove(&chat_id);
             self.pending_notices.remove(&chat_id);
-            self.error_pending.remove(&chat_id);
             self.state.detach_chat_room(&chat_id);
         }
         if !self.state.chats.is_empty() {
@@ -2501,11 +2502,16 @@ impl Engine {
         // Reactions are Matrix plaintext (never encrypted) and carry no device proof. The owner
         // ruling (issue #121 G1) keeps them as the approval gesture: inside a bound chat room a
         // reaction from an allowlisted user id is honoured, for a pending card targeted at that
-        // event id in that room, and only ✅/❌; nothing in the body is parsed as data.
+        // event id in that room, and only ✅/❌; nothing in the body is parsed as data. A chat no
+        // longer owned by this host (handoff) never resolves a stale card.
         let Some(chat_id) = self.state.chat_of_room(&r.room_id).map(str::to_string) else {
             self.counters.ignored += 1;
             return;
         };
+        if !self.chat_owned_by_host(&chat_id) {
+            self.counters.ignored += 1;
+            return;
+        }
         if !self.config.allowed(&r.sender) {
             self.counters.unverified += 1;
             self.counters.ignored += 1;
@@ -2563,6 +2569,17 @@ impl Engine {
     }
 
     // ---- chat room ---------------------------------------------------------------------
+
+    /// Is `chat_id`'s note still present and owned by this host? Reads only the note head.
+    fn chat_owned_by_host(&self, chat_id: &str) -> bool {
+        let Ok((_, text)) = chat_store::load(&self.root, chat_id) else {
+            return false;
+        };
+        let Ok(Some(meta)) = chat_store::meta_from_text(&text) else {
+            return false;
+        };
+        meta.owner.as_deref() == Some(self.device_id.as_str())
+    }
 
     /// Check the chat note exists and is owned by this host. `None` when a reply was already sent
     /// (deleted or owned elsewhere); `Some(meta)` when it is ours to drive.
@@ -2670,7 +2687,7 @@ impl Engine {
                 let Some(_) = self.chat_note_gate(chat_id, &m.room_id, now) else {
                     return;
                 };
-                self.clear_chat_cards(chat_id);
+                self.reset_chat_state(chat_id);
                 self.outbox.push_back(EngineAction::CancelAgent {
                     chat_id: chat_id.to_string(),
                     error_room: Some(m.room_id.clone()),
@@ -2681,12 +2698,12 @@ impl Engine {
                     return;
                 };
                 // validate the shared safe-model predicate before opening the agent or touching
-                // the note/state; an invalid name answers at once with nothing queued
+                // the note/state; an invalid or empty name answers at once with nothing queued
                 if let Some(id) = &id {
                     let trimmed = id.trim();
-                    if !trimmed.is_empty()
-                        && !trimmed.eq_ignore_ascii_case("default")
-                        && !crate::agent::session::valid_model_name(trimmed)
+                    if trimmed.is_empty()
+                        || (!trimmed.eq_ignore_ascii_case("default")
+                            && !crate::agent::session::valid_model_name(trimmed))
                     {
                         self.deliver(&m.room_id, "Could not set the model.");
                         return;
@@ -2846,7 +2863,10 @@ impl Engine {
         self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Answered");
     }
 
-    fn clear_chat_cards(&mut self, chat_id: &str) {
+    /// Drop a chat's transient gateway state: deny pending approvals, skip pending questions,
+    /// forget requested secrets, queued turns, turn text/error and any pending error post (G4).
+    /// One cleanup path for `/stop`, archive/delete notices and handoff (`forget_chat`).
+    fn reset_chat_state(&mut self, chat_id: &str) {
         let approvals: Vec<String> = self
             .pending_approvals
             .iter()
@@ -2877,7 +2897,10 @@ impl Engine {
             }
         }
         self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
+        self.pending_turns.remove(chat_id);
+        self.turn_text.remove(chat_id);
         self.turn_error.remove(chat_id);
+        self.error_pending.remove(chat_id);
     }
 
     /// Queue the one notice and, once delivered and left, advance the room binding. A failed
@@ -2946,14 +2969,11 @@ impl Engine {
                 kind,
             },
         });
-        self.clear_chat_cards(chat_id);
+        self.reset_chat_state(chat_id);
         self.outbox.push_back(EngineAction::CloseChat {
             chat_id: chat_id.to_string(),
         });
         self.opened.remove(chat_id);
-        self.pending_turns.remove(chat_id);
-        self.turn_text.remove(chat_id);
-        self.turn_error.remove(chat_id);
     }
 
     fn archive_chat(&mut self, chat_id: &str, room_id: &str) {

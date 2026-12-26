@@ -2180,6 +2180,23 @@ fn model_command_in_chat_sets_and_resets_and_lists() {
 }
 
 #[test]
+fn model_empty_in_chat_is_refused_without_mutating_the_note() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let before = chat_store::load(&h.root, &chat_id).unwrap().1;
+    for (now, body) in [(T + 1, "/model \"\""), (T + 2, "/model \" \"")] {
+        h.push(Harness::bound_message(&room, ALICE, body), now);
+        assert_eq!(
+            sent_in(&h, &room).last().unwrap(),
+            "Could not set the model.",
+            "{body}"
+        );
+    }
+    assert!(h.agent.models().is_empty(), "no SetModel action is queued");
+    assert_eq!(chat_store::load(&h.root, &chat_id).unwrap().1, before);
+}
+
+#[test]
 fn status_uses_the_spec_vocabulary_unconfigured_off_pairing_connecting_connected() {
     // unconfigured
     let mut h = Harness::new(GatewayConfig::default());
@@ -3055,6 +3072,46 @@ fn a_replayed_event_id_is_ignored() {
 }
 
 #[test]
+fn stop_and_archive_clear_a_pending_error_notification() {
+    let mut h = pair_and_ready();
+    // /stop drops a pending error post queued before the stop
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(
+        &chat_id,
+        AgentNotification::Error {
+            message: "stale error".into(),
+        },
+        T + 1,
+    );
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 2);
+    h.tick(T + 1_000);
+    assert!(
+        !sent_in(&h, &room).iter().any(|b| b.contains("stale error")),
+        "{:?}",
+        sent_in(&h, &room)
+    );
+    // /archive drops it too (only the Archived. notice is posted)
+    let (chat2, room2) = new_chat(&mut h, T + 2_000, "");
+    h.notify(
+        &chat2,
+        AgentNotification::Error {
+            message: "archived error".into(),
+        },
+        T + 2_001,
+    );
+    h.push(Harness::bound_message(&room2, ALICE, "/archive"), T + 2_002);
+    h.tick(T + 5_000);
+    assert!(
+        !sent_in(&h, &room2)
+            .iter()
+            .any(|b| b.contains("archived error")),
+        "{:?}",
+        sent_in(&h, &room2)
+    );
+    assert_eq!(sent_in(&h, &room2).last().unwrap(), "Archived.");
+}
+
+#[test]
 fn an_error_without_a_turn_finished_is_posted() {
     let mut h = pair_and_ready();
     let (_chat, room) = new_chat(&mut h, T, "");
@@ -3570,6 +3627,86 @@ fn a_reaction_from_another_allowlisted_user_does_not_approve_a_chat_card() {
         h.agent.permissions(),
         vec![(chat_id, "req-bound".into(), PermissionDecision::Allow)]
     );
+}
+
+#[test]
+fn handoff_clears_per_chat_cards_secrets_and_pending_turns() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(
+        &chat_id,
+        rf_perm(
+            "req-hand",
+            "Edit",
+            serde_json::json!({"file_path": "a.md"}),
+            false,
+        ),
+        T + 1,
+    );
+    let card = h.transport.last_event_id().unwrap();
+    h.notify(
+        &chat_id,
+        AgentNotification::SecretRequest {
+            request_id: "s-hand".into(),
+            names: vec!["github-token".into()],
+        },
+        T + 2,
+    );
+    h.notify(&chat_id, rf_text("old turn"), T + 3);
+    h.notify(&chat_id, rf_finished(false), T + 4);
+    assert_eq!(h.engine.pending_secret_names(), vec!["github-token"]);
+    // the desktop takes ownership (ownership.take -> close_host_chat -> forget_chat)
+    let text = chat_store::load(&h.root, &chat_id).unwrap().1;
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected,
+        "desktop-device",
+        chat_store::HandoffComment {
+            from: "host-device-1".into(),
+            from_name: Some("host".into()),
+            to: "desktop-device".into(),
+            epoch: 1,
+            at: 0,
+            source: chat_store::HandoffSource::Agent,
+            reason: None,
+            summary: "taken".into(),
+        },
+        (T + 5) as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    // a stale card's reaction cannot resolve while the chat is owned elsewhere
+    h.push(Harness::reaction(&room, &card, "✅"), T + 5);
+    assert!(
+        h.agent.permissions().is_empty(),
+        "reaction on a non-host-owned chat must not queue a permission: {:?}",
+        h.agent.permissions()
+    );
+    assert!(!h
+        .transport
+        .edits()
+        .iter()
+        .any(|(_, _, b)| b.ends_with("Allowed")));
+    h.engine.forget_chat(&chat_id);
+    h.pump(T + 6);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat_id.clone(), "req-hand".into(), PermissionDecision::Deny)],
+        "the handoff denies the old pending card once, never resolves it as allowed"
+    );
+    assert!(h.engine.pending_secret_names().is_empty());
+    assert!(!h.engine.request_answer_secret("github-token"));
+    // the queued finished turn is gone too, so ticking never posts it to the old room
+    h.tick(T + 1_000);
+    assert!(
+        !sent_in(&h, &room).iter().any(|b| b.contains("old turn")),
+        "{:?}",
+        sent_in(&h, &room)
+    );
+    assert_eq!(h.agent.permissions().len(), 1);
 }
 
 #[test]
