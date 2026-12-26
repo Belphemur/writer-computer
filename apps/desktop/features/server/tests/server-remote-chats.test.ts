@@ -136,6 +136,48 @@ describe("server agentRemoteChats contribution", () => {
     expect(await serverRemoteChats.moveTarget!()).toBeNull();
   });
 
+  it("moveTarget skips a dead first host and picks the live one", async () => {
+    const dead = { ...HOST, id: "h-dead", name: "Dead Host", deviceId: "dead-device" };
+    const live = {
+      ...HOST,
+      id: "h-live",
+      name: "Live Host",
+      hostId: "host-2",
+      deviceId: "live-device",
+    };
+    ipc.hostsList.mockResolvedValue([dead, live]);
+    ipc.hostInfo.mockImplementation(async (id: string) =>
+      id === dead.id
+        ? {
+            version: "0.16.0",
+            hostId: "host-1",
+            hostName: "Dead Host",
+            deviceId: "dead-device",
+            vault: "vault",
+            features: ["code-files"],
+          }
+        : {
+            version: "0.16.0",
+            hostId: "host-2",
+            hostName: "Live Host",
+            deviceId: "live-device",
+            vault: "vault",
+            features: ["gateway"],
+          },
+    );
+    ipc.testConnection.mockImplementation(async (id: string) => ({
+      status: id === live.id ? "connected" : "offline",
+      version: "0.16.0",
+      hostName: id === live.id ? "Live Host" : "Dead Host",
+      vault: "vault",
+      error: null,
+    }));
+    const target = await serverRemoteChats.moveTarget!();
+    expect(target?.ownerDeviceId).toBe("live-device");
+    expect(target?.hostName).toBe("Live Host");
+    expect(target?.state).toBe("remote-online");
+  });
+
   it("follow delivers snapshot, pushed events, resync and unsubscribes on dispose", async () => {
     const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
     expect(target?.state).toBe("remote-online");

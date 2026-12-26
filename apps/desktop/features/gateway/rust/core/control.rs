@@ -153,10 +153,21 @@ pub fn config_set_typed(
             ConfigValue::String(backend),
         ));
     } else if let Some(backend) = &set.default_model_backend {
-        writes.push((
-            keys::DEFAULT_MODEL_BACKEND.into(),
-            ConfigValue::String(backend.trim().to_string()),
-        ));
+        // the model/backend pair is one unit (G15): a lone backend rebinds the stored model; with
+        // no model stored the backend is ignored rather than left half-updated
+        let existing = io.get(keys::DEFAULT_MODEL).and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        if let Some(model) = existing {
+            writes.push((keys::DEFAULT_MODEL.into(), ConfigValue::String(model)));
+            writes.push((
+                keys::DEFAULT_MODEL_BACKEND.into(),
+                ConfigValue::String(backend.trim().to_string()),
+            ));
+        }
     }
     if let Some(on) = set.command_approvals {
         writes.push((keys::COMMAND_APPROVALS.into(), ConfigValue::Bool(on)));
@@ -530,6 +541,50 @@ mod tests {
             io.get(keys::DEFAULT_MODEL_BACKEND),
             Some(ConfigValue::String(String::new()))
         );
+    }
+
+    #[test]
+    fn a_lone_default_model_backend_never_leaves_a_half_updated_pair() {
+        let io = MemSettings::default();
+        config_set(
+            &io,
+            &json!({"defaultModel": "m1", "defaultModelBackend": "claude"}),
+        )
+        .unwrap();
+        // with a stored model the backend alone rebinds the pair together
+        let v = config_set_typed(
+            &io,
+            ConfigSet {
+                default_model: None,
+                default_model_backend: Some("opencode".into()),
+                ..Default::default()
+            },
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(v["defaultModel"], "m1");
+        assert_eq!(v["defaultModelBackend"], "opencode");
+        let view = ConfigView::read(&io);
+        assert_eq!(view.default_model, "m1");
+        assert_eq!(view.default_model_backend, "opencode");
+        let stored = GatewayConfig::from_lookup(|k| io.get(k));
+        assert_eq!(stored.default_model, view.default_model);
+        assert_eq!(stored.default_model_backend, view.default_model_backend);
+        // with no stored model the lone backend is ignored, never half-written
+        let empty = MemSettings::default();
+        let v = config_set_typed(
+            &empty,
+            ConfigSet {
+                default_model: None,
+                default_model_backend: Some("opencode".into()),
+                ..Default::default()
+            },
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(v["defaultModel"], "");
+        assert_eq!(v["defaultModelBackend"], "");
+        assert!(empty.get(keys::DEFAULT_MODEL_BACKEND).is_none());
     }
 
     #[test]

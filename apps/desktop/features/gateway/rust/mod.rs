@@ -772,19 +772,17 @@ fn handle_control_with(
         })(),
         "gateway.pairing.code" => (|| -> Result<Value, IpcError> {
             let engine = control_engine(live.as_ref())?;
-            let (room, transport) = {
-                let mut eng = engine.lock();
-                (eng.begin_pairing_code(), eng.transport())
-            };
-            if let Some(room) = room {
-                let _ = transport.leave_room(&room);
-            }
+            let now = live.as_ref().map(|rt| (rt.clock)()).unwrap_or_else(now_ms);
             let issued = {
                 let mut eng = engine.lock();
-                eng.finish_pairing_code(now_ms())
+                // replacing a live pairing room queues its leave through the persisted retry
+                // path (`request_pairing_leave`), never a dropped inline leave
+                let _ = eng.begin_pairing_code();
+                eng.finish_pairing_code(now)
             }
             .map_err(internal)?;
             if let Some(rt) = live.as_ref() {
+                rt.pump_if_idle(&engine, now);
                 rt.ensure_worker();
             }
             Ok(core::control::pairing_reply(&issued))

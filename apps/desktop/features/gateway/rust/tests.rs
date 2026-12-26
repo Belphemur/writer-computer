@@ -3275,3 +3275,137 @@ fn a_single_line_agent_tool_setting_on_a_host_parses_as_a_list_entry() {
         vec!["Bash(writer search *)".to_string()]
     );
 }
+
+#[test]
+fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{FakeAgent, FakeTransport};
+    use super::core::transport::LoginRequest;
+    use super::{GatewayRuntime, RuntimeInner};
+    use crate::control::protocol::ControlArgs;
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = Arc::new(FakeTransport::new());
+    let agent = Arc::new(FakeAgent::new());
+    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = Arc::clone(&queue);
+    let notify = Arc::new(move |chat: String, n: AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "host-device-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        None,
+        on_write,
+        notify,
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let engine = Arc::new(Mutex::new(engine));
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock2 = Arc::clone(&clock);
+    let rt = Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        // refusing spawner: this test drives sync passes by hand, no worker thread races it
+        spawner: Spawner::refusing(),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: Arc::new(move || clock2.load(Ordering::SeqCst)),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    let code_call = || {
+        super::handle_control_with(
+            &host,
+            Some(Arc::clone(&rt)),
+            "gateway.pairing.code",
+            &ControlArgs::Json(serde_json::json!({})),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = code_call();
+    transport.queue_event(super::core::test_support::Harness::invite_direct(
+        "!pair-old",
+        ALICE,
+        true,
+        true,
+    ));
+    rt.sync_pass(&engine, 1_001);
+    assert_eq!(engine.lock().pairing_live_room(), Some("!pair-old"));
+    // replacing the code: the old room's leave fails once
+    transport.fail_next_leaves(1);
+    clock.store(2_000, Ordering::SeqCst);
+    let second = code_call();
+    assert_ne!(second["code"], first["code"], "the new code was issued");
+    assert!(transport.left().is_empty(), "the first leave failed");
+    assert_eq!(
+        engine.lock().state().pairing_room.as_deref(),
+        Some("!pair-old"),
+        "the old room stays persisted until its leave succeeds"
+    );
+    // the next tick retries the persisted leave and it succeeds
+    clock.store(2_400, Ordering::SeqCst);
+    rt.sync_pass(&engine, 2_400);
+    assert!(
+        transport.left().contains(&"!pair-old".to_string()),
+        "the old pairing room was left on the retry: {:?}",
+        transport.left()
+    );
+    assert!(engine.lock().state().pairing_room.is_none());
+    assert_eq!(engine.lock().pairing_live_room(), None);
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}

@@ -1868,17 +1868,18 @@ impl Engine {
     /// closes a live pairing room bound to the old one.
     #[cfg(test)]
     pub fn issue_pairing_code(&mut self, now: u64) -> Result<store::IssuedPairingCode, String> {
-        if let Some(room) = self.begin_pairing_code() {
-            let _ = self.transport.leave_room(&room);
+        if self.begin_pairing_code().is_some() {
+            self.pump_local(now);
         }
         self.finish_pairing_code(now)
     }
 
-    /// Take the live pairing room (if any) so the caller can leave it outside the engine lock.
+    /// Take the live pairing room (if any); replacing a code queues the old room's leave through
+    /// the retried pairing-leave path, keeping it persisted until the leave succeeds.
     pub fn begin_pairing_code(&mut self) -> Option<RoomId> {
         let live = self.pairing_live.take().map(|live| live.room_id);
-        if self.state.pairing_room.take().is_some() {
-            self.save_state();
+        if let Some(room) = &live {
+            self.request_pairing_leave(room);
         }
         live
     }
@@ -1987,7 +1988,10 @@ impl Engine {
         for (key, value) in entries {
             self.apply_setting_string_ok(key, value, now);
         }
-        self.settings_error = None;
+        // a login that wrote no settings has not resolved an earlier settings write failure
+        if !entries.is_empty() {
+            self.settings_error = None;
+        }
         self.clear_error();
         self.synced = false;
         self.sync_mode(now);
@@ -2675,6 +2679,18 @@ impl Engine {
                 let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
                     return;
                 };
+                // validate the shared safe-model predicate before opening the agent or touching
+                // the note/state; an invalid name answers at once with nothing queued
+                if let Some(id) = &id {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("default")
+                        && !crate::agent::session::valid_model_name(trimmed)
+                    {
+                        self.deliver(&m.room_id, "Could not set the model.");
+                        return;
+                    }
+                }
                 self.ensure_agent_open(chat_id, &meta);
                 match id {
                     None => {
@@ -2685,7 +2701,7 @@ impl Engine {
                             self.deliver(&m.room_id, &models.join("\n"));
                         }
                     }
-                    Some(id) if id.eq_ignore_ascii_case("default") => {
+                    Some(id) if id.trim().eq_ignore_ascii_case("default") => {
                         self.outbox.push_back(EngineAction::SetModel {
                             chat_id: chat_id.to_string(),
                             model: None,
@@ -2694,6 +2710,7 @@ impl Engine {
                         });
                     }
                     Some(id) => {
+                        let id = id.trim().to_string();
                         self.outbox.push_back(EngineAction::SetModel {
                             chat_id: chat_id.to_string(),
                             model: Some(id.clone()),
@@ -2765,7 +2782,7 @@ impl Engine {
                         });
                     }
                     None => {
-                        self.deliver(&m.room_id, "This chat is already here.");
+                        self.deliver(&m.room_id, "This chat has no owner.");
                     }
                 }
             }

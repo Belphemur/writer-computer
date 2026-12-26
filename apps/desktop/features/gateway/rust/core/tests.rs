@@ -4025,3 +4025,84 @@ fn archiving_a_reopened_room_leaves_the_abandoned_old_room_and_records_it() {
         h.engine.state().chats[&chat_id].archived_rooms
     );
 }
+
+#[test]
+fn a_login_without_setting_changes_keeps_the_settings_error() {
+    use super::transport::LoginRequest;
+    let mut h = pair_and_ready();
+    h.make_project("Projects/Demo", "Demo");
+    *h.settings.fail.lock() = true;
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project demo"),
+        T + 1,
+    );
+    assert!(h.engine.status(T + 2).last_error.is_some());
+    *h.settings.fail.lock() = false;
+    // unchanged homeserver/user: the login writes no settings, so the failure stays reported
+    h.engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            T + 3,
+        )
+        .unwrap();
+    assert!(
+        h.engine.status(T + 4).last_error.is_some(),
+        "a login that wrote no settings must not clear the settings failure"
+    );
+    // a login that changes the homeserver writes settings and clears it
+    h.engine
+        .login(
+            LoginRequest {
+                homeserver: "https://other.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            T + 5,
+        )
+        .unwrap();
+    assert_eq!(h.engine.status(T + 6).last_error, None);
+}
+
+#[test]
+fn take_on_an_unowned_legacy_note_answers_that_it_has_no_owner() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let path = chat_store::find(&h.root, &chat_id).unwrap().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let legacy: String = text
+        .lines()
+        .filter(|line| !line.starts_with("writer-chat-owner"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, format!("{legacy}\n")).unwrap();
+    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
+    let last = sent_in(&h, &room).last().unwrap().clone();
+    assert_ne!(last, "This chat is already here.");
+    assert_eq!(last, "This chat has no owner.");
+    assert!(h.agent.ownership_requests().is_empty());
+}
+
+#[test]
+fn an_invalid_model_name_in_a_chat_room_is_refused_before_queueing_or_opening() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    super::agent::AgentPort::close_chat(h.agent.as_ref(), &chat_id);
+    assert!(!h.agent.is_chat_open(&chat_id));
+    let before_models = h.agent.models();
+    h.push(Harness::bound_message(&room, ALICE, "/model -bad"), T + 1);
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "Could not set the model."
+    );
+    assert_eq!(h.agent.models(), before_models, "nothing was queued");
+    assert!(
+        !h.agent.is_chat_open(&chat_id),
+        "an invalid model name must not open the agent"
+    );
+}
