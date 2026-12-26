@@ -1137,7 +1137,24 @@ fn new_defaults_and_validation_and_commands_are_room_scoped() {
 fn new_uses_the_projects_default_agent_and_names_it() {
     let mut h = pair_and_ready();
     make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
-    let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
+    // the opencode key round-trips through the shared project parser and an unrelated update
+    let detail = crate::agent::project::read(&h.root, "Projects/Demo").unwrap();
+    assert_eq!(detail.project_agent.as_deref(), Some("opencode"));
+    let written = crate::agent::project::update(
+        &h.root,
+        "Projects/Demo",
+        &crate::agent::project::ProjectUpdate {
+            description: Some("Client".into()),
+            ..Default::default()
+        },
+        T as i64,
+    )
+    .unwrap();
+    assert_eq!(written.project_agent.as_deref(), Some("opencode"));
+    let after = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
+    assert!(after.contains("writer-project-agent: opencode"), "{after}");
+    assert!(after.contains("copilot-project-id: Demo-id"), "{after}");
+    let before = after;
     let (chat_id, _) = new_chat(&mut h, T, "Demo");
     let opened = h.agent.opened();
     let last = opened.last().unwrap();

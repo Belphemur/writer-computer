@@ -1909,11 +1909,11 @@ custom: value\n---\nfree notes\n";
         let head = "---\nextra: [1, 2]   # keep\ncopilot-project-id: id1\ncopilot-project-name: A\ncustom: value\n";
         std::fs::write(
             dir.join("project.md"),
-            format!("{head}writer-project-agent: opencode\n---\nbody\n"),
+            format!("{head}writer-project-agent: claude\n---\nbody\n"),
         )
         .unwrap();
         let p = read(&root, "A").unwrap();
-        assert_eq!(p.project_agent.as_deref(), Some("opencode"));
+        assert_eq!(p.project_agent.as_deref(), Some("claude"));
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         // an unrelated update leaves the key and every other line byte-identical
         let up = ProjectUpdate {
@@ -1921,10 +1921,10 @@ custom: value\n---\nfree notes\n";
             ..Default::default()
         };
         let p = update(&root, "A", &up, NOW).unwrap();
-        assert_eq!(p.project_agent.as_deref(), Some("opencode"));
+        assert_eq!(p.project_agent.as_deref(), Some("claude"));
         let after = std::fs::read_to_string(dir.join("project.md")).unwrap();
         assert!(after.starts_with(head), "{after}");
-        assert!(after.contains("writer-project-agent: opencode\n"));
+        assert!(after.contains("writer-project-agent: claude\n"));
         assert!(after.ends_with("---\nbody\n"));
         // empty removes the key, exactly like writer-agent-mode
         let p = update(
@@ -1956,13 +1956,13 @@ custom: value\n---\nfree notes\n";
             &root,
             "A",
             &ProjectUpdate {
-                project_agent: Some("opencode".into()),
+                project_agent: Some("claude".into()),
                 ..Default::default()
             },
             NOW,
         )
         .unwrap();
-        assert_eq!(p.project_agent.as_deref(), Some("opencode"));
+        assert_eq!(p.project_agent.as_deref(), Some("claude"));
     }
 
     #[test]
@@ -1974,11 +1974,11 @@ custom: value\n---\nfree notes\n";
         assert_eq!(d.project_agent, None);
         assert_eq!(d.warnings, vec![PROJECT_AGENT_WARNING.to_string()]);
         // a known registered backend is kept without a warning
-        let text = "---\ncopilot-project-id: x\nwriter-project-agent: opencode\n---\n";
+        let text = "---\ncopilot-project-id: x\nwriter-project-agent: claude\n---\n";
         let d = parse_project_md(text, "X", Path::new("/nonexistent"))
             .unwrap()
             .unwrap();
-        assert_eq!(d.project_agent.as_deref(), Some("opencode"));
+        assert_eq!(d.project_agent.as_deref(), Some("claude"));
         assert!(d.warnings.is_empty());
     }
 
