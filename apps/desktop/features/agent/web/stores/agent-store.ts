@@ -5,7 +5,7 @@ import { parseWriterCommand } from "@features/agent/web/lib/writer-commands";
 import { create } from "zustand";
 import { getPreference, setPreference } from "@/lib/preferences";
 import { useCardAnswers } from "@features/agent/web/stores/card-answers-store";
-import { useProjectsStore } from "@features/agent/web/stores/projects-store";
+import { projectAgentOf, useProjectsStore } from "@features/agent/web/stores/projects-store";
 import {
   createEventPump,
   createTauriAgentClient,
@@ -16,7 +16,7 @@ import {
 import { backendOrDefault, detectBackend, listBackends } from "@features/agent/web/lib/backends";
 import {
   detectUsableBackends,
-  resolveDefaultBackend,
+  resolveNewChatBackend,
   useBackendUsability,
 } from "@features/agent/web/stores/backend-usability";
 import { agentBackendContributions } from "@/lib/features/agent-backends";
@@ -1424,18 +1424,25 @@ function applyChatBackend(chatId: ChatId, backendId: string) {
 }
 
 /** The default backend was resolved before detection finished (or a backend came or went): the
- *  untouched chats the user did not pick for take the default now. Content never moves. */
+ *  untouched chats the user did not pick for take the resolution for their project now. Content
+ *  never moves. */
 export function reresolveUntouchedChats() {
   const { order, chats, drafts } = useAgentStore.getState();
-  const target = resolveDefaultBackend(
-    useSettingsStore.getState().settings["agent.default-backend"],
-    listBackends(),
-    useBackendUsability.getState().usable,
-  );
+  const setting = useSettingsStore.getState().settings["agent.default-backend"];
+  const backends = listBackends();
+  const usable = useBackendUsability.getState().usable;
   for (const id of order) {
     const chat = chats[id];
-    if (chat && !pickedBackend.has(id) && isUntouchedChat(chat, drafts[id]))
+    if (chat && !pickedBackend.has(id) && isUntouchedChat(chat, drafts[id])) {
+      const target = resolveNewChatBackend(
+        null,
+        projectAgentOf(chat.projectPath),
+        setting,
+        backends,
+        usable,
+      );
       applyChatBackend(id, target);
+    }
   }
 }
 
@@ -1993,20 +2000,38 @@ export const useAgentStore = create<AgentState>((set, get) => {
     retargetUnstartedChat: (chatId, path) => {
       const chat = get().chats[chatId];
       if (!chat || hasChatStarted(chat)) return false;
-      set((s) => ({
-        chats: { ...s.chats, [chatId]: { ...chat, projectPath: path } },
-        notes: s.notes[chatId]
-          ? {
-              ...s.notes,
-              [chatId]: {
-                ...s.notes[chatId],
-                meta: { ...s.notes[chatId].meta, projectPath: path },
-              },
-            }
-          : s.notes,
-        view: "chat",
-        focusComposerTick: s.focusComposerTick + 1,
-      }));
+      const target = resolveNewChatBackend(
+        null,
+        projectAgentOf(path),
+        useSettingsStore.getState().settings["agent.default-backend"],
+        listBackends(),
+        useBackendUsability.getState().usable,
+      );
+      const switchBackend = !pickedBackend.has(chatId) && target !== chat.backendId;
+      set((s) => {
+        const note = s.notes[chatId];
+        return {
+          chats: {
+            ...s.chats,
+            [chatId]: {
+              ...chat,
+              projectPath: path,
+              ...(switchBackend ? { backendId: target } : {}),
+            },
+          },
+          notes: note
+            ? {
+                ...s.notes,
+                [chatId]: switchBackend
+                  ? keepBranch(newNoteState(chatId, path, note.meta.createdAt, target), note)
+                  : { ...note, meta: { ...note.meta, projectPath: path } },
+              }
+            : s.notes,
+          chatModels: switchBackend ? omitKey(s.chatModels, chatId) : s.chatModels,
+          view: "chat",
+          focusComposerTick: s.focusComposerTick + 1,
+        };
+      });
       return true;
     },
 
@@ -2025,17 +2050,18 @@ export const useAgentStore = create<AgentState>((set, get) => {
         get().retargetUnstartedChat(active.chatId, projectPath ?? defaultProjectPath());
         return active.chatId;
       }
+      const targetProject = projectPath ?? defaultProjectPath();
       const chatId = newId();
-      const backendId =
-        wantedBackend ??
-        resolveDefaultBackend(
-          useSettingsStore.getState().settings["agent.default-backend"],
-          listBackends(),
-          useBackendUsability.getState().usable,
-        );
+      const backendId = resolveNewChatBackend(
+        wantedBackend,
+        projectAgentOf(targetProject),
+        useSettingsStore.getState().settings["agent.default-backend"],
+        listBackends(),
+        useBackendUsability.getState().usable,
+      );
       if (wantedBackend) pickedBackend.add(chatId);
       const chat = createChat(chatId, {
-        projectPath: projectPath ?? defaultProjectPath(),
+        projectPath: targetProject,
         backendId,
       });
       set((s) => ({

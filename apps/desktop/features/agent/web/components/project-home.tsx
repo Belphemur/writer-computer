@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { openPath } from "@/lib/link-activation";
 import { startNewAgentChat } from "@features/agent/web/hooks/agent-api";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
@@ -10,7 +10,9 @@ import {
 } from "@features/agent/web/lib/project-client";
 import { sourceKindLabel } from "@features/agent/web/lib/project-sources";
 import { useAgentStore } from "@features/agent/web/stores/agent-store";
-import { useProjectAppearance } from "@features/agent/web/stores/projects-store";
+import { useUsableBackends } from "@features/agent/web/stores/backend-usability";
+import { useProjectAppearance, useProjectsStore } from "@features/agent/web/stores/projects-store";
+import { Dropdown } from "@/components/dropdown/dropdown";
 import { ProjectsList } from "./projects-list";
 import { ProjectIconPopover } from "./project-icon-picker";
 import { ProjectIcon } from "./project-icon";
@@ -48,6 +50,14 @@ export function ProjectHome({
   const [pickerOpen, setPickerOpen] = useState(false);
   const iconRef = useRef<HTMLButtonElement>(null);
   const appearance = useProjectAppearance(projectPath);
+  const usableBackends = useUsableBackends();
+  const agentOptions = useMemo(
+    () => [
+      { value: "", label: "Default" },
+      ...usableBackends.map((b) => ({ value: b.id, label: b.label })),
+    ],
+    [usableBackends],
+  );
 
   const load = useCallback(
     async (isStale: () => boolean = () => false) => {
@@ -56,6 +66,7 @@ export function ProjectHome({
         const detail = await client.read(projectPath);
         if (isStale()) return;
         setProject(detail);
+        useProjectsStore.getState().syncProject(detail);
         setError(null);
       } catch (e) {
         if (!isStale()) setError(describe(e));
@@ -103,6 +114,16 @@ export function ProjectHome({
     }
   }
 
+  async function setDefaultAgent(id: string) {
+    try {
+      const written = await useProjectsStore.getState().setProjectAgent(projectPath!, id);
+      setProject(written);
+      setError(null);
+    } catch (e) {
+      setError(describe(e));
+    }
+  }
+
   return (
     <div data-agent-slot="project-home" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
       <div className="relative flex items-center gap-2">
@@ -146,6 +167,35 @@ export function ProjectHome({
         <p role="alert" className="mt-2 text-[12px] leading-relaxed text-[var(--text-primary)]">
           {error}
         </p>
+      ) : null}
+
+      {project ? (
+        <section className="mt-4" aria-labelledby="project-settings">
+          <h3
+            id="project-settings"
+            className="text-[11px] font-medium uppercase text-[var(--text-muted)]"
+          >
+            Settings
+          </h3>
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <span className="text-[13px] text-[var(--text-secondary)]">Default agent</span>
+            <Dropdown
+              ariaLabel="Default agent"
+              value={project.projectAgent ?? ""}
+              options={agentOptions}
+              onChange={(id) => void setDefaultAgent(id)}
+            />
+          </div>
+          {project.warnings.map((w) => (
+            <p
+              key={w}
+              data-project-warning
+              className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]"
+            >
+              {w}
+            </p>
+          ))}
+        </section>
       ) : null}
 
       <div className="mt-3 flex flex-wrap gap-2">
