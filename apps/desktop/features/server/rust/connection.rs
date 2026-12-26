@@ -1572,7 +1572,9 @@ mod tests {
                         .await
                         {
                             Ok(Ok(Some(ControlFrame::Subscribe(Subscribe {
-                                topic, args, ..
+                                topic,
+                                args,
+                                ..
                             })))) => {
                                 assert_eq!(topic, "follow");
                                 let parsed: FollowSubscribeArgs =
@@ -1598,7 +1600,10 @@ mod tests {
         while !client.is_connected() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(client.is_connected(), "the client connected after going online");
+        assert!(
+            client.is_connected(),
+            "the client connected after going online"
+        );
         std::thread::sleep(Duration::from_millis(300));
         assert!(
             seen_subscribes.lock().unwrap().is_empty(),

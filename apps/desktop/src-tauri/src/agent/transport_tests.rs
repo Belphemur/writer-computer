@@ -337,7 +337,8 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let (session, fake) = open_fake(&sessions, backend, "w", CHAT, &root, session_id, sink, true);
+        let (session, fake) =
+            open_fake(&sessions, backend, "w", CHAT, &root, session_id, sink, true);
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -1100,7 +1101,16 @@ fn chats_on_a_shared_server_take_no_place_in_the_window() {
         } else {
             format!("ses_{chat}")
         };
-        open_fake(&sessions, backend, "w", chat, &root, &id, Arc::clone(&sink), own)
+        open_fake(
+            &sessions,
+            backend,
+            "w",
+            chat,
+            &root,
+            &id,
+            Arc::clone(&sink),
+            own,
+        )
     };
     // four chats on the shared server: none counts, so the limit of one stays free
     let mut on_server = Vec::new();

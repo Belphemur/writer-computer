@@ -431,13 +431,10 @@ impl AgentPort for HostAgent {
             "requester": "host",
         });
         let timeout = std::time::Duration::from_secs(200);
-        match self.host.ask_device(
-            owner_device_id,
-            "ownership.request",
-            args,
-            timeout,
-            cancel,
-        ) {
+        match self
+            .host
+            .ask_device(owner_device_id, "ownership.request", args, timeout, cancel)
+        {
             Ok(value) => {
                 if value.get("accepted").and_then(serde_json::Value::as_bool) == Some(true) {
                     let markdown = value
