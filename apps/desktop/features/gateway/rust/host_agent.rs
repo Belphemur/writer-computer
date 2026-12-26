@@ -4,14 +4,16 @@
 //! permissions, the Changes store and processes; the gateway only drives it. Nothing here
 //! names Tauri and no process starts until the first message of a chat.
 
-use super::core::agent::{notification_from_event, AgentOpen, AgentPort, AgentSink};
+use super::core::agent::{
+    notification_from_event, AgentNotification, AgentOpen, AgentPort, AgentSink,
+};
 use crate::agent::backend::AgentModel;
 use crate::agent::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
-use crate::agent::chat_store::{self, WindowWrites, Writes};
+use crate::agent::chat_store::{self, ChatStoreError, WindowWrites, Writes};
 use crate::agent::events::{
-    AgentMemory, AgentPermissionMode, AgentSettings, Effort, PermissionDecision, QuestionAnswer,
-    StartSessionRequest,
+    AgentEvent, AgentMemory, AgentPermissionMode, AgentSettings, Effort, PermissionDecision,
+    QuestionAnswer, StartSessionRequest,
 };
 use crate::agent::ports::{
     ApprovalsPort, CredentialsPort, DesktopChats, GuidancePort, InjectAgentsMd, SettingsPort,
@@ -90,7 +92,7 @@ pub struct HostAgent {
     points: Points,
     sessions: Mutex<Option<Arc<AgentSessions>>>,
     opens: Mutex<HashMap<String, AgentOpen>>,
-    sinks: Mutex<HashMap<String, AgentSink>>,
+    sinks: Arc<Mutex<HashMap<String, AgentSink>>>,
     /// Queued mid-turn sends (`message_id -> SentLine`), resolved when `MessageReceived`
     /// arrives and dropped on delivery failure or chat close.
     accepted: Arc<Mutex<HashMap<String, AcceptedSend>>>,
@@ -102,6 +104,30 @@ pub struct HostAgent {
     /// Test seam: runs after the busy check and before `queue_line` (a session-terminal race).
     #[cfg(test)]
     queue_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// The messages that waited in the agent's queue and will never be sent (`HandOff::dropped`, a
+/// `SteerUndelivered`): each goes to its chat's note marked unsent, once.
+fn record_unsent(
+    accepted: &Mutex<HashMap<String, AcceptedSend>>,
+    writer: &ChatNoteWriter,
+    message_ids: &[String],
+) {
+    for message_id in message_ids {
+        let Some(send) = accepted.lock().remove(message_id) else {
+            // not a queued one: the note has it since it was sent
+            continue;
+        };
+        writer.steer(
+            &send.chat_id,
+            &SentMessage {
+                message_id: message_id.clone(),
+                text: send.line.text,
+                context: send.line.context,
+                ts: chat_store::now_ms(),
+            },
+        );
+    }
 }
 
 /// The own-write marks for the host's window label: the watcher records the gateway's note
@@ -130,7 +156,7 @@ impl HostAgent {
             points,
             sessions: Mutex::new(None),
             opens: Mutex::new(HashMap::new()),
-            sinks: Mutex::new(HashMap::new()),
+            sinks: Arc::new(Mutex::new(HashMap::new())),
             accepted: Arc::new(Mutex::new(HashMap::new())),
             writer: Mutex::new(None),
             writer_factory: Mutex::new(None),
@@ -150,6 +176,7 @@ impl HostAgent {
     #[cfg(test)]
     pub fn set_note_writer(&self, writer: Arc<ChatNoteWriter>) {
         *self.writer_factory.lock() = None;
+        self.report_saves(&writer);
         if let Some(old) = self.writer.lock().replace(writer) {
             old.shutdown();
         }
@@ -174,8 +201,22 @@ impl HostAgent {
         if let Some(existing) = slot.clone() {
             return Some(existing);
         }
+        self.report_saves(&created);
         *slot = Some(Arc::clone(&created));
         Some(created)
+    }
+
+    /// A chat that is not being saved says so in its own room, once, and once when it is again.
+    fn report_saves(&self, writer: &ChatNoteWriter) {
+        let sinks = Arc::clone(&self.sinks);
+        writer.set_report(Arc::new(move |chat_id, failed| {
+            let sink = sinks.lock().get(chat_id).cloned();
+            if let Some(sink) = sink {
+                sink(AgentNotification::Saving {
+                    problem: failed.map(|e| e.save_reason().to_string()),
+                });
+            }
+        }));
     }
 
     fn existing_writer(&self) -> Option<Arc<ChatNoteWriter>> {
@@ -188,15 +229,30 @@ impl HostAgent {
     }
 
     /// Flush a chat's pending note write now (a control read must see a finished turn before the
-    /// debounce elapses). No-op when no writer or slot exists.
-    pub fn flush_chat(&self, chat_id: &str) {
+    /// debounce elapses). No-op when no writer or slot exists; `Err`: the note on disk is older
+    /// than the chat.
+    pub fn flush_chat(&self, chat_id: &str) -> Result<(), ChatStoreError> {
+        let Some(writer) = self.existing_writer() else {
+            return Ok(());
+        };
+        writer.flush(chat_id).map_or(Ok(()), Err)
+    }
+
+    /// Stop the chat's turn. The messages that waited for it are never sent: the note keeps them,
+    /// marked so.
+    fn stop_turn(&self, sessions: &AgentSessions, chat_id: &str) -> Result<(), String> {
+        let answer = sessions
+            .cancel(&self.label(chat_id), chat_id)
+            .map_err(|e| e.0)?;
         if let Some(writer) = self.existing_writer() {
-            let _ = writer.flush(chat_id);
+            record_unsent(&self.accepted, &writer, &answer.dropped);
         }
+        Ok(())
     }
 
     /// Open the chat's writer slot from the note on disk (lazy: the first send or session start
-    /// of a chat). A missing or unreadable note leaves the slot closed (nothing to write).
+    /// of a chat). With a missing or unreadable note there is nothing to write into: the chat's
+    /// room is told.
     fn ensure_writer_slot(&self, open: &AgentOpen) {
         let Some(writer) = self.writer() else {
             return;
@@ -204,11 +260,16 @@ impl HostAgent {
         if writer.note(&open.chat_id).is_some() {
             return;
         }
-        let Ok((_, text)) = chat_store::load(&open.root, &open.chat_id) else {
-            return;
-        };
-        let Ok(note) = chat_fold::parse_note(&text) else {
-            return;
+        let note = chat_store::load(&open.root, &open.chat_id).and_then(|(_, text)| {
+            chat_fold::parse_note(&text)
+                .map_err(|_| ChatStoreError::Invalid("the chat note could not be read".into()))
+        });
+        let note = match note {
+            Ok(note) => note,
+            Err(e) => {
+                writer.cannot_save(&open.chat_id, &e);
+                return;
+            }
         };
         let meta = note.meta.clone();
         let chat = BuildChat {
@@ -341,10 +402,16 @@ impl HostAgent {
                     Some(&lookup),
                 );
             }
-            if let crate::agent::events::AgentEvent::MessageReceived { message_id }
-            | crate::agent::events::AgentEvent::SteerUndelivered { message_id } = &env.event
-            {
-                accepted_for_sink.lock().remove(message_id);
+            match &env.event {
+                AgentEvent::MessageReceived { message_id } => {
+                    accepted_for_sink.lock().remove(message_id);
+                }
+                AgentEvent::SteerUndelivered { message_id } => {
+                    if let Some(writer) = &writer_for_sink {
+                        record_unsent(&accepted_for_sink, writer, std::slice::from_ref(message_id));
+                    }
+                }
+                _ => {}
             }
             let is_shell = |tool: &str| {
                 sessions_for_sink
@@ -575,7 +642,7 @@ impl AgentPort for HostAgent {
         // when the backend takes it
         let writer = self.writer();
         if let Some(writer) = &writer {
-            writer.send(
+            let recorded = writer.send(
                 chat_id,
                 &SentMessage {
                     message_id: message_id.clone(),
@@ -584,6 +651,12 @@ impl AgentPort for HostAgent {
                     ts: chat_store::now_ms(),
                 },
             );
+            if !recorded {
+                writer.cannot_save(
+                    chat_id,
+                    &ChatStoreError::Io("the chat note is not open".into()),
+                );
+            }
         }
         if sessions.by_chat(chat_id).is_none_or(|s| s.is_terminal()) {
             self.start_chat(&sessions, &open)?;
@@ -605,9 +678,12 @@ impl AgentPort for HostAgent {
         // archived or deleted: stop the turn, close the session (terminal, process shut down)
         // before dropping the note slot and maps
         if let Some(sessions) = self.sessions.lock().clone() {
-            let label = self.label(chat_id);
-            let _ = sessions.cancel(&label, chat_id);
-            let _ = sessions.close(&label, chat_id);
+            let _ = self.stop_turn(&sessions, chat_id);
+            if let Ok(answer) = sessions.close(&self.label(chat_id), chat_id) {
+                if let Some(writer) = self.existing_writer() {
+                    record_unsent(&self.accepted, &writer, &answer.dropped);
+                }
+            }
         }
         if let Some(writer) = self.existing_writer() {
             let _ = writer.close(chat_id);
@@ -620,10 +696,7 @@ impl AgentPort for HostAgent {
     }
 
     fn cancel(&self, chat_id: &str) -> Result<(), String> {
-        let sessions = self.sessions()?;
-        let label = self.label(chat_id);
-        sessions.cancel(&label, chat_id).map_err(|e| e.0)?;
-        Ok(())
+        self.stop_turn(&*self.sessions()?, chat_id)
     }
 
     fn permission(

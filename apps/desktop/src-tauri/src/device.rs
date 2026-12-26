@@ -205,6 +205,21 @@ pub(crate) fn is_own_replaced_id(current: &str, owner: &str) -> bool {
         .is_some_and(|i| i.id == current && i.previous.iter().any(|p| p == owner))
 }
 
+/// The identity behind an id this device was given earlier: when it was replaced since (the host
+/// name changed), the current id and every id before it. An id that is not this device's is
+/// itself, with no history.
+pub(crate) fn identity_of(id: &str) -> Identity {
+    RESOLVED
+        .read()
+        .as_ref()
+        .filter(|i| i.id == id || i.previous.iter().any(|p| p == id))
+        .cloned()
+        .unwrap_or_else(|| Identity {
+            id: id.to_string(),
+            previous: Vec::new(),
+        })
+}
+
 /// This device's identity if it has one made, without making it (a read that must not write).
 pub fn existing_identity(app_dir: &Path) -> Option<Identity> {
     let found = read_id_file(app_dir)
@@ -321,6 +336,23 @@ mod tests {
         assert_eq!(crate::git::device::name(), "Studio Mac");
         set_configured("");
         assert_eq!(crate::git::device::name(), name_from(""));
+    }
+
+    #[test]
+    fn an_earlier_id_finds_the_identity_that_replaced_it() {
+        let _g = GlobalsGuard::new();
+        let app = TempDir::new().unwrap();
+        let old = identity_on(app.path(), "host-a").unwrap();
+        assert_eq!(identity_of(&old.id), old);
+        let new = identity_on(app.path(), "host-b").unwrap();
+        assert_eq!(identity_of(&old.id), new);
+        assert_eq!(identity_of(&new.id), new);
+        assert_eq!(new.previous, [old.id]);
+        let other = identity_of("someone-else");
+        assert_eq!(
+            (other.id.as_str(), other.previous.len()),
+            ("someone-else", 0)
+        );
     }
 
     #[test]

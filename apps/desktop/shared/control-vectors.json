@@ -1,5 +1,5 @@
 {
-  "description": "Golden control-channel frame shapes (SPECs/server-mode-spec.md §4.2, §8). Each entry is one named-map frame in the wire shape used by src/control/protocol.rs; the Rust tests decode these fixtures with the real codec and pin the Call/Ask id 1 Reply discriminator collision.",
+  "description": "Golden control-channel frame shapes (SPECs/server-mode-spec.md §4.2, §8), one or more per frame tag. Each entry is one named-map frame in the wire shape used by src/control/protocol.rs, with content the receiver accepts; the Rust tests decode them with the real codec, check that no tag is missing and pin the Call/Ask id 1 Reply discriminator collision. The desktop and the host are updated apart and refuse unknown fields: a renamed, removed or required field here needs a new PROTOCOL_VERSION.",
   "version": 1,
   "frames": [
     {
@@ -10,6 +10,18 @@
         "device_id": "desk-1",
         "device_name": "Desk",
         "token": "tok-sentinel-1"
+      }
+    },
+    {
+      "name": "hello of the persistent connection",
+      "frame": {
+        "frame": "hello",
+        "v": 1,
+        "device_id": "desk-3",
+        "device_name": "Renamed desk",
+        "token": "tok-sentinel-1",
+        "persistent": true,
+        "replaced_ids": ["desk-1"]
       }
     },
     {
@@ -35,6 +47,14 @@
       }
     },
     {
+      "name": "pair_issued",
+      "frame": {
+        "frame": "pair_issued",
+        "token": "tok-sentinel-2",
+        "device_id": "host-device"
+      }
+    },
+    {
       "name": "call",
       "frame": {
         "frame": "call",
@@ -49,7 +69,12 @@
         "frame": "ask",
         "id": 1,
         "cmd": "ownership.request",
-        "args": {}
+        "args": {
+          "chatId": "chat-1",
+          "hostDeviceId": "host-device",
+          "requester": "host",
+          "deadlineMs": 1794906925123
+        }
       }
     },
     {
@@ -99,7 +124,28 @@
         "frame": "subscribe",
         "id": 9,
         "topic": "follow",
-        "args": {}
+        "args": {
+          "chatId": "chat-1",
+          "afterSeq": 2,
+          "stream": "stream-1"
+        }
+      }
+    },
+    {
+      "name": "subscribed",
+      "frame": {
+        "frame": "subscribed",
+        "id": 9,
+        "snapshot": {
+          "chatId": "chat-1",
+          "ownerDeviceId": "host-device",
+          "ownerEpoch": 1,
+          "state": "idle",
+          "afterSeq": 2,
+          "events": [],
+          "resync": false,
+          "stream": "stream-1"
+        }
       }
     },
     {
@@ -109,9 +155,32 @@
         "id": 9,
         "seq": 3,
         "event": {
-          "chatId": "chat-1",
-          "kind": "message"
+          "type": "text",
+          "messageId": "m-1",
+          "blockIndex": 0,
+          "text": "Hello."
         }
+      }
+    },
+    {
+      "name": "unsubscribe",
+      "frame": {
+        "frame": "unsubscribe",
+        "id": 9
+      }
+    },
+    {
+      "name": "ping",
+      "frame": {
+        "frame": "ping",
+        "nonce": 11
+      }
+    },
+    {
+      "name": "pong",
+      "frame": {
+        "frame": "pong",
+        "nonce": 11
       }
     },
     {

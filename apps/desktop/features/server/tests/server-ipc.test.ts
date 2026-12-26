@@ -72,6 +72,10 @@ describeFeatureIpc({
       call: () => ipc.credentialsStatus("h1", "opencode"),
       args: { id: "h1", backend: "opencode" },
     },
+    server_credentials_delete: {
+      call: () => ipc.credentialsDelete("h1", "claude"),
+      args: { id: "h1", backend: "claude" },
+    },
     server_credentials_put: {
       call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),
       args: { id: "h1", backend: "claude", kind: "oauth-token", value: "secret1" },

@@ -3707,9 +3707,12 @@ impl Engine {
     ) {
         // late notifications from a closed or no-longer-host-owned chat (handoff, /archive or
         // close_host_chat) must not recreate pending turns or post to the old room; the internal
-        // ownership answer is the one off-pump reply that still applies
-        if !matches!(notification, AgentNotification::OwnershipAnswered { .. })
-            && (!self.opened.contains_key(chat_id) || !self.chat_owned_by_host(chat_id))
+        // ownership answer is the one off-pump reply that still applies. A chat that is not being
+        // saved is told whatever its note says: that note may be the one that cannot be read
+        if !matches!(
+            notification,
+            AgentNotification::OwnershipAnswered { .. } | AgentNotification::Saving { .. }
+        ) && (!self.opened.contains_key(chat_id) || !self.chat_owned_by_host(chat_id))
         {
             return;
         }
@@ -4012,6 +4015,17 @@ impl Engine {
                     self.deliver(&room_id, "Could not reach that chat's device.");
                 }
             },
+            AgentNotification::Saving { problem } => {
+                if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
+                    let text = match problem {
+                        Some(why) => {
+                            format!("This chat is not being saved on the server: {why}.")
+                        }
+                        None => "This chat is being saved again.".to_string(),
+                    };
+                    self.deliver(&room, &text);
+                }
+            }
             AgentNotification::Error { message } => {
                 let text = message.trim();
                 if !text.is_empty() {

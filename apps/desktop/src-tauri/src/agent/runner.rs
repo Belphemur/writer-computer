@@ -1539,7 +1539,7 @@ impl Session {
     }
 
     /// Tells the pane of messages dropped with no command to answer.
-    fn report_dropped(&self, ids: Vec<String>) {
+    pub(crate) fn report_dropped(&self, ids: Vec<String>) {
         for message_id in ids {
             self.log.push(AgentEvent::SteerUndelivered { message_id });
         }
@@ -5244,10 +5244,23 @@ impl Session {
     pub(crate) fn follow_snapshot(
         &self,
         after_seq: u64,
-    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
+        stream: Option<&str>,
+    ) -> super::session::FollowTail {
         let state = self.inner.lock().state;
-        let (events, gap) = self.log.snapshot_with_gap(after_seq);
-        (state, events, gap, self.log.head())
+        // a seq of another log says nothing about this one, however far this one has got
+        let foreign = stream.is_some_and(|s| s != self.log.stream());
+        let (events, gap) = if foreign {
+            (Vec::new(), true)
+        } else {
+            self.log.snapshot_with_gap(after_seq)
+        };
+        super::session::FollowTail {
+            state,
+            events,
+            gap,
+            head: self.log.head(),
+            stream: Some(self.log.stream().to_string()),
+        }
     }
 
     /// Pushes `n` events of no meaning, to fill the ring past its cap.

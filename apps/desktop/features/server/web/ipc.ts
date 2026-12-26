@@ -61,6 +61,8 @@ export const credentialsStatus = (id: string, backend: string) =>
   commands.serverCredentialsStatus(id, backend);
 export const credentialsPut = (id: string, backend: string, kind: string, value: string) =>
   commands.serverCredentialsPut(id, backend, kind, value);
+export const credentialsDelete = (id: string, backend: string) =>
+  commands.serverCredentialsDelete(id, backend);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
 export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);

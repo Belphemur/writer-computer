@@ -23,6 +23,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_agents_install::<Wry>,
             commands::server_credentials_status::<Wry>,
             commands::server_credentials_put::<Wry>,
+            commands::server_credentials_delete::<Wry>,
             commands::server_forward_login::<Wry>,
             commands::server_login_start::<Wry>,
             commands::server_login_input::<Wry>,

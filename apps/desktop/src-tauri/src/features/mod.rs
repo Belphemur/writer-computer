@@ -469,8 +469,15 @@ pub trait Feature: Send + Sync {
 
     /// Flush a host-owned chat's pending note write before the control channel reads the note
     /// (the gateway's host agent flushes its `ChatNoteWriter` slot past the debounce). The
-    /// neutral seam beside [`close_host_chat`], walked the same way.
-    fn flush_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
+    /// neutral seam beside [`close_host_chat`], walked the same way. `Err`: the chat could not be
+    /// saved, so the note on disk is older than the chat.
+    fn flush_host_chat(
+        &self,
+        _host: &dyn Host,
+        _chat_id: &str,
+    ) -> Result<(), crate::agent::chat_store::ChatStoreError> {
+        Ok(())
+    }
 
     /// A host-owned chat note changed through the control channel (archive/delete from a paired
     /// desktop), where the write is marked as Writer's own and the watcher observer ignores it.
@@ -1778,19 +1785,24 @@ pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
 }
 
 /// Flush a host-owned chat's pending note write through whichever live host feature owns its
-/// note writer (the gateway's host agent). No feature names are read here.
-pub fn flush_host_chat(host: &dyn Host, chat_id: &str) {
+/// note writer (the gateway's host agent). No feature names are read here. See
+/// [`Feature::flush_host_chat`].
+pub fn flush_host_chat(
+    host: &dyn Host,
+    chat_id: &str,
+) -> Result<(), crate::agent::chat_store::ChatStoreError> {
     let Some(features) = host.features() else {
-        return;
+        return Ok(());
     };
     for f in registry() {
         let Some(id) = f.manifest().ok().map(|m| m.id) else {
             continue;
         };
         if lifecycle::is_started(&features, &id) {
-            f.flush_host_chat(host, chat_id);
+            f.flush_host_chat(host, chat_id)?;
         }
     }
+    Ok(())
 }
 
 /// Notify whichever live host feature owns `chat_id` that a control-channel chat action changed

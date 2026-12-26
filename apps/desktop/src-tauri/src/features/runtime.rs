@@ -42,6 +42,35 @@ impl Boot {
     }
 }
 
+/// The features this launch turned off by itself, because of how the last runs ended.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Recovery {
+    pub safe_mode: bool,
+    pub crash_disabled: Vec<String>,
+}
+
+impl Recovery {
+    /// Why feature `id` is off although the user did not turn it off.
+    pub fn reason(&self, id: &str) -> Option<&'static str> {
+        if self.safe_mode {
+            Some("safe mode: restart the server")
+        } else if self.crash_disabled.iter().any(|c| c == id) {
+            Some("off after a crash")
+        } else {
+            None
+        }
+    }
+
+    /// The one line a host prints at start, when there is something to say.
+    pub fn notice(&self) -> Option<String> {
+        if self.safe_mode {
+            return Some("safe mode, every feature is off: restart the server".into());
+        }
+        (!self.crash_disabled.is_empty())
+            .then(|| format!("off after a crash: {}", self.crash_disabled.join(", ")))
+    }
+}
+
 /// Per-app containment state (managed): failed features, the marker stacks and the recovery report.
 pub struct Containment {
     files: Option<recovery::Files>,
@@ -84,6 +113,14 @@ impl Containment {
 
     pub fn is_safe_mode(&self) -> bool {
         self.safe_mode
+    }
+
+    /// What startup turned off by itself, for a host with no window to show it in.
+    pub fn recovery(&self) -> Recovery {
+        Recovery {
+            safe_mode: self.safe_mode,
+            crash_disabled: self.crashed.iter().map(|d| d.id.clone()).collect(),
+        }
     }
 
     /// The leak strikes counted against the feature (tests of a stop that must leave nothing).

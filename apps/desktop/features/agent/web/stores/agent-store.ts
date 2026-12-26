@@ -831,31 +831,11 @@ const persistence = {
         }),
       onSaved: (chatId, summary) => {
         const wasRefused = useAgentStore.getState().chats[chatId]?.ownershipRefused === true;
-        // a first save claims a new/legacy note for this device: adopt the claimed owner keys
-        // into the note so the next save sends the matching expectation (also into a tab closed
-        // while the first save was in flight: C6)
-        const adoptClaimed = (note: NoteState | undefined): NoteState | undefined =>
-          note &&
-          summary.owner != null &&
-          summary.ownerEpoch != null &&
-          (note.meta.owner !== summary.owner || note.meta.ownerEpoch !== summary.ownerEpoch)
-            ? {
-                ...note,
-                meta: {
-                  ...note.meta,
-                  owner: summary.owner,
-                  ownerEpoch: summary.ownerEpoch,
-                },
-              }
-            : note;
-        const closedEntry = closed.get(chatId);
-        if (closedEntry) {
-          const closedNote = adoptClaimed(closedEntry.note);
-          if (closedNote && closedNote !== closedEntry.note) closedEntry.note = closedNote;
-        }
+        // what the save answers is the chat's summary: known by its id, no listing of the vault
+        // (the relatives are listed on open, restore and branch only)
+        adoptChatSummary(summary);
         useAgentStore.setState((s) => {
           const chat = s.chats[chatId];
-          const note = s.notes[chatId];
           const clearError =
             chat?.saveError || chat?.ownershipRefused || chat?.noteMissing
               ? {
@@ -865,20 +845,10 @@ const persistence = {
                   ...(chat.noteMissing ? { noteMissing: false } : {}),
                 }
               : null;
-          const claimed = adoptClaimed(note);
-          const changedClaim = claimed !== note;
-          if (!clearError && !changedClaim) return s;
-          return {
-            ...s,
-            ...(clearError ? { chats: { ...s.chats, [chatId]: clearError } } : {}),
-            ...(changedClaim ? { notes: { ...s.notes, [chatId]: claimed! } } : {}),
-          };
+          return clearError ? { chats: { ...s.chats, [chatId]: clearError } } : s;
         });
         // the refusal marker cleared by a successful save reopens the saver for this chat
         if (wasRefused) persistence.saver().reopen(chatId);
-        // what the save answers is the chat's summary: known by its id, no listing of the vault
-        // (the relatives are listed on open, restore and branch only)
-        followRenamedSummary(summary);
         // Hidden folders are not watched: reload the note if an editor tab shows it.
         this.reload(summary.path).catch((e: unknown) =>
           logger.warn("agent", `could not reload the open chat note: ${String(e)}`),
@@ -1265,10 +1235,30 @@ export async function reloadChatSession(chatId: ChatId): Promise<string | null> 
   }
 }
 
-/** A summary Rust answered with: the chat's note may have been renamed to its new title, so what
- *  holds the old path (the editor tab) follows, and the family store knows the new one. The old
- *  path is what the family store last adopted (every save's answer). */
-function followRenamedSummary(summary: ChatSummary) {
+/** The owner a write left in the chat's note: any write can claim an unowned note or reclaim one
+ *  an earlier id of this device owned. The note the pane holds takes it, so its next save sends
+ *  the matching expectation (also a tab closed while the write was in flight: C6). */
+function adoptOwner({ chatId, owner, ownerEpoch }: ChatSummary) {
+  if (owner == null || ownerEpoch == null) return;
+  const adopted = (note: NoteState): NoteState =>
+    note.meta.owner === owner && note.meta.ownerEpoch === ownerEpoch
+      ? note
+      : { ...note, meta: { ...note.meta, owner, ownerEpoch } };
+  const closedEntry = closed.get(chatId);
+  if (closedEntry) closedEntry.note = adopted(closedEntry.note);
+  useAgentStore.setState((s) => {
+    const note = s.notes[chatId];
+    const next = note && adopted(note);
+    return !next || next === note ? s : { notes: { ...s.notes, [chatId]: next } };
+  });
+}
+
+/** Every summary a write to a chat answers with (a save, an action, a title) comes through here:
+ *  the pane takes the note's owner, and the chat's note may have been renamed to its new title, so
+ *  what holds the old path (the editor tab) follows, and the family store knows the new one. The
+ *  old path is what the family store last adopted (every save's answer). */
+export function adoptChatSummary(summary: ChatSummary) {
+  adoptOwner(summary);
   const family = useChatFamilyStore.getState();
   const from = family.byId[summary.chatId]?.path;
   if (from) followChatNoteRename(from, summary.path);
@@ -1321,7 +1311,7 @@ export async function syncOpenChatFromDisk(absPath: string): Promise<boolean> {
 /** Show a title Rust applied to the note: the tab title and the note's flags, with no focus
  *  change. A chat that is not open in the pane changes nothing here (its note is the truth). */
 function adoptTitleSummary(chatId: ChatId, summary: ChatSummary) {
-  followRenamedSummary(summary);
+  adoptChatSummary(summary);
   useAgentStore.setState((s) => {
     const current = s.chats[chatId];
     const applied = current && applyTitleSummary(current, s.notes[chatId], summary);

@@ -24,6 +24,8 @@ export const commands = {
 	serverAgentsInstall: (id: string, backend: string, update: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentsInstallReply>("plugin:server|server_agents_install", { id, backend, update }, options),
 	serverCredentialsStatus: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_credentials_status", { id, backend }, options),
 	serverCredentialsPut: (id: string, backend: string, kind: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_put", { id, backend, kind, value }, options),
+	/** Takes a login sent to the host back off it (`credentials.delete`). */
+	serverCredentialsDelete: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_delete", { id, backend }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -573,6 +575,11 @@ export type FollowSnapshot = {
 	afterSeq: number,
 	events: AgentEventEnvelope[],
 	resync: boolean,
+	/**
+	 *  The event stream `after_seq` counts in (one per host session; `seq` starts again at 1 in
+	 *  the next). Absent when the chat has no session.
+	 */
+	stream?: string | null,
 };
 
 /**  The `server_follow_subscribe` reply: the local subscription id and the host snapshot. */
@@ -644,6 +651,10 @@ export type HostInfo = {
 	vault: string,
 	/**  The enabled host features (ids of live features with `host: true`). */
 	features?: string[],
+	/**  The last starts did not finish, so every feature is off for this run. */
+	safeMode?: boolean,
+	/**  The features this start turned off because the last run died in them. */
+	crashDisabled?: string[],
 	/**  Agent install/version/login status with the host directories and stored credentials. */
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,

@@ -977,3 +977,196 @@ fn close_keeps_a_dirty_slot_when_the_final_flush_fails_and_writes_later() {
     assert!(md.contains("Survives a failed close."), "{md}");
     assert!(md.contains("Second message."), "{md}");
 }
+
+// ----- round 3: deleted notes, flush errors, the save report -----
+
+/// An owned note on disk ("dev-a", epoch 1), its writer slot open, and a switch that makes every
+/// write fail while it is set. `attempts` counts the writes the worker tried.
+struct Owned {
+    _dir: TempDir,
+    root: PathBuf,
+    writer: ChatNoteWriter,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+    attempts: Arc<AtomicUsize>,
+}
+
+struct FailingWrites(Arc<std::sync::atomic::AtomicBool>);
+
+impl Writes for FailingWrites {
+    fn wrote(&self, _path: &Path) {
+        assert!(!self.0.load(Ordering::SeqCst), "the disk refuses");
+    }
+    fn window(&self) -> &str {
+        "main"
+    }
+}
+
+fn owned() -> Owned {
+    let (dir, root) = vault();
+    chat_store::save(&root, ID, &fixture("basic.md"), None).unwrap();
+    chat_store::claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let state = chat_fold::parse_note(&chat_store::load(&root, ID).unwrap().1).unwrap();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let writes: WritesFor = {
+        let (fail, attempts) = (Arc::clone(&fail), Arc::clone(&attempts));
+        Arc::new(move |_label| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let w: Arc<dyn Writes + Send + Sync> = Arc::new(FailingWrites(Arc::clone(&fail)));
+            w
+        })
+    };
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    assert!(writer.open(
+        ID,
+        "main",
+        chat_facts(true),
+        state,
+        Some("dev-a".into()),
+        Some(1)
+    ));
+    Owned {
+        _dir: dir,
+        root,
+        writer,
+        fail,
+        attempts,
+    }
+}
+
+#[test]
+fn a_note_deleted_under_a_dirty_slot_is_dropped_on_close() {
+    let o = owned();
+    let path = chat_store::find(&o.root, ID).unwrap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    o.writer.send(ID, &msg("m-u9", "One more thing."));
+    let closed = o.writer.close(ID);
+    let after_close = o.attempts.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        matches!(closed, Some(ChatStoreError::NotFound(_))),
+        "{closed:?}"
+    );
+    assert!(
+        o.writer.note(ID).is_none(),
+        "the slot of a deleted note is dropped"
+    );
+    assert_eq!(
+        o.attempts.load(Ordering::SeqCst),
+        after_close,
+        "nothing retries it"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_open_chat_whose_note_stays_deleted_stops_retrying_until_its_next_change() {
+    let o = owned();
+    let path = chat_store::find(&o.root, ID).unwrap().unwrap();
+    let text = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    o.writer.send(ID, &msg("m-u9", "Kept in memory."));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while o.attempts.load(Ordering::SeqCst) < GONE_AFTER as usize {
+        assert!(
+            Instant::now() < deadline,
+            "a file gone for a moment is waited for"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(o.attempts.load(Ordering::SeqCst), GONE_AFTER as usize);
+    // the file is back (a sync): the next change writes all of it
+    std::fs::write(&path, text).unwrap();
+    o.writer.send(ID, &msg("m-u10", "And this."));
+    assert!(o.writer.flush(ID).is_none());
+    let md = chat_store::load(&o.root, ID).unwrap().1;
+    assert!(md.contains("Kept in memory.") && md.contains("And this."));
+}
+
+#[test]
+fn a_flush_answers_for_its_own_write_never_for_an_older_failure() {
+    let o = owned();
+    o.fail.store(true, Ordering::SeqCst);
+    o.writer.send(ID, &msg("m-last", "THE LAST MESSAGE"));
+    assert!(o.writer.flush(ID).is_some());
+    o.fail.store(false, Ordering::SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (stopped, shared) = (Arc::clone(&stop), Arc::clone(&o.writer.shared));
+        // other chats' news wakes the flush again and again before its write ran
+        scope.spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                shared.cv.notify_all();
+            }
+        });
+        let flushed = o.writer.flush(ID);
+        stop.store(true, Ordering::SeqCst);
+        assert!(flushed.is_none(), "{flushed:?}");
+    });
+    assert!(chat_store::load(&o.root, ID)
+        .unwrap()
+        .1
+        .contains("THE LAST MESSAGE"));
+}
+
+#[test]
+fn a_chat_that_cannot_be_saved_is_reported_once_and_once_when_it_can_again() {
+    let o = owned();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reports);
+    o.writer.set_report(Arc::new(move |chat, failed| {
+        assert_eq!(chat, ID);
+        seen.lock()
+            .unwrap()
+            .push(failed.map(|e| e.save_reason().to_string()));
+    }));
+    o.writer.send(ID, &msg("m-u1", "Saved at once."));
+    assert!(o.writer.flush(ID).is_none());
+    assert!(reports.lock().unwrap().is_empty(), "a good save is no news");
+    o.fail.store(true, Ordering::SeqCst);
+    o.writer.send(ID, &msg("m-u2", "Not saved."));
+    let tried = o.attempts.load(Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while o.attempts.load(Ordering::SeqCst) < tried + REPORT_AFTER as usize + 2 {
+        assert!(Instant::now() < deadline, "the write is retried");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        *reports.lock().unwrap(),
+        [Some("the chat note could not be written".to_string())]
+    );
+    o.fail.store(false, Ordering::SeqCst);
+    assert!(o.writer.flush(ID).is_none());
+    o.writer.send(ID, &msg("m-u3", "Saved again."));
+    assert!(o.writer.flush(ID).is_none());
+    assert_eq!(reports.lock().unwrap().len(), 2, "one report each way");
+    assert_eq!(reports.lock().unwrap()[1], None);
+}
+
+#[test]
+fn a_save_reason_names_the_kind_and_never_the_path() {
+    for (error, reason) in [
+        (std::io::Error::from_raw_os_error(28), "no space left"),
+        (
+            std::io::Error::from_raw_os_error(30),
+            "the disk is read-only",
+        ),
+        (
+            std::io::Error::from_raw_os_error(13),
+            "no permission to write",
+        ),
+        (
+            std::io::Error::other("/vault/Secret plan.md"),
+            "the chat note could not be written",
+        ),
+    ] {
+        assert_eq!(ChatStoreError::from(error).save_reason(), reason);
+    }
+}

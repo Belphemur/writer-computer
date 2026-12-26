@@ -965,6 +965,31 @@ pub async fn server_credentials_status<R: Runtime>(
     .await
 }
 
+/// Takes a login sent to the host back off it (`credentials.delete`).
+#[tauri::command]
+pub async fn server_credentials_delete<R: Runtime>(
+    id: String,
+    backend: String,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    blocking(move || {
+        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
+        let _: serde_json::Value = control::call(
+            &host.address,
+            &pin,
+            &token,
+            &device_id,
+            &device_name,
+            CREDENTIALS_PUT,
+            "credentials.delete",
+            Some(&BackendArgs { backend }),
+        )
+        .map_err(AppError::Refused)?;
+        Ok(())
+    })
+    .await
+}
+
 fn credential_secret_key(backend: &str) -> Option<(&'static str, &'static str)> {
     crate::control::commands::backend_credential(backend)
 }
@@ -2143,8 +2168,7 @@ use super::connection::PersistentClient;
 use super::connections::ConnectionRegistry;
 use crate::control::protocol::{
     ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, FollowSnapshot,
-    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
-    OwnershipTakeCancelReply, OwnershipTakeReply,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeReply,
 };
 
 fn connections_of<R: Runtime>(
@@ -2278,15 +2302,8 @@ pub async fn server_ownership_take<R: Runtime>(
 ) -> Result<OwnershipTakeReply, AppError> {
     blocking(move || {
         let client = ensure_connection(&app, &host_id)?;
-        let reply = client
-            .call_typed::<OwnershipTakeReply, _>(
-                "ownership.take",
-                Some(&OwnershipTakeArgs {
-                    chat_id: chat_id.clone(),
-                    request_id: Some(request_id),
-                }),
-                Some(std::time::Duration::from_secs(205)),
-            )
+        let reply = connections_of(&app)?
+            .take_chat(&client, &chat_id, &request_id)
             .map_err(control_err)?;
         super::connections::desktop_adopt_handoff(&app, &chat_id, &reply.markdown, reply.epoch)
             .map_err(AppError::Refused)?;
@@ -2306,17 +2323,9 @@ pub async fn server_ownership_take_cancel<R: Runtime>(
 ) -> Result<bool, AppError> {
     blocking(move || {
         let client = ensure_connection(&app, &host_id)?;
-        let reply = client
-            .call_typed::<OwnershipTakeCancelReply, _>(
-                "ownership.take_cancel",
-                Some(&OwnershipTakeCancelArgs {
-                    chat_id,
-                    request_id,
-                }),
-                None,
-            )
-            .map_err(control_err)?;
-        Ok(reply.cancelled)
+        connections_of(&app)?
+            .cancel_take(&client, &chat_id, &request_id)
+            .map_err(control_err)
     })
     .await
 }

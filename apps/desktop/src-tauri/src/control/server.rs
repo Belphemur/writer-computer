@@ -2,9 +2,10 @@
 //! certificate, then a `Hello` (bounded by its own small pre-auth frame cap) within 5 s, then
 //! authentication (device token or one-time pairing code), then typed `Call` dispatch with a
 //! per-command deadline and panic containment, `Ping`, and idle close after 90 s without frames.
-//! At most 16 authenticated sessions at once (session permits are taken only after
-//! `Welcome`/`PairIssued`); unauthenticated connections use a separate pre-auth pool so idle TCP
-//! connections cannot hold session slots. Every frame write is bounded by the server's write
+//! At most 16 authenticated sessions at once (a session permit is taken only after the credential
+//! verified). A connection that has not authenticated yet waits in a separate pool; when it is
+//! full, the oldest one in it makes room, so silent TCP connections neither hold a session slot
+//! nor keep a paired desktop out. Every frame write is bounded by the server's write
 //! deadline, so a peer that stops reading cannot hold its slot past it.
 //!
 //! Every disk or lock operation a command does runs on the blocking pool; the server itself is
@@ -16,8 +17,8 @@ use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
     write_frame_within, Ask as ControlAsk, Call, ControlError, ControlErrorCode, ControlFrame,
-    Event as ControlEvent, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued,
-    Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
+    Event as ControlEvent, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, FrameReader,
+    PairIssued, Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::agent::follow::FollowQueue;
@@ -27,7 +28,7 @@ use crate::ipc::protocol::IpcError;
 use crate::ipc::registry::{Endpoint, Origin};
 use crate::ipc::ErrorCode;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
@@ -50,6 +51,8 @@ pub struct ServerLimits {
     pub idle_timeout: Duration,
     /// Bound on every server frame write: a peer that stops reading cannot hold its slot.
     pub write_timeout: Duration,
+    /// Calls one session may have running at once (32); one more is refused, by its id.
+    pub max_calls: usize,
 }
 
 impl Default for ServerLimits {
@@ -59,6 +62,7 @@ impl Default for ServerLimits {
             hello_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(90),
             write_timeout: Duration::from_secs(10),
+            max_calls: 32,
         }
     }
 }
@@ -170,6 +174,47 @@ struct SessionAuth {
     persistent: bool,
 }
 
+/// The connections that have not authenticated yet, oldest first.
+#[derive(Default)]
+struct PreAuth {
+    waiting: Mutex<VecDeque<(u64, AbortHandle)>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+/// One connection's place in [`PreAuth`]; dropped once it authenticated (or ended).
+struct PreAuthSlot {
+    pool: Arc<PreAuth>,
+    id: u64,
+}
+
+impl PreAuth {
+    /// Start a connection's task (`start` spawns it). With `max` waiting already, the oldest is
+    /// closed first: a real desktop authenticates in a moment, so what is old here is idle.
+    fn admit(self: &Arc<Self>, max: usize, start: impl FnOnce(PreAuthSlot) -> AbortHandle) {
+        // held over the spawn: the slot's drop waits for its own entry to be there
+        let mut waiting = self.waiting.lock();
+        while waiting.len() >= max {
+            let Some((_, oldest)) = waiting.pop_front() else {
+                break;
+            };
+            log::debug!(target: "control", "closed the oldest connection that had not authenticated: the pre-auth limit is reached");
+            oldest.abort();
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let task = start(PreAuthSlot {
+            pool: Arc::clone(self),
+            id,
+        });
+        waiting.push_back((id, task));
+    }
+}
+
+impl Drop for PreAuthSlot {
+    fn drop(&mut self) {
+        self.pool.waiting.lock().retain(|(id, _)| *id != self.id);
+    }
+}
+
 /// The bound control listener: a standard listener plus its TLS config and host facts, ready to
 /// [`ControlServer::run`] on a tokio runtime.
 pub struct ControlServer {
@@ -230,13 +275,12 @@ impl ControlServer {
         let listener = TcpListener::from_std(self.listener)
             .map_err(|e| format!("the control listener could not start ({})", e.kind()))?;
         log::info!(target: "control", "control listener listening on {}", self.local_addr);
-        // Authenticated sessions get the 16 permits; unauthenticated connections have a
-        // separate, wider pre-auth pool that never consumes a session slot, so idle TCP
-        // connections cannot starve paired desktops.
+        // Authenticated sessions get the 16 permits; unauthenticated connections wait in a
+        // separate, wider pool that never consumes a session slot and never refuses a newcomer.
+        // What remains: a flood faster than a TLS handshake can still push a desktop out.
         let session_permits = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
-        let pre_auth_permits = Arc::new(Semaphore::new(
-            self.limits.max_connections.max(1).saturating_mul(4).max(4),
-        ));
+        let pre_auth = Arc::new(PreAuth::default());
+        let max_pre_auth = self.limits.max_connections.max(1).saturating_mul(4);
         let throttle = Arc::new(Mutex::new(Throttle::default()));
         let mut tasks: JoinSet<()> = JoinSet::new();
         tokio::pin!(shutdown);
@@ -254,23 +298,17 @@ impl ControlServer {
                     match accepted {
                         Ok((stream, peer)) => {
                             let peer_ip = peer.ip();
-                            match Arc::clone(&pre_auth_permits).try_acquire_owned() {
-                                Ok(pending) => {
-                                    let acceptor = self.acceptor.clone();
-                                    let host = Arc::clone(&self.host);
-                                    let public = self.public.clone();
-                                    let limits = self.limits.clone();
-                                    let throttle = Arc::clone(&throttle);
-                                    let session_permits = Arc::clone(&session_permits);
-                                    tasks.spawn(async move {
-                                        handle_connection(stream, acceptor, host, public, limits, peer_ip, throttle, pending, session_permits).await;
-                                    });
-                                }
-                                Err(_) => {
-                                    log::debug!(target: "control", "connection refused: the pre-auth connection limit is reached");
-                                    drop(stream);
-                                }
-                            }
+                            let acceptor = self.acceptor.clone();
+                            let host = Arc::clone(&self.host);
+                            let public = self.public.clone();
+                            let limits = self.limits.clone();
+                            let throttle = Arc::clone(&throttle);
+                            let session_permits = Arc::clone(&session_permits);
+                            pre_auth.admit(max_pre_auth, |slot| {
+                                tasks.spawn(async move {
+                                    handle_connection(stream, acceptor, host, public, limits, peer_ip, throttle, slot, session_permits).await;
+                                })
+                            });
                         }
                         Err(e) => {
                             log::warn!(target: "control", "control accept failed ({})", e.kind());
@@ -325,7 +363,7 @@ async fn handle_connection(
     limits: ServerLimits,
     peer_ip: IpAddr,
     throttle: Arc<Mutex<Throttle>>,
-    _pending_permit: OwnedSemaphorePermit,
+    pre_auth: PreAuthSlot,
     session_permits: Arc<Semaphore>,
 ) {
     let write_timeout = limits.write_timeout;
@@ -385,7 +423,7 @@ async fn handle_connection(
         shutdown_bounded(&mut stream, write_timeout).await;
         return;
     }
-    let Some((auth, session_permit)) = authenticate(
+    let Some((auth, session_permit, watch)) = authenticate(
         &hello,
         &host,
         &mut stream,
@@ -402,8 +440,25 @@ async fn handle_connection(
         shutdown_bounded(&mut stream, write_timeout).await;
         return;
     };
-    let watch = devices::watch(host.data_dir_path(), &auth.device_id);
+    drop(pre_auth);
     session(stream, host, limits, auth, session_permit, watch).await;
+}
+
+/// The session's revoke watch, or `None` when the device is not paired with this token any more.
+/// The watch is there before the check, so a revoke (or a new pairing) that came after the
+/// authentication is seen by one of the two. Asked before the desktop hears that it is in: from
+/// then on it can be asked something at once.
+async fn watch_paired(
+    data_dir: &std::path::Path,
+    auth: &SessionAuth,
+) -> Option<devices::DeviceWatch> {
+    let watch = devices::watch(data_dir, &auth.device_id);
+    let dir = data_dir.to_path_buf();
+    let (device, token_hash) = (auth.device_id.clone(), auth.token_hash.clone());
+    let paired =
+        tokio::task::spawn_blocking(move || devices::device_matches(&dir, &device, &token_hash))
+            .await;
+    matches!(paired, Ok(Ok(true))).then_some(watch)
 }
 
 /// Why a pairing attempt did not create a device: an auth failure (generic `unauthorized`, logged
@@ -411,6 +466,8 @@ async fn handle_connection(
 /// failure after the code verified (logged; the pairing code is restored so it stays usable).
 enum PairFailure {
     Auth(String),
+    /// Every session is in use: the code was right and stays usable.
+    Busy,
     Cap,
     Store(String),
 }
@@ -435,7 +492,7 @@ async fn authenticate(
     host: &Arc<ControlHost>,
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     env: AuthEnv<'_>,
-) -> Option<(SessionAuth, OwnedSemaphorePermit)> {
+) -> Option<(SessionAuth, OwnedSemaphorePermit, devices::DeviceWatch)> {
     let AuthEnv {
         public,
         peer_ip,
@@ -452,12 +509,16 @@ async fn authenticate(
         Ok(super::protocol::HelloAuth::Token(token)) => {
             let token = token.to_string();
             let dir = data_dir.clone();
-            let found = tokio::task::spawn_blocking(move || devices::authenticate(&dir, &token))
-                .await
-                .map_err(|_| "the device store did not finish".to_string());
+            let device_id = hello.device_id.clone();
+            let claimed = hello.replaced_ids.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                devices::authenticate_as(&dir, &token, &device_id, &claimed)
+            })
+            .await
+            .map_err(|_| "the device store did not finish".to_string());
             let record = match found {
-                Ok(Ok(Some(record))) if record.device_id == hello.device_id => record,
-                Ok(Ok(Some(_))) | Ok(Ok(None)) => {
+                Ok(Ok(Some(record))) => record,
+                Ok(Ok(None)) => {
                     refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
@@ -480,6 +541,15 @@ async fn authenticate(
                 .await;
                 return None;
             };
+            let auth = SessionAuth {
+                device_id: record.device_id,
+                token_hash: record.token_hash,
+                persistent: hello.persistent,
+            };
+            let Some(watch) = watch_paired(&data_dir, &auth).await else {
+                refuse(stream, ControlError::unauthorized(), write_timeout).await;
+                return None;
+            };
             let welcome = ControlFrame::Welcome(Welcome {
                 v: PROTOCOL_VERSION,
                 host_id: public.host_id.clone(),
@@ -492,14 +562,7 @@ async fn authenticate(
                 return None;
             }
             throttle.lock().record_success(peer_ip);
-            Some((
-                SessionAuth {
-                    device_id: record.device_id,
-                    token_hash: record.token_hash,
-                    persistent: hello.persistent,
-                },
-                permit,
-            ))
+            Some((auth, permit, watch))
         }
         Ok(super::protocol::HelloAuth::PairCode(code)) => {
             if throttle.lock().is_blocked(peer_ip, Instant::now()) {
@@ -520,7 +583,6 @@ async fn authenticate(
                 return None;
             }
             let code = code.to_string();
-            let data_dir = data_dir.clone();
             let device_id = hello.device_id.clone();
             let name = {
                 let clean = crate::device::clean_name(&hello.device_name);
@@ -532,25 +594,32 @@ async fn authenticate(
             };
             let token = devices::new_token();
             let token_hash = devices::token_hash(&token);
-            let dir = data_dir;
+            let dir = data_dir.clone();
             let add_id = device_id.clone();
             let add_name = name;
             let add_token = token.clone();
-            let paired = tokio::task::spawn_blocking(move || -> Result<(), PairFailure> {
+            let permits = Arc::clone(session_permits);
+            let paired = tokio::task::spawn_blocking(move || {
                 let now = crate::features::recovery::now_ms();
                 let claim = match pairing::claim(&dir, &code, now) {
                     Ok(claim) => claim,
                     Err(why) => return Err(PairFailure::Auth(why)),
                 };
+                // the permit comes between the verified code and the stored device: a wrong code
+                // never takes one, and with none free nothing has been used up
+                let Ok(permit) = permits.try_acquire_owned() else {
+                    let _ = claim.restore();
+                    return Err(PairFailure::Busy);
+                };
                 match devices::add(&dir, &add_id, &add_name, &add_token, now) {
-                    Ok(()) => {
+                    Ok(previous) => {
                         if claim.commit().is_err() {
                             log::warn!(
                                 target: "control",
                                 "the consumed pairing file could not be removed"
                             );
                         }
-                        Ok(())
+                        Ok((permit, previous))
                     }
                     Err(e) if e == devices::CAP_ERROR => {
                         let _ = claim.restore();
@@ -563,8 +632,19 @@ async fn authenticate(
                 }
             })
             .await;
-            match paired {
-                Ok(Ok(())) => {}
+            let (permit, previous) = match paired {
+                Ok(Ok(done)) => done,
+                Ok(Err(PairFailure::Busy)) => {
+                    log::debug!(target: "control", "connection refused: the connection limit is reached");
+                    let _ = send_error(
+                        stream,
+                        0,
+                        ControlError::unavailable("too many connections"),
+                        write_timeout,
+                    )
+                    .await;
+                    return None;
+                }
                 Ok(Err(PairFailure::Auth(why))) => {
                     log::debug!(target: "control", "pairing refused: {why}");
                     throttle.lock().record_failure(peer_ip, Instant::now());
@@ -607,36 +687,37 @@ async fn authenticate(
                     .await;
                     return None;
                 }
-            }
-            // a session permit is taken only after the credential is verified (the pairing
-            // code claimed and the device stored), before the session's PairIssued frame
-            let Ok(permit) = Arc::clone(session_permits).try_acquire_owned() else {
-                log::debug!(target: "control", "connection refused: the connection limit is reached");
-                let _ = send_error(
-                    stream,
-                    0,
-                    ControlError::unavailable("too many connections"),
-                    write_timeout,
-                )
+            };
+            let auth = SessionAuth {
+                device_id,
+                token_hash,
+                persistent: false,
+            };
+            let watch = watch_paired(&data_dir, &auth).await;
+            let delivered = if watch.is_some() {
+                let issued = ControlFrame::PairIssued(PairIssued {
+                    token,
+                    device_id: public.device_id.clone(),
+                });
+                write_frame_within(stream, &issued, write_timeout).await
+            } else {
+                refuse(stream, ControlError::unauthorized(), write_timeout).await;
+                false
+            };
+            let Some(watch) = watch.filter(|_| delivered) else {
+                // the token never arrived: no device that nobody can use, and a desktop that was
+                // paired already keeps the token it has
+                let undone = tokio::task::spawn_blocking(move || {
+                    devices::undo_add(&data_dir, &auth.device_id, &auth.token_hash, previous)
+                })
                 .await;
+                if !matches!(undone, Ok(Ok(()))) {
+                    log::error!(target: "control", "a pairing that was not delivered could not be undone");
+                }
                 return None;
             };
-            let issued = ControlFrame::PairIssued(PairIssued {
-                token,
-                device_id: public.device_id.clone(),
-            });
-            if !write_frame_within(stream, &issued, write_timeout).await {
-                return None;
-            }
             throttle.lock().record_success(peer_ip);
-            Some((
-                SessionAuth {
-                    device_id,
-                    token_hash,
-                    persistent: false,
-                },
-                permit,
-            ))
+            Some((auth, permit, watch))
         }
     }
 }
@@ -903,17 +984,28 @@ impl FollowGate {
                 None
             }
             Some(after) if env.seq <= after => None,
-            Some(_) => Some(env),
+            Some(_) => {
+                self.after = Some(env.seq);
+                Some(env)
+            }
         }
+    }
+
+    /// The chat's next events belong to another stream. `true`: the follower has events of the
+    /// old one, so it must read the note and subscribe again; `false`: it has none yet.
+    fn restart(&mut self) -> bool {
+        self.buffered.clear();
+        self.after.is_some_and(|after| after > 0)
     }
 
     /// The snapshot's `afterSeq` is known: keep only the buffered events after it, in order.
     fn activate(&mut self, after: u64) -> Vec<crate::agent::events::AgentEventEnvelope> {
-        self.after = Some(after);
-        std::mem::take(&mut self.buffered)
+        let kept: Vec<_> = std::mem::take(&mut self.buffered)
             .into_iter()
             .filter(|env| env.seq > after)
-            .collect()
+            .collect();
+        self.after = Some(kept.last().map_or(after, |env| env.seq));
+        kept
     }
 }
 
@@ -945,6 +1037,7 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
         after_seq: 0,
         events: Vec::new(),
         resync: true,
+        stream: None,
     };
     crate::ipc::protocol::to_wire(&snapshot)
         .ok()
@@ -954,6 +1047,26 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
                 snapshot,
             })
         })
+}
+
+/// This follower's stream does not go on (it lagged, or the chat has a new stream): nothing more
+/// is sent on it, and the session loop answers it with a resync, once.
+fn drop_follower(
+    out_tx: &mpsc::UnboundedSender<Outbound>,
+    server_id: u64,
+    dropped: &AtomicBool,
+    hub: &Arc<crate::agent::follow::FollowHub>,
+    hub_id: u64,
+    chat_id: &str,
+) {
+    if !dropped.swap(true, Ordering::AcqRel) {
+        let _ = out_tx.send(Outbound::Lagged {
+            server_id,
+            hub: Arc::clone(hub),
+            hub_id,
+            chat_id: chat_id.to_string(),
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -971,14 +1084,7 @@ fn emit_follow_event(
         return;
     }
     if !queue.try_push() {
-        if !dropped.swap(true, Ordering::AcqRel) {
-            let _ = out_tx.send(Outbound::Lagged {
-                server_id,
-                hub: Arc::clone(hub),
-                hub_id,
-                chat_id: chat_id.to_string(),
-            });
-        }
+        drop_follower(out_tx, server_id, dropped, hub, hub_id, chat_id);
         return;
     }
     let event = match crate::ipc::protocol::to_wire(&env.event) {
@@ -1010,14 +1116,47 @@ fn remove_subscription(subs: &mut HashMap<u64, Subscription>, id: u64) {
     }
 }
 
+/// Write one frame of a session; `false`: the peer is gone and the session ends. A frame that
+/// cannot be encoded (it is over the cap) is the trouble of one call or one follow, not of the
+/// connection: that id gets the error ([`too_large_answer`]) and everything else goes on.
 async fn write_split_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &ControlFrame,
     timeout: Duration,
 ) -> bool {
-    crate::control::protocol::with_deadline(timeout, super::protocol::write_frame(writer, frame))
-        .await
-        .is_ok()
+    let encoded = super::protocol::encode_frame(frame).or_else(|error| {
+        log::warn!(target: "control", "a {} frame could not be sent ({})", frame.tag(), error.code.as_str());
+        match too_large_answer(frame, error) {
+            Some(answer) => super::protocol::encode_frame(&answer),
+            None => Ok(Vec::new()),
+        }
+    });
+    let Ok(bytes) = encoded else {
+        return false;
+    };
+    bytes.is_empty()
+        || super::protocol::with_deadline(timeout, super::protocol::write_bytes(writer, &bytes))
+            .await
+            .is_ok()
+}
+
+/// What the id of a frame that cannot be sent is told instead: its call or its subscription
+/// failed, or its follow has to read the note. `None`: nobody waits for it.
+fn too_large_answer(frame: &ControlFrame, error: ControlError) -> Option<ControlFrame> {
+    match frame {
+        ControlFrame::Reply(Reply { id, to, .. }) => Some(ControlFrame::Reply(Reply {
+            id: *id,
+            to: *to,
+            outcome: Err(error),
+        })),
+        ControlFrame::Subscribed(Subscribed { id, .. }) => Some(ControlFrame::Reply(Reply {
+            id: *id,
+            to: ReplyTo::Call,
+            outcome: Err(error),
+        })),
+        ControlFrame::Event(ControlEvent { id, .. }) => resync_fallback_frame(*id, ""),
+        _ => None,
+    }
 }
 
 async fn send_split_error<W: AsyncWrite + Unpin>(
@@ -1043,7 +1182,8 @@ async fn session(
     mut watch: devices::DeviceWatch,
 ) {
     let write_timeout = limits.write_timeout;
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader, MAX_CONTROL_FRAME_BYTES);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
     let (call_done_tx, mut call_done_rx) = mpsc::unbounded_channel::<CallDone>();
     let mut call_tasks: JoinSet<()> = JoinSet::new();
@@ -1087,6 +1227,7 @@ async fn session(
                             let args = crate::ipc::protocol::to_wire(&FollowSubscribeArgs {
                                 chat_id: chat_id.clone(),
                                 after_seq: Some(u64::MAX),
+                                stream: None,
                             });
                             let snapshot = match args {
                                 Ok(args) => {
@@ -1143,10 +1284,7 @@ async fn session(
                 }
                 continue;
             }
-            r = tokio::time::timeout(
-                limits.idle_timeout,
-                super::protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
-            ) => r,
+            r = reader.next_within(limits.idle_timeout) => r,
         };
         let frame = match read {
             Err(_) => {
@@ -1200,6 +1338,12 @@ async fn session(
                 )
                 .await
                 {
+                    break;
+                }
+            }
+            ControlFrame::Call(Call { id, .. }) if in_flight_calls >= limits.max_calls => {
+                let busy = ControlError::unavailable("too many calls in progress");
+                if !send_split_error(&mut writer, id, busy, write_timeout).await {
                     break;
                 }
             }
@@ -1292,7 +1436,19 @@ async fn session(
                     });
                     // register first, then take the snapshot: events published in between are
                     // buffered and dropped if the snapshot already carries them, or delivered
-                    let hub_id = hub.subscribe(&chat_id, sink);
+                    let restarted: Arc<dyn Fn() + Send + Sync> = {
+                        let (out_tx, hub, dropped) =
+                            (out_tx.clone(), Arc::clone(&hub), Arc::clone(&dropped));
+                        let (hub_id, gate) = (Arc::clone(&hub_id_cell), Arc::clone(&gate));
+                        let chat_id = chat_id.clone();
+                        Arc::new(move || {
+                            if gate.lock().restart() {
+                                let hub_id = hub_id.load(Ordering::Acquire);
+                                drop_follower(&out_tx, id, &dropped, &hub, hub_id, &chat_id);
+                            }
+                        })
+                    };
+                    let hub_id = hub.subscribe(&chat_id, sink, restarted);
                     hub_id_cell.store(hub_id, Ordering::Release);
                     let snapshot =
                         dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await;
@@ -1475,6 +1631,30 @@ pub(crate) async fn dispatch_endpoint(
             Err(IpcError::new(ErrorCode::Internal, "the command failed"))
         }
         Ok(Ok(result)) => result,
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_device_revoked_before_its_watch_exists_gets_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = |token: &str| SessionAuth {
+            device_id: "desk-1".into(),
+            token_hash: devices::token_hash(token),
+            persistent: false,
+        };
+        devices::add(dir.path(), "desk-1", "Desk", "tok", 1).unwrap();
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_some());
+        // between the authentication and the watch: paired again, then revoked
+        devices::add(dir.path(), "desk-1", "Desk", "fresh", 2).unwrap();
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_none());
+        let live = watch_paired(dir.path(), &auth("fresh")).await.unwrap();
+        devices::revoke(dir.path(), "desk-1").unwrap();
+        assert!(live.is_revoked());
+        assert!(watch_paired(dir.path(), &auth("fresh")).await.is_none());
     }
 }
 

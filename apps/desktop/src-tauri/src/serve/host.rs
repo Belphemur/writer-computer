@@ -437,9 +437,15 @@ impl Host for ServeHost {
         timeout: std::time::Duration,
         cancel: &crate::features::scope::CancelToken,
     ) -> Result<serde_json::Value, String> {
+        // a note may still name the id the desktop had before its host name changed
+        let device_id = match self.app_data_dir() {
+            Some(dir) => crate::control::devices::current_id(&dir, device_id)
+                .map_err(|_| "failed:the device store is unavailable".to_string())?,
+            None => device_id.to_string(),
+        };
         self.inner
             .ask_hub
-            .ask_cancellable(device_id, cmd, args, timeout, &|| cancel.is_cancelled())
+            .ask_cancellable(&device_id, cmd, args, timeout, &|| cancel.is_cancelled())
             .map_err(|e| e.to_host_error())
     }
 
@@ -499,6 +505,12 @@ impl IpcHost for ServeHost {
 
     fn feature_live(&self, id: &str) -> bool {
         crate::features::is_live_host(self, id)
+    }
+
+    fn feature_recovery(&self) -> crate::features::runtime::Recovery {
+        self.features_arc()
+            .map(|f| f.containment.recovery())
+            .unwrap_or_default()
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {

@@ -308,6 +308,8 @@ async function resyncFromNote(
       if (next) next.needsNoteRefresh = true;
     }
   } catch (e) {
+    // a follow that was replaced or stopped meanwhile has nothing to say here
+    if (sessions.get(chatId) !== session) return;
     setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
   }
 }

@@ -872,6 +872,7 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
     let budgets = [
         ("host.info", control::HOST_INFO),
         ("credentials.put", control::CREDENTIALS_PUT),
+        ("credentials.delete", control::CREDENTIALS_PUT),
         ("agents.install", control::INSTALL),
         ("agents.update", control::INSTALL),
         ("logs.tail", control::SHORT),
@@ -979,6 +980,7 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
         token: Some(token.clone()),
         pair_code: None,
         persistent: false,
+        replaced_ids: Vec::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1080,6 +1082,7 @@ fn control_calls_time_out_near_the_one_overall_budget_against_a_stalled_handshak
         token: Some("token".into()),
         pair_code: None,
         persistent: false,
+        replaced_ids: Vec::new(),
     };
     let pin = "0".repeat(64);
     let budget = std::time::Duration::from_millis(300);
@@ -2799,6 +2802,8 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         device_id: "device-id".into(),
         vault: "vault".into(),
         features: vec!["code-files".into()],
+        safe_mode: false,
+        crash_disabled: vec!["gateway".into()],
         agents: vec![HostAgent {
             backend: "claude".into(),
             installed: true,
@@ -2822,6 +2827,8 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
     assert_eq!(json["deviceId"], "device-id");
     assert_eq!(json["pairedDevices"], 2);
     assert_eq!(json["features"][0], "code-files");
+    assert_eq!(json["safeMode"], false);
+    assert_eq!(json["crashDisabled"][0], "gateway");
     assert_eq!(json["agents"][0]["backend"], "claude");
     assert_eq!(json["agents"][0]["ok"], true);
     assert_eq!(json["agents"][0]["minVersion"], serde_json::Value::Null);
@@ -3617,6 +3624,7 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
         token: Some("wrong-token".into()),
         pair_code: None,
         persistent: false,
+        replaced_ids: Vec::new(),
     };
     // a silent first address gets its share; the second answers Unauthorized
     let peer = StallingPeer::start();
@@ -4154,6 +4162,32 @@ fn handoff_accepts_a_chat_owned_by_a_replaced_device_id() {
     assert_eq!(summary.owner_epoch, Some(2));
     assert!(md.contains("<!-- writer:handoff "), "{md}");
     assert!(md.contains(&format!("\"from\":\"{old_id}\"")), "{md}");
+
+    // a connection opened before the host name changed takes it back for the id it had then
+    let at_host = chat_store::meta_from_text(&md).unwrap().unwrap();
+    let (back, epoch) = chat_store::handoff(
+        &vault,
+        chat_id,
+        &chat_store::ExpectedWriter::from_meta(&at_host),
+        old_id,
+        chat_store::handoff_comment(&md).unwrap(),
+        9_000,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    let path = chat_store::find(&vault, chat_id).unwrap().unwrap();
+    std::fs::write(&path, &md).unwrap();
+    let adopted = chat_store::adopt_owned_handoff(
+        &vault,
+        chat_id,
+        &current,
+        &back,
+        epoch,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    assert_eq!(adopted.owner_epoch, Some(3));
+    assert_eq!(chat_store::load(&vault, chat_id).unwrap().1, back);
 }
 
 // ----- server mode fix round 9: persistent address update and take without an open tab -----
@@ -4172,6 +4206,15 @@ impl ControlStub {
     fn start(
         identity: &crate::control::identity::ControlIdentity,
         take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
+    ) -> Self {
+        Self::start_losing(identity, take_reply, 0)
+    }
+
+    /// [`Self::start`], closing the connection instead of answering the first `lost` takes.
+    fn start_losing(
+        identity: &crate::control::identity::ControlIdentity,
+        take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
+        mut lost: usize,
     ) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4304,6 +4347,10 @@ impl ControlStub {
                                     crate::ipc::protocol::value_to_json(&args)
                                         .unwrap_or(serde_json::Value::Null),
                                 ));
+                                if cmd == "ownership.take" && lost > 0 {
+                                    lost -= 1;
+                                    break;
+                                }
                                 let outcome = if cmd == "ownership.take" {
                                     match &take_reply {
                                         Some(reply) => crate::ipc::protocol::to_wire(reply)
@@ -4740,6 +4787,101 @@ fn ownership_take_with_no_open_chat_tab_adopts_into_the_open_vault() {
         .unwrap()
         .iter()
         .any(|cmd| cmd == "ownership.take"));
+    if let Some(registry) = server_registry(&app) {
+        registry.stop_all();
+    }
+}
+
+#[test]
+fn a_take_whose_answer_was_lost_is_asked_again_and_adopted() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let root = vault_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(root.clone());
+    }
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "77777777-7777-4777-8777-777777777777";
+    let fixed = note
+        .replace(
+            &crate::agent::chat_store::meta_from_text(&note)
+                .unwrap()
+                .unwrap()
+                .chat_id,
+            chat_id,
+        )
+        .replace(
+            "writer-chat-title: Plan the Q4 review",
+            &format!(
+                "writer-chat-title: Plan the Q4 review\nwriter-chat-owner: {device}\nwriter-chat-owner-epoch: 3\nwriter-chat-owner-at: 1000"
+            ),
+        );
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let stub = ControlStub::start_losing(
+        &identity,
+        Some(crate::control::protocol::OwnershipTakeReply {
+            markdown: fixed,
+            epoch: 3,
+        }),
+        1,
+    );
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "host-1",
+                "name": "Studio",
+                "address": stub.addr.to_string(),
+                "hostId": identity.host_id,
+                "deviceId": "host-device"
+            },
+            "token": "tok",
+            "pin": identity.pin
+        }),
+    )
+    .unwrap();
+    assert!(
+        crate::agent::chat_store::find(&root, chat_id)
+            .unwrap()
+            .is_none(),
+        "the chat note is not present in the vault yet"
+    );
+    let reply = call(
+        &app,
+        "server_ownership_take",
+        json!({"hostId": "host-1", "chatId": chat_id, "requestId": "req-1"}),
+    )
+    .unwrap();
+    assert_eq!(reply["epoch"], 3);
+    let (summary, _) = crate::agent::chat_store::load(&root, chat_id).unwrap();
+    assert_eq!(summary.owner.as_deref(), Some(device.as_str()));
+    assert_eq!(summary.owner_epoch, Some(3));
+    let takes: Vec<_> = stub
+        .call_args
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(cmd, _)| cmd == "ownership.take")
+        .map(|(_, args)| args["requestId"].clone())
+        .collect();
+    assert_eq!(
+        takes,
+        ["req-1", "req-1"],
+        "asked once more, as the same take"
+    );
     if let Some(registry) = server_registry(&app) {
         registry.stop_all();
     }

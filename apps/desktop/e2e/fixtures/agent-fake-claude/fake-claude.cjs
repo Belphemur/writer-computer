@@ -321,6 +321,20 @@ rl.on("line", (raw) => {
     });
     return;
   }
+  if (msg.type === "control_request" && msg.request?.subtype === "cancel_async_message") {
+    // Shape recorded from the real CLI (`queued-cancel`): a line still waiting never runs.
+    const i = inbox.findIndex((m) => m.type === "user" && m.uuid === msg.request.message_uuid);
+    if (i >= 0) inbox.splice(i, 1);
+    out({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: { cancelled: i >= 0 },
+      },
+    });
+    return;
+  }
   inbox.push(msg);
   wake?.();
 });

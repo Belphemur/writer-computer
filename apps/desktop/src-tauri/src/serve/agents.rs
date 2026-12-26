@@ -619,6 +619,56 @@ pub fn import_opencode_auth(
     Ok(true)
 }
 
+/// Take a backend's login off this host: the stored value, and for OpenCode everything it keeps
+/// under its data folder too, because the import left its own copy there. That folder also holds
+/// OpenCode's sessions; the chats are in the vault and continue from their notes. Its files belong
+/// to the agents' user, so a child of that user removes them. No login stored is not an error.
+pub fn forget_login(
+    identity: Option<&SpawnIdentity>,
+    secrets: &PluginSecrets,
+    backend: &str,
+) -> Result<(), String> {
+    let (key, _) = crate::control::commands::backend_credential(backend)
+        .ok_or_else(|| "unknown backend".to_string())?;
+    let store = |_| "the stored login could not be removed".to_string();
+    let imported = secrets
+        .feature_get(CREDENTIAL_OPENCODE_IMPORTED_KEY)
+        .map_err(store)?
+        .is_some();
+    secrets.feature_delete(key).map_err(store)?;
+    if backend != BACKEND_OPENCODE {
+        return Ok(());
+    }
+    let Some(identity) = identity else {
+        // the data folder is the user's own on a server without agent folders: never removed
+        return if imported {
+            Err("OpenCode keeps its own copy: run `opencode auth logout` on the server".into())
+        } else {
+            Ok(())
+        };
+    };
+    let mut cmd = std::process::Command::new("rm");
+    cmd.args(["-rf", "--"])
+        .arg(identity.opencode_dir.join("data"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let removed = crate::process_run::run_to_end(
+        &host_spawner(Some(identity)),
+        cmd,
+        &crate::process_run::RunOptions::new(AUTH_IMPORT_TIMEOUT),
+        crate::process_run::Keep::Ends,
+    )
+    .is_ok_and(|out| !out.timed_out && out.output.ok());
+    if !removed {
+        log::warn!(target: "serve", "the OpenCode login could not be removed");
+        return Err("OpenCode's copy of the login could not be removed".into());
+    }
+    secrets
+        .feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY)
+        .map_err(store)
+}
+
 fn clear_opencode_imported(secrets: &PluginSecrets) {
     let _ = secrets.feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY);
 }

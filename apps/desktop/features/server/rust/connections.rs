@@ -10,7 +10,10 @@ use super::connection::{
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::handoff;
 use crate::agent::session::AgentSessions;
-use crate::control::protocol::{ControlError, OwnershipRequestArgs, OwnershipRequestReply};
+use crate::control::protocol::{
+    ControlError, ControlErrorCode, OwnershipRequestArgs, OwnershipRequestReply, OwnershipTakeArgs,
+    OwnershipTakeCancelArgs, OwnershipTakeCancelReply, OwnershipTakeReply,
+};
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -193,10 +196,13 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
         },
         None => None,
     };
-    // quiesce: stop the chat's live turn/session before summarizing
+    // quiesce: the live turn ends, and the pane saves what it wrote, before anything reads the note
     if let Some(sessions) = &sessions {
-        let _ = sessions.cancel(&label, chat_id);
+        if sessions.quiesce(&label, chat_id) {
+            await_pane_save(&root, chat_id, &markdown);
+        }
     }
+    let expected = handoff::desktop_writer(&root, chat_id, &device_id)?;
     let workspace = state.get(&label);
     let writes: Arc<dyn Writes + Send + Sync> =
         Arc::new(WindowWrites::for_state(label.clone(), workspace));
@@ -220,7 +226,7 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
         &summary,
         &root,
         chat_id,
-        &device_id,
+        &expected,
         Some(device_name),
         host_device_id,
         crate::features::recovery::now_ms() as i64,
@@ -235,6 +241,20 @@ fn desktop_handoff_to_host_with_deadline<R: Runtime>(
     }
     outcome
 }
+
+/// The desktop's notes are written by the pane, half a second after a turn ends. Wait for that
+/// write once a turn was stopped, for a short time: a pane that has nothing to add writes nothing.
+fn await_pane_save(root: &std::path::Path, chat_id: &str, before: &str) {
+    let until = Instant::now() + PANE_SAVE_WAIT;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        if chat_store::load(root, chat_id).is_ok_and(|(_, now)| now != before) {
+            return;
+        }
+    }
+}
+
+const PANE_SAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// Adopt the exact note a host handoff returned (`ownership.take`): writes the local note in
 /// the open window holding the chat with that window's own-write marks and closes the local
@@ -360,13 +380,21 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
 /// (follow, routed actions, handoff, gateway setup) and kept for the app's life.
 pub struct ConnectionRegistry {
     clients: Mutex<HashMap<String, Arc<PersistentClient>>>,
+    /// The takes in flight by request id; `true` once the host acknowledged a cancel.
+    takes: Mutex<HashMap<String, bool>>,
     spawner: Spawner,
 }
+
+/// The whole time of a Take over, repeats included: the host's own deadline and an answer.
+const TAKE_BUDGET: Duration = Duration::from_secs(205);
+/// Between two tries while the host still runs the take whose answer was lost.
+const TAKE_RETRY: Duration = Duration::from_millis(500);
 
 impl ConnectionRegistry {
     pub fn new(spawner: Spawner) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            takes: Mutex::new(HashMap::new()),
             spawner,
         }
     }
@@ -397,6 +425,84 @@ impl ConnectionRegistry {
         }
         guard.insert(host_id, Arc::clone(&client));
         Ok(client)
+    }
+
+    /// Take a chat over from the host. The host may have given it away although its answer never
+    /// came (the connection dropped, a deadline passed), so a lost answer is asked for once more
+    /// under the same request id, within one budget; the client sends it when it is connected
+    /// again. A take that fails for good is cancelled on the host, so it does not commit later.
+    pub fn take_chat(
+        &self,
+        client: &PersistentClient,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<OwnershipTakeReply, ControlError> {
+        self.takes.lock().insert(request_id.to_string(), false);
+        let result = self.take_until(client, chat_id, request_id, Instant::now() + TAKE_BUDGET);
+        self.takes.lock().remove(request_id);
+        result
+    }
+
+    fn take_until(
+        &self,
+        client: &PersistentClient,
+        chat_id: &str,
+        request_id: &str,
+        deadline: Instant,
+    ) -> Result<OwnershipTakeReply, ControlError> {
+        let args = OwnershipTakeArgs {
+            chat_id: chat_id.to_string(),
+            request_id: Some(request_id.to_string()),
+        };
+        let mut lost = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match client.call_typed("ownership.take", Some(&args), Some(left)) {
+                Ok(reply) => return Ok(reply),
+                Err(error) => error,
+            };
+            let no_answer = matches!(
+                error.code,
+                ControlErrorCode::Unavailable | ControlErrorCode::Timeout
+            );
+            match error.code {
+                _ if no_answer && !lost => lost = true,
+                // the take whose answer was lost still runs there
+                ControlErrorCode::Conflict if lost => std::thread::sleep(TAKE_RETRY),
+                _ if no_answer => {
+                    let _ = self.cancel_take(client, chat_id, request_id);
+                    return Err(error);
+                }
+                _ => return Err(error),
+            }
+            let cancelled = self.takes.lock().get(request_id) == Some(&true);
+            if cancelled || Instant::now() >= deadline {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Cancel a take on the host. `true`: it will never move the chat, and its repeats stop.
+    pub fn cancel_take(
+        &self,
+        client: &PersistentClient,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<bool, ControlError> {
+        let reply: OwnershipTakeCancelReply = client.call_typed(
+            "ownership.take_cancel",
+            Some(&OwnershipTakeCancelArgs {
+                chat_id: chat_id.to_string(),
+                request_id: request_id.to_string(),
+            }),
+            None,
+        )?;
+        if reply.cancelled {
+            if let Some(cancelled) = self.takes.lock().get_mut(request_id) {
+                *cancelled = true;
+            }
+        }
+        Ok(reply.cancelled)
     }
 
     pub fn is_connected(&self, host_id: &str) -> bool {

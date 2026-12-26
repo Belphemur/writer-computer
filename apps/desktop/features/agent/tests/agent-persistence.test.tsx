@@ -62,6 +62,7 @@ import {
   configureChatPersistenceForTests,
   flushAgentChats,
   notifyChatSaveErrorForTests,
+  regenerateChatTitle,
   resetAgentStoreForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
@@ -915,6 +916,55 @@ describe("autosave from the store", () => {
       expect(get().chats[id]!.localNotice).toContain("another device");
       await vi.waitFor(() => expect(close).toHaveBeenCalledWith({ chatId: id }));
       expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("a chat an action reclaimed for this device is saved with the owner the action answered", async () => {
+    const row = { ...SUMMARY, owner: "dev-old", ownerEpoch: 1 };
+    const { client, saves } = fakeHistory({
+      list: vi.fn(async () => [row]),
+      load: vi.fn(async () => ({
+        summary: row,
+        markdown: serializeChatNote(NOTE_DOC({ owner: "dev-old", ownerEpoch: 1 })),
+        readOnly: false,
+      })),
+      action: vi.fn(async () => ({ ...row, pinned: true, owner: "dev-new", ownerEpoch: 2 })),
+      regenerateTitle: vi.fn(async () => ({
+        status: "done" as const,
+        summary: { ...row, title: "New title", owner: "dev-newer", ownerEpoch: 3 },
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    resetStore();
+    act(() => get().openPane());
+    await get().openSavedChat("saved-1");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<HistoryList onOpen={() => {}} client={client} now={() => 2000} />);
+      });
+      await act(async () => {});
+      const line = container.querySelector<HTMLElement>('[data-agent-history-row="saved-1"]')!;
+      await act(async () => {
+        line.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click();
+      });
+      const pin = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Pin",
+      )!;
+      await act(async () => pin.click());
+      await act(async () => {});
+      await act(async () => void (await get().sendMessage("next message")));
+      await act(async () => void (await settle(40)));
+      expect(saves[0]).toMatchObject({ owner: "dev-new", epoch: 2 });
+      // a title is a write too
+      await act(async () => void (await regenerateChatTitle("saved-1")));
+      expect(get().notes["saved-1"]!.meta).toMatchObject({ owner: "dev-newer", ownerEpoch: 3 });
     } finally {
       act(() => root.unmount());
       container.remove();

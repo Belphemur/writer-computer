@@ -2691,3 +2691,41 @@ fn viewing_an_unowned_note_writes_nothing_and_claiming_keeps_updated_at() {
         "a claim never advances updated_at"
     );
 }
+
+#[test]
+fn a_save_with_the_owner_an_action_answered_is_accepted() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let app = TempDir::new().unwrap();
+    let old = crate::device::identity_on(app.path(), "host-a").unwrap().id;
+    claim_if_unowned(&root, ID, &old, 1000, &Quiet).unwrap();
+    // the host name changed: the action reclaims the chat for the device's new id
+    let new = crate::device::identity_on(app.path(), "host-b").unwrap().id;
+    let pinned = action_with(
+        &root,
+        ID,
+        ChatAction::Pin,
+        None,
+        true,
+        &ExpectedWriter::at(Some(old), Some(1)),
+        Some(&new),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (pinned.owner.as_deref(), pinned.owner_epoch),
+        (Some(new.as_str()), Some(2))
+    );
+    let text = load(&root, ID).unwrap().1;
+    let saved = save_with(
+        &root,
+        ID,
+        &text,
+        None,
+        &ExpectedWriter::at(pinned.owner, pinned.owner_epoch),
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(saved.owner, Some(new));
+}

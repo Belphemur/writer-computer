@@ -2,7 +2,9 @@
 //! atomic, no symlink) holds `{ "devices": [ { "deviceId", "name", "tokenHash", "createdAt" } ] }`.
 //! Only the lowercase hex SHA-256 of each 64-character hex device token (32 bytes from two
 //! UUIDv4 draws, 244 random bits) is stored; the plaintext token is returned once in `PairIssued`
-//! and never written on the host.
+//! and never written on the host. A record also keeps the ids its token stood for before the
+//! desktop's host name changed (`replacedIds`): the chats and questions of an old id stay the
+//! device's.
 
 use super::identity::ensure_control_dir;
 use super::sha256_hex;
@@ -27,6 +29,10 @@ pub struct DeviceRecord {
     pub name: String,
     pub token_hash: String,
     pub created_at: u64,
+    /// The ids this device was paired under before, newest first: each was the record's id when
+    /// this same token presented the next one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -94,16 +100,86 @@ pub fn list(data_dir: &Path) -> Result<Vec<DeviceRecord>, String> {
 /// Authenticate a device token: the record whose stored hash matches (constant-time compare), or
 /// `None`. Every stored hash is compared so a hit does not short-circuit visibly.
 pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>, String> {
-    let computed = token_hash(token);
     let _guard = DEVICES_LOCK.lock();
     let doc = load_doc(data_dir)?;
-    let mut matched: Option<DeviceRecord> = None;
-    for record in &doc.devices {
+    Ok(position_of_token(&doc, token).map(|i| doc.devices[i].clone()))
+}
+
+fn position_of_token(doc: &DevicesDoc, token: &str) -> Option<usize> {
+    let computed = token_hash(token);
+    let mut matched = None;
+    for (i, record) in doc.devices.iter().enumerate() {
         if crate::ipc::protocol::token_matches(&record.token_hash, &computed) {
-            matched = Some(record.clone());
+            matched = Some(i);
         }
     }
-    Ok(matched)
+    matched
+}
+
+/// Authenticate the device that presents `token` as `device_id`: its record, or `None`.
+///
+/// A desktop whose host name changed goes by a new id and names the old ones in `claimed`. The
+/// token is the proof: when the record it opens is stored under one of them, the record moves to
+/// the new id. Refused, with nothing changed: an id that is not valid, this host's own, or
+/// another record's (one paired desktop never takes the place of another).
+pub fn authenticate_as(
+    data_dir: &Path,
+    token: &str,
+    device_id: &str,
+    claimed: &[String],
+) -> Result<Option<DeviceRecord>, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let mut doc = load_doc(data_dir)?;
+    let Some(at) = position_of_token(&doc, token) else {
+        return Ok(None);
+    };
+    if doc.devices[at].device_id == device_id {
+        return Ok(Some(doc.devices[at].clone()));
+    }
+    let old = doc.devices[at].device_id.clone();
+    let taken = doc.devices.iter().any(|r| r.device_id == device_id)
+        || crate::device::existing_id(data_dir).is_some_and(|host| host == device_id);
+    if !claimed.contains(&old) || !crate::device::valid_id(device_id) || taken {
+        return Ok(None);
+    }
+    let record = &mut doc.devices[at];
+    record.device_id = device_id.to_string();
+    record.replaced_ids.retain(|id| id != device_id);
+    record.replaced_ids.insert(0, old.clone());
+    record
+        .replaced_ids
+        .truncate(super::protocol::MAX_REPLACED_IDS);
+    let record = record.clone();
+    store_doc(data_dir, &doc)?;
+    // the sessions still open under the old id end; the desktop connects again as the new one
+    notify_revoked(data_dir, &old);
+    Ok(Some(record))
+}
+
+/// The ids the paired device `device_id` had before (see [`DeviceRecord::replaced_ids`]).
+pub fn replaced_ids(data_dir: &Path, device_id: &str) -> Result<Vec<String>, String> {
+    let _guard = DEVICES_LOCK.lock();
+    Ok(load_doc(data_dir)?
+        .devices
+        .into_iter()
+        .find(|r| r.device_id == device_id)
+        .map(|r| r.replaced_ids)
+        .unwrap_or_default())
+}
+
+/// The id the device that a note calls `id` is paired under now: `id` itself unless a record
+/// replaced it.
+pub fn current_id(data_dir: &Path, id: &str) -> Result<String, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let doc = load_doc(data_dir)?;
+    if doc.devices.iter().any(|r| r.device_id == id) {
+        return Ok(id.to_string());
+    }
+    Ok(doc
+        .devices
+        .into_iter()
+        .find(|r| r.replaced_ids.iter().any(|old| old == id))
+        .map_or_else(|| id.to_string(), |r| r.device_id))
 }
 
 /// Live-session watches: a revocation closes the device's authenticated sessions promptly, even
@@ -182,33 +258,67 @@ pub fn device_matches(data_dir: &Path, device_id: &str, token_hash: &str) -> Res
 }
 
 /// Store a newly paired desktop (or replace the record of an already-paired device id with its
-/// fresh token and name). Capped at [`MAX_DEVICES`]; refuses to grow past the cap.
+/// fresh token and name). Capped at [`MAX_DEVICES`]; refuses to grow past the cap. The sessions
+/// the replaced token opened end at once. Answers the record it replaced, for [`undo_add`].
 pub fn add(
     data_dir: &Path,
     device_id: &str,
     name: &str,
     token: &str,
     created_at: u64,
-) -> Result<(), String> {
+) -> Result<Option<DeviceRecord>, String> {
     let _guard = DEVICES_LOCK.lock();
     let mut doc = load_doc(data_dir)?;
-    let record = DeviceRecord {
+    let mut record = DeviceRecord {
         device_id: device_id.to_string(),
         name: name.to_string(),
         token_hash: token_hash(token),
         created_at,
+        replaced_ids: Vec::new(),
     };
-    if let Some(existing) = doc
+    let previous = if let Some(existing) = doc
         .devices
         .iter_mut()
         .find(|r| r.device_id == record.device_id)
     {
-        *existing = record;
+        record.replaced_ids = existing.replaced_ids.clone();
+        Some(std::mem::replace(existing, record))
     } else {
         if doc.devices.len() >= MAX_DEVICES {
             return Err(CAP_ERROR.into());
         }
         doc.devices.push(record);
+        None
+    };
+    store_doc(data_dir, &doc)?;
+    if previous.is_some() {
+        notify_revoked(data_dir, device_id);
+    }
+    Ok(previous)
+}
+
+/// Take back an [`add`] whose token never reached the desktop: the record it replaced is there
+/// again, or the new one is gone. Nothing happens when the record has moved on since.
+pub fn undo_add(
+    data_dir: &Path,
+    device_id: &str,
+    token_hash: &str,
+    previous: Option<DeviceRecord>,
+) -> Result<(), String> {
+    let _guard = DEVICES_LOCK.lock();
+    let mut doc = load_doc(data_dir)?;
+    let Some(at) = doc
+        .devices
+        .iter()
+        .position(|r| r.device_id == device_id && r.token_hash == token_hash)
+    else {
+        return Ok(());
+    };
+    match previous {
+        Some(previous) => doc.devices[at] = previous,
+        None => {
+            doc.devices.remove(at);
+        }
     }
     store_doc(data_dir, &doc)
 }
@@ -299,6 +409,24 @@ mod tests {
         assert!(revoke(dir.path(), "d1").unwrap());
         assert!(!revoke(dir.path(), "d1").unwrap());
         assert!(list(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pairing_whose_token_never_arrived_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(add(dir.path(), "d1", "Desk", "first", 1).unwrap().is_none());
+        let before = list(dir.path()).unwrap();
+        // a new device goes away again
+        add(dir.path(), "d2", "Other", "lost", 2).unwrap();
+        undo_add(dir.path(), "d2", &token_hash("lost"), None).unwrap();
+        assert_eq!(list(dir.path()).unwrap(), before);
+        // a desktop that pairs again keeps the token it has
+        let previous = add(dir.path(), "d1", "Desk", "lost", 3).unwrap();
+        undo_add(dir.path(), "d1", &token_hash("lost"), previous).unwrap();
+        assert!(authenticate(dir.path(), "first").unwrap().is_some());
+        // a record that moved on is left alone
+        undo_add(dir.path(), "d1", &token_hash("lost"), None).unwrap();
+        assert_eq!(list(dir.path()).unwrap(), before);
     }
 
     #[test]

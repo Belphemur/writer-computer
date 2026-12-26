@@ -8,6 +8,7 @@ import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { branchAgentChat, regenerateAgentChatTitle } from "@features/agent/web/hooks/agent-api";
 import { useBranching } from "@features/agent/web/hooks/use-agent";
 import {
+  adoptChatSummary,
   applyOwnershipRefusal,
   discardDeletedChat,
   isOwnershipRefusal,
@@ -461,7 +462,10 @@ export function HistoryList({
         chat.ownerEpoch ?? null,
       );
       // a rename moves the note's file (its name follows its title): the open tab follows
-      if (done) followChatNoteRename(chat.path, done.path);
+      if (done) {
+        followChatNoteRename(chat.path, done.path);
+        adoptChatSummary(done);
+      }
       // a deliberate delete closes the open tab (its note is gone; nothing is saved back)
       if (action === "delete") discardDeletedChat(chat.chatId);
       setRenaming(null);

@@ -71,6 +71,11 @@ pub enum AgentNotification {
     Error {
         message: String,
     },
+    /// The chat's text cannot be written to its note (`problem`), or it can again (`None`). A
+    /// notice, not the turn's result: the agent goes on answering.
+    Saving {
+        problem: Option<String>,
+    },
     /// The off-pump answer to a `/take` ownership request (the thread that ran
     /// [`AgentPort::request_ownership`] posts it back through the engine's notification queue).
     OwnershipAnswered {
