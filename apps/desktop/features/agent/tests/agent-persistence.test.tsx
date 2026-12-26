@@ -44,7 +44,7 @@ import {
   recordSteer,
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
-import type { AgentEvent, ChatSummary, HandOff } from "@features/agent/web/lib/events";
+import type { AgentEvent, ChatSummary, ContextRef, HandOff } from "@features/agent/web/lib/events";
 import {
   canStop,
   createChat,
@@ -62,6 +62,7 @@ import {
   configureChatPersistenceForTests,
   flushAgentChats,
   notifyChatSaveErrorForTests,
+  refreshOwnership,
   resetAgentStoreForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
@@ -2047,15 +2048,6 @@ describe("openSavedChat", () => {
     const landed: ChatHistoryClient["save"] = async (a) => ({ ...SUMMARY, chatId: a.chatId });
     const draft = (id: string) => get().drafts[id]?.text ?? "";
 
-    it("is back in the composer after a Matrix take", async () => {
-      const { id } = await savedChat(landed);
-      await get().sendMessage("the second message");
-      notifyChatMovedToServer(id);
-      await settle(20);
-      expect(get().chats[id]!.ownershipRefused).toBe(true);
-      expect(draft(id)).toBe("the second message");
-    });
-
     it("is not the only one that comes back: each unsaved message does, in order", async () => {
       const { id, mock } = await savedChat(landed);
       await get().sendMessage("the second message");
@@ -2093,34 +2085,6 @@ describe("openSavedChat", () => {
       }
     });
 
-    it("is back in the composer when Move to server replaces the transcript", async () => {
-      let broken = false;
-      const { id } = await savedChat(async (a) => {
-        if (broken) throw new Error("disk full");
-        return landed(a);
-      });
-      broken = true;
-      await get().sendMessage("the second message");
-      const remove = agentRemoteChatContributions.add("test.move", {
-        id: "test.move",
-        owner: "test",
-        remoteChat: () => null,
-        moveTarget: () =>
-          ({
-            ownerDeviceId: "host-1",
-            state: "remote-offline",
-            moveToServer: async () => ({ markdown: serializeChatNote(NOTE_DOC()), epoch: 2 }),
-          }) as never,
-      });
-      try {
-        expect(await moveRemoteChatToServer(id)).toEqual({ ok: true });
-      } finally {
-        remove();
-      }
-      expect(JSON.stringify(get().chats[id]!.turns)).not.toContain("the second message");
-      expect(draft(id)).toBe("the second message");
-    });
-
     it("a steer the user stopped before it went out does not come back later", async () => {
       const { id } = await savedChat(landed, 15);
       void get().sendMessage("go on");
@@ -2133,6 +2097,458 @@ describe("openSavedChat", () => {
       notifyChatMovedToServer(id);
       await settle(20);
       expect(draft(id)).not.toContain("no, wait");
+    });
+
+    /** Text the user wrote ends in the note or in the composer, once: every place it can be in, for
+     *  every way its chat stops being writable here or its send is replaced. */
+    describe("text the user wrote", () => {
+      const TEXT = "KEEP THIS TEXT";
+      const MORE = "AND THIS TOO";
+      const IMAGE: ContextRef = { kind: "image", path: ".chats/images/a.png" };
+      const event = (e: object) => e as AgentEvent;
+      const started = event({
+        type: "session-started",
+        sessionId: "s-1",
+        model: null,
+        cwd: "/",
+        permissionMode: null,
+        tools: [],
+        slashCommands: [],
+      });
+      const working = event({ type: "text-delta", messageId: "m", blockIndex: 0, text: "so" });
+      const finished = (reason: string) =>
+        event({ type: "turn-finished", reason, durationMs: 1, isError: false, errors: [] });
+      const ended = event({
+        type: "session-ended",
+        reason: "closed",
+        exitCode: null,
+        signal: null,
+      });
+
+      /** A chat with one saved turn, over a backend that answers as Rust does: it emits nothing by
+       *  itself, and refuses everything for a session that is closed or being handed off. Saves run
+       *  when they are flushed. */
+      async function scene() {
+        const at = {
+          id: "",
+          /** The note as the last save that landed left it. */
+          note: "",
+          /** Why saves are refused now. */
+          refused: null as string | null,
+          missing: false,
+          /** A handoff to a server is under way. */
+          gate: false,
+          session: false,
+          /** The CLI does not know the session any more. */
+          lost: false,
+          failNextSend: false,
+          /** Sends, and saves, are answered by `release`. */
+          hold: false,
+          holdSaves: false,
+          /** The CLI has already taken every line it was given. */
+          keepsLines: false,
+          release: () => {},
+          emit: (...events: AgentEvent[]) => get().ingest(at.id, events, 0),
+          /** A turn runs, and its message is saved. */
+          run: async () => {
+            await get().sendMessage("go on");
+            at.emit(working);
+            await flushAgentChats();
+          },
+          write: (text: string, opts?: { steer?: boolean }) => {
+            get().addDraftImages(at.id, [IMAGE]);
+            return get().sendMessage(text, opts);
+          },
+        };
+        const gated = () => {
+          if (at.gate) throw new Error("a handoff is in progress for this chat");
+        };
+        const released = () =>
+          new Promise<void>((resolve) => {
+            const before = at.release;
+            at.release = () => (before(), resolve());
+          });
+        const take = async () => {
+          gated();
+          if (!at.session) throw new Error("cannot send: Ended");
+          if (at.failNextSend) {
+            at.failNextSend = false;
+            throw new Error("pipe closed");
+          }
+          if (at.hold) await released();
+          return handOff();
+        };
+        const { client } = fakeHistory({
+          save: async (a) => {
+            if (at.holdSaves) await released();
+            if (at.refused) throw new Error(at.refused);
+            at.note = a.markdown;
+            return { ...SUMMARY, chatId: a.chatId };
+          },
+          peek: async () => {
+            if (at.missing) throw new Error(CHAT_NOT_FOUND);
+            return {
+              summary: SUMMARY,
+              markdown: at.refused
+                ? serializeChatNote(NOTE_DOC({ owner: "host-1", ownerEpoch: 2 }))
+                : at.note,
+              readOnly: at.refused !== null,
+            };
+          },
+          load: async () => ({
+            summary: { ...SUMMARY, chatId: at.id },
+            markdown: at.note,
+            readOnly: at.refused !== null,
+          }),
+        });
+        configureChatPersistenceForTests({
+          history: client,
+          delayMs: 60_000,
+          reload: async () => false,
+        });
+        configureAgentRuntimeForTests({
+          ...createMockAgentClient({ goldens: g }),
+          start: async (a) => {
+            gated();
+            if (at.lost && a.resumeSessionId)
+              throw new Error("No conversation found with session ID");
+            at.session = true;
+            return { chatId: a.chatId, sessionId: "s-1" };
+          },
+          send: take,
+          steer: take,
+          queue: take,
+          unqueue: async () => {
+            if (!at.session) throw new Error("cannot remove: Ended");
+            return !at.keepsLines;
+          },
+          cancel: async () => handOff(true),
+          close: async () => {
+            at.session = false;
+            return handOff();
+          },
+        });
+        resetStore();
+        useAgentStore.setState({ written: {} });
+        get().openPane();
+        at.id = get().activeChatId!;
+        await get().sendMessage("first");
+        at.emit(started, finished("completed"));
+        await flushAgentChats();
+        return at;
+      }
+      type Scene = Awaited<ReturnType<typeof scene>>;
+
+      /** Where the text is: `ready` brings the chat there, `write` is what the user does. */
+      const places: Record<
+        string,
+        { ready?: (s: Scene) => unknown; write: (s: Scene) => unknown }
+      > = {
+        "typed, not sent": {
+          write: (s) => {
+            get().addDraftImages(s.id, [IMAGE]);
+            get().setDraft(s.id, { text: TEXT });
+          },
+        },
+        "sent, not saved": { write: (s) => s.write(TEXT) },
+        "sent, the backend not answering yet": {
+          write: (s) => {
+            s.hold = true;
+            void s.write(TEXT);
+          },
+        },
+        "queued in the CLI": { ready: (s) => s.run(), write: (s) => s.write(TEXT) },
+        "queued in Writer": {
+          ready: (s) => s.run(),
+          write: (s) => {
+            s.failNextSend = !s.gate;
+            return s.write(TEXT);
+          },
+        },
+        "queued, with more text being merged": {
+          ready: (s) => s.run(),
+          write: async (s) => {
+            await s.write(TEXT);
+            void get().sendMessage(MORE);
+          },
+        },
+        "queued a moment ago, its turn to be handled not come": {
+          ready: (s) => s.run(),
+          write: (s) => void s.write(TEXT),
+        },
+        "taken by the CLI mid-turn, not saved": {
+          ready: async (s) => {
+            await s.run();
+            await s.write(TEXT);
+            const { id } = get().queued[s.id]!;
+            s.emit(event({ type: "message-received", messageId: id }));
+          },
+          write: () => {},
+        },
+        "steered into the turn": {
+          ready: (s) => s.run(),
+          write: (s) => s.write(TEXT, { steer: true }),
+        },
+        "steered, the backend not answering yet": {
+          ready: (s) => s.run(),
+          write: (s) => {
+            s.hold = true;
+            void s.write(TEXT, { steer: true });
+          },
+        },
+        "sent again by Retry": {
+          write: async (s) => {
+            s.failNextSend = !s.gate;
+            await s.write(TEXT);
+            await get().retry();
+          },
+        },
+        "saved as not sent, then sent again by Retry": {
+          ready: async (s) => {
+            s.failNextSend = true;
+            await s.write(TEXT);
+            await flushAgentChats();
+          },
+          write: () => get().retry(),
+        },
+        "sent again to a new session": {
+          ready: (s) => {
+            s.emit(ended);
+            s.session = false;
+            s.lost = true;
+          },
+          write: (s) => s.write(TEXT),
+        },
+        "sent again to a new session, and saved": {
+          ready: async (s) => {
+            s.emit(ended);
+            s.session = false;
+            s.lost = true;
+            await s.write(TEXT);
+            await flushAgentChats();
+          },
+          write: () => {},
+        },
+      };
+
+      /** What happens to the chat: `before` the text is written, and after. */
+      const happenings: Record<
+        string,
+        { before?: (s: Scene) => void; run: (s: Scene) => unknown }
+      > = {
+        "a Matrix take": {
+          run: (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            notifyChatMovedToServer(s.id);
+          },
+        },
+        "a Matrix take under way when it is written": {
+          before: (s) => void (s.gate = true),
+          run: async (s) => {
+            // the take stops the turn first; what waited behind it goes out and is refused
+            if (get().chats[s.id]!.state !== "idle") s.emit(finished("interrupted"));
+            await settle(5);
+            // the summary takes seconds, so a save lands before the host has the chat
+            await flushAgentChats();
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            s.gate = false;
+            notifyChatMovedToServer(s.id);
+          },
+        },
+        "a save refused after another desktop took it": {
+          run: async (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            await flushAgentChats();
+            notifyChatSaveErrorForTests(s.id, new Error(CHAT_OWNERSHIP_REFUSED));
+          },
+        },
+        "another owner on disk": {
+          run: async (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            await refreshOwnership(s.id);
+            // a running chat does not read its note: its next save says it
+            await settle(5);
+            await flushAgentChats();
+          },
+        },
+        "Move to server": {
+          run: async (s) => {
+            const remove = agentRemoteChatContributions.add("test.move", {
+              id: "test.move",
+              owner: "test",
+              remoteChat: () => null,
+              moveTarget: () =>
+                ({
+                  ownerDeviceId: "host-1",
+                  state: "remote-offline",
+                  moveToServer: async () => {
+                    s.refused = CHAT_OWNERSHIP_REFUSED;
+                    return { markdown: s.note, epoch: 2 };
+                  },
+                }) as never,
+            });
+            await moveRemoteChatToServer(s.id).finally(remove);
+          },
+        },
+        "Move to server while saves fail": {
+          run: async (s) => {
+            s.refused = "disk full";
+            await happenings["Move to server"]!.run(s);
+          },
+        },
+        "a missing note, saved as a new one": {
+          run: async (s) => {
+            s.missing = true;
+            notifyChatSaveErrorForTests(s.id, new Error(CHAT_NOT_FOUND));
+            s.release();
+            await settle(5);
+            get().saveMissingChatAsNewNote(s.id);
+            await settle(5);
+            await flushAgentChats();
+          },
+        },
+        "its session closed": {
+          run: async (s) => {
+            s.session = false;
+            s.emit(ended);
+            s.release();
+            await settle(5);
+            await flushAgentChats();
+          },
+        },
+        "its tab closed, the save refused, and opened again": {
+          run: async (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            get().closeChat(s.id);
+            await settle(5);
+            await get().openSavedChat(s.id);
+          },
+        },
+        "its tab closed and opened again": {
+          run: async (s) => {
+            get().closeChat(s.id);
+            await settle(5);
+            await get().openSavedChat(s.id);
+          },
+        },
+      };
+
+      const times = (text: string, part: string) => text.split(part).length - 1;
+
+      for (const [place, { ready, write }] of Object.entries(places))
+        for (const [happening, { before, run }] of Object.entries(happenings))
+          it(`${place}; ${happening}`, async () => {
+            const s = await scene();
+            await ready?.(s);
+            before?.(s);
+            await write(s);
+            await run(s);
+            s.release();
+            await settle(5);
+            const { messages } = parseChatNote(s.note);
+            const note = messages.map((m) => m.text);
+            const draft = get().drafts[s.id];
+            // refused by the handoff: not left as "not sent" in the note the server owns now
+            if (before) expect(messages.filter((m) => m.unsent)).toEqual([]);
+            // nor on a card with its own Retry, for the handoff may still fail
+            if (before && draft?.text.includes(TEXT))
+              expect(JSON.stringify(get().chats[s.id]!.turns)).not.toContain(TEXT);
+            for (const part of place.includes("more text") ? [TEXT, MORE] : [TEXT])
+              expect({
+                part,
+                note: times(note.join("\n"), part),
+                composer: times(draft?.text ?? "", part),
+              }).toSatisfy(
+                (r: { note: number; composer: number }) => r.note + r.composer === 1,
+                "in the note or in the composer, once",
+              );
+            // what it carried comes back with it
+            if (draft?.text.includes(TEXT)) expect(draft.mentions).toEqual([IMAGE]);
+            // nothing is left that cannot be sent or removed
+            expect(get().queued[s.id]).toBeUndefined();
+            expect(Object.values(get().written).filter((l) => l.chatId === s.id)).toEqual([]);
+          });
+
+      it("a send that Retry replaced while a save holds it comes back only if that save fails", async () => {
+        for (const fails of [true, false]) {
+          const s = await scene();
+          s.failNextSend = true;
+          await s.write(TEXT);
+          s.holdSaves = true;
+          const saving = flushAgentChats();
+          await get().retry();
+          s.refused = fails ? CHAT_OWNERSHIP_REFUSED : null;
+          notifyChatMovedToServer(s.id);
+          s.release();
+          await saving;
+          await settle(5);
+          expect(times(s.note, TEXT)).toBe(fails ? 0 : 1);
+          expect(get().drafts[s.id]?.text ?? "").toBe(fails ? TEXT : "");
+        }
+      });
+
+      it("a line the CLI lost after a later one became the chip is back in the composer", async () => {
+        const s = await scene();
+        await s.run();
+        s.keepsLines = true;
+        await s.write(TEXT);
+        const { id } = get().queued[s.id]!;
+        await get().sendMessage(MORE);
+        s.emit(event({ type: "steer-undelivered", messageId: id }));
+        expect(get().queued[s.id]!.text).toBe(MORE);
+        expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
+      });
+
+      it("Send now sends what was added to the chip while the CLI was asked", async () => {
+        const s = await scene();
+        await s.run();
+        await s.write(TEXT);
+        const sending = get().sendNow("");
+        const adding = get().sendMessage(MORE);
+        await Promise.all([sending, adding]);
+        await settle(5);
+        await flushAgentChats();
+        expect(get().queued[s.id]).toBeUndefined();
+        expect(parseChatNote(s.note).messages.map((m) => m.text)).toContain(`${TEXT}\n\n${MORE}`);
+      });
+
+      it("sending an undelivered steer again leaves what is typed in the composer", async () => {
+        const s = await scene();
+        get().addDraftImages(s.id, [IMAGE]);
+        get().setDraft(s.id, { text: TEXT });
+        // the card's Retry
+        await get().sendNow("the steer");
+        expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
+        expect(get().chats[s.id]!.turns.at(-1)!.user).toMatchObject({
+          text: "the steer",
+          context: [],
+        });
+      });
+
+      it("a note changed on disk does not drop a message whose save failed", async () => {
+        const s = await scene();
+        s.refused = "disk full";
+        await s.write(TEXT);
+        s.emit(finished("completed"));
+        await flushAgentChats();
+        s.refused = null;
+        await refreshOwnership(s.id);
+        await get().sendMessage("next");
+        await flushAgentChats();
+        expect(times(s.note, TEXT)).toBe(1);
+      });
+
+      it("Retry does nothing in a chat another device has", async () => {
+        const s = await scene();
+        s.failNextSend = true;
+        await s.write(TEXT);
+        await flushAgentChats();
+        s.refused = CHAT_OWNERSHIP_REFUSED;
+        notifyChatSaveErrorForTests(s.id, new Error(CHAT_OWNERSHIP_REFUSED));
+        const before = get().chats[s.id]!.turns;
+        await get().retry();
+        expect(get().chats[s.id]).toMatchObject({ state: "ended", turns: before });
+      });
     });
   });
 

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
 import { logger } from "@/lib/logger";
+import { newestQuestion } from "@/lib/newest";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
 import { agentSummary, backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
@@ -95,6 +96,7 @@ export function ServerSetupDialog({
     input: string;
     running: boolean;
   } | null>(null);
+  /** The login that runs now, a new object for each: a stopped one is known by it. */
   const claudeRef = useRef<{ id: string | null; running: boolean }>({
     id: null,
     running: false,
@@ -134,20 +136,28 @@ export function ServerSetupDialog({
     return hit ? hit.local : name === "default";
   };
 
-  const refreshInfo = useCallback(async (id: string) => {
-    try {
-      const next = await ipc.hostInfo(id);
-      setInfo(next);
-      setInfoError(null);
-      for (const backend of runnableBackends(next)) {
-        const ok = await ipc.credentialsStatus(id, backend).catch(() => false);
-        setConfigured((c) => ({ ...c, [backend]: ok }));
+  const [newestInfo] = useState(() => newestQuestion());
+  const refreshInfo = useCallback(
+    async (id: string) => {
+      const isNewest = newestInfo();
+      try {
+        const next = await ipc.hostInfo(id);
+        if (!isNewest()) return;
+        setInfo(next);
+        setInfoError(null);
+        for (const backend of runnableBackends(next)) {
+          const ok = await ipc.credentialsStatus(id, backend).catch(() => false);
+          if (!isNewest()) return;
+          setConfigured((c) => ({ ...c, [backend]: ok }));
+        }
+      } catch (e) {
+        if (!isNewest()) return;
+        setInfo(null);
+        setInfoError(message(e));
       }
-    } catch (e) {
-      setInfo(null);
-      setInfoError(message(e));
-    }
-  }, []);
+    },
+    [newestInfo],
+  );
 
   useEffect(() => {
     if (existing) void refreshInfo(existing.id);
@@ -290,17 +300,19 @@ export function ServerSetupDialog({
   const startClaude = async () => {
     if (!host || loginBusy || claudeRef.current.running) return;
     loginBufferRef.current = [];
-    claudeRef.current = { id: null, running: true };
+    const mine: typeof claudeRef.current = { id: null, running: true };
+    claudeRef.current = mine;
     setLoginError(null);
     setClaudeLogin({ id: null, output: "", input: "", running: true });
     try {
       const loginId = await ipc.loginStart(host.id, "claude");
-      if (!claudeRef.current.running) {
-        loginBufferRef.current = [];
+      // stopped before its id came, and maybe another one started since (the events that wait are
+      // that one's)
+      if (claudeRef.current !== mine) {
         void ipc.loginStop(loginId).catch(() => {});
         return;
       }
-      claudeRef.current.id = loginId;
+      mine.id = loginId;
       setClaudeLogin((s) => (s && s.running ? { ...s, id: loginId } : s));
       const buffered = loginBufferRef.current;
       loginBufferRef.current = [];
@@ -320,6 +332,7 @@ export function ServerSetupDialog({
       }
     } catch (e) {
       logger.warn("server", "starting the Claude login failed");
+      if (claudeRef.current !== mine) return;
       const buffered = loginBufferRef.current;
       loginBufferRef.current = [];
       const output = buffered
@@ -808,7 +821,17 @@ export function ServerSetupDialog({
       )}
 
       {step === GATEWAY_STEP && host && (
-        <GatewayStep host={host} info={info} onBack={() => setStep(3)} onNext={() => setStep(5)} />
+        <GatewayStep
+          host={host}
+          info={info}
+          onBack={() => setStep(3)}
+          onNext={() => {
+            // what was read before this step does not know what it changed
+            setInfo(null);
+            void refreshInfo(host.id);
+            setStep(5);
+          }}
+        />
       )}
 
       {step === 5 && host && (

@@ -8,6 +8,7 @@
 // running reply, never what the user wrote. So a note is read once the subscription is live, the
 // events that come meanwhile wait (`Session.held`), and they go on top of it.
 import { reportOwnerFailure } from "@/lib/features/health";
+import { newestQuestion } from "@/lib/newest";
 import {
   agentRemoteChatContributions,
   onRemoteHostDisconnected,
@@ -58,7 +59,9 @@ const sessions = new Map<string, Session>();
  *  says that an answer belongs to the take that is pending now. */
 const pendingRequests = new Map<string, string>();
 const cancelling = new Set<string>();
-const attaching = new Set<string>();
+/** The owner each chat's host is being asked for now. */
+const asking = new Map<string, string>();
+const newestProbe = newestQuestion<string>();
 let availabilityWatch: (() => void) | null = null;
 
 export type MoveOutcome = { ok: true } | { ok: false; error: string };
@@ -121,6 +124,23 @@ export function oncePerOwner(): ResolveOwner {
     asked.set(ownerDeviceId, answer);
     return answer;
   };
+}
+
+/** Asks the host of a chat again; null when a newer question about the chat was asked meanwhile. The
+ *  one way a chat's host is asked, so a slow "offline" never replaces a newer "online". */
+async function askOwner(
+  chatId: string,
+  ownerDeviceId: string,
+  resolve: ResolveOwner,
+): Promise<{ target: EventTarget | null } | null> {
+  const isNewest = newestProbe(chatId);
+  asking.set(chatId, ownerDeviceId);
+  try {
+    const target = await resolve(chatId, ownerDeviceId);
+    return isNewest() ? { target } : null;
+  } finally {
+    if (isNewest()) asking.delete(chatId);
+  }
 }
 
 /** The configured target that can take a local chat (Move to server), or why there is none. */
@@ -498,25 +518,32 @@ function markOffline(chatId: string) {
   );
 }
 
-/** The host list or a connection changed: the hosts of the open chats are asked for again. A chat
+/** Nobody serves the chat's owner any more (the server was forgotten). */
+function notServed(chatId: string) {
+  stopFollow(chatId);
+  markOffline(chatId);
+}
+
+/** The host list or a connection changed: the hosts of the open chats are asked for again, also one
+ *  that has not answered its first question yet. A chat
  *  that is not live is followed when its host answers, and one whose host nobody serves any more
  *  (the server was forgotten) stops being live. */
 async function reattachRemoteChats() {
   const resolve = oncePerOwner();
   await Promise.all(
     Object.values(useAgentStore.getState().chats).map(async ({ chatId, remoteInfo }) => {
-      if (!remoteInfo) return;
+      const owner = asking.get(chatId) ?? remoteInfo?.ownerDeviceId;
+      if (!owner) return;
       const session = sessions.get(chatId);
       if (!session || session.failed) {
-        await attachRemoteChat(chatId, remoteInfo.ownerDeviceId, resolve);
+        await attachRemoteChat(chatId, owner, resolve);
         return;
       }
-      const target = await resolve(chatId, remoteInfo.ownerDeviceId);
-      if (!isCurrent(session)) return;
-      if (!target) {
-        stopFollow(chatId);
-        markOffline(chatId);
-      } else if (target.state === "remote-online") {
+      const answer = await askOwner(chatId, owner, resolve);
+      if (!answer || !isCurrent(session)) return;
+      const { target } = answer;
+      if (!target) notServed(chatId);
+      else if (target.state === "remote-online") {
         setChat(chatId, (chat) =>
           chat.remoteInfo?.state === "remote-online"
             ? chat
@@ -535,10 +562,17 @@ export async function attachRemoteChat(
   ownerDeviceId: string | null,
   resolve: ResolveOwner = resolveRemoteTarget,
 ): Promise<EventTarget | null> {
-  const target = await resolve(chatId, ownerDeviceId);
-  // the tab was closed, or the chat came back to this device, while its host was asked
-  if (!target || !useAgentStore.getState().chats[chatId]?.ownershipRefused) return null;
+  if (!ownerDeviceId) return null;
+  // before the first answer: a host that comes up meanwhile is asked again
   watchRemoteAvailability();
+  const answer = await askOwner(chatId, ownerDeviceId, resolve);
+  // the tab was closed, or the chat came back to this device, while its host was asked
+  if (!answer || !useAgentStore.getState().chats[chatId]?.ownershipRefused) return null;
+  const { target } = answer;
+  if (!target) {
+    notServed(chatId);
+    return null;
+  }
   setChat(chatId, (chat) => ({
     ...chat,
     remoteInfo: infoOf(target),
@@ -556,13 +590,12 @@ export function ensureRemoteChatAttached(
   ownerDeviceId: string | null,
   resolve?: ResolveOwner,
 ): void {
-  if (!ownerDeviceId || attaching.has(chatId)) return;
+  if (!ownerDeviceId || asking.get(chatId) === ownerDeviceId) return;
   const chat = useAgentStore.getState().chats[chatId];
   if (!chat) return;
   const session = sessions.get(chatId);
   if (chat.remoteInfo?.ownerDeviceId === ownerDeviceId && session && !session.failed) return;
-  attaching.add(chatId);
-  void attachRemoteChat(chatId, ownerDeviceId, resolve).finally(() => attaching.delete(chatId));
+  void attachRemoteChat(chatId, ownerDeviceId, resolve);
 }
 
 /** The chip facts for a chat, or null when it is a local chat (no chip). */
@@ -719,7 +752,7 @@ export function resetRemoteChatsForTests(): void {
   sessions.clear();
   pendingRequests.clear();
   cancelling.clear();
-  attaching.clear();
+  asking.clear();
   availabilityWatch?.();
   availabilityWatch = null;
   moveInFlight.clear();

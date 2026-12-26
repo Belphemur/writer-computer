@@ -211,6 +211,7 @@ impl From<PatchError> for ChatStoreError {
 #[serde(rename_all = "camelCase")]
 struct ChatErrorsFile {
     ownership_refused: String,
+    handoff_in_progress: String,
     not_found: String,
 }
 
@@ -219,6 +220,12 @@ struct ChatErrorsFile {
 pub fn ownership_refused_message() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| chat_errors().ownership_refused.clone())
+}
+
+/// What a start or a send is refused with while the chat is being handed to a server: the pane
+/// matches it and gives the message back. One shared source: `shared/agent-chat-errors.json`.
+pub fn handoff_in_progress_message() -> &'static str {
+    &chat_errors().handoff_in_progress
 }
 
 /// The shared error text for a chat note that no longer exists on disk (deleted elsewhere or

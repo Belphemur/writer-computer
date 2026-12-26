@@ -1,4 +1,5 @@
 import { Dropdown } from "@/components/dropdown/dropdown";
+import { newestQuestion } from "@/lib/newest";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHoverTooltip } from "@/components/hover-tooltip";
@@ -391,17 +392,17 @@ export function HistoryList({
   const regenerating = useRef(new Set<string>());
 
   useEffect(() => {
-    let last = 0;
+    const newest = newestQuestion();
     const ask = () => {
-      const run = ++last;
+      const isNewest = newest();
       void hasMoveHost().then((configured) => {
-        if (run === last) setMoveHost({ configured });
+        if (isNewest()) setMoveHost({ configured });
       });
     };
     ask();
     const off = onMoveAvailabilityChanged(ask);
     return () => {
-      last = -1;
+      newest();
       off();
     };
   }, []);

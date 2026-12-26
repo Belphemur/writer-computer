@@ -781,6 +781,81 @@ The final answer.
     expect(remoteChat).toHaveBeenCalledTimes(1);
   });
 
+  describe("a slow answer about the host", () => {
+    const online = makeTarget().target;
+    const offline = makeTarget({ state: "remote-offline" }).target;
+    type Target = typeof online | null;
+
+    /** Every question about the host waits for its own answer. */
+    const holdAnswers = () => {
+      const answers: ((target: Target) => void)[] = [];
+      register({ remoteChat: () => new Promise((r) => answers.push(r as never)) });
+      return async (n: number, target: Target) => {
+        await vi.waitFor(() => expect(answers.length).toBeGreaterThan(n));
+        answers[n]!(target);
+        await settle();
+      };
+    };
+
+    it("does not win over a newer one", async () => {
+      const made = makeTarget();
+      const answer = holdAnswers();
+      seedChat({ remoteInfo: { ownerDeviceId: OWNER, state: "remote-offline" } });
+      const attached = attachRemoteChat(RID, OWNER);
+      await answer(0, offline);
+      await attached;
+      act(() => notifyRemoteHostsChanged());
+      act(() => notifyRemoteHostsChanged());
+      await answer(2, made.target);
+      act(() => made.emitSnapshot({ afterSeq: 1 }));
+      await answer(1, offline);
+      expect(current()).toMatchObject({
+        remoteInfo: { state: "remote-online" },
+        remoteFollowing: true,
+      });
+      expect(made.target.follow).toHaveBeenCalledTimes(1);
+      // the same for a chat that is live: forgotten, then added again
+      act(() => notifyRemoteHostsChanged());
+      act(() => notifyRemoteHostsChanged());
+      await answer(4, made.target);
+      await answer(3, null);
+      expect(current()).toMatchObject({
+        remoteInfo: { state: "remote-online" },
+        remoteFollowing: true,
+      });
+    });
+
+    it("to the first question does not hide that the host came up meanwhile", async () => {
+      const made = makeTarget();
+      const answer = holdAnswers();
+      seedChat();
+      const attached = attachRemoteChat(RID, OWNER);
+      act(() => notifyRemoteHostsChanged());
+      await answer(0, offline);
+      await attached;
+      await answer(1, made.target);
+      expect(current().remoteInfo?.state).toBe("remote-online");
+      expect(made.target.follow).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("a chat whose note could not be read shows offline once its server is forgotten", async () => {
+    const made = makeTarget({ read: vi.fn(async () => Promise.reject(new Error("gone"))) });
+    let known = true;
+    register({ remoteChat: () => (known ? made.target : null) });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    known = false;
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current().remoteInfo?.state).toBe("remote-offline");
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(container.querySelector("[data-test=ownership-take-over]")).toBeNull();
+    expect(made.stops[0]).toHaveBeenCalledTimes(1);
+  });
+
   it("closing the tab during the host check starts no follow", async () => {
     let release: () => void = () => {};
     const made = makeTarget();

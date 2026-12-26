@@ -3,6 +3,7 @@
 // actions: Configure and Matrix (a connected host), Update, Show logs, Stop or Start, Remove
 // (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
+import { newestQuestion } from "@/lib/newest";
 import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
 import { agentSummary, gatewaySummary } from "../lib/host-summary";
@@ -41,29 +42,35 @@ export function ServerSection() {
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
 
+  const [newestLoad] = useState(() => newestQuestion());
+
+  /** Reads the servers and asks each how it is. A load that a newer one overtook changes nothing. */
   const load = async () => {
+    const isNewest = newestLoad();
+    const show = (id: string, check: ipc.HostCheck) => {
+      if (isNewest()) setChecks((prev) => ({ ...prev, [id]: check }));
+    };
     try {
       const listed = await ipc.hostsList();
+      if (!isNewest()) return;
       setHosts(listed);
       setError(null);
       for (const h of listed) {
         void ipc
           .testConnection(h.id)
-          .then((c) => setChecks((prev) => ({ ...prev, [h.id]: c })))
+          .then((c) => show(h.id, c))
           .catch((e) =>
-            setChecks((prev) => ({
-              ...prev,
-              [h.id]: {
-                status: "offline",
-                version: null,
-                hostName: null,
-                vault: null,
-                error: message(e),
-              },
-            })),
+            show(h.id, {
+              status: "offline",
+              version: null,
+              hostName: null,
+              vault: null,
+              error: message(e),
+            }),
           );
       }
     } catch (e) {
+      if (!isNewest()) return;
       setError(message(e));
       setHosts([]);
     }

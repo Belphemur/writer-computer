@@ -54,7 +54,7 @@ import {
   reduceEvents,
   reopenStopped,
   markTaken,
-  takeBackTurn,
+  takeBackMessage,
   withCardWaits,
 } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
@@ -83,7 +83,7 @@ import {
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
 import { buildPrompt, contextRefKey, relativeToCwd } from "@features/agent/web/lib/context-text";
-import { quoteRefs, stripQuotes } from "@features/agent/web/lib/inline-quote";
+import { isQuoteRef, quoteRefs, stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { mentionsActiveNote } from "@features/agent/web/lib/mentions";
 import { openTabsBlock, openTabsFrom, type OpenTab } from "@features/agent/web/lib/open-tabs";
 import { propertyTypeInfo } from "@/stores/property-types-store";
@@ -101,6 +101,11 @@ import { parseChatNote, type ChatNoteDoc } from "@features/agent/web/lib/chat-no
 import { beginOpenTrace, markOpen, traceIpc } from "@features/agent/web/lib/open-trace";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
+import {
+  createUnsavedTexts,
+  type SentDraft,
+  type UnsavedText,
+} from "@features/agent/web/lib/unsaved-text";
 import { flushSave } from "@/lib/save";
 import { registerBeforeWindowClose } from "@/lib/features/before-window-close";
 import { ownerOf } from "@/lib/features/id";
@@ -772,6 +777,10 @@ const shortId = (id: string) => id.slice(0, 8);
  *  shared source: `shared/agent-chat-errors.json`. */
 export const CHAT_OWNERSHIP_REFUSED = chatErrors.ownershipRefused;
 
+/** The refusal Rust answers a start or a send with while the chat is being handed to a server, by
+ *  Move to server or by a Matrix take. One shared source: `shared/agent-chat-errors.json`. */
+export const CHAT_HANDOFF_IN_PROGRESS = chatErrors.handoffInProgress;
+
 /** Shown when a send lands after another device took the chat: this device runs no turn. */
 export const CHAT_OWNERSHIP_REFUSED_NOTICE =
   "This chat is read-only on this device: another device now owns it.";
@@ -813,41 +822,68 @@ function settleStopWithNothing(s: AgentState, chatId: ChatId): Partial<AgentStat
 let branchSeq = 0;
 let activeBranchSeq = 0;
 
-/** A sent message that no save has written yet. */
-type Unsaved = {
-  messageId: MessageId;
-  /** Puts it in the composer again. */
-  giveBack: () => void;
-  /** A save under way holds it: that save's answer says what becomes of it. */
-  inSave: boolean;
-};
-/** Per chat, in the order they were sent. When the chat goes to another device they return to the
- *  composer (`giveBackUnsaved`), since the note will never hold them. */
-const unsaved = new Map<ChatId, Unsaved[]>();
+// ---------------------------------------------------------------------------------------------
+// The text the user wrote that is not in the note yet. It is in one place at a time: the composer
+// (`drafts`), the chip (`queued`, and `written` for a line the CLI was given), or `unsaved`. It
+// leaves for the note when a save wrote it, and for the composer by `giveBack`, the one way back.
 
-function forgetUnsaved(chatId: ChatId, gone: (message: Unsaved) => boolean) {
-  const left = (unsaved.get(chatId) ?? []).filter((m) => !gone(m));
-  if (left.length > 0) unsaved.set(chatId, left);
-  else unsaved.delete(chatId);
+const unsaved = createUnsavedTexts();
+
+/** A text that is no message of the note: it was never sent. */
+const neverSent = (t: UnsavedText) => t.messageId === null;
+
+/** A message as the composer shows it again: the open note is the composer's own chip and a quote is
+ *  in the text, neither is something the user attached. */
+function draftOf({ text, context }: { text: string; context: ContextRef[] }): SentDraft {
+  return {
+    text,
+    mentions: context.filter((c) => c.kind !== "active-note" && !isQuoteRef(c, text)),
+  };
 }
 
-/** The messages the note will never hold are in the composer again, in the order they were sent. */
-function giveBackUnsaved(chatId: ChatId) {
-  const back = (unsaved.get(chatId) ?? []).filter((m) => !m.inSave);
-  forgetUnsaved(chatId, (m) => back.includes(m));
-  // each one goes before what the composer holds
-  for (const message of back.reverse()) message.giveBack();
+/** What waits behind the turn has no turn to wait for any more: the lines the CLI was given and the
+ *  chip are unsent texts again, in the order they were written, and the chip is gone. A message
+ *  whose turn in the queue has not come (`queueMessage`) finds its entry taken and does nothing. */
+function recallWaiting(chatId: ChatId) {
+  const { queued, written } = useAgentStore.getState();
+  const chip = queued[chatId];
+  const lines = Object.entries(written).filter(([, line]) => line.chatId === chatId);
+  const later = unsaved.take(chatId, neverSent).map((t) => t.draft);
+  const earlier = [
+    // the chip shows its own line whole
+    ...lines.filter(([id]) => id !== chip?.id).map(([, line]) => line),
+    ...(chip ? [chip] : []),
+  ].map(draftOf);
+  for (const draft of [...earlier, ...later]) unsaved.add(chatId, null, draft);
+  if (!chip && lines.length === 0) return;
+  useAgentStore.setState((s) => ({
+    queued: omitKey(s.queued, chatId),
+    written: Object.fromEntries(
+      Object.entries(s.written).filter(([, line]) => line.chatId !== chatId),
+    ),
+  }));
+}
+
+/** The texts the note will not get are in the composer again, in the order they were written, before
+ *  what it holds. One that a save under way holds waits for that save's answer; those of a chat
+ *  with no tab wait until it is opened (`loadOpeningChat`). */
+function giveBack(chatId: ChatId, wanted: (t: UnsavedText) => boolean = () => true) {
+  const chat = useAgentStore.getState().chats[chatId];
+  if (!chat || chat.opening) return;
+  const back = unsaved.take(chatId, (t) => !t.inSave && wanted(t));
+  for (const { draft } of back.reverse()) returnToDraft(chatId, draft);
 }
 
 /** A message that went nowhere is in the composer again, before what was typed since. */
-function returnToDraft(chatId: ChatId, sent: Partial<Draft> & { text: string }) {
-  const { chats, drafts, setDraft } = useAgentStore.getState();
-  if (!chats[chatId]) return;
-  const now = drafts[chatId] ?? EMPTY_DRAFT;
+function returnToDraft(chatId: ChatId, sent: SentDraft) {
+  const { drafts, setDraft } = useAgentStore.getState();
+  const now = drafts[chatId] ?? { ...EMPTY_DRAFT, activeNote: sent.activeNote ?? true };
+  const refs = [...sent.mentions, ...now.mentions];
   setDraft(chatId, {
-    ...sent,
-    text: now.text.trim() ? `${sent.text}\n\n${now.text}` : sent.text,
-    mentions: [...(sent.mentions ?? []), ...now.mentions],
+    activeNote: now.activeNote,
+    text: [sent.text, now.text].filter((t) => t.trim()).join("\n\n"),
+    mentions: [...new Map(refs.map((r) => [contextRefKey(r), r])).values()],
+    removedSelections: [...(sent.removedSelections ?? []), ...(now.removedSelections ?? [])],
   });
 }
 
@@ -862,8 +898,10 @@ const persistence = {
     this.instance ??= createChatSaver({
       delayMs: this.delayMs,
       save: async (chatId, req) => {
-        const held = (unsaved.get(chatId) ?? []).filter((m) => req.markdown.includes(m.messageId));
-        for (const message of held) message.inSave = true;
+        const held = unsaved
+          .of(chatId)
+          .filter((t) => t.messageId !== null && req.markdown.includes(t.messageId));
+        for (const text of held) text.inSave = true;
         // settled here and not in `onSaved` / `onError`: a chat that goes read-only cancels its
         // saver, and a cancelled save tells neither
         try {
@@ -874,11 +912,20 @@ const persistence = {
             owner: req.owner ?? null,
             epoch: req.epoch ?? null,
           });
-          forgetUnsaved(chatId, (m) => held.includes(m));
+          unsaved.take(chatId, (t) => held.includes(t));
           return summary;
         } catch (e) {
-          for (const message of held) message.inSave = false;
-          if (useAgentStore.getState().chats[chatId]?.ownershipRefused) giveBackUnsaved(chatId);
+          for (const text of held) text.inSave = false;
+          // no later save will write it: the chat is read-only, or its note was read again since
+          const { chats, notes } = useAgentStore.getState();
+          const note = notes[chatId];
+          giveBack(
+            chatId,
+            (t) =>
+              chats[chatId]?.ownershipRefused === true ||
+              (held.includes(t) &&
+                !(note && savedMessages(note).some((m) => m.id === t.messageId))),
+          );
           throw e;
         }
       },
@@ -921,6 +968,9 @@ export function isOwnershipRefusal(message: string): boolean {
   return message.includes(CHAT_OWNERSHIP_REFUSED);
 }
 
+export const isHandoffInProgress = (message: string): boolean =>
+  message.includes(CHAT_HANDOFF_IN_PROGRESS);
+
 /** A chat this device may read and not write: another device owns it. No save failed, so it carries
  *  no `saveError`. What an earlier transition said ("Moved to server.") stays. */
 export function readOnlyChat(chat: Chat, notice?: string): Chat {
@@ -933,20 +983,26 @@ export function readOnlyChat(chat: Chat, notice?: string): Chat {
   };
 }
 
-/** The one way an open pane becomes read-only: it stops saving and running a chat another device
- *  owns now (spec 3.1/3.2), this device's session is closed once, and the messages no save wrote
- *  are back in the composer. Idempotent. */
-export function makeReadOnly(chatId: ChatId, notice?: string) {
-  const current = useAgentStore.getState().chats[chatId];
-  if (!current || current.ownershipRefused) return;
+/** This device stops saving and running the chat: its session is closed, and what waited behind the
+ *  turn with it. */
+function stopHere(chatId: ChatId) {
   persistence.saver().cancel(chatId);
   // an in-flight deliver stops at its next await, before start/send/steer
   stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
   void ensureRuntime()
     .then((r) => r.client.close({ chatId }))
     .catch(() => {});
+  recallWaiting(chatId);
+}
+
+/** The one way an open pane becomes read-only: it stops saving and running a chat another device
+ *  owns now (spec 3.1/3.2), and every text no save wrote is back in the composer. Idempotent. */
+export function makeReadOnly(chatId: ChatId, notice?: string) {
+  const current = useAgentStore.getState().chats[chatId];
+  if (!current || current.ownershipRefused) return;
+  stopHere(chatId);
   useAgentStore.setState((s) => withChat(s, chatId, readOnlyChat(s.chats[chatId]!, notice)));
-  giveBackUnsaved(chatId);
+  giveBack(chatId);
 }
 
 /** A save or a start was refused because another device owns the chat: read-only, with the refusal
@@ -1042,15 +1098,12 @@ export function isChatMissing(message: string): boolean {
 }
 
 /** A saved note is missing: stop saving/running this pane and show the separate missing-note
- *  state offering to save the transcript as a new note. Idempotent. */
+ *  state offering to save the transcript as a new note. The messages sent are in that transcript;
+ *  what was never sent is back in the composer. Idempotent. */
 export function applyNoteMissing(chatId: ChatId): void {
   const current = useAgentStore.getState().chats[chatId];
   if (!current) return;
-  persistence.saver().cancel(chatId);
-  stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-  void ensureRuntime()
-    .then((r) => r.client.close({ chatId }))
-    .catch(() => {});
+  stopHere(chatId);
   useAgentStore.setState((s) => {
     const chat = s.chats[chatId];
     if (!chat) return s;
@@ -1075,6 +1128,7 @@ export function applyNoteMissing(chatId: ChatId): void {
       },
     };
   });
+  giveBack(chatId, neverSent);
 }
 
 /** A save failure: ownership refusal or a vanished note also stops this device's session for the
@@ -1413,6 +1467,8 @@ export async function syncChatFromNote(chatId: ChatId): Promise<boolean> {
     adoptOwnedNote(chatId, markdown);
     return true;
   }
+  // a message whose save failed is only in the pane: the disk's text would drop it
+  if (unsaved.of(chatId).some((t) => !t.inSave)) return false;
   const disk = noteStateFromDoc(doc);
   const note = useAgentStore.getState().notes[chatId];
   if (!note || JSON.stringify(disk.messages) === JSON.stringify(savedMessages(note))) return false;
@@ -1643,8 +1699,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       replay?: boolean;
       steer?: boolean;
       queue?: string;
-      /** Puts the message back in the composer when it could not go out (default: text and refs). */
-      giveBack?: () => void;
+      /** The message as it was typed, for the composer to show again (default: text and refs). */
+      draft?: SentDraft;
+      /** The message this one is sent instead of: the same text, which is never two (Retry, a
+       *  replay). */
+      replaces?: MessageId;
     } = {},
   ) {
     const before = get().chats[chatId];
@@ -1658,6 +1717,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
             })
           : s,
       );
+      if (opts.queue) dropChip(chatId);
+      if (!opts.replaces) returnToDraft(chatId, opts.draft ?? draftOf({ text, context }));
       return;
     }
     const live = before.session !== null && before.state !== "ended" && before.state !== "error";
@@ -1683,16 +1744,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
       });
     const flight: Sending = { chatId, dropped: false, taken: false, stopMissed: false };
     sending.set(messageId, flight);
-    const giveBack =
-      opts.giveBack ??
-      (() =>
-        returnToDraft(chatId, {
-          text,
-          // the open note is the composer's own chip, not one the user attached
-          mentions: context.filter((c) => c.kind !== "active-note"),
-        }));
-    if (!opts.queue)
-      unsaved.set(chatId, [...(unsaved.get(chatId) ?? []), { messageId, giveBack, inSave: false }]);
+    const replaced = opts.replaces && unsaved.resend(chatId, opts.replaces, messageId);
+    const draft = (replaced && replaced.draft) || opts.draft || draftOf({ text, context });
+    // (a queued line is the chip's, and a replaced message without an entry is in the saved note)
+    if (!opts.queue && !opts.replaces) unsaved.add(chatId, messageId, draft);
     // the note has it at once, marked `unsent` until the backend takes it
     if (!opts.queue) scheduleSave(chatId);
     // one line per await: a send that never reaches the backend is told from the log alone
@@ -1711,6 +1766,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // the steer card was shown as sent: it says it was not, as when the backend refuses it
       if (opts.steer) {
         get().ingest(chatId, [{ type: "steer-undelivered", messageId } as AgentEvent], now.lastSeq);
+        // nobody stopped it, its note went missing: "Save as new note" writes it, as not sent
+        if (now.noteMissing) return;
         // and the note forgets it, folded into the history or still waiting for the turn's end
         set((s) =>
           s.notes[chatId]
@@ -1719,7 +1776,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         );
         // the user stopped it, so no later handoff brings it back; one stopped by the handoff itself
         // is given back there
-        if (!now.ownershipRefused) forgetUnsaved(chatId, (m) => m.messageId === messageId);
+        if (!now.ownershipRefused) unsaved.take(chatId, (t) => t.messageId === messageId);
       }
     };
     const lap = (what: string) =>
@@ -1838,18 +1895,21 @@ export const useAgentStore = create<AgentState>((set, get) => {
         revertLine(chatId, messageId);
         return;
       }
-      if (get().chats[chatId]?.remotePending) {
+      if (isHandoffInProgress(message)) {
         // the chat is on its way to a server and takes no message: this one was never sent
-        if (opts.steer) bail();
-        else
-          set((s) => ({
-            ...withChat(s, chatId, { ...takeBackTurn(s.chats[chatId]!, messageId), state: "idle" }),
+        set((s) => {
+          const chat = takeBackMessage(s.chats[chatId]!, messageId);
+          return {
+            // (the turn a steer was for still runs)
+            ...withChat(s, chatId, opts.steer ? chat : { ...chat, state: "idle" }),
             notes: s.notes[chatId]
               ? { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) }
               : s.notes,
-          }));
-        forgetUnsaved(chatId, (m) => m.messageId === messageId);
-        giveBack();
+          };
+        });
+        // also when a save wrote it meanwhile: the next one takes it out of the note again
+        unsaved.take(chatId, (t) => t.messageId === messageId);
+        returnToDraft(chatId, draft);
         return;
       }
       if (!opts.replay && !live && resumeSessionId !== null && isSessionMissing(message)) {
@@ -1951,7 +2011,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const chat = get().chats[chatId];
     const last = chat?.turns[chat.turns.length - 1];
     if (!chat || !last?.user) return;
-    const { text, context } = last.user;
+    const { text, context, messageId } = last.user;
     set((s) => {
       const c = s.chats[chatId]!;
       const note = s.notes[chatId];
@@ -1968,7 +2028,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         resuming: { ...s.resuming, [chatId]: false },
       };
     });
-    await deliver(chatId, text, context, { replay: true });
+    await deliver(chatId, text, context, { replay: true, replaces: messageId });
   }
 
   // ---- messages sent while a turn runs (Enter): the chip, and the line written to the CLI ----
@@ -1983,16 +2043,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
   }
 
   /** A written line the CLI no longer holds (its write failed, it was lost or stopped): the chip
-   *  waits in Writer again, and goes out as an ordinary message once the chat is idle. */
+   *  waits in Writer again, and goes out as an ordinary message once the chat is idle. A line that
+   *  is not the chip's any more (a later message is) goes back to the composer. */
   function revertLine(chatId: ChatId, messageId: string) {
-    set((s) => {
-      const chip = s.queued[chatId];
-      return {
-        written: omitKey(s.written, messageId),
-        queued:
-          chip?.id === messageId ? { ...s.queued, [chatId]: { ...chip, id: null } } : s.queued,
-      };
-    });
+    const line = get().written[messageId];
+    const chip = get().queued[chatId];
+    set((s) => ({
+      written: omitKey(s.written, messageId),
+      queued: chip?.id === messageId ? { ...s.queued, [chatId]: { ...chip, id: null } } : s.queued,
+    }));
+    if (line && chip?.id !== messageId) returnToDraft(chatId, draftOf(line));
     flushHeld(chatId);
   }
 
@@ -2037,13 +2097,22 @@ export const useAgentStore = create<AgentState>((set, get) => {
    *  shows the merged text at once (`appendTail`), then `reconcileLine` takes the line still
    *  waiting in the CLI back and writes it again joined; one the CLI took in the meantime stays
    *  what it is (its card) and the new text waits as its own chip. */
-  function queueMessage(chatId: ChatId, text: string, context: ContextRef[]): Promise<void> {
+  function queueMessage(
+    chatId: ChatId,
+    text: string,
+    context: ContextRef[],
+    draft: SentDraft,
+  ): Promise<void> {
     const gen = removals.get(chatId) ?? 0;
     if (get().queued[chatId]?.id) {
       appendTail(chatId, { text, context });
       return inOrder(chatId, () => reconcileLine(chatId, gen));
     }
+    // nothing shows it until its turn comes
+    const waiting = unsaved.add(chatId, null, draft);
     return inOrder(chatId, async () => {
+      // the composer has it again: the chat went away meanwhile
+      if (unsaved.take(chatId, (t) => t === waiting).length === 0) return;
       const chat = get().chats[chatId];
       const chip = get().queued[chatId];
       if (!chat) return;
@@ -2065,7 +2134,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       } else if (canSteer(chat)) await writeLine(chatId, text, context);
       else if (isBusy(chat)) {
         set((s) => ({ queued: { ...s.queued, [chatId]: { text, context, id: null } } }));
-      } else await deliver(chatId, text, context);
+      } else await deliver(chatId, text, context, { draft });
     });
   }
 
@@ -2290,14 +2359,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
       runtime?.pump.forget(chatId);
       useCardAnswers.getState().forgetChat(chatId);
       void persistence.saver().flush(chatId);
+      // what is in no note waits for the tab to be opened again
+      recallWaiting(chatId);
+      const draft = get().drafts[chatId];
+      if (draft && hasChatStarted(chat) && (draft.text.trim() || draft.mentions.length > 0))
+        unsaved.add(chatId, null, draft);
       set((s) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
         const { [chatId]: _d, ...drafts } = s.drafts;
-        const { [chatId]: _q, ...queued } = s.queued;
-        const written = Object.fromEntries(
-          Object.entries(s.written).filter(([, line]) => line.chatId !== chatId),
-        );
         const { [chatId]: _m, ...modes } = s.modes;
         const { [chatId]: _cm, ...chatModels } = s.chatModels;
         const { [chatId]: _mp, ...modelPending } = s.modelPending;
@@ -2312,8 +2382,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
           chats,
           order,
           drafts,
-          queued,
-          written,
           modes,
           chatModels,
           modelPending,
@@ -2333,6 +2401,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       closed.delete(chatId);
       persistence.saver().cancel(chatId);
+      recallWaiting(chatId);
+      unsaved.clear(chatId);
       if (hasChatStarted(chat) || chat.opening) {
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
@@ -2344,10 +2414,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
         const { [chatId]: _d, ...drafts } = s.drafts;
-        const { [chatId]: _q, ...queued } = s.queued;
-        const written = Object.fromEntries(
-          Object.entries(s.written).filter(([, line]) => line.chatId !== chatId),
-        );
         const { [chatId]: _m, ...modes } = s.modes;
         const { [chatId]: _cm, ...chatModels } = s.chatModels;
         const { [chatId]: _mp, ...modelPending } = s.modelPending;
@@ -2362,8 +2428,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
           chats,
           order,
           drafts,
-          queued,
-          written,
           modes,
           chatModels,
           modelPending,
@@ -2493,28 +2557,34 @@ export const useAgentStore = create<AgentState>((set, get) => {
         }
         return;
       }
-      const draftNow = get().drafts[chatId] ?? EMPTY_DRAFT;
+      const inComposer = get().drafts[chatId] ?? EMPTY_DRAFT;
+      // a message that is not the composer's (the Retry of a steer) leaves what is typed there
+      const composed = !inComposer.text.trim() || inComposer.text.trim() === text;
+      const draftNow = composed
+        ? inComposer
+        : { ...EMPTY_DRAFT, activeNote: inComposer.activeNote };
       const context = contextForSend(draftNow, text);
       if (selectionsOverCap(draftNow, text)) showSelectionLimitNotice();
       // Clear the draft now; the mentions and the selection flag are consumed, the active-note
       // choice persists.
-      get().setDraft(chatId, {
-        text: "",
-        mentions: [],
-        parked: [],
-        removedSelections: [],
-      });
-      const giveBack = () => returnToDraft(chatId, { ...draftNow, text });
+      if (composed)
+        get().setDraft(chatId, {
+          text: "",
+          mentions: [],
+          parked: [],
+          removedSelections: [],
+        });
+      const draft: SentDraft = { ...draftNow, text };
       if (opts.steer && canSteer(chat)) {
-        await deliver(chatId, text, context, { steer: true, giveBack });
+        await deliver(chatId, text, context, { steer: true, draft });
         return;
       }
       // a message already waiting, or a turn that runs: the chip (see `queueMessage`)
       if (isBusy(chat) || get().queued[chatId]) {
-        await queueMessage(chatId, text, context);
+        await queueMessage(chatId, text, context, draft);
         return;
       }
-      await deliver(chatId, text, context, { giveBack });
+      await deliver(chatId, text, context, { draft });
     },
     sendNow: async (rawText) => {
       if (rawText.trim()) return get().sendMessage(rawText, { steer: true });
@@ -2544,8 +2614,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
         }
         if (!gone) return;
       }
+      // what the chip holds now: more was added to it, or it was given back, while the CLI was asked
+      const chip = get().queued[chatId];
+      const now = get().chats[chatId];
+      if (!now || !chip || chip.id !== queued.id) return;
       dropChip(chatId);
-      await deliver(chatId, queued.text, queued.context, { steer: canSteer(chat) });
+      await deliver(chatId, chip.text, chip.context, { steer: canSteer(now) });
     },
     hideSessionChanges: (chatId) =>
       set((s) => {
@@ -2749,7 +2823,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
     retry: async () => {
       const chatId = get().activeChatId;
       const chat = chatId ? get().chats[chatId] : null;
-      if (!chatId || !chat || isBusy(chat)) return;
+      // (a chat that takes no message keeps the one it shows)
+      if (!chatId || !chat || isBusy(chat) || chat.ownershipRefused || chat.noteMissing) return;
       const last = [...chat.turns].reverse().find((t) => t.user);
       if (!last?.user) return;
       set((s) => {
@@ -2760,11 +2835,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
         const again = isUnsent(note, id);
         const open = { ...s.chats[chatId]!, error: null, state: "idle" as const };
         return {
-          ...withChat(s, chatId, again ? takeBackTurn(open, id) : open),
+          ...withChat(s, chatId, again ? takeBackMessage(open, id) : open),
           ...(note && again ? { notes: { ...s.notes, [chatId]: unrecordSend(note, id) } } : {}),
         };
       });
-      await deliver(chatId, last.user.text, last.user.context);
+      await deliver(chatId, last.user.text, last.user.context, {
+        replaces: last.user.messageId,
+      });
     },
     detectBinary: async (backendId, override) => {
       const backend = backendOrDefault(backendId);
@@ -2803,7 +2880,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
         : incoming.filter((e) => e.type !== "turn-changes" && e.type !== "session-changes");
       const now = Date.now();
       let finished = false;
-      let received = false;
+      const received: [MessageId, WrittenLine][] = [];
+      const lost: WrittenLine[] = [];
       const refused = refusedModelFrom(events);
       set((s) => {
         const chat = s.chats[chatId];
@@ -2830,11 +2908,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
         let queued = s.queued;
         for (const e of events) {
           if (e.type !== "message-received" && e.type !== "steer-undelivered") continue;
-          if (!line(e.messageId)) continue;
+          const gone = line(e.messageId);
+          if (!gone) continue;
           written = omitKey(written, e.messageId);
-          received = received || e.type === "message-received";
+          if (e.type === "message-received") received.push([e.messageId, gone]);
           const chip = queued[chatId];
-          if (chip?.id !== e.messageId) continue;
+          if (chip?.id !== e.messageId) {
+            // a later message is the chip: nothing else shows this one
+            if (e.type === "steer-undelivered") lost.push(gone);
+            continue;
+          }
           // the tail not written yet (a merge was under way) is all that is left waiting
           if (e.type === "message-received") {
             queued = chip.tail
@@ -2870,6 +2953,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       });
       // Side effects after set(): tell the send in flight, recover a lost CLI session, save, send
       // the queued message.
+      // a line the CLI took is a message of the note, and no save has written it
+      for (const [id, text] of received) unsaved.add(chatId, id, draftOf(text));
+      for (const text of lost) returnToDraft(chatId, draftOf(text));
+      // a closed session takes nothing back and runs nothing: what waited in it is the user's again
+      if (
+        events.some((e) => e.type === "session-ended") &&
+        get().chats[chatId]?.state === "ended"
+      ) {
+        recallWaiting(chatId);
+        giveBack(chatId, neverSent);
+      }
       for (const e of events) {
         const flight = e.type === "steer-undelivered" ? sending.get(e.messageId) : undefined;
         if (flight) flight.dropped = true;
@@ -2893,7 +2987,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (finished) {
         scheduleSave(chatId);
         void maybeAutoTitle(chatId);
-      } else if (received) scheduleSave(chatId);
+      } else if (received.length > 0) scheduleSave(chatId);
       flushHeld(chatId);
     },
 
@@ -3255,9 +3349,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = readOnly ? readOnlyChat(own) : own;
       markOpen(chatId, "parse", chat.turns.length);
       const savedChoice = savedModelChoice(doc.meta, chat.backendId);
+      let filled = false;
       set((s) => {
         // the tab was closed while it loaded, or the chat came another way: nothing to fill in
         if (!s.chats[chatId]?.opening) return s;
+        filled = true;
         return {
           chats: {
             ...s.chats,
@@ -3272,6 +3368,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
             s.activeChatId === chatId ? s.focusComposerTick + 1 : s.focusComposerTick,
         };
       });
+      if (filled) {
+        // the note says which of the texts the closed tab left it holds; the others come back
+        unsaved.take(
+          chatId,
+          (t) => !t.inSave && t.messageId !== null && markdown.includes(t.messageId),
+        );
+        giveBack(chatId);
+      }
       if (readOnly) {
         attachToOwner(chatId, summary.owner ?? null);
       }

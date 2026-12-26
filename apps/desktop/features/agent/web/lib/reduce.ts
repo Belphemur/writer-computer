@@ -1104,11 +1104,18 @@ type ChatErrorKind = NonNullable<Chat["error"]>["kind"];
 /** The error of a message the backend never took. */
 export const NOT_SENT = "Not sent";
 
-/** The chat without the turn of a message that never went out and shows nothing: what sends it
- *  again adds its card. */
-export function takeBackTurn(chat: Chat, messageId: MessageId): Chat {
-  const turns = chat.turns.filter((t) => t.user?.messageId !== messageId || t.blocks.length > 0);
-  return turns.length === chat.turns.length ? chat : { ...chat, turns };
+/** The chat without a message that never went out, its turn (when that shows nothing else) or its
+ *  steer card: what sends it again adds its card. */
+export function takeBackMessage(chat: Chat, messageId: MessageId): Chat {
+  const steer = `steer:${messageId}`;
+  const turns = chat.turns
+    .filter((t) => t.user?.messageId !== messageId || t.blocks.length > 0)
+    .map((t) =>
+      t.blocks.some((b) => b.id === steer)
+        ? { ...t, blocks: t.blocks.filter((b) => b.id !== steer) }
+        : t,
+    );
+  return { ...chat, turns };
 }
 
 /** A chat read from its note showed this message as not sent, and the backend took it after all:

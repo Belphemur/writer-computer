@@ -10645,16 +10645,18 @@ fn a_handoff_gate_refuses_sends_and_starts_for_that_chat_only() {
         h.sessions.begin_handoff(CHAT).is_none(),
         "second gate conflicts"
     );
-    assert!(
-        h.sessions
-            .send("w", CHAT, "m", "blocked".into(), &[])
-            .is_err(),
-        "send for the handing-off chat is refused"
-    );
-    assert!(
-        h.sessions.start(h.params(CHAT, "w", None)).is_err(),
-        "start for the handing-off chat is refused"
-    );
+    // refused with the shared text: the pane gives the message back by it
+    let text = crate::agent::chat_store::handoff_in_progress_message();
+    let refused = h
+        .sessions
+        .send("w", CHAT, "m", "blocked".into(), &[])
+        .expect_err("send for the handing-off chat is refused");
+    assert_eq!(refused.0, text);
+    let refused = h
+        .sessions
+        .start(h.params(CHAT, "w", None))
+        .expect_err("start for the handing-off chat is refused");
+    assert_eq!(refused.0, text);
     // another chat is unaffected
     let other = "11111111-1111-4111-8111-111111111111";
     h.start(other);

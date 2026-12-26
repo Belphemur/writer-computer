@@ -77,6 +77,7 @@ import manifest from "../feature.json";
 import server from "../web";
 import { ServerSection } from "../web/components/server-section";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
+import { gatewaySummary } from "../web/lib/host-summary";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const host = createFeatureHost({ onError: () => {} });
@@ -347,6 +348,7 @@ describe("server feature", () => {
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
     );
+    await flush();
     expect(container.textContent).toContain("Vault vault · Writer 0.16.0");
     expect(container.textContent).toContain("Claude Code not installed");
     expect(container.textContent).toContain("Gateway: off");
@@ -627,6 +629,36 @@ describe("server feature", () => {
     );
     await flush();
     expect(container.querySelector("[data-test=server-login-stream]")).toBeNull();
+  });
+
+  it("a login stopped before its id came is stopped on the host, and leaves the next one alone", async () => {
+    setLoginsMocks();
+    const starts: { resolve: (id: string) => void; reject: (e: Error) => void }[] = [];
+    ipc.loginStart.mockImplementation(
+      () => new Promise((resolve, reject) => starts.push({ resolve, reject })),
+    );
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await openLoginsStep();
+    const signIn = () => click("[data-test=server-login-forward-claude]");
+    const stop = () => click("[data-test=server-login-stop]");
+    await signIn();
+    await stop();
+    await signIn();
+    await act(async () => starts[0]!.resolve("login-1"));
+    expect(ipc.loginStop).toHaveBeenCalledWith("login-1");
+    act(() => emitLoginOutput({ loginId: "login-2", stream: "stdout", text: "second\n" }));
+    await act(async () => starts[1]!.resolve("login-2"));
+    expect(at("[data-test=server-login-output]")!.textContent).toContain("second");
+    // the same when the first one fails instead
+    await stop();
+    await signIn();
+    await stop();
+    await signIn();
+    await act(async () => starts[2]!.reject(new Error("no answer")));
+    expect(container.textContent).not.toContain("no answer");
+    await act(async () => starts[3]!.resolve("login-4"));
+    expect(at("[data-test=server-login-input]")).not.toBeNull();
   });
 
   it("applies buffered output when the login fails before its id resolves", async () => {
@@ -1599,6 +1631,32 @@ describe("server feature", () => {
     expect(ipc.startHost).toHaveBeenCalledTimes(1);
     expect(ipc.startHost).toHaveBeenCalledWith("h1");
     expect(at("[data-server-stop=h1]")).not.toBeNull();
+  });
+
+  it("a slow answer about a host does not replace a newer one", async () => {
+    await showHost();
+    const answers: ((check: object) => void)[] = [];
+    ipc.testConnection.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    // closing a dialog reads the servers again
+    for (const _ of [1, 2]) {
+      await click("[data-server-connect]");
+      act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+      await flush();
+    }
+    expect(answers).toHaveLength(2);
+    await act(async () => answers[1]!({ status: "connected" }));
+    await act(async () => answers[0]!({ status: "offline" }));
+    expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
+    expect(at("[data-server-configure=h1]")).not.toBeNull();
+  });
+
+  it("Done shows the gateway as the gateway step left it", async () => {
+    await openGateway();
+    ipc.hostInfo.mockResolvedValue({ ...INFO, gateway: { state: "connected" } });
+    await click("[data-test=server-gateway-next]");
+    expect(at("[data-test=server-done-gateway]")!.textContent).toBe(
+      gatewaySummary({ state: "connected" }),
+    );
   });
 
   it("offers Update only when the host runs another version", async () => {
