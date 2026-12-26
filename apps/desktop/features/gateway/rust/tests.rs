@@ -3492,7 +3492,6 @@ fn a_permission_card_uses_the_post_sync_clock() {
     use super::core::test_support::{FakeAgent, FakeTransport, Harness as FakeHarness};
     use super::core::transport::LoginRequest;
     use super::{GatewayRuntime, RuntimeInner};
-    use crate::agent::events::PermissionDecision;
     use crate::features::host::Host;
     use crate::features::scope::Spawner;
     use parking_lot::Mutex;
@@ -3929,7 +3928,6 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
     use super::core::test_support::{FakeAgent, FakeTransport};
     use super::core::transport::LoginRequest;
     use super::{GatewayRuntime, RuntimeInner};
-    use crate::agent::events::PermissionDecision;
     use crate::features::host::Host;
     use crate::features::scope::Spawner;
     use parking_lot::Mutex;

@@ -356,6 +356,7 @@ pub async fn server_host_add<R: Runtime>(
             secret.as_ref().map(|(t, p)| (*t, *p)),
         )
         .map_err(io_err)?;
+        invalidate_host_connection(&app, &saved.id);
         hosts_changed(&app);
         Ok(saved)
     })
@@ -393,9 +394,7 @@ pub async fn server_host_update<R: Runtime>(
             if old_address.as_deref() != Some(address.as_str()) {
                 // the persistent client carries its own address: drop it so the next call
                 // starts a client with the updated host record
-                if let Ok(registry) = connections_of(&app) {
-                    registry.remove(&id);
-                }
+                invalidate_host_connection(&app, &id);
             }
         }
         hosts_changed(&app);
@@ -410,9 +409,7 @@ pub async fn server_host_remove<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        if let Ok(registry) = connections_of(&app) {
-            registry.remove(&id);
-        }
+        invalidate_host_connection(&app, &id);
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
         store::remove_host_and_secret(&data, &secrets, &id).map_err(io_err)?;
@@ -572,7 +569,10 @@ pub(crate) fn store_paired<R: Runtime>(
     validate_host_record(&record)?;
     let secrets = secrets_of(app).map_err(|e| e.to_string())?;
     let data = app_data(app).map_err(|e| e.to_string())?;
-    store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))
+    let saved =
+        store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))?;
+    invalidate_host_connection(app, &saved.id);
+    Ok(saved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2153,6 +2153,14 @@ fn connections_of<R: Runtime>(
 ) -> Result<Arc<ConnectionRegistry>, AppError> {
     crate::features::state_of::<R, ConnectionRegistry>(app, "server")
         .ok_or_else(|| AppError::Refused("the server feature is not running".into()))
+}
+
+/// Drop the cached persistent client for `id` so the next call starts from the current host
+/// record and secret (a changed address, token, pin or device id never rides a stale client).
+fn invalidate_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
+    if let Ok(registry) = connections_of(app) {
+        registry.remove(id);
+    }
 }
 
 fn ensure_connection<R: Runtime>(

@@ -4166,6 +4166,7 @@ struct ControlStub {
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -4185,10 +4186,12 @@ impl ControlStub {
         let subscribes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let call_args = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
+        let hellos_thread = std::sync::Arc::clone(&hellos);
         let stop_thread = std::sync::Arc::clone(&stop);
         let join = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -4225,8 +4228,14 @@ impl ControlStub {
                         Ok(Some(frame)) => frame,
                         _ => continue,
                     };
-                    if !matches!(first, crate::control::protocol::ControlFrame::Hello(_)) {
-                        continue;
+                    match first {
+                        crate::control::protocol::ControlFrame::Hello(hello) => {
+                            hellos_thread
+                                .lock()
+                                .unwrap()
+                                .push(hello.token.unwrap_or_default());
+                        }
+                        _ => continue,
                     }
                     let welcome = crate::control::protocol::ControlFrame::Welcome(
                         crate::control::protocol::Welcome {
@@ -4345,6 +4354,7 @@ impl ControlStub {
             subscribes,
             calls,
             call_args,
+            hellos,
             stop,
             join: Some(join),
         }
@@ -4547,6 +4557,107 @@ fn move_chat_to_host_delivers_ownership_give_on_a_fresh_connection() {
     assert_eq!(give["chatId"], chat_id);
     assert_eq!(give["markdown"], markdown);
     assert_eq!(give["epoch"], epoch);
+    registry.stop_all();
+}
+
+#[test]
+fn repairing_or_updating_a_host_invalidates_the_persistent_client() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let stub = ControlStub::start(&identity, None);
+    let host_id = identity.host_id.clone();
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": host_id,
+                "name": "Studio",
+                "address": stub.addr.to_string(),
+                "hostId": identity.host_id,
+                "deviceId": "host-device"
+            },
+            "token": "tok",
+            "pin": identity.pin
+        }),
+    )
+    .unwrap();
+    let registry = server_registry(&app).expect("server registry");
+    let first = call(
+        &app,
+        "server_follow_subscribe",
+        json!({"hostId": host_id, "chatId": "chat-x", "afterSeq": null}),
+    )
+    .unwrap();
+    assert_eq!(first["snapshot"]["chatId"], "chat-x");
+    let old_client = registry.get(&host_id).expect("first persistent client");
+    assert_eq!(stub.hellos.lock().unwrap().as_slice(), ["tok"]);
+
+    // re-pairing the same host id writes a fresh token through store_paired
+    commands::store_paired(
+        app.handle(),
+        &control::Paired {
+            token: "tok2".into(),
+            host_device_id: "host-device".into(),
+            host_id: identity.host_id.clone(),
+            host_version: Some("1".into()),
+        },
+        "Studio".into(),
+        stub.addr.to_string(),
+        identity.pin.clone(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        registry.get(&host_id).is_none(),
+        "re-pairing drops the cached client"
+    );
+    call(
+        &app,
+        "server_follow_subscribe",
+        json!({"hostId": host_id, "chatId": "chat-x", "afterSeq": null}),
+    )
+    .unwrap();
+    let second = registry.get(&host_id).expect("second persistent client");
+    assert!(!std::sync::Arc::ptr_eq(&old_client, &second));
+    assert_eq!(stub.hellos.lock().unwrap().as_slice(), ["tok", "tok2"]);
+
+    // updating the same host id through server_host_add also drops the stale client
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": host_id,
+                "name": "Studio",
+                "address": stub.addr.to_string(),
+                "hostId": identity.host_id,
+                "deviceId": "host-device"
+            },
+            "token": "tok3",
+            "pin": identity.pin
+        }),
+    )
+    .unwrap();
+    assert!(registry.get(&host_id).is_none());
+    call(
+        &app,
+        "server_follow_subscribe",
+        json!({"hostId": host_id, "chatId": "chat-x", "afterSeq": null}),
+    )
+    .unwrap();
+    let third = registry.get(&host_id).expect("third persistent client");
+    assert!(!std::sync::Arc::ptr_eq(&second, &third));
+    assert_eq!(
+        stub.hellos.lock().unwrap().as_slice(),
+        ["tok", "tok2", "tok3"]
+    );
     registry.stop_all();
 }
 

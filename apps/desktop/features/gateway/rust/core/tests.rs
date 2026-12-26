@@ -2557,7 +2557,15 @@ fn owned_by_another_device_is_not_driven() {
     assert!(h.agent.sends().is_empty());
     assert_eq!(
         sent_in(&h, &room).last().unwrap(),
-        "Owned by other-device — open it on that device."
+        "Owned by other-device — send /take to request it here, or open it on that device."
+    );
+    h.push(Harness::bound_message(&room, ALICE, "/help"), T + 3);
+    assert!(
+        sent_in(&h, &room)
+            .last()
+            .is_some_and(|body| body.contains("/take")),
+        "the chat-room /help lists /take: {:?}",
+        sent_in(&h, &room)
     );
 }
 
