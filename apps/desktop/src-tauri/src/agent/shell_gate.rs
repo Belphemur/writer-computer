@@ -556,19 +556,63 @@ fn brace_expansions(word: &str, budget: &mut usize) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Could a word the shell expands (glob, brace, parameter or command substitution) spell
-/// `.obsidian` or `.git` in one of its path segments?
-fn word_may_spell_vault_config(word: &str) -> bool {
-    let marked = word
+/// Replace the home expansions the shell resolves from the running environment (`$HOME`,
+/// `${HOME}` and a leading `~`) with `home`; every other expansion stays as written.
+fn resolve_home_expansions(word: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.and_then(|h| h.to_str()) else {
+        return word.to_string();
+    };
+    let home = home.trim_end_matches('/');
+    let mut out = String::with_capacity(word.len());
+    let bytes = word.as_bytes();
+    let mut i = 0usize;
+    if word == "~" || word.starts_with("~/") {
+        out.push_str(home);
+        i = 1;
+    }
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if word[i..].starts_with("${HOME}") {
+                out.push_str(home);
+                i += "${HOME}".len();
+                continue;
+            }
+            if word[i..].starts_with("$HOME") {
+                let end = i + "$HOME".len();
+                let continues = word[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !continues {
+                    out.push_str(home);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let c = word[i..].chars().next().expect("char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Could a word the shell expands (glob, brace, parameter, variable read or command
+/// substitution) spell `.obsidian` or `.git` in one of its path segments?
+fn word_may_spell_vault_config(word: &str, home: Option<&Path>) -> bool {
+    let resolved = resolve_home_expansions(word, home);
+    // an unresolved variable read or command substitution may spell anything
+    if resolved.contains('$') {
+        return true;
+    }
+    let marked = resolved
         .chars()
-        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '`'))
-        || word.contains("$(")
-        || word.contains("${");
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '`'));
     if !marked {
-        return false;
+        return names_vault_config_path(&resolved);
     }
     let mut budget = 64;
-    let Some(alternatives) = brace_expansions(word, &mut budget) else {
+    let Some(alternatives) = brace_expansions(&resolved, &mut budget) else {
         return true;
     };
     alternatives
@@ -770,10 +814,11 @@ fn unreadable_write_candidates(command: &str) -> Vec<String> {
 /// so it never becomes an approvable card. Expansions in plain arguments (`printf '2 * 3' > a`)
 /// are text the writing program never turns into a path.
 fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
+    let home = ctx.home.as_deref();
     let Some(segments) = scan_gate(command) else {
         return unreadable_write_candidates(command)
             .iter()
-            .any(|word| word_may_spell_vault_config(word));
+            .any(|word| word_may_spell_vault_config(word, home));
     };
     let (segments, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
     for (seg, view) in segments.iter().zip(&inspected) {
@@ -782,7 +827,7 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
             if redirect.heredoc.is_none()
                 && op.contains('>')
                 && redirect.live
-                && word_may_spell_vault_config(target)
+                && word_may_spell_vault_config(target, home)
             {
                 return true;
             }
@@ -797,7 +842,7 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx, cx: &Cx) -> bool {
         for (i, word) in view.words.iter().enumerate().skip(p + 1) {
             if seg.word_live.get(i).copied().unwrap_or(false)
                 && !seg.words[i].starts_with('-')
-                && word_may_spell_vault_config(word)
+                && word_may_spell_vault_config(word, home)
             {
                 return true;
             }

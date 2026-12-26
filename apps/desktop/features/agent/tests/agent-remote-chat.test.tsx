@@ -382,6 +382,49 @@ The final answer.
     expect((made.target.read as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before + 1);
   });
 
+  it("a mid-turn resync re-reads the note when the turn finishes", async () => {
+    const updated = NOTE.replace(
+      "hello there\n",
+      `hello there\n\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {"id":"m-asst-1","at":2000,"reason":"completed"} -->\n\nThe pending answer.\n`,
+    );
+    const read = vi
+      .fn<() => Promise<{ markdown: string; summary: Record<string, never> }>>()
+      .mockResolvedValueOnce({ markdown: NOTE, summary: {} })
+      .mockResolvedValueOnce({ markdown: updated, summary: {} });
+    const made = makeTarget({ read });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ resync: true, afterSeq: 5 }));
+    await act(async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+    // mid-turn: the note on disk has no assistant turn yet
+    expect(JSON.stringify(useAgentStore.getState().chats[RID]!.turns)).not.toContain(
+      "The pending answer.",
+    );
+    const finished: AgentEvent = {
+      type: "turn-finished",
+      reason: "completed",
+      durationMs: 10,
+      numTurns: 1,
+      isError: false,
+      result: null,
+      sessionId: "s1",
+      errors: [],
+      turnId: null,
+    };
+    act(() => made.emitEvent(6, finished));
+    await act(async () => {
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(useAgentStore.getState().chats[RID]!.turns)).toContain(
+      "The pending answer.",
+    );
+  });
+
   it("a resync snapshot with afterSeq 0 folds the next event seq 1 without another read", async () => {
     const made = makeTarget();
     register({ remoteChat: () => made.target });

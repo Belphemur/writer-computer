@@ -34,6 +34,9 @@ type Session = {
   /** Subscribed without `afterSeq` (attach or Move to server): the note on disk is the base, so
    *  the initial snapshot's ring events are already in the transcript and must not be replayed. */
   fromNow: boolean;
+  /** A resync read a note that may lag the host (mid-turn or before the debounced save): re-read
+   *  the note when the next turn finishes. */
+  needsNoteRefresh: boolean;
 };
 
 const sessions = new Map<string, Session>();
@@ -163,6 +166,11 @@ function applyEvents(chatId: string, events: readonly AgentEvent[]) {
     });
     return { chats: { ...s.chats, [chatId]: next } };
   });
+  const session = sessions.get(chatId);
+  if (session?.needsNoteRefresh && events.some((e) => e.type === "turn-finished")) {
+    session.needsNoteRefresh = false;
+    void resyncFromNote(chatId, session.target, session.lastSeq, false);
+  }
 }
 
 function replaceTranscript(chatId: string, markdown: string, target: EventTarget) {
@@ -230,7 +238,12 @@ function applySingleEvent(
   applyEvents(chatId, [envelope.event]);
 }
 
-async function resyncFromNote(chatId: string, target: EventTarget, afterSeq: number) {
+async function resyncFromNote(
+  chatId: string,
+  target: EventTarget,
+  afterSeq: number,
+  markRefresh = true,
+) {
   const session = sessions.get(chatId);
   try {
     const { markdown } = await target.read(chatId);
@@ -238,6 +251,10 @@ async function resyncFromNote(chatId: string, target: EventTarget, afterSeq: num
     replaceTranscript(chatId, markdown, target);
     setChat(chatId, (chat) => ({ ...chat, remoteFollowing: true, remoteError: null }));
     startFollow(chatId, target, afterSeq);
+    if (markRefresh) {
+      const next = sessions.get(chatId);
+      if (next) next.needsNoteRefresh = true;
+    }
   } catch (e) {
     setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
   }
@@ -259,6 +276,7 @@ export function startFollow(chatId: string, target: EventTarget, afterSeq?: numb
     lastSeq: afterSeq ?? 0,
     counter: 0,
     fromNow: afterSeq === undefined,
+    needsNoteRefresh: false,
   };
   sessions.set(chatId, session);
   const handlers = {

@@ -4182,6 +4182,52 @@
         "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
+    },
+    {
+      "name": "gateway: a live variable read spelling vault config is denied",
+      "input": "D=$(printf .ob)$(printf sidian); printf x > $D/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: an exported command substitution read in a write target is denied",
+      "input": "export D=$(printf .obsidian); printf x > $D/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a home-expanded normal note write still asks",
+      "input": "printf x > $HOME/notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: a quoted arithmetic argument to a plain write still asks",
+      "input": "printf '2 * 3' > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
     }
   ],
   "hostCtx": {
