@@ -337,8 +337,18 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let (session, fake) =
-            open_fake(&sessions, backend, "w", CHAT, &root, session_id, sink, true);
+        let (session, fake) = open_fake(
+            &sessions,
+            backend,
+            FakeChat {
+                label: "w",
+                chat_id: CHAT,
+                session_id,
+            },
+            &root,
+            sink,
+            true,
+        );
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -378,17 +388,27 @@ impl Rig {
     }
 }
 
+/// The string identity of a chat opened on a [`Fake`] connection.
+struct FakeChat<'a> {
+    label: &'a str,
+    chat_id: &'a str,
+    session_id: &'a str,
+}
+
 /// A chat of window `w` on a [`Fake`] connection; `own_process`: what `holds_own_process` says.
 fn open_fake(
     sessions: &AgentSessions,
     backend: Arc<super::backend::Backend>,
-    label: &str,
-    chat_id: &str,
+    chat: FakeChat<'_>,
     root: &std::path::Path,
-    session_id: &str,
     sink: Sink,
     own_process: bool,
 ) -> (Arc<Session>, Arc<Fake>) {
+    let FakeChat {
+        label,
+        chat_id,
+        session_id,
+    } = chat;
     let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
     let keep = Arc::clone(&slot);
     let session = sessions
@@ -436,10 +456,12 @@ pub(crate) fn open_test_session(
     let (session, _fake) = open_fake(
         sessions,
         super::backend::claude_shared(),
-        label,
-        chat_id,
+        FakeChat {
+            label,
+            chat_id,
+            session_id: chat_id,
+        },
         root,
-        chat_id,
         sink,
         true,
     );
@@ -1104,10 +1126,12 @@ fn chats_on_a_shared_server_take_no_place_in_the_window() {
         open_fake(
             &sessions,
             backend,
-            "w",
-            chat,
+            FakeChat {
+                label: "w",
+                chat_id: chat,
+                session_id: &id,
+            },
             &root,
-            &id,
             Arc::clone(&sink),
             own,
         )
@@ -1181,10 +1205,12 @@ impl Window {
         open_fake(
             &self.sessions,
             super::backend::claude_shared(),
-            "w",
-            &id,
+            FakeChat {
+                label: "w",
+                chat_id: &id,
+                session_id: &id,
+            },
             &self.root,
-            &id,
             Arc::new(|_| {}),
             true,
         )
@@ -2367,10 +2393,12 @@ fn a_close_answers_the_written_messages_nobody_took_once() {
         let (a, fa) = open_fake(
             &w.sessions,
             super::backend::claude_shared(),
-            "w",
-            id,
+            FakeChat {
+                label: "w",
+                chat_id: id,
+                session_id: id,
+            },
             &w.root,
-            id,
             Arc::new(|_| {}),
             own_process,
         );

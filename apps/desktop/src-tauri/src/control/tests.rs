@@ -5015,6 +5015,8 @@ fn a_lagged_followers_failed_resync_snapshot_still_sends_a_resync_subscribed() {
 }
 
 #[test]
+// the pairing guard is intentionally held across awaits to block the wrong-code claim
+#[allow(clippy::await_holding_lock)]
 fn a_wrong_pairing_code_does_not_take_a_session_permit_before_verification() {
     rt().block_on(async {
         let limits = ServerLimits {

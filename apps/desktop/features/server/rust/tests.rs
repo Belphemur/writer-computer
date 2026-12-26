@@ -4064,13 +4064,10 @@ fn move_chat_to_host_offline_returns_without_waiting_the_call_timeout() {
         "{:?}",
         began.elapsed()
     );
-    assert_eq!(
-        moved["markdown"]
-            .as_str()
-            .unwrap()
-            .contains("writer-chat-owner"),
-        true
-    );
+    assert!(moved["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("writer-chat-owner"));
     let (summary, _) = crate::agent::chat_store::load(&vault, chat_id).unwrap();
     assert_eq!(summary.owner.as_deref(), Some("host-device"));
     if let Some(registry) = crate::features::state_of::<
