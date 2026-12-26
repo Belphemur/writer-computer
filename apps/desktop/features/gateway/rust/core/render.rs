@@ -173,6 +173,9 @@ pub fn changes_text(changes: &ChangesBlock, excerpt: Option<&[String]>) -> Optio
                 }
             }
             out.push_str(&safe_fence("diff", &body));
+        } else {
+            out.push_str(REVIEW_DESKTOP);
+            out.push('\n');
         }
     } else {
         out.push_str(REVIEW_DESKTOP);
@@ -770,6 +773,15 @@ mod tests {
         let fenced = text.split("```diff\n").nth(1).unwrap();
         let body = fenced.split("```").next().unwrap();
         assert_eq!(body.lines().count(), 24);
+        // a small turn with no excerpt still points at the desktop
+        let none = changes_text(&small, None).unwrap();
+        assert!(none.ends_with("Review the diff on the desktop."), "{none}");
+        let empty: Vec<String> = Vec::new();
+        let blank = changes_text(&small, Some(&empty)).unwrap();
+        assert!(
+            blank.ends_with("Review the diff on the desktop."),
+            "{blank}"
+        );
     }
 
     #[test]

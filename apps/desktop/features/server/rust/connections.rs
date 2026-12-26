@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub(crate) const FOLLOW_EVENT: &str = "server:follow-event";
@@ -133,6 +134,23 @@ pub(crate) fn desktop_handoff_to_host_with<R: Runtime>(
     host_device_id: &str,
     sessions: Option<Arc<AgentSessions>>,
 ) -> Result<handoff::HandoffOutcome, String> {
+    desktop_handoff_to_host_with_deadline(app, chat_id, host_device_id, sessions, None)
+}
+
+/// [`desktop_handoff_to_host_with`] with an optional owner-request deadline (`ownership.request`
+/// Ask): a request past its deadline is refused before summarizing or writing ownership.
+fn desktop_handoff_to_host_with_deadline<R: Runtime>(
+    app: &AppHandle<R>,
+    chat_id: &str,
+    host_device_id: &str,
+    sessions: Option<Arc<AgentSessions>>,
+    deadline_ms: Option<u64>,
+) -> Result<handoff::HandoffOutcome, String> {
+    if let Some(deadline) = deadline_ms {
+        if crate::features::recovery::now_ms() >= deadline {
+            return Err("the ownership request expired".to_string());
+        }
+    }
     let data_dir = app
         .path()
         .app_data_dir()
@@ -191,6 +209,13 @@ pub(crate) fn desktop_handoff_to_host_with<R: Runtime>(
         chat_id,
         &label,
     )?;
+    // re-check the ask deadline right before the final ownership write: a request the host
+    // already timed out/cancelled while the summary ran leaves ownership unchanged here
+    if let Some(deadline) = deadline_ms {
+        if crate::features::recovery::now_ms() >= deadline {
+            return Err("the ownership request expired".to_string());
+        }
+    }
     let outcome = handoff::desktop_handoff_with_summary(
         &summary,
         &root,
@@ -230,6 +255,7 @@ pub(crate) fn desktop_adopt_handoff<R: Runtime>(
         .try_state::<crate::state::AppState>()
         .ok_or_else(|| "the vault is not open".to_string())?;
     let mut found: Option<(String, std::path::PathBuf)> = None;
+    let mut open_vault: Option<(String, std::path::PathBuf)> = None;
     for label in state.labels() {
         let Some(window) = state.get(&label) else {
             continue;
@@ -237,12 +263,20 @@ pub(crate) fn desktop_adopt_handoff<R: Runtime>(
         let Some(root) = window.workspace_root.read().clone() else {
             continue;
         };
+        if open_vault.is_none() {
+            open_vault = Some((label.clone(), root.clone()));
+        }
         if chat_store::find(&root, chat_id).ok().flatten().is_some() {
             found = Some((label, root));
             break;
         }
     }
-    let (label, root) = found.ok_or_else(|| "the chat is not open in this window".to_string())?;
+    // a closed chat tab still adopts into the open vault root (the adopt creates the note when
+    // the host handed off a chat this vault did not have yet); with no open vault the note is
+    // adopted later by the next open/Git sync, so the take still succeeds
+    let Some((label, root)) = found.or(open_vault) else {
+        return Ok(());
+    };
     if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
         if let Some(sessions) = crate::features::agent_sessions(&features) {
             let _ = sessions.close(&label, chat_id);
@@ -288,7 +322,22 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
         if args.host_device_id != self.expected_device_id {
             return refused("the request names a different host device");
         }
-        match desktop_handoff_to_host(&self.app, &args.chat_id, &args.host_device_id) {
+        if let Some(deadline) = args.deadline_ms {
+            if crate::features::recovery::now_ms() >= deadline {
+                return refused("the ownership request expired");
+            }
+        }
+        let sessions: Option<Arc<AgentSessions>> = self
+            .app
+            .try_state::<Arc<crate::features::runtime::Features>>()
+            .and_then(|features| crate::features::agent_sessions(&features));
+        match desktop_handoff_to_host_with_deadline(
+            &self.app,
+            &args.chat_id,
+            &args.host_device_id,
+            sessions,
+            args.deadline_ms,
+        ) {
             Ok(done) => {
                 let _ = self.app.emit(
                     "server:chat-moved",
@@ -365,8 +414,81 @@ impl ConnectionRegistry {
     pub fn stop_all(&self) {
         let clients: Vec<Arc<PersistentClient>> =
             self.clients.lock().drain().map(|(_, c)| c).collect();
-        for client in clients {
-            client.shutdown();
+        for client in &clients {
+            client.signal_shutdown();
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for client in &clients {
+            client.wait_shutdown_until(deadline);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    use std::time::{Duration, Instant};
+
+    struct NoopObserver;
+
+    impl ConnectionObserver for NoopObserver {
+        fn connected(&self, _host_id: &str, _host_name: &str) {}
+        fn disconnected(&self, _host_id: &str) {}
+        fn event(&self, _notice: FollowEventNotice) {}
+        fn resync(&self, _notice: FollowResyncNotice) {}
+    }
+
+    struct NoopAsk;
+
+    impl AskHandler for NoopAsk {
+        fn answer(
+            &self,
+            _command: &str,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, ControlError> {
+            Err(ControlError::new(
+                ControlErrorCode::UnknownCommand,
+                "unknown command",
+            ))
+        }
+    }
+
+    #[test]
+    fn stop_all_shuts_down_every_connection_under_one_shared_deadline() {
+        // a listening socket that never accepts completes TCP but stalls the TLS handshake, so
+        // each connection thread is blocked inside connect_once until its connect timeout
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let registry = ConnectionRegistry::new(Spawner::detached());
+        for i in 0..2 {
+            let mut config = PersistentConfig::production(
+                format!("host-{i}"),
+                "host-device",
+                addr.clone(),
+                "a".repeat(64),
+                "desk-1",
+                "Desk",
+                "token",
+            );
+            config.connect_timeout = Duration::from_secs(30);
+            let client = PersistentClient::start(
+                config,
+                Arc::new(NoopObserver),
+                Arc::new(NoopAsk),
+                Spawner::detached(),
+            )
+            .unwrap();
+            registry.clients.lock().insert(format!("host-{i}"), client);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let began = Instant::now();
+        registry.stop_all();
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "stop_all waited sequentially for both connections: {elapsed:?}"
+        );
+        drop(listener);
     }
 }

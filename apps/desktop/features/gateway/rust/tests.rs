@@ -807,6 +807,40 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_ne!(new_session, chat_id);
+    // a send whose session turns terminal between the busy check and `queue_line` falls back
+    // to the idle path (restart + send) instead of failing the user's message
+    host_agent2.send(&chat_id, "race-slow [fake:slow]").unwrap();
+    let sessions2 = host_agent2.existing_sessions().expect("sessions");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !sessions2.by_chat(&chat_id).is_some_and(|s| s.is_working()) {
+        assert!(Instant::now() < deadline, "the slow turn never became busy");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let closer = Arc::clone(&sessions2);
+    let chat_for_hook = chat_id.clone();
+    host_agent2.set_queue_hook(Some(Arc::new(move || {
+        let _ = closer.close(crate::serve::SERVE_LABEL, &chat_for_hook);
+    })));
+    host_agent2
+        .send(&chat_id, "after-terminal-race")
+        .expect("the terminal race falls back to the idle send");
+    host_agent2.set_queue_hook(None);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let note = chat_store::load(&root, &chat_id)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if note.contains("after-terminal-race")
+            && note.contains("FAKE-CLAUDE-REPLY: after-terminal-race")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the terminal-race message was lost: {note}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     host_agent2.shutdown();
 
     // archive and delete close the session (cancel + terminal close; the process exits) while an

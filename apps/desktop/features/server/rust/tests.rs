@@ -43,6 +43,31 @@ fn app() -> tauri::App<MockRuntime> {
     app_with_secrets(Box::new(MemoryBackend::default()))
 }
 
+/// `app()` plus the managed app state the desktop adopt paths use (`AppState`).
+fn server_app() -> tauri::App<MockRuntime> {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = crate::features::tests::settings_with(dir.path(), &[]);
+    let appdata = dir.path().join("appdata");
+    std::fs::create_dir_all(&appdata).unwrap();
+    let mut context = test_context();
+    context.config_mut().app.app_directories_override =
+        Some(tauri::utils::config::AppDirectoriesOverride::Root(appdata));
+    let mut app = mock_builder()
+        .setup(move |app| {
+            app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
+            app.manage(crate::state::AppState::new());
+            install_features(app.handle(), vec![&Server], &settings);
+            Ok(())
+        })
+        .build(context)
+        .expect("the app builds");
+    #[allow(deprecated)]
+    app.run_iteration(|_, _| {});
+    with_main_window(&app);
+    app.manage(dir);
+    app
+}
+
 static APP_DATA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn app_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -3770,6 +3795,43 @@ fn desktop_ownership_request_from_host_hands_off_and_refuses_foreign_chats() {
     )
     .is_err());
     assert!(AskHandler::answer(&asker, "something.else", json!({})).is_err());
+
+    // a request past its host deadline refuses before summarizing or writing ownership
+    let expired_id = "33333333-3333-4333-8333-333333333333";
+    let expired = fixed.replace(chat_id, expired_id);
+    crate::agent::chat_store::save(&vault, expired_id, &expired, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &vault,
+        expired_id,
+        &device,
+        1000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let before = std::fs::read(chat_note_path_for_tests(&vault, expired_id)).unwrap();
+    let deadline = crate::features::recovery::now_ms() + 30;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let refused = AskHandler::answer(
+        &asker,
+        "ownership.request",
+        json!({
+            "chatId": expired_id,
+            "hostDeviceId": "host-device-1",
+            "requester": "host",
+            "deadlineMs": deadline
+        }),
+    )
+    .unwrap();
+    assert_eq!(refused["accepted"], false, "{refused}");
+    assert!(
+        refused["reason"].as_str().unwrap().contains("expired"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(chat_note_path_for_tests(&vault, expired_id)).unwrap(),
+        before,
+        "an expired request leaves the note unchanged"
+    );
 }
 
 fn chat_note_path_for_tests(root: &Path, chat_id: &str) -> std::path::PathBuf {
@@ -4095,4 +4157,395 @@ fn handoff_accepts_a_chat_owned_by_a_replaced_device_id() {
     assert_eq!(summary.owner_epoch, Some(2));
     assert!(md.contains("<!-- writer:handoff "), "{md}");
     assert!(md.contains(&format!("\"from\":\"{old_id}\"")), "{md}");
+}
+
+// ----- server mode fix round 9: persistent address update and take without an open tab -----
+
+struct ControlStub {
+    addr: std::net::SocketAddr,
+    subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlStub {
+    fn start(
+        identity: &crate::control::identity::ControlIdentity,
+        take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let host_id = identity.host_id.clone();
+        let subscribes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let subs_thread = std::sync::Arc::clone(&subscribes);
+        let calls_thread = std::sync::Arc::clone(&calls);
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                while !stop_thread.load(Ordering::SeqCst) {
+                    let accepted = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        listener.accept(),
+                    )
+                    .await;
+                    let Ok(Ok((stream, _))) = accepted else {
+                        continue;
+                    };
+                    let Ok(Ok(tls)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let (mut reader, mut writer) = tokio::io::split(tls);
+                    let first = match crate::control::protocol::read_frame(
+                        &mut reader,
+                        crate::control::MAX_CONTROL_FRAME_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(Some(frame)) => frame,
+                        _ => continue,
+                    };
+                    if !matches!(first, crate::control::protocol::ControlFrame::Hello(_)) {
+                        continue;
+                    }
+                    let welcome = crate::control::protocol::ControlFrame::Welcome(
+                        crate::control::protocol::Welcome {
+                            v: crate::control::PROTOCOL_VERSION,
+                            host_id: host_id.clone(),
+                            host_name: "Stub".into(),
+                            host_version: "1".into(),
+                            device_id: "host-device".into(),
+                            paired: true,
+                        },
+                    );
+                    if crate::control::protocol::write_frame(&mut writer, &welcome)
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    loop {
+                        if stop_thread.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let frame = match tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            crate::control::protocol::read_frame(
+                                &mut reader,
+                                crate::control::MAX_CONTROL_FRAME_BYTES,
+                            ),
+                        )
+                        .await
+                        {
+                            Err(_) => continue,
+                            Ok(Err(_)) | Ok(Ok(None)) => break,
+                            Ok(Ok(Some(frame))) => frame,
+                        };
+                        match frame {
+                            crate::control::protocol::ControlFrame::Subscribe(
+                                crate::control::protocol::Subscribe { id, topic, args },
+                            ) => {
+                                if topic != "follow" {
+                                    continue;
+                                }
+                                let parsed: crate::control::protocol::FollowSubscribeArgs =
+                                    crate::ipc::protocol::from_value(args).unwrap();
+                                subs_thread.lock().unwrap().push(parsed.chat_id.clone());
+                                let snapshot = crate::ipc::protocol::to_wire(&serde_json::json!({
+                                    "chatId": parsed.chat_id,
+                                    "ownerDeviceId": "host-device",
+                                    "ownerEpoch": 1,
+                                    "state": "idle",
+                                    "afterSeq": 0,
+                                    "events": [],
+                                    "resync": false
+                                }))
+                                .unwrap();
+                                let _ = crate::control::protocol::write_frame(
+                                    &mut writer,
+                                    &crate::control::protocol::ControlFrame::Subscribed(
+                                        crate::control::protocol::Subscribed { id, snapshot },
+                                    ),
+                                )
+                                .await;
+                            }
+                            crate::control::protocol::ControlFrame::Call(
+                                crate::control::protocol::Call { id, cmd, .. },
+                            ) => {
+                                calls_thread.lock().unwrap().push(cmd.clone());
+                                let outcome = if cmd == "ownership.take" {
+                                    match &take_reply {
+                                        Some(reply) => crate::ipc::protocol::to_wire(reply)
+                                            .map_err(crate::control::protocol::ControlError::from),
+                                        None => Err(
+                                            crate::control::protocol::ControlError::bad_request(
+                                                "no take reply",
+                                            ),
+                                        ),
+                                    }
+                                } else {
+                                    Ok(rmpv::Value::Map(Vec::new()))
+                                };
+                                let _ = crate::control::protocol::write_frame(
+                                    &mut writer,
+                                    &crate::control::protocol::ControlFrame::Reply(
+                                        crate::control::protocol::Reply {
+                                            id,
+                                            to: crate::control::protocol::ReplyTo::Call,
+                                            outcome,
+                                        },
+                                    ),
+                                )
+                                .await;
+                            }
+                            crate::control::protocol::ControlFrame::Ping(
+                                crate::control::protocol::Ping { nonce },
+                            ) => {
+                                let _ = crate::control::protocol::write_frame(
+                                    &mut writer,
+                                    &crate::control::protocol::ControlFrame::Pong(
+                                        crate::control::protocol::Pong { nonce },
+                                    ),
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        });
+        Self {
+            addr,
+            subscribes,
+            calls,
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for ControlStub {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn server_registry(
+    app: &tauri::App<MockRuntime>,
+) -> Option<std::sync::Arc<connections::ConnectionRegistry>> {
+    crate::features::state_of::<tauri::test::MockRuntime, connections::ConnectionRegistry>(
+        app.handle(),
+        "server",
+    )
+}
+
+fn stub_identity(dir: &Path) -> crate::control::identity::ControlIdentity {
+    crate::device::identity_pinned(dir).unwrap();
+    crate::control::identity::load_or_create(dir).unwrap()
+}
+
+#[test]
+fn updating_a_host_address_restarts_the_persistent_connection() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let root = vault_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(root.clone());
+    }
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "44444444-4444-4444-8444-444444444444";
+    let fixed = note.replace(
+        &crate::agent::chat_store::meta_from_text(&note)
+            .unwrap()
+            .unwrap()
+            .chat_id,
+        chat_id,
+    );
+    crate::agent::chat_store::save(&root, chat_id, &fixed, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &root,
+        chat_id,
+        &device,
+        1000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let old_addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "host-1",
+                "name": "Studio",
+                "address": old_addr,
+                "hostId": identity.host_id,
+                "deviceId": "host-device"
+            },
+            "token": "tok",
+            "pin": identity.pin
+        }),
+    )
+    .unwrap();
+    // Move to server creates the persistent client entry at the old address (offline)
+    call(
+        &app,
+        "server_move_chat_to_host",
+        json!({ "hostId": "host-1", "chatId": chat_id }),
+    )
+    .unwrap();
+    let registry = server_registry(&app).expect("server registry");
+    assert!(registry.get("host-1").is_some());
+    let stub = ControlStub::start(&identity, None);
+    let updated = call(
+        &app,
+        "server_host_update",
+        json!({"id": "host-1", "patch": {"address": stub.addr.to_string()}}),
+    )
+    .unwrap();
+    assert_eq!(updated["address"], stub.addr.to_string());
+    assert!(
+        registry.get("host-1").is_none(),
+        "the old persistent client is dropped on an address change"
+    );
+    let reply = call(
+        &app,
+        "server_follow_subscribe",
+        json!({"hostId": "host-1", "chatId": chat_id, "afterSeq": null}),
+    )
+    .unwrap();
+    assert_eq!(reply["snapshot"]["chatId"], chat_id);
+    assert!(
+        stub.subscribes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|chat| chat == chat_id),
+        "the next subscribe connected to the updated address"
+    );
+    registry.stop_all();
+}
+
+#[test]
+fn ownership_take_with_no_open_chat_tab_adopts_into_the_open_vault() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let root = vault_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(root.clone());
+    }
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "55555555-5555-4555-8555-555555555555";
+    let fixed = note
+        .replace(
+            &crate::agent::chat_store::meta_from_text(&note)
+                .unwrap()
+                .unwrap()
+                .chat_id,
+            chat_id,
+        )
+        .replace(
+            "writer-chat-title: Plan the Q4 review",
+            &format!(
+                "writer-chat-title: Plan the Q4 review\nwriter-chat-owner: {device}\nwriter-chat-owner-epoch: 3\nwriter-chat-owner-at: 1000"
+            ),
+        );
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let stub = ControlStub::start(
+        &identity,
+        Some(crate::control::protocol::OwnershipTakeReply {
+            markdown: fixed,
+            epoch: 3,
+        }),
+    );
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "host-1",
+                "name": "Studio",
+                "address": stub.addr.to_string(),
+                "hostId": identity.host_id,
+                "deviceId": "host-device"
+            },
+            "token": "tok",
+            "pin": identity.pin
+        }),
+    )
+    .unwrap();
+    assert!(
+        crate::agent::chat_store::find(&root, chat_id)
+            .unwrap()
+            .is_none(),
+        "the chat note is not present in the vault yet"
+    );
+    let reply = call(
+        &app,
+        "server_ownership_take",
+        json!({"hostId": "host-1", "chatId": chat_id, "requestId": "req-1"}),
+    )
+    .unwrap();
+    assert_eq!(reply["epoch"], 3);
+    let (summary, _) = crate::agent::chat_store::load(&root, chat_id).unwrap();
+    assert_eq!(summary.owner.as_deref(), Some(device.as_str()));
+    assert_eq!(summary.owner_epoch, Some(3));
+    assert!(stub
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|cmd| cmd == "ownership.take"));
+    if let Some(registry) = server_registry(&app) {
+        registry.stop_all();
+    }
 }

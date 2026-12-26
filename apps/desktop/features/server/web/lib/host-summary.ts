@@ -22,8 +22,9 @@ export function agentSummary(agents: readonly HostAgent[] | undefined): string {
     .join(" · ");
 }
 
-/** `Gateway: not configured` for off/absent, else `Gateway: <state>`. */
+/** `Gateway: not configured` for `unconfigured`/absent, else `Gateway: <state>` (spec §6.10). */
 export function gatewaySummary(gateway: { state?: string | null } | undefined): string {
   const state = gateway?.state?.trim();
-  return !state || state === "off" ? "Gateway: not configured" : `Gateway: ${state}`;
+  if (!state || state === "unconfigured") return "Gateway: not configured";
+  return `Gateway: ${state}`;
 }

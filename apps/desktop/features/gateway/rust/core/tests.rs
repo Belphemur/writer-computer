@@ -4848,6 +4848,33 @@ fn take_on_an_unowned_legacy_note_answers_that_it_has_no_owner() {
 }
 
 #[test]
+fn an_unowned_legacy_note_is_never_reported_as_owned_by_another_device() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let path = chat_store::find(&h.root, &chat_id).unwrap().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let legacy: String = text
+        .lines()
+        .filter(|line| !line.starts_with("writer-chat-owner"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, format!("{legacy}\n")).unwrap();
+    let expected = "This chat has no owner — open it on a device to claim it.";
+    let id8 = chat_store::id8(&chat_id);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, &format!("/open {id8}")),
+        T + 1,
+    );
+    let opened = sent_in(&h, "!ctrl").last().unwrap().clone();
+    assert_eq!(opened, expected);
+    assert!(!opened.contains("another device"), "{opened}");
+    h.push(Harness::bound_message(&room, ALICE, "hello"), T + 2);
+    let chatted = sent_in(&h, &room).last().unwrap().clone();
+    assert_eq!(chatted, expected);
+    assert!(!chatted.contains("another device"), "{chatted}");
+}
+
+#[test]
 fn an_invalid_model_name_in_a_chat_room_is_refused_before_queueing_or_opening() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");

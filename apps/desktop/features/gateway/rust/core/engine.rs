@@ -656,6 +656,14 @@ pub struct Engine {
     reconcile_calls: u64,
 }
 
+/// One-line refusal for a chat note this host does not own (empty owner = legacy/unowned).
+fn not_owned_message(owner: Option<&str>) -> String {
+    match owner {
+        Some(owner) => format!("Owned by {owner} — open it on that device."),
+        None => "This chat has no owner — open it on a device to claim it.".to_string(),
+    }
+}
+
 impl Engine {
     /// Build the engine, create `<data-dir>/gateway/` (0700) and load `state.json`.
     #[allow(clippy::too_many_arguments)]
@@ -2692,11 +2700,7 @@ impl Engine {
             }
         };
         if meta.owner.as_deref() != Some(self.device_id.as_str()) {
-            let owner = meta.owner.as_deref().unwrap_or("another device");
-            self.deliver(
-                room_id,
-                &format!("Owned by {owner} — open it on that device."),
-            );
+            self.deliver(room_id, &not_owned_message(meta.owner.as_deref()));
             return None;
         }
         if meta.archived_at.is_some() {
@@ -3450,11 +3454,7 @@ impl Engine {
             }
         };
         if meta.owner.as_deref() != Some(self.device_id.as_str()) {
-            let owner = meta.owner.as_deref().unwrap_or("another device");
-            self.deliver(
-                control_room,
-                &format!("Owned by {owner} — open it on that device."),
-            );
+            self.deliver(control_room, &not_owned_message(meta.owner.as_deref()));
             return;
         }
         if summary.archived || meta.archived_at.is_some() {

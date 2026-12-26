@@ -99,6 +99,9 @@ pub struct HostAgent {
     writer: Mutex<Option<Arc<ChatNoteWriter>>>,
     /// Builds the writer on first use, so an idle/unconfigured gateway starts no writer thread.
     writer_factory: Mutex<Option<NoteWriterFactory>>,
+    /// Test seam: runs after the busy check and before `queue_line` (a session-terminal race).
+    #[cfg(test)]
+    queue_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// The own-write marks for the host's window label: the watcher records the gateway's note
@@ -131,7 +134,15 @@ impl HostAgent {
             accepted: Arc::new(Mutex::new(HashMap::new())),
             writer: Mutex::new(None),
             writer_factory: Mutex::new(None),
+            #[cfg(test)]
+            queue_hook: Mutex::new(None),
         }
+    }
+
+    /// Test seam: a hook run after the busy check and before `queue_line`.
+    #[cfg(test)]
+    pub(crate) fn set_queue_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.queue_hook.lock() = hook;
     }
 
     /// Install the vault's chat-note writer directly (tests). Replaces any previous writer after
@@ -463,12 +474,15 @@ impl AgentPort for HostAgent {
         cancel: &crate::features::scope::CancelToken,
     ) -> super::core::agent::OwnershipRequestResult {
         use super::core::agent::OwnershipRequestResult;
+        let timeout = std::time::Duration::from_secs(200);
+        let deadline_ms =
+            crate::features::recovery::now_ms().saturating_add(timeout.as_millis() as u64);
         let args = serde_json::json!({
             "chatId": chat_id,
             "hostDeviceId": host_device_id,
             "requester": "host",
+            "deadlineMs": deadline_ms,
         });
-        let timeout = std::time::Duration::from_secs(200);
         match self
             .host
             .ask_device(owner_device_id, "ownership.request", args, timeout, cancel)
@@ -535,20 +549,27 @@ impl AgentPort for HostAgent {
                     },
                 },
             );
-            let handoff =
-                match sessions.queue_line(&open.label, chat_id, &message_id, text.to_string(), &[])
-                {
-                    Ok(h) => h,
-                    Err(e) => {
+            #[cfg(test)]
+            if let Some(hook) = self.queue_hook.lock().clone() {
+                hook();
+            }
+            match sessions.queue_line(&open.label, chat_id, &message_id, text.to_string(), &[]) {
+                Ok(handoff) => {
+                    if handoff.dropped.iter().any(|d| d == &message_id) {
                         self.accepted.lock().remove(&message_id);
+                        return Err("the agent did not accept the message".into());
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.accepted.lock().remove(&message_id);
+                    // the session ended between the busy check and queue_line: fall back to
+                    // the idle path (restart + send) instead of failing the user's message
+                    if !sessions.by_chat(chat_id).is_none_or(|s| s.is_terminal()) {
                         return Err(e.0);
                     }
-                };
-            if handoff.dropped.iter().any(|d| d == &message_id) {
-                self.accepted.lock().remove(&message_id);
-                return Err("the agent did not accept the message".into());
+                }
             }
-            return Ok(());
         }
         // record the accepted send in the chat note first (marked unsent), then clear the mark
         // when the backend takes it

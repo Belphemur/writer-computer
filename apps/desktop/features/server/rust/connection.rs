@@ -360,13 +360,27 @@ impl PersistentClient {
         }
     }
 
+    /// Ask the connection thread to stop without waiting for it.
+    pub fn signal_shutdown(&self) {
+        let _ = self.tx.send(Command::Shutdown);
+    }
+
+    /// Wait until the connection thread has finished, bounded by one shared deadline.
+    pub fn wait_shutdown_until(&self, deadline: std::time::Instant) {
+        let mut finished = self.done.0.lock();
+        while !*finished {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self.done.1.wait_for(&mut finished, left);
+        }
+    }
+
     /// Close the connection thread (idempotent).
     pub fn shutdown(&self) {
-        let _ = self.tx.send(Command::Shutdown);
-        let mut finished = self.done.0.lock();
-        if !*finished {
-            let _ = self.done.1.wait_for(&mut finished, Duration::from_secs(5));
-        }
+        self.signal_shutdown();
+        self.wait_shutdown_until(std::time::Instant::now() + Duration::from_secs(5));
     }
 }
 
@@ -514,7 +528,12 @@ fn prune_expired_commands(queue: &mut VecDeque<Command>, call_timeout: Duration)
     let mut kept = VecDeque::with_capacity(queue.len());
     while let Some(cmd) = queue.pop_front() {
         match cmd {
-            Command::Subscribe { created, .. } if created.elapsed() >= call_timeout => {}
+            Command::Subscribe { created, reply, .. } if created.elapsed() >= call_timeout => {
+                let _ = reply.send(Err(ControlError::new(
+                    ControlErrorCode::Timeout,
+                    "the host did not answer in time",
+                )));
+            }
             Command::Call {
                 reply, expires_at, ..
             } if expires_at <= now => {
@@ -877,6 +896,10 @@ async fn connected_loop(
                 reply,
             } => {
                 if created.elapsed() >= config.call_timeout {
+                    let _ = reply.send(Err(ControlError::new(
+                        ControlErrorCode::Timeout,
+                        "the host did not answer in time",
+                    )));
                     continue;
                 }
                 *next_local = next_local.wrapping_add(1).max(1);
@@ -2724,6 +2747,23 @@ mod tests {
         let _ = shutdown_tx.send(());
         client.shutdown();
         let _ = server.join();
+    }
+
+    #[test]
+    fn an_expired_subscribe_replies_timeout_when_pruned() {
+        let mut queue = VecDeque::new();
+        let (tx, rx) = sync_channel(1);
+        queue.push_back(Command::Subscribe {
+            chat_id: "chat-1".into(),
+            after_seq: None,
+            created: Instant::now() - Duration::from_secs(5),
+            reply: tx,
+        });
+        prune_expired_commands(&mut queue, Duration::from_millis(100));
+        assert!(queue.is_empty());
+        let err = rx.recv().unwrap().unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::Timeout, "{err:?}");
+        assert_eq!(err.message, "the host did not answer in time");
     }
 
     #[test]

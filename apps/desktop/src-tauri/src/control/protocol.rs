@@ -399,6 +399,10 @@ pub struct OwnershipRequestArgs {
     pub chat_id: String,
     pub host_device_id: String,
     pub requester: String,
+    /// The host's ask deadline (unix milliseconds): the desktop refuses an expired request
+    /// before writing ownership (the host self-heals on a late handoff on its next message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]

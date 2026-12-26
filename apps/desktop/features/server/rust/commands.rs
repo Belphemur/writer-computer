@@ -371,6 +371,8 @@ pub async fn server_host_update<R: Runtime>(
     blocking(move || {
         validate_host_patch(&id, &patch).map_err(AppError::Refused)?;
         let data = app_data(&app)?;
+        let old_address = store::find(&data, &id).map_err(io_err)?.map(|h| h.address);
+        let new_address = patch.address.as_deref().map(|a| a.trim().to_string());
         let updated = store::update_host(&data, &id, |host| {
             if let Some(name) = patch.name {
                 host.name = name.trim().to_string();
@@ -387,6 +389,15 @@ pub async fn server_host_update<R: Runtime>(
         })
         .map_err(io_err)?;
         let updated = updated.ok_or_else(|| AppError::NotFound("host".into()))?;
+        if let Some(address) = new_address {
+            if old_address.as_deref() != Some(address.as_str()) {
+                // the persistent client carries its own address: drop it so the next call
+                // starts a client with the updated host record
+                if let Ok(registry) = connections_of(&app) {
+                    registry.remove(&id);
+                }
+            }
+        }
         hosts_changed(&app);
         Ok(updated)
     })
