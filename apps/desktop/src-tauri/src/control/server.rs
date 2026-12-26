@@ -16,8 +16,8 @@ use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
     write_frame_within, Ask as ControlAsk, Call, ControlError, ControlErrorCode, ControlFrame,
-    Event as ControlEvent, FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued, Ping, Pong,
-    Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
+    Event as ControlEvent, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued,
+    Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::agent::follow::FollowQueue;
@@ -871,6 +871,14 @@ enum Outbound {
     },
 }
 
+/// One spawned `Call`'s outcome, sent back to the session loop so the loop stays free to poll
+/// follow events, host revocations and new frames while the call runs.
+struct CallDone {
+    id: u64,
+    unsub: Option<u64>,
+    outcome: Result<rmpv::Value, IpcError>,
+}
+
 /// The subscribe snapshot/subscription race gate: a subscriber registered before the snapshot is
 /// taken buffers hub events until the snapshot's `afterSeq` is known, then drops the events the
 /// snapshot already carries and lets later ones flow in order.
@@ -905,6 +913,45 @@ impl FollowGate {
             .filter(|env| env.seq > after)
             .collect()
     }
+}
+
+/// Activate the gate and flush its buffered events while holding the gate lock, so a live event
+/// admitted by the hub sink can never overtake the buffered ones (a newer event waits on the
+/// lock until the flush finishes, then flows in order).
+fn flush_follow_gate(
+    gate: &Mutex<FollowGate>,
+    after: u64,
+    mut emit: impl FnMut(crate::agent::events::AgentEventEnvelope),
+) {
+    let mut guard = gate.lock();
+    for env in guard.activate(after) {
+        emit(env);
+    }
+}
+
+/// A synthetic resync snapshot for a slow follower whose fresh `follow.subscribe` failed (note
+/// deleted or handed off): the desktop maps the unsolicited `Subscribed` to a resync and reads
+/// the note (or surfaces its read error) instead of staying silently live on a dead subscription.
+fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> {
+    let snapshot = FollowSnapshot {
+        chat_id: chat_id.to_string(),
+        owner_device_id: String::new(),
+        owner_epoch: 0,
+        summary: None,
+        state: crate::agent::events::AgentSessionState::Ended,
+        session_id: None,
+        after_seq: 0,
+        events: Vec::new(),
+        resync: true,
+    };
+    crate::ipc::protocol::to_wire(&snapshot)
+        .ok()
+        .map(|snapshot| {
+            ControlFrame::Subscribed(Subscribed {
+                id: server_id,
+                snapshot,
+            })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -996,23 +1043,24 @@ async fn session(
     let write_timeout = limits.write_timeout;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+    let (call_done_tx, mut call_done_rx) = mpsc::unbounded_channel::<CallDone>();
+    let mut call_tasks: JoinSet<()> = JoinSet::new();
     let ask_token = host
         .ask_hub()
         .register(&auth.device_id, auth.persistent, out_tx.clone());
     let mut subs: HashMap<u64, Subscription> = HashMap::new();
+    let mut revoked = false;
+    let mut in_flight_calls = 0usize;
     'session: loop {
         if watch.is_revoked() {
             log::debug!(target: "control", "connection closed: the device was revoked");
-            let _ =
-                send_split_error(&mut writer, 0, ControlError::unauthorized(), write_timeout).await;
-            let _ = tokio::time::timeout(write_timeout, writer.shutdown()).await;
+            revoked = true;
             break 'session;
         }
         let read = tokio::select! {
             _ = watch.changed() => {
                 log::debug!(target: "control", "connection closed: the device was revoked");
-                let _ = send_split_error(&mut writer, 0, ControlError::unauthorized(), write_timeout).await;
-                let _ = tokio::time::timeout(write_timeout, writer.shutdown()).await;
+                revoked = true;
                 break 'session;
             }
             out = out_rx.recv() => {
@@ -1047,11 +1095,16 @@ async fn session(
                                 Err(_) => None,
                             };
                             remove_subscription(&mut subs, server_id);
-                            if let Some(snapshot) = snapshot {
-                                let frame = ControlFrame::Subscribed(Subscribed {
+                            // a failed fresh snapshot (note deleted/handed off) still answers
+                            // with a synthetic resync snapshot so the desktop drops its dead
+                            // subscription and reads the note (or surfaces the read error)
+                            let frame = snapshot
+                                .map(|snapshot| ControlFrame::Subscribed(Subscribed {
                                     id: server_id,
                                     snapshot,
-                                });
+                                }))
+                                .or_else(|| resync_fallback_frame(server_id, &chat_id));
+                            if let Some(frame) = frame {
                                 if !write_split_frame(&mut writer, &frame, write_timeout).await {
                                     break 'session;
                                 }
@@ -1060,6 +1113,31 @@ async fn session(
                         }
                     }
                     None => break 'session,
+                }
+                continue;
+            }
+            Some(done) = call_done_rx.recv() => {
+                in_flight_calls = in_flight_calls.saturating_sub(1);
+                if done.outcome.is_ok() {
+                    if let Some(unsub) = done.unsub {
+                        remove_subscription(&mut subs, unsub);
+                    }
+                }
+                let reply = ControlFrame::Reply(Reply {
+                    id: done.id,
+                    to: ReplyTo::Call,
+                    outcome: done.outcome.map_err(ControlError::from),
+                });
+                if !write_split_frame(&mut writer, &reply, write_timeout).await {
+                    break 'session;
+                }
+                continue;
+            }
+            Some(joined) = call_tasks.join_next(), if !call_tasks.is_empty() => {
+                if let Err(e) = joined {
+                    if e.is_panic() {
+                        log::error!(target: "control", "a command task panicked");
+                    }
                 }
                 continue;
             }
@@ -1124,8 +1202,9 @@ async fn session(
                 }
             }
             ControlFrame::Call(Call { id, cmd, args }) => {
-                // a revocation during the call lets this call answer, then the loop's revoked
-                // check ends the session before the next frame
+                // Spawn the call so this session keeps polling outbound follow events, host Ask
+                // frames, revocations and new client frames while a long call (up to 700 s)
+                // runs; its deadline and panic containment stay inside `dispatch_call`.
                 let unsub_id = if cmd == "follow.unsubscribe" {
                     crate::ipc::protocol::from_value::<FollowUnsubscribeArgs>(args.clone())
                         .ok()
@@ -1133,20 +1212,18 @@ async fn session(
                 } else {
                     None
                 };
-                let outcome = dispatch_call(&host, &auth.device_id, &cmd, args).await;
-                if outcome.is_ok() {
-                    if let Some(unsub) = unsub_id {
-                        remove_subscription(&mut subs, unsub);
-                    }
-                }
-                let reply = ControlFrame::Reply(Reply {
-                    id,
-                    to: ReplyTo::Call,
-                    outcome: outcome.map_err(ControlError::from),
+                let host_for_call = Arc::clone(&host);
+                let device_id = auth.device_id.clone();
+                let done_tx = call_done_tx.clone();
+                in_flight_calls += 1;
+                call_tasks.spawn(async move {
+                    let outcome = dispatch_call(&host_for_call, &device_id, &cmd, args).await;
+                    let _ = done_tx.send(CallDone {
+                        id,
+                        unsub: unsub_id,
+                        outcome,
+                    });
                 });
-                if !write_split_frame(&mut writer, &reply, write_timeout).await {
-                    break;
-                }
             }
             ControlFrame::Subscribe(Subscribe { id, topic, args }) => {
                 if topic != "follow" {
@@ -1219,17 +1296,18 @@ async fn session(
                         dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await;
                     match snapshot {
                         Ok(value) => {
-                            let after = crate::ipc::protocol::from_value::<
+                            let after = crate::ipc::protocol::from_wire::<
                                 super::protocol::FollowSnapshot,
                             >(value.clone())
                             .map(|s| s.after_seq)
                             .unwrap_or(0);
-                            let buffered = gate.lock().activate(after);
-                            for env in buffered {
+                            // hold the gate lock across the buffered flush so a newer event
+                            // admitted by the hub sink cannot overtake the buffered ones
+                            flush_follow_gate(&gate, after, |env| {
                                 emit_follow_event(
                                     &out_tx, id, &queue, &dropped, &hub, hub_id, &chat_id, env,
                                 );
-                            }
+                            });
                             subs.insert(
                                 id,
                                 Subscription {
@@ -1307,6 +1385,35 @@ async fn session(
             }
         }
     }
+    if revoked {
+        // a revoke triggered by an in-flight call (the device revoking itself) still gets its
+        // reply before the session closes; a long unrelated call only delays close by the brief
+        // grace bound, never until the call's own deadline
+        const REVOKE_REPLY_GRACE: Duration = Duration::from_millis(250);
+        let grace_deadline = Instant::now() + REVOKE_REPLY_GRACE;
+        while in_flight_calls > 0 {
+            let remaining = grace_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, call_done_rx.recv()).await {
+                Ok(Some(done)) => {
+                    in_flight_calls = in_flight_calls.saturating_sub(1);
+                    let reply = ControlFrame::Reply(Reply {
+                        id: done.id,
+                        to: ReplyTo::Call,
+                        outcome: done.outcome.map_err(ControlError::from),
+                    });
+                    if !write_split_frame(&mut writer, &reply, write_timeout).await {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = send_split_error(&mut writer, 0, ControlError::unauthorized(), write_timeout).await;
+    }
+    call_tasks.abort_all();
     for (_, sub) in subs.drain() {
         sub.hub.unsubscribe(sub.hub_id);
     }
@@ -1383,6 +1490,39 @@ mod subscribe_gate_tests {
                 lasting: false,
             },
         }
+    }
+
+    #[test]
+    fn a_live_event_cannot_overtake_buffered_events_flushed_at_activation() {
+        use super::flush_follow_gate;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        let gate = Arc::new(Mutex::new(FollowGate::default()));
+        assert!(gate.lock().admit(env(1)).is_none());
+        assert!(gate.lock().admit(env(2)).is_none());
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let gate_thread = Arc::clone(&gate);
+        let out_thread = out_tx.clone();
+        let mut live_thread = None;
+        flush_follow_gate(&gate, 0, |e| {
+            let _ = out_tx.send(e.seq);
+            if e.seq == 1 {
+                let gate_thread = Arc::clone(&gate_thread);
+                let out_thread = out_thread.clone();
+                live_thread = Some(std::thread::spawn(move || {
+                    let admitted = gate_thread.lock().admit(env(3));
+                    if let Some(env) = admitted {
+                        let _ = out_thread.send(env.seq);
+                    }
+                }));
+            }
+        });
+        live_thread
+            .expect("the live publish thread")
+            .join()
+            .unwrap();
+        let seqs: Vec<u64> = out_rx.try_iter().collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
     }
 
     #[test]

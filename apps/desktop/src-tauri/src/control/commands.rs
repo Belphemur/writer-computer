@@ -1411,6 +1411,62 @@ fn host_writes(call: &Call) -> crate::agent::chat_store::WindowWrites {
     crate::agent::chat_store::WindowWrites::for_state(crate::serve::SERVE_LABEL, state)
 }
 
+/// Keep a `FollowSnapshot`'s encoded `Subscribed` frame under the control frame cap with room
+/// for the frame envelope: drop the oldest events until it fits, and mark `resync` with
+/// `after_seq` at the last included event so the follower reads the note instead of the session
+/// write failing `too_large` and looping on reconnect.
+fn bound_follow_snapshot(mut snapshot: FollowSnapshot) -> Result<FollowSnapshot, IpcError> {
+    const ENVELOPE_MARGIN: usize = 16 * 1024;
+    let limit = super::MAX_CONTROL_FRAME_BYTES.saturating_sub(ENVELOPE_MARGIN);
+    let fits = |snap: &FollowSnapshot| -> bool {
+        let Ok(value) = crate::ipc::protocol::to_wire(snap) else {
+            return false;
+        };
+        let frame = super::protocol::ControlFrame::Subscribed(super::protocol::Subscribed {
+            id: 0,
+            snapshot: value,
+        });
+        super::protocol::encode_frame_with(&frame, limit).is_ok()
+    };
+    if fits(&snapshot) {
+        return Ok(snapshot);
+    }
+    let total = snapshot.events.len();
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let start = total - mid;
+        let mut candidate = snapshot.clone();
+        candidate.events = snapshot.events[start..].to_vec();
+        if fits(&candidate) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        snapshot.events.clear();
+        if !fits(&snapshot) {
+            return Err(IpcError::new(
+                ErrorCode::TooLarge,
+                "the follow snapshot is too large",
+            ));
+        }
+        snapshot.resync = true;
+        return Ok(snapshot);
+    }
+    let start = total - lo;
+    snapshot.events = snapshot.events[start..].to_vec();
+    snapshot.after_seq = snapshot
+        .events
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or(snapshot.after_seq);
+    snapshot.resync = true;
+    Ok(snapshot)
+}
+
 pub struct FollowSubscribeCmd;
 
 impl Rpc for FollowSubscribeCmd {
@@ -1472,7 +1528,7 @@ impl Rpc for FollowSubscribeCmd {
                     let last = events.last().map(|e| e.seq).unwrap_or(after);
                     (events, last)
                 };
-                Ok(FollowSnapshot {
+                bound_follow_snapshot(FollowSnapshot {
                     chat_id,
                     owner_device_id: host_device,
                     owner_epoch: meta.owner_epoch.unwrap_or(0),

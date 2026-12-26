@@ -4638,3 +4638,378 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         setup.shutdown().await;
     });
 }
+
+// ----- server mode phase 8 fix round 9: control session multiplexing and follow bounds -----
+
+async fn connected_io(
+    setup: &Setup,
+    device: &str,
+    name: &str,
+    token: &str,
+) -> crate::control::client::ClientIo {
+    let Connected::Welcome { client, .. } = ControlClient::connect(
+        setup.addr,
+        &setup.identity.pin,
+        &setup.identity.host_id,
+        Hello::with_token(device, name, token),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Welcome");
+    };
+    client.into_io()
+}
+
+fn install_slow_opencode(setup: &Setup, seconds: u32, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+    crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+    setup.test_host.set_spawn_identity(identity.clone());
+    let opencode = identity.bin_dir.join("opencode");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  touch '{}'\n  sleep {}\n  cat >/dev/null\n  exit 0\nfi\necho '{}'\n",
+        marker.display(),
+        seconds,
+        OPENCODE_MIN
+    );
+    std::fs::write(&opencode, script).unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn slow_open_credential_args() -> rmpv::Value {
+    map_args(vec![
+        ("backend", rmpv::Value::String("opencode".into())),
+        ("kind", rmpv::Value::String("auth-export".into())),
+        ("value", rmpv::Value::String("{\"providers\":{}}".into())),
+    ])
+}
+
+#[test]
+fn a_long_call_does_not_block_follow_events_on_the_session() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let marker = setup.dir.path().join("slow-call-started");
+        install_slow_opencode(&setup, 2, &marker);
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let io = connected_io(&setup, "desk-1", "Desk", &token).await;
+        let mut reader = io.reader;
+        let mut writer = io.writer;
+        protocol::write_frame(
+            &mut writer,
+            &ControlFrame::Subscribe(super::protocol::Subscribe {
+                id: 1,
+                topic: "follow".into(),
+                args: wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: None,
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        let subscribed = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(subscribed, ControlFrame::Subscribed(ref sub) if sub.id == 1),
+            "expected Subscribed, got {subscribed:?}"
+        );
+        protocol::write_frame(
+            &mut writer,
+            &ControlFrame::Call(super::protocol::Call {
+                id: 2,
+                cmd: "credentials.put".into(),
+                args: slow_open_credential_args(),
+            }),
+        )
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slow call did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sessions
+            .follow_hub()
+            .publish(&crate::agent::events::AgentEventEnvelope {
+                chat_id: chat_id.clone(),
+                seq: 1,
+                event: crate::agent::events::AgentEvent::Notice {
+                    text: "during the call".into(),
+                    lasting: false,
+                },
+            });
+        let mut saw_event = false;
+        loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(10),
+                protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+            )
+            .await
+            .expect("a frame arrives")
+            .unwrap()
+            .unwrap();
+            match frame {
+                ControlFrame::Event(ev) => {
+                    assert_eq!((ev.id, ev.seq), (1, 1));
+                    assert!(!saw_event, "duplicate event");
+                    saw_event = true;
+                }
+                ControlFrame::Reply(reply) if reply.id == 2 => {
+                    assert!(
+                        saw_event,
+                        "the follow Event must arrive before the slow call's Reply"
+                    );
+                    break;
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_long_call_does_not_delay_revocation_of_the_session() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let marker = setup.dir.path().join("slow-revoke-call-started");
+        install_slow_opencode(&setup, 3, &marker);
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let io = connected_io(&setup, "desk-1", "Desk", &token).await;
+        let mut reader = io.reader;
+        let mut writer = io.writer;
+        protocol::write_frame(
+            &mut writer,
+            &ControlFrame::Call(super::protocol::Call {
+                id: 2,
+                cmd: "credentials.put".into(),
+                args: slow_open_credential_args(),
+            }),
+        )
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slow call did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        devices::revoke(&setup.data_dir, "desk-1").unwrap();
+        let started = std::time::Instant::now();
+        let mut closed = false;
+        while started.elapsed() < Duration::from_secs(2) {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(Some(ControlFrame::Reply(reply)))) if reply.id == 0 => {
+                    assert_eq!(
+                        reply.outcome.unwrap_err().code,
+                        ControlErrorCode::Unauthorized
+                    );
+                    closed = true;
+                    break;
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Ok(Some(_))) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            closed,
+            "the revoked session closed while the call was running"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "revocation waited on the long call: {:?}",
+            started.elapsed()
+        );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let sink: crate::agent::session::Sink = std::sync::Arc::new(|_| {});
+        let session = crate::agent::transport_tests::open_test_session(
+            &sessions,
+            crate::serve::SERVE_LABEL,
+            &chat_id,
+            &setup._vault,
+            sink,
+        );
+        let big = "x".repeat(8 * 1024);
+        let count = 600usize;
+        for _ in 0..count {
+            session.log.push(crate::agent::events::AgentEvent::Notice {
+                text: big.clone(),
+                lasting: false,
+            });
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while session.log.head() < count as u64 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the large ring events did not publish"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let reply = call_cmd(
+            &setup,
+            "follow.subscribe",
+            "desk-1",
+            wire(&super::protocol::FollowSubscribeArgs {
+                chat_id: chat_id.clone(),
+                after_seq: Some(0),
+            }),
+        )
+        .await
+        .unwrap();
+        let snapshot =
+            crate::ipc::protocol::from_wire::<super::protocol::FollowSnapshot>(reply.clone())
+                .unwrap();
+        assert!(
+            snapshot.resync,
+            "a trimmed snapshot asks the follower to resync"
+        );
+        assert!(
+            snapshot.events.len() < count,
+            "the oldest events were dropped: {} of {count}",
+            snapshot.events.len()
+        );
+        assert_eq!(
+            snapshot.after_seq,
+            snapshot.events.last().unwrap().seq,
+            "after_seq is the last included event"
+        );
+        assert_eq!(snapshot.events.last().unwrap().seq, count as u64);
+        assert!(snapshot.events.first().unwrap().seq > 1);
+        for frame in [
+            ControlFrame::Reply(crate::control::protocol::Reply {
+                id: 1,
+                to: crate::control::protocol::ReplyTo::Call,
+                outcome: Ok(reply.clone()),
+            }),
+            ControlFrame::Subscribed(super::protocol::Subscribed {
+                id: 1,
+                snapshot: reply.clone(),
+            }),
+        ] {
+            protocol::encode_frame(&frame).expect("the trimmed snapshot fits the control cap");
+        }
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_lagged_followers_failed_resync_snapshot_still_sends_a_resync_subscribed() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let Connected::Welcome { mut client, .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Welcome");
+        };
+        let (sub_id, _snapshot) = client
+            .subscribe(
+                "follow",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: None,
+                }),
+            )
+            .await
+            .unwrap();
+        // the chat note is gone before the slow follower's queue fills, so the resync
+        // follow.subscribe fails (not_found)
+        let path = crate::agent::chat_store::find(&setup._vault, &chat_id)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let hub = sessions.follow_hub();
+        for seq in 1..=300u64 {
+            hub.publish(&crate::agent::events::AgentEventEnvelope {
+                chat_id: chat_id.clone(),
+                seq,
+                event: crate::agent::events::AgentEvent::Notice {
+                    text: format!("event {seq}"),
+                    lasting: false,
+                },
+            });
+        }
+        let mut saw_resync = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            let frame = tokio::time::timeout(Duration::from_secs(5), client.next_frame())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for the failed resync notice"))
+                .unwrap()
+                .unwrap();
+            match frame {
+                ControlFrame::Event(_) => continue,
+                ControlFrame::Subscribed(sub) if sub.id == sub_id => {
+                    let snap = to_json(sub.snapshot);
+                    assert_eq!(snap["resync"], true, "{snap}");
+                    assert_eq!(snap["events"], serde_json::json!([]));
+                    saw_resync = true;
+                    break;
+                }
+                other => panic!("unexpected frame while draining: {other:?}"),
+            }
+        }
+        assert!(
+            saw_resync,
+            "a failed resync snapshot still surfaces a resync Subscribed"
+        );
+        setup.shutdown().await;
+    });
+}
