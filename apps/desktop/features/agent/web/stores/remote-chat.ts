@@ -1,25 +1,31 @@
 // Desktop follow and handoff for chats owned by another device (`SPECs/server-mode-spec.md`
-// §3.4, §3.6): resolves the `agentRemoteChats` contribution for a chat, streams its follow
-// events into the existing transcript reducer read-only, resyncs from the note on resync/gap,
-// and runs Take over / Move to server / routed chat actions. Follow never writes the note and
-// never triggers a chat save.
+// §3.4, §3.6): resolves the `agentRemoteChats` contribution for a chat, shows the host's note and
+// folds its follow events into the existing transcript reducer read-only, and runs Take over /
+// Move to server / routed chat actions. Follow never writes the note and never triggers a save.
+//
+// What the pane shows is one of two things and their seam is a rule. The host's note holds every
+// finished turn and each message the user sent, never the running reply; the events carry the
+// running reply, never what the user wrote. So a note is read once the subscription is live, the
+// events that come meanwhile wait (`Session.held`), and they go on top of it.
+import { reportOwnerFailure } from "@/lib/features/health";
 import {
   agentRemoteChatContributions,
+  onRemoteHostDisconnected,
   onRemoteHostsChanged,
   type AgentRemoteChat,
+  type OwnedAgentRemoteChat,
   type RemoteFollowEvent,
   type RemoteFollowSnapshot,
 } from "@/lib/features/remote-chats";
 import {
-  CHAT_OWNERSHIP_REFUSED,
-  CHAT_OWNERSHIP_REFUSED_NOTICE,
+  adoptOwnedNote,
   flushAgentChat,
-  savedModelChoice,
+  readOnlyChat,
+  refreshOwnership,
   useAgentStore,
 } from "./agent-store";
 import { reduceEvent } from "../lib/reduce";
 import { parseChatNote } from "../lib/chat-note";
-import { noteStateFromDoc } from "../lib/chat-persist";
 import { chatFromNote } from "../lib/chat-from-note";
 import type { AgentEvent, ChatSummary } from "../lib/events";
 import type { Chat, RemoteChatInfo } from "../lib/transcript";
@@ -27,41 +33,34 @@ import type { Chat, RemoteChatInfo } from "../lib/transcript";
 type EventTarget = AgentRemoteChat<AgentEvent>;
 type FollowSnapshot = RemoteFollowSnapshot<AgentEvent>;
 
+type Envelope = { seq: number; event: AgentEvent };
+
 type Session = {
   chatId: string;
   target: EventTarget;
   stop: (() => void) | null;
+  /** The last event seen. */
   lastSeq: number;
-  counter: number;
-  /** Subscribed without `afterSeq` (attach or Move to server): the note on disk is the base, so
-   *  the initial snapshot's ring events are already in the transcript and must not be replayed. */
-  fromNow: boolean;
-  /** A resync read a note that may lag the host (mid-turn or before the debounced save): re-read
-   *  the note when the next turn finishes. */
-  needsNoteRefresh: boolean;
+  /** The events that came before the host's answer to the subscription; null once it is here. */
+  early: Envelope[] | null;
+  /** The events that came while the note is being read, in order; null while none is read. */
+  held: Envelope[] | null;
+  /** The transcript lacks the start of the running turn: read the note when the turn ends. */
+  refreshAtTurnEnd: boolean;
+  /** The subscription or the last note read failed: what shows is not live. */
+  failed: boolean;
 };
 
 const sessions = new Map<string, Session>();
-const pendingTokens = new Map<string, number>();
-/** The cancellation key of each in-flight Take over (`ownership.take` / `.take_cancel`). */
+/** The cancellation key of each in-flight Take over (`ownership.take` / `.take_cancel`), and what
+ *  says that an answer belongs to the take that is pending now. */
 const pendingRequests = new Map<string, string>();
 const cancelling = new Set<string>();
 const attaching = new Set<string>();
 let availabilityWatch: (() => void) | null = null;
 
-type MoveState = { pending: boolean; error: string | null };
 export type MoveOutcome = { ok: true } | { ok: false; error: string };
-const moveStates = new Map<string, MoveState>();
 const moveInFlight = new Map<string, Promise<MoveOutcome>>();
-
-/** The per-chat Move to server operation state (independent of whether its tab is open). */
-export function moveStateOf(chatId: string): MoveState | undefined {
-  return moveStates.get(chatId);
-}
-
-export function isChatOwnedRemotely(chat: Chat): boolean {
-  return chat.remoteInfo !== undefined;
-}
 
 function adapt(target: AgentRemoteChat<RemoteFollowEvent>): EventTarget {
   return target as unknown as EventTarget;
@@ -80,77 +79,73 @@ function infoOf(target: EventTarget, snapshot?: FollowSnapshot): RemoteChatInfo 
   };
 }
 
-/** The remote chat target serving `ownerDeviceId` for `chatId`, or null (local-only UI). A
- *  throwing contributor is contained and the next one is asked. */
+/** The first answer a contributor gives. One that throws is reported under its feature and the next
+ *  one is asked: a broken contributor never breaks the pane, and never fails without a trace. */
+async function firstFrom<T>(
+  ask: (contribution: OwnedAgentRemoteChat) => Promise<T | null> | T | null,
+): Promise<T | null> {
+  for (const contribution of agentRemoteChatContributions.list()) {
+    try {
+      const answer = await ask(contribution);
+      if (answer) return answer;
+    } catch (e) {
+      reportOwnerFailure(contribution.owner, "agentRemoteChats", e);
+    }
+  }
+  return null;
+}
+
+/** The remote chat target serving `ownerDeviceId` for `chatId`, or null (local-only UI). */
 export async function resolveRemoteTarget(
   chatId: string,
   ownerDeviceId: string | null,
 ): Promise<EventTarget | null> {
   if (!ownerDeviceId) return null;
-  for (const contribution of agentRemoteChatContributions.list()) {
-    try {
-      const target = await contribution.remoteChat({ chatId, ownerDeviceId });
-      if (target) return adapt(target);
-    } catch {
-      // a broken contributor never breaks the pane: try the next one
-    }
-  }
-  return null;
+  const target = await firstFrom((c) => c.remoteChat({ chatId, ownerDeviceId }));
+  return target && adapt(target);
 }
 
-/** The configured target that can take a local chat (Move to server), or null. */
-export async function resolveMoveTarget(): Promise<EventTarget | null> {
-  for (const contribution of agentRemoteChatContributions.list()) {
-    if (!contribution.moveTarget) continue;
-    try {
-      const target = await contribution.moveTarget();
-      if (target) return adapt(target);
-    } catch {
-      // contained, like resolveRemoteTarget
-    }
-  }
-  return null;
+/** The configured target that can take a local chat (Move to server), or why there is none. */
+async function resolveMoveTarget(): Promise<{ target: EventTarget } | { reason: string }> {
+  let reason: string | null = null;
+  const target = await firstFrom(async (c) => {
+    const answer = await c.moveTarget?.();
+    if (!answer) return null;
+    if (!("unavailable" in answer)) return answer;
+    reason ??= answer.unavailable;
+    return null;
+  });
+  if (target) return { target: adapt(target) };
+  if (reason) return { reason };
+  return {
+    reason: (await hasMoveHost())
+      ? "The server cannot take chats right now."
+      : "No server is configured.",
+  };
 }
 
-/** Whether a configured host can take a local chat (Move to server), resolving only the cheap
- *  contribution predicate; a throwing contributor is contained. */
-export async function canMoveToServer(): Promise<boolean> {
-  for (const contribution of agentRemoteChatContributions.list()) {
-    if (typeof contribution.moveTarget !== "function") continue;
-    try {
-      if (contribution.hasHost ? await contribution.hasHost() : true) return true;
-    } catch {
-      // contained, like resolveMoveTarget
-    }
-  }
-  return false;
+const offersHost = async (c: OwnedAgentRemoteChat): Promise<boolean> =>
+  c.moveTarget !== undefined && (c.hasHost ? await c.hasHost() : true);
+
+/** Whether any host is configured that chats could move to (no host is contacted). */
+export async function hasMoveHost(): Promise<boolean> {
+  return (await firstFrom(offersHost)) ?? false;
 }
 
-/** Whether one specific chat can be moved to a configured host: a contributor offering a move
- *  target must also accept this chat's owner (a chat owned by another device/host cannot be
- *  handed off from here). A throwing contributor is contained. */
+/** Whether one specific chat can be moved to a configured host: a chat owned by another device or
+ *  host cannot be handed off from here. */
 export async function canMoveChatToServer(
   chat: Pick<ChatSummary, "chatId" | "owner">,
 ): Promise<boolean> {
-  for (const contribution of agentRemoteChatContributions.list()) {
-    if (typeof contribution.moveTarget !== "function") continue;
-    try {
-      if (contribution.hasHost && !(await contribution.hasHost())) continue;
-      if (
-        contribution.canMoveChat &&
-        !(await contribution.canMoveChat({ chatId: chat.chatId, owner: chat.owner ?? null }))
-      ) {
-        continue;
-      }
-      return true;
-    } catch {
-      // contained, like resolveMoveTarget
-    }
-  }
-  return false;
+  const can = await firstFrom(
+    async (c) =>
+      (await offersHost(c)) &&
+      (!c.canMoveChat || (await c.canMoveChat({ chatId: chat.chatId, owner: chat.owner ?? null }))),
+  );
+  return can ?? false;
 }
 
-/** Subscribe to anything that can change `canMoveToServer()`: a remote-chat contribution being
+/** Subscribe to anything that can change `hasMoveHost()`: a remote-chat contribution being
  *  registered/unregistered, or the configured host list changing. */
 export function onMoveAvailabilityChanged(fn: () => void): () => void {
   const offRegistry = agentRemoteChatContributions.subscribe(fn);
@@ -201,187 +196,236 @@ function muteFollowerCards(chat: Chat): Chat {
   };
 }
 
-function applyEvents(chatId: string, events: readonly AgentEvent[]) {
-  if (events.length === 0) return;
-  useAgentStore.setState((s) => {
-    const chat = s.chats[chatId];
-    if (!chat) return s;
-    const now = Date.now();
-    let next = chat;
-    for (const event of events) next = reduceEvent(next, event, now);
-    // follower cards are muted and never answerable; follow never writes the note
-    next = muteFollowerCards({
-      ...next,
-      pendingPermissions: [],
-      secretRequest: null,
-      secretRun: null,
-    });
-    return { chats: { ...s.chats, [chatId]: next } };
+/** What the pane shows after these events: a follower's cards are muted and never answerable. */
+function folded(chat: Chat, events: readonly AgentEvent[]): Chat {
+  const now = Date.now();
+  let next = chat;
+  for (const event of events) next = reduceEvent(next, event, now);
+  return muteFollowerCards({
+    ...next,
+    pendingPermissions: [],
+    secretRequest: null,
+    secretRun: null,
   });
-  const session = sessions.get(chatId);
-  if (session?.needsNoteRefresh && events.some((e) => e.type === "turn-finished")) {
-    session.needsNoteRefresh = false;
-    void resyncFromNote(chatId, session.target, session.lastSeq, false);
-  }
 }
 
-function replaceTranscript(chatId: string, markdown: string, target: EventTarget) {
-  const doc = parseChatNote(markdown);
-  useAgentStore.setState((s) => {
-    const existing = s.chats[chatId];
-    if (!existing) return s;
-    const base = chatFromNote(doc, { projectPath: existing.projectPath });
-    const next: Chat = {
+/** The host's note as this pane's transcript. `running`: the host is in a turn, so the last message
+ *  of the note with no answer is the one being answered (a note reads it as finished). */
+function followedChat(
+  existing: Chat,
+  markdown: string,
+  target: EventTarget,
+  running: boolean,
+): Chat {
+  const base = chatFromNote(parseChatNote(markdown), { projectPath: existing.projectPath });
+  const last = base.turns[base.turns.length - 1];
+  const waiting = running && last?.user && !last.user.unsent && last.status === "completed";
+  const answered = last?.blocks.some((b) => b.kind !== "steer");
+  const goesOn = last?.blocks[last.blocks.length - 1]?.kind === "steer";
+  const turns =
+    waiting && (!answered || goesOn)
+      ? [
+          ...base.turns.slice(0, -1),
+          { ...last, status: "running" as const, startedAt: last.startedAt, finishedAt: null },
+        ]
+      : base.turns;
+  return {
+    ...readOnlyChat({
       ...base,
-      ...(existing.remotePending ? { remotePending: existing.remotePending } : {}),
-      remoteInfo: infoOf(target),
-      remoteFollowing: true,
-      remoteError: null,
-      ownershipRefused: true,
-      state: "ended",
-      saveError: CHAT_OWNERSHIP_REFUSED,
-      localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
-    };
-    return { chats: { ...s.chats, [chatId]: next } };
-  });
-}
-
-/** Fold a follow snapshot: update the chip/live state and apply the tail (or read the note when
- *  the host asks for a resync). */
-function applySnapshot(chatId: string, target: EventTarget, snapshot: FollowSnapshot) {
-  const session = sessions.get(chatId);
-  if (!session) return;
-  session.lastSeq = snapshot.afterSeq;
-  const info = infoOf(target, snapshot);
-  setChat(chatId, (chat) => ({
-    ...chat,
-    remoteInfo: info,
+      turns,
+      ownershipRefused: existing.ownershipRefused,
+      localNotice: existing.localNotice,
+    }),
+    ...(existing.remotePending ? { remotePending: existing.remotePending } : {}),
+    remoteInfo: { ...infoOf(target), state: "remote-online" },
     remoteFollowing: true,
     remoteError: null,
-  }));
-  if (snapshot.resync) {
-    session.fromNow = false;
-    void resyncFromNote(chatId, target, snapshot.afterSeq);
-    return;
-  }
-  if (session.fromNow) {
-    // "subscribe from now on": the ring behind the head belongs to the note already loaded
-    session.fromNow = false;
-    return;
-  }
-  applyEvents(
-    chatId,
-    snapshot.events.map((e) => e.event),
-  );
+  };
 }
 
-function applySingleEvent(
-  chatId: string,
-  target: EventTarget,
-  envelope: { seq: number; event: AgentEvent },
-) {
-  const session = sessions.get(chatId);
-  if (!session) return;
-  if (envelope.seq !== session.lastSeq + 1) {
-    void resyncOnGap(chatId, target);
+/** The session still serves its chat: not replaced, the tab open, the chat still another device's. */
+const isCurrent = (session: Session) =>
+  sessions.get(session.chatId) === session &&
+  useAgentStore.getState().chats[session.chatId]?.ownershipRefused === true;
+
+const midTurn = (state: string) => !["idle", "ended", "error"].includes(state);
+
+/** An event after which the host's note holds what came before it: a turn that ended, or a message
+ *  the agent took (the part of the reply before it is written then). */
+const settlesNote = (event: AgentEvent) =>
+  event.type === "turn-finished" || event.type === "message-received";
+
+/** What shows is not live any more; the session is tried again at the next turn's end or when the
+ *  host comes back. */
+function fail(session: Session, e: unknown) {
+  if (!isCurrent(session)) return;
+  session.failed = true;
+  setChat(session.chatId, (chat) => ({
+    ...chat,
+    remoteFollowing: false,
+    remoteError: errorText(e),
+  }));
+}
+
+/** Reads the host's note and shows it with the events that came meanwhile on top: one read at a
+ *  time per session. `held` are the events it starts with. */
+async function readNote(session: Session, held: Envelope[] = []): Promise<void> {
+  const { chatId, target } = session;
+  session.held = held;
+  // what the read must cover: the events already waiting are newer than any note (`held`)
+  let running = held.length > 0 || session.refreshAtTurnEnd;
+  try {
+    for (;;) {
+      const { markdown } = await target.read(chatId);
+      if (!isCurrent(session)) return;
+      const settled = session.held.map((e) => settlesNote(e.event)).lastIndexOf(true);
+      if (settled >= 0) {
+        // whether this note was written before or after that event is unknown: one read after it
+        // is sure to hold everything up to it
+        running = session.held[settled]!.event.type === "message-received";
+        session.held = session.held.slice(settled + 1);
+        session.refreshAtTurnEnd = false;
+        continue;
+      }
+      const events = session.held.map((e) => e.event);
+      session.held = null;
+      session.failed = false;
+      setChat(chatId, (chat) =>
+        folded(followedChat(chat, markdown, target, running || events.length > 0), events),
+      );
+      return;
+    }
+  } catch (e) {
+    session.held = null;
+    fail(session, e);
+  }
+}
+
+/** One event of the live follow, in order: a repeated one is dropped, a missed one is asked for. */
+function onFollowEvent(session: Session, envelope: Envelope) {
+  if (!isCurrent(session)) return;
+  if (session.early) {
+    session.early.push(envelope);
+    return;
+  }
+  if (envelope.seq <= session.lastSeq) return;
+  if (envelope.seq > session.lastSeq + 1) {
+    // While a note is read the events that wait would be lost with the session: start over. Else
+    // the host replays what was missed, or says that it cannot.
+    startFollow(session.chatId, session.target, session.held ? undefined : session.lastSeq);
     return;
   }
   session.lastSeq = envelope.seq;
-  applyEvents(chatId, [envelope.event]);
-}
-
-async function resyncFromNote(
-  chatId: string,
-  target: EventTarget,
-  afterSeq: number,
-  markRefresh = true,
-) {
-  const session = sessions.get(chatId);
-  try {
-    const { markdown } = await target.read(chatId);
-    if (sessions.get(chatId) !== session) return;
-    replaceTranscript(chatId, markdown, target);
-    setChat(chatId, (chat) => ({ ...chat, remoteFollowing: true, remoteError: null }));
-    startFollow(chatId, target, afterSeq);
-    if (markRefresh) {
-      const next = sessions.get(chatId);
-      if (next) next.needsNoteRefresh = true;
-    }
-  } catch (e) {
-    setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
+  if (session.held) {
+    session.held.push(envelope);
+    return;
+  }
+  const { event } = envelope;
+  if (session.failed) {
+    if (settlesNote(event)) void readNote(session);
+    return;
+  }
+  // the text of the message is only in the note
+  if (event.type === "message-received") {
+    session.refreshAtTurnEnd = true;
+    void readNote(session);
+    return;
+  }
+  const chat = useAgentStore.getState().chats[session.chatId];
+  if (!chat) return;
+  const next = folded(chat, [event]);
+  const opened = next.turns.length > chat.turns.length;
+  if (opened && !next.turns[next.turns.length - 1]!.user) {
+    // a turn began and no event says what the user asked: the note does, since the send
+    void readNote(session, [envelope]);
+    return;
+  }
+  setChat(session.chatId, () => next);
+  if (event.type === "turn-finished" && session.refreshAtTurnEnd) {
+    session.refreshAtTurnEnd = false;
+    void readNote(session);
   }
 }
 
-async function resyncOnGap(chatId: string, target: EventTarget) {
-  const session = sessions.get(chatId);
-  const afterSeq = session?.lastSeq ?? 0;
-  await resyncFromNote(chatId, target, afterSeq);
-}
-
-/** Subscribe `chatId` to `target`'s follow stream; replaces any existing subscription. */
-export function startFollow(chatId: string, target: EventTarget, afterSeq?: number): void {
+/** Subscribe `chatId` to `target`'s follow stream; replaces any existing subscription. Without
+ *  `afterSeq` it follows from now and shows the host's note; with it the host sends what came after
+ *  that event. `noteInHand`: the transcript already is the host's note (Move to server). */
+export function startFollow(
+  chatId: string,
+  target: EventTarget,
+  afterSeq?: number,
+  noteInHand = false,
+): void {
+  const refreshAtTurnEnd = sessions.get(chatId)?.refreshAtTurnEnd ?? false;
   stopFollow(chatId, true);
   const session: Session = {
     chatId,
     target,
     stop: null,
     lastSeq: afterSeq ?? 0,
-    counter: 0,
-    fromNow: afterSeq === undefined,
-    needsNoteRefresh: false,
+    early: [],
+    held: null,
+    refreshAtTurnEnd,
+    failed: false,
   };
   sessions.set(chatId, session);
   const handlers = {
     onSnapshot: (snapshot: FollowSnapshot) => {
-      if (sessions.get(chatId) !== session) return;
-      applySnapshot(chatId, target, snapshot);
-    },
-    onEvent: (envelope: { chatId: string; seq: number; event: AgentEvent }) => {
-      if (sessions.get(chatId) !== session) return;
-      if (envelope.chatId && envelope.chatId !== chatId) return;
-      applySingleEvent(chatId, target, envelope);
-    },
-    onResync: (snapshot: FollowSnapshot) => {
-      if (sessions.get(chatId) !== session) return;
-      session.lastSeq = snapshot.afterSeq;
+      if (!isCurrent(session)) return;
       setChat(chatId, (chat) => ({
         ...chat,
         remoteInfo: infoOf(target, snapshot),
         remoteFollowing: true,
         remoteError: null,
       }));
-      if (snapshot.resync) {
-        void resyncFromNote(chatId, target, snapshot.afterSeq);
+      const early = session.early ?? [];
+      session.early = null;
+      if (afterSeq !== undefined && !snapshot.resync) {
+        for (const envelope of snapshot.events) onFollowEvent(session, envelope);
       } else {
-        applyEvents(
-          chatId,
-          snapshot.events.map((e) => e.event),
-        );
+        session.lastSeq = snapshot.afterSeq;
+        // what the running turn did before this moment is neither in the note nor in an event to
+        // come
+        session.refreshAtTurnEnd = midTurn(snapshot.state);
+        if (!noteInHand || snapshot.resync) void readNote(session);
       }
+      for (const envelope of early) onFollowEvent(session, envelope);
+    },
+    onEvent: (envelope: { chatId: string; seq: number; event: AgentEvent }) => {
+      if (envelope.chatId && envelope.chatId !== chatId) return;
+      onFollowEvent(session, envelope);
+    },
+    onResync: (snapshot: FollowSnapshot) => {
+      if (!isCurrent(session)) return;
+      if (snapshot.resync) {
+        // the host dropped this subscription, or is past what it can replay: start over
+        startFollow(chatId, target);
+        return;
+      }
+      setChat(chatId, (chat) => ({
+        ...chat,
+        remoteInfo: infoOf(target, snapshot),
+        remoteFollowing: !session.failed,
+      }));
+      for (const envelope of snapshot.events) onFollowEvent(session, envelope);
     },
   };
   void target
     .follow({ chatId, ...(afterSeq !== undefined ? { afterSeq } : {}) }, handlers)
     .then((stop) => {
-      if (sessions.get(chatId) !== session) {
-        // superseded while connecting: stop the late subscription at once
-        try {
-          stop();
-        } catch {
-          // ignore
-        }
+      if (isCurrent(session)) {
+        session.stop = stop;
         return;
       }
-      session.stop = stop;
+      // superseded or closed while connecting: stop the late subscription at once
+      if (sessions.get(chatId) === session) sessions.delete(chatId);
+      try {
+        stop();
+      } catch {
+        // ignore
+      }
     })
-    .catch((e) => {
-      if (sessions.get(chatId) !== session) return;
-      setChat(chatId, (chat) => ({
-        ...chat,
-        remoteFollowing: false,
-        remoteError: errorText(e),
-      }));
-    });
+    .catch((e) => fail(session, e));
 }
 
 export function stopFollow(chatId: string, keepPending = false): void {
@@ -398,22 +442,50 @@ export function stopFollow(chatId: string, keepPending = false): void {
   }
 }
 
-/** Re-probe offline followed chats when the host list or a connection status changes (the host
- *  came online): one subscription for the store's lifetime, torn down in tests. */
+/** Follow the hosts' connections: one subscription for the store's lifetime, torn down in tests. */
 function watchRemoteAvailability() {
   if (availabilityWatch) return;
-  availabilityWatch = onRemoteHostsChanged(() => {
+  const offChanged = onRemoteHostsChanged(() => {
     void reattachOfflineChats();
   });
+  const offLost = onRemoteHostDisconnected(markHostOffline);
+  availabilityWatch = () => {
+    offChanged();
+    offLost();
+  };
 }
 
+/** The connection to a host is gone. Its chats keep their subscription: the server feature asks for
+ *  it again when the host is back, from the last event. */
+function markHostOffline(ownerDeviceId: string) {
+  for (const { chatId, remoteInfo } of Object.values(useAgentStore.getState().chats)) {
+    if (remoteInfo?.ownerDeviceId !== ownerDeviceId) continue;
+    setChat(chatId, (chat) => ({
+      ...chat,
+      remoteInfo: { ...remoteInfo, state: "remote-offline" },
+      remoteFollowing: false,
+    }));
+  }
+}
+
+/** Probe the hosts of the chats that are not live again, when the host list or a connection
+ *  changes. */
 async function reattachOfflineChats() {
-  const chats = useAgentStore.getState().chats;
-  for (const chat of Object.values(chats)) {
-    if (sessions.has(chat.chatId)) continue;
-    const info = chat.remoteInfo;
-    if (!info || info.state !== "remote-offline") continue;
-    await attachRemoteChat(chat.chatId, info.ownerDeviceId);
+  for (const { chatId, remoteInfo } of Object.values(useAgentStore.getState().chats)) {
+    const session = sessions.get(chatId);
+    if (!remoteInfo || (remoteInfo.state === "remote-online" && session && !session.failed))
+      continue;
+    if (!session || session.failed) {
+      await attachRemoteChat(chatId, remoteInfo.ownerDeviceId);
+      continue;
+    }
+    const target = await resolveRemoteTarget(chatId, remoteInfo.ownerDeviceId);
+    if (target?.state !== "remote-online" || !isCurrent(session)) continue;
+    setChat(chatId, (chat) => ({
+      ...chat,
+      remoteInfo: infoOf(target),
+      remoteFollowing: !session.failed,
+    }));
   }
 }
 
@@ -425,29 +497,27 @@ export async function attachRemoteChat(
   ownerDeviceId: string | null,
 ): Promise<EventTarget | null> {
   const target = await resolveRemoteTarget(chatId, ownerDeviceId);
-  if (!target) return null;
+  // the tab was closed, or the chat came back to this device, while its host was asked
+  if (!target || !useAgentStore.getState().chats[chatId]?.ownershipRefused) return null;
   watchRemoteAvailability();
   setChat(chatId, (chat) => ({
     ...chat,
     remoteInfo: infoOf(target),
-    ownershipRefused: true,
-    state: "ended",
-    saveError: CHAT_OWNERSHIP_REFUSED,
-    localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
     remoteError: null,
   }));
   if (target.state === "remote-online") startFollow(chatId, target);
   return target;
 }
 
-/** Attach a read-only chat with an owner when its live follow is not active (restore, opening a
- *  known saved tab): an online target subscribes fresh, an offline one only gets the chip and
- *  the watcher re-probes when the host comes online. */
+/** Attach a read-only chat to its owner when it is not followed there yet (restore, opening a known
+ *  saved tab, a chat another device took): an online target subscribes fresh, an offline one only
+ *  gets the chip and the watcher re-probes when the host comes online. */
 export function ensureRemoteChatAttached(chatId: string, ownerDeviceId: string | null): void {
   if (!ownerDeviceId || attaching.has(chatId)) return;
   const chat = useAgentStore.getState().chats[chatId];
   if (!chat) return;
-  if (chat.remoteInfo && sessions.has(chatId)) return;
+  const session = sessions.get(chatId);
+  if (chat.remoteInfo?.ownerDeviceId === ownerDeviceId && session && !session.failed) return;
   attaching.add(chatId);
   void attachRemoteChat(chatId, ownerDeviceId).finally(() => attaching.delete(chatId));
 }
@@ -470,45 +540,20 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
     current.remotePending === "cancelling-take-over"
   )
     return;
-  const token = (pendingTokens.get(chatId) ?? 0) + 1;
   const requestId = crypto.randomUUID();
-  pendingTokens.set(chatId, token);
   pendingRequests.set(chatId, requestId);
   setChat(chatId, (chat) => ({ ...chat, remotePending: "taking-over", remoteError: null }));
   try {
     const done = await target.takeOver(chatId, requestId);
-    if (pendingTokens.get(chatId) !== token) return; // cancelled before the answer
-    pendingTokens.delete(chatId);
+    if (pendingRequests.get(chatId) !== requestId) return; // cancelled before the answer
     pendingRequests.delete(chatId);
     cancelling.delete(chatId);
     stopFollow(chatId);
-    sessions.delete(chatId);
-    const doc = parseChatNote(done.markdown);
-    useAgentStore.setState((s) => {
-      const existing = s.chats[chatId];
-      if (!existing) return s;
-      const base = chatFromNote(doc, { projectPath: existing.projectPath });
-      const next: Chat = {
-        ...base,
-        session: null,
-        resumeSessionId: null,
-        ownershipRefused: false,
-        state: "idle",
-        saveError: null,
-        localNotice: null,
-        remoteError: null,
-      };
-      const choice = savedModelChoice(doc.meta, base.backendId);
-      const { [chatId]: _oldModel, ...chatModels } = s.chatModels;
-      return {
-        chats: { ...s.chats, [chatId]: next },
-        notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
-        chatModels: choice ? { ...chatModels, [chatId]: choice } : chatModels,
-      };
-    });
+    // the note on disk may have said it first, and the user may have gone on since
+    if (useAgentStore.getState().chats[chatId]?.ownershipRefused)
+      adoptOwnedNote(chatId, done.markdown);
   } catch (e) {
-    if (pendingTokens.get(chatId) !== token) return;
-    pendingTokens.delete(chatId);
+    if (pendingRequests.get(chatId) !== requestId) return;
     pendingRequests.delete(chatId);
     cancelling.delete(chatId);
     setChat(chatId, (chat) => ({
@@ -516,6 +561,8 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
       remotePending: undefined,
       remoteError: errorText(e),
     }));
+    // only the answer may have been lost: when the note here names this device, the chat is its own
+    void refreshOwnership(chatId);
   }
 }
 
@@ -523,25 +570,22 @@ export async function takeOverRemoteChat(chatId: string): Promise<void> {
  *  busy until the host acknowledges. A host that was already committing answers false and the
  *  take's own reply lands normally. */
 export async function cancelPendingRemote(chatId: string): Promise<void> {
-  const token = pendingTokens.get(chatId);
   const requestId = pendingRequests.get(chatId);
   const target = sessions.get(chatId)?.target;
-  if (token === undefined || !requestId || !target || cancelling.has(chatId)) return;
+  if (!requestId || !target || cancelling.has(chatId)) return;
   cancelling.add(chatId);
   setChat(chatId, (chat) => ({ ...chat, remotePending: "cancelling-take-over" }));
   try {
     const cancelled = await target.cancelTakeOver(chatId, requestId);
-    if (pendingTokens.get(chatId) !== token) return;
+    if (pendingRequests.get(chatId) !== requestId) return;
     if (cancelled) {
-      pendingTokens.set(chatId, token + 1);
-      pendingTokens.delete(chatId);
       pendingRequests.delete(chatId);
       setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
     } else {
       setChat(chatId, (chat) => ({ ...chat, remotePending: "taking-over" }));
     }
   } catch (e) {
-    if (pendingTokens.get(chatId) !== token) return;
+    if (pendingRequests.get(chatId) !== requestId) return;
     setChat(chatId, (chat) => ({
       ...chat,
       remotePending: "taking-over",
@@ -552,11 +596,15 @@ export async function cancelPendingRemote(chatId: string): Promise<void> {
   }
 }
 
-function finishMove(chatId: string, error: string | null) {
-  moveStates.set(chatId, { pending: false, error });
+/** The one record of a move: the history list and a tab opened meanwhile read it. */
+function setMoving(chatId: string, moving: boolean, error: string | null) {
+  useAgentStore.setState((s) => {
+    const { [chatId]: _was, ...others } = s.movingToServer;
+    return { movingToServer: moving ? { ...others, [chatId]: true } : others };
+  });
   setChat(chatId, (chat) => ({
     ...chat,
-    remotePending: undefined,
+    remotePending: moving ? "moving-to-server" : undefined,
     remoteError: error,
   }));
 }
@@ -568,28 +616,24 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
   const existing = moveInFlight.get(chatId);
   if (existing) return existing;
   const run = (async (): Promise<MoveOutcome> => {
-    moveStates.set(chatId, { pending: true, error: null });
-    setChat(chatId, (chat) => ({ ...chat, remotePending: "moving-to-server", remoteError: null }));
+    setMoving(chatId, true, null);
     try {
-      const target = await resolveMoveTarget();
-      if (!target) {
-        const error = "No server is configured.";
-        finishMove(chatId, error);
-        return { ok: false, error };
-      }
+      const found = await resolveMoveTarget();
+      if (!("target" in found)) throw new Error(found.reason);
+      const { target } = found;
       // the open pane's debounced saver must land before the handoff reads the note
       await flushAgentChat(chatId);
       const done = await target.moveToServer(chatId);
       if (useAgentStore.getState().chats[chatId]) {
-        replaceTranscript(chatId, done.markdown, target);
-        setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
-        if (target.state === "remote-online") startFollow(chatId, target);
+        watchRemoteAvailability();
+        setChat(chatId, (chat) => followedChat(chat, done.markdown, target, false));
+        if (target.state === "remote-online") startFollow(chatId, target, undefined, true);
       }
-      finishMove(chatId, null);
+      setMoving(chatId, false, null);
       return { ok: true };
     } catch (e) {
       const error = errorText(e);
-      finishMove(chatId, error);
+      setMoving(chatId, false, error);
       return { ok: false, error };
     } finally {
       moveInFlight.delete(chatId);
@@ -623,12 +667,10 @@ export async function routeRemoteChatAction(
 export function resetRemoteChatsForTests(): void {
   for (const id of Array.from(sessions.keys())) stopFollow(id);
   sessions.clear();
-  pendingTokens.clear();
   pendingRequests.clear();
   cancelling.clear();
   attaching.clear();
   availabilityWatch?.();
   availabilityWatch = null;
-  moveStates.clear();
   moveInFlight.clear();
 }

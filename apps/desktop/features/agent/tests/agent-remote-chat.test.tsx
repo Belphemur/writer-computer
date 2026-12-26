@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Desktop live follow and handoff (`SPECs/server-mode-spec.md` §3.4, §3.6): the contribution
 // point resolves a remote owner, follow snapshots/events fold into the transcript reducer
-// read-only, resync reads the note and resumes from afterSeq, Take over/Move to server use one
+// read-only on top of the host's note, Take over/Move to server use one
 // pending label with duplicate no-op and cancel, and chat actions route to the owner (offline
 // disables with a one-line reason).
 import { act } from "react";
@@ -24,9 +24,13 @@ import type {
   RemoteFollowSnapshot,
 } from "@/lib/features/remote-chats";
 import { createFeatureHost, defineFeature } from "@/lib/features/registry";
-import { createChat } from "@features/agent/web/lib/reduce";
+import { createChat, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
-import { notifyChatMovedToServer, notifyRemoteHostsChanged } from "@/lib/features/remote-chats";
+import {
+  notifyChatMovedToServer,
+  notifyRemoteHostDisconnected,
+  notifyRemoteHostsChanged,
+} from "@/lib/features/remote-chats";
 import {
   configureChatPersistenceForTests,
   flushAgentChats,
@@ -39,7 +43,6 @@ import {
   attachRemoteChat,
   cancelPendingRemote,
   moveRemoteChatToServer,
-  moveStateOf,
   resetRemoteChatsForTests,
   resolveRemoteTarget,
   routeRemoteChatAction,
@@ -51,6 +54,7 @@ import { RemoteChatBar } from "@features/agent/web/components/remote-chat-bar";
 import { QuestionCard } from "@features/agent/web/components/question-card";
 import { placeholder } from "@features/agent/web/components/composer";
 import type { Chat } from "@features/agent/web/lib/transcript";
+import { useFeatureHealth } from "@/stores/feature-health-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -94,6 +98,28 @@ const delta = (text: string): AgentEvent => ({
   blockIndex: 0,
   text,
 });
+
+const finishedEvent = {
+  type: "turn-finished",
+  reason: "completed",
+  durationMs: 10,
+  numTurns: 1,
+  isError: false,
+  result: null,
+  sessionId: "s1",
+  errors: [],
+  turnId: null,
+} as unknown as AgentEvent;
+
+/** The note with the agent's reply to its message. */
+const answered = (reply: string) =>
+  NOTE.replace(
+    "hello there\n",
+    `hello there\n\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {"id":"m-asst-1","at":2000,"reason":"completed"} -->\n\n${reply}\n`,
+  );
+const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 30))));
+const current = () => useAgentStore.getState().chats[RID]!;
+const shown = () => JSON.stringify(current().turns);
 
 const snapshot = (
   over: Partial<RemoteFollowSnapshot<AgentEvent>> = {},
@@ -251,12 +277,14 @@ describe("agent remote chats: resolution and follow", () => {
       }),
     );
     act(() => made.emitSnapshot({ afterSeq: 0 }));
+    await settle();
     act(() => made.emitEvent(1, sessionStarted));
     act(() => made.emitEvent(2, delta("hello from the host")));
     const chat = useAgentStore.getState().chats[RID]!;
     expect(chat.remoteInfo).toMatchObject({ ownerDeviceId: OWNER, state: "remote-online" });
     expect(chat.remoteFollowing).toBe(true);
     expect(chat.ownershipRefused).toBe(true);
+    expect(chat.saveError ?? null).toBeNull();
     expect(JSON.stringify(chat.turns)).toContain("hello from the host");
     expect(useAgentStore.getState().notes[RID]).toBeUndefined();
     expect(placeholder(chat, false)).toBe("Follow only — Take over to reply");
@@ -300,7 +328,7 @@ The final answer.
       notes: {},
       drafts: {},
     });
-    const made = makeTarget();
+    const made = makeTarget({ read: vi.fn(async () => ({ markdown: note, summary: {} })) });
     register({ remoteChat: () => made.target });
     await attachRemoteChat(RID, OWNER);
     const before = useAgentStore.getState().chats[RID]!;
@@ -357,6 +385,7 @@ The final answer.
         events: ring.map((event, i) => ({ chatId: RID, seq: i + 1, event })),
       }),
     );
+    await settle();
     const after = useAgentStore.getState().chats[RID]!;
     expect(after.turns.length).toBe(1);
     expect(after.turns.map((t) => t.id)).toEqual(turnIds);
@@ -366,37 +395,39 @@ The final answer.
     if (texts[0]?.kind === "text") expect(texts[0].text).toBe("The final answer.");
   });
 
-  it("a seq gap or resync reads the note, replaces the transcript and resumes from afterSeq", async () => {
-    const resyncMd = NOTE.replace("hello there", "fresh from the note");
-    const made = makeTarget({ read: vi.fn(async () => ({ markdown: resyncMd, summary: {} })) });
+  it("a gap asks the host for what was missed, and reads the note only when it cannot replay", async () => {
+    const made = makeTarget();
     register({ remoteChat: () => made.target });
     seedChat();
     await attachRemoteChat(RID, OWNER);
     act(() => made.emitSnapshot({ afterSeq: 1 }));
-    act(() => made.emitEvent(2, delta("before gap")));
-    // seq 4 skips 3: resync from the note and resubscribe from the last applied seq
-    act(() => made.emitEvent(4, delta("skipped")));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(made.target.read).toHaveBeenCalledWith(RID);
-    expect(JSON.stringify(useAgentStore.getState().chats[RID]!.turns)).toContain(
-      "fresh from the note",
-    );
+    await settle();
+    expect(made.target.read).toHaveBeenCalledTimes(1);
+    act(() => made.emitEvent(2, delta("one ")));
+    // seq 4 skips 3: the follow starts again after the last event seen
+    act(() => made.emitEvent(4, delta("three")));
     expect(made.target.follow).toHaveBeenLastCalledWith(
       { chatId: RID, afterSeq: 2 },
       expect.anything(),
     );
-    // host-reported resync also reads the note
-    const before = (made.target.read as ReturnType<typeof vi.fn>).mock.calls.length;
-    act(() => made.emitResync({ resync: true, afterSeq: 5 }));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect((made.target.read as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before + 1);
+    act(() =>
+      made.emitSnapshot({
+        afterSeq: 4,
+        events: [
+          { chatId: RID, seq: 3, event: delta("two ") },
+          { chatId: RID, seq: 4, event: delta("three") },
+        ],
+      }),
+    );
+    await settle();
+    expect(shown()).toContain("one two three");
+    expect(made.target.read).toHaveBeenCalledTimes(1);
+    // the host cannot replay: its note is shown
+    act(() => made.emitEvent(9, delta("far")));
+    act(() => made.emitSnapshot({ resync: true, afterSeq: 9 }));
+    await settle();
+    expect(made.target.read).toHaveBeenCalledTimes(2);
+    expect(shown()).not.toContain("one two three");
   });
 
   it("a mid-turn resync re-reads the note when the turn finishes", async () => {
@@ -462,24 +493,343 @@ The final answer.
     expect((made.target.read as ReturnType<typeof vi.fn>).mock.calls.length).toBe(reads);
   });
 
-  it("a dropped subscription resync notice reads the note and resubscribes from afterSeq", async () => {
+  it("a subscription the host dropped starts again from its note", async () => {
     const made = makeTarget();
     register({ remoteChat: () => made.target });
     seedChat();
     await attachRemoteChat(RID, OWNER);
     act(() => made.emitSnapshot({ afterSeq: 1 }));
-    act(() => made.emitResync({ resync: true, afterSeq: 7 }));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+    await settle();
+    // the notice of a refused resubscribe carries no useful sequence
+    act(() => made.emitResync({ resync: true, afterSeq: 0 }));
+    expect(made.stops[0]).toHaveBeenCalled();
+    expect(made.target.follow).toHaveBeenCalledTimes(2);
+    expect(made.target.follow).toHaveBeenLastCalledWith({ chatId: RID }, expect.anything());
+    act(() => made.emitSnapshot({ afterSeq: 7 }));
+    await settle();
+    expect(made.target.read).toHaveBeenCalledTimes(2);
+    act(() => made.emitEvent(8, delta("after the notice")));
+    expect(shown()).toContain("after the notice");
+  });
+
+  it("opening a host-owned chat shows the host's note", async () => {
+    const newer = NOTE.replace("hello there", "newer turn from the host");
+    const made = makeTarget({ read: vi.fn(async () => ({ markdown: newer, summary: {} })) });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 9 }));
+    await settle();
+    expect(shown()).toContain("newer turn from the host");
+  });
+
+  it("opening mid-turn keeps what the turn already did", async () => {
+    let finished = false;
+    const made = makeTarget({
+      read: vi.fn(async () => ({
+        markdown: finished ? answered("Step one is done.\n\nStep two.") : NOTE,
+        summary: {},
+      })),
     });
-    expect(made.target.read).toHaveBeenCalledWith(RID);
-    expect(made.target.follow).toHaveBeenLastCalledWith(
-      { chatId: RID, afterSeq: 7 },
-      expect.anything(),
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() =>
+      made.emitSnapshot({
+        afterSeq: 1,
+        events: [{ chatId: RID, seq: 1, event: delta("Step one is done.") }],
+      }),
     );
+    await settle();
+    // the message being answered is shown as answered now, and the reply lands under it
+    expect(current().turns).toHaveLength(1);
+    expect(current().turns[0]!.status).toBe("running");
+    act(() => made.emitEvent(2, delta("Step two.")));
+    expect(current().turns).toHaveLength(1);
+    expect(shown()).toContain("Step two.");
+    finished = true;
+    act(() => made.emitEvent(3, finishedEvent));
+    await settle();
+    expect(shown()).toContain("Step two.");
+    expect(shown()).toContain("Step one is done.");
+    expect(made.target.read).toHaveBeenCalledTimes(2);
+  });
+
+  it("events that come before the host's answer to the subscription are not lost", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitEvent(5, delta("early")));
+    act(() => made.emitSnapshot({ afterSeq: 4 }));
+    await settle();
+    expect(shown()).toContain("early");
+  });
+
+  it("a turn that finished while the note was read shows once", async () => {
+    let release: (markdown: string) => void = () => {};
+    const full = answered("The answer.");
+    const read = vi
+      .fn<() => Promise<{ markdown: string; summary: Record<string, never> }>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            release = (markdown) => r({ markdown, summary: {} });
+          }),
+      )
+      .mockResolvedValue({ markdown: full, summary: {} });
+    const made = makeTarget({ read });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    act(() => made.emitEvent(2, delta("The answer.")));
+    act(() => made.emitEvent(3, finishedEvent));
+    // the note that was read already holds the turn those events tell
+    await act(async () => release(full));
+    await settle();
+    expect(shown().split("The answer.")).toHaveLength(2);
+    expect(current().turns).toHaveLength(1);
+  });
+
+  it("the message the user sent on the host is visible to the follower", async () => {
+    let sent = false;
+    const second = answered("First reply.").concat(
+      `\n## user · 2026-11-17 09:20\n<!-- writer:msg {"id":"u2","at":3000} -->\n\nfrom the phone\n`,
+    );
+    const made = makeTarget({
+      read: vi.fn(async () => ({
+        markdown: sent ? second : answered("First reply."),
+        summary: {},
+      })),
+    });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 0, state: "idle" }));
+    await settle();
+    sent = true;
+    act(() => made.emitEvent(1, delta("Second ")));
+    act(() => made.emitEvent(2, delta("reply")));
+    await settle();
+    act(() => made.emitEvent(3, finishedEvent));
+    await settle();
+    const { turns } = current();
+    expect(turns.map((t) => t.user?.text)).toEqual(["hello there", "from the phone"]);
+    expect(JSON.stringify(turns[1])).toContain("Second reply");
+    expect(turns[1]!.status).toBe("completed");
+  });
+
+  it("a message the agent took mid-turn is read from the note", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 0 }));
+    await settle();
+    act(() =>
+      made.emitEvent(1, {
+        type: "message-received",
+        messageId: "u2",
+      } as unknown as AgentEvent),
+    );
+    act(() => made.emitEvent(2, delta("Reply to the new question")));
+    act(() => made.emitEvent(3, finishedEvent));
+    await settle();
+    expect(current().turns).toHaveLength(1);
+    expect(current().turns[0]!.user).toBeTruthy();
+  });
+
+  it("one read at a time, however many events come", async () => {
+    const made = makeTarget({ read: vi.fn(() => new Promise<never>(() => {})) });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 3 }));
+    for (const seq of [4, 5, 6]) act(() => made.emitEvent(seq, delta("x")));
+    await settle();
+    expect(made.target.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("a repeated event is ignored", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 3 }));
+    await settle();
+    const before = shown();
+    act(() => made.emitEvent(3, delta("x")));
+    await settle();
+    expect(made.target.read).toHaveBeenCalledTimes(1);
+    expect(made.target.follow).toHaveBeenCalledTimes(1);
+    expect(shown()).toBe(before);
+  });
+
+  it("a superseded read that fails sets no error", async () => {
+    let reject: (e: Error) => void = () => {};
+    const made = makeTarget({
+      read: vi.fn(
+        () =>
+          new Promise<never>((_r, j) => {
+            reject = j;
+          }),
+      ),
+    });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 3 }));
+    act(() => startFollow(RID, made.target, 5));
+    await act(async () => reject(new Error("old read failed")));
+    await settle();
+    expect(current().remoteError ?? null).toBeNull();
+  });
+
+  it("a failed note read stops the live dot, and the next finished turn tries again", async () => {
+    const read = vi
+      .fn<() => Promise<{ markdown: string; summary: Record<string, never> }>>()
+      .mockRejectedValueOnce(new Error("gone"))
+      .mockResolvedValue({ markdown: answered("Back again."), summary: {} });
+    const made = makeTarget({ read });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    expect(current().remoteFollowing).toBe(false);
+    expect(current().remoteError).toBe("gone");
+    act(() => made.emitEvent(2, finishedEvent));
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    expect(current().remoteError ?? null).toBeNull();
+    expect(shown()).toContain("Back again.");
+  });
+
+  it("a lost connection shows the chat offline and keeps its follow; a new one restores it", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    const bar = () => act(() => root.render(<RemoteChatBar chat={current()} />));
+    act(() => notifyRemoteHostDisconnected("another-device"));
+    expect(current().remoteFollowing).toBe(true);
+    act(() => notifyRemoteHostDisconnected(OWNER));
+    expect(current().remoteInfo?.state).toBe("remote-offline");
+    bar();
+    expect(container.querySelector("[data-agent-live-dot]")).toBeNull();
+    expect(container.querySelector("[data-test=ownership-take-over]")).toBeNull();
+    expect(made.stops[0]).not.toHaveBeenCalled();
+    // still away: nothing changes
+    made.target.state = "remote-offline";
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current().remoteInfo?.state).toBe("remote-offline");
+    made.target.state = "remote-online";
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    bar();
+    expect(container.querySelector("[data-agent-live-dot]")).not.toBeNull();
+    expect(made.target.follow).toHaveBeenCalledTimes(1);
+    act(() =>
+      made.emitResync({ afterSeq: 2, events: [{ chatId: RID, seq: 2, event: delta("back") }] }),
+    );
+    expect(shown()).toContain("back");
+  });
+
+  it("closing the tab during the host check starts no follow", async () => {
+    let release: () => void = () => {};
+    const made = makeTarget();
+    register({
+      remoteChat: () =>
+        new Promise((r) => {
+          release = () => r(made.target as never);
+        }),
+    });
+    seedChat();
+    const pending = attachRemoteChat(RID, OWNER);
+    useAgentStore.setState({ chats: {}, order: [], activeChatId: null });
+    release();
+    await pending;
+    await settle();
+    expect(made.target.follow).not.toHaveBeenCalled();
+  });
+
+  it("closing the tab while the follow connects ends the late subscription", async () => {
+    let release: () => void = () => {};
+    const stop = vi.fn();
+    const made = makeTarget({
+      follow: vi.fn(
+        () =>
+          new Promise<() => void>((r) => {
+            release = () => r(stop);
+          }),
+      ),
+    });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    useAgentStore.setState({ chats: {}, order: [], activeChatId: null });
+    release();
+    await settle();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failing contributor is recorded and the next one is asked", async () => {
+    const made = makeTarget();
+    register({
+      remoteChat: () => {
+        throw new Error("boom");
+      },
+    });
+    host.register(
+      defineFeature({
+        id: "fixture-works",
+        contributes: {
+          agentRemoteChats: [
+            { id: "fixture-works.remote", remoteChat: () => made.target as never },
+          ],
+        },
+      }),
+    );
+    seedChat();
+    const before = JSON.stringify(useFeatureHealth.getState());
+    expect((await resolveRemoteTarget(RID, OWNER))?.ownerDeviceId).toBe(OWNER);
+    expect(JSON.stringify(useFeatureHealth.getState())).not.toBe(before);
+  });
+
+  it("a moved pane attaches to the device its note names, and saves again when it is taken back", async () => {
+    const DESKTOP = "desktop-device-id";
+    const mine = NOTE.replace(`writer-chat-owner: ${OWNER}`, `writer-chat-owner: ${DESKTOP}`);
+    const made = makeTarget({ takeOver: vi.fn(async () => ({ markdown: mine, epoch: 3 })) });
+    register({ remoteChat: ({ ownerDeviceId }) => (ownerDeviceId === OWNER ? made.target : null) });
+    seedChat({ ownershipRefused: false, state: "idle" });
+    const save = vi.fn(async () => ({ chatId: RID, path: "chats/remote.md" }));
+    configureChatPersistenceForTests({
+      history: {
+        save,
+        peek: vi.fn(async () => ({ summary: {}, markdown: NOTE, readOnly: true })),
+      } as unknown as ChatHistoryClient,
+      delayMs: 1,
+      reload: async () => false,
+    });
+    useAgentStore.setState({ notes: { [RID]: noteStateFromDoc(parseChatNote(mine)) } });
+    act(() => notifyChatMovedToServer(RID));
+    expect(current().saveError ?? null).toBeNull();
+    await vi.waitFor(() => expect(made.target.follow).toHaveBeenCalledTimes(1));
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(container.querySelector("[data-test=ownership-take-over]")).not.toBeNull();
+    expect(current().localNotice).toBe("Moved to server.");
+    expect(useAgentStore.getState().notes[RID]!.meta.owner).toBe(OWNER);
+    await act(async () => void (await takeOverRemoteChat(RID)));
+    expect(current().ownershipRefused).toBe(false);
+    await act(async () => {
+      await useAgentStore.getState().setChatModel(null, null);
+      await flushAgentChats();
+    });
+    expect(save).toHaveBeenCalled();
   });
 
   it("a Moved to server notice marks the open chat read-only with the notice", () => {
@@ -521,6 +871,7 @@ The final answer.
       questions,
     } as unknown as AgentEvent;
     act(() => made.emitSnapshot({ afterSeq: 0 }));
+    await settle();
     act(() => made.emitEvent(1, started));
     act(() => made.emitEvent(2, request));
     const chat = useAgentStore.getState().chats[RID]!;
@@ -794,8 +1145,10 @@ describe("agent remote chats: handoff and action routing", () => {
     const chat = useAgentStore.getState().chats[RID]!;
     expect(chat.remotePending).toBeUndefined();
     expect(chat.ownershipRefused).toBe(true);
+    expect(chat.saveError ?? null).toBeNull();
     expect(chat.remoteInfo).toMatchObject({ ownerDeviceId: OWNER, state: "remote-online" });
     expect(made.target.follow).toHaveBeenCalled();
+    expect(made.target.read).not.toHaveBeenCalled();
     // the move attach subscribes from now: ring events never replay onto the handoff note
     const turnsBefore = chat.turns.length;
     act(() =>
@@ -822,7 +1175,7 @@ describe("agent remote chats: handoff and action routing", () => {
     // no tab open: useAgentStore.chats is empty
     expect(useAgentStore.getState().chats[RID]).toBeUndefined();
     const pending = moveRemoteChatToServer(RID);
-    expect(moveStateOf(RID)).toEqual({ pending: true, error: null });
+    expect(useAgentStore.getState().movingToServer).toEqual({ [RID]: true });
     await act(async () => {
       await Promise.resolve();
     });
@@ -831,13 +1184,70 @@ describe("agent remote chats: handoff and action routing", () => {
       resolveMove({ markdown: NOTE, epoch: 1 });
       await pending;
     });
-    expect(moveStateOf(RID)).toEqual({ pending: false, error: null });
+    expect(useAgentStore.getState().movingToServer).toEqual({});
     expect(made.target.follow).not.toHaveBeenCalled();
     // a failed move surfaces its error per chat
     moveToServer.mockRejectedValueOnce(new Error("host refused"));
     const failed = await moveRemoteChatToServer(RID);
     expect(failed).toEqual({ ok: false, error: "host refused" });
-    expect(moveStateOf(RID)).toEqual({ pending: false, error: "host refused" });
+    expect(useAgentStore.getState().movingToServer).toEqual({});
+  });
+
+  it("a move that cannot run says why", async () => {
+    seedChat({ ownershipRefused: false, state: "idle" });
+    const none = { ok: false, error: "No server is configured." };
+    expect(await moveRemoteChatToServer(RID)).toEqual(none);
+    register({ remoteChat: () => null, hasHost: () => true, moveTarget: () => null });
+    expect(await moveRemoteChatToServer(RID)).toEqual({
+      ok: false,
+      error: "The server cannot take chats right now.",
+    });
+    await host.unregister("fixture-remote");
+    register({
+      remoteChat: () => null,
+      hasHost: () => true,
+      moveTarget: () => ({ unavailable: "Studio is offline." }),
+    });
+    expect(await moveRemoteChatToServer(RID)).toEqual({ ok: false, error: "Studio is offline." });
+  });
+
+  it("while a move runs the composer is disabled and the bar says so", async () => {
+    const made = makeTarget({ moveToServer: vi.fn(() => new Promise<never>(() => {})) });
+    register({ remoteChat: () => made.target, moveTarget: () => made.target });
+    seedChat({ ownershipRefused: false, state: "idle" });
+    void moveRemoteChatToServer(RID);
+    await settle();
+    expect(placeholder(current(), false)).toBe("Moving to server…");
+    expect(isComposerDisabled(current())).toBe(true);
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(container.textContent).toBe("Moving to server…");
+  });
+
+  it("a cancelled take over never touches the next one", async () => {
+    type Taken = { markdown: string; epoch: number };
+    const takes: { resolve: (v: Taken) => void; reject: (e: Error) => void }[] = [];
+    const made = makeTarget({
+      takeOver: vi.fn(
+        () => new Promise<Taken>((resolve, reject) => takes.push({ resolve, reject })),
+      ),
+    });
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    void takeOverRemoteChat(RID);
+    await settle();
+    await act(async () => void (await cancelPendingRemote(RID)));
+    void takeOverRemoteChat(RID);
+    await settle();
+    await act(async () => takes[0]!.reject(new Error("the take over was cancelled")));
+    await settle();
+    expect(current().remotePending).toBe("taking-over");
+    expect(current().remoteError ?? null).toBeNull();
+    const mine = NOTE.replace(`writer-chat-owner: ${OWNER}`, "writer-chat-owner: desktop");
+    await act(async () => takes[1]!.resolve({ markdown: mine, epoch: 3 }));
+    await settle();
+    expect(current().ownershipRefused).toBe(false);
+    expect(current().remotePending).toBeUndefined();
   });
 
   it("actions route to a reachable owner and are disabled with a one-line reason when offline", async () => {

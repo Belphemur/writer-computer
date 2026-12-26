@@ -1,12 +1,23 @@
 // The desktop Server feature (SPECs/server-mode-spec.md §5.2): Settings > Server lists the
 // configured hosts and opens the setup dialog (Docker target → start and pair → agents → logins
-// → done). Import-light: the page is a lazy chunk; every control call is on demand.
+// → Matrix gateway → done). Import-light: the page and everything that talks to a host (`ipc.ts` and
+// the generated bindings) are lazy chunks, pinned by a startup-graph test.
 import { defineFeature } from "@/lib/features/registry";
 import manifest from "../feature.json";
 import { notifyChatMovedToServer, notifyRemoteHostsChanged } from "@/lib/features/remote-chats";
-import { serverRemoteChats } from "./remote-chats";
+import { logger } from "@/lib/logger";
+import type { AgentRemoteChatContribution } from "@/lib/features/remote-chats";
 
 export const SERVER_SECTION_ID = "server";
+
+const remoteChats = () => import("./remote-chats");
+const lazyRemoteChats: AgentRemoteChatContribution = {
+  id: "server.remote-chats",
+  remoteChat: async (args) => (await remoteChats()).serverRemoteChats.remoteChat(args),
+  moveTarget: async () => (await remoteChats()).serverRemoteChats.moveTarget(),
+  hasHost: async () => (await remoteChats()).serverRemoteChats.hasHost(),
+  canMoveChat: async (args) => (await remoteChats()).serverRemoteChats.canMoveChat(args),
+};
 
 export default defineFeature({
   id: manifest.id,
@@ -16,12 +27,17 @@ export default defineFeature({
     ctx.listen<{ chatId: string }>("chat-moved", (p) => notifyChatMovedToServer(p.chatId));
     ctx.listen<null>("hosts-changed", () => notifyRemoteHostsChanged());
     // a persistent connection coming online re-probes followed chats that were offline
-    ctx.listen<{ connected: boolean }>("connection-status", (p) => {
+    // and a lost one stops their live dot
+    ctx.listen<{ hostId: string; connected: boolean }>("connection-status", (p) => {
       if (p.connected) notifyRemoteHostsChanged();
+      else
+        void remoteChats()
+          .then((m) => m.relayDisconnect(p.hostId))
+          .catch((e) => logger.warn("server", `a lost connection was not relayed: ${String(e)}`));
     });
   },
   contributes: {
-    agentRemoteChats: [serverRemoteChats],
+    agentRemoteChats: [lazyRemoteChats],
     settingsSection: {
       id: SERVER_SECTION_ID,
       label: "Server",

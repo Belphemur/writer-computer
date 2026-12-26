@@ -107,7 +107,7 @@ describe("the window's entry point", () => {
         "src/secret-entry/secret-entry.tsx",
         // the server setup's gateway login: a one-shot control credential sent straight to the
         // host and cleared, never stored on the desktop and never a vault/plugin secret
-        "features/server/web/components/setup-dialog.tsx",
+        "features/server/web/components/gateway-step.tsx",
       ].sort((a, b) => a.localeCompare(b)),
     );
   });

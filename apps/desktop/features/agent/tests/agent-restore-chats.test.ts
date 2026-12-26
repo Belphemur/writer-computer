@@ -372,6 +372,9 @@ hello there
         events: [],
         resync: false,
       });
+      await vi.waitFor(() => expect(target.read).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(get().chats[chatId]!.saveError ?? null).toBeNull();
       handlers!.onEvent({
         chatId,
         seq: 1,

@@ -1178,6 +1178,7 @@ export const BLOCKING_ERROR_KINDS = ["binary-not-found", "spawn-denied", "auth"]
 export const isComposerDisabled = (chat: Chat): boolean =>
   chat.ownershipRefused === true ||
   chat.noteMissing === true ||
+  chat.remotePending !== undefined ||
   chat.opening === true ||
   chat.state === "cancelling" ||
   chat.state === "reconnecting" ||

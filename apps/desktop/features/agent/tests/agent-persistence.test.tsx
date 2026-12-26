@@ -1917,6 +1917,204 @@ describe("openSavedChat", () => {
     expect(get().drafts["saved-1"]?.text ?? "").toBe("");
   });
 
+  it("a read-only chat shows no save error: nothing was saved", async () => {
+    const { client } = fakeHistory({
+      load: vi.fn(async () => ({
+        summary: { ...SUMMARY, owner: "host-1", ownerEpoch: 1 },
+        markdown: serializeChatNote(NOTE_DOC()),
+        readOnly: true,
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      act(() => get().openPane());
+      await act(async () => root.render(<AgentPane />));
+      await act(async () => void (await get().openSavedChat("saved-1")));
+      await act(async () => void (await settle(20)));
+      expect(client.save).not.toHaveBeenCalled();
+      expect(get().chats["saved-1"]!.ownershipRefused).toBe(true);
+      expect(container.querySelector("[data-agent-save-error]")).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("an action that reclaims the note for this device gives the open tab its owner", async () => {
+    const row = { ...SUMMARY, owner: "dev-old", ownerEpoch: 1 };
+    const { client, saves } = fakeHistory({
+      list: vi.fn(async () => [row]),
+      load: vi.fn(async () => ({
+        summary: row,
+        markdown: serializeChatNote(NOTE_DOC({ owner: "dev-old", ownerEpoch: 1 })),
+        readOnly: false,
+      })),
+      action: vi.fn(async () => ({ ...row, pinned: true, owner: "dev-new", ownerEpoch: 2 })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      act(() => get().openPane());
+      await get().openSavedChat("saved-1");
+      await act(async () => root.render(<HistoryList client={client} onOpen={() => {}} />));
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
+      );
+      const pin = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Pin",
+      )!;
+      await act(async () => pin.click());
+      await act(async () => void (await get().sendMessage("next message")));
+      await act(async () => void (await settle(40)));
+      expect(saves[0]).toMatchObject({ owner: "dev-new", epoch: 2 });
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("puts the message back in the composer when its save is refused", async () => {
+    let refuse = false;
+    const saved: string[] = [];
+    const { client } = fakeHistory({
+      save: vi.fn(async (a) => {
+        if (refuse) throw new Error(CHAT_OWNERSHIP_REFUSED);
+        saved.push(a.markdown);
+        return { ...SUMMARY, chatId: a.chatId };
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await mock.idle(id);
+    await vi.waitFor(() => expect(saved.at(-1)).toContain("## assistant"));
+    refuse = true;
+    const sending = get().sendMessage("the second message");
+    get().setDraft(id, { text: "typed since" });
+    await sending;
+    await vi.waitFor(() => expect(get().chats[id]!.ownershipRefused).toBe(true));
+    await settle(20);
+    expect(saved.some((m) => m.includes("the second message"))).toBe(false);
+    expect(JSON.stringify(get().chats[id]!.turns)).toContain("the second message");
+    // what was typed meanwhile is not lost, and a message that was saved never comes back
+    expect(get().drafts[id]?.text).toBe("the second message\n\ntyped since");
+  });
+
+  it("a message sent as the chat leaves for a server is back in the composer, not in the note", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await mock.idle(id);
+    vi.spyOn(mock, "send").mockImplementation(async () => {
+      useAgentStore.setState((s) => ({
+        chats: { [id]: { ...s.chats[id]!, remotePending: "moving-to-server" } },
+      }));
+      throw new Error("a handoff is in progress for this chat");
+    });
+    await get().sendMessage("one more thing");
+    await settle(20);
+    expect(get().drafts[id]?.text).toBe("one more thing");
+    expect(JSON.stringify(get().chats[id]!.turns)).not.toContain("one more thing");
+    expect(get().chats[id]!.state).toBe("idle");
+    expect(saves.at(-1)!.markdown).not.toContain("one more thing");
+  });
+
+  it("after Save as new note the next message starts the agent again, with the conversation it had", async () => {
+    const { client } = fakeHistory({
+      peek: vi.fn(async () => Promise.reject(new Error(CHAT_NOT_FOUND))),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let closed = false;
+    const calls: string[] = [];
+    const realStart = mock.start.bind(mock);
+    const realSend = mock.send.bind(mock);
+    vi.spyOn(mock, "start").mockImplementation(async (a) => {
+      calls.push(`start resume=${String(a.resumeSessionId)}`);
+      closed = false;
+      return realStart(a);
+    });
+    vi.spyOn(mock, "send").mockImplementation(async (m) => {
+      calls.push("send");
+      if (closed) throw new Error("cannot send: Ended");
+      return realSend(m);
+    });
+    vi.spyOn(mock, "close").mockImplementation(async () => {
+      closed = true;
+      return handOff();
+    });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await mock.idle(id);
+    const session = get().chats[id]!.session?.sessionId;
+    notifyChatSaveErrorForTests(id, new Error(CHAT_NOT_FOUND));
+    await vi.waitFor(() => expect(closed).toBe(true));
+    get().saveMissingChatAsNewNote(id);
+    await settle(20);
+    calls.length = 0;
+    await get().sendMessage("after");
+    await settle(20);
+    expect(calls[0]).toBe(`start resume=${session}`);
+  });
+
+  it("Save as new note goes on in the note that is back, under the owner it names", async () => {
+    let readOnly = false;
+    const { client, saves } = fakeHistory({
+      peek: vi.fn(async () => ({
+        summary: SUMMARY,
+        markdown: serializeChatNote(NOTE_DOC({ owner: "dev-a", ownerEpoch: 3 })),
+        readOnly,
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    await get().openSavedChat("saved-1");
+    notifyChatSaveErrorForTests("saved-1", new Error(CHAT_NOT_FOUND));
+    get().saveMissingChatAsNewNote("saved-1");
+    await settle(30);
+    expect(saves.at(-1)).toMatchObject({ owner: "dev-a", epoch: 3 });
+    // another device has it by now: read-only, nothing is written over it
+    const before = saves.length;
+    readOnly = true;
+    notifyChatSaveErrorForTests("saved-1", new Error(CHAT_NOT_FOUND));
+    get().saveMissingChatAsNewNote("saved-1");
+    await settle(30);
+    expect(get().chats["saved-1"]!.ownershipRefused).toBe(true);
+    expect(saves).toHaveLength(before);
+  });
+
+  it("a tab opened while its chat moves to a server says so", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    useAgentStore.setState({ movingToServer: { "saved-1": true } });
+    try {
+      get().openPane();
+      await get().openSavedChat("saved-1");
+      expect(isComposerDisabled(get().chats["saved-1"]!)).toBe(true);
+    } finally {
+      useAgentStore.setState({ movingToServer: {} });
+    }
+  });
+
   it("reports a vanished note as the missing-note state and saves the transcript as a new note", async () => {
     const { client, saves } = fakeHistory();
     configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });

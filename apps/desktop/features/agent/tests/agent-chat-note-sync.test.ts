@@ -136,3 +136,51 @@ describe("an open chat whose note was rewritten on disk", () => {
     expect(chatDiskSyncListener.onFileChanged!("delete", "/vault/P/.chats/x.md")).toBeUndefined();
   });
 });
+
+describe("an ownership change on disk", () => {
+  const disk = (readOnly: boolean, owner: string, ownerEpoch: number) => async () => ({
+    summary: SUMMARY,
+    markdown: serializeChatNote({
+      meta: { ...emptyMeta("c", 1), owner, ownerEpoch, ownerAt: 5 },
+      trimmed: 0,
+      extraFrontmatter: "",
+      messages: [user("see [[Old]]")],
+    }),
+    readOnly,
+  });
+  const refused = () =>
+    useAgentStore.setState((s) => ({
+      chats: { c: { ...s.chats.c!, state: "ended", ownershipRefused: true } },
+    }));
+
+  it("makes the pane read-only when another device now owns the note", async () => {
+    const history = setup("see [[Old]]");
+    history.peek.mockImplementation(disk(true, "dev-b", 2));
+    await syncOpenChatFromDisk(`/vault/${REL}`);
+    expect(history.peek).toHaveBeenCalledTimes(1);
+    const s = useAgentStore.getState();
+    expect(s.chats.c!.ownershipRefused).toBe(true);
+    // nothing failed to save
+    expect(s.chats.c!.saveError ?? null).toBeNull();
+    expect(s.notes.c!.meta).toMatchObject({ owner: "dev-b", ownerEpoch: 2 });
+  });
+
+  it("makes a refused pane editable when this device now owns the note", async () => {
+    const history = setup("see [[Old]]");
+    history.peek.mockImplementation(disk(false, "dev-a", 2));
+    refused();
+    await syncOpenChatFromDisk(`/vault/${REL}`);
+    expect(history.peek).toHaveBeenCalledTimes(1);
+    const s = useAgentStore.getState();
+    expect(s.chats.c!.ownershipRefused).toBeFalsy();
+    expect(s.notes.c!.meta).toMatchObject({ owner: "dev-a", ownerEpoch: 2 });
+  });
+
+  it("reopening a refused chat from history reads the note again", async () => {
+    const history = setup("see [[Old]]");
+    history.peek.mockImplementation(disk(false, "dev-a", 2));
+    refused();
+    await useAgentStore.getState().openSavedChat("c");
+    expect(useAgentStore.getState().chats.c!.ownershipRefused).toBeFalsy();
+  });
+});
