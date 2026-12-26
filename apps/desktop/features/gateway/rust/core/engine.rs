@@ -1881,6 +1881,15 @@ impl Engine {
             return;
         }
         if let Some(room) = self.state.pairing_room.clone() {
+            // the live pairing room is persisted while pairing is in progress; only an orphaned
+            // room (no live pairing bound to it) needs a leave re-armed
+            if self
+                .pairing_live
+                .as_ref()
+                .is_some_and(|live| live.room_id == room)
+            {
+                return;
+            }
             self.pairing_leave = Some(PendingPairingLeave {
                 room,
                 attempts: 0,

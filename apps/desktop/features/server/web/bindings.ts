@@ -26,8 +26,9 @@ export const commands = {
 	serverCredentialsPut: (id: string, backend: string, kind: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_put", { id, backend, kind, value }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
-	 * credential store (`credentials.put`), keeping Writer's copy in the keychain. Claude Code uses
-	 * the interactive streaming login (`server_login_start`/`input`/`stop`). Never logs the value.
+	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
+	 * `features.server.host-tokens` is stored locally). Claude Code uses the interactive streaming
+	 * login (`server_login_start`/`input`/`stop`). Never logs the value.
 	 */
 	serverForwardLogin: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_forward_login", { id, backend }, options),
 	/**
