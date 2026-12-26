@@ -3,9 +3,9 @@
 //! authentication (device token or one-time pairing code), then typed `Call` dispatch with a
 //! per-command deadline and panic containment, `Ping`, and idle close after 90 s without frames.
 //! At most 16 authenticated sessions at once (a session permit is taken only after the credential
-//! verified). A connection that has not authenticated yet waits in a separate pool; when it is
-//! full, the oldest one in it makes room, so silent TCP connections neither hold a session slot
-//! nor keep a paired desktop out. Every frame write is bounded by the server's write
+//! verified). A connection waits in a separate pool until then; when it is full, the oldest one in
+//! it makes room, so silent TCP connections neither hold a session slot nor keep a paired desktop
+//! out, and nothing cuts one whose credential verified. Every frame write is bounded by the write
 //! deadline, so a peer that stops reading cannot hold its slot past it.
 //!
 //! Every disk or lock operation a command does runs on the blocking pool; the server itself is
@@ -174,14 +174,15 @@ struct SessionAuth {
     persistent: bool,
 }
 
-/// The connections that have not authenticated yet, oldest first.
+/// The connections whose credential has not been verified yet, oldest first. Being in here is
+/// what lets another connection cut one; [`PreAuthSlot::leave`] is the way out.
 #[derive(Default)]
 struct PreAuth {
     waiting: Mutex<VecDeque<(u64, AbortHandle)>>,
     next: std::sync::atomic::AtomicU64,
 }
 
-/// One connection's place in [`PreAuth`]; dropped once it authenticated (or ended).
+/// One connection's place in [`PreAuth`], until its credential is verified (or it ended).
 struct PreAuthSlot {
     pool: Arc<PreAuth>,
     id: u64,
@@ -190,7 +191,7 @@ struct PreAuthSlot {
 impl PreAuth {
     /// Start a connection's task (`start` spawns it). With `max` waiting already, the oldest is
     /// closed first: a real desktop authenticates in a moment, so what is old here is idle.
-    fn admit(self: &Arc<Self>, max: usize, start: impl FnOnce(PreAuthSlot) -> AbortHandle) {
+    fn admit(self: &Arc<Self>, max: usize, start: impl FnOnce(Arc<PreAuthSlot>) -> AbortHandle) {
         // held over the spawn: the slot's drop waits for its own entry to be there
         let mut waiting = self.waiting.lock();
         while waiting.len() >= max {
@@ -201,17 +202,29 @@ impl PreAuth {
             oldest.abort();
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let task = start(PreAuthSlot {
+        let task = start(Arc::new(PreAuthSlot {
             pool: Arc::clone(self),
             id,
-        });
+        }));
         waiting.push_back((id, task));
+    }
+}
+
+impl PreAuthSlot {
+    /// Leave the pool, called when the credential is verified and before anything is changed for
+    /// it. `true`: no other connection can cut this one from now on. `false`: one already did,
+    /// and nobody will hear the outcome.
+    fn leave(&self) -> bool {
+        let mut waiting = self.pool.waiting.lock();
+        let before = waiting.len();
+        waiting.retain(|(id, _)| *id != self.id);
+        waiting.len() < before
     }
 }
 
 impl Drop for PreAuthSlot {
     fn drop(&mut self) {
-        self.pool.waiting.lock().retain(|(id, _)| *id != self.id);
+        self.leave();
     }
 }
 
@@ -363,7 +376,7 @@ async fn handle_connection(
     limits: ServerLimits,
     peer_ip: IpAddr,
     throttle: Arc<Mutex<Throttle>>,
-    pre_auth: PreAuthSlot,
+    pre_auth: Arc<PreAuthSlot>,
     session_permits: Arc<Semaphore>,
 ) {
     let write_timeout = limits.write_timeout;
@@ -433,6 +446,7 @@ async fn handle_connection(
             throttle: &throttle,
             write_timeout,
             session_permits: &session_permits,
+            pre_auth: &pre_auth,
         },
     )
     .await
@@ -440,7 +454,6 @@ async fn handle_connection(
         shutdown_bounded(&mut stream, write_timeout).await;
         return;
     };
-    drop(pre_auth);
     session(stream, host, limits, auth, session_permit, watch).await;
 }
 
@@ -468,6 +481,8 @@ enum PairFailure {
     Auth(String),
     /// Every session is in use: the code was right and stays usable.
     Busy,
+    /// The pool closed the connection while its code was being checked: the code stays usable.
+    Cut,
     Cap,
     Store(String),
 }
@@ -485,6 +500,7 @@ struct AuthEnv<'a> {
     throttle: &'a Arc<Mutex<Throttle>>,
     write_timeout: Duration,
     session_permits: &'a Arc<Semaphore>,
+    pre_auth: &'a Arc<PreAuthSlot>,
 }
 
 async fn authenticate(
@@ -499,6 +515,7 @@ async fn authenticate(
         throttle,
         write_timeout,
         session_permits,
+        pre_auth,
     } = env;
     let data_dir = host.data_dir_path().to_path_buf();
     match hello.auth() {
@@ -541,6 +558,9 @@ async fn authenticate(
                 .await;
                 return None;
             };
+            if !pre_auth.leave() {
+                return None;
+            }
             let auth = SessionAuth {
                 device_id: record.device_id,
                 token_hash: record.token_hash,
@@ -599,6 +619,7 @@ async fn authenticate(
             let add_name = name;
             let add_token = token.clone();
             let permits = Arc::clone(session_permits);
+            let slot = Arc::clone(pre_auth);
             let paired = tokio::task::spawn_blocking(move || {
                 let now = crate::features::recovery::now_ms();
                 let claim = match pairing::claim(&dir, &code, now) {
@@ -611,19 +632,29 @@ async fn authenticate(
                     let _ = claim.restore();
                     return Err(PairFailure::Busy);
                 };
+                // from here to the delivered token (or its undo) the pairing is one piece: it is
+                // out of the pool, or it was cut and changes nothing
+                if !slot.leave() {
+                    let _ = claim.restore();
+                    return Err(PairFailure::Cut);
+                }
                 match devices::add(&dir, &add_id, &add_name, &add_token, now) {
-                    Ok(previous) => {
+                    Ok(added) => {
                         if claim.commit().is_err() {
                             log::warn!(
                                 target: "control",
                                 "the consumed pairing file could not be removed"
                             );
                         }
-                        Ok((permit, previous))
+                        Ok((permit, added))
                     }
                     Err(e) if e == devices::CAP_ERROR => {
                         let _ = claim.restore();
                         Err(PairFailure::Cap)
+                    }
+                    Err(e) if e == devices::HOST_ID_ERROR => {
+                        let _ = claim.restore();
+                        Err(PairFailure::Auth(e))
                     }
                     Err(why) => {
                         let _ = claim.restore();
@@ -632,8 +663,9 @@ async fn authenticate(
                 }
             })
             .await;
-            let (permit, previous) = match paired {
+            let (permit, added) = match paired {
                 Ok(Ok(done)) => done,
+                Ok(Err(PairFailure::Cut)) => return None,
                 Ok(Err(PairFailure::Busy)) => {
                     log::debug!(target: "control", "connection refused: the connection limit is reached");
                     let _ = send_error(
@@ -707,10 +739,8 @@ async fn authenticate(
             let Some(watch) = watch.filter(|_| delivered) else {
                 // the token never arrived: no device that nobody can use, and a desktop that was
                 // paired already keeps the token it has
-                let undone = tokio::task::spawn_blocking(move || {
-                    devices::undo_add(&data_dir, &auth.device_id, &auth.token_hash, previous)
-                })
-                .await;
+                let undone =
+                    tokio::task::spawn_blocking(move || devices::undo_add(&data_dir, added)).await;
                 if !matches!(undone, Ok(Ok(()))) {
                     log::error!(target: "control", "a pairing that was not delivered could not be undone");
                 }
@@ -969,6 +999,9 @@ struct CallDone {
 struct FollowGate {
     after: Option<u64>,
     buffered: Vec<crate::agent::events::AgentEventEnvelope>,
+    /// The stream was replaced while the snapshot was under way, so the snapshot may be the old
+    /// one's and its `afterSeq` says nothing about what is buffered.
+    restarted: bool,
 }
 
 impl FollowGate {
@@ -992,34 +1025,43 @@ impl FollowGate {
     }
 
     /// The chat's next events belong to another stream. `true`: the follower has events of the
-    /// old one, so it must read the note and subscribe again; `false`: it has none yet.
+    /// old one, so it must read the note and subscribe again; `false`: it has none yet, or
+    /// [`Self::activate`] will say so.
     fn restart(&mut self) -> bool {
         self.buffered.clear();
+        self.restarted = self.after.is_none();
         self.after.is_some_and(|after| after > 0)
     }
 
     /// The snapshot's `afterSeq` is known: keep only the buffered events after it, in order.
-    fn activate(&mut self, after: u64) -> Vec<crate::agent::events::AgentEventEnvelope> {
-        let kept: Vec<_> = std::mem::take(&mut self.buffered)
-            .into_iter()
-            .filter(|env| env.seq > after)
-            .collect();
+    /// `None`: the follower got events of a stream that was replaced meanwhile, as when
+    /// [`Self::restart`] answers `true`.
+    fn activate(&mut self, after: u64) -> Option<Vec<crate::agent::events::AgentEventEnvelope>> {
+        let buffered = std::mem::take(&mut self.buffered);
+        self.after = Some(after);
+        if std::mem::take(&mut self.restarted) && after > 0 {
+            return None;
+        }
+        let kept: Vec<_> = buffered.into_iter().filter(|env| env.seq > after).collect();
         self.after = Some(kept.last().map_or(after, |env| env.seq));
-        kept
+        Some(kept)
     }
 }
 
 /// Activate the gate and flush its buffered events while holding the gate lock, so a live event
 /// admitted by the hub sink can never overtake the buffered ones (a newer event waits on the
-/// lock until the flush finishes, then flows in order).
+/// lock until the flush finishes, then flows in order). When the stream was replaced before the
+/// snapshot came, nothing is flushed and `restarted` is called instead, under the same lock.
 fn flush_follow_gate(
     gate: &Mutex<FollowGate>,
     after: u64,
+    restarted: impl FnOnce(),
     mut emit: impl FnMut(crate::agent::events::AgentEventEnvelope),
 ) {
     let mut guard = gate.lock();
-    for env in guard.activate(after) {
-        emit(env);
+    match guard.activate(after) {
+        Some(kept) => kept.into_iter().for_each(&mut emit),
+        None => restarted(),
     }
 }
 
@@ -1461,11 +1503,16 @@ async fn session(
                             .unwrap_or(0);
                             // hold the gate lock across the buffered flush so a newer event
                             // admitted by the hub sink cannot overtake the buffered ones
-                            flush_follow_gate(&gate, after, |env| {
-                                emit_follow_event(
-                                    &out_tx, id, &queue, &dropped, &hub, hub_id, &chat_id, env,
-                                );
-                            });
+                            flush_follow_gate(
+                                &gate,
+                                after,
+                                || drop_follower(&out_tx, id, &dropped, &hub, hub_id, &chat_id),
+                                |env| {
+                                    emit_follow_event(
+                                        &out_tx, id, &queue, &dropped, &hub, hub_id, &chat_id, env,
+                                    );
+                                },
+                            );
                             subs.insert(
                                 id,
                                 Subscription {
@@ -1686,19 +1733,24 @@ mod subscribe_gate_tests {
         let gate_thread = Arc::clone(&gate);
         let out_thread = out_tx.clone();
         let mut live_thread = None;
-        flush_follow_gate(&gate, 0, |e| {
-            let _ = out_tx.send(e.seq);
-            if e.seq == 1 {
-                let gate_thread = Arc::clone(&gate_thread);
-                let out_thread = out_thread.clone();
-                live_thread = Some(std::thread::spawn(move || {
-                    let admitted = gate_thread.lock().admit(env(3));
-                    if let Some(env) = admitted {
-                        let _ = out_thread.send(env.seq);
-                    }
-                }));
-            }
-        });
+        flush_follow_gate(
+            &gate,
+            0,
+            || panic!("nothing restarted"),
+            |e| {
+                let _ = out_tx.send(e.seq);
+                if e.seq == 1 {
+                    let gate_thread = Arc::clone(&gate_thread);
+                    let out_thread = out_thread.clone();
+                    live_thread = Some(std::thread::spawn(move || {
+                        let admitted = gate_thread.lock().admit(env(3));
+                        if let Some(env) = admitted {
+                            let _ = out_thread.send(env.seq);
+                        }
+                    }));
+                }
+            },
+        );
         live_thread
             .expect("the live publish thread")
             .join()
@@ -1708,13 +1760,39 @@ mod subscribe_gate_tests {
     }
 
     #[test]
+    fn a_restart_before_activation_never_splices_the_new_stream_onto_the_old_one() {
+        use super::flush_follow_gate;
+        use parking_lot::Mutex;
+        // the snapshot carried seq 5 of the old stream; the new one is already past that number
+        let flushed = |after: u64| {
+            let gate = Mutex::new(FollowGate::default());
+            assert!(gate.lock().admit(env(6)).is_none());
+            assert!(!gate.lock().restart(), "not known before the snapshot");
+            for seq in 1..=8 {
+                assert!(gate.lock().admit(env(seq)).is_none());
+            }
+            let (mut told, mut sent) = (false, Vec::new());
+            flush_follow_gate(&gate, after, || told = true, |e| sent.push(e.seq));
+            (told, sent)
+        };
+        assert_eq!(flushed(5), (true, vec![]));
+        // a snapshot with nothing in it: the new stream is followed from its start
+        assert_eq!(flushed(0), (false, (1..=8).collect()));
+    }
+
+    #[test]
     fn events_before_the_snapshot_are_kept_if_newer_and_dropped_if_already_in_it() {
         let mut gate = FollowGate::default();
         assert!(gate.admit(env(1)).is_none());
         assert!(gate.admit(env(2)).is_none());
         // the snapshot carried seq 1; seq 2 arrived between snapshot and subscribe and must
         // still be delivered in order, while seq 1 is dropped as a duplicate
-        let flushed: Vec<u64> = gate.activate(1).into_iter().map(|e| e.seq).collect();
+        let flushed: Vec<u64> = gate
+            .activate(1)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
         assert_eq!(flushed, vec![2]);
         // after activation, events flow directly and duplicates are dropped
         assert!(gate.admit(env(1)).is_none());
@@ -1984,7 +2062,7 @@ mod published_head_tests {
         let after = log.head();
         assert_eq!(after, 0, "unpublished events are not the head");
         let mut gate = FollowGate::default();
-        assert!(gate.activate(after).is_empty());
+        assert!(gate.activate(after).unwrap().is_empty());
         release_tx.send(()).unwrap();
         let mut delivered = Vec::new();
         while delivered.len() < 3 {

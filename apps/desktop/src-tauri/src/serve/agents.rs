@@ -623,29 +623,34 @@ pub fn import_opencode_auth(
 /// under its data folder too, because the import left its own copy there. That folder also holds
 /// OpenCode's sessions; the chats are in the vault and continue from their notes. Its files belong
 /// to the agents' user, so a child of that user removes them. No login stored is not an error.
+///
+/// Answers what is left for the user to do, if anything: on a server without agent folders
+/// OpenCode's data is the user's own and is never removed, so its copy of a login that was
+/// imported there needs OpenCode's own sign-out. Said once; the login is off this host's store.
 pub fn forget_login(
     identity: Option<&SpawnIdentity>,
     secrets: &PluginSecrets,
     backend: &str,
-) -> Result<(), String> {
+) -> Result<Option<&'static str>, String> {
     let (key, _) = crate::control::commands::backend_credential(backend)
         .ok_or_else(|| "unknown backend".to_string())?;
     let store = |_| "the stored login could not be removed".to_string();
+    secrets.feature_delete(key).map_err(store)?;
+    if backend != BACKEND_OPENCODE {
+        return Ok(None);
+    }
     let imported = secrets
         .feature_get(CREDENTIAL_OPENCODE_IMPORTED_KEY)
         .map_err(store)?
         .is_some();
-    secrets.feature_delete(key).map_err(store)?;
-    if backend != BACKEND_OPENCODE {
-        return Ok(());
-    }
+    let forget_import = || {
+        secrets
+            .feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY)
+            .map_err(store)
+    };
     let Some(identity) = identity else {
-        // the data folder is the user's own on a server without agent folders: never removed
-        return if imported {
-            Err("OpenCode keeps its own copy: run `opencode auth logout` on the server".into())
-        } else {
-            Ok(())
-        };
+        forget_import()?;
+        return Ok(imported.then_some(OPENCODE_KEEPS_A_COPY));
     };
     let mut cmd = std::process::Command::new("rm");
     cmd.args(["-rf", "--"])
@@ -664,10 +669,12 @@ pub fn forget_login(
         log::warn!(target: "serve", "the OpenCode login could not be removed");
         return Err("OpenCode's copy of the login could not be removed".into());
     }
-    secrets
-        .feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY)
-        .map_err(store)
+    forget_import()?;
+    Ok(None)
 }
+
+const OPENCODE_KEEPS_A_COPY: &str =
+    "OpenCode keeps its own copy: run `opencode auth logout` on the server";
 
 fn clear_opencode_imported(secrets: &PluginSecrets) {
     let _ = secrets.feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY);
@@ -843,6 +850,26 @@ mod tests {
             "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}"
         );
     }
+
+    #[test]
+    fn a_login_is_taken_back_on_a_server_without_agent_folders_too() {
+        let store = PluginSecrets::new(Box::new(crate::plugin_secrets::MemoryBackend::default()));
+        store
+            .feature_set(CREDENTIAL_OPENCODE_KEY, "{\"provider\":{}}")
+            .unwrap();
+        store
+            .feature_set(CREDENTIAL_OPENCODE_IMPORTED_KEY, "digest")
+            .unwrap();
+        assert_eq!(
+            forget_login(None, &store, BACKEND_OPENCODE).unwrap(),
+            Some(OPENCODE_KEEPS_A_COPY)
+        );
+        for key in [CREDENTIAL_OPENCODE_KEY, CREDENTIAL_OPENCODE_IMPORTED_KEY] {
+            assert_eq!(store.feature_get(key).unwrap(), None, "{key}");
+        }
+        assert_eq!(forget_login(None, &store, BACKEND_OPENCODE).unwrap(), None);
+    }
+
     #[test]
     fn fresh_install_lands_in_the_host_bin_dir_from_the_vendor_home_target() {
         for (backend, vendor, home_dir, version) in [

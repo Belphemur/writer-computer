@@ -2692,18 +2692,14 @@ fn an_invalid_pair_device_id_is_unauthorized_and_leaves_the_code_active() {
     rt().block_on(async {
         let setup = setup().await;
         let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
-        let error = ControlClient::connect(
-            setup.addr,
-            &setup.identity.pin,
-            &setup.identity.host_id,
-            Hello::with_pair_code("bad id!", "Desk", &issued.code),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unauthorized);
-        assert_eq!(error.message, "unauthorized");
-        assert!(pairing::pairing_path(&setup.data_dir).exists());
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        for id in ["bad id!", host_device.as_str()] {
+            let hello = Hello::with_pair_code(id, "Desk", &issued.code);
+            let error = connect_hello(&setup, hello).await.unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::Unauthorized);
+            assert_eq!(error.message, "unauthorized");
+            assert!(pairing::pairing_path(&setup.data_dir).exists());
+        }
         let Connected::PairIssued { .. } = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
@@ -5387,6 +5383,126 @@ fn a_repeated_take_answers_the_same_bytes_and_leaves_the_note_alone() {
 
 // ----- CTL-N2: a desktop whose host name changed keeps its pairing -----
 
+/// The note `owner` hands to the host, made on the desktop's own copy: the host's copy still
+/// names `owner`.
+fn handed_to_the_host(
+    setup: &Setup,
+    chat_id: &str,
+    owner: &str,
+) -> crate::agent::handoff::HandoffOutcome {
+    let copy = tempfile::tempdir().unwrap();
+    let root = copy.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    let vault = setup._vault.canonicalize().unwrap();
+    let path = crate::agent::chat_store::find(&vault, chat_id)
+        .unwrap()
+        .unwrap();
+    let there = root.join(path.strip_prefix(&vault).unwrap());
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    std::fs::copy(&path, there).unwrap();
+    crate::agent::handoff::desktop_handoff(
+        Err(crate::agent::branch::Fallback::Unavailable),
+        &root,
+        chat_id,
+        owner,
+        None,
+        &crate::device::existing_id(&setup.data_dir).unwrap(),
+        5_000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap()
+}
+
+/// Every way in that takes a device id, tried by a second paired desktop with each id the first
+/// one has or had. Over real connections: a call has no other id than its session's.
+#[test]
+fn a_paired_desktop_never_stands_for_another_ones_current_or_earlier_id() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token_a = paired_token(&setup, "desk-a");
+        let token_b = paired_token(&setup, "desk-b");
+        // A's computer is renamed twice
+        for (new, old) in [("desk-a2", "desk-a"), ("desk-a3", "desk-a2")] {
+            let hello = Hello::with_token(new, "Desk", &token_a).replacing(vec![old.into()]);
+            welcomed(&setup, hello).await;
+        }
+        let ids_of_a = ["desk-a3", "desk-a2", "desk-a"];
+        let before = devices::list(&setup.data_dir).unwrap();
+        for id in ids_of_a {
+            // the id alone, a re-key from B's own id, and a claim on A's
+            for claimed in [vec![], vec!["desk-b"], vec!["desk-b", "desk-a3", "desk-a"]] {
+                let claimed: Vec<String> = claimed.into_iter().map(str::to_string).collect();
+                let hello = Hello::with_token(id, "Desk", &token_b).replacing(claimed.clone());
+                match connect_hello(&setup, hello).await {
+                    Err(e) => assert_eq!(e.code, ControlErrorCode::Unauthorized, "{e:?}"),
+                    Ok(_) => panic!("desk-b came in as {id}, claiming {claimed:?}"),
+                }
+            }
+            assert_eq!(devices::list(&setup.data_dir).unwrap(), before, "{id}");
+            // whom the host asks about a chat of that id
+            assert_eq!(devices::current_id(&setup.data_dir, id).unwrap(), "desk-a3");
+        }
+
+        let mut a = welcomed(&setup, Hello::with_token("desk-a3", "Desk", &token_a)).await;
+        let mut b = welcomed(&setup, Hello::with_token("desk-b", "Desk", &token_b)).await;
+        for id in ids_of_a {
+            let chat_id = host_owned_note(&setup, id);
+            let take = || {
+                wire(&super::protocol::OwnershipTakeArgs {
+                    chat_id: chat_id.clone(),
+                    request_id: None,
+                })
+            };
+            let handed = handed_to_the_host(&setup, &chat_id, id);
+            let give = || {
+                wire(&super::protocol::OwnershipGiveArgs {
+                    chat_id: chat_id.clone(),
+                    markdown: handed.markdown.clone(),
+                    epoch: handed.epoch,
+                })
+            };
+            let on_disk = || {
+                crate::agent::chat_store::load(&setup._vault, &chat_id)
+                    .unwrap()
+                    .1
+            };
+            let untouched = on_disk();
+            let refused = b.call("ownership.take", take()).await.unwrap_err();
+            assert_eq!(refused.code, ControlErrorCode::BadRequest, "{id}");
+            let given = b.call("ownership.give", give()).await.unwrap();
+            assert_eq!(to_json(given)["accepted"], false, "{id}");
+            // a chat of A's is not the host's to follow, for anyone
+            assert!(b
+                .call("follow.subscribe", follow_args(&chat_id, None))
+                .await
+                .is_err());
+            assert_eq!(on_disk(), untouched, "{id}");
+
+            // A moves the same chat to the host and back, whichever of its ids the note names
+            let given = a.call("ownership.give", give()).await.unwrap();
+            assert_eq!(to_json(given)["accepted"], true, "{id}");
+            a.call("ownership.take", take()).await.unwrap();
+            assert!(b.call("ownership.take", take()).await.is_err());
+            a.call("ownership.take", take())
+                .await
+                .expect("a repeated take of A's own");
+            let path = crate::agent::chat_store::find(&setup._vault, &chat_id)
+                .unwrap()
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // A going back to an id it had: refused without a claim on its record, else re-keyed
+        let bare = Hello::with_token("desk-a", "Desk", &token_a);
+        assert!(connect_hello(&setup, bare.clone()).await.is_err());
+        welcomed(&setup, bare.replacing(vec!["desk-a3".into()])).await;
+        for id in ids_of_a {
+            assert_eq!(devices::current_id(&setup.data_dir, id).unwrap(), "desk-a");
+        }
+        setup.shutdown().await;
+    });
+}
+
 #[test]
 fn a_rotated_desktop_id_is_re_keyed_by_its_token_and_keeps_its_chats() {
     rt().block_on(async {
@@ -5440,29 +5556,7 @@ fn a_rotated_desktop_id_is_re_keyed_by_its_token_and_keeps_its_chats() {
         welcomed(&setup, Hello::with_token("desk-other", "Desk", &other)).await;
 
         // the chat moves to the server although the host's copy names the old id
-        let markdown = {
-            let copy = tempfile::tempdir().unwrap();
-            let root = copy.path().canonicalize().unwrap();
-            std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
-            let vault = setup._vault.canonicalize().unwrap();
-            let path = crate::agent::chat_store::find(&vault, &chat_id)
-                .unwrap()
-                .unwrap();
-            let there = root.join(path.strip_prefix(&vault).unwrap());
-            std::fs::create_dir_all(there.parent().unwrap()).unwrap();
-            std::fs::copy(&path, there).unwrap();
-            crate::agent::handoff::desktop_handoff(
-                Err(crate::agent::branch::Fallback::Unavailable),
-                &root,
-                &chat_id,
-                "desk-old",
-                None,
-                &host_device,
-                5_000,
-                &crate::agent::chat_store::Quiet,
-            )
-            .unwrap()
-        };
+        let markdown = handed_to_the_host(&setup, &chat_id, "desk-old");
         let give = |device: &'static str| {
             call_cmd(
                 &setup,
@@ -5571,6 +5665,93 @@ fn pairing_at_the_session_limit_keeps_the_code_and_the_device_list() {
             matches!(retry, Ok(Connected::PairIssued { .. })),
             "{retry:?}"
         );
+        setup.shutdown().await;
+    });
+}
+
+/// More silent connections than a pre-auth pool of `max_connections: 1` holds.
+async fn flood(setup: &Setup) -> Vec<tokio::net::TcpStream> {
+    let mut idle = Vec::new();
+    for _ in 0..8 {
+        idle.push(tokio::net::TcpStream::connect(setup.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    idle
+}
+
+/// `desk-1` pairs again with `code`, in a task of its own.
+fn pair_again(
+    setup: &Setup,
+    code: &str,
+) -> tokio::task::JoinHandle<Result<Connected, protocol::ControlError>> {
+    let (addr, pin) = (setup.addr, setup.identity.pin.clone());
+    let host_id = setup.identity.host_id.clone();
+    let hello = Hello::with_pair_code("desk-1", "Desk", code);
+    tokio::spawn(async move {
+        ControlClient::connect(addr, &pin, &host_id, hello, Duration::from_secs(10)).await
+    })
+}
+
+fn one_session() -> ServerLimits {
+    ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    }
+}
+
+#[test]
+// the pairing guard is intentionally held across awaits to keep the code unverified
+#[allow(clippy::await_holding_lock)]
+fn a_pairing_cut_before_its_code_is_verified_keeps_the_code_and_the_old_token() {
+    rt().block_on(async {
+        let setup = setup_with(one_session(), "9.9.9").await;
+        let token = paired_token(&setup, "desk-1");
+        let before = devices::list(&setup.data_dir).unwrap();
+        let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+        let guard = pairing::lock_pairing_for_test();
+        let attempt = pair_again(&setup, &code);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _idle = flood(&setup).await;
+        drop(guard);
+        assert!(attempt.await.unwrap().is_err(), "the pool cut it");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(devices::list(&setup.data_dir).unwrap(), before);
+        assert!(devices::authenticate(&setup.data_dir, &token)
+            .unwrap()
+            .is_some());
+        pairing::verify_and_consume(&setup.data_dir, &code, setup.now())
+            .expect("the code is still good");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+// the device store's guard is intentionally held across awaits to keep the device unstored
+#[allow(clippy::await_holding_lock)]
+fn a_pairing_whose_code_is_verified_is_never_cut_by_other_connections() {
+    rt().block_on(async {
+        let setup = setup_with(one_session(), "9.9.9").await;
+        let old = paired_token(&setup, "desk-1");
+        let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+        let guard = devices::lock_devices_for_test();
+        let attempt = pair_again(&setup, &code);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !pairing::pairing_path(&setup.data_dir).exists(),
+            "the code is claimed"
+        );
+        let _idle = flood(&setup).await;
+        drop(guard);
+        let issued = match attempt.await.unwrap() {
+            Ok(Connected::PairIssued { issued, .. }) => issued,
+            other => panic!("the desktop never got its token: {other:?}"),
+        };
+        let opens = |token: &str| {
+            devices::authenticate(&setup.data_dir, token)
+                .unwrap()
+                .is_some()
+        };
+        assert!(opens(&issued.token) && !opens(&old));
         setup.shutdown().await;
     });
 }

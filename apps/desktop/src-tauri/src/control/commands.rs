@@ -995,11 +995,20 @@ impl Rpc for CredentialsStatusCmd {
 static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
     Adapted::new(CredentialsStatusCmd, DEFAULT_DESCRIPTOR);
 
+/// The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
+/// to do on the server itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsDeleteReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 pub struct CredentialsDeleteCmd;
 
 impl Rpc for CredentialsDeleteCmd {
     type Args = CredentialsBackendArgs;
-    type Reply = EmptyReply;
+    type Reply = CredentialsDeleteReply;
 
     fn name(&self) -> &'static str {
         "credentials.delete"
@@ -1017,13 +1026,15 @@ impl Rpc for CredentialsDeleteCmd {
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                crate::serve::agents::forget_login(
+                let note = crate::serve::agents::forget_login(
                     host.spawn_identity().as_ref(),
                     secrets,
                     &args.backend,
                 )
                 .map_err(|why| IpcError::new(ErrorCode::Internal, why))?;
-                Ok(EmptyReply {})
+                Ok(CredentialsDeleteReply {
+                    note: note.map(str::to_string),
+                })
             })
             .await
         })
