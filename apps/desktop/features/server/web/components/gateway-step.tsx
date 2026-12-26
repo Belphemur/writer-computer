@@ -69,6 +69,8 @@ export function GatewayStep({
   const project = typed.project ?? config?.defaultProject ?? "";
   const agent = typed.agent ?? config?.defaultAgent ?? "";
   const [loggedInHere, setLoggedInHere] = useState(false);
+  /** The last login replaced the bot's device, which the user had verified. */
+  const [verifyAgain, setVerifyAgain] = useState(false);
   /** The code to send, and who was paired when it was made (someone new means it was used). */
   const [pairing, setPairing] = useState<{ code: string; before: string[] } | null>(null);
 
@@ -178,8 +180,9 @@ export function GatewayStep({
     setToken("");
     enqueue("login", async () => {
       await ensureEnabled();
-      await ipc.gatewayLogin(host.id, homeserver.trim(), user.trim(), ...secrets);
+      const reply = await ipc.gatewayLogin(host.id, homeserver.trim(), user.trim(), ...secrets);
       setLoggedInHere(true);
+      setVerifyAgain(reply.verifyAgain ?? false);
       // the host stored the homeserver and the bot of this login
       adoptConfig(await ipc.gatewayConfigGet(host.id));
     });
@@ -199,8 +202,10 @@ export function GatewayStep({
     const flowId = status?.sas?.flowId;
     if (!flowId) return;
     once(accept ? "verify-accept" : "verify-reject", async () => {
-      if (accept) await ipc.gatewayVerificationAccept(host.id, flowId);
-      else await ipc.gatewayVerificationReject(host.id, flowId);
+      if (accept) {
+        await ipc.gatewayVerificationAccept(host.id, flowId);
+        setVerifyAgain(false);
+      } else await ipc.gatewayVerificationReject(host.id, flowId);
     });
   };
 
@@ -317,6 +322,11 @@ export function GatewayStep({
           {jobs.includes("pair") ? "Pairing…" : "Pair my account"}
         </button>
       </div>
+      {verifyAgain && !paired && (
+        <p className={MUTED} data-test="server-gateway-verify-again">
+          Verify the bot again in your Matrix app.
+        </p>
+      )}
       {pairing && !paired && (
         <p className={MUTED} data-test="server-gateway-pairing">
           Send{" "}

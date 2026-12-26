@@ -1,5 +1,6 @@
-//! The gateway command grammar (SPECs/server-mode-spec.md §6.5): whole messages starting with
-//! `/` are commands; arguments are whitespace-separated with quoted names (`/new "Q4 Review"`).
+//! The gateway command grammar (SPECs/server-mode-spec.md §6.5): a message starting with `!` or
+//! `/` is a command; arguments are whitespace-separated with quoted names (`!new "Q4 Review"`).
+//! The texts show the `!` form: some Matrix clients keep `/` for themselves and never send it.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -20,6 +21,10 @@ pub enum Command {
     Model {
         id: Option<String>,
     },
+    /// Show or set the host's `agent.permission-mode`.
+    Mode {
+        name: Option<String>,
+    },
     Stop,
     Take,
     Archive,
@@ -34,9 +39,9 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parsed {
-    /// Not a slash command: user text.
+    /// Not a command: user text.
     NotCommand,
-    /// A slash command, or a one-line usage error.
+    /// A command, or a one-line usage error.
     Command(Result<Command, String>),
 }
 
@@ -44,8 +49,14 @@ fn usage(text: &str) -> Result<Command, String> {
     Err(format!("usage: {text}"))
 }
 
+/// The curly double quotes phone keyboards type for `"`.
+fn is_curly_double(c: char) -> bool {
+    matches!(c, '“' | '”' | '„' | '‟')
+}
+
 /// Split arguments on whitespace, honouring `"..."` and `'...'` with backslash escapes inside
-/// double quotes. A quoted empty string counts as an argument.
+/// double quotes, and their curly forms (`“...”`, `‘...’`). A curly single quote only opens an
+/// argument at its start, so `Anna’s` is one word. A quoted empty string counts as an argument.
 fn args(input: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -59,12 +70,14 @@ fn args(input: &str) -> Result<Vec<String>, String> {
                     in_arg = false;
                 }
             }
-            '"' => {
+            c if c == '"' || is_curly_double(c) => {
                 in_arg = true;
+                let curly = c != '"';
                 loop {
                     match chars.next() {
                         None => return Err("unclosed quote".into()),
                         Some('"') => break,
+                        Some(end) if curly && is_curly_double(end) => break,
                         Some('\\') => match chars.next() {
                             Some('"') => cur.push('"'),
                             Some('\\') => cur.push('\\'),
@@ -88,6 +101,21 @@ fn args(input: &str) -> Result<Vec<String>, String> {
                     }
                 }
             }
+            '‘' | '’' if !in_arg => {
+                in_arg = true;
+                loop {
+                    match chars.next() {
+                        None => return Err("unclosed quote".into()),
+                        // an apostrophe inside the name does not end it
+                        Some('‘' | '’' | '\'')
+                            if chars.peek().is_none_or(|next| next.is_whitespace()) =>
+                        {
+                            break
+                        }
+                        Some(other) => cur.push(other),
+                    }
+                }
+            }
             c => {
                 in_arg = true;
                 cur.push(c);
@@ -100,9 +128,16 @@ fn args(input: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Parse one user message. A non-command text is returned as [`Parsed::NotCommand`].
+/// Parse one user message. A non-command text is returned as [`Parsed::NotCommand`]. `/x`, `//x`
+/// (what classic Element Android sends for an escaped `/x`) and `!x` are the same command; `!`
+/// counts only before a known name, so `!important note` stays user text.
 pub fn parse(body: &str) -> Parsed {
-    let Some(rest) = body.strip_prefix('/') else {
+    let body = body.trim_start();
+    let (rest, bang) = if let Some(rest) = body.strip_prefix('!') {
+        (rest, true)
+    } else if let Some(rest) = body.strip_prefix("//").or_else(|| body.strip_prefix('/')) {
+        (rest, false)
+    } else {
         return Parsed::NotCommand;
     };
     // the command name ends at whitespace; `/` alone is unknown
@@ -111,11 +146,22 @@ pub fn parse(body: &str) -> Parsed {
         None => (rest, ""),
     };
     let name = name.to_ascii_lowercase();
-    let a = match args(tail) {
-        Ok(a) => a,
-        Err(e) => return Parsed::Command(Err(e)),
-    };
-    let parsed = match name.as_str() {
+    // an unknown name is settled before its text is read as arguments
+    if command(&name, &[]).is_none() {
+        return if bang {
+            Parsed::NotCommand
+        } else {
+            Parsed::Command(Ok(Command::Unknown { name }))
+        };
+    }
+    let parsed =
+        args(tail).and_then(|a| command(&name, &a).unwrap_or(Ok(Command::Unknown { name })));
+    Parsed::Command(parsed)
+}
+
+/// The command `name` with its arguments, or its usage line; `None` for an unknown name.
+fn command(name: &str, a: &[String]) -> Option<Result<Command, String>> {
+    Some(match name {
         "new" => match a.len() {
             0 => Ok(Command::New {
                 project: None,
@@ -129,77 +175,83 @@ pub fn parse(body: &str) -> Parsed {
                 project: Some(a[0].clone()),
                 agent: Some(a[1].clone()),
             }),
-            _ => usage("/new [project] [agent]"),
+            _ => usage("!new [project] [agent]"),
         },
         "chats" => {
             if a.is_empty() {
                 Ok(Command::Chats)
             } else {
-                usage("/chats")
+                usage("!chats")
             }
         }
-        "open" => match a.as_slice() {
+        "open" => match a {
             [id] => Ok(Command::Open { id: id.clone() }),
-            _ => usage("/open <id>"),
+            _ => usage("!open <id>"),
         },
         "project" => match a.len() {
             0 => Ok(Command::Project { name: None }),
             1 => Ok(Command::Project {
                 name: Some(a[0].clone()),
             }),
-            _ => usage("/project [name]"),
+            _ => usage("!project [name]"),
         },
         "agent" => match a.len() {
             0 => Ok(Command::Agent { id: None }),
             1 => Ok(Command::Agent {
                 id: Some(a[0].clone()),
             }),
-            _ => usage("/agent [id]"),
+            _ => usage("!agent [id]"),
         },
         "model" => match a.len() {
             0 => Ok(Command::Model { id: None }),
             1 => Ok(Command::Model {
                 id: Some(a[0].clone()),
             }),
-            _ => usage("/model [id]"),
+            _ => usage("!model [id]"),
+        },
+        "mode" => match a.len() {
+            0 => Ok(Command::Mode { name: None }),
+            1 => Ok(Command::Mode {
+                name: Some(a[0].clone()),
+            }),
+            _ => usage("!mode [name]"),
         },
         "stop" => {
             if a.is_empty() {
                 Ok(Command::Stop)
             } else {
-                usage("/stop")
+                usage("!stop")
             }
         }
         "take" => {
             if a.is_empty() {
                 Ok(Command::Take)
             } else {
-                usage("/take")
+                usage("!take")
             }
         }
         "archive" => {
             if a.is_empty() {
                 Ok(Command::Archive)
             } else {
-                usage("/archive")
+                usage("!archive")
             }
         }
         "help" => {
             if a.is_empty() {
                 Ok(Command::Help)
             } else {
-                usage("/help")
+                usage("!help")
             }
         }
-        "pair" => match a.as_slice() {
+        "pair" => match a {
             [code] => Ok(Command::Pair {
                 code: code.to_ascii_uppercase(),
             }),
-            _ => usage("/pair <code>"),
+            _ => usage("!pair <code>"),
         },
-        _ => Ok(Command::Unknown { name }),
-    };
-    Parsed::Command(parsed)
+        _ => return None,
+    })
 }
 
 /// The `/help` text of a room kind: only the commands that room accepts.
@@ -207,23 +259,24 @@ pub fn help_text(control_room: bool) -> String {
     if control_room {
         [
             "Commands:",
-            "/new [project] [agent] — start a new chat room",
-            "/chats — list chats",
-            "/open <id> — open a chat room",
-            "/project [name] — list or set the default project",
-            "/agent [id] — list or set the default agent",
-            "/model [id] — list or set the default model",
-            "/help — this list",
+            "!new [project] [agent] — start a new chat room",
+            "!chats — list chats",
+            "!open <id> — open a chat room",
+            "!project [name] — list or set the default project",
+            "!agent [id] — list or set the default agent",
+            "!model [id] — list or set the default model",
+            "!mode [name] — show or set when the agent asks first",
+            "!help — this list",
         ]
         .join("\n")
     } else {
         [
             "Commands:",
-            "/model [id] — show or set this chat's model",
-            "/stop — stop the running turn",
-            "/take — take this chat over from its owner device",
-            "/archive — archive this chat and close the room",
-            "/help — this list",
+            "!model [id] — show or set this chat's model",
+            "!stop — stop the running turn",
+            "!take — take this chat over from its owner device",
+            "!archive — archive this chat and close the room",
+            "!help — this list",
         ]
         .join("\n")
     }
@@ -344,6 +397,50 @@ mod tests {
     #[test]
     fn plain_text_is_not_a_command() {
         assert_eq!(parse("hello /new"), Parsed::NotCommand);
+        assert_eq!(parse("!"), Parsed::NotCommand);
+        assert_eq!(parse("!important note"), Parsed::NotCommand);
+        assert_eq!(parse("!note \"half open"), Parsed::NotCommand);
+    }
+
+    #[test]
+    fn the_bang_the_double_slash_and_a_leading_space_are_the_same_command() {
+        for (alias, command) in [
+            ("!new \"Q4 Review\"", "/new \"Q4 Review\""),
+            ("//new Demo", "/new Demo"),
+            (" /new", "/new"),
+            ("\n!stop", "/stop"),
+            ("!PAIR abcd2345", "/pair abcd2345"),
+            ("!open", "/open"),
+        ] {
+            assert_eq!(parse(alias), parse(command), "{alias}");
+            assert!(matches!(parse(alias), Parsed::Command(_)), "{alias}");
+        }
+        // an unknown name is not read for arguments
+        assert_eq!(
+            parse("/notes/a.md doesn't fit"),
+            Parsed::Command(Ok(Command::Unknown {
+                name: "notes/a.md".into()
+            }))
+        );
+    }
+
+    #[test]
+    fn phone_quotes_group_a_name_and_an_apostrophe_stays_in_its_word() {
+        let new = |project: &str| {
+            Parsed::Command(Ok(Command::New {
+                project: Some(project.into()),
+                agent: None,
+            }))
+        };
+        assert_eq!(parse("/new “Q4 Review”"), new("Q4 Review"));
+        assert_eq!(parse("/new „Q4 Review“"), new("Q4 Review"));
+        assert_eq!(parse("/new ‘Q4 Review’"), new("Q4 Review"));
+        assert_eq!(parse("/new ‘Anna’s notes’"), new("Anna’s notes"));
+        assert_eq!(parse("/new Anna’s"), new("Anna’s"));
+        assert_eq!(
+            parse("/new “Q4"),
+            Parsed::Command(Err("unclosed quote".into()))
+        );
     }
 
     #[test]
@@ -395,6 +492,16 @@ mod tests {
                 id: Some("default".into())
             }))
         );
+        assert_eq!(
+            parse("/mode"),
+            Parsed::Command(Ok(Command::Mode { name: None }))
+        );
+        assert_eq!(
+            parse("/mode acceptEdits"),
+            Parsed::Command(Ok(Command::Mode {
+                name: Some("acceptEdits".into())
+            }))
+        );
         assert_eq!(parse("/stop"), Parsed::Command(Ok(Command::Stop)));
         assert_eq!(parse("/take"), Parsed::Command(Ok(Command::Take)));
         assert_eq!(parse("/archive"), Parsed::Command(Ok(Command::Archive)));
@@ -418,11 +525,11 @@ mod tests {
         assert_eq!(parse("/STOP"), Parsed::Command(Ok(Command::Stop)));
         assert_eq!(
             parse("/open"),
-            Parsed::Command(Err("usage: /open <id>".into()))
+            Parsed::Command(Err("usage: !open <id>".into()))
         );
         assert_eq!(
             parse("/new a b c"),
-            Parsed::Command(Err("usage: /new [project] [agent]".into()))
+            Parsed::Command(Err("usage: !new [project] [agent]".into()))
         );
         assert_eq!(
             parse("/new \"unclosed"),
@@ -430,7 +537,7 @@ mod tests {
         );
         assert_eq!(
             parse("/stop now"),
-            Parsed::Command(Err("usage: /stop".into()))
+            Parsed::Command(Err("usage: !stop".into()))
         );
     }
 
@@ -438,12 +545,12 @@ mod tests {
     fn help_lists_only_the_commands_of_that_room() {
         let control = help_text(true);
         let chat = help_text(false);
-        assert!(control.contains("/new"));
-        assert!(control.contains("/chats"));
-        assert!(!control.contains("/archive"));
-        assert!(chat.contains("/archive"));
-        assert!(chat.contains("/model"));
-        assert!(!chat.contains("/new"));
+        assert!(control.contains("!new"));
+        assert!(control.contains("!chats"));
+        assert!(!control.contains("!archive"));
+        assert!(chat.contains("!archive"));
+        assert!(chat.contains("!model"));
+        assert!(!chat.contains("!new"));
     }
 
     #[test]

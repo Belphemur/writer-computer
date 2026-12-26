@@ -34,6 +34,7 @@ import { useSettingsStore } from "@/stores/settings-store";
 import type { AgentBackendDescriptor } from "@features/agent/web/lib/backends";
 import { CLAUDE_ROWS } from "./helpers/claude-models";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
+import MODEL_VECTORS from "../../../shared/agent-model-vectors.json";
 
 describe("backend registry", () => {
   it("has Claude as the only available backend without a contribution; Codex is coming soon", () => {
@@ -169,6 +170,14 @@ describe("Claude's models come from the CLI, not from a catalog", () => {
     expect(modelOfId(LIST, "claude-fable-5-2")?.id).toBe("fable"); // not the default row
     expect(modelOfId(LIST, "opus")?.id).toBe("opus");
     expect(modelOfId(LIST, "nope")).toBeUndefined();
+  });
+
+  it("finds the model a name asks for as the Rust side does", () => {
+    const models = MODEL_VECTORS.models.map(
+      (m) => ({ id: m.id, resolvesTo: m.resolvesTo }) as BackendModel,
+    );
+    for (const { name, model } of MODEL_VECTORS.cases)
+      expect(modelOfId(models, name)?.id ?? null, name).toBe(model);
   });
 
   it("knows the levels of a listed model and says nothing of an unlisted one", () => {

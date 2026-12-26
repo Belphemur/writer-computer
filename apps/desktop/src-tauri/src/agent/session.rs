@@ -513,6 +513,11 @@ pub struct StartedIds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected(pub String);
 
+/// The rejections a caller tells apart (the Matrix gateway words them for a chat room), beside
+/// `chat_store::handoff_in_progress_message`.
+pub const AGENT_UNAVAILABLE: &str = "agent is not available";
+pub const OTHER_PROJECT: &str = "this chat belongs to another project";
+
 /// Chats of a project that run a turn or wait on a permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectBusy {
@@ -592,6 +597,43 @@ impl AgentSessions {
     /// The one-at-a-time gate of the model-list probe (`agent_list_models`).
     pub fn model_probes(&self) -> &Probes {
         &self.shared.model_probes
+    }
+
+    /// Asks the backend's program for its models and keeps the answer (`model_cache`): the one
+    /// path of the desktop command and the headless host. Blocking: it runs the program. A failure
+    /// is a few words for the user; its class is logged.
+    pub fn list_models(
+        &self,
+        backend: &Backend,
+        override_path: Option<&str>,
+        data_dir: Option<&Path>,
+    ) -> Result<Vec<backend::AgentModel>, String> {
+        let kept = || data_dir.and_then(|dir| super::model_cache::read(dir, backend.id));
+        // two callers that meet share one probe of the same program (`Probes`)
+        let listed = self
+            .model_probes()
+            .run(override_path.unwrap_or(""), kept, || {
+                let spawner = self.spawner();
+                let program = backend
+                    .ops()
+                    .find(&spawner, override_path)
+                    .ok_or_else(|| "the program was not found".to_string())?;
+                let injected = self.ports().credentials().injected_env_for(backend.id);
+                super::model_cache::ask_and_keep(
+                    backend.ops(),
+                    &spawner,
+                    &program,
+                    data_dir,
+                    backend.id,
+                    &injected,
+                )
+                .map_err(|failure| failure.describe().to_string())
+            });
+        match &listed {
+            Ok(models) => log::debug!(target: "agent", "agent: {} models listed", models.len()),
+            Err(why) => log::warn!(target: "agent", "agent: model list failed: {why}"),
+        }
+        listed
     }
 
     /// The registry the agent emits its points through (`api.rs`).
@@ -838,13 +880,11 @@ impl AgentSessions {
             );
         }
         let project = self.shared.ports.project();
-        if settings.permission_mode == AgentPermissionMode::Manual {
-            if let Some(mode) =
-                project.project_permission_mode(&p.root, req.project_path.as_deref())
-            {
-                settings.permission_mode = mode;
-            }
-        }
+        settings.permission_mode = self.permission_mode_for(
+            &p.root,
+            req.project_path.as_deref(),
+            settings.permission_mode,
+        );
         // The chat's backend: its adapter names the tools, takes the MCP server and renders the
         // roles.
         let add_dirs = if cwd != p.root {
@@ -1163,7 +1203,7 @@ impl AgentSessions {
                 .ask(&BACKENDS, &id.to_string())
                 .ok_or_else(|| {
                     Rejected(format!(
-                        "the {id} agent is not available: turn it on in Settings > Features"
+                        "the {id} {AGENT_UNAVAILABLE}: turn it on in Settings > Features"
                     ))
                 }),
         }
@@ -1262,7 +1302,7 @@ impl AgentSessions {
                 return Err(Rejected("this chat belongs to another window".into()));
             }
             if s.project_path != req.project_path {
-                return Err(Rejected("this chat belongs to another project".into()));
+                return Err(Rejected(OTHER_PROJECT.into()));
             }
         }
         let existing = existing.filter(|s| !s.is_terminal());
@@ -1645,6 +1685,24 @@ impl AgentSessions {
         self.get(label, chat_id)?
             .answer_question(request_id, answers)
             .map_err(Rejected)
+    }
+
+    /// The mode a chat of `project_path` runs with when the setting says `mode`: a project's own
+    /// mode applies while the setting is `Manual`.
+    pub fn permission_mode_for(
+        &self,
+        root: &std::path::Path,
+        project_path: Option<&str>,
+        mode: AgentPermissionMode,
+    ) -> AgentPermissionMode {
+        if mode != AgentPermissionMode::Manual {
+            return mode;
+        }
+        self.shared
+            .ports
+            .project()
+            .project_permission_mode(root, project_path)
+            .unwrap_or(mode)
     }
 
     pub fn set_permission_mode(

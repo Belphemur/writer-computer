@@ -16,11 +16,6 @@ interface Later {
   };
   /** The host runs another Writer version than this app's own image. */
   HostCheck: { updateAvailable?: boolean | null };
-  /** The host's `agent.permission-mode`; an older host does not send it. */
-  ConfigView: { permissionMode?: string | null };
-  ConfigSet: { permissionMode?: string | null };
-  /** The bot has a session, also while it is idle (`off`); an older host does not say. */
-  GatewayStatusData: { loggedIn?: boolean | null };
 }
 /** A command the bindings already have keeps their signature, so a call that does not fit it is a
  *  type error. */
@@ -49,9 +44,9 @@ export type ChatReadReply = wire.ChatReadReply;
 export type ChatActionReply = wire.ChatActionReply;
 export type OwnershipTakeReply = wire.OwnershipTakeReply;
 export type MoveToServerReply = wire.MoveToServerReply;
-export type ConfigView = wire.ConfigView & Later["ConfigView"];
-export type ConfigSet = wire.ConfigSet & Later["ConfigSet"];
-export type GatewayStatusData = wire.GatewayStatusData & Later["GatewayStatusData"];
+export type ConfigView = wire.ConfigView;
+export type ConfigSet = wire.ConfigSet;
+export type GatewayStatusData = wire.GatewayStatusData;
 export type GatewayLoginReply = wire.GatewayLoginReply;
 export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;

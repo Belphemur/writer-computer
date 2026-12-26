@@ -10549,23 +10549,31 @@ impl super::shell_gate::GateSource for GatewayTestGate {
 }
 
 fn hook_round_gateway(command: &str, approvals: bool) -> (Harness, Option<serde_json::Value>) {
-    hook_round_gateway_with(approvals, |input| {
-        input["tool_input"]["command"] = command.into();
-    })
+    hook_round_host(
+        super::events::AgentPermissionMode::Manual,
+        approvals,
+        |call| {
+            call["request"]["input"]["tool_input"]["command"] = command.into();
+        },
+    )
 }
 
-/// A gateway chat whose CLI asks the hook about the recorded `Bash` call as `edit` changes it: the
-/// harness and Writer's answer.
-fn hook_round_gateway_with(
+/// One turn of a host chat in `mode` in which the CLI asks Writer's hook about the call `set` makes
+/// of the captured one; the answer it got.
+fn hook_round_host(
+    mode: super::events::AgentPermissionMode,
     approvals: bool,
-    edit: impl FnOnce(&mut serde_json::Value),
+    set: impl FnOnce(&mut serde_json::Value),
 ) -> (Harness, Option<serde_json::Value>) {
     let mut h = Harness::new(&["ok-turn"], "hook");
     std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
+    std::fs::create_dir_all(h.root.join(".git")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git", h.root.join("linked")).unwrap();
     let fx: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap();
     let mut call = fx["hookCallback"].clone();
-    edit(&mut call["request"]["input"]);
+    set(&mut call);
     std::fs::write(h.fdir.join("hook-request.json"), format!("{call}\n")).unwrap();
     h.sessions
         .ports()
@@ -10573,6 +10581,7 @@ fn hook_round_gateway_with(
     let mut p = h.params(CHAT, "w", None);
     p.cli_dir = Some(h.cli_dir());
     p.origin = super::session::SessionOrigin::HostGateway;
+    p.request.settings.permission_mode = mode;
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
@@ -10608,11 +10617,63 @@ fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on(
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
 }
 
+/// The vault's configuration stays out of reach of a host chat in every permission mode: the CLI
+/// asks Writer's hook before each edit, also where the mode itself would let the edit through.
+#[test]
+fn a_host_chat_cannot_edit_the_vault_configuration_in_any_permission_mode() {
+    use super::claude_stream::EDIT_GATE_CALLBACK;
+    let modes = crate::config::schema_options("agent.permission-mode");
+    assert_eq!(modes.len(), 5);
+    let ask = |mode: &str, tool: &str, input: serde_json::Value| {
+        let mode = serde_json::from_value(serde_json::json!(mode)).unwrap();
+        let (h, reply) = hook_round_host(mode, true, |call| {
+            call["request"]["callback_id"] = EDIT_GATE_CALLBACK.into();
+            call["request"]["input"]["tool_name"] = tool.into();
+            call["request"]["input"]["tool_input"] = input;
+        });
+        (h, reply.expect("a reply"))
+    };
+    for (i, mode) in modes.iter().enumerate() {
+        // another tool and another spelling in each mode; the rule is one
+        let (tool, input) = [
+            (
+                "Edit",
+                serde_json::json!({"file_path": ".obsidian/app.json"}),
+            ),
+            (
+                "Write",
+                serde_json::json!({"file_path": "sub/../.GIT/hooks/x"}),
+            ),
+            ("Edit", serde_json::json!({"file_path": "linked/config"})),
+            (
+                "NotebookEdit",
+                serde_json::json!({"notebook_path": ".git/x.ipynb"}),
+            ),
+            ("Write", serde_json::json!({"content": "x"})),
+        ][i]
+            .clone();
+        let (h, reply) = ask(mode, tool, input.clone());
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "deny", "{mode} {input}: {reply}");
+        let init = h.log("init.log");
+        assert!(
+            init.contains("\"matcher\":\"Edit|MultiEdit|Write|NotebookEdit\""),
+            "{init}"
+        );
+    }
+    // a note is left to the mode
+    let note = serde_json::json!({"file_path": "notes/How .git works.md"});
+    let (_h, reply) = ask("auto", "Edit", note);
+    assert_eq!(reply["response"]["response"], serde_json::json!({}));
+}
+
 /// SRV-V15: `Monitor` on a WebSocket has no command, and the chat's policy still decides it.
 #[test]
 fn a_monitor_call_without_a_command_follows_the_gateway_policy() {
+    let mode = super::events::AgentPermissionMode::Manual;
     for (approvals, want) in [(false, "deny"), (true, "ask")] {
-        let (_h, reply) = hook_round_gateway_with(approvals, |input| {
+        let (_h, reply) = hook_round_host(mode, approvals, |call| {
+            let input = &mut call["request"]["input"];
             input["tool_name"] = "Monitor".into();
             input["tool_input"] = serde_json::json!({
                 "ws": {"url": "wss://example.test/x"}, "description": "watch"});

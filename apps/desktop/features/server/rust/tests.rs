@@ -3892,6 +3892,7 @@ fn desktop_ownership_request_from_host_hands_off_and_refuses_foreign_chats() {
     .unwrap();
     assert_eq!(refused["accepted"], false);
     assert!(refused["reason"].as_str().unwrap().contains("not owned"));
+    assert_eq!(refused["refusal"], "not-owner");
     assert_eq!(
         std::fs::read(chat_note_path_for_tests(&vault, other_id)).unwrap(),
         before

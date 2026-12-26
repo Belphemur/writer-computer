@@ -11,9 +11,7 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 pub const APPROVAL_CARD_MAX_CHARS: usize = 8_000;
 /// The Changes block lists at most this many `+a −b path` lines.
 pub const CHANGES_LIST_MAX: usize = 10;
-/// A diff excerpt is included only when the turn's total changed lines are at most this.
-pub const CHANGES_EXCERPT_LIMIT: u32 = 60;
-/// The fenced diff excerpt is bounded to this many lines.
+/// The fenced diff excerpt shows this many lines; the rest is counted.
 pub const CHANGES_EXCERPT_LINES_MAX: usize = 24;
 /// The Matrix event budget (65,536 bytes) with headroom: an encrypted event is the JSON
 /// envelope (with base64 ciphertext) plus metadata. Parts and cards are bounded by an estimate
@@ -54,6 +52,102 @@ pub fn escape_md(text: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Escape every `<` that would start raw HTML once `text` is rendered as Markdown, so a client
+/// that removes unknown tags never drops the words inside them (`Vec<String>`, `<id>`). Code
+/// spans and fences are left alone, and so is a `<` that is already escaped. The adapter renders
+/// this form and sends `text` itself as the plain body: the one place replies are made safe.
+pub fn escape_raw_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut prose = String::new();
+    let mut fence: Option<String> = None;
+    for line in text.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\n', '\r']);
+        if let Some(open) = &fence {
+            if fence_close(open, stripped) {
+                fence = None;
+            }
+            out.push_str(line);
+        } else if let Some(marker) = fence_marker(stripped) {
+            escape_prose(&std::mem::take(&mut prose), &mut out);
+            fence = Some(marker);
+            out.push_str(line);
+        } else {
+            // a code span never crosses into another block
+            let block = block_start(stripped);
+            if block.is_some() {
+                escape_prose(&std::mem::take(&mut prose), &mut out);
+            }
+            prose.push_str(line);
+            if stripped.trim().is_empty() || block == Some(Block::Heading) {
+                escape_prose(&std::mem::take(&mut prose), &mut out);
+            }
+        }
+    }
+    escape_prose(&prose, &mut out);
+    out
+}
+
+#[derive(PartialEq, Eq)]
+enum Block {
+    Heading,
+    /// A list item or a quote: the lines after it may still belong to it.
+    Item,
+}
+
+/// The block a line begins in the middle of prose. Taking one too many is harmless: at worst a tag
+/// in a code span shows a backslash, never the other way round.
+fn block_start(line: &str) -> Option<Block> {
+    let line = line.trim_start();
+    let after = |marker: &str| marker.is_empty() || marker.starts_with([' ', '\t']);
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    if (1..=6).contains(&hashes) && after(&line[hashes..]) {
+        return Some(Block::Heading);
+    }
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let bullet = line.strip_prefix(['-', '*', '+']).is_some_and(after);
+    let number = digits > 0 && line[digits..].strip_prefix(['.', ')']).is_some_and(after);
+    (bullet || number || line.starts_with('>')).then_some(Block::Item)
+}
+
+/// [`escape_raw_html`] of one paragraph.
+fn escape_prose(text: &str, out: &mut String) {
+    let mut rest = text;
+    while let Some(at) = rest.find(['\\', '`', '<']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let taken = match rest.as_bytes()[0] {
+            // an escape keeps the character it already covers
+            b'\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            b'`' => {
+                let run = rest.len() - rest.trim_start_matches('`').len();
+                code_span_len(rest, run).unwrap_or(run)
+            }
+            _ => {
+                out.push('\\');
+                1
+            }
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+    }
+    out.push_str(rest);
+}
+
+/// The length of the code span `text` opens with `run` backticks: it closes at the next run of
+/// exactly as many. `None` when nothing closes it and the backticks are plain text.
+fn code_span_len(text: &str, run: usize) -> Option<usize> {
+    let mut at = run;
+    while let Some(found) = text[at..].find('`') {
+        let start = at + found;
+        let len = text.len() - start - text[start..].trim_start_matches('`').len();
+        at = start + len;
+        if len == run {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// The longest run of backticks in `text`.
@@ -128,7 +222,6 @@ fn fits_event_budget(text: &str) -> bool {
 pub const TOO_LONG_SHELL: &str = "Too long to approve from chat — run it on the desktop";
 pub const TRUNCATED_CARD: &str = "truncated — deny or use the desktop";
 pub const TRUNCATED_QUESTION: &str = "\n… (truncated)";
-pub const REVIEW_DESKTOP: &str = "Review the diff on the desktop.";
 pub const APPROVAL_ALLOW: &str = "✅";
 pub const APPROVAL_DENY: &str = "❌";
 
@@ -147,45 +240,48 @@ pub struct ChangesBlock {
 }
 
 /// The compact Changes block appended to a turn's final message: `Changed N notes`, up to 10
-/// `+a −b path` lines, then either a bounded fenced excerpt (total changed lines ≤ 60) or one
-/// line pointing at the desktop.
+/// `+a −b path` lines, then the first lines of the diff in a fence. What does not fit is counted.
 pub fn changes_text(changes: &ChangesBlock, excerpt: Option<&[String]>) -> Option<String> {
     if changes.files.is_empty() {
         return None;
     }
-    let total: u32 = changes
-        .files
-        .iter()
-        .map(|f| f.added.saturating_add(f.removed))
-        .sum();
-    let mut out = String::new();
-    out.push_str(&format!("Changed {} notes\n", changes.files.len()));
+    let count = changes.files.len();
+    let mut out = format!("Changed {count} {}\n", plural(count, "note"));
     for f in changes.files.iter().take(CHANGES_LIST_MAX) {
         out.push_str(&format!("+{} −{} {}\n", f.added, f.removed, f.path));
     }
-    if total <= CHANGES_EXCERPT_LIMIT {
-        if let Some(lines) = excerpt.filter(|l| !l.is_empty()) {
-            let mut body = String::new();
-            for line in lines.iter().take(CHANGES_EXCERPT_LINES_MAX) {
-                body.push_str(line);
-                if !line.ends_with('\n') {
-                    body.push('\n');
-                }
+    if count > CHANGES_LIST_MAX {
+        out.push_str(&format!("and {} more\n", count - CHANGES_LIST_MAX));
+    }
+    if let Some(lines) = excerpt.filter(|l| !l.is_empty()) {
+        let mut body = String::new();
+        for line in lines.iter().take(CHANGES_EXCERPT_LINES_MAX) {
+            body.push_str(line);
+            if !line.ends_with('\n') {
+                body.push('\n');
             }
-            out.push_str(&safe_fence("diff", &body));
-        } else {
-            out.push_str(REVIEW_DESKTOP);
-            out.push('\n');
         }
-    } else {
-        out.push_str(REVIEW_DESKTOP);
-        out.push('\n');
+        out.push_str(&safe_fence("diff", &body));
+        let more = lines.len().saturating_sub(CHANGES_EXCERPT_LINES_MAX);
+        if more > 0 {
+            out.push_str(&format!("… {more} more {}\n", plural(more, "line")));
+        }
     }
     Some(out.trim_end().to_string())
 }
 
+fn plural(count: usize, word: &str) -> String {
+    if count == 1 {
+        word.to_string()
+    } else {
+        format!("{word}s")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalCard {
+    /// Messages sent before the card: the full request, when it does not fit the card.
+    pub lead: Vec<String>,
     pub body: String,
     /// Can a verified reaction allow it? Truncated cards can only be denied.
     pub approvable: bool,
@@ -218,8 +314,10 @@ fn truncate_bytes(s: &str, max_bytes: usize) -> String {
 
 /// The approval card for a permission request. Tool and description are escaped Markdown and
 /// the description is labelled as the agent's words; arguments sit in a fence longer than any
-/// backtick run inside them. Shell tools are never truncated (over the cap is auto-denied);
-/// other tools over the cap show a bounded head marked truncated and take no approve reaction.
+/// backtick run inside them. Shell tools are never truncated (over the cap is auto-denied). For
+/// other tools over the cap the full request goes ahead of a short card (`lead`), so nothing
+/// hidden is ever approved; one that is too long even for that shows a bounded head marked
+/// truncated and takes no approve reaction.
 /// Every card fits one Matrix event (`MATRIX_EVENT_BUDGET`).
 pub fn approval_card(
     tool: &str,
@@ -252,6 +350,7 @@ pub fn approval_card(
             return ApprovalOutcome::TooLongShell;
         }
         return ApprovalOutcome::Card(ApprovalCard {
+            lead: Vec::new(),
             body: normal_body,
             approvable: true,
             truncated: false,
@@ -259,10 +358,25 @@ pub fn approval_card(
     }
     if !over && normal_len <= MAX_MESSAGE_BYTES && fits_event_budget(&normal_body) {
         return ApprovalOutcome::Card(ApprovalCard {
+            lead: Vec::new(),
             body: normal_body,
             approvable: true,
             truncated: false,
         });
+    }
+    if tool.len() <= 200 {
+        let lead = split_all(
+            &format!("{header}{desc_block}{fenced_args}"),
+            MAX_MESSAGE_BYTES,
+        );
+        if lead.len() <= MAX_PARTS {
+            return ApprovalOutcome::Card(ApprovalCard {
+                lead,
+                body: format!("{header}The full request is above.\n{normal_footer}"),
+                approvable: true,
+                truncated: false,
+            });
+        }
     }
     let truncated_footer = format!("\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny.");
     let safe_header = format!("Permission: {}\n", escape_md(&truncate_bytes(tool, 200)));
@@ -290,6 +404,7 @@ pub fn approval_card(
     };
     debug_assert!(body.len() <= MAX_MESSAGE_BYTES);
     ApprovalOutcome::Card(ApprovalCard {
+        lead: Vec::new(),
         body,
         approvable: false,
         truncated: true,
@@ -366,13 +481,16 @@ pub fn question_card(questions: &[Question]) -> String {
 }
 
 /// The secret-request line: the secret names only, never a value (§6.7).
-pub fn secret_request_text(names: &[String], host_name: &str) -> String {
+pub fn secret_request_text(names: &[String]) -> String {
     let label = if names.is_empty() {
         "a secret".to_string()
     } else {
         names.join(", ")
     };
-    format!("Enter {label} on the desktop: Server → {host_name} → Secrets.")
+    format!(
+        "The agent needs {label}. Never send it here: open this chat on the desktop to enter it, \
+         or send !stop."
+    )
 }
 
 fn fence_marker(line: &str) -> Option<String> {
@@ -511,8 +629,39 @@ fn split_block_lines(block: &str, budget: usize, bodies: &mut Vec<String>, curre
 
 /// Split `text` for Matrix when it exceeds `max_bytes`. Returns one part when it fits (no part
 /// markers); otherwise parts at paragraph then line boundaries, never inside a code fence, with
-/// `(i/n)` markers only when split.
+/// `(i/n)` markers only when split. A hostile message cannot become unboundedly many parts
+/// (issue #121 G14): past [`MAX_PARTS`] the tail is dropped and the last part says so.
 pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
+    let parts = split_all(text, max_bytes);
+    if parts.len() <= MAX_PARTS {
+        return parts;
+    }
+    // end the last allowed part within the event budget (joining the tail would exceed
+    // Matrix's event limit)
+    const TRUNCATED_TEXT: &str = "\n… (truncated)";
+    let mut kept: Vec<String> = parts[..MAX_PARTS - 1].to_vec();
+    let source = &parts[MAX_PARTS - 1];
+    let max_body = max_bytes.saturating_sub(TRUNCATED_TEXT.len());
+    let mut cut = source.len().min(max_body);
+    while cut > 0 && !source.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    loop {
+        let candidate = format!("{}{}", &source[..cut], TRUNCATED_TEXT);
+        if (candidate.len() <= max_bytes && fits_event_budget(&candidate)) || cut == 0 {
+            kept.push(candidate);
+            break;
+        }
+        cut = cut * 3 / 4;
+        while cut > 0 && !source.is_char_boundary(cut) {
+            cut -= 1;
+        }
+    }
+    kept
+}
+
+/// Every part of `text`, however many they are.
+fn split_all(text: &str, max_bytes: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -534,32 +683,7 @@ pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
                 .collect()
         };
         if marked.iter().all(|p| fits_event_budget(p)) || budget <= 128 {
-            // a hostile message cannot become unboundedly many parts (issue #121 G14)
-            if marked.len() <= MAX_PARTS {
-                return marked;
-            }
-            // drop the overflow tail and end the last allowed part with a truncation notice
-            // within the event budget (joining the tail would exceed Matrix's event limit)
-            const TRUNCATED_TEXT: &str = "\n… (truncated)";
-            let mut kept: Vec<String> = marked[..MAX_PARTS - 1].to_vec();
-            let source = &marked[MAX_PARTS - 1];
-            let max_body = max_bytes.saturating_sub(TRUNCATED_TEXT.len());
-            let mut cut = source.len().min(max_body);
-            while cut > 0 && !source.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            loop {
-                let candidate = format!("{}{}", &source[..cut], TRUNCATED_TEXT);
-                if (candidate.len() <= max_bytes && fits_event_budget(&candidate)) || cut == 0 {
-                    kept.push(candidate);
-                    break;
-                }
-                cut = cut * 3 / 4;
-                while cut > 0 && !source.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-            }
-            return kept;
+            return marked;
         }
         budget = (budget * 3 / 4).max(64);
     }
@@ -726,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_block_lists_up_to_10_lines_and_excerpt_or_desktop_line() {
+    fn changes_block_lists_up_to_10_files_and_24_lines_and_counts_the_rest() {
         let files: Vec<ChangeEntry> = (0..12)
             .map(|i| ChangeEntry {
                 path: format!("Notes/{i}.md"),
@@ -744,48 +868,65 @@ mod tests {
         assert!(text.contains("+2 −1 Notes/0.md"));
         assert!(text.contains("```diff"));
         assert!(text.contains("+new line"));
+        assert!(text.contains("\nand 2 more\n"), "{text}");
+        assert!(!text.contains("more line"));
         assert!(text.lines().filter(|l| l.starts_with(['+', '-'])).count() <= 12);
 
-        // total changed lines > 60: no excerpt, one desktop line
+        // a large change shows its first lines and counts the others
         let big = ChangesBlock {
             turn_id: "t2".into(),
             files: vec![ChangeEntry {
                 path: "a.md".into(),
-                added: 40,
-                removed: 30,
+                added: 200,
+                removed: 0,
             }],
         };
-        let text = changes_text(&big, Some(&["+x".into()])).unwrap();
-        assert!(text.contains("Changed 1 notes"));
-        assert!(text.ends_with("Review the diff on the desktop."));
-        assert!(!text.contains("```"));
-        // excerpt bounded to 24 lines
-        let small = ChangesBlock {
-            turn_id: "t3".into(),
-            files: vec![ChangeEntry {
-                path: "a.md".into(),
-                added: 1,
-                removed: 1,
-            }],
-        };
-        let lines: Vec<String> = (0..50).map(|i| format!("+{i}")).collect();
-        let text = changes_text(&small, Some(&lines)).unwrap();
+        let lines: Vec<String> = (0..200).map(|i| format!("+{i}")).collect();
+        let text = changes_text(&big, Some(&lines)).unwrap();
+        assert!(text.starts_with("Changed 1 note\n"), "{text}");
         let fenced = text.split("```diff\n").nth(1).unwrap();
         let body = fenced.split("```").next().unwrap();
-        assert_eq!(body.lines().count(), 24);
-        // a small turn with no excerpt still points at the desktop
-        let none = changes_text(&small, None).unwrap();
-        assert!(none.ends_with("Review the diff on the desktop."), "{none}");
-        let empty: Vec<String> = Vec::new();
-        let blank = changes_text(&small, Some(&empty)).unwrap();
-        assert!(
-            blank.ends_with("Review the diff on the desktop."),
-            "{blank}"
-        );
+        assert_eq!(body.lines().count(), CHANGES_EXCERPT_LINES_MAX);
+        assert!(text.ends_with("… 176 more lines"), "{text}");
+        // no excerpt: the counts stand alone, and nothing points at the desktop
+        for none in [None, Some(&[][..])] {
+            let text = changes_text(&big, none).unwrap();
+            assert_eq!(text, "Changed 1 note\n+200 −0 a.md");
+        }
     }
 
     #[test]
-    fn approval_card_never_truncates_shell_and_marks_other_truncated() {
+    fn raw_tags_are_escaped_outside_code_only_and_never_twice() {
+        for (text, escaped) in [
+            ("Use a Vec<String> here.", "Use a Vec\\<String> here."),
+            ("Use `Vec<String>` here.", "Use `Vec<String>` here."),
+            ("``a ` <b>`` <c>", "``a ` <b>`` \\<c>"),
+            ("a ` half <b>", "a ` half \\<b>"),
+            // a span never crosses a paragraph
+            ("a `<b>\n\n<c>` d", "a `\\<b>\n\n\\<c>` d"),
+            // nor from one list item, heading or quote into the next line's block
+            ("- a ` b\n- <c> ` d", "- a ` b\n- \\<c> ` d"),
+            ("1. a ` b\n2) <c> `", "1. a ` b\n2) \\<c> `"),
+            ("# a ` b\n<c> `", "# a ` b\n\\<c> `"),
+            ("a ` b\n> <c> `", "a ` b\n> \\<c> `"),
+            ("a `b\n<c>` d", "a `b\n<c>` d"),
+            ("\\<b\\> and \\\\<b>", "\\<b\\> and \\\\\\<b>"),
+            ("\\` <b> `", "\\` \\<b> `"),
+            (
+                "```rust\nVec<u8>\n```\n<x>\n",
+                "```rust\nVec<u8>\n```\n\\<x>\n",
+            ),
+            ("~~~\n<a>\n~~~", "~~~\n<a>\n~~~"),
+            ("é<ü>", "é\\<ü>"),
+            ("ends with \\", "ends with \\"),
+            ("", ""),
+        ] {
+            assert_eq!(escape_raw_html(text), escaped, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn approval_card_never_truncates_shell_and_sends_a_long_request_ahead_of_its_card() {
         let big = "a".repeat(APPROVAL_CARD_MAX_CHARS + 10);
         let shell_input = json!({ "command": big });
         assert_eq!(
@@ -806,11 +947,28 @@ mod tests {
         let other = json!({ "text": big });
         match approval_card("Write", Some("Write a file"), &other, false) {
             ApprovalOutcome::Card(card) => {
+                assert!(card.approvable);
+                assert!(!card.truncated);
+                assert!(card
+                    .body
+                    .starts_with("Permission: Write\nThe full request is above."));
+                assert!(card.body.len() < 300);
+                let lead = card.lead.concat();
+                assert!(lead.contains("Write a file"));
+                assert!(lead.contains(&big), "every argument is shown");
+            }
+            _ => panic!("expected a card"),
+        }
+        // past the part cap nothing hidden can be approved
+        let huge = json!({ "text": "a".repeat(MAX_PARTS * MAX_MESSAGE_BYTES) });
+        match approval_card("Write", None, &huge, false) {
+            ApprovalOutcome::Card(card) => {
                 assert!(!card.approvable);
                 assert!(card.truncated);
+                assert!(card.lead.is_empty());
                 assert!(card.body.contains(TRUNCATED_CARD));
                 assert!(card.body.contains("Permission: Write"));
-                assert!(card.body.chars().count() <= APPROVAL_CARD_MAX_CHARS + 200);
+                assert!(card.body.len() <= MAX_MESSAGE_BYTES);
             }
             _ => panic!("expected a truncated card"),
         }
@@ -866,11 +1024,12 @@ mod tests {
     }
 
     #[test]
-    fn secret_line_names_only_the_secret_and_host() {
-        let line = secret_request_text(&["github-token".into()], "writer-server");
+    fn secret_line_names_only_the_secret() {
+        let line = secret_request_text(&["github-token".into()]);
         assert_eq!(
             line,
-            "Enter github-token on the desktop: Server → writer-server → Secrets."
+            "The agent needs github-token. Never send it here: open this chat on the desktop to \
+         enter it, or send !stop."
         );
     }
 
@@ -887,18 +1046,19 @@ mod tests {
         match outcome {
             ApprovalOutcome::Card(card) => {
                 assert!(card.body.len() <= MAX_MESSAGE_BYTES, "{}", card.body.len());
-                assert!(!card.approvable && card.truncated);
-                assert!(card.body.contains(TRUNCATED_CARD));
+                assert!(card.approvable && !card.lead.is_empty());
+                assert!(card.lead.iter().all(|p| fits_event_budget(p)));
             }
-            other => panic!("expected truncated card: {other:?}"),
+            other => panic!("expected a card: {other:?}"),
         }
         let emoji_args = "😀".repeat(6000);
         match approval_card("Write", None, &json!({"content": emoji_args}), false) {
             ApprovalOutcome::Card(card) => {
                 assert!(card.body.len() <= MAX_MESSAGE_BYTES, "{}", card.body.len());
-                assert!(!card.approvable && card.truncated);
+                assert!(card.approvable && !card.lead.is_empty());
+                assert!(card.lead.iter().all(|p| fits_event_budget(p)));
             }
-            other => panic!("expected truncated card: {other:?}"),
+            other => panic!("expected a card: {other:?}"),
         }
         assert!(matches!(
             approval_card(

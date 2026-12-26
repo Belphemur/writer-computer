@@ -5,5 +5,7 @@
 pub mod gate;
 pub mod matrix_transport;
 pub mod sas;
+#[cfg(test)]
+mod test_api;
 
 pub use matrix_transport::MatrixTransport;

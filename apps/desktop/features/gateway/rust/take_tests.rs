@@ -196,6 +196,26 @@ fn taking_a_chat_mid_turn_keeps_the_partial_answer_and_the_waiting_message() {
     t.close();
 }
 
+/// What the room's "Your last message was not run." is read from: the take-over ends the turn
+/// before it closes the chat, so by then no message waits any more.
+#[test]
+fn a_message_given_back_by_a_take_over_is_remembered_until_the_next_one() {
+    let Some(t) = taking_host() else { return };
+    t.agent.send(&t.chat, "[fake:slow] half an answer").unwrap();
+    t.hears("the streamed answer", |n| {
+        matches!(n, AgentNotification::Text { .. })
+    });
+    t.agent.send(&t.chat, "sent while you worked").unwrap();
+    let state = || t.agent.turn_state(&t.chat);
+    assert!(state().waiting && !state().unsent);
+    let sessions = t.agent.existing_sessions().unwrap();
+    assert!(sessions.quiesce(crate::serve::SERVE_LABEL, &t.chat));
+    assert!(!state().waiting && state().unsent);
+    t.agent.send(&t.chat, "again").unwrap();
+    assert!(!state().unsent);
+    t.close();
+}
+
 #[test]
 fn a_chat_the_host_cannot_save_is_not_handed_over() {
     let Some(t) = taking_host() else { return };

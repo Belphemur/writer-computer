@@ -142,6 +142,9 @@ pub struct ConfigView {
     pub default_model_backend: String,
     pub command_approvals: bool,
     pub approval_timeout: u64,
+    /// The host's `agent.permission-mode` in force. `None` only from a host older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused).
@@ -168,6 +171,10 @@ pub struct ConfigSet {
     pub command_approvals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_timeout: Option<u64>,
+    /// One of the `agent.permission-mode` options of the agent settings schema. A host older
+    /// than the field refuses the whole call, so it is sent only when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -209,6 +216,10 @@ pub struct GatewayStatusData {
     pub allowlist: Vec<String>,
     #[serde(default)]
     pub rooms: usize,
+    /// The bot has a session, also while it is idle (`off`). `None` from a gateway that is not
+    /// running, and from a host older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_in: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -354,6 +365,46 @@ pub struct OwnershipRequestArgs {
     pub deadline_ms: Option<u64>,
 }
 
+/// Why a desktop did not hand a chat over, for the reasons the host can tell its user something
+/// useful about. The desktop's own text for each lives here too, so the two cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum OwnershipRefusal {
+    /// A handoff of this chat is already running there.
+    Busy,
+    /// Writer has no vault open.
+    VaultNotOpen,
+    /// No open window has a vault holding the chat.
+    ChatNotOpen,
+    NotOwner,
+    Expired,
+}
+
+impl OwnershipRefusal {
+    const ALL: [Self; 5] = [
+        Self::Busy,
+        Self::VaultNotOpen,
+        Self::ChatNotOpen,
+        Self::NotOwner,
+        Self::Expired,
+    ];
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Busy => "a handoff is already in progress for this chat",
+            Self::VaultNotOpen => "the vault is not open",
+            Self::ChatNotOpen => "the chat is not open in this window",
+            Self::NotOwner => "the chat is not owned by this device",
+            Self::Expired => "the ownership request expired",
+        }
+    }
+
+    /// The refusal a handoff error text stands for, if it is one of these.
+    pub fn of_text(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.text() == text)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnershipRequestReply {
@@ -364,6 +415,9 @@ pub struct OwnershipRequestReply {
     pub epoch: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The typed form of `reason` (absent from an older desktop, or for any other reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<OwnershipRefusal>,
 }
 
 /// The arguments handed to the feature control seam: plain JSON for the config/status commands,

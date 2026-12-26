@@ -397,7 +397,8 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
     out
 }
 
-/// Does any path segment of `word` name Writer's vault configuration (`.obsidian` or `.git`)?
+/// Does any path segment of the shell `word` name Writer's vault configuration (`.obsidian` or
+/// `.git`)? For shell words only: a file tool's path is one path, split on its separators alone.
 /// Tokens break on anything outside `[A-Za-z0-9._-]` (path separators, shell quotes and
 /// escapes, program punctuation like `,`, `+`, `:`), so a quoted or concatenated spelling inside
 /// a program argument (`open('.git/hooks/x')`, `'.ob'+'sidian/app.json'`) still reads as the
@@ -405,7 +406,7 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
 pub fn names_vault_config_path(word: &str) -> bool {
     fn token_hit(text: &str) -> bool {
         text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-            .any(|part| part == ".obsidian" || part == ".git")
+            .any(crate::vault_ops::is_protected_name)
     }
     let decoded = decode_guard_escapes(word);
     let word = decoded.as_str();
@@ -567,7 +568,13 @@ fn builds_vault_config_name(line: &str) -> bool {
     line.contains(['$', '`'])
         && line
             .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-            .any(|part| part.len() > 2 && ".obsidian".starts_with(part) || part == ".gi")
+            .map(str::to_ascii_lowercase)
+            .any(|part| {
+                part.len() > 2
+                    && crate::vault_ops::PROTECTED
+                        .iter()
+                        .any(|name| name.starts_with(&part))
+            })
 }
 
 /// The words of a line (segment, index) that no program takes for a path to write: the arguments
@@ -605,10 +612,12 @@ fn segment_may_spell_vault_config(segment: &str, dot_globs: bool) -> bool {
         return true;
     }
     let glob = segment.contains(['*', '?', '[', ']']) && !segment.contains(['$', '`']);
+    // the pattern as written and lowercased: a class may name the letters in either case
+    let lower = segment.to_ascii_lowercase();
     glob && (dot_globs || !segment.starts_with(['*', '?', '[']))
-        && [".obsidian", ".git"]
+        && crate::vault_ops::PROTECTED
             .iter()
-            .any(|name| glob_segment_matches(segment, name))
+            .any(|name| glob_segment_matches(segment, name) || glob_segment_matches(&lower, name))
 }
 
 /// Does the line touch what makes a leading `*` match dot names (bash's `dotglob`, `GLOBIGNORE`
@@ -1168,6 +1177,22 @@ impl std::fmt::Debug for ShellGate {
 const MAX_HEADER_BYTES: u64 = 256 * 1024;
 
 impl ShellGate {
+    /// The decision on an edit tool's call in an unattended chat, whatever its permission mode: a
+    /// file in the vault's configuration folders is refused. `paths` are the files the call names;
+    /// one that names none cannot be checked and is refused as well.
+    pub fn decide_edit(&self, paths: &[&str]) -> Decision {
+        let protected =
+            |path: &&str| crate::vault_ops::writes_protected(&self.root, &self.cwd, path);
+        if paths.is_empty() {
+            Decision::deny("Writer could not read which file this call changes", None)
+        } else if paths.iter().any(protected) {
+            log::info!(target: "agent", "shell gate: deny by rule vault-config (an edit tool)");
+            Decision::deny(VAULT_CONFIG_DENY, None)
+        } else {
+            Decision::Allow
+        }
+    }
+
     pub fn new(
         source: std::sync::Arc<dyn GateSource>,
         root: PathBuf,
@@ -4390,6 +4415,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unattended_edit_is_refused_in_every_spelling_of_the_configuration_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        // the vault itself lies below a folder of that name: only what is in the vault counts
+        let root = dir.path().canonicalize().unwrap().join(".git/vault");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../.git", root.join("notes/linked")).unwrap();
+        let gate = ShellGate::new(
+            std::sync::Arc::new(NoGateData),
+            root.clone(),
+            root.join("notes"),
+            false,
+            Vec::new(),
+        );
+        let denied = |path: &str| matches!(gate.decide_edit(&[path]), Decision::Deny { .. });
+        let absolute = root.join(".obsidian/app.json");
+        for path in [
+            "../.git/config",
+            "../.GIT/config",
+            "sub/.git",
+            "../.obsidian/app.json",
+            "../.obsidian./app.json",
+            "../.obsidian\u{200c}/app.json",
+            "../git~1/config",
+            "missing/../linked/config",
+            #[cfg(unix)]
+            "linked/config",
+            absolute.to_str().unwrap(),
+        ] {
+            assert!(denied(path), "{path}");
+        }
+        for path in ["a.md", "How .git works.md", "../.gitignore", "../new/a.md"] {
+            assert!(!denied(path), "{path}");
+        }
+        assert!(matches!(gate.decide_edit(&[]), Decision::Deny { .. }));
+        assert!(matches!(
+            gate.decide_edit(&["a.md", "../.git/x"]),
+            Decision::Deny { .. }
+        ));
+    }
+
     fn policy_gate(origin: crate::agent::session::SessionOrigin, approvals: bool) -> ShellGate {
         let source = std::sync::Arc::new(OriginGateSource {
             inner: std::sync::Arc::new(PolicySource {
@@ -4509,6 +4577,10 @@ mod tests {
             "a=.obs; b=idian; printf x > ${a}${b}/app.json",
             "a=.obs; b=idian; mkdir -p ${a}${b}",
             "printf x > $'\\x2eobsidian/app.json'",
+            // the same folders on a case-insensitive volume
+            "printf x > .Obsidian/app.json",
+            "printf x > .GIT/config",
+            "printf x > .OBSIDI?N/app.json",
         ] {
             assert!(
                 matches!(gate.decide(command), Decision::Deny { .. }),
@@ -4576,6 +4648,8 @@ mod tests {
             "printf x > $(printf .obsidian)/app.json",
             // the start of the name is there to see, the rest is added when it runs
             "D=$(printf .ob)$(printf sidian); printf x > $D/app.json",
+            "D=$(printf .OB)$(printf SIDIAN); printf x > $D/app.json",
+            "rm .OBS*/app.json",
             "rm .obsidi?n/app.json",
             "shopt -s dotglob; rm -rf *",
             "GLOBIGNORE=x; rm -rf *",

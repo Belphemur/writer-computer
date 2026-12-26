@@ -2,9 +2,14 @@
 //! synchronous port over the agent core's `AgentSessions`. The real implementation lives in the
 //! feature glue; tests use a fake. The core never holds a second session state machine.
 
+use crate::agent::backend::AgentModel;
+use crate::agent::chat_store::handoff_in_progress_message;
 use crate::agent::events::{
     AgentEvent, PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnChangesSummary,
+    TurnFinishReason,
 };
+use crate::agent::session::{AGENT_UNAVAILABLE, OTHER_PROJECT};
+use crate::control::protocol::OwnershipRefusal;
 use crate::features::gateway::core::render::ChangeEntry;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +36,7 @@ pub enum AgentNotification {
     /// The turn ended (`AgentEvent::TurnFinished`). The engine waits for the following
     /// `TurnChanges` or its flush tick before sending the turn's final message.
     TurnFinished {
+        reason: TurnFinishReason,
         is_error: bool,
         errors: Vec<String>,
         result: Option<String>,
@@ -83,6 +89,11 @@ pub enum AgentNotification {
         owner_device_id: String,
         result: OwnershipRequestResult,
     },
+    /// The off-pump answer to [`AgentPort::fetch_models`].
+    ModelsListed {
+        ask: ModelAsk,
+        models: Result<Vec<AgentModel>, String>,
+    },
 }
 
 pub type AgentSink = Arc<dyn Fn(AgentNotification) + Send + Sync>;
@@ -97,12 +108,14 @@ pub fn notification_from_event(
     match ev {
         AgentEvent::Text { text, .. } => Some(AgentNotification::Text { text: text.clone() }),
         AgentEvent::TurnFinished {
+            reason,
             is_error,
             errors,
             result,
             turn_id,
             ..
         } => Some(AgentNotification::TurnFinished {
+            reason: *reason,
             is_error: *is_error,
             errors: errors.clone(),
             result: result.clone(),
@@ -192,6 +205,58 @@ pub struct ProjectChoice {
     pub unknown_agent: bool,
 }
 
+/// What [`AgentPort::send`] answers when the backend dropped the message.
+pub const NOT_ACCEPTED: &str = "the agent did not accept the message";
+
+/// Why the agent took no message, as far as the room can use it. The agent's own error text may
+/// hold a path, so it is never shown or logged: only the fixed line and the class are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendFailure {
+    Moving,
+    AgentOff,
+    NotAccepted,
+    Project,
+    Other,
+}
+
+impl SendFailure {
+    pub fn of(error: &str) -> Self {
+        if error.contains(handoff_in_progress_message()) {
+            Self::Moving
+        } else if error.contains(AGENT_UNAVAILABLE) {
+            Self::AgentOff
+        } else if error.contains(NOT_ACCEPTED) {
+            Self::NotAccepted
+        } else if error.contains("is not a folder") || error.contains(OTHER_PROJECT) {
+            Self::Project
+        } else {
+            Self::Other
+        }
+    }
+
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Moving => "handoff",
+            Self::AgentOff => "agent_off",
+            Self::NotAccepted => "not_accepted",
+            Self::Project => "project",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Moving => {
+                "This chat is moving to another device. Send your message again after that."
+            }
+            Self::AgentOff => "This chat's agent is turned off on the host.",
+            Self::NotAccepted => "The agent did not take the message. Send it again.",
+            Self::Project => "This chat's project folder was not found.",
+            Self::Other => "Could not send the message.",
+        }
+    }
+}
+
 /// Resolve a project by name or path, case-insensitive, from the vault's project library.
 pub fn resolve_project(root: &Path, name: &str) -> Result<ProjectChoice, String> {
     let needle = name.trim().to_lowercase();
@@ -221,8 +286,6 @@ pub fn list_projects(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The agent operations the gateway uses. Implemented by the feature glue over
-/// `AgentSessions` and by the fake in the tests.
 /// The answer of one host→desktop `ownership.request` Ask (`/take`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum OwnershipRequestResult {
@@ -230,12 +293,43 @@ pub enum OwnershipRequestResult {
         markdown: String,
         epoch: u32,
     },
-    Refused(String),
+    /// The desktop said no, with the reason when it is one the gateway has a line for.
+    Refused(Option<OwnershipRefusal>),
     #[default]
     Offline,
+    /// The device is there and did not answer within [`OWNERSHIP_ASK_TIMEOUT`].
+    TimedOut,
     Failed,
 }
 
+/// How long the owner has to answer a `/take`: it writes a summary of the chat first.
+pub const OWNERSHIP_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(200);
+
+/// One `/model` waiting for a backend's model list: where to answer, and what for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAsk {
+    pub room_id: String,
+    pub backend: String,
+    /// The chat whose model is asked about; `None` is the default for new chats.
+    pub chat_id: Option<String>,
+    /// The model to set; `None` lists them.
+    pub choose: Option<String>,
+    /// The choice's place among the room's choices: a later one replaces it.
+    pub turn: u64,
+}
+
+/// What a chat's agent is doing now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnState {
+    pub running: bool,
+    /// A message is waiting for the running turn: it is lost when the chat closes now.
+    pub waiting: bool,
+    /// The last message waited for a turn that was ended for it, and was given back.
+    pub unsent: bool,
+}
+
+/// The agent operations the gateway uses. Implemented by the feature glue over
+/// `AgentSessions` and by the fake in the tests.
 pub trait AgentPort: Send + Sync {
     /// Record a chat's launch parameters and its event sink; no process starts yet.
     fn open(&self, request: AgentOpen, sink: AgentSink);
@@ -245,6 +339,11 @@ pub trait AgentPort: Send + Sync {
     /// `close_host_chat` seam) the next message re-opens it here.
     fn is_open(&self, _chat_id: &str) -> bool {
         true
+    }
+
+    /// What the chat's agent is doing (the default has no session: nothing runs).
+    fn turn_state(&self, _chat_id: &str) -> TurnState {
+        TurnState::default()
     }
 
     /// Ask the paired desktop `owner_device_id` to hand the chat to this host
@@ -268,8 +367,8 @@ pub trait AgentPort: Send + Sync {
     /// session lazily on the first message is the port's job.
     fn send(&self, chat_id: &str, text: &str) -> Result<(), String>;
 
-    /// Cancel the running turn.
-    fn cancel(&self, chat_id: &str) -> Result<(), String>;
+    /// Cancel the running turn; whether there was one to stop.
+    fn cancel(&self, chat_id: &str) -> Result<bool, String>;
 
     /// Answer a permission request with Allow once or Deny.
     fn permission(
@@ -302,7 +401,16 @@ pub trait AgentPort: Send + Sync {
     /// Set or clear (`None`) the chat's model.
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String>;
 
-    /// Bounded diff lines of one turn's Changes card (`+`/`-` prefixed), or `None`.
+    /// The host's permission mode in force (`agent.permission-mode`, for `/mode`).
+    fn permission_mode(&self) -> String {
+        String::new()
+    }
+
+    /// The host's permission mode changed: chats with a live session run with it from now on.
+    fn apply_permission_mode(&self) {}
+
+    /// The diff lines of one turn's Changes card (`+`/`-` prefixed), or `None`; the engine shows
+    /// the first ones and counts the rest.
     fn changes_excerpt(&self, chat_id: &str, turn_id: &str) -> Option<Vec<String>>;
 
     /// The default agent backend id (`claude` unless a deployment says otherwise).
@@ -311,9 +419,16 @@ pub trait AgentPort: Send + Sync {
     /// Known backend ids (for `/agent`).
     fn list_agents(&self) -> Vec<String>;
 
-    /// Model ids a backend lists (for `/model`); empty when it lists none.
-    fn list_models(&self, _backend: Option<&str>) -> Vec<String> {
+    /// The models a backend is known to have (for `/model`); empty when none are known yet. Reads
+    /// what is kept: no process starts.
+    fn list_models(&self, _backend: Option<&str>) -> Vec<AgentModel> {
         Vec::new()
+    }
+
+    /// Ask the backend's program for its models and keep them (it starts the program, so it runs
+    /// off the pump, when `/model` has nothing known or names a model that is not in the list).
+    fn fetch_models(&self, _backend: &str) -> Result<Vec<AgentModel>, String> {
+        Err("the model list is not available".into())
     }
 }
 
@@ -321,6 +436,16 @@ pub trait AgentPort: Send + Sync {
 mod tests {
     use super::*;
     use crate::agent::events::*;
+
+    #[test]
+    fn a_missing_project_folder_is_recognised_from_the_agent_core_error() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let error = crate::agent::project::resolve_cwd(&root, Some("Gone"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(SendFailure::of(&error), SendFailure::Project, "{error}");
+    }
 
     #[test]
     fn maps_final_text_turn_end_changes_cards_and_secrets_only() {

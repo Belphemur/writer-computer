@@ -1,6 +1,7 @@
 //! The `gateway.*` settings as the core reads them (SPECs/server-mode-spec.md §7).
 //! No I/O: the feature glue reads each key through the one host/settings layer and builds this.
 
+use crate::agent::events::AgentPermissionMode;
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,9 @@ pub mod keys {
     pub const APPROVAL_TIMEOUT: &str = "gateway.approval-timeout";
     /// The feature switch (host-wide, outside the gateway fragment).
     pub const ENABLED: &str = "features.gateway.enabled";
+    /// The host's agent setting the gateway lets the user change (outside the gateway fragment:
+    /// its options and default are the agent feature's schema).
+    pub const PERMISSION_MODE: &str = "agent.permission-mode";
 
     /// Every `gateway.*` key the schema fragment declares.
     #[cfg(test)]
@@ -86,6 +90,43 @@ pub fn approval_timeout_spec() -> ApprovalTimeoutSpec {
 /// Seconds an unanswered approval or question waits before it is denied (the schema default).
 pub fn default_approval_timeout_secs() -> u64 {
     approval_timeout_spec().default_secs
+}
+
+/// The host's `agent.permission-mode` as a session starts with it: the stored value, else (absent
+/// or not a known mode) the agent schema's default. The one reader of the setting on a host.
+pub fn permission_mode(get: impl Fn(&str) -> Option<ConfigValue>) -> AgentPermissionMode {
+    let parse = |v: ConfigValue| {
+        let name = v.as_str()?.trim().to_string();
+        serde_json::from_value(serde_json::Value::String(name)).ok()
+    };
+    get(keys::PERMISSION_MODE)
+        .and_then(parse)
+        .or_else(|| crate::config::schema_default(keys::PERMISSION_MODE).and_then(parse))
+        .unwrap_or(AgentPermissionMode::Manual)
+}
+
+/// The `agent.permission-mode` option `name` means, whatever its case (a phone keyboard
+/// capitalises), or `None`. The options are the agent settings schema's.
+pub fn permission_mode_option(name: &str) -> Option<&'static str> {
+    crate::config::schema_options(keys::PERMISSION_MODE)
+        .iter()
+        .map(String::as_str)
+        .find(|option| option.eq_ignore_ascii_case(name.trim()))
+}
+
+/// What a permission mode does with a file edit, in the few words `/mode` answers with (a test asks
+/// for one per option of the schema). Only edits: no mode decides a shell command of a host chat,
+/// [`GatewayConfig::command_words`] says what does.
+pub fn permission_mode_words(mode: &str) -> Option<&'static str> {
+    Some(match mode {
+        "manual" => "asks before editing files",
+        "acceptEdits" => "edits files without asking",
+        "plan" => "plans only, edits no files",
+        "auto" => "makes routine edits without asking, asks before risky ones",
+        // Claude Code denies what it would ask about in this mode; OpenCode runs it as manual
+        "dontAsk" => "Claude refuses edits instead of asking, other agents ask first",
+        _ => return None,
+    })
 }
 
 /// Writes the host settings a Matrix command changes (`/project`, `/agent`, `/model`, `/pair`).
@@ -179,19 +220,52 @@ impl GatewayConfig {
         }
     }
 
-    /// The one mapping from a persisted string setting key to its config field; false when the
-    /// key is not a string setting.
+    /// The one mapping from a persisted string setting key to its config field.
+    fn string_mut(&mut self, key: &str) -> Option<&mut String> {
+        Some(match key {
+            keys::HOMESERVER => &mut self.homeserver,
+            keys::BOT_USER => &mut self.bot_user,
+            keys::DEFAULT_PROJECT => &mut self.default_project,
+            keys::DEFAULT_AGENT => &mut self.default_agent,
+            keys::DEFAULT_MODEL => &mut self.default_model,
+            keys::DEFAULT_MODEL_BACKEND => &mut self.default_model_backend,
+            _ => return None,
+        })
+    }
+
+    /// Set a string setting's field; false when the key is not a string setting.
     pub fn apply_setting_string(&mut self, key: &str, value: &str) -> bool {
-        match key {
-            keys::HOMESERVER => self.homeserver = value.to_string(),
-            keys::BOT_USER => self.bot_user = value.to_string(),
-            keys::DEFAULT_PROJECT => self.default_project = value.to_string(),
-            keys::DEFAULT_AGENT => self.default_agent = value.to_string(),
-            keys::DEFAULT_MODEL => self.default_model = value.to_string(),
-            keys::DEFAULT_MODEL_BACKEND => self.default_model_backend = value.to_string(),
-            _ => return false,
-        }
+        let Some(field) = self.string_mut(key) else {
+            return false;
+        };
+        *field = value.to_string();
         true
+    }
+
+    /// The write of `value` failed: back to what `before` had, unless it was changed again since.
+    pub fn undo_setting_string(&mut self, key: &str, value: &str, before: &mut Self) {
+        if let (Some(field), Some(old)) = (self.string_mut(key), before.string_mut(key)) {
+            if field == value {
+                field.clone_from(old);
+            }
+        }
+    }
+
+    /// The write of the allowlist `values` failed: without the users it would have added. One that
+    /// was removed meanwhile stays removed.
+    pub fn undo_allowlist(&mut self, values: &[String], before: &Self) {
+        self.allowlist
+            .retain(|user| before.allowed(user) || !values.contains(user));
+    }
+
+    /// What becomes of a shell command of a host chat, whatever the permission mode: the shell gate
+    /// decides it by `gateway.command-approvals` alone (`ShellPolicy::Gateway`).
+    pub fn command_words(&self) -> &'static str {
+        if self.command_approvals {
+            "No shell command runs without your approval."
+        } else {
+            "Shell commands are refused."
+        }
     }
 
     /// The one mapping from a persisted list setting key to its config field.
@@ -291,6 +365,31 @@ mod tests {
         assert_eq!(c.default_model, "m1");
         assert!(c.command_approvals);
         assert_eq!(c.approval_timeout_secs, 90);
+    }
+
+    #[test]
+    fn every_permission_mode_option_of_the_agent_schema_is_a_mode_and_a_bad_value_is_the_default() {
+        let options = crate::config::schema_options(keys::PERMISSION_MODE);
+        assert!(options.len() > 1, "{options:?}");
+        for option in options {
+            let mode = permission_mode(lookup(&[(
+                keys::PERMISSION_MODE,
+                ConfigValue::String(option.clone()),
+            )]));
+            assert_eq!(mode.as_cli_arg(), option);
+            assert!(permission_mode_words(option).is_some(), "{option}");
+            assert_eq!(
+                permission_mode_option(&format!(" {} ", option.to_uppercase())),
+                Some(option.as_str())
+            );
+        }
+        assert_eq!(permission_mode_option("bypassPermissions"), None);
+        let bad = permission_mode(lookup(&[(
+            keys::PERMISSION_MODE,
+            ConfigValue::String("nope".into()),
+        )]));
+        assert_eq!(bad, permission_mode(|_| None));
+        assert_eq!(bad, AgentPermissionMode::Manual);
     }
 
     #[test]

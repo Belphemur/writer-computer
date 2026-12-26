@@ -3,7 +3,9 @@
 //! shapes. The feature glue wires a host settings store and the running engine; the control
 //! command table reaches it only through the registry.
 
-use super::config::{approval_timeout_spec, keys, GatewayConfig};
+use super::config::{
+    approval_timeout_spec, keys, permission_mode, permission_mode_option, GatewayConfig,
+};
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
 use crate::config::ConfigValue;
@@ -44,6 +46,7 @@ impl ConfigView {
             default_model_backend: config.default_model_backend,
             command_approvals: config.command_approvals,
             approval_timeout: config.approval_timeout_secs,
+            permission_mode: Some(permission_mode(|key| io.get(key)).as_cli_arg().to_string()),
         }
     }
 }
@@ -189,6 +192,18 @@ pub fn config_set_typed(
         }
         writes.push((keys::APPROVAL_TIMEOUT.into(), ConfigValue::Number(n as f64)));
     }
+    if let Some(name) = &set.permission_mode {
+        let Some(mode) = permission_mode_option(name) else {
+            return Err(ConfigSetError::Invalid(format!(
+                "permissionMode must be one of {}",
+                crate::config::schema_options(keys::PERMISSION_MODE).join(", ")
+            )));
+        };
+        writes.push((
+            keys::PERMISSION_MODE.into(),
+            ConfigValue::String(mode.to_string()),
+        ));
+    }
     if let Some(on) = set.enabled {
         writes.push((keys::ENABLED.into(), ConfigValue::Bool(on)));
     }
@@ -248,6 +263,8 @@ pub fn off_status(io: &dyn SettingsIo) -> GatewayStatusData {
         sas: None,
         allowlist: ConfigView::read(io).allowlist,
         rooms: 0,
+        // no session is open to ask
+        logged_in: None,
         last_error: None,
     }
 }
@@ -327,11 +344,16 @@ mod tests {
             default_model_backend: Some("claude".into()),
             command_approvals: Some(true),
             approval_timeout: Some(90),
+            permission_mode: Some("acceptEdits".into()),
         };
         let _ = config_set_typed(&io, set, "opencode").unwrap();
         for key in keys::ALL {
             assert!(io.get(key).is_some(), "schema key {key} was not written");
         }
+        assert_eq!(
+            io.get(keys::PERMISSION_MODE),
+            Some(ConfigValue::String("acceptEdits".into()))
+        );
         let cfg = GatewayConfig::from_lookup(|k| io.get(k));
         assert_eq!(cfg.homeserver, "https://m.example");
         assert_eq!(cfg.bot_user, "@bot:m.example");
@@ -670,6 +692,7 @@ mod tests {
             }),
             allowlist: vec!["@a:m.example".into()],
             rooms: 2,
+            logged_in: Some(true),
             last_error: Some("network".into()),
         };
         let v = status_value(&status).unwrap();
@@ -680,6 +703,9 @@ mod tests {
         assert_eq!(partial.state, "off");
         assert!(partial.allowlist.is_empty());
         assert_eq!(partial.rooms, 0);
+        // an older host does not say, and the desktop passes that on as it is
+        assert_eq!(partial.logged_in, None);
+        assert!(status_value(&partial).unwrap().get("loggedIn").is_none());
     }
 
     #[test]

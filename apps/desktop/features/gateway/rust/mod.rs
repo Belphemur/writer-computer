@@ -229,7 +229,7 @@ impl GatewayRuntime {
             .ok_or_else(|| "the host identity is missing".to_string())?;
         let host_name = self.host_name();
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
-        let transport = Arc::new(MatrixTransport::new(&data_dir, host_name.clone())?);
+        let transport = Arc::new(MatrixTransport::new(&data_dir, host_name)?);
         let host_agent = {
             let inner = self.inner.lock();
             inner
@@ -286,7 +286,6 @@ impl GatewayRuntime {
             root.to_path_buf(),
             label.to_string(),
             device_id,
-            host_name,
             transport,
             host_agent,
             Some(settings),
@@ -447,7 +446,13 @@ impl GatewayRuntime {
             }
             let delay = if synced {
                 failures = 0;
-                Duration::from_millis(200)
+                // logged out with a card open, nothing happens before the card expires; the short
+                // cap keeps a login or a new request from waiting on this sleep
+                let quiet = engine.lock().quiet_until();
+                match quiet {
+                    Some(at) => Duration::from_millis(at.saturating_sub(now).clamp(200, 1_000)),
+                    None => Duration::from_millis(200),
+                }
             } else {
                 failures = failures.saturating_add(1).min(6);
                 let backoff_ms = 500u64
@@ -485,6 +490,14 @@ impl GatewayRuntime {
             }
         }
         self.ensure_worker();
+    }
+
+    /// `agent.permission-mode` was written: chats already running follow it.
+    fn apply_permission_mode(&self) {
+        let agent = self.inner.lock().host_agent.clone();
+        if let Some(agent) = agent {
+            AgentPort::apply_permission_mode(agent.as_ref());
+        }
     }
 
     /// The watcher observer only flags a reconcile; the worker does it under the engine lock.
@@ -664,6 +677,9 @@ fn handle_control_with(
                         if wrote {
                             if let Some(rt) = live.as_ref() {
                                 rt.apply_config(host);
+                                if set.permission_mode.is_some() {
+                                    rt.apply_permission_mode();
+                                }
                                 if let Some(engine) = rt.engine() {
                                     engine.lock().confirm_settings_written();
                                 }
@@ -782,7 +798,7 @@ fn handle_control_with(
             let now = now_ms();
             {
                 let mut eng = engine.lock();
-                eng.finish_login(&info, &entries, now);
+                eng.finish_login(&entries, now);
             }
             if let Some(rt) = live.as_ref() {
                 rt.pump_if_idle(&engine, now);
@@ -792,6 +808,7 @@ fn handle_control_with(
                 "ok": true,
                 "userId": info.user_id,
                 "deviceId": info.device_id,
+                "verifyAgain": info.verify_again,
             }))
         })(),
         "gateway.pairing.code" => (|| -> Result<Value, IpcError> {
@@ -864,18 +881,13 @@ impl Feature for Gateway {
                 }
             }))
             .map_err(|e| e.to_string())?;
+        // the one owner of the shutdown: the scope stops with the feature and at app exit
         scope.on_stop(move || {
             if let Some(rt) = weak.upgrade() {
                 rt.shutdown();
             }
         });
         Ok(())
-    }
-
-    fn stop(&self, host: &dyn Host) {
-        if let Some(rt) = runtime(host) {
-            rt.shutdown();
-        }
     }
 
     fn on_workspace_open(&self, host: &dyn Host, label: &str, root: &Path) {
@@ -887,12 +899,6 @@ impl Feature for Gateway {
     fn on_workspace_close(&self, host: &dyn Host, label: &str) {
         if let Some(rt) = runtime(host) {
             rt.on_workspace_close(label);
-        }
-    }
-
-    fn on_exit(&self, host: &dyn Host) {
-        if let Some(rt) = runtime(host) {
-            rt.shutdown();
         }
     }
 
@@ -959,10 +965,13 @@ impl Feature for Gateway {
         let Some(agent) = rt.inner.lock().host_agent.clone() else {
             return;
         };
-        AgentPort::close_chat(agent.as_ref(), chat_id);
+        // the engine first: it asks the agent whether a message was still waiting
         if let Some(engine) = rt.engine() {
             engine.lock().forget_chat(chat_id);
         }
+        AgentPort::close_chat(agent.as_ref(), chat_id);
+        // the room is told where the chat went on the worker's next pass
+        rt.ensure_worker();
     }
 
     fn flush_host_chat(

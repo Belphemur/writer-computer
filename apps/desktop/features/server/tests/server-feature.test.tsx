@@ -1593,6 +1593,23 @@ describe("server feature", () => {
     expect((at("[data-test=server-gateway-pair]") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("a login that replaced the bot's device asks to verify it again, until that is done", async () => {
+    const sas = { emojis: [], decimals: [1, 2, 3], flowId: "flow-1" };
+    await openGateway({}, { ...IDLE, sas });
+    const login = async (reply: object) => {
+      ipc.gatewayLogin.mockResolvedValue({ ok: true, ...reply });
+      setInput(at("[data-test=server-gateway-token]") as HTMLInputElement, "SECRET");
+      await click("[data-test=server-gateway-login]");
+    };
+    const line = () => at("[data-test=server-gateway-verify-again]")?.textContent;
+    await login({});
+    expect(line()).toBeUndefined();
+    await login({ verifyAgain: true });
+    expect(line()).toContain("Verify the bot again");
+    await click("[data-test=server-gateway-verify-accept]");
+    expect(line()).toBeUndefined();
+  });
+
   it("offers only the agents the host can run", async () => {
     await showHost();
     ipc.hostInfo.mockResolvedValue({ ...INFO, features: ["gateway"], agents: BOTH });
