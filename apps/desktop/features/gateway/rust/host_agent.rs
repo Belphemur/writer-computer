@@ -4,7 +4,9 @@
 //! permissions, the Changes store and processes; the gateway only drives it. Nothing here
 //! names Tauri and no process starts until the first message of a chat.
 
-use super::core::agent::{notification_from_event, AgentOpen, AgentPort, AgentSink};
+use super::core::agent::{
+    notification_from_event, AgentOpen, AgentPort, AgentSink, TurnState, NOT_ACCEPTED,
+};
 use crate::agent::backend::AgentModel;
 use crate::agent::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
@@ -472,6 +474,20 @@ impl AgentPort for HostAgent {
         self.opens.lock().contains_key(chat_id)
     }
 
+    fn turn_state(&self, chat_id: &str) -> TurnState {
+        let sessions = self.sessions.lock().clone();
+        TurnState {
+            running: sessions
+                .and_then(|s| s.by_chat(chat_id))
+                .is_some_and(|s| s.is_working()),
+            waiting: self
+                .accepted
+                .lock()
+                .values()
+                .any(|send| send.chat_id == chat_id),
+        }
+    }
+
     fn request_ownership(
         &self,
         chat_id: &str,
@@ -561,7 +577,7 @@ impl AgentPort for HostAgent {
                 Ok(handoff) => {
                     if handoff.dropped.iter().any(|d| d == &message_id) {
                         self.accepted.lock().remove(&message_id);
-                        return Err("the agent did not accept the message".into());
+                        return Err(NOT_ACCEPTED.into());
                     }
                     return Ok(());
                 }
@@ -597,7 +613,7 @@ impl AgentPort for HostAgent {
             .map_err(|e| e.0)?;
         if handoff.dropped.iter().any(|d| d == &message_id) {
             // the backend dropped the message: leave it unsent in the note and tell the chat
-            return Err("the agent did not accept the message".into());
+            return Err(NOT_ACCEPTED.into());
         }
         if let Some(writer) = &writer {
             writer.mark_delivered(chat_id, &message_id);
@@ -623,11 +639,15 @@ impl AgentPort for HostAgent {
         self.sinks.lock().remove(chat_id);
     }
 
-    fn cancel(&self, chat_id: &str) -> Result<(), String> {
+    fn cancel(&self, chat_id: &str) -> Result<bool, String> {
         let sessions = self.sessions()?;
         let label = self.label(chat_id);
-        sessions.cancel(&label, chat_id).map_err(|e| e.0)?;
-        Ok(())
+        let handoff = sessions.cancel(&label, chat_id).map_err(|e| e.0)?;
+        // a stopped message is not waiting any more
+        self.accepted
+            .lock()
+            .retain(|id, _| !handoff.dropped.contains(id));
+        Ok(handoff.stopped)
     }
 
     fn permission(
@@ -736,9 +756,6 @@ impl AgentPort for HostAgent {
                     DiffRowKind::Context => " ",
                 };
                 lines.push(format!("{prefix}{}", row.text));
-                if lines.len() >= 24 {
-                    return Some(lines);
-                }
             }
         }
         Some(lines)
@@ -752,46 +769,28 @@ impl AgentPort for HostAgent {
         crate::features::live_agent_backends(&*self.host, &self.points)
     }
 
-    fn list_models(&self, backend: Option<&str>) -> Vec<String> {
+    fn list_models(&self, backend: Option<&str>) -> Vec<AgentModel> {
         let Some(dir) = self.host.app_data_dir() else {
             return Vec::new();
         };
         let backend = backend
             .map(str::to_string)
             .unwrap_or_else(|| self.default_agent());
-        crate::agent::model_cache::read(&dir, &backend)
-            .map(model_ids)
-            .unwrap_or_default()
+        crate::agent::model_cache::read(&dir, &backend).unwrap_or_default()
     }
 
-    fn fetch_models(&self, backend: &str) -> Result<Vec<String>, String> {
+    fn fetch_models(&self, backend: &str) -> Result<Vec<AgentModel>, String> {
         let sessions = self.sessions()?;
         let backend = sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
         let override_path = host_string(&*self.host, backend.ops().binary_setting())
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
-        sessions
-            .list_models(
-                &backend,
-                override_path.as_deref(),
-                self.host.app_data_dir().as_deref(),
-            )
-            .map(model_ids)
+        sessions.list_models(
+            &backend,
+            override_path.as_deref(),
+            self.host.app_data_dir().as_deref(),
+        )
     }
-
-    fn device_name(&self, device_id: &str) -> Option<String> {
-        let dir = self.host.app_data_dir()?;
-        crate::control::devices::list(&dir)
-            .ok()?
-            .into_iter()
-            .find(|d| d.device_id == device_id)
-            .map(|d| d.name.trim().to_string())
-            .filter(|name| !name.is_empty())
-    }
-}
-
-fn model_ids(models: Vec<AgentModel>) -> Vec<String> {
-    models.into_iter().map(|m| m.id).collect()
 }
 
 /// One agent setting from the host, falling back to the agent feature's schema default (the one

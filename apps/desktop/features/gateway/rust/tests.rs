@@ -68,10 +68,11 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
+        sent_at: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
@@ -90,6 +91,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
             device_verified: false,
             encrypted: true,
             body: "/new".into(),
+            sent_at: None,
         }),
         T + 4,
     );
@@ -134,6 +136,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: crate::agent::events::TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -156,7 +159,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     let sent = sent_in(&h, &room);
     assert!(sent
         .iter()
-        .any(|s| s.contains("Done.") && s.contains("Changed 1 notes")));
+        .any(|s| s.contains("Done.") && s.contains("Changed 1 note\n")));
     assert!(sent.iter().any(|s| s.contains("```diff")));
 
     // §6.7 approvals: ✅ allows once, ❌ denies, timeout denies, too-long shell auto-denies.
@@ -238,7 +241,8 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     );
     assert_eq!(
         sent_in(&h, &room).last().unwrap(),
-        "Enter github-token on the desktop: Server → writer-server → Secrets."
+        "The agent needs github-token. Never send it here: open this chat on the desktop to \
+         enter it, or send !stop."
     );
 
     // §6.9 archive: Archived. + leave + archived_rooms; /open unarchives with a new room.
@@ -336,10 +340,11 @@ fn an_invited_room_whose_joined_encryption_is_missing_never_pairs() {
         room_id: "!unenc".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
+        sent_at: None,
     };
     h.transport.set_join_messages("!unenc", vec![msg]);
     // the stripped invite claims encryption, but the joined room reports NotEncrypted
@@ -482,7 +487,6 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         device_id.clone(),
-        "writer-server".into(),
         transport.clone(),
         host_agent.clone(),
         None,
@@ -506,10 +510,11 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -597,6 +602,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         if text.contains("\nbravo-two\n")
             && text.contains("FAKE-CLAUDE-REPLY: bravo-two")
             && text.matches("## assistant").count() >= 3
+            && host_agent.turn_state(&chat_id) == Default::default()
         {
             break;
         }
@@ -828,13 +834,19 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     }
     let closer = Arc::clone(&sessions2);
     let chat_for_hook = chat_id.clone();
+    let queued_state = Arc::new(Mutex::new(None));
+    let (state, agent) = (Arc::clone(&queued_state), Arc::downgrade(&host_agent2));
     host_agent2.set_queue_hook(Some(Arc::new(move || {
+        // the message is accepted and the slow turn still runs
+        *state.lock() = agent.upgrade().map(|a| a.turn_state(&chat_for_hook));
         let _ = closer.close(crate::serve::SERVE_LABEL, &chat_for_hook);
     })));
     host_agent2
         .send(&chat_id, "after-terminal-race")
         .expect("the terminal race falls back to the idle send");
     host_agent2.set_queue_hook(None);
+    let queued = queued_state.lock().take().expect("the message was queued");
+    assert!(queued.running && queued.waiting, "{queued:?}");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let note = chat_store::load(&root, &chat_id)
@@ -1510,7 +1522,7 @@ fn card_helpers_and_unknown_commands_are_scoped() {
         ),
         ApprovalOutcome::Card(_)
     ));
-    // unknown commands get help in the control room only; a chat room stays silent (no echo)
+    // an unknown command gets the help in the control room and one line in a chat room (no echo)
     let mut h = Harness::configured();
     let _ = pair_alice(&mut h, 1_000);
     h.push(
@@ -1518,18 +1530,23 @@ fn card_helpers_and_unknown_commands_are_scoped() {
         1_001,
     );
     let control_help = sent_in(&h, "!ctrl").last().unwrap().clone();
-    assert!(control_help.contains("/new"), "{control_help}");
+    assert!(control_help.contains("!new"), "{control_help}");
     assert!(!control_help.contains("bogus-secret-command"));
     let (chat_id, room) = new_chat(&mut h, 1_002);
-    let before = sent_in(&h, &room);
-    let ignored = h.engine.counters.ignored;
     h.push(
         Harness::bound_message(&room, ALICE, "/bogus-secret-command"),
         1_003,
     );
-    assert_eq!(sent_in(&h, &room), before, "unknown chat command: no reply");
-    assert!(h.engine.counters.ignored > ignored);
-    let _ = chat_id;
+    // a real prompt that starts with a path is not lost without a word either
+    h.push(
+        Harness::bound_message(&room, ALICE, "/notes/a.md needs a title"),
+        1_004,
+    );
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["Unknown command. !help lists them."; 2]
+    );
+    assert!(h.agent.sends().iter().all(|(chat, _)| *chat != chat_id));
 }
 
 #[test]
@@ -1856,8 +1873,9 @@ fn a_fresh_host_lists_the_models_its_agent_program_reports() {
         host.points().unwrap().clone(),
     );
     assert!(agent.list_models(Some("claude")).is_empty());
-    assert_eq!(agent.fetch_models("claude"), Ok(vec!["opus".to_string()]));
-    assert_eq!(agent.list_models(Some("claude")), vec!["opus".to_string()]);
+    let fetched = agent.fetch_models("claude").unwrap();
+    assert_eq!(fetched.iter().map(|m| &m.id).collect::<Vec<_>>(), ["opus"]);
+    assert_eq!(agent.list_models(Some("claude")), fetched);
     assert!(agent.fetch_models("no-such-agent").is_err());
     agent.shutdown();
 }
@@ -1903,7 +1921,6 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         None,
@@ -2080,7 +2097,6 @@ fn a_failed_login_settings_write_answers_an_error_and_rolls_back_everything() {
         root.clone(),
         "serve".into(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         Some(settings.clone()),
@@ -2196,7 +2212,6 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         None,
@@ -2220,10 +2235,11 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2326,7 +2342,6 @@ fn chat_action_archive_triggers_the_gateway_reconcile_without_the_fallback_tick(
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         device_id,
-        "writer-server".into(),
         transport.clone(),
         Arc::new(FakeAgent::new()),
         None,
@@ -2350,10 +2365,11 @@ fn chat_action_archive_triggers_the_gateway_reconcile_without_the_fallback_tick(
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2466,7 +2482,6 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         None,
@@ -2490,10 +2505,11 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -3125,7 +3141,6 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent.clone(),
         None,
@@ -3150,10 +3165,11 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     transport.set_join_messages("!ctrl", vec![pair]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -3268,6 +3284,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     queue.lock().push_back((
         chat_id.clone(),
         AgentNotification::TurnFinished {
+            reason: crate::agent::events::TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -3641,7 +3658,6 @@ fn a_permission_card_uses_the_post_sync_clock() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent.clone(),
         None,
@@ -3668,10 +3684,11 @@ fn a_permission_card_uses_the_post_sync_clock() {
             room_id: "!ctrl".into(),
             event_id: "$pair".into(),
             sender: ALICE.into(),
-            sender_device: None,
+            sender_device: Some("PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair {}", issued.code),
+            sent_at: None,
         }],
     );
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -3794,7 +3811,6 @@ fn a_leaving_worker_never_clears_a_replacement_worker() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         None,
@@ -3883,6 +3899,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 device_verified: true,
                 encrypted: true,
                 body: "SENTINEL-TEXT-XYZ".into(),
+                sent_at: None,
             }),
             1_002,
         );
@@ -3899,10 +3916,11 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 room_id: "!wrong-room-xyz".into(),
                 event_id: "$pair".into(),
                 sender: BOB.into(),
-                sender_device: None,
+                sender_device: Some("PHONE".into()),
                 device_verified: false,
                 encrypted: true,
                 body: format!("/pair {wrong}"),
+                sent_at: None,
             }],
         );
         h.push(Harness::invite("!wrong-room-xyz", BOB, true), 1_004);
@@ -3933,6 +3951,62 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
     ] {
         assert!(!joined.contains(forbidden), "{forbidden}: {joined}");
     }
+}
+
+/// P7-N18: the stop is seen between the parts of one message, not only between messages.
+#[test]
+fn turning_the_gateway_off_stops_a_long_answer_between_its_parts() {
+    use super::core::agent::AgentNotification;
+    use super::core::test_support::{pair_alice, BlockedOp};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mut h = Harness::configured();
+    let _ = pair_alice(&mut h, 1_000);
+    let (chat_id, room) = new_chat(&mut h, 1_001);
+    let text = vec!["a line of a long answer"; 3_000].join("\n");
+    h.engine
+        .on_agent_notification(&chat_id, AgentNotification::Text { text }, 1_002);
+    h.engine.on_agent_notification(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            reason: crate::agent::events::TurnFinishReason::Completed,
+            is_error: false,
+            errors: vec![],
+            result: None,
+            turn_id: None,
+        },
+        1_003,
+    );
+    h.engine.tick(2_000);
+    let transport = h.transport.clone();
+    let gate = transport.block_op(BlockedOp::SendMessage);
+    let engine = Arc::new(Mutex::new(h.engine));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let stopped = Arc::clone(&stopped);
+        std::thread::spawn(move || {
+            super::pump_engine(
+                &engine,
+                &Mutex::new(()),
+                &|| stopped.load(Ordering::SeqCst),
+                2_000,
+            );
+        })
+    };
+    gate.wait_entered();
+    stopped.store(true, Ordering::SeqCst);
+    gate.release();
+    worker.join().unwrap();
+    let parts: Vec<String> = transport
+        .sent()
+        .into_iter()
+        .filter(|(r, _)| *r == room)
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(parts.len(), 1, "a part was sent after the stop");
+    assert!(parts[0].starts_with("(1/"), "the answer has several parts");
 }
 
 /// M5/M8: a stopped runtime executes no further queued action, and a second login while one is
@@ -3966,7 +4040,6 @@ fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         None,
@@ -4075,7 +4148,6 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         Arc::clone(&agent) as Arc<dyn super::core::agent::AgentPort>,
         None,
@@ -4125,7 +4197,8 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // the internal ownership answer raised after the worker stopped: the notification restarts
-    // it and its delivery runs
+    // it and its delivery runs, now that a session can carry it
+    transport.set_logged_in(true);
     rt.on_notification(
         "chat-1".into(),
         AgentNotification::OwnershipAnswered {
@@ -4216,7 +4289,6 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "host-device-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         None,

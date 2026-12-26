@@ -5,25 +5,30 @@
 //! fake transport and fake agent.
 
 use super::agent::{
-    AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, OwnershipRequestResult,
+    self, AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, OwnershipRequestResult,
     OWNERSHIP_ASK_TIMEOUT,
 };
 use super::commands::{self, Command, Parsed};
-use super::config::{keys, GatewayConfig, SettingsWriter};
+use super::config::{self, keys, GatewayConfig, SettingsWriter};
+use super::outbox::{Outbox, Retry};
 use super::policy::{
     self, WindowCounter, PAIRING_ROOM_MAX_MS, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS,
     PAIR_JOINS_PER_SENDER, PAIR_JOIN_WINDOW_MS, USER_TURNS_PER_MINUTE, USER_TURN_WINDOW_MS,
 };
 use super::render::{self, ChangesBlock, MAX_MESSAGE_BYTES, TOO_LONG_SHELL};
-use super::store::{self, GatewayState};
+use super::store::{self, ChatBinding, GatewayState, PairedDevice};
 use super::transport::{
-    ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest, MessageEvent,
-    ReactionEvent, RoomId, TransportError, TransportEvent, TransportStatus,
+    ConnectionMode, EventId, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo, LoginRequest,
+    MessageEvent, ReactionEvent, RoomId, TransportError, TransportErrorKind, TransportEvent,
+    TransportStatus,
 };
+use crate::agent::backend::{self, AgentModel};
 use crate::agent::chat_store::{
     self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, WindowWrites,
 };
-use crate::agent::events::{PermissionDecision, Question, QuestionAnswer, SecretOutcome};
+use crate::agent::events::{
+    PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnFinishReason,
+};
 use crate::control::protocol::OwnershipRefusal;
 pub use crate::control::protocol::{GatewayStatusData, SasInfo};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,17 +45,28 @@ pub const RECONCILE_INTERVAL_MS: u64 = 30_000;
 const SEND_FAILURE_LINE: &str = "That message could not be sent.";
 /// How long an Error notification waits for its TurnFinished before it is posted on its own (G4).
 const ERROR_FLUSH_MS: u64 = 150;
-/// Retry cap and base backoff for pending archive/delete notices and pairing-room leaves
-/// (G13).
-const NOTICE_RETRY_MAX: u32 = 8;
-const NOTICE_BACKOFF_MS: u64 = 400;
-const NOTICE_BACKOFF_CAP_MS: u64 = 30_000;
+/// The line that replaces a turn the last run of the host did not finish.
+const RESTARTED_LINE: &str = "The host restarted. Send your message again.";
+/// `gateway.status` while a paired device cannot be given the room keys.
+const PAIRED_DEVICE_LINE: &str = "The paired phone cannot read the bot's messages. Take the user \
+     off the allowlist and pair again.";
+/// `gateway.status` after a valid `/pair` code whose device the homeserver has not named yet.
+const PAIR_AGAIN_LINE: &str =
+    "The phone that sent the pairing code is not known yet. Send the /pair message again.";
+/// The line after an answer the agent was no longer waiting for.
+const ANSWER_LOST_LINE: &str =
+    "The agent is no longer waiting for this answer. Send your message again.";
+/// How a chat or model with nothing chosen reads in a `Current:` line.
+const AGENT_DEFAULT: &str = "agent default";
 
-fn retry_backoff_ms(attempt: u32) -> u64 {
-    let shift = attempt.saturating_sub(1).min(6);
-    NOTICE_BACKOFF_MS
-        .saturating_mul(1u64 << shift)
-        .min(NOTICE_BACKOFF_CAP_MS)
+/// What the closing edit of a card says.
+mod closed {
+    pub const ALLOWED: &str = "Allowed";
+    pub const DENIED: &str = "Denied";
+    pub const ANSWERED: &str = "Answered";
+    pub const SKIPPED: &str = "Skipped";
+    pub const TIMED_OUT: &str = "Timed out";
+    pub const GONE: &str = "No longer waiting";
 }
 
 /// The short class-level line kept for `gateway.status` (never a Matrix body, path or secret).
@@ -91,12 +107,17 @@ pub struct GatewayCounters {
     pub deleted: u64,
 }
 
-struct PendingApproval {
-    request_id: String,
-    chat_id: String,
-    room_id: String,
-    card_event_id: EventId,
+/// A posted card: where it is, and its text for the closing edit.
+#[derive(Debug, Clone)]
+pub(crate) struct CardRef {
+    room: String,
+    event_id: EventId,
     body: String,
+}
+
+struct PendingApproval {
+    chat_id: String,
+    card: CardRef,
     approvable: bool,
     /// A shell card stays subject to `gateway.command-approvals`: turning the setting off denies
     /// it and closes it (and an Allow reaction then refuses) — fail closed.
@@ -105,13 +126,17 @@ struct PendingApproval {
 }
 
 struct PendingQuestion {
-    request_id: String,
     chat_id: String,
-    room_id: String,
-    card_event_id: EventId,
-    body: String,
+    card: CardRef,
     questions: Vec<Question>,
     expires_at: u64,
+}
+
+/// A request whose card is queued or being sent. When it is settled before the card is posted
+/// (G20), `closed` says how, and the card is closed as soon as it appears.
+struct Undelivered {
+    chat_id: String,
+    closed: Option<&'static str>,
 }
 
 struct PendingTurn {
@@ -151,31 +176,26 @@ impl ChatNoticeKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoticeStage {
-    Deliver,
-    Leave,
-}
-
+/// An archive/delete notice on its way: the line, then the leave, then the binding (the outbox
+/// retries both).
 #[derive(Debug, Clone)]
 struct PendingNotice {
-    chat_id: String,
     room_id: String,
     kind: ChatNoticeKind,
-    stage: NoticeStage,
-    in_flight: bool,
-    attempts: u32,
-    next_at: u64,
 }
 
-/// A pairing room the bot must leave: persisted in state until the leave succeeds and retried
-/// with the notice backoff (G21).
-#[derive(Debug, Clone)]
-struct PendingPairingLeave {
-    room: String,
-    attempts: u32,
-    next_at: u64,
-    in_flight: bool,
+/// Whose chat note it is, as far as the note can be read now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    Ours,
+    /// Another device owns it, or there is no note.
+    NotOurs,
+    Unreadable,
+}
+
+enum NoteError {
+    NotFound,
+    Unreadable,
 }
 
 /// What a delivery's result means for the engine state (the one action type for every send).
@@ -185,29 +205,55 @@ pub(crate) enum DeliverHook {
     Notice {
         chat_id: String,
         room_id: String,
-        kind: ChatNoticeKind,
     },
+    /// The last part is the card; the parts before it are the full request (GW-N23).
     ApprovalCard {
         chat_id: String,
         request_id: String,
         body: String,
         approvable: bool,
         shell: bool,
+        /// The agent stops waiting here even when the card was never delivered.
+        expires_at: u64,
     },
     QuestionCard {
         chat_id: String,
         request_id: String,
         body: String,
         questions: Vec<Question>,
+        expires_at: u64,
     },
+    /// The answer of a finished turn: until it is settled a restart says where it is.
+    Answer {
+        chat_id: String,
+    },
+    /// The line about what the last run of the host did not finish.
+    Restarted {
+        chat_id: String,
+    },
+    /// The one line that says another message was given up.
+    GivenUp,
     /// A short failure line replying to a failed settings write: its delivery must not clear
     /// `last_error` (the setting failure stays visible in `gateway.status`).
     Failure,
 }
 
+/// What a leave settles.
+#[derive(Debug, Clone)]
+pub(crate) enum LeaveHook {
+    Plain,
+    Notice {
+        chat_id: String,
+    },
+    /// The pairing room stays in the persisted state until the bot has left it (G21).
+    Pairing,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum CreateHook {
     New {
+        /// Made before the room, whose name carries its short form.
+        chat_id: String,
         control_room: String,
         project_name: Option<String>,
         project_path: Option<String>,
@@ -215,6 +261,8 @@ pub(crate) enum CreateHook {
         model: Option<String>,
         /// The project's `writer-project-agent` was unknown or stale; the reply says so.
         project_agent_ignored: bool,
+        /// The configured default project, when it no longer exists.
+        stale_project: Option<String>,
     },
     Open {
         control_room: String,
@@ -239,7 +287,7 @@ pub(crate) enum SettingFollow {
         room_id: String,
         sender: String,
         /// The device that sent the code: it may read the bot's messages from now on.
-        sender_device: Option<String>,
+        sender_device: String,
         is_direct: bool,
     },
 }
@@ -281,26 +329,24 @@ impl JoinHook {
     }
 }
 
-/// A joined room's first messages, and whether it is a one-to-one room with its inviter.
-#[derive(Debug)]
-pub(crate) struct JoinedRoom {
-    messages: Vec<MessageEvent>,
-    is_direct: bool,
-}
-
 /// One I/O action the engine queues while holding its lock; the caller executes it without the
 /// lock (transport, agent and settings I/O) and applies the result under the lock.
 #[derive(Debug, Clone)]
 pub(crate) enum EngineAction {
+    /// One message, one part at a time: a stop is seen between two attempts.
     Deliver {
         room: String,
-        text: String,
+        parts: VecDeque<String>,
+        /// The first part's transaction id, the same for each of its attempts.
+        txn: String,
+        attempts: u32,
         hook: DeliverHook,
     },
     EditCard {
         room: String,
         event_id: String,
         body: String,
+        attempts: u32,
     },
     CreateRoom {
         name: String,
@@ -309,11 +355,13 @@ pub(crate) enum EngineAction {
     },
     JoinRoom {
         room: String,
+        attempts: u32,
         hook: JoinHook,
     },
     LeaveRoom {
         room: String,
-        notice: Option<String>,
+        attempts: u32,
+        hook: LeaveHook,
     },
     /// Ask the transport whether `user` is a joined member of `room` (for `/open` reuse).
     CheckJoined {
@@ -328,6 +376,15 @@ pub(crate) enum EngineAction {
     TrustPairingDevice {
         user: String,
         device: String,
+        /// The key it had at pairing, once that is known.
+        known_key: Option<String>,
+        /// The room whose messages it must be able to read: they wait behind this.
+        room: String,
+        attempts: u32,
+    },
+    ForgetPairingDevice {
+        user: String,
+        device: String,
     },
     SetRoomTag {
         room: String,
@@ -338,11 +395,14 @@ pub(crate) enum EngineAction {
         chat_id: String,
         request_id: String,
         decision: PermissionDecision,
+        /// The card the user answered: told again when the answer does not arrive.
+        card: Option<CardRef>,
     },
     AnswerQuestion {
         chat_id: String,
         request_id: String,
         answers: Option<Vec<QuestionAnswer>>,
+        card: Option<CardRef>,
     },
     FinishSecretRow {
         chat_id: String,
@@ -352,7 +412,8 @@ pub(crate) enum EngineAction {
     },
     CancelAgent {
         chat_id: String,
-        error_room: Option<String>,
+        /// `/stop`: the room to answer.
+        reply: Option<String>,
     },
     SendAgent {
         chat_id: String,
@@ -419,14 +480,11 @@ pub(crate) struct EngineIo {
 #[derive(Debug)]
 pub(crate) enum ActionResult {
     Unit,
-    Deliver {
-        ok: bool,
-        first_event: Option<EventId>,
-        failed_class: Option<String>,
-    },
+    Deliver(Result<EventId, TransportError>),
     Room(Result<RoomId, TransportError>),
     Joined(Result<JoinedRoom, TransportError>),
-    Trusted(Result<(), TransportError>),
+    Trusted(Result<String, TransportError>),
+    Stopped(Result<bool, String>),
     Edit(Result<(), TransportError>),
     Leave(Result<(), TransportError>),
     Agent(Result<(), String>),
@@ -440,22 +498,41 @@ pub(crate) enum ActionResult {
 impl EngineIo {
     pub(crate) fn execute(&self, action: &EngineAction) -> ActionResult {
         match action {
-            EngineAction::Deliver { room, text, .. } => {
-                execute_deliver(&*self.transport, room, text)
-            }
+            EngineAction::Deliver {
+                room, parts, txn, ..
+            } => ActionResult::Deliver(self.transport.send_message(
+                room,
+                parts.front().map(String::as_str).unwrap_or_default(),
+                txn,
+            )),
             EngineAction::EditCard {
                 room,
                 event_id,
                 body,
+                ..
             } => ActionResult::Edit(self.transport.edit_message(room, event_id, body)),
             EngineAction::CreateRoom { name, invite, .. } => {
                 ActionResult::Room(self.transport.create_encrypted_room(name, invite))
             }
-            EngineAction::JoinRoom { room, hook } => {
-                ActionResult::Joined(execute_join(&*self.transport, room, hook))
+            EngineAction::JoinRoom { room, hook, .. } => {
+                ActionResult::Joined(self.transport.join_room(room, hook.direct_with()))
             }
-            EngineAction::TrustPairingDevice { user, device } => {
-                ActionResult::Trusted(self.transport.trust_pairing_device(user, device))
+            EngineAction::TrustPairingDevice {
+                user,
+                device,
+                known_key,
+                ..
+            } => ActionResult::Trusted(self.transport.trust_pairing_device(
+                user,
+                device,
+                known_key.as_deref(),
+            )),
+            EngineAction::ForgetPairingDevice { user, device } => {
+                if let Err(e) = self.transport.forget_pairing_device(user, device) {
+                    let class = e.kind.class();
+                    log::warn!(target: "gateway", "gateway: pairing trust not taken back ({class})");
+                }
+                ActionResult::Unit
             }
             EngineAction::LeaveRoom { room, .. } => {
                 ActionResult::Leave(self.transport.leave_room(room))
@@ -475,11 +552,13 @@ impl EngineIo {
                 chat_id,
                 request_id,
                 decision,
+                ..
             } => ActionResult::Agent(self.agent.permission(chat_id, request_id, *decision)),
             EngineAction::AnswerQuestion {
                 chat_id,
                 request_id,
                 answers,
+                ..
             } => ActionResult::Agent(self.agent.answer_question(
                 chat_id,
                 request_id,
@@ -495,7 +574,7 @@ impl EngineIo {
                     .finish_secret_row(chat_id, request_id, name, *outcome),
             ),
             EngineAction::CancelAgent { chat_id, .. } => {
-                ActionResult::Agent(self.agent.cancel(chat_id))
+                ActionResult::Stopped(self.agent.cancel(chat_id))
             }
             EngineAction::SendAgent { chat_id, text, .. } => {
                 ActionResult::Agent(self.agent.send(chat_id, text))
@@ -558,89 +637,14 @@ impl EngineIo {
     }
 }
 
-/// Join, then look at who is really in a room its inviter flagged direct: only a room with
-/// nobody else may become a control room. A check that cannot be made fails the join (the room is
-/// left and the user can invite again) rather than trusting the flag.
-fn execute_join(
-    transport: &dyn GatewayTransport,
-    room: &str,
-    hook: &JoinHook,
-) -> Result<JoinedRoom, TransportError> {
-    let messages = transport.join_room(room)?;
-    let is_direct = match hook.direct_with() {
-        Some(user) => transport
-            .is_private_with(room, user)
-            .or_else(|_| transport.is_private_with(room, user))?,
-        None => false,
-    };
-    Ok(JoinedRoom {
-        messages,
-        is_direct,
-    })
-}
-
-/// The one delivery execution (outside the engine lock): split into parts, retry each part twice
-/// under the part's one transaction id, then post one failure line. Returns the first part's
-/// event id on success.
-fn execute_deliver(transport: &dyn GatewayTransport, room: &str, text: &str) -> ActionResult {
-    if text.is_empty() {
-        return ActionResult::Deliver {
-            ok: true,
-            first_event: None,
-            failed_class: None,
-        };
-    }
-    let parts = render::split_message(text, MAX_MESSAGE_BYTES);
-    let mut first = None;
-    for part in parts {
-        let mut sent = None;
-        let mut last = None;
-        let txn_id = new_txn_id();
-        for attempt in 0..3 {
-            match transport.send_message(room, &part, &txn_id) {
-                Ok(id) => {
-                    sent = Some(id);
-                    break;
-                }
-                Err(e) => {
-                    let refused = e.kind == super::transport::TransportErrorKind::Refused;
-                    last = Some(e);
-                    if attempt < 2 && !refused {
-                        continue;
-                    }
-                }
-            }
-        }
-        match sent {
-            Some(id) => {
-                if first.is_none() {
-                    first = Some(id);
-                }
-            }
-            None => {
-                let failed_class = last.map(|e| e.kind.class().to_string());
-                let _ = transport.send_message(room, SEND_FAILURE_LINE, &new_txn_id());
-                return ActionResult::Deliver {
-                    ok: false,
-                    first_event: None,
-                    failed_class,
-                };
-            }
-        }
-    }
-    ActionResult::Deliver {
-        ok: true,
-        first_event: first,
-        failed_class: None,
-    }
-}
-
 const ATTACHMENT_LINE_WINDOW_MS: u64 = 10_000;
 
-/// One message's transaction id. Random, never derived from the text: the same words sent twice
-/// are two messages.
-fn new_txn_id() -> String {
-    uuid::Uuid::new_v4().to_string()
+/// A chat asked back from the device that owns it (`!take`, `!open`).
+struct OwnerAsk {
+    /// When the ask is over at the latest.
+    until: u64,
+    /// `!open`: the control room and the user to open the chat's room for once it is here.
+    open: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -659,6 +663,9 @@ enum PairOutcome {
     Wrong,
     /// Over the per-sender throttle: dropped with no leave and no reply.
     Throttled,
+    /// The right code from a device that is not known yet: nothing it would be answered could be
+    /// read, so the code and the room stay for another try.
+    NoDevice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -671,10 +678,10 @@ enum RoomKind {
 pub struct Engine {
     config: GatewayConfig,
     gateway_dir: PathBuf,
+    data_dir: PathBuf,
     root: PathBuf,
     label: String,
     device_id: String,
-    host_name: String,
     transport: Arc<dyn GatewayTransport>,
     agent: Arc<dyn AgentPort>,
     settings: Option<Arc<dyn SettingsWriter>>,
@@ -683,7 +690,8 @@ pub struct Engine {
     state: GatewayState,
     mode: ConnectionMode,
     pairing_live: Option<LivePairingRoom>,
-    pairing_leave: Option<PendingPairingLeave>,
+    /// The pairing room whose leave is queued.
+    pairing_leave: Option<RoomId>,
     /// A `/pair` setting write is queued; a second `/pair` message in the same batch is ignored
     /// until it applies.
     pairing_pending: bool,
@@ -712,22 +720,34 @@ pub struct Engine {
     turn_error: HashMap<String, String>,
     /// Unacknowledged Error notifications (text, deadline) posted if no TurnFinished follows (G4).
     error_pending: HashMap<String, (String, u64)>,
-    /// Requests resolved before their card delivery was applied (G20): request id -> allowed.
-    resolved_approvals: HashMap<String, bool>,
-    resolved_questions: HashMap<String, bool>,
+    /// The requests whose card is not posted yet, by request id.
+    undelivered: HashMap<String, Undelivered>,
     pending_turns: HashMap<String, VecDeque<PendingTurn>>,
     /// Open chats by id to their canonical project path (the agent's grant scope).
     opened: HashMap<String, String>,
-    outbox: VecDeque<EngineAction>,
-    pending_control_joins: HashSet<String>,
-    /// Chats with a `/take` waiting for their owner, and when that ask is over at the latest.
-    takes: HashMap<String, u64>,
+    outbox: Outbox,
+    /// The last sync failed: nothing for a room is attempted until one succeeds. Not the same as
+    /// `!synced`, which is also true between a login and its first sync.
+    sync_down: bool,
+    /// `user -> room` of the control-room joins under way.
+    pending_control_joins: HashMap<String, RoomId>,
+    /// The chats asked back from their owner, by chat: one ask at a time each.
+    owner_asks: HashMap<String, OwnerAsk>,
+    /// Rooms with no binding that were told so in this process.
+    unbound_told: HashSet<RoomId>,
+    /// Whom a room was for that is bound to nothing now (a removed user's, an unbound one): what
+    /// is still on its way to it is theirs.
+    former_users: HashMap<RoomId, String>,
+    /// How many models were chosen in a room: only the last choice counts.
+    model_turns: HashMap<RoomId, u64>,
     pub counters: GatewayCounters,
     logged_counters: GatewayCounters,
     last_error: Option<String>,
     /// A failed host settings write stays visible in `gateway.status` until a later settings
     /// write succeeds (independent of transport/sync errors, which clear on a good sync).
     settings_error: Option<String>,
+    /// What the user must do before pairing works, until it does.
+    pairing_error: Option<&'static str>,
     last_reconcile: u64,
     /// Has a sync pass succeeded since the session started (status: connecting vs connected)?
     synced: bool,
@@ -735,14 +755,52 @@ pub struct Engine {
     reconcile_calls: u64,
 }
 
-/// One-line refusal for a chat note this host does not own (empty owner = legacy/unowned).
-fn not_owned_message(owner: Option<&str>) -> String {
-    match owner {
-        Some(owner) => {
-            format!("Owned by {owner} — send /take to request it here, or open it on that device.")
-        }
-        None => "This chat has no owner — open it on a device to claim it.".to_string(),
+/// A chat room's name. Room names are not encrypted: the short chat id says nothing about the
+/// note, and it is the one `/chats` prints and `/open` takes.
+fn room_name(chat_id: &str) -> String {
+    format!("Writer chat {}", chat_store::id8(chat_id))
+}
+
+/// A permission mode as `/mode` names it.
+fn mode_line(mode: &str) -> String {
+    match config::permission_mode_words(mode) {
+        Some(words) => format!("Mode: {mode} — {words}."),
+        None => format!("Mode: {mode}"),
     }
+}
+
+/// One message as an outbox action.
+fn message(room: &str, parts: Vec<String>, hook: DeliverHook) -> EngineAction {
+    EngineAction::Deliver {
+        room: room.to_string(),
+        parts: parts.into(),
+        txn: uuid::Uuid::new_v4().to_string(),
+        attempts: 0,
+        hook,
+    }
+}
+
+/// The trust of the device `user` paired with; what waits for `room` stays behind it.
+fn trust_action(user: &str, paired: &PairedDevice, room: &str) -> EngineAction {
+    EngineAction::TrustPairingDevice {
+        user: user.to_string(),
+        device: paired.device_id.clone(),
+        known_key: paired.ed25519.clone(),
+        room: room.to_string(),
+        attempts: 0,
+    }
+}
+
+/// The line for an answer the last run of the host finished and did not send. The chat note has
+/// its text, so no other copy of it is kept.
+fn unsent_answer_line(root: &Path, chat_id: &str) -> String {
+    let note = chat_store::find(root, chat_id).ok().flatten();
+    let rel = note.as_deref().and_then(|p| p.strip_prefix(root).ok());
+    let place = match rel {
+        Some(rel) => format!("the chat's note: {}", rel.to_string_lossy()),
+        None => "the chat's note.".to_string(),
+    };
+    format!("The host restarted before the last answer was sent. It is in {place}")
 }
 
 impl Engine {
@@ -754,7 +812,6 @@ impl Engine {
         root: PathBuf,
         label: String,
         device_id: String,
-        host_name: String,
         transport: Arc<dyn GatewayTransport>,
         agent: Arc<dyn AgentPort>,
         settings: Option<Arc<dyn SettingsWriter>>,
@@ -765,32 +822,59 @@ impl Engine {
         store::ensure_gateway_dir(&gateway_dir)?;
         let state = GatewayState::load(&gateway_dir)?;
         transport.set_allowlist(&config.allowlist);
-        let mut outbox = VecDeque::new();
-        // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21).
-        // Logged out there is nothing to leave with, so arm it without burning an attempt: a
-        // later login re-arms/retries it.
-        let logged_in = transport.status().logged_in;
-        let pairing_leave = state.pairing_room.clone().map(|room| {
-            if logged_in {
-                outbox.push_back(EngineAction::LeaveRoom {
+        // everything queued here waits for a session: with none, the outbox holds room actions
+        // back without using up an attempt
+        let mut outbox = Outbox::default();
+        // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21)
+        let pairing_leave = state.pairing_room.clone();
+        if let Some(room) = pairing_leave.clone() {
+            outbox.push(EngineAction::LeaveRoom {
+                room,
+                attempts: 0,
+                hook: LeaveHook::Pairing,
+            });
+        }
+        // the turns and cards of the last run are gone: say so instead of leaving the room to wait
+        for (chat_id, binding) in &state.chats {
+            for (room, event_id) in &binding.open_cards {
+                outbox.push(EngineAction::EditCard {
                     room: room.clone(),
-                    notice: None,
+                    event_id: event_id.clone(),
+                    body: closed::GONE.to_string(),
+                    attempts: 0,
                 });
             }
-            PendingPairingLeave {
-                room,
-                attempts: if logged_in { 1 } else { 0 },
-                next_at: 0,
-                in_flight: logged_in,
+            let mut lines = Vec::new();
+            if binding.unsent_answer {
+                lines.push(unsent_answer_line(&root, chat_id));
             }
-        });
+            if binding.running {
+                lines.push(RESTARTED_LINE.to_string());
+            }
+            if let (false, Some(room)) = (lines.is_empty(), &binding.active_room) {
+                outbox.push(message(
+                    room,
+                    vec![lines.join("\n")],
+                    DeliverHook::Restarted {
+                        chat_id: chat_id.clone(),
+                    },
+                ));
+            }
+        }
+        for (user, paired) in &state.paired_devices {
+            // one that was given the keys keeps them in the crypto store
+            if paired.failed || paired.ed25519.is_none() {
+                let room = state.control_room_of(user).unwrap_or(user);
+                outbox.push(trust_action(user, paired, room));
+            }
+        }
         let engine = Self {
             config,
             gateway_dir,
+            data_dir: data_dir.to_path_buf(),
             root,
             label,
             device_id,
-            host_name,
             transport,
             agent,
             settings,
@@ -817,17 +901,21 @@ impl Engine {
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
             error_pending: HashMap::new(),
-            resolved_approvals: HashMap::new(),
-            resolved_questions: HashMap::new(),
+            undelivered: HashMap::new(),
             pending_turns: HashMap::new(),
             opened: HashMap::new(),
             outbox,
-            pending_control_joins: HashSet::new(),
-            takes: HashMap::new(),
+            sync_down: false,
+            pending_control_joins: HashMap::new(),
+            owner_asks: HashMap::new(),
+            unbound_told: HashSet::new(),
+            former_users: HashMap::new(),
+            model_turns: HashMap::new(),
             counters: GatewayCounters::default(),
             logged_counters: GatewayCounters::default(),
             last_error: None,
             settings_error: None,
+            pairing_error: None,
             last_reconcile: 0,
             synced: false,
             #[cfg(test)]
@@ -856,8 +944,42 @@ impl Engine {
     /// (pending cards, requested secrets, queued turns/text/error and pending error posts) so
     /// nothing from the chat the host no longer owns can resolve or be delivered.
     pub fn forget_chat(&mut self, chat_id: &str) {
+        let waiting = self.agent.turn_state(chat_id).waiting;
         self.opened.remove(chat_id);
         self.reset_chat_state(chat_id);
+        // the room says where the chat went: its user may be waiting for an answer. Here and not
+        // in the reset, which `/stop` and `/archive` use too
+        let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
+            return;
+        };
+        let owner = self.note_meta(chat_id).ok().and_then(|meta| meta.owner);
+        let name = self.device_name(owner.as_deref().unwrap_or_default());
+        let mut line = format!("Moved to {name}. Send !take to get it back.");
+        if waiting {
+            line.push_str(" Your last message was not run.");
+        }
+        self.deliver(&room, &line);
+    }
+
+    /// The name a room reads for a device: never its id, which means nothing to a user.
+    fn device_name(&self, device_id: &str) -> String {
+        crate::control::devices::list(&self.data_dir)
+            .ok()
+            .and_then(|devices| devices.into_iter().find(|d| d.device_id == device_id))
+            .map(|d| render::escape_md(d.name.trim()))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "another device".to_string())
+    }
+
+    /// One-line refusal for a chat note this host does not own (empty owner = legacy/unowned).
+    fn not_owned_message(&self, owner: Option<&str>) -> String {
+        match owner {
+            Some(owner) => format!(
+                "Owned by {} — send !take to request it here, or open it on that device.",
+                self.device_name(owner)
+            ),
+            None => "This chat has no owner — open it on a device to claim it.".to_string(),
+        }
     }
 
     #[cfg(test)]
@@ -885,9 +1007,11 @@ impl Engine {
     /// nothing pending is `false` (no worker, no timers).
     pub fn wants_worker(&mut self, now: u64) -> bool {
         // without a session nothing can sync: persisted pending state (pairing leave, notices,
-        // turns) stays armed for a later login but never spins the worker or reads pairing.json
+        // turns) stays armed for a later login but never spins the worker or reads pairing.json.
+        // An open card is the exception: its timeout answers the agent
         if !self.transport.status().logged_in {
-            return !self.outbox.is_empty();
+            self.outbox.set_paused(true);
+            return self.outbox.has_ready() || self.next_card_expiry().is_some();
         }
         let desired = self.desired_mode(now);
         self.apply_mode(desired);
@@ -895,6 +1019,23 @@ impl Engine {
             || desired != ConnectionMode::Idle
             || self.has_live_state()
             || !self.outbox.is_empty()
+    }
+
+    /// Logged out, the worker only waits for the next card to expire: when that is.
+    pub fn quiet_until(&self) -> Option<u64> {
+        if self.transport.status().logged_in {
+            return None;
+        }
+        self.next_card_expiry()
+    }
+
+    fn next_card_expiry(&self) -> Option<u64> {
+        self.pending_approvals
+            .values()
+            .map(|p| p.expires_at)
+            .chain(self.pending_questions.values().map(|p| p.expires_at))
+            .chain(self.outbox.card_deadlines())
+            .min()
     }
 
     /// The one masked failure: only the class goes to status and logs, never a Matrix body,
@@ -934,7 +1075,7 @@ impl Engine {
         rollback: Option<GatewayConfig>,
         follow: SettingFollow,
     ) {
-        self.outbox.push_back(EngineAction::SettingString {
+        self.outbox.push(EngineAction::SettingString {
             key: key.to_string(),
             value: value.to_string(),
             rollback: rollback.map(Box::new),
@@ -949,7 +1090,7 @@ impl Engine {
         rollback: Option<GatewayConfig>,
         follow: SettingFollow,
     ) {
-        self.outbox.push_back(EngineAction::SettingList {
+        self.outbox.push(EngineAction::SettingList {
             key: key.to_string(),
             values: values.to_vec(),
             rollback: rollback.map(Box::new),
@@ -993,21 +1134,17 @@ impl Engine {
                 if is_direct {
                     self.state.pairing_room = None;
                     self.state.bind_control(&sender, &room_id);
-                    self.outbox.push_back(EngineAction::SetRoomTag {
+                    self.outbox.push(EngineAction::SetRoomTag {
                         room: room_id.clone(),
                         tag: "writer.control".into(),
                         on: true,
                     });
                 }
-                self.save_state();
+                self.pairing_error = None;
                 // before the reply: the reply and the bot's side of the verification in this room
                 // are encrypted, and an unverified device otherwise gets no key for them
-                if let Some(device) = sender_device {
-                    self.outbox.push_back(EngineAction::TrustPairingDevice {
-                        user: sender,
-                        device,
-                    });
-                }
+                self.remember_paired_device(&sender, sender_device, &room_id);
+                self.save_state();
                 self.deliver(&room_id, "Paired.");
                 if !is_direct {
                     // only a direct room becomes the control room; the group pairing room is left
@@ -1015,6 +1152,66 @@ impl Engine {
                 }
                 let _ = self.sync_mode(now);
             }
+        }
+    }
+
+    /// `user` paired from `device`: it takes the place of an earlier one and is given the keys.
+    fn remember_paired_device(&mut self, user: &str, device: String, room: &str) {
+        let paired = PairedDevice {
+            device_id: device,
+            ..Default::default()
+        };
+        let trust = trust_action(user, &paired, room);
+        let earlier = self
+            .state
+            .paired_devices
+            .insert(user.to_string(), paired.clone())
+            .filter(|earlier| earlier.device_id != paired.device_id);
+        if let Some(earlier) = earlier {
+            self.outbox.push(EngineAction::ForgetPairingDevice {
+                user: user.to_string(),
+                device: earlier.device_id,
+            });
+        }
+        self.outbox.push(trust);
+    }
+
+    /// Record how the trust of the device `user` paired with ended.
+    fn paired_device_settled(&mut self, user: &str, device: &str, key: Option<String>) {
+        let Some(paired) = self
+            .state
+            .paired_devices
+            .get_mut(user)
+            .filter(|p| p.device_id == device)
+        else {
+            return;
+        };
+        let before = paired.clone();
+        paired.failed = key.is_none();
+        if key.is_some() {
+            paired.ed25519 = key;
+        }
+        if *paired != before {
+            self.save_state();
+        }
+    }
+
+    /// A login may have begun a new crypto store, which trusts no device: give every paired one
+    /// the keys again, before anything that waits for its room. A new store learns devices from the
+    /// homeserver, so one whose key was never recorded is not trusted by its id alone.
+    fn trust_paired_devices_again(&mut self, new_store: bool) {
+        self.outbox.withdraw_trusts();
+        let mut unknown = Vec::new();
+        for (user, paired) in &self.state.paired_devices {
+            if new_store && paired.ed25519.is_none() {
+                unknown.push((user.clone(), paired.device_id.clone()));
+                continue;
+            }
+            let room = self.state.control_room_of(user).unwrap_or(user);
+            self.outbox.push_front(trust_action(user, paired, room));
+        }
+        for (user, device) in unknown {
+            self.paired_device_settled(&user, &device, None);
         }
     }
 
@@ -1030,14 +1227,7 @@ impl Engine {
     }
 
     fn queue_error_line(&mut self, room: &str, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.outbox.push_back(EngineAction::Deliver {
-            room: room.to_string(),
-            text: text.to_string(),
-            hook: DeliverHook::Failure,
-        });
+        self.queue_text(room, text, DeliverHook::Failure);
     }
 
     /// The handles to execute queued actions outside the engine lock.
@@ -1055,7 +1245,80 @@ impl Engine {
     /// Take the next queued I/O action (the caller runs it outside the lock, then calls
     /// [`Engine::apply_action`] under the lock).
     pub(crate) fn pop_action(&mut self) -> Option<EngineAction> {
-        self.outbox.pop_front()
+        let away = self.sync_down || !self.transport.status().logged_in;
+        self.outbox.set_paused(away);
+        while let Some(action) = self.outbox.pop() {
+            let withheld = self
+                .addressee(&action)
+                .is_some_and(|user| !self.config.allowed(user));
+            if !withheld {
+                return Some(action);
+            }
+            self.withdraw(action);
+        }
+        None
+    }
+
+    /// The user an action reaches. The one rule of [`Self::pop_action`]: nothing leaves for a user
+    /// who is not on the allowlist at the moment of sending. The bot still leaves rooms and
+    /// declines invites, and a pairing room's user is not on the list yet.
+    fn addressee<'a>(&'a self, action: &'a EngineAction) -> Option<&'a str> {
+        match action {
+            EngineAction::Deliver { room, .. }
+            | EngineAction::EditCard { room, .. }
+            | EngineAction::TakeOverRequest { room_id: room, .. } => self
+                .state
+                .user_of_room(room)
+                .or_else(|| self.former_users.get(room).map(String::as_str)),
+            EngineAction::CreateRoom { invite, .. } => Some(invite),
+            EngineAction::CheckJoined { user, .. }
+            | EngineAction::TrustPairingDevice { user, .. } => Some(user),
+            EngineAction::JoinRoom {
+                hook: JoinHook::Control { sender, .. },
+                ..
+            } => Some(sender),
+            EngineAction::JoinRoom {
+                hook: JoinHook::Pairing { .. },
+                ..
+            }
+            | EngineAction::LeaveRoom { .. }
+            | EngineAction::DeclineInvite { .. }
+            | EngineAction::ForgetPairingDevice { .. }
+            | EngineAction::SetRoomTag { .. }
+            | EngineAction::Permission { .. }
+            | EngineAction::AnswerQuestion { .. }
+            | EngineAction::FinishSecretRow { .. }
+            | EngineAction::CancelAgent { .. }
+            | EngineAction::SendAgent { .. }
+            | EngineAction::CloseChat { .. }
+            | EngineAction::SetModel { .. }
+            | EngineAction::SettingString { .. }
+            | EngineAction::SettingStrings { .. }
+            | EngineAction::SettingList { .. }
+            | EngineAction::FetchExcerpt { .. }
+            | EngineAction::AdoptTakenOver { .. } => None,
+        }
+    }
+
+    /// An action whose user was removed is not made: settle what waited for it.
+    fn withdraw(&mut self, action: EngineAction) {
+        match action {
+            EngineAction::Deliver { hook, .. } => self.settle_message(hook),
+            EngineAction::EditCard { room, event_id, .. } => self.card_edited(&room, &event_id),
+            EngineAction::JoinRoom {
+                hook: JoinHook::Control {
+                    room_id, sender, ..
+                },
+                ..
+            } => {
+                self.pending_control_joins.remove(&sender);
+                self.queue_decline(&room_id);
+            }
+            EngineAction::TakeOverRequest { chat_id, .. } => {
+                self.owner_asks.remove(&chat_id);
+            }
+            _ => {}
+        }
     }
 
     /// Run all queued actions synchronously against the engine's own handles (tests drive the
@@ -1071,21 +1334,33 @@ impl Engine {
     }
 
     fn queue_deliver(&mut self, room: &str, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.outbox.push_back(EngineAction::Deliver {
-            room: room.to_string(),
-            text: text.to_string(),
-            hook: DeliverHook::Plain,
-        });
+        self.queue_text(room, text, DeliverHook::Plain);
     }
 
-    fn queue_permission(&mut self, chat_id: &str, request_id: &str, decision: PermissionDecision) {
-        self.outbox.push_back(EngineAction::Permission {
+    fn queue_text(&mut self, room: &str, text: &str, hook: DeliverHook) {
+        let parts = render::split_message(text, MAX_MESSAGE_BYTES);
+        if !parts.is_empty() {
+            self.outbox.push(message(room, parts, hook));
+        }
+    }
+
+    /// `card` is the card the user answered, `None` when the gateway answered by itself.
+    fn queue_permission(
+        &mut self,
+        chat_id: &str,
+        request_id: &str,
+        decision: PermissionDecision,
+        card: Option<CardRef>,
+    ) {
+        match decision {
+            PermissionDecision::Allow => self.counters.approvals_allowed += 1,
+            PermissionDecision::Deny => self.counters.approvals_denied += 1,
+        }
+        self.outbox.push(EngineAction::Permission {
             chat_id: chat_id.to_string(),
             request_id: request_id.to_string(),
             decision,
+            card,
         });
     }
 
@@ -1094,56 +1369,168 @@ impl Engine {
         chat_id: &str,
         request_id: &str,
         answers: Option<Vec<QuestionAnswer>>,
+        card: Option<CardRef>,
     ) {
-        self.outbox.push_back(EngineAction::AnswerQuestion {
+        self.outbox.push(EngineAction::AnswerQuestion {
             chat_id: chat_id.to_string(),
             request_id: request_id.to_string(),
             answers,
+            card,
         });
     }
 
-    fn queue_leave(&mut self, room: &str) {
-        self.outbox.push_back(EngineAction::LeaveRoom {
+    fn deny(&mut self, chat_id: &str, request_id: &str) {
+        self.queue_permission(chat_id, request_id, PermissionDecision::Deny, None);
+    }
+
+    fn skip(&mut self, chat_id: &str, request_id: &str) {
+        self.queue_answer_question(chat_id, request_id, None, None);
+    }
+
+    /// Take a posted approval card out of play and close it with `status`.
+    fn close_approval(&mut self, request_id: &str, status: &str) -> Option<PendingApproval> {
+        let p = self.pending_approvals.remove(request_id)?;
+        self.card_approvals
+            .remove(&(p.card.room.clone(), p.card.event_id.clone()));
+        self.close_card(&p.card, status);
+        Some(p)
+    }
+
+    /// [`Self::close_approval`] for a question card.
+    fn close_question(&mut self, request_id: &str, status: &str) -> Option<PendingQuestion> {
+        let p = self.pending_questions.remove(request_id)?;
+        self.close_card(&p.card, status);
+        Some(p)
+    }
+
+    /// Answer the agent for a card that will never be posted.
+    fn settle_card(&mut self, hook: DeliverHook) {
+        let (chat_id, request_id, approval) = match hook {
+            DeliverHook::ApprovalCard {
+                chat_id,
+                request_id,
+                ..
+            } => (chat_id, request_id, true),
+            DeliverHook::QuestionCard {
+                chat_id,
+                request_id,
+                ..
+            } => (chat_id, request_id, false),
+            _ => return,
+        };
+        let settled = self
+            .undelivered
+            .remove(&request_id)
+            .is_some_and(|u| u.closed.is_some());
+        if settled {
+            return;
+        }
+        if approval {
+            self.deny(&chat_id, &request_id);
+        } else {
+            self.skip(&chat_id, &request_id);
+        }
+    }
+
+    /// The user's answer did not reach the agent: correct the card and say so.
+    fn answer_lost(&mut self, card: Option<CardRef>) {
+        log::warn!(target: "gateway", "gateway: a card answer was not taken by the agent");
+        if let Some(card) = card {
+            self.close_card(&card, closed::GONE);
+            self.deliver(&card.room, ANSWER_LOST_LINE);
+        }
+    }
+
+    fn queue_leave(&mut self, room: &str, hook: LeaveHook) {
+        self.outbox.push(EngineAction::LeaveRoom {
             room: room.to_string(),
-            notice: None,
+            attempts: 0,
+            hook,
         });
     }
 
-    /// Leave a pairing room while keeping it in persisted state until the leave succeeds, with the
-    /// notice backoff retry (G21).
+    /// Change a chat's binding and save it when that changed something.
+    fn update_binding(&mut self, chat_id: &str, change: impl FnOnce(&mut ChatBinding)) {
+        let Some(binding) = self.state.chats.get_mut(chat_id) else {
+            return;
+        };
+        let before = binding.clone();
+        change(binding);
+        if *binding != before {
+            self.save_state();
+        }
+    }
+
+    /// Record whether a chat's turn is under way, so the next start can say it was lost.
+    fn set_running(&mut self, chat_id: &str, running: bool) {
+        self.update_binding(chat_id, |b| b.running = running);
+    }
+
+    /// Record whether a finished answer of the chat is still not in its room.
+    fn note_unsent_answer(&mut self, chat_id: &str) {
+        let unsent = self.outbox.has_answer(chat_id)
+            || self
+                .pending_turns
+                .get(chat_id)
+                .is_some_and(|turns| turns.iter().any(|t| !t.text.trim().is_empty()));
+        self.update_binding(chat_id, |b| b.unsent_answer = unsent);
+    }
+
+    /// The room read (or can no longer be told) what the last run of the host left behind.
+    fn restart_told(&mut self, chat_id: &str) {
+        self.set_running(chat_id, false);
+        self.note_unsent_answer(chat_id);
+    }
+
+    /// Record a posted card until its closing edit is through.
+    fn card_posted(&mut self, chat_id: &str, card: &CardRef) {
+        if let Some(binding) = self.state.chats.get_mut(chat_id) {
+            binding
+                .open_cards
+                .push((card.room.clone(), card.event_id.clone()));
+            self.save_state();
+        }
+    }
+
+    fn card_edited(&mut self, room: &str, event_id: &str) {
+        let mut changed = false;
+        for binding in self.state.chats.values_mut() {
+            let before = binding.open_cards.len();
+            binding
+                .open_cards
+                .retain(|(r, e)| r != room || e != event_id);
+            changed |= binding.open_cards.len() != before;
+        }
+        if changed {
+            self.save_state();
+        }
+    }
+
+    /// Leave a pairing room while keeping it in persisted state until the leave succeeds (G21).
     fn request_pairing_leave(&mut self, room: &str) {
         if self.state.pairing_room.as_deref() != Some(room) {
             self.state.pairing_room = Some(room.to_string());
             self.save_state();
         }
-        self.pairing_leave = Some(PendingPairingLeave {
-            room: room.to_string(),
-            attempts: 1,
-            next_at: 0,
-            in_flight: true,
-        });
-        self.queue_leave(room);
-    }
-
-    fn queue_notice_leave(&mut self, chat_id: &str, room: &str) {
-        self.outbox.push_back(EngineAction::LeaveRoom {
-            room: room.to_string(),
-            notice: Some(chat_id.to_string()),
-        });
+        self.outbox.withdraw_pairing_join(room);
+        if self.pairing_leave.as_deref() != Some(room) {
+            self.pairing_leave = Some(room.to_string());
+            self.queue_leave(room, LeaveHook::Pairing);
+        }
     }
 
     fn queue_decline(&mut self, room: &str) {
-        self.outbox.push_back(EngineAction::DeclineInvite {
+        self.outbox.push(EngineAction::DeclineInvite {
             room: room.to_string(),
         });
     }
 
-    fn queue_edit_card(&mut self, room: &str, event_id: &str, original: &str, status: &str) {
-        let body = render::card_edit_body(original, status);
-        self.outbox.push_back(EngineAction::EditCard {
-            room: room.to_string(),
-            event_id: event_id.to_string(),
-            body,
+    fn close_card(&mut self, card: &CardRef, status: &str) {
+        self.outbox.push(EngineAction::EditCard {
+            room: card.room.clone(),
+            event_id: card.event_id.clone(),
+            body: render::card_edit_body(&card.body, status),
+            attempts: 0,
         });
     }
 
@@ -1154,7 +1541,7 @@ impl Engine {
         name: &str,
         outcome: SecretOutcome,
     ) {
-        self.outbox.push_back(EngineAction::FinishSecretRow {
+        self.outbox.push(EngineAction::FinishSecretRow {
             chat_id: chat_id.to_string(),
             request_id: request_id.to_string(),
             name: name.to_string(),
@@ -1269,115 +1656,50 @@ impl Engine {
     /// the caller pumps them in order until the outbox is empty.
     pub(crate) fn apply_action(&mut self, action: EngineAction, result: ActionResult, now: u64) {
         match (action, result) {
-            (
-                EngineAction::Deliver { room, hook, .. },
-                ActionResult::Deliver {
-                    ok,
-                    first_event,
-                    failed_class,
-                },
-            ) => self.apply_deliver_result(room, hook, ok, first_event, failed_class, now),
-            (EngineAction::EditCard { .. }, ActionResult::Edit(Err(e))) => {
-                log::warn!(target: "gateway", "gateway: card edit failed ({})", e.kind.class());
+            (action @ EngineAction::Deliver { .. }, ActionResult::Deliver(result)) => {
+                self.apply_deliver_result(action, result, now)
             }
-            (EngineAction::EditCard { .. }, _) => {}
-            (EngineAction::LeaveRoom { room, notice }, ActionResult::Leave(result)) => {
-                match (notice, result) {
-                    (Some(chat_id), Ok(())) => {
-                        self.counters.rooms_left += 1;
-                        let matched = self
-                            .pending_notices
-                            .get(&chat_id)
-                            .is_some_and(|p| p.room_id == room && p.stage == NoticeStage::Leave);
-                        if matched {
-                            if let Some(p) = self.pending_notices.remove(&chat_id) {
-                                match p.kind {
-                                    ChatNoticeKind::Archived => {
-                                        if self.state.active_room_of(&chat_id)
-                                            == Some(room.as_str())
-                                        {
-                                            self.state.archive_active_room(&chat_id);
-                                        } else if let Some(binding) =
-                                            self.state.chats.get_mut(&chat_id)
-                                        {
-                                            // the chat was reopened in a new room while the
-                                            // leave was pending: record the old room only
-                                            if !binding.archived_rooms.contains(&room) {
-                                                binding.archived_rooms.push(room.clone());
-                                            }
-                                        }
-                                        self.counters.archived += 1;
-                                    }
-                                    ChatNoticeKind::Deleted => {
-                                        if self.state.active_room_of(&chat_id)
-                                            == Some(room.as_str())
-                                        {
-                                            self.state.remove_chat(&chat_id);
-                                        }
-                                        self.counters.deleted += 1;
-                                    }
-                                }
-                                self.save_state();
-                                self.log_counter_deltas();
-                            }
-                        }
-                    }
-                    (Some(chat_id), Err(e)) => {
-                        self.last_error = Some(e.kind.class().to_string());
-                        log::warn!(
-                            target: "gateway",
-                            "gateway: notice leave failed ({})",
-                            e.kind.class()
-                        );
-                        if let Some(p) = self.pending_notices.get_mut(&chat_id) {
-                            if p.room_id == room && p.stage == NoticeStage::Leave {
-                                p.in_flight = false;
-                            }
-                        }
-                    }
-                    (None, Ok(())) => {
-                        self.counters.rooms_left += 1;
-                        if self.pairing_leave.as_ref().is_some_and(|p| p.room == room) {
-                            self.pairing_leave = None;
-                            if self.state.pairing_room.as_deref() == Some(room.as_str()) {
-                                self.state.pairing_room = None;
-                                self.save_state();
-                            }
-                        }
-                    }
-                    (None, Err(e)) => {
-                        if self.pairing_leave.as_ref().is_some_and(|p| p.room == room) {
-                            self.last_error = Some(e.kind.class().to_string());
-                            log::warn!(
-                                target: "gateway",
-                                "gateway: pairing room leave failed ({})",
-                                e.kind.class()
-                            );
-                            let exhausted = self
-                                .pairing_leave
-                                .as_ref()
-                                .is_some_and(|p| p.attempts >= NOTICE_RETRY_MAX);
-                            if exhausted {
-                                // the persisted room id stays for the next start
-                                self.pairing_leave = None;
-                                log::warn!(
-                                    target: "gateway",
-                                    "gateway: pairing room leave retries exhausted"
-                                );
-                            } else if let Some(p) = self.pairing_leave.as_mut() {
-                                p.in_flight = false;
-                                p.next_at = now.saturating_add(retry_backoff_ms(p.attempts));
-                            }
-                        }
-                    }
+            (action @ EngineAction::EditCard { .. }, ActionResult::Edit(result)) => {
+                let settled = match result {
+                    Ok(()) => Some(action),
+                    Err(e) => self.room_action_failed("card edit", action, &e, now),
+                };
+                if let Some(EngineAction::EditCard { room, event_id, .. }) = settled {
+                    self.card_edited(&room, &event_id);
                 }
             }
-            (EngineAction::TrustPairingDevice { .. }, ActionResult::Trusted(Err(e))) => {
-                let class = e.kind.class();
-                self.fail(format!("pairing device not trusted ({class})"));
+            (action @ EngineAction::LeaveRoom { .. }, ActionResult::Leave(result)) => {
+                // a refused leave means the bot is not in the room any more
+                let left = !matches!(&result, Err(e) if e.kind != TransportErrorKind::Refused);
+                let settled = match result {
+                    Ok(()) => {
+                        self.counters.rooms_left += 1;
+                        Some(action)
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e.kind.class().to_string());
+                        self.room_action_failed("room leave", action, &e, now)
+                    }
+                };
+                if let Some(EngineAction::LeaveRoom { room, hook, .. }) = settled {
+                    self.finish_leave(&room, hook, left);
+                }
+            }
+            (action @ EngineAction::TrustPairingDevice { .. }, ActionResult::Trusted(result)) => {
+                let (settled, key) = match result {
+                    Ok(key) => (Some(action), Some(key)),
+                    Err(e) => (
+                        self.room_action_failed("pairing device trust", action, &e, now),
+                        None,
+                    ),
+                };
+                if let Some(EngineAction::TrustPairingDevice { user, device, .. }) = settled {
+                    self.paired_device_settled(&user, &device, key);
+                }
             }
             (EngineAction::DeclineInvite { .. }, _)
             | (EngineAction::SetRoomTag { .. }, _)
+            | (EngineAction::ForgetPairingDevice { .. }, _)
             | (EngineAction::TrustPairingDevice { .. }, _) => {}
             (EngineAction::CheckJoined { room, hook, .. }, ActionResult::Membership(result)) => {
                 let reuse = matches!(&result, Ok(true))
@@ -1394,7 +1716,7 @@ impl Engine {
                             e.kind.class()
                         );
                     }
-                    self.queue_leave(&room);
+                    // the old room is left only once the new one is bound
                     self.queue_open_room(
                         &hook.control_room,
                         &hook.sender,
@@ -1403,17 +1725,31 @@ impl Engine {
                     );
                 }
             }
+            (EngineAction::CreateRoom { invite, .. }, ActionResult::Room(Ok(room)))
+                if !self.config.allowed(&invite) =>
+            {
+                // the user was removed while the homeserver made it
+                self.queue_leave(&room, LeaveHook::Plain);
+            }
             (EngineAction::CreateRoom { hook, .. }, ActionResult::Room(result)) => {
                 self.apply_create_result(*hook, result, now)
             }
-            (EngineAction::JoinRoom { room, hook }, ActionResult::Joined(result)) => {
-                self.apply_join_result(room, hook, result, now)
+            (action @ EngineAction::JoinRoom { .. }, ActionResult::Joined(Err(e))) => {
+                // a slow homeserver is not a refusal: the invite stays and is tried again
+                self.last_error = Some(e.kind.class().to_string());
+                if let Some(EngineAction::JoinRoom { room, hook, .. }) =
+                    self.room_action_failed("room join", action, &e, now)
+                {
+                    self.apply_join_result(room, hook, Err(e), now);
+                }
             }
-            (EngineAction::Permission { .. }, ActionResult::Agent(Err(e))) => {
-                log::warn!(target: "gateway", "gateway: permission answer failed ({e})");
+            (EngineAction::JoinRoom { room, hook, .. }, ActionResult::Joined(Ok(messages))) => {
+                self.apply_join_result(room, hook, Ok(messages), now)
             }
-            (EngineAction::Permission { .. }, ActionResult::Agent(Ok(()))) => {}
-            (EngineAction::AnswerQuestion { .. }, ActionResult::Agent(_)) => {}
+            (
+                EngineAction::Permission { card, .. } | EngineAction::AnswerQuestion { card, .. },
+                ActionResult::Agent(Err(_)),
+            ) => self.answer_lost(card),
             (
                 EngineAction::FinishSecretRow {
                     chat_id,
@@ -1441,17 +1777,33 @@ impl Engine {
             }
             (
                 EngineAction::CancelAgent {
-                    error_room: Some(room),
-                    ..
+                    reply: Some(room), ..
                 },
-                ActionResult::Agent(Err(_)),
+                ActionResult::Stopped(result),
             ) => {
-                self.queue_deliver(&room, "Could not stop the turn.");
+                let line = match result {
+                    Err(_) => "Could not stop the turn.",
+                    Ok(true) => "Stopped.",
+                    Ok(false) => "Nothing is running.",
+                };
+                self.queue_deliver(&room, line);
             }
             (EngineAction::CancelAgent { .. }, _) => {}
-            (EngineAction::SendAgent { error_room, .. }, ActionResult::Agent(Err(_))) => {
-                self.queue_deliver(&error_room, "Could not send the message.");
-            }
+            (
+                EngineAction::SendAgent {
+                    chat_id,
+                    error_room,
+                    ..
+                },
+                ActionResult::Agent(result),
+            ) => match result {
+                Ok(()) => self.set_running(&chat_id, true),
+                Err(e) => {
+                    let failure = agent::SendFailure::of(&e);
+                    log::warn!(target: "gateway", "gateway: message not sent ({})", failure.class());
+                    self.queue_deliver(&error_room, failure.line());
+                }
+            },
             (EngineAction::SendAgent { .. }, _) => {}
             (EngineAction::CloseChat { .. }, _) => {}
             (EngineAction::SetModel { room, ok_text, .. }, ActionResult::Agent(result)) => {
@@ -1537,6 +1889,7 @@ impl Engine {
                 }
             }
             (EngineAction::Deliver { .. }, _) => {}
+            (EngineAction::EditCard { .. }, _) => {}
             (EngineAction::LeaveRoom { .. }, _) => {}
             (EngineAction::CheckJoined { .. }, _) => {}
             (EngineAction::CreateRoom { .. }, _) => {}
@@ -1557,7 +1910,8 @@ impl Engine {
             ) => {
                 let agent = Arc::clone(&self.agent);
                 let notify = Arc::clone(&self.notify);
-                let task_chat = chat_id.clone();
+                let asked_chat = chat_id.clone();
+                let task_chat = chat_id;
                 let task_room = room_id.clone();
                 let task_owner = owner_device_id.clone();
                 let spawned = self.spawner.spawn("gateway-takeover", move |token| {
@@ -1574,7 +1928,7 @@ impl Engine {
                 });
                 if let Err(e) = spawned {
                     log::warn!(target: "gateway", "gateway: take-over ask did not start ({e})");
-                    self.takes.remove(&chat_id);
+                    self.owner_asks.remove(&asked_chat);
                     self.deliver(&room_id, "Could not reach that chat's device.");
                 }
             }
@@ -1582,13 +1936,20 @@ impl Engine {
                 EngineAction::AdoptTakenOver {
                     chat_id, room_id, ..
                 },
-                ActionResult::Adopted(Ok(())),
+                ActionResult::Adopted(result),
             ) => {
-                self.opened.remove(&chat_id);
-                self.deliver(&room_id, "Taken over.");
-            }
-            (EngineAction::AdoptTakenOver { room_id, .. }, ActionResult::Adopted(Err(_))) => {
-                self.deliver(&room_id, "Could not take over the chat.");
+                let open = self.owner_asks.remove(&chat_id).and_then(|ask| ask.open);
+                match (result, open) {
+                    (Ok(()), Some((control_room, sender))) => {
+                        self.opened.remove(&chat_id);
+                        self.handle_open(&control_room, &sender, &chat_id, now);
+                    }
+                    (Ok(()), None) => {
+                        self.opened.remove(&chat_id);
+                        self.deliver(&room_id, "Taken over.");
+                    }
+                    (Err(_), _) => self.deliver(&room_id, "Could not take over the chat."),
+                }
             }
             (EngineAction::TakeOverRequest { .. }, _)
             | (EngineAction::AdoptTakenOver { .. }, _) => {}
@@ -1596,150 +1957,248 @@ impl Engine {
         self.log_counter_deltas();
     }
 
+    /// A room action failed: the retry rule puts it back in the queue, or its attempts are used
+    /// up (at once for an answer no attempt can change) and it is given back to settle.
+    fn room_action_failed(
+        &mut self,
+        what: &str,
+        action: EngineAction,
+        e: &TransportError,
+        now: u64,
+    ) -> Option<EngineAction> {
+        log::warn!(target: "gateway", "gateway: {what} failed ({})", e.kind.class());
+        let refused = match e.kind {
+            TransportErrorKind::Refused | TransportErrorKind::Rejected => true,
+            TransportErrorKind::Unconfigured
+            | TransportErrorKind::Auth
+            | TransportErrorKind::Network
+            | TransportErrorKind::RateLimited
+            | TransportErrorKind::Internal => false,
+        };
+        if refused {
+            return Some(action);
+        }
+        match self.outbox.retry(action, now) {
+            Retry::Queued => None,
+            Retry::GaveUp(action) => Some(action),
+        }
+    }
+
     fn apply_deliver_result(
         &mut self,
-        room: String,
-        hook: DeliverHook,
-        ok: bool,
-        first_event: Option<EventId>,
-        failed_class: Option<String>,
+        action: EngineAction,
+        result: Result<EventId, TransportError>,
         now: u64,
     ) {
-        if ok {
-            if !matches!(hook, DeliverHook::Failure) {
-                self.clear_error();
-            }
-            match hook {
-                DeliverHook::Plain | DeliverHook::Failure => {}
-                DeliverHook::Notice {
-                    chat_id,
-                    room_id,
-                    kind,
-                } => {
-                    let matched = self.pending_notices.get(&chat_id).is_some_and(|p| {
-                        p.room_id == room_id && p.kind == kind && p.stage == NoticeStage::Deliver
-                    });
-                    if matched {
-                        if let Some(p) = self.pending_notices.get_mut(&chat_id) {
-                            p.stage = NoticeStage::Leave;
-                            p.in_flight = true;
-                        }
-                        self.queue_notice_leave(&chat_id, &room_id);
-                    }
-                }
-                DeliverHook::ApprovalCard {
-                    chat_id,
-                    request_id,
-                    body,
-                    approvable,
-                    shell,
-                } => {
-                    if shell && !self.config.command_approvals {
-                        // the switch went off while the card was in flight: deny and close it
-                        self.queue_permission(&chat_id, &request_id, PermissionDecision::Deny);
-                        self.counters.approvals_denied += 1;
-                        if let Some(card_event_id) = first_event {
-                            self.queue_edit_card(&room, &card_event_id, &body, "Denied");
-                        }
-                    } else if let Some(allowed) = self.resolved_approvals.remove(&request_id) {
-                        // the request resolved before its card was sent (G20): close it
-                        if let Some(card_event_id) = first_event {
-                            self.queue_edit_card(
-                                &room,
-                                &card_event_id,
-                                &body,
-                                if allowed { "Allowed" } else { "Denied" },
-                            );
-                        }
-                    } else if let Some(card_event_id) = first_event {
-                        self.card_approvals
-                            .insert((room.clone(), card_event_id.clone()), request_id.clone());
-                        self.pending_approvals.insert(
-                            request_id.clone(),
-                            PendingApproval {
-                                request_id,
-                                chat_id,
-                                room_id: room,
-                                card_event_id,
-                                body,
-                                approvable,
-                                shell,
-                                expires_at: now.saturating_add(self.config.approval_timeout_ms()),
-                            },
-                        );
-                    } else {
-                        self.queue_permission(&chat_id, &request_id, PermissionDecision::Deny);
-                        self.counters.approvals_denied += 1;
-                    }
-                }
-                DeliverHook::QuestionCard {
-                    chat_id,
-                    request_id,
-                    body,
-                    questions,
-                } => {
-                    if let Some(answered) = self.resolved_questions.remove(&request_id) {
-                        if let Some(card_event_id) = first_event {
-                            self.queue_edit_card(
-                                &room,
-                                &card_event_id,
-                                &body,
-                                if answered { "Answered" } else { "Skipped" },
-                            );
-                        }
-                    } else if let Some(card_event_id) = first_event {
-                        self.pending_questions.insert(
-                            request_id.clone(),
-                            PendingQuestion {
-                                request_id,
-                                chat_id,
-                                room_id: room,
-                                card_event_id,
-                                body,
-                                questions,
-                                expires_at: now.saturating_add(self.config.approval_timeout_ms()),
-                            },
-                        );
-                    } else {
-                        self.queue_answer_question(&chat_id, &request_id, None);
-                    }
-                }
-            }
-        } else {
-            if let Some(class) = failed_class {
-                log::warn!(target: "gateway", "gateway: send failed ({class})");
-                self.last_error = Some(class);
-            }
-            self.counters.sends_failed += 1;
-            match hook {
-                DeliverHook::Plain | DeliverHook::Failure => {}
-                DeliverHook::Notice {
-                    chat_id,
-                    room_id,
-                    kind,
-                } => {
-                    if let Some(p) = self.pending_notices.get_mut(&chat_id) {
-                        if p.room_id == room_id && p.kind == kind && p.stage == NoticeStage::Deliver
-                        {
-                            p.in_flight = false;
-                        }
-                    }
-                }
-                DeliverHook::ApprovalCard {
-                    chat_id,
-                    request_id,
+        let answer_of = match &action {
+            EngineAction::Deliver {
+                hook: DeliverHook::Answer { chat_id },
+                ..
+            } => Some(chat_id.clone()),
+            _ => None,
+        };
+        match result {
+            Ok(event_id) => {
+                let EngineAction::Deliver {
+                    room,
+                    mut parts,
+                    hook,
                     ..
-                } => {
-                    self.queue_permission(&chat_id, &request_id, PermissionDecision::Deny);
-                    self.counters.approvals_denied += 1;
+                } = action
+                else {
+                    return;
+                };
+                parts.pop_front();
+                if parts.is_empty() {
+                    self.delivered(room, hook, event_id, now);
+                } else {
+                    self.outbox.push_front(message(&room, parts.into(), hook));
                 }
-                DeliverHook::QuestionCard {
-                    chat_id,
-                    request_id,
-                    ..
-                } => {
-                    self.queue_answer_question(&chat_id, &request_id, None);
+            }
+            Err(e) => {
+                self.last_error = Some(e.kind.class().to_string());
+                let refused = e.kind == TransportErrorKind::Refused;
+                if let Some(EngineAction::Deliver { room, hook, .. }) =
+                    self.room_action_failed("send", action, &e, now)
+                {
+                    self.not_delivered(room, hook, refused);
                 }
+            }
+        }
+        if let Some(chat_id) = answer_of {
+            self.note_unsent_answer(&chat_id);
+        }
+    }
+
+    /// Every part of a message is in the room; `event_id` is the last one's.
+    fn delivered(&mut self, room: String, hook: DeliverHook, event_id: EventId, now: u64) {
+        if !matches!(hook, DeliverHook::Failure | DeliverHook::GivenUp) {
+            self.clear_error();
+        }
+        match hook {
+            hook @ (DeliverHook::Plain
+            | DeliverHook::Failure
+            | DeliverHook::GivenUp
+            | DeliverHook::Answer { .. }
+            | DeliverHook::Restarted { .. }
+            | DeliverHook::Notice { .. }) => self.settle_message(hook),
+            DeliverHook::ApprovalCard {
+                chat_id,
+                request_id,
+                body,
+                approvable,
+                shell,
+                ..
+            } => {
+                let settled = self.undelivered.remove(&request_id).and_then(|u| u.closed);
+                let card = CardRef {
+                    room,
+                    event_id,
+                    body,
+                };
+                if let Some(status) = settled {
+                    // the request resolved before its card was sent (G20): close it
+                    self.close_card(&card, status);
+                } else if shell && !self.config.command_approvals {
+                    // the switch went off while the card was in flight: deny and close it
+                    self.deny(&chat_id, &request_id);
+                    self.close_card(&card, closed::DENIED);
+                } else {
+                    self.card_posted(&chat_id, &card);
+                    self.card_approvals.insert(
+                        (card.room.clone(), card.event_id.clone()),
+                        request_id.clone(),
+                    );
+                    self.pending_approvals.insert(
+                        request_id,
+                        PendingApproval {
+                            chat_id,
+                            card,
+                            approvable,
+                            shell,
+                            expires_at: now.saturating_add(self.config.approval_timeout_ms()),
+                        },
+                    );
+                }
+            }
+            DeliverHook::QuestionCard {
+                chat_id,
+                request_id,
+                body,
+                questions,
+                ..
+            } => {
+                let settled = self.undelivered.remove(&request_id).and_then(|u| u.closed);
+                let card = CardRef {
+                    room,
+                    event_id,
+                    body,
+                };
+                if let Some(status) = settled {
+                    self.close_card(&card, status);
+                } else {
+                    self.card_posted(&chat_id, &card);
+                    self.pending_questions.insert(
+                        request_id,
+                        PendingQuestion {
+                            chat_id,
+                            card,
+                            questions,
+                            expires_at: now.saturating_add(self.config.approval_timeout_ms()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// A message was given up. `refused`: the room takes nothing, so no line is tried either.
+    fn not_delivered(&mut self, room: String, hook: DeliverHook, refused: bool) {
+        self.counters.sends_failed += 1;
+        let line = !refused && !matches!(hook, DeliverHook::GivenUp | DeliverHook::Notice { .. });
+        self.settle_message(hook);
+        if line {
+            self.outbox.push_front(message(
+                &room,
+                vec![SEND_FAILURE_LINE.to_string()],
+                DeliverHook::GivenUp,
+            ));
+        }
+    }
+
+    /// A message is through, given up or withdrawn: what waited for it goes on. A posted card is
+    /// the exception, it has its own way in [`Self::delivered`].
+    fn settle_message(&mut self, hook: DeliverHook) {
+        match hook {
+            DeliverHook::Plain | DeliverHook::Failure | DeliverHook::GivenUp => {}
+            DeliverHook::Answer { chat_id } => self.note_unsent_answer(&chat_id),
+            DeliverHook::Restarted { chat_id } => self.restart_told(&chat_id),
+            // told or not, the bot leaves the room
+            DeliverHook::Notice { chat_id, room_id } => {
+                self.queue_leave(&room_id, LeaveHook::Notice { chat_id });
+            }
+            card @ (DeliverHook::ApprovalCard { .. } | DeliverHook::QuestionCard { .. }) => {
+                self.settle_card(card);
+            }
+        }
+    }
+
+    /// The bot left a room (`left`), or gave up trying to.
+    fn finish_leave(&mut self, room: &str, hook: LeaveHook, left: bool) {
+        match hook {
+            LeaveHook::Plain => {}
+            LeaveHook::Notice { chat_id } => self.finish_notice(&chat_id, room),
+            LeaveHook::Pairing => {
+                if self.pairing_leave.as_deref() == Some(room) {
+                    self.pairing_leave = None;
+                }
+                // a room the bot could not leave stays persisted for the next login or start
+                if left && self.state.pairing_room.as_deref() == Some(room) {
+                    self.state.pairing_room = None;
+                    self.save_state();
+                }
+            }
+        }
+    }
+
+    /// The archive/delete notice is through: move or drop the binding.
+    fn finish_notice(&mut self, chat_id: &str, room: &str) {
+        if self
+            .pending_notices
+            .get(chat_id)
+            .is_none_or(|p| p.room_id != room)
+        {
+            return;
+        }
+        let Some(notice) = self.pending_notices.remove(chat_id) else {
+            return;
+        };
+        let active = self.state.active_room_of(chat_id) == Some(room);
+        match notice.kind {
+            ChatNoticeKind::Archived => {
+                if active {
+                    self.state.archive_active_room(chat_id);
+                } else {
+                    // the chat was reopened in a new room while the leave was pending
+                    self.record_archived_room(chat_id, room);
+                }
+                self.counters.archived += 1;
+            }
+            ChatNoticeKind::Deleted => {
+                if active {
+                    self.state.remove_chat(chat_id);
+                }
+                self.counters.deleted += 1;
+            }
+        }
+        self.save_state();
+        self.log_counter_deltas();
+    }
+
+    fn record_archived_room(&mut self, chat_id: &str, room: &str) {
+        if let Some(binding) = self.state.chats.get_mut(chat_id) {
+            if !binding.archived_rooms.iter().any(|r| r == room) {
+                binding.archived_rooms.push(room.to_string());
             }
         }
     }
@@ -1755,14 +2214,15 @@ impl Engine {
                 self.counters.rooms_created += 1;
                 match hook {
                     CreateHook::New {
+                        chat_id,
                         control_room,
                         project_name,
                         project_path,
                         backend,
                         model,
                         project_agent_ignored,
+                        stale_project,
                     } => {
-                        let chat_id = uuid::Uuid::new_v4().to_string();
                         let created = self.create_chat_note(
                             &chat_id,
                             Some(backend.as_str()),
@@ -1789,13 +2249,21 @@ impl Engine {
                                         format!("Agent: {backend}")
                                     },
                                 );
+                                if let Some(name) = stale_project {
+                                    self.queue_deliver(
+                                        &control_room,
+                                        &format!(
+                                            "Default project {name} was not found; using the vault."
+                                        ),
+                                    );
+                                }
                                 self.queue_deliver(
                                     &control_room,
                                     &format!("https://matrix.to/#/{room}"),
                                 );
                             }
                             Err(_) => {
-                                self.queue_leave(&room);
+                                self.queue_leave(&room, LeaveHook::Plain);
                                 self.queue_deliver(&control_room, "Could not create the chat.");
                             }
                         }
@@ -1805,6 +2273,14 @@ impl Engine {
                         chat_id,
                         meta,
                     } => {
+                        // a pending notice already leaves the old room itself
+                        let old = self
+                            .state
+                            .active_room_of(&chat_id)
+                            .filter(|_| !self.pending_notices.contains_key(&chat_id))
+                            .map(str::to_string);
+                        // a card in the old room could not be answered from the new one
+                        self.close_chat_cards(&chat_id);
                         self.state.bind_chat(&chat_id, &room);
                         let user = self
                             .state
@@ -1814,6 +2290,10 @@ impl Engine {
                         self.save_state();
                         self.ensure_agent_open(&chat_id, &meta);
                         self.queue_deliver(&control_room, &format!("https://matrix.to/#/{room}"));
+                        if let Some(old) = old {
+                            self.queue_deliver(&old, "This chat moved to a new room.");
+                            self.queue_leave(&old, LeaveHook::Plain);
+                        }
                     }
                 }
             }
@@ -1850,8 +2330,9 @@ impl Engine {
                         messages,
                         is_direct,
                     }) => {
-                        if !is_direct {
-                            // other people are in it: a group room is declined, as its invite is
+                        if !is_direct || !self.config.allowed(&sender) {
+                            // other people are in it: a group room is declined, as its invite is;
+                            // so is the room of a user removed while the bot joined it
                             self.counters.ignored += 1;
                             self.queue_decline(&room_id);
                         } else {
@@ -1865,7 +2346,7 @@ impl Engine {
                             self.state.bind_control(&sender, &room_id);
                             self.save_state();
                             if let Some(old) = previous {
-                                self.queue_leave(&old);
+                                self.queue_leave(&old, LeaveHook::Plain);
                             }
                             for msg in messages {
                                 self.handle_message(msg, now);
@@ -1912,7 +2393,7 @@ impl Engine {
                                 break;
                             }
                             PairOutcome::Wrong => wrong = true,
-                            PairOutcome::Throttled => {}
+                            PairOutcome::Throttled | PairOutcome::NoDevice => {}
                         }
                     }
                     if wrong && !paired && !self.pairing_pending && self.pairing_live.is_some() {
@@ -1960,13 +2441,31 @@ impl Engine {
             .collect();
         for chat_id in removed {
             self.reset_chat_state(&chat_id);
-            self.outbox.push_back(EngineAction::CancelAgent {
+            self.outbox.push(EngineAction::CancelAgent {
                 chat_id: chat_id.clone(),
-                error_room: None,
+                reply: None,
             });
             self.opened.remove(&chat_id);
             self.pending_notices.remove(&chat_id);
-            self.state.detach_chat_room(&chat_id);
+            let user = self.state.chats[&chat_id].user_id.clone();
+            if let Some((room, user)) = self.state.detach_chat_room(&chat_id).zip(user) {
+                self.former_users.insert(room, user);
+            }
+        }
+        let paired_out: Vec<String> = self
+            .state
+            .paired_devices
+            .keys()
+            .filter(|user| !self.config.allowed(user))
+            .cloned()
+            .collect();
+        for user in &paired_out {
+            if let Some(paired) = self.state.paired_devices.remove(user) {
+                self.outbox.push(EngineAction::ForgetPairingDevice {
+                    user: user.clone(),
+                    device: paired.device_id,
+                });
+            }
         }
         // fail closed: turning command approvals off revokes every pending shell card (its Allow
         // reaction can no longer run a shell command)
@@ -1978,16 +2477,12 @@ impl Engine {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in shell_ids {
-                if let Some(p) = self.pending_approvals.remove(&id) {
-                    self.card_approvals
-                        .remove(&(p.room_id.clone(), p.card_event_id.clone()));
-                    self.queue_permission(&p.chat_id, &p.request_id, PermissionDecision::Deny);
-                    self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Denied");
-                    self.counters.approvals_denied += 1;
+                if let Some(p) = self.close_approval(&id, closed::DENIED) {
+                    self.deny(&p.chat_id, &id);
                 }
             }
         }
-        if !self.state.chats.is_empty() {
+        if !self.state.chats.is_empty() || !paired_out.is_empty() {
             self.save_state();
         }
         self.sync_mode(now);
@@ -2051,12 +2546,8 @@ impl Engine {
             {
                 return;
             }
-            self.pairing_leave = Some(PendingPairingLeave {
-                room,
-                attempts: 0,
-                next_at: 0,
-                in_flight: false,
-            });
+            self.pairing_leave = Some(room.clone());
+            self.queue_leave(&room, LeaveHook::Pairing);
         }
     }
 
@@ -2090,6 +2581,7 @@ impl Engine {
     /// Issue the new pairing code and apply the connection mode.
     pub fn finish_pairing_code(&mut self, now: u64) -> Result<store::IssuedPairingCode, String> {
         let issued = store::issue_pairing(&self.gateway_dir, now)?;
+        self.pairing_error = None;
         self.sync_mode(now);
         Ok(issued)
     }
@@ -2197,7 +2689,6 @@ impl Engine {
     /// Commit a successful login whose host settings are already saved: apply the entries to the
     /// in-memory config and recompute the connection mode.
     pub fn finish_login(&mut self, info: &LoginInfo, entries: &[(String, String)], now: u64) {
-        let _ = info;
         for (key, value) in entries {
             self.apply_setting_string_ok(key, value, now);
         }
@@ -2207,9 +2698,10 @@ impl Engine {
         }
         self.clear_error();
         self.synced = false;
+        self.sync_down = false;
         self.sync_mode(now);
         self.rearm_pairing_leave();
-        self.retry_pairing_leave(now);
+        self.trust_paired_devices_again(info.verify_again);
     }
 
     /// Record a class-only transport failure on the `gateway.status` error field.
@@ -2263,9 +2755,20 @@ impl Engine {
             last_error: self
                 .settings_error
                 .clone()
+                .or_else(|| self.pairing_error.map(str::to_string))
+                .or_else(|| self.paired_device_error())
                 .or_else(|| self.last_error.clone())
                 .or(transport_status.last_error),
         }
+    }
+
+    /// Derived from the record, so a good sync does not hide it.
+    fn paired_device_error(&self) -> Option<String> {
+        self.state
+            .paired_devices
+            .values()
+            .any(|p| p.failed)
+            .then(|| PAIRED_DEVICE_LINE.to_string())
     }
 
     // ---- the worker's one sync pass ----------------------------------------------------
@@ -2310,6 +2813,7 @@ impl Engine {
                     self.handle_transport_event(event, now);
                 }
                 self.synced = true;
+                self.sync_down = false;
                 self.clear_error();
                 true
             }
@@ -2317,6 +2821,7 @@ impl Engine {
                 log::warn!(target: "gateway", "gateway: sync failed ({})", e.kind.class());
                 self.last_error = Some(e.kind.class().to_string());
                 self.synced = false;
+                self.sync_down = true;
                 false
             }
         };
@@ -2329,8 +2834,12 @@ impl Engine {
     /// flush, and the note reconcile (archive/delete).
     pub fn tick(&mut self, now: u64) {
         let _ = self.sync_mode(now);
-        self.retry_pairing_leave(now);
-        self.retry_pending_notices(now);
+        if self.mode == ConnectionMode::Idle {
+            // no sync runs in this mode, so the last one says nothing about now
+            self.sync_down = false;
+        }
+        self.drop_unwanted_notices(now);
+        self.outbox.release(now);
         // an Error that no TurnFinished followed is posted on its own (G4)
         let errors: Vec<(String, String)> = self
             .error_pending
@@ -2341,6 +2850,7 @@ impl Engine {
         for (chat_id, text) in errors {
             self.error_pending.remove(&chat_id);
             self.turn_error.remove(&chat_id);
+            self.set_running(&chat_id, false);
             if let Some(room) = self.state.active_room_of(&chat_id).map(str::to_string) {
                 self.deliver(&room, &text);
             }
@@ -2352,6 +2862,7 @@ impl Engine {
             if expired {
                 let room = live.room_id.clone();
                 self.pairing_live = None;
+                self.pairing_error = None;
                 self.request_pairing_leave(&room);
             }
         }
@@ -2363,12 +2874,8 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            if let Some(p) = self.pending_approvals.remove(&id) {
-                self.card_approvals
-                    .remove(&(p.room_id.clone(), p.card_event_id.clone()));
-                self.queue_permission(&p.chat_id, &p.request_id, PermissionDecision::Deny);
-                self.queue_edit_card(&p.room_id, &p.card_event_id, &p.body, "Denied");
-                self.counters.approvals_denied += 1;
+            if let Some(p) = self.close_approval(&id, closed::TIMED_OUT) {
+                self.deny(&p.chat_id, &id);
             }
         }
         // question timeouts resolve as skipped/denied
@@ -2379,10 +2886,13 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            if let Some(p) = self.pending_questions.remove(&id) {
-                self.queue_answer_question(&p.chat_id, &p.request_id, None);
-                self.queue_edit_card(&p.room_id, &p.card_event_id, &p.body, "Skipped");
+            if let Some(p) = self.close_question(&id, closed::TIMED_OUT) {
+                self.skip(&p.chat_id, &id);
             }
+        }
+        // a card that never reached the room answers its agent at the same deadline
+        for hook in self.outbox.take_cards(|_, expires_at| now >= expires_at) {
+            self.settle_card(hook);
         }
         // pending turns whose TurnChanges did not arrive in time
         let due: Vec<String> = self
@@ -2407,14 +2917,10 @@ impl Engine {
 
     // ---- message delivery --------------------------------------------------------------
 
-    /// Send one message to a room (queued; `execute_deliver` splits at 16 KiB, retries each part
-    /// twice then posts one failure line). The action runs outside the engine lock.
+    /// Send one message to a room (queued, split at 16 KiB; the outbox retries each part and one
+    /// failure line follows a message that is given up). The action runs outside the engine lock.
     fn deliver(&mut self, room_id: &str, text: &str) {
         self.queue_deliver(room_id, text);
-    }
-
-    fn edit_card(&mut self, room_id: &str, event_id: &str, original: &str, status: &str) {
-        self.queue_edit_card(room_id, event_id, original, status);
     }
 
     // ---- transport events --------------------------------------------------------------
@@ -2426,6 +2932,17 @@ impl Engine {
             TransportEvent::Reaction(r) => self.handle_reaction(r, now),
             TransportEvent::Membership(m) => self.handle_membership(m),
             TransportEvent::Invite(i) => self.handle_invite(i, now),
+            TransportEvent::Gap { room_id } => {
+                if matches!(
+                    self.room_kind(&room_id),
+                    Some(RoomKind::Chat | RoomKind::Control)
+                ) {
+                    self.deliver(
+                        &room_id,
+                        "Some messages may have been missed. Send them again.",
+                    );
+                }
+            }
             TransportEvent::Ignored => {
                 self.counters.ignored += 1;
             }
@@ -2460,11 +2977,14 @@ impl Engine {
         }
     }
 
-    fn turn_rate_ok(&mut self, user: &str, now: u64) -> bool {
-        if self
-            .turn_rate
-            .allow(user, now, USER_TURNS_PER_MINUTE, USER_TURN_WINDOW_MS)
-        {
+    fn turn_rate_ok(&mut self, m: &MessageEvent, now: u64) -> bool {
+        if self.turn_rate.allow_at(
+            &m.sender,
+            m.sent_at.unwrap_or(now),
+            now,
+            USER_TURNS_PER_MINUTE,
+            USER_TURN_WINDOW_MS,
+        ) {
             true
         } else {
             self.counters.rate_limited += 1;
@@ -2475,7 +2995,11 @@ impl Engine {
     /// A photo, file, voice note or video in a bound room from someone the bot answers: one line
     /// that it cannot read it. Anyone else gets the silence every other event gets.
     fn handle_attachment(&mut self, m: MessageEvent, now: u64) {
-        let Some(kind) = self.admit(&m) else {
+        let Some(kind) = self
+            .admit(&m)
+            .then(|| self.known_room(&m.room_id))
+            .flatten()
+        else {
             return;
         };
         if kind != RoomKind::Pairing
@@ -2488,14 +3012,13 @@ impl Engine {
         }
     }
 
-    /// The checks every incoming room event passes first: not seen before, encrypted, and in a
-    /// room the gateway knows.
-    fn admit(&mut self, m: &MessageEvent) -> Option<RoomKind> {
+    /// The checks every incoming room event passes first: not seen before, and encrypted.
+    fn admit(&mut self, m: &MessageEvent) -> bool {
         if !m.event_id.is_empty() {
             let key = (m.room_id.clone(), m.event_id.clone());
             if !self.seen_events.insert(key.clone()) {
                 self.counters.ignored += 1;
-                return None;
+                return false;
             }
             self.seen_event_order.push_back(key);
             if self.seen_event_order.len() > 4096 {
@@ -2507,9 +3030,14 @@ impl Engine {
         if !m.encrypted {
             self.counters.refused_unencrypted += 1;
             self.counters.ignored += 1;
-            return None;
+            return false;
         }
-        let kind = self.room_kind(&m.room_id);
+        true
+    }
+
+    /// [`Self::room_kind`], counting an event of a room the gateway does not know as ignored.
+    fn known_room(&mut self, room_id: &str) -> Option<RoomKind> {
+        let kind = self.room_kind(room_id);
         if kind.is_none() {
             self.counters.ignored += 1;
         }
@@ -2529,7 +3057,11 @@ impl Engine {
     }
 
     fn handle_message(&mut self, m: MessageEvent, now: u64) {
-        let Some(kind) = self.admit(&m) else {
+        if !self.admit(&m) {
+            return;
+        }
+        let Some(kind) = self.known_room(&m.room_id) else {
+            self.tell_unbound(&m);
             return;
         };
         match kind {
@@ -2548,6 +3080,35 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// A room this gateway has no chat for (its state was lost, or its user was removed and added
+    /// back) says so once per process, to an allowed and verified sender only.
+    fn tell_unbound(&mut self, m: &MessageEvent) {
+        // the room is about to become the sender's control room
+        if self.pending_control_joins.get(&m.sender) == Some(&m.room_id) {
+            return;
+        }
+        if !policy::sender_allowed(
+            &self.config,
+            &m.sender,
+            m.sender_device.as_deref(),
+            m.device_verified,
+        ) || !self.unbound_told.insert(m.room_id.clone())
+        {
+            return;
+        }
+        self.former_users
+            .insert(m.room_id.clone(), m.sender.clone());
+        let next = if self.state.control_room_of(&m.sender).is_some() {
+            "Use !chats in the control room."
+        } else {
+            "Invite the bot to a new direct chat."
+        };
+        self.deliver(
+            &m.room_id,
+            &format!("This room is no longer linked to a chat. {next}"),
+        );
     }
 
     fn handle_pairing_message(&mut self, m: &MessageEvent, now: u64) {
@@ -2601,6 +3162,12 @@ impl Engine {
             self.counters.pairing_refused += 1;
             return PairOutcome::Wrong;
         }
+        let device = m.sender_device.as_deref().map(str::trim);
+        let Some(device) = device.filter(|d| !d.is_empty()) else {
+            log::warn!(target: "gateway", "gateway: a valid pairing code came from an unknown device");
+            self.pairing_error = Some(PAIR_AGAIN_LINE);
+            return PairOutcome::NoDevice;
+        };
         self.pairing_pending = true;
         let rollback = self.config.clone();
         self.config.allow_once(&m.sender);
@@ -2613,7 +3180,7 @@ impl Engine {
             SettingFollow::Pair {
                 room_id: live.room_id.clone(),
                 sender: m.sender.clone(),
-                sender_device: m.sender_device.clone(),
+                sender_device: device.to_string(),
                 is_direct: live.is_direct,
             },
         );
@@ -2627,21 +3194,32 @@ impl Engine {
             self.queue_decline(&invite.room_id);
             return;
         }
+        // an invite reported again while its join is under way
+        let joining = self.pending_control_joins.get(&invite.sender) == Some(&invite.room_id)
+            || self
+                .pairing_live
+                .as_ref()
+                .is_some_and(|live| live.room_id == invite.room_id);
+        if joining {
+            return;
+        }
         if self.config.allowed(&invite.sender) {
             // an allowlisted user's encrypted direct (DM) invite joins as their control room
             // when they have none yet and there is no join in flight; any other invite (including
             // an encrypted non-direct group room) is declined without joining
             if self.state.control_room_of(&invite.sender) == Some(invite.room_id.as_str())
-                || self.pending_control_joins.contains(&invite.sender)
+                || self.pending_control_joins.contains_key(&invite.sender)
                 || !invite.is_direct
             {
                 self.queue_decline(&invite.room_id);
                 return;
             }
-            self.pending_control_joins.insert(invite.sender.clone());
             let room_id = invite.room_id.clone();
-            self.outbox.push_back(EngineAction::JoinRoom {
+            self.pending_control_joins
+                .insert(invite.sender.clone(), room_id.clone());
+            self.outbox.push(EngineAction::JoinRoom {
                 room: invite.room_id.clone(),
+                attempts: 0,
                 hook: JoinHook::Control {
                     room_id,
                     sender: invite.sender.clone(),
@@ -2693,8 +3271,9 @@ impl Engine {
         });
         self.state.pairing_room = Some(invite.room_id.clone());
         self.save_state();
-        self.outbox.push_back(EngineAction::JoinRoom {
+        self.outbox.push(EngineAction::JoinRoom {
             room: invite.room_id.clone(),
+            attempts: 0,
             hook: JoinHook::Pairing {
                 room_id: invite.room_id.clone(),
                 sender: invite.sender.clone(),
@@ -2754,7 +3333,9 @@ impl Engine {
             self.counters.ignored += 1;
             return;
         };
-        if !self.chat_owned_by_host(&chat_id) {
+        // a note that cannot be read right now does not lose the answer: the card is still ours
+        // (a handoff closes it)
+        if self.ownership(&chat_id) == Ownership::NotOurs {
             self.counters.ignored += 1;
             return;
         }
@@ -2786,7 +3367,7 @@ impl Engine {
             self.card_approvals.remove(&key);
             return;
         };
-        if pending.chat_id != chat_id || pending.room_id != r.room_id {
+        if pending.chat_id != chat_id || pending.card.room != r.room_id {
             self.counters.ignored += 1;
             return;
         }
@@ -2798,61 +3379,91 @@ impl Engine {
             self.counters.ignored += 1;
             return;
         }
-        let Some(p) = self.pending_approvals.remove(&request_id) else {
-            return;
-        };
-        self.card_approvals.remove(&key);
-        self.queue_permission(&chat_id, &p.request_id, decision);
         let status = match decision {
-            PermissionDecision::Allow => {
-                self.counters.approvals_allowed += 1;
-                "Allowed"
-            }
-            PermissionDecision::Deny => {
-                self.counters.approvals_denied += 1;
-                "Denied"
-            }
+            PermissionDecision::Allow => closed::ALLOWED,
+            PermissionDecision::Deny => closed::DENIED,
         };
-        self.edit_card(&p.room_id, &p.card_event_id, &p.body, status);
+        if let Some(p) = self.close_approval(&request_id, status) {
+            self.queue_permission(&chat_id, &request_id, decision, Some(p.card));
+        }
         let _ = now;
     }
 
     // ---- chat room ---------------------------------------------------------------------
 
-    /// Is `chat_id`'s note still present and owned by this host? Reads only the note head.
-    fn chat_owned_by_host(&self, chat_id: &str) -> bool {
-        let Ok((_, text)) = chat_store::load(&self.root, chat_id) else {
-            return false;
+    fn note_meta(&self, chat_id: &str) -> Result<ChatMeta, NoteError> {
+        let (_, text) = chat_store::load(&self.root, chat_id).map_err(|e| match e {
+            ChatStoreError::NotFound(_) => NoteError::NotFound,
+            _ => NoteError::Unreadable,
+        })?;
+        match chat_store::meta_from_text(&text) {
+            Ok(Some(meta)) => Ok(meta),
+            _ => Err(NoteError::Unreadable),
+        }
+    }
+
+    /// [`Self::note_meta`] for a chat the user is about to use: a note no device owns becomes
+    /// this host's, so the user is never sent to a device to claim it.
+    fn claimed_meta(&mut self, chat_id: &str, now: u64) -> Result<ChatMeta, NoteError> {
+        let meta = self.note_meta(chat_id)?;
+        if meta.owner.is_some() {
+            return Ok(meta);
+        }
+        let claimed = chat_store::claim_if_unowned(
+            &self.root,
+            chat_id,
+            &self.device_id,
+            now as i64,
+            &self.writes(),
+        );
+        if claimed.is_err() {
+            log::warn!(target: "gateway", "gateway: an unowned chat could not be claimed");
+        }
+        self.note_meta(chat_id)
+    }
+
+    fn ownership(&self, chat_id: &str) -> Ownership {
+        match self.note_meta(chat_id) {
+            Ok(meta) if meta.owner.as_deref() == Some(self.device_id.as_str()) => Ownership::Ours,
+            Ok(_) | Err(NoteError::NotFound) => Ownership::NotOurs,
+            Err(NoteError::Unreadable) => Ownership::Unreadable,
+        }
+    }
+
+    /// Read a chat room's note, answering the room when that is not possible. `claim` is the time
+    /// of an action that makes a note no device owns this host's.
+    fn room_note(&mut self, chat_id: &str, room_id: &str, claim: Option<u64>) -> Option<ChatMeta> {
+        let meta = match claim {
+            Some(now) => self.claimed_meta(chat_id, now),
+            None => self.note_meta(chat_id),
         };
-        let Ok(Some(meta)) = chat_store::meta_from_text(&text) else {
-            return false;
-        };
-        meta.owner.as_deref() == Some(self.device_id.as_str())
+        match meta {
+            Ok(meta) => Some(meta),
+            Err(NoteError::NotFound) => {
+                self.deleted_chat(chat_id, room_id);
+                None
+            }
+            Err(NoteError::Unreadable) => {
+                self.deliver(room_id, "That chat's note could not be read.");
+                None
+            }
+        }
     }
 
     /// Check the chat note exists and is owned by this host. `None` when a reply was already sent
-    /// (deleted or owned elsewhere); `Some(meta)` when it is ours to drive.
-    fn chat_note_gate(&mut self, chat_id: &str, room_id: &str, now: u64) -> Option<ChatMeta> {
-        let text = match chat_store::load(&self.root, chat_id) {
-            Ok((_, text)) => text,
-            Err(ChatStoreError::NotFound(_)) => {
-                self.deleted_chat(chat_id, room_id);
-                return None;
-            }
-            Err(_) => {
-                self.deliver(room_id, "That chat's note could not be read.");
-                return None;
-            }
-        };
-        let meta = match chat_store::meta_from_text(&text) {
-            Ok(Some(meta)) => meta,
-            _ => {
-                self.deliver(room_id, "That chat's note could not be read.");
-                return None;
-            }
-        };
-        if meta.owner.as_deref() != Some(self.device_id.as_str()) {
-            self.deliver(room_id, &not_owned_message(meta.owner.as_deref()));
+    /// (deleted or owned elsewhere); `Some(meta)` when it is ours to drive. Without `claim` (a
+    /// command that only reads) a note no device owns passes as it is.
+    fn chat_note_gate(
+        &mut self,
+        chat_id: &str,
+        room_id: &str,
+        claim: Option<u64>,
+    ) -> Option<ChatMeta> {
+        let meta = self.room_note(chat_id, room_id, claim)?;
+        let reads_unowned = claim.is_none() && meta.owner.is_none();
+        if meta.owner.as_deref() != Some(self.device_id.as_str()) && !reads_unowned {
+            let line = self.not_owned_message(meta.owner.as_deref());
+            self.deliver(room_id, &line);
             return None;
         }
         if meta.archived_at.is_some() {
@@ -2860,7 +3471,6 @@ impl Engine {
             self.archive_chat(chat_id, room_id);
             return None;
         }
-        let _ = now;
         Some(meta)
     }
 
@@ -2896,17 +3506,17 @@ impl Engine {
                 self.answer_pending_question(chat_id, &m.room_id, &m.body);
                 return;
             }
-            if !self.turn_rate_ok(&m.sender, now) {
+            if !self.turn_rate_ok(m, now) {
                 self.deliver(&m.room_id, "Too many messages; wait a minute.");
                 return;
             }
-            let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+            let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, Some(now)) else {
                 return;
             };
             self.ensure_agent_open(chat_id, &meta);
             // flush any finished turn waiting for its changes before starting a new one
             self.flush_turn(chat_id);
-            self.outbox.push_back(EngineAction::SendAgent {
+            self.outbox.push(EngineAction::SendAgent {
                 chat_id: chat_id.to_string(),
                 text: m.body.clone(),
                 error_room: m.room_id.clone(),
@@ -2929,57 +3539,61 @@ impl Engine {
                 self.deliver(&m.room_id, &text);
             }
             Command::Stop => {
-                let Some(_) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                let Some(_) = self.chat_note_gate(chat_id, &m.room_id, None) else {
                     return;
                 };
+                // an answer that is already finished is not what is being stopped
+                self.flush_all_turns(chat_id);
                 self.reset_chat_state(chat_id);
-                self.outbox.push_back(EngineAction::CancelAgent {
+                self.outbox.push(EngineAction::CancelAgent {
                     chat_id: chat_id.to_string(),
-                    error_room: Some(m.room_id.clone()),
+                    reply: Some(m.room_id.clone()),
                 });
             }
             Command::Model { id } => {
-                let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                // only a choice makes an unowned note this host's: a listing is a read
+                let claim = id.as_ref().map(|_| now);
+                let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, claim) else {
+                    return;
+                };
+                let backend = meta
+                    .backend
+                    .clone()
+                    .unwrap_or_else(|| self.agent.default_agent());
+                let ask = |choose: Option<String>, turn: u64| ModelAsk {
+                    room_id: m.room_id.clone(),
+                    backend,
+                    chat_id: Some(chat_id.to_string()),
+                    choose,
+                    turn,
+                };
+                let Some(id) = id else {
+                    self.ask_models(ask(None, 0));
                     return;
                 };
                 // validate the shared safe-model predicate before opening the agent or touching
                 // the note/state; an invalid or empty name answers at once with nothing queued
-                if let Some(id) = &id {
-                    let trimmed = id.trim();
-                    if trimmed.is_empty()
-                        || (!trimmed.eq_ignore_ascii_case("default")
-                            && !crate::agent::session::valid_model_name(trimmed))
-                    {
-                        self.deliver(&m.room_id, "Could not set the model.");
-                        return;
-                    }
+                let id = id.trim();
+                let reset = id.eq_ignore_ascii_case("default");
+                if id.is_empty() || (!reset && !crate::agent::session::valid_model_name(id)) {
+                    self.deliver(&m.room_id, "Could not set the model.");
+                    return;
                 }
                 self.ensure_agent_open(chat_id, &meta);
-                match id {
-                    Some(id) if id.trim().eq_ignore_ascii_case("default") => {
-                        self.outbox.push_back(EngineAction::SetModel {
-                            chat_id: chat_id.to_string(),
-                            model: None,
-                            room: m.room_id.clone(),
-                            ok_text: "Model reset to the agent default.".into(),
-                        });
-                    }
-                    choose => {
-                        let backend = meta
-                            .backend
-                            .clone()
-                            .unwrap_or_else(|| self.agent.default_agent());
-                        self.ask_models(ModelAsk {
-                            room_id: m.room_id.clone(),
-                            backend,
-                            chat_id: Some(chat_id.to_string()),
-                            choose: choose.map(|id| id.trim().to_string()),
-                        });
-                    }
+                let turn = self.next_model_turn(&m.room_id);
+                if reset {
+                    self.outbox.push(EngineAction::SetModel {
+                        chat_id: chat_id.to_string(),
+                        model: None,
+                        room: m.room_id.clone(),
+                        ok_text: "Model reset to the agent default.".into(),
+                    });
+                } else {
+                    self.ask_models(ask(Some(id.to_string()), turn));
                 }
             }
             Command::Archive => {
-                let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, now) else {
+                let Some(meta) = self.chat_note_gate(chat_id, &m.room_id, Some(now)) else {
                     return;
                 };
                 let expected = ExpectedWriter::from_meta(&meta);
@@ -3007,55 +3621,26 @@ impl Engine {
                 }
             }
             Command::Take => {
-                let text = match chat_store::load(&self.root, chat_id) {
-                    Ok((_, text)) => text,
-                    Err(ChatStoreError::NotFound(_)) => {
-                        self.deleted_chat(chat_id, &m.room_id);
-                        return;
-                    }
-                    Err(_) => {
-                        self.deliver(&m.room_id, "That chat's note could not be read.");
-                        return;
-                    }
-                };
-                let meta = match chat_store::meta_from_text(&text) {
-                    Ok(Some(meta)) => meta,
-                    _ => {
-                        self.deliver(&m.room_id, "That chat's note could not be read.");
-                        return;
-                    }
+                let unowned = self
+                    .note_meta(chat_id)
+                    .is_ok_and(|meta| meta.owner.is_none());
+                let Some(meta) = self.room_note(chat_id, &m.room_id, Some(now)) else {
+                    return;
                 };
                 match meta.owner.as_deref() {
                     Some(owner) if owner == self.device_id => {
-                        self.deliver(&m.room_id, "This chat is already here.");
+                        let line = if unowned {
+                            "Taken over."
+                        } else {
+                            "This chat is already here."
+                        };
+                        self.deliver(&m.room_id, line);
                     }
-                    Some(_) if self.takes.get(chat_id).is_some_and(|until| now < *until) => {
-                        self.deliver(&m.room_id, "Already asking.");
-                    }
-                    Some(owner) => {
-                        // the owner writes a summary first, which can take minutes: say so now
-                        let name = self.device_label(owner);
-                        self.deliver(&m.room_id, &format!("Asking {name}…"));
-                        let ends = OWNERSHIP_ASK_TIMEOUT.as_millis() as u64;
-                        self.takes
-                            .insert(chat_id.to_string(), now.saturating_add(ends));
-                        let host_device_id = self.device_id.clone();
-                        let owner_device_id = owner.to_string();
-                        self.outbox.push_back(EngineAction::TakeOverRequest {
-                            chat_id: chat_id.to_string(),
-                            room_id: m.room_id.clone(),
-                            host_device_id,
-                            owner_device_id,
-                        });
-                    }
+                    Some(owner) => self.ask_owner(&m.room_id, chat_id, owner, None, now),
                     None => {
                         self.deliver(&m.room_id, "This chat has no owner.");
                     }
                 }
-            }
-            Command::Pair { .. } => {
-                // never answered outside a pairing room
-                self.counters.ignored += 1;
             }
             Command::New { .. }
             | Command::Chats
@@ -3065,19 +3650,11 @@ impl Engine {
             | Command::Mode { .. } => {
                 self.deliver(&m.room_id, "That command works in the control room.");
             }
-            Command::Unknown { .. } => {
-                // unknown commands get `/help` in the control room only; chat rooms stay silent
-                self.counters.ignored += 1;
+            Command::Unknown { .. } | Command::Pair { .. } => {
+                // a prompt that starts with a path lands here too: never a silent loss
+                self.deliver(&m.room_id, "Unknown command. !help lists them.");
             }
         }
-    }
-
-    /// How a device is named to the user: its paired name, else "that device".
-    fn device_label(&self, device_id: &str) -> String {
-        self.agent
-            .device_name(device_id)
-            .map(|name| render::escape_md(&name))
-            .unwrap_or_else(|| "that device".into())
     }
 
     fn pending_question_for_chat(&self, chat_id: &str) -> Option<String> {
@@ -3113,18 +3690,29 @@ impl Engine {
                     .collect(),
             })
             .collect();
-        let Some(p) = self.pending_questions.remove(&request_id) else {
+        let Some(p) = self.close_question(&request_id, closed::ANSWERED) else {
             return;
         };
-        self.queue_answer_question(&p.chat_id, &p.request_id, Some(answers));
+        self.queue_answer_question(&p.chat_id, &request_id, Some(answers), Some(p.card));
         self.counters.questions_answered += 1;
-        self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Answered");
     }
 
     /// Drop a chat's transient gateway state: deny pending approvals, skip pending questions,
     /// forget requested secrets, queued turns, turn text/error and any pending error post (G4).
     /// One cleanup path for `/stop`, archive/delete notices and handoff (`forget_chat`).
     fn reset_chat_state(&mut self, chat_id: &str) {
+        self.close_chat_cards(chat_id);
+        self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
+        self.pending_turns.remove(chat_id);
+        self.turn_text.remove(chat_id);
+        self.turn_error.remove(chat_id);
+        self.error_pending.remove(chat_id);
+        self.set_running(chat_id, false);
+        self.note_unsent_answer(chat_id);
+    }
+
+    /// Answer and close every card of a chat, posted or on its way: denied and skipped.
+    fn close_chat_cards(&mut self, chat_id: &str) {
         let approvals: Vec<String> = self
             .pending_approvals
             .iter()
@@ -3132,14 +3720,10 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in approvals {
-            if let Some(p) = self.pending_approvals.remove(&id) {
-                self.card_approvals
-                    .remove(&(p.room_id.clone(), p.card_event_id.clone()));
+            if let Some(p) = self.close_approval(&id, closed::DENIED) {
                 // answer the backend permission before/with the turn cancel so the backend
                 // never keeps waiting on a card the gateway already closed
-                self.queue_permission(&p.chat_id, &p.request_id, PermissionDecision::Deny);
-                self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Denied");
-                self.counters.approvals_denied += 1;
+                self.deny(&p.chat_id, &id);
             }
         }
         let questions: Vec<String> = self
@@ -3149,86 +3733,63 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in questions {
-            if let Some(p) = self.pending_questions.remove(&id) {
-                self.queue_answer_question(&p.chat_id, &p.request_id, None);
-                self.edit_card(&p.room_id, &p.card_event_id, &p.body, "Skipped");
+            if let Some(p) = self.close_question(&id, closed::SKIPPED) {
+                self.skip(&p.chat_id, &id);
             }
         }
-        self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
-        self.pending_turns.remove(chat_id);
-        self.turn_text.remove(chat_id);
-        self.turn_error.remove(chat_id);
-        self.error_pending.remove(chat_id);
+        // a card still waiting to be sent is answered and never posted; one being sent right now
+        // is closed as soon as it appears
+        for hook in self.outbox.take_cards(|chat, _| chat == chat_id) {
+            self.settle_card(hook);
+        }
+        for u in self.undelivered.values_mut() {
+            if u.chat_id == chat_id {
+                u.closed.get_or_insert(closed::GONE);
+            }
+        }
     }
 
-    /// Queue the one notice and, once delivered and left, advance the room binding. A failed
-    /// delivery or leave keeps the pending notice (and binding) to be retried on the next tick or
-    /// reconcile.
+    /// Queue the one notice; once it is delivered the bot leaves the room and the binding moves.
+    /// The outbox retries both, and the pending notice keeps the binding until then.
     fn request_chat_notice(&mut self, chat_id: &str, room_id: &str, kind: ChatNoticeKind) {
-        if let Some(p) = self.pending_notices.get_mut(chat_id) {
-            if p.room_id == room_id && p.kind == kind {
-                if !p.in_flight {
-                    if p.stage == NoticeStage::Deliver {
-                        p.in_flight = true;
-                        let text = kind.text();
-                        self.outbox.push_back(EngineAction::Deliver {
-                            room: room_id.to_string(),
-                            text: text.to_string(),
-                            hook: DeliverHook::Notice {
-                                chat_id: chat_id.to_string(),
-                                room_id: room_id.to_string(),
-                                kind,
-                            },
-                        });
-                    } else {
-                        p.in_flight = true;
-                        self.queue_notice_leave(chat_id, room_id);
-                    }
-                }
-                return;
-            }
+        if self
+            .pending_notices
+            .get(chat_id)
+            .is_some_and(|p| p.room_id == room_id && p.kind == kind)
+        {
+            return;
         }
         // a pending notice for another room is abandoned: leave that room (and record it when
         // it was archived) so it is never orphaned
         if let Some(prev) = self.pending_notices.remove(chat_id) {
+            self.outbox.withdraw_notice(chat_id);
             if prev.room_id != room_id {
-                if prev.kind == ChatNoticeKind::Archived
-                    && self.state.active_room_of(chat_id) != Some(prev.room_id.as_str())
-                {
-                    if let Some(binding) = self.state.chats.get_mut(chat_id) {
-                        if !binding.archived_rooms.contains(&prev.room_id) {
-                            binding.archived_rooms.push(prev.room_id.clone());
-                        }
-                    }
+                if prev.kind == ChatNoticeKind::Archived {
+                    self.record_archived_room(chat_id, &prev.room_id);
                     self.save_state();
                 }
-                self.queue_leave(&prev.room_id);
+                self.queue_leave(&prev.room_id, LeaveHook::Plain);
             }
         }
         self.pending_notices.insert(
             chat_id.to_string(),
             PendingNotice {
-                chat_id: chat_id.to_string(),
                 room_id: room_id.to_string(),
                 kind,
-                stage: NoticeStage::Deliver,
-                in_flight: true,
-                attempts: 1,
-                next_at: 0,
             },
         );
-        let text = kind.text();
-        self.outbox.push_back(EngineAction::Deliver {
-            room: room_id.to_string(),
-            text: text.to_string(),
-            hook: DeliverHook::Notice {
+        // an answer that is already finished goes out before the room closes
+        self.flush_all_turns(chat_id);
+        self.queue_text(
+            room_id,
+            kind.text(),
+            DeliverHook::Notice {
                 chat_id: chat_id.to_string(),
                 room_id: room_id.to_string(),
-                kind,
             },
-        });
+        );
         self.reset_chat_state(chat_id);
-        self.outbox.push_back(EngineAction::CloseChat {
+        self.outbox.push(EngineAction::CloseChat {
             chat_id: chat_id.to_string(),
         });
         self.opened.remove(chat_id);
@@ -3245,118 +3806,35 @@ impl Engine {
     /// Is a pending notice still wanted? Re-read the chat note so an unarchived chat cancels a
     /// pending archive notice (and a re-created note cancels a delete) (G12b).
     fn notice_still_wanted(&mut self, chat_id: &str, kind: ChatNoticeKind) -> bool {
-        let meta = chat_store::load(&self.root, chat_id)
-            .ok()
-            .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten());
+        let meta = self.note_meta(chat_id).ok();
         match kind {
             ChatNoticeKind::Archived => meta.is_some_and(|m| m.archived_at.is_some()),
             ChatNoticeKind::Deleted => meta.is_none(),
         }
     }
 
-    /// Advance a notice that exhausted its retries without a leave succeeding (G13 cap).
-    fn finish_notice_given_up(&mut self, chat_id: &str, room_id: &str, kind: ChatNoticeKind) {
-        self.pending_notices.remove(chat_id);
-        match kind {
-            ChatNoticeKind::Archived => {
-                if self.state.active_room_of(chat_id) == Some(room_id) {
-                    self.state.archive_active_room(chat_id);
-                } else if let Some(binding) = self.state.chats.get_mut(chat_id) {
-                    if !binding.archived_rooms.iter().any(|r| r == room_id) {
-                        binding.archived_rooms.push(room_id.to_string());
-                    }
-                }
-                self.counters.archived += 1;
-            }
-            ChatNoticeKind::Deleted => {
-                if self.state.active_room_of(chat_id) == Some(room_id) {
-                    self.state.remove_chat(chat_id);
-                }
-                self.counters.deleted += 1;
-            }
-        }
-        self.save_state();
-    }
-
-    fn retry_pairing_leave(&mut self, now: u64) {
-        if !self.transport.status().logged_in {
+    /// Before a held notice is tried again: withdraw it when the note was unarchived (or
+    /// re-created) meanwhile.
+    fn drop_unwanted_notices(&mut self, now: u64) {
+        if self.sync_down || !self.transport.status().logged_in {
             return;
         }
-        let Some(p) = self.pairing_leave.as_ref() else {
-            return;
-        };
-        if p.in_flight || p.attempts >= NOTICE_RETRY_MAX || now < p.next_at {
-            return;
-        }
-        let room = p.room.clone();
-        let attempt = p.attempts.saturating_add(1);
-        if let Some(record) = self.pairing_leave.as_mut() {
-            record.attempts = attempt;
-            record.in_flight = true;
-            record.next_at = now.saturating_add(retry_backoff_ms(attempt));
-        }
-        self.outbox
-            .push_back(EngineAction::LeaveRoom { room, notice: None });
-    }
-
-    fn retry_pending_notices(&mut self, now: u64) {
-        if !self.transport.status().logged_in {
-            return;
-        }
-        let retries: Vec<(String, String, ChatNoticeKind, NoticeStage)> = self
+        let due: Vec<(String, PendingNotice)> = self
             .pending_notices
-            .values()
-            .filter(|p| !p.in_flight && now >= p.next_at)
-            .map(|p| (p.chat_id.clone(), p.room_id.clone(), p.kind, p.stage))
+            .iter()
+            .filter(|(_, p)| self.outbox.due(&p.room_id, now))
+            .map(|(chat, p)| (chat.clone(), p.clone()))
             .collect();
-        for (chat_id, room_id, kind, stage) in retries {
-            if !self.notice_still_wanted(&chat_id, kind) {
-                self.pending_notices.remove(&chat_id);
-                // the note was unarchived (or re-created): do not post the stale notice; leave
-                // an orphaned old room silently when a newer room is active (G12b)
-                if self.state.active_room_of(&chat_id) != Some(room_id.as_str()) {
-                    self.queue_leave(&room_id);
-                }
+        for (chat_id, notice) in due {
+            if self.notice_still_wanted(&chat_id, notice.kind)
+                || !self.outbox.withdraw_notice(&chat_id)
+            {
                 continue;
             }
-            let exhausted = {
-                let Some(p) = self.pending_notices.get(&chat_id) else {
-                    continue;
-                };
-                p.attempts >= NOTICE_RETRY_MAX
-            };
-            if exhausted {
-                self.finish_notice_given_up(&chat_id, &room_id, kind);
-                continue;
-            }
-            let Some(p) = self.pending_notices.get_mut(&chat_id) else {
-                continue;
-            };
-            if p.in_flight {
-                continue;
-            }
-            p.attempts += 1;
-            p.next_at = now.saturating_add(retry_backoff_ms(p.attempts));
-            p.in_flight = true;
-            match stage {
-                NoticeStage::Deliver => {
-                    let text = kind.text();
-                    self.outbox.push_back(EngineAction::Deliver {
-                        room: room_id.clone(),
-                        text: text.to_string(),
-                        hook: DeliverHook::Notice {
-                            chat_id: chat_id.clone(),
-                            room_id: room_id.clone(),
-                            kind,
-                        },
-                    });
-                }
-                NoticeStage::Leave => {
-                    self.outbox.push_back(EngineAction::LeaveRoom {
-                        room: room_id.clone(),
-                        notice: Some(chat_id.clone()),
-                    });
-                }
+            self.pending_notices.remove(&chat_id);
+            // leave an orphaned old room silently when a newer room is active (G12b)
+            if self.state.active_room_of(&chat_id) != Some(notice.room_id.as_str()) {
+                self.queue_leave(&notice.room_id, LeaveHook::Plain);
             }
         }
     }
@@ -3366,7 +3844,8 @@ impl Engine {
     fn handle_control_message(&mut self, m: &MessageEvent, now: u64) {
         let room = &m.room_id;
         let Parsed::Command(parsed) = commands::parse(&m.body) else {
-            self.counters.ignored += 1;
+            // plain text here has nowhere to go: show what works
+            self.deliver(room, &commands::help_text(true));
             return;
         };
         let command = match parsed {
@@ -3377,22 +3856,14 @@ impl Engine {
             }
         };
         match command {
-            Command::Help => {
-                let text = commands::help_text(true);
-                self.deliver(room, &text);
-            }
-            Command::Unknown { .. } => {
-                let text = commands::help_text(true);
-                self.deliver(room, &text);
-            }
-            Command::Pair { .. } => {
-                self.counters.ignored += 1;
+            Command::Help | Command::Unknown { .. } | Command::Pair { .. } => {
+                self.deliver(room, &commands::help_text(true));
             }
             Command::Stop | Command::Take | Command::Archive => {
                 self.deliver(room, "That command works in a chat room.");
             }
             Command::New { project, agent } => {
-                self.handle_new(room, &m.sender, project, agent, now);
+                self.handle_new(room, &m.sender, project, agent);
             }
             Command::Chats => {
                 self.handle_chats(room);
@@ -3420,32 +3891,24 @@ impl Engine {
         control_room: &str,
         sender: &str,
         project: Option<String>,
-        agent_arg: Option<String>,
-        now: u64,
+        mut agent_arg: Option<String>,
     ) {
         // resolve the project (argument, then default-project, else the vault root)
+        let mut stale_project = None;
         let project_choice = match project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => match super::agent::resolve_project(&self.root, name) {
+            Some(name) => match agent::resolve_project(&self.root, name) {
                 Ok(p) => Some(p),
+                // `/new opencode`: one word that is no project but a live agent
+                Err(_) if agent_arg.is_none() && self.match_agent(name).is_some() => {
+                    agent_arg = Some(name.to_string());
+                    self.default_project(&mut stale_project)
+                }
                 Err(e) => {
                     self.deliver(control_room, &e);
                     return;
                 }
             },
-            None => {
-                let def = self.config.default_project.trim();
-                if def.is_empty() {
-                    None
-                } else {
-                    match super::agent::resolve_project(&self.root, def) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            self.deliver(control_room, &e);
-                            return;
-                        }
-                    }
-                }
-            }
+            None => self.default_project(&mut stale_project),
         };
         // resolve the agent backend: explicit argument -> the project's default agent when it
         // is registered and live -> gateway.default-agent when live -> the core default
@@ -3482,24 +3945,45 @@ impl Engine {
             }
         };
         // the default model is stored with its backend and applies only when they match (G15)
-        let model = (!self.config.default_model.trim().is_empty()
-            && self.config.default_model_backend == backend)
-            .then(|| self.config.default_model.trim().to_string());
+        let model = self.default_model_for(&backend);
         let project_name = project_choice.as_ref().map(|p| p.name.clone());
         let project_path = project_choice.as_ref().and_then(|p| p.path.clone());
-        self.outbox.push_back(EngineAction::CreateRoom {
-            name: "Writer chat".into(),
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        self.outbox.push(EngineAction::CreateRoom {
+            name: room_name(&chat_id),
             invite: sender.to_string(),
             hook: Box::new(CreateHook::New {
+                chat_id,
                 control_room: control_room.to_string(),
                 project_name,
                 project_path,
                 backend,
                 model,
                 project_agent_ignored,
+                stale_project,
             }),
         });
-        let _ = now;
+    }
+
+    /// The configured default project. One that was renamed or deleted never blocks `/new`: the
+    /// vault root is used and `stale` names it for the reply.
+    fn default_project(&self, stale: &mut Option<String>) -> Option<agent::ProjectChoice> {
+        let name = self.config.default_project.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let project = agent::resolve_project(&self.root, name).ok();
+        if project.is_none() {
+            *stale = Some(name.to_string());
+        }
+        project
+    }
+
+    /// A listing with the choice in use on its first line.
+    fn deliver_choices(&mut self, room: &str, current: &str, choices: Vec<String>) {
+        let mut lines = vec![format!("Current: {current}")];
+        lines.extend(choices);
+        self.deliver(room, &lines.join("\n"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3542,6 +4026,13 @@ impl Engine {
         };
         self.match_agent(&candidate)
             .unwrap_or_else(|| "claude".to_string())
+    }
+
+    /// The default model, when it was chosen for `backend`.
+    fn default_model_for(&self, backend: &str) -> Option<String> {
+        let model = self.config.default_model.trim();
+        (!model.is_empty() && self.config.default_model_backend == backend)
+            .then(|| model.to_string())
     }
 
     fn match_agent(&self, name: &str) -> Option<String> {
@@ -3591,10 +4082,10 @@ impl Engine {
         }
     }
 
-    fn handle_open(&mut self, control_room: &str, sender: &str, id: &str, _now: u64) {
+    fn handle_open(&mut self, control_room: &str, sender: &str, id: &str, now: u64) {
         let arg = id.trim().to_ascii_lowercase();
         if arg.is_empty() {
-            self.deliver(control_room, "usage: /open <id>");
+            self.deliver(control_room, "usage: !open <id>");
             return;
         }
         let list = chat_store::list(
@@ -3623,27 +4114,30 @@ impl Engine {
         }
         let summary = matches[0].clone();
         let chat_id = summary.chat_id.clone();
-        let (_, text) = match chat_store::load(&self.root, &chat_id) {
-            Ok(v) => v,
-            Err(ChatStoreError::NotFound(_)) => {
+        let meta = match self.claimed_meta(&chat_id, now) {
+            Ok(meta) => meta,
+            Err(NoteError::NotFound) => {
                 self.deliver(control_room, "NotFound");
                 return;
             }
-            Err(_) => {
+            Err(NoteError::Unreadable) => {
                 self.deliver(control_room, "That chat's note could not be read.");
                 return;
             }
         };
-        let meta = match chat_store::meta_from_text(&text) {
-            Ok(Some(m)) => m,
-            _ => {
-                self.deliver(control_room, "That chat's note could not be read.");
+        match meta.owner.as_deref() {
+            Some(owner) if owner == self.device_id => {}
+            Some(owner) => {
+                // the room is made only once the chat is here, so a refusal leaves nothing behind
+                let open = (control_room.to_string(), sender.to_string());
+                self.ask_owner(control_room, &chat_id, owner, Some(open), now);
                 return;
             }
-        };
-        if meta.owner.as_deref() != Some(self.device_id.as_str()) {
-            self.deliver(control_room, &not_owned_message(meta.owner.as_deref()));
-            return;
+            None => {
+                let line = self.not_owned_message(None);
+                self.deliver(control_room, &line);
+                return;
+            }
         }
         if summary.archived || meta.archived_at.is_some() {
             let expected = ExpectedWriter::from_meta(&meta);
@@ -3674,15 +4168,12 @@ impl Engine {
                 .contains(&(room.clone(), sender.to_string()))
         {
             // A pending archive/delete notice still owns the old room, or the user left it
-            // (rooms are invite-only): create a new room and leave the old one; the notice
-            // finishes on the old room and never clears the new binding.
-            if !self.pending_notices.contains_key(&chat_id) {
-                self.queue_leave(&room);
-            }
+            // (rooms are invite-only): create a new room. The old one is left once the new one
+            // is bound; a pending notice finishes on it and never clears the new binding.
             self.queue_open_room(control_room, sender, &chat_id, &meta);
             return;
         }
-        self.outbox.push_back(EngineAction::CheckJoined {
+        self.outbox.push(EngineAction::CheckJoined {
             room: room.clone(),
             user: sender.to_string(),
             hook: OpenHook {
@@ -3694,6 +4185,33 @@ impl Engine {
         });
     }
 
+    /// Ask the device that owns a chat to hand it over; `room` reads how that goes. The owner writes
+    /// a summary of the chat first, which can take minutes, so the room is told at once.
+    fn ask_owner(
+        &mut self,
+        room: &str,
+        chat_id: &str,
+        owner: &str,
+        open: Option<(String, String)>,
+        now: u64,
+    ) {
+        let name = self.device_name(owner);
+        if self.owner_asks.get(chat_id).is_some_and(|a| now < a.until) {
+            self.deliver(room, &format!("Still waiting for {name}."));
+            return;
+        }
+        let until = now.saturating_add(OWNERSHIP_ASK_TIMEOUT.as_millis() as u64);
+        self.owner_asks
+            .insert(chat_id.to_string(), OwnerAsk { until, open });
+        self.deliver(room, &format!("Asking {name} for this chat…"));
+        self.outbox.push(EngineAction::TakeOverRequest {
+            chat_id: chat_id.to_string(),
+            room_id: room.to_string(),
+            host_device_id: self.device_id.clone(),
+            owner_device_id: owner.to_string(),
+        });
+    }
+
     fn queue_open_room(
         &mut self,
         control_room: &str,
@@ -3701,8 +4219,8 @@ impl Engine {
         chat_id: &str,
         meta: &ChatMeta,
     ) {
-        self.outbox.push_back(EngineAction::CreateRoom {
-            name: "Writer chat".into(),
+        self.outbox.push(EngineAction::CreateRoom {
+            name: room_name(chat_id),
             invite: sender.to_string(),
             hook: Box::new(CreateHook::Open {
                 control_room: control_room.to_string(),
@@ -3715,38 +4233,45 @@ impl Engine {
     fn handle_project(&mut self, room: &str, name: Option<String>) {
         match name {
             None => {
-                let projects = super::agent::list_projects(&self.root);
-                if projects.is_empty() {
-                    self.deliver(room, "No projects.");
-                } else {
-                    self.deliver(room, &projects.join("\n"));
-                }
+                let projects = agent::list_projects(&self.root);
+                let current = match self.config.default_project.trim() {
+                    "" => "vault".to_string(),
+                    name => name.to_string(),
+                };
+                self.deliver_choices(room, &current, projects);
             }
             Some(name) => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
-                    self.deliver(room, "usage: /project [name]");
+                    self.deliver(room, "usage: !project [name]");
                     return;
                 }
-                match super::agent::resolve_project(&self.root, trimmed) {
+                // a real project named "default" wins; otherwise the word clears the setting
+                let (value, ok) = match agent::resolve_project(&self.root, trimmed) {
                     Ok(choice) => {
-                        let rollback = self.config.clone();
-                        self.config.default_project = choice.name.clone();
-                        self.set_setting_string(
-                            keys::DEFAULT_PROJECT,
-                            &choice.name,
-                            Some(rollback),
-                            SettingFollow::Reply {
-                                room: room.to_string(),
-                                ok: format!("Default project: {}", choice.name),
-                                err: "Could not set the default project.".into(),
-                            },
-                        );
+                        let ok = format!("Default project: {}", choice.name);
+                        (choice.name, ok)
+                    }
+                    Err(_) if trimmed.eq_ignore_ascii_case("default") => {
+                        (String::new(), "Default project: vault".to_string())
                     }
                     Err(e) => {
                         self.deliver(room, &e);
+                        return;
                     }
-                }
+                };
+                let rollback = self.config.clone();
+                self.config.default_project = value.clone();
+                self.set_setting_string(
+                    keys::DEFAULT_PROJECT,
+                    &value,
+                    Some(rollback),
+                    SettingFollow::Reply {
+                        room: room.to_string(),
+                        ok,
+                        err: "Could not set the default project.".into(),
+                    },
+                );
             }
         }
     }
@@ -3755,14 +4280,13 @@ impl Engine {
         match id {
             None => {
                 let agents = self.agent.list_agents();
-                if agents.is_empty() {
-                    self.deliver(room, "No agents.");
-                } else {
-                    self.deliver(room, &agents.join("\n"));
-                }
+                let current = self.default_backend();
+                self.deliver_choices(room, &current, agents);
             }
             Some(id) => match self.match_agent(&id) {
                 Some(canonical) => {
+                    // a model still being looked up was meant for the agent chosen before
+                    self.next_model_turn(room);
                     let rollback = self.config.clone();
                     self.config.default_agent = canonical.clone();
                     self.set_setting_string(
@@ -3787,11 +4311,11 @@ impl Engine {
     fn handle_mode(&mut self, room: &str, name: Option<String>) {
         let options = crate::config::schema_options(keys::PERMISSION_MODE).join(", ");
         let Some(name) = name else {
-            let mode = self.agent.permission_mode();
-            self.deliver(room, &format!("Mode: {mode}\nModes: {options}"));
+            let mode = mode_line(&self.agent.permission_mode());
+            self.deliver(room, &format!("{mode}\nModes: {options}"));
             return;
         };
-        let Some(mode) = super::config::permission_mode_option(&name) else {
+        let Some(mode) = config::permission_mode_option(&name) else {
             self.deliver(room, &format!("No such mode. Modes: {options}"));
             return;
         };
@@ -3801,7 +4325,7 @@ impl Engine {
             None,
             SettingFollow::Reply {
                 room: room.to_string(),
-                ok: format!("Mode: {mode}"),
+                ok: mode_line(mode),
                 err: "Could not set the mode.".into(),
             },
         );
@@ -3809,21 +4333,23 @@ impl Engine {
 
     fn handle_control_model(&mut self, room: &str, id: Option<String>) {
         let backend = self.default_backend();
-        let ask = |choose: Option<String>| ModelAsk {
+        let ask = |choose: Option<String>, turn: u64| ModelAsk {
             room_id: room.to_string(),
             backend: backend.clone(),
             chat_id: None,
             choose,
+            turn,
         };
         match id {
-            None => self.ask_models(ask(None)),
+            None => self.ask_models(ask(None, 0)),
             Some(id) => {
                 let trimmed = id.trim();
                 if trimmed.eq_ignore_ascii_case("default") {
+                    self.next_model_turn(room);
                     let rollback = self.config.clone();
                     self.config.default_model.clear();
                     self.config.default_model_backend.clear();
-                    self.outbox.push_back(EngineAction::SettingStrings {
+                    self.outbox.push(EngineAction::SettingStrings {
                         entries: vec![
                             (keys::DEFAULT_MODEL.into(), String::new()),
                             (keys::DEFAULT_MODEL_BACKEND.into(), String::new()),
@@ -3838,24 +4364,34 @@ impl Engine {
                     return;
                 }
                 if trimmed.is_empty() {
-                    self.deliver(room, "usage: /model [id]");
+                    self.deliver(room, "usage: !model [id]");
                     return;
                 }
                 if !crate::agent::session::valid_model_name(trimmed) {
                     self.deliver(room, "Could not set the model.");
                     return;
                 }
-                self.ask_models(ask(Some(trimmed.to_string())));
+                let turn = self.next_model_turn(room);
+                self.ask_models(ask(Some(trimmed.to_string()), turn));
             }
         }
     }
 
+    /// A model is chosen in `room`: an earlier choice that still waits for its list is replaced.
+    fn next_model_turn(&mut self, room: &str) -> u64 {
+        let turn = self.model_turns.entry(room.to_string()).or_default();
+        *turn += 1;
+        *turn
+    }
+
     /// `/model` of either room: answered at once from the known list. With none known (a fresh
-    /// host) the backend's program is asked off the pump and the answer comes back as a
-    /// notification.
+    /// host), or for a name that is not in it (the program may have been updated since), the
+    /// backend's program is asked off the pump and the answer comes back as a notification. A
+    /// program that cannot be asked leaves the known list.
     fn ask_models(&mut self, ask: ModelAsk) {
         let known = self.agent.list_models(Some(&ask.backend));
-        if !known.is_empty() {
+        let missing = |name: &String| backend::model_named(&known, name).is_none();
+        if !known.is_empty() && !ask.choose.as_ref().is_some_and(missing) {
             self.answer_model_ask(ask, Ok(known));
             return;
         }
@@ -3863,7 +4399,13 @@ impl Engine {
         let notify = Arc::clone(&self.notify);
         let task = ask.clone();
         let spawned = self.spawner.spawn("gateway-models", move |_| {
-            let models = agent.fetch_models(&task.backend);
+            let models = agent.fetch_models(&task.backend).or_else(|e| {
+                if known.is_empty() {
+                    Err(e)
+                } else {
+                    Ok(known)
+                }
+            });
             let chat = task.chat_id.clone().unwrap_or_default();
             notify(chat, AgentNotification::ModelsListed { ask: task, models });
         });
@@ -3874,24 +4416,32 @@ impl Engine {
 
     /// The one check of a model name against its backend's list. A list that cannot be read (or
     /// is empty) accepts the name and says it was not checked.
-    fn answer_model_ask(&mut self, ask: ModelAsk, models: Result<Vec<String>, String>) {
+    fn answer_model_ask(&mut self, ask: ModelAsk, models: Result<Vec<AgentModel>, String>) {
         let ModelAsk {
             room_id,
             backend,
             chat_id,
             choose,
+            turn,
         } = ask;
         let Some(id) = choose else {
-            let text = match &models {
-                Ok(list) if list.is_empty() => "No models listed.".to_string(),
-                Ok(list) => list.join("\n"),
-                Err(_) => "Could not read the model list.".to_string(),
+            let current = match &chat_id {
+                Some(chat) => self.note_meta(chat).ok().and_then(|meta| meta.model),
+                None => self.default_model_for(&backend),
             };
-            self.deliver(&room_id, &text);
+            let lines = match models {
+                Ok(list) if list.is_empty() => vec!["No models listed.".to_string()],
+                Ok(list) => list.into_iter().map(|m| m.id).collect(),
+                Err(_) => vec!["Could not read the model list.".to_string()],
+            };
+            self.deliver_choices(&room_id, current.as_deref().unwrap_or(AGENT_DEFAULT), lines);
             return;
         };
+        if self.model_turns.get(&room_id) != Some(&turn) {
+            return;
+        }
         let list = models.unwrap_or_default();
-        if !list.is_empty() && !list.contains(&id) {
+        if !list.is_empty() && backend::model_named(&list, &id).is_none() {
             self.deliver(&room_id, &format!("No such model: {id}"));
             return;
         }
@@ -3901,7 +4451,7 @@ impl Engine {
             ""
         };
         if let Some(chat_id) = chat_id {
-            self.outbox.push_back(EngineAction::SetModel {
+            self.outbox.push(EngineAction::SetModel {
                 chat_id,
                 model: Some(id.clone()),
                 room: room_id,
@@ -3912,7 +4462,7 @@ impl Engine {
         let rollback = self.config.clone();
         self.config.default_model = id.clone();
         self.config.default_model_backend = backend.clone();
-        self.outbox.push_back(EngineAction::SettingStrings {
+        self.outbox.push(EngineAction::SettingStrings {
             entries: vec![
                 (keys::DEFAULT_MODEL.into(), id.clone()),
                 (keys::DEFAULT_MODEL_BACKEND.into(), backend),
@@ -3941,9 +4491,27 @@ impl Engine {
         if !matches!(
             notification,
             AgentNotification::OwnershipAnswered { .. } | AgentNotification::ModelsListed { .. }
-        ) && (!self.opened.contains_key(chat_id) || !self.chat_owned_by_host(chat_id))
-        {
-            return;
+        ) {
+            if !self.opened.contains_key(chat_id) {
+                return;
+            }
+            match (self.ownership(chat_id), &notification) {
+                (Ownership::NotOurs, _) => return,
+                // no card is posted on a note that cannot be read, but the agent is answered:
+                // it would wait for ever
+                (
+                    Ownership::Unreadable,
+                    AgentNotification::PermissionRequest { request_id, .. },
+                ) => {
+                    self.deny(chat_id, request_id);
+                    return;
+                }
+                (Ownership::Unreadable, AgentNotification::QuestionRequest { request_id, .. }) => {
+                    self.skip(chat_id, request_id);
+                    return;
+                }
+                (Ownership::Ours | Ownership::Unreadable, _) => {}
+            }
         }
         match notification {
             AgentNotification::Text { text } => {
@@ -3958,12 +4526,16 @@ impl Engine {
                 }
             }
             AgentNotification::TurnFinished {
+                reason,
                 is_error,
                 errors,
                 result,
                 turn_id,
             } => {
                 self.error_pending.remove(chat_id);
+                // a message that waited for this turn starts the next one
+                let waiting = self.agent.turn_state(chat_id).waiting;
+                self.set_running(chat_id, waiting);
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
                     self.turn_text.remove(chat_id);
                     self.turn_error.remove(chat_id);
@@ -3979,14 +4551,10 @@ impl Engine {
                     .remove(chat_id)
                     .unwrap_or_default()
                     .join("\n\n");
-                if text.trim().is_empty() && !is_error {
-                    if let Some(r) = result.as_ref().filter(|r| !r.trim().is_empty()) {
-                        text = r.clone();
-                    }
-                }
-                if is_error {
-                    let stored = self.turn_error.remove(chat_id);
-                    let err_text = stored
+                let stored = self.turn_error.remove(chat_id);
+                // a turn the user stopped is not a failure, whatever the backend calls it
+                if is_error && reason != TurnFinishReason::Interrupted {
+                    let error = stored
                         .filter(|e| !e.trim().is_empty())
                         .or_else(|| {
                             let joined = errors.join("\n");
@@ -3994,48 +4562,39 @@ impl Engine {
                         })
                         .or_else(|| result.filter(|r| !r.trim().is_empty()))
                         .unwrap_or_else(|| "The agent reported an error.".into());
-                    self.pending_turns
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .push_back(PendingTurn {
-                            chat_id: chat_id.to_string(),
-                            room_id: room,
-                            text: err_text,
-                            turn_id: turn_id.clone(),
-                            changes: None,
-                            excerpt: None,
-                            excerpt_pending: false,
-                            flush_at: now.saturating_add(TURN_FLUSH_MS),
-                        });
-                } else {
-                    self.turn_error.remove(chat_id);
-                    self.pending_turns
-                        .entry(chat_id.to_string())
-                        .or_default()
-                        .push_back(PendingTurn {
-                            chat_id: chat_id.to_string(),
-                            room_id: room,
-                            text,
-                            turn_id: turn_id.clone(),
-                            changes: None,
-                            excerpt: None,
-                            excerpt_pending: false,
-                            flush_at: now.saturating_add(TURN_FLUSH_MS),
-                        });
+                    // what was written before the failure is kept; a backend may report the
+                    // same words as its last text and as its error
+                    if text.trim().is_empty() {
+                        text = error;
+                    } else if !text.trim_end().ends_with(error.trim()) {
+                        text = format!("{text}\n\n{error}");
+                    }
+                } else if !is_error && text.trim().is_empty() {
+                    if let Some(r) = result.filter(|r| !r.trim().is_empty()) {
+                        text = r;
+                    }
                 }
+                self.pending_turns
+                    .entry(chat_id.to_string())
+                    .or_default()
+                    .push_back(PendingTurn {
+                        chat_id: chat_id.to_string(),
+                        room_id: room,
+                        text,
+                        turn_id,
+                        changes: None,
+                        excerpt: None,
+                        excerpt_pending: false,
+                        flush_at: now.saturating_add(TURN_FLUSH_MS),
+                    });
+                self.note_unsent_answer(chat_id);
             }
             AgentNotification::TurnChanges { turn_id, files } => {
                 let changes = ChangesBlock {
                     turn_id: turn_id.clone(),
                     files,
                 };
-                let total: u32 = changes
-                    .files
-                    .iter()
-                    .map(|f| f.added.saturating_add(f.removed))
-                    .sum();
-                let needs_excerpt =
-                    !changes.files.is_empty() && total <= render::CHANGES_EXCERPT_LIMIT;
+                let needs_excerpt = !changes.files.is_empty();
                 let matched = self.pending_turns.get_mut(chat_id).and_then(|turns| {
                     // exact turn_id match only; when the pending turn carries no id (older
                     // notifications/fakes), a single pending turn with no changes takes it
@@ -4056,7 +4615,7 @@ impl Engine {
                     turn.excerpt = None;
                     turn.excerpt_pending = needs_excerpt;
                     if needs_excerpt {
-                        self.outbox.push_back(EngineAction::FetchExcerpt {
+                        self.outbox.push(EngineAction::FetchExcerpt {
                             chat_id: chat_id.to_string(),
                             turn_id,
                         });
@@ -4080,7 +4639,7 @@ impl Engine {
                             flush_at: now,
                         });
                     if needs_excerpt {
-                        self.outbox.push_back(EngineAction::FetchExcerpt {
+                        self.outbox.push(EngineAction::FetchExcerpt {
                             chat_id: chat_id.to_string(),
                             turn_id,
                         });
@@ -4097,44 +4656,48 @@ impl Engine {
                 shell,
             } => {
                 if self.pending_approvals.contains_key(&request_id)
-                    || self.resolved_approvals.remove(&request_id).is_some()
+                    || self.undelivered.contains_key(&request_id)
                 {
                     return;
                 }
                 // The shell gate normally denies these before any request is raised; if one
                 // reaches the engine with approvals off it is denied with no card.
-                if shell && !self.config.command_approvals {
-                    self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
-                    self.counters.approvals_denied += 1;
-                    return;
-                }
-                if policy::touches_vault_config(&input) {
-                    self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
-                    self.counters.approvals_denied += 1;
+                if (shell && !self.config.command_approvals) || policy::touches_vault_config(&input)
+                {
+                    self.deny(chat_id, &request_id);
                     return;
                 }
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
-                    self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
+                    self.deny(chat_id, &request_id);
                     return;
                 };
                 match render::approval_card(&tool, description.as_deref(), &input, shell) {
                     render::ApprovalOutcome::TooLongShell => {
                         self.deliver(&room, TOO_LONG_SHELL);
-                        self.queue_permission(chat_id, &request_id, PermissionDecision::Deny);
-                        self.counters.approvals_denied += 1;
+                        self.deny(chat_id, &request_id);
                     }
                     render::ApprovalOutcome::Card(card) => {
-                        self.outbox.push_back(EngineAction::Deliver {
-                            room,
-                            text: card.body.clone(),
-                            hook: DeliverHook::ApprovalCard {
+                        self.undelivered.insert(
+                            request_id.clone(),
+                            Undelivered {
+                                chat_id: chat_id.to_string(),
+                                closed: None,
+                            },
+                        );
+                        let mut parts = card.lead;
+                        parts.push(card.body.clone());
+                        self.outbox.push(message(
+                            &room,
+                            parts,
+                            DeliverHook::ApprovalCard {
                                 chat_id: chat_id.to_string(),
                                 request_id,
                                 body: card.body,
                                 approvable: card.approvable,
                                 shell,
+                                expires_at: now.saturating_add(self.config.approval_timeout_ms()),
                             },
-                        });
+                        ));
                     }
                 }
             }
@@ -4142,17 +4705,15 @@ impl Engine {
                 request_id,
                 allowed,
             } => {
-                if let Some(p) = self.pending_approvals.remove(&request_id) {
-                    self.card_approvals
-                        .remove(&(p.room_id.clone(), p.card_event_id.clone()));
-                    self.edit_card(
-                        &p.room_id,
-                        &p.card_event_id,
-                        &p.body,
-                        if allowed { "Allowed" } else { "Denied" },
-                    );
-                } else if self.resolved_approvals.len() < 1024 {
-                    self.resolved_approvals.insert(request_id, allowed);
+                let status = if allowed {
+                    closed::ALLOWED
+                } else {
+                    closed::DENIED
+                };
+                if self.close_approval(&request_id, status).is_none() {
+                    if let Some(u) = self.undelivered.get_mut(&request_id) {
+                        u.closed = Some(status);
+                    }
                 }
             }
             AgentNotification::QuestionRequest {
@@ -4160,39 +4721,47 @@ impl Engine {
                 questions,
             } => {
                 if self.pending_questions.contains_key(&request_id)
-                    || self.resolved_questions.remove(&request_id).is_some()
+                    || self.undelivered.contains_key(&request_id)
                 {
                     return;
                 }
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
-                    self.queue_answer_question(chat_id, &request_id, None);
+                    self.skip(chat_id, &request_id);
                     return;
                 };
+                self.undelivered.insert(
+                    request_id.clone(),
+                    Undelivered {
+                        chat_id: chat_id.to_string(),
+                        closed: None,
+                    },
+                );
                 let body = render::question_card(&questions);
-                self.outbox.push_back(EngineAction::Deliver {
-                    room,
-                    text: body.clone(),
-                    hook: DeliverHook::QuestionCard {
+                self.outbox.push(message(
+                    &room,
+                    vec![body.clone()],
+                    DeliverHook::QuestionCard {
                         chat_id: chat_id.to_string(),
                         request_id,
                         body,
                         questions,
+                        expires_at: now.saturating_add(self.config.approval_timeout_ms()),
                     },
-                });
+                ));
             }
             AgentNotification::QuestionResolved {
                 request_id,
                 answered,
             } => {
-                if let Some(p) = self.pending_questions.remove(&request_id) {
-                    self.edit_card(
-                        &p.room_id,
-                        &p.card_event_id,
-                        &p.body,
-                        if answered { "Answered" } else { "Skipped" },
-                    );
-                } else if self.resolved_questions.len() < 1024 {
-                    self.resolved_questions.insert(request_id, answered);
+                let status = if answered {
+                    closed::ANSWERED
+                } else {
+                    closed::SKIPPED
+                };
+                if self.close_question(&request_id, status).is_none() {
+                    if let Some(u) = self.undelivered.get_mut(&request_id) {
+                        u.closed = Some(status);
+                    }
                 }
             }
             AgentNotification::SecretRequest { request_id, names } => {
@@ -4211,7 +4780,7 @@ impl Engine {
                     },
                 );
                 if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
-                    let line = render::secret_request_text(&names, &self.host_name);
+                    let line = render::secret_request_text(&names);
                     self.deliver(&room, &line);
                 }
             }
@@ -4223,11 +4792,13 @@ impl Engine {
                 owner_device_id,
                 result,
             } => {
-                self.takes.remove(chat_id);
+                if !matches!(result, OwnershipRequestResult::Accepted { .. }) {
+                    self.owner_asks.remove(chat_id);
+                }
                 // fixed lines only: the desktop's own words never reach the room
                 let line = match result {
                     OwnershipRequestResult::Accepted { markdown, epoch } => {
-                        self.outbox.push_back(EngineAction::AdoptTakenOver {
+                        self.outbox.push(EngineAction::AdoptTakenOver {
                             chat_id: chat_id.to_string(),
                             room_id,
                             markdown,
@@ -4238,19 +4809,20 @@ impl Engine {
                     OwnershipRequestResult::Offline => "That chat's device is offline.".to_string(),
                     OwnershipRequestResult::TimedOut
                     | OwnershipRequestResult::Refused(Some(OwnershipRefusal::Expired)) => {
-                        "That device did not answer in time. Try /take again.".to_string()
+                        "That device did not answer in time. Try !take again.".to_string()
                     }
                     OwnershipRequestResult::Refused(Some(OwnershipRefusal::Busy)) => {
-                        "That device is busy with this chat. Send /take again in a moment."
+                        "That device is busy with this chat. Send !take again in a moment."
                             .to_string()
                     }
                     OwnershipRequestResult::Refused(Some(
                         OwnershipRefusal::ChatNotOpen | OwnershipRefusal::VaultNotOpen,
                     )) => "This chat's vault is not open on that device. Open it there, then send \
-                         /take again."
+                         !take again."
                         .to_string(),
                     OwnershipRequestResult::Refused(Some(OwnershipRefusal::NotOwner) | None) => {
-                        format!("Owned by {owner_device_id} — move it from that device.")
+                        let name = self.device_name(&owner_device_id);
+                        format!("Owned by {name} — move it from that device.")
                     }
                     OwnershipRequestResult::Failed => {
                         "Could not reach that chat's device.".to_string()
@@ -4261,7 +4833,9 @@ impl Engine {
             AgentNotification::ModelsListed { ask, models } => {
                 // the chat may have been closed or moved while its program answered
                 let gone = ask.chat_id.as_deref().is_some_and(|chat| {
-                    !self.opened.contains_key(chat) || !self.chat_owned_by_host(chat)
+                    ask.choose.is_some()
+                        && (!self.opened.contains_key(chat)
+                            || self.ownership(chat) != Ownership::Ours)
                 });
                 if !gone {
                     self.answer_model_ask(ask, models);
@@ -4279,6 +4853,19 @@ impl Engine {
             }
         }
         self.log_counter_deltas();
+    }
+
+    /// Post every finished turn now, without waiting for its changes: the chat is about to be
+    /// stopped or closed.
+    fn flush_all_turns(&mut self, chat_id: &str) {
+        while let Some(turn) = self
+            .pending_turns
+            .get_mut(chat_id)
+            .and_then(|turns| turns.front_mut())
+        {
+            turn.excerpt_pending = false;
+            self.flush_turn(chat_id);
+        }
     }
 
     fn flush_turn(&mut self, chat_id: &str) {
@@ -4306,6 +4893,7 @@ impl Engine {
         {
             self.pending_turns.remove(chat_id);
         }
+        let answer = !turn.text.trim().is_empty();
         let mut body = turn.text;
         if let Some(changes) = &turn.changes {
             if let Some(block) = render::changes_text(changes, turn.excerpt.as_deref()) {
@@ -4318,8 +4906,14 @@ impl Engine {
         if body.trim().is_empty() {
             return;
         }
-        let _ = turn.chat_id;
-        self.deliver(&turn.room_id, &body);
+        let hook = if answer {
+            DeliverHook::Answer {
+                chat_id: turn.chat_id,
+            }
+        } else {
+            DeliverHook::Plain
+        };
+        self.queue_text(&turn.room_id, &body, hook);
     }
 
     // ---- archive/delete reconciliation -------------------------------------------------

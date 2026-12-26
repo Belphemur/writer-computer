@@ -114,6 +114,18 @@ pub fn permission_mode_option(name: &str) -> Option<&'static str> {
         .find(|option| option.eq_ignore_ascii_case(name.trim()))
 }
 
+/// What a permission mode lets the agent do, in the few words `/mode` answers with (a test asks
+/// for one per option of the schema).
+pub fn permission_mode_words(mode: &str) -> Option<&'static str> {
+    Some(match mode {
+        "manual" | "dontAsk" => "asks before edits and commands",
+        "acceptEdits" => "edits files without asking, asks before commands",
+        "plan" => "plans only, changes nothing",
+        "auto" => "approves routine edits and commands, asks for risky ones",
+        _ => return None,
+    })
+}
+
 /// Writes the host settings a Matrix command changes (`/project`, `/agent`, `/model`, `/pair`).
 /// The feature glue writes through the host's normal settings path; tests record the calls.
 pub trait SettingsWriter: Send + Sync {
@@ -329,6 +341,7 @@ mod tests {
                 ConfigValue::String(option.clone()),
             )]));
             assert_eq!(mode.as_cli_arg(), option);
+            assert!(permission_mode_words(option).is_some(), "{option}");
             assert_eq!(
                 permission_mode_option(&format!(" {} ", option.to_uppercase())),
                 Some(option.as_str())

@@ -28,6 +28,9 @@ struct State {
     syncs: VecDeque<Value>,
     members: Vec<Value>,
     lose_create: bool,
+    slow_syncs: std::time::Duration,
+    /// `(part of the path, status, body)`: such a request is answered with it.
+    failure: Option<(String, u16, String)>,
 }
 
 pub struct TestApi {
@@ -72,6 +75,16 @@ pub fn joined_room(room: &str, creator: &str, members: &[Value]) -> Value {
     }}}})
 }
 
+/// A sync answer with an invitation of `inviter` to an encrypted direct room.
+pub fn invited_room(room: &str, inviter: &str, bot: &str) -> Value {
+    let stripped = |kind: &str, key: &str, content: Value| json!({"type": kind, "state_key": key, "sender": inviter, "content": content});
+    json!({"rooms": {"invite": {room: {"invite_state": {"events": [
+        stripped("m.room.encryption", "", json!({"algorithm": "m.megolm.v1.aes-sha2"})),
+        stripped("m.room.member", bot, json!({"membership": "invite", "is_direct": true})),
+        stripped("m.room.member", inviter, json!({"membership": "join"})),
+    ]}}}}})
+}
+
 impl TestApi {
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -109,6 +122,18 @@ impl TestApi {
     /// From now on `createRoom` is received and never answered (the SDK's own retry included).
     pub fn lose_create_answers(&self) {
         self.state.lock().lose_create = true;
+    }
+
+    /// From now on a request with `part` in its path is answered `status` and `body` (as a proxy
+    /// or a homeserver would); `None` answers normally again.
+    pub fn fail(&self, failure: Option<(&str, u16, &str)>) {
+        self.state.lock().failure =
+            failure.map(|(part, status, body)| (part.to_string(), status, body.to_string()));
+    }
+
+    /// Every sync is answered only after `delay`.
+    pub fn slow_syncs(&self, delay: std::time::Duration) {
+        self.state.lock().slow_syncs = delay;
     }
 
     /// How many requests had `part` in their method and path.
@@ -170,11 +195,19 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let Some(reply) = reply(state, method, &path, &token, &body) else {
         return Ok(()); // the answer is lost
     };
-    let text = reply.to_string();
+    if path.ends_with("/sync") {
+        let delay = state.lock().slow_syncs;
+        std::thread::sleep(delay);
+    }
+    let failure = state.lock().failure.clone();
+    let (status, text) = match failure {
+        Some((part, status, body)) if path.contains(&part) => (status, body),
+        _ => (200, reply.to_string()),
+    };
     let mut stream = stream;
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{text}",
         text.len()
     )
@@ -259,8 +292,16 @@ fn reply(
         let mut answer = s.syncs.pop_front().unwrap_or(json!({}));
         answer["next_batch"] = json!(format!("s{}", s.requests.len()));
         answer
+    } else if path.ends_with("state/m.room.encryption") || path.ends_with("m.room.encryption/") {
+        json!({"algorithm": "m.megolm.v1.aes-sha2"})
+    } else if has("join") {
+        json!({"room_id": parts.iter().find(|part| part.starts_with('!'))})
     } else if has("members") {
-        json!({"chunk": s.members})
+        let mut members = s.members.clone();
+        for member in &mut members {
+            member["room_id"] = json!(parts.iter().find(|part| part.starts_with('!')));
+        }
+        json!({"chunk": members})
     } else if has("send") {
         json!({"event_id": format!("$sent{}", s.requests.len())})
     } else if has("createRoom") {

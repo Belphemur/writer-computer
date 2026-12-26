@@ -208,6 +208,30 @@ pub struct ChatBinding {
     /// that user leaves the allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
+    /// A message of this chat was taken and its turn has not ended: after a restart the turn is
+    /// gone and the room is told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+    /// `(room, event id)` of the cards that still look live: closed after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_cards: Vec<(String, String)>,
+    /// A finished answer is not in the room yet: after a restart the room is told where it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent_answer: bool,
+}
+
+/// The device a user sent the valid `/pair` code from: it is given the bot's room keys before it
+/// is verified, also after a login that began a new crypto store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairedDevice {
+    pub device_id: String,
+    /// The device's own key as it was at pairing. A homeserver could offer another device under
+    /// the same id to a new store, so only this key is trusted again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519: Option<String>,
+    /// The device could not be given the keys: it cannot read the bot until the user pairs again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// `chat_id -> binds`, `user_id -> control room`, and the reverse `room_id -> chat_id` for chat
@@ -224,6 +248,9 @@ pub struct GatewayState {
     /// start so the bot never stays in an orphaned pairing room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_room: Option<String>,
+    /// `user_id -> the device they paired with`, dropped when the user leaves the allowlist.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paired_devices: BTreeMap<String, PairedDevice>,
 }
 
 impl GatewayState {
@@ -257,6 +284,14 @@ impl GatewayState {
             .iter()
             .find(|(_, room)| room.as_str() == room_id)
             .map(|(user, _)| user.as_str())
+    }
+
+    /// The user a bound room is for: its control user, or the one its chat was opened for.
+    pub fn user_of_room(&self, room_id: &str) -> Option<&str> {
+        self.control_user_of(room_id).or_else(|| {
+            let chat = self.chat_of_room(room_id)?;
+            self.chats.get(chat)?.user_id.as_deref()
+        })
     }
 
     pub fn control_room_of(&self, user_id: &str) -> Option<&str> {

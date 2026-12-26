@@ -16,7 +16,7 @@ use super::gate::{
 use super::sas::sas_info;
 use crate::features::gateway::core::store::write_private;
 use crate::features::gateway::core::transport::{
-    ConnectionMode, EventId, GatewayTransport, InviteEvent, LoginInfo, LoginRequest,
+    ConnectionMode, EventId, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo, LoginRequest,
     MembershipEvent, MessageEvent, ReactionEvent, RoomId, SasInfo, TransportError,
     TransportErrorKind, TransportEvent, TransportStatus,
 };
@@ -58,6 +58,9 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// scope's 5 s stop join ([`crate::close::STEP_LIMIT`]), so a stalled homeserver never keeps
 /// the worker thread alive past the join.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// A join that took longer than this has no sync of its own behind it: the homeserver is slow, and
+/// the next pass brings the first messages.
+const JOIN_SYNC_AFTER_MAX: Duration = Duration::from_millis(1500);
 /// How long the homeserver part of one login attempt may take (password or token) in
 /// production: a stalled homeserver never holds the login lock for later attempts. The local
 /// store build runs before this bound (its sqlite PBKDF2 cannot be cancelled).
@@ -66,11 +69,27 @@ pub(crate) const LOGIN_TIMEOUT_BOUND: Duration = Duration::from_secs(30);
 const LOGIN_TIMEOUT: Duration = LOGIN_TIMEOUT_BOUND;
 #[cfg(test)]
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long setting up the bot's cross-signing keys after a login may take: with the login's own
+/// bound it stays below what the desktop waits for the answer.
+const CROSS_SIGNING_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// The SDK client's request limits: one bounded timeout and a single retry (never the SDK
-/// default's unlimited retries, and never `max_retry_time`, which only caps a single delay).
+/// The SDK client's request limits: one bounded timeout and one attempt (`retry_limit(1)` means no
+/// retry). The core's outbox is the one place that tries again.
 fn request_config() -> RequestConfig {
     RequestConfig::new().timeout(REQUEST_TIMEOUT).retry_limit(1)
+}
+
+/// The event content of one message: `body` as the plain text, and its Markdown rendered with
+/// every raw `<` outside code escaped (`render::escape_raw_html`). Sends and edits both use it.
+pub(crate) fn message_content(
+    body: &str,
+) -> matrix_sdk::ruma::events::room::message::RoomMessageEventContent {
+    use matrix_sdk::ruma::events::room::message::{FormattedBody, RoomMessageEventContent};
+    let safe = crate::features::gateway::core::render::escape_raw_html(body);
+    match FormattedBody::markdown(safe) {
+        Some(html) => RoomMessageEventContent::text_html(body, html.body),
+        None => RoomMessageEventContent::text_plain(body),
+    }
 }
 
 /// Run one request future on `rt` with a hard wall-clock bound; a timeout is a class-only
@@ -328,8 +347,6 @@ struct LoginBackup {
     old_status: TransportStatus,
     /// What the cross-signing upload of a password login is confirmed with.
     password: Option<String>,
-    /// What this login's network bound has left for the work after the settings write.
-    network_left: Duration,
 }
 
 /// Serializes a login's store/session/client swap against every operation that uses the client:
@@ -441,17 +458,31 @@ struct CreateWatch {
     /// After a lost answer: every joined room that is accounted for. Kept for the session (the
     /// SDK's own retry can make a second room), so later creations are added to it.
     known: Option<HashSet<OwnedRoomId>>,
+    /// The names of the rooms whose answer was lost.
+    lost: HashSet<String>,
 }
 
-/// The joined rooms (`id`, made by the bot) that a lost `createRoom` answer explains.
-fn orphan_rooms(watch: &CreateWatch, joined: &[(OwnedRoomId, bool)]) -> Vec<OwnedRoomId> {
+/// One joined room as [`orphan_rooms`] reads it.
+struct RoomFacts {
+    id: OwnedRoomId,
+    made_by_bot: bool,
+    name: Option<String>,
+}
+
+/// The joined rooms that a lost `createRoom` answer explains: made by the bot under that name.
+fn orphan_rooms(watch: &CreateWatch, joined: Vec<RoomFacts>) -> Vec<OwnedRoomId> {
     let Some(known) = watch.known.as_ref().filter(|_| !watch.in_flight) else {
         return Vec::new();
     };
+    let lost = |r: &RoomFacts| {
+        r.name
+            .as_ref()
+            .is_some_and(|name| watch.lost.contains(name))
+    };
     joined
-        .iter()
-        .filter(|(id, own)| *own && !known.contains(id))
-        .map(|(id, _)| id.clone())
+        .into_iter()
+        .filter(|r| r.made_by_bot && lost(r) && !known.contains(&r.id))
+        .map(|r| r.id)
         .collect()
 }
 
@@ -459,17 +490,18 @@ async fn leave_orphan_rooms(inner: &Inner, client: &Client) {
     if inner.creates.lock().known.is_none() {
         return;
     }
-    let joined: Vec<(OwnedRoomId, bool)> = client
+    let joined = client
         .joined_rooms()
         .iter()
-        .map(|room| {
-            let own = room
+        .map(|room| RoomFacts {
+            id: room.room_id().to_owned(),
+            made_by_bot: room
                 .creators()
-                .is_some_and(|c| c.iter().any(|u| u == room.own_user_id()));
-            (room.room_id().to_owned(), own)
+                .is_some_and(|c| c.iter().any(|u| u == room.own_user_id())),
+            name: room.name(),
         })
         .collect();
-    let orphans = orphan_rooms(&inner.creates.lock(), &joined);
+    let orphans = orphan_rooms(&inner.creates.lock(), joined);
     for id in orphans {
         let Some(room) = client.get_room(&id) else {
             continue;
@@ -514,10 +546,13 @@ impl std::fmt::Debug for MatrixTransport {
     }
 }
 
-/// The membership join rule: only an explicit `join` member state counts as joined; absent
-/// or any other state (invite, leave, ban, knock) is not.
-fn member_is_joined(membership: Option<&MembershipState>) -> bool {
-    matches!(membership, Some(MembershipState::Join))
+/// Can this member use the room: joined, or invited and not in it yet (the room's link still works
+/// for them). Absent or any other state (leave, ban, knock) cannot.
+fn member_can_use(membership: Option<&MembershipState>) -> bool {
+    matches!(
+        membership,
+        Some(MembershipState::Join | MembershipState::Invite)
+    )
 }
 
 fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
@@ -526,7 +561,9 @@ fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
 
 /// The one place Matrix errors are classified (issue #121 G7/M1): only a token error is `Auth`
 /// and logs the bot out; a room-level 403 `M_FORBIDDEN` (an unlisted user's invite, a send the
-/// room refuses) is `Refused` and never ends the session.
+/// room refuses) is `Refused` and never ends the session. A 4xx is final only as the homeserver's
+/// own answer, which names an `errcode`: a proxy's page in front of it says nothing about the
+/// request.
 fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
     if matches!(e, matrix_sdk::Error::AuthenticationRequired) {
         return err(TransportErrorKind::Auth, "authentication required");
@@ -538,12 +575,16 @@ fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
             kind,
             Some(RumaErrorKind::UnknownToken(_)) | Some(RumaErrorKind::MissingToken)
         );
+        let own_answer = kind.is_some();
         return match code {
             401 | 403 if token_error => err(TransportErrorKind::Auth, "token refused"),
             401 => err(TransportErrorKind::Auth, "authentication refused"),
-            403 => err(TransportErrorKind::Refused, "forbidden"),
             429 => err(TransportErrorKind::RateLimited, "rate limited"),
-            400..=499 => err(TransportErrorKind::Refused, "request refused"),
+            // a proxy's size limit is as final as the homeserver's
+            413 => err(TransportErrorKind::Rejected, "too large"),
+            408 => err(TransportErrorKind::Network, "timed out"),
+            403 if own_answer => err(TransportErrorKind::Refused, "forbidden"),
+            400..=499 if own_answer => err(TransportErrorKind::Rejected, "request rejected"),
             _ => err(TransportErrorKind::Network, "homeserver error"),
         };
     }
@@ -568,16 +609,16 @@ fn map_login_sdk(e: &matrix_sdk::Error) -> TransportError {
     map_sdk(e)
 }
 
-/// A leave's outcome (M7): a room that is already gone (404), one the bot may not leave (403 —
-/// the SDK already treats Forbidden as left) or an unknown room counts as done; every transient
-/// error is returned so the engine's retry runs.
+/// A leave's outcome (M7): a room that the homeserver says is gone (404), one the bot may not leave
+/// (403 — the SDK already treats Forbidden as left) or an unknown room counts as done; every
+/// transient error (a proxy's 404 too) is returned so the engine's retry runs.
 fn leave_outcome(result: Result<(), matrix_sdk::Error>) -> Result<(), TransportError> {
     match result {
         Ok(()) => Ok(()),
         Err(e) => {
             if let Some(api) = e.as_client_api_error() {
                 let code = api.status_code.as_u16();
-                if code == 404 || code == 403 {
+                if api.error_kind().is_some() && (code == 404 || code == 403) {
                     return Ok(());
                 }
             }
@@ -797,15 +838,33 @@ fn only_the_pair<'a>(
     ids.len() == 2 && ids.contains(bot) && ids.contains(user)
 }
 
+/// Are the bot and `user_id` the only joined or invited members of `room`?
+async fn is_private_with(room: &Room, user_id: &str) -> Result<bool, TransportError> {
+    let user: OwnedUserId = user_id
+        .parse()
+        .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+    let members = room
+        .members(RoomMemberships::ACTIVE)
+        .await
+        .map_err(|e| map_sdk(&e))?;
+    Ok(only_the_pair(
+        members.iter().map(|m| m.user_id()),
+        room.own_user_id(),
+        &user,
+    ))
+}
+
 /// Let `device` receive the bot's room keys while it is still unverified: `Ignored` is the SDK's
 /// "share with it, do not call it verified" (`OnlyTrustedDevices` withholds the key from an
 /// `Unset` device; `is_verified()` stays false, so commands still need the verification). A
-/// device that already has a trust state keeps it.
+/// device that already has a trust state keeps it. Answers the device's own key; one that is not
+/// `known_key` is another device under the same id.
 async fn share_keys_with(
     client: &Client,
     user: &UserId,
     device: &DeviceId,
-) -> Result<(), TransportError> {
+    known_key: Option<&str>,
+) -> Result<String, TransportError> {
     let store = |_| err(TransportErrorKind::Internal, "device store");
     let encryption = client.encryption();
     let mut found = encryption.get_device(user, device).await.map_err(store)?;
@@ -817,14 +876,45 @@ async fn share_keys_with(
             .map_err(|e| map_sdk(&e))?;
         found = encryption.get_device(user, device).await.map_err(store)?;
     }
-    let found = found.ok_or_else(|| err(TransportErrorKind::Refused, "unknown device"))?;
-    if found.is_verified() || found.local_trust_state() != LocalTrust::Unset {
-        return Ok(());
+    // a device that just sent a message is known to the homeserver: it is late, not absent
+    let found = found.ok_or_else(|| err(TransportErrorKind::Network, "unknown device"))?;
+    let key = found
+        .ed25519_key()
+        .map(|key| key.to_base64())
+        .filter(|key| known_key.is_none_or(|known| known == key))
+        .ok_or_else(|| err(TransportErrorKind::Refused, "another device key"))?;
+    if !found.is_verified() && found.local_trust_state() == LocalTrust::Unset {
+        found
+            .set_local_trust(LocalTrust::Ignored)
+            .await
+            .map_err(store)?;
     }
-    found
-        .set_local_trust(LocalTrust::Ignored)
-        .await
-        .map_err(store)
+    Ok(key)
+}
+
+/// Has this store seen a sync? Before the first one (a new login) it knows no room, whatever the
+/// homeserver has.
+async fn has_synced(client: &Client) -> bool {
+    matches!(
+        client
+            .state_store()
+            .get_kv_data(matrix_sdk::store::StateStoreDataKey::SyncToken)
+            .await,
+        Ok(Some(_))
+    )
+}
+
+/// The room `room_id` of the store. One that is not there is refused only once the store has seen
+/// a sync.
+async fn find_room(client: &Client, room_id: &str) -> Result<Room, TransportError> {
+    let id: OwnedRoomId = room_id
+        .parse()
+        .map_err(|_| err(TransportErrorKind::Refused, "invalid room id"))?;
+    match client.get_room(&id) {
+        Some(room) => Ok(room),
+        None if has_synced(client).await => Err(err(TransportErrorKind::Refused, "unknown room")),
+        None => Err(err(TransportErrorKind::Network, "not synced yet")),
+    }
 }
 
 fn register_handlers(inner: &Arc<Inner>, client: &Client) {
@@ -890,6 +980,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         device_verified,
                         encrypted: true,
                         body,
+                        sent_at: Some(u64::from(original.origin_server_ts.get())),
                     };
                     inner.events.lock().push_back(match incoming {
                         Incoming::Text(body) => TransportEvent::Message(event(body)),
@@ -1246,22 +1337,60 @@ async fn scan_invites(
             .invite_ok
             .lock()
             .insert(event.room_id.clone(), event.encrypted);
-        // every sync re-notifies a still-pending invite: the engine's own guards (pairing room
-        // live, allowlist, join cap) decide, and a declined invite is left/forgotten so it leaves
-        // the next sync's invited rooms.
+        // a sync carries an invite once, when it changes: the engine keeps the one it is joining
+        // and decides on every other (pairing room live, allowlist, join cap).
         inner.events.lock().push_back(TransportEvent::Invite(event));
     }
 }
 
-fn sync_settings() -> SyncSettings {
+/// Events per room one sync returns: enough for what was written while the host was down. Older
+/// ones are reported as a gap.
+const TIMELINE_LIMIT: u32 = 100;
+
+fn sync_settings(wait: Duration) -> SyncSettings {
+    let mut filter = matrix_sdk::ruma::api::client::filter::FilterDefinition::default();
+    filter.room.timeline.limit = Some(TIMELINE_LIMIT.into());
     SyncSettings::new()
-        .timeout(SYNC_TIMEOUT)
+        .filter(filter.into())
+        .timeout(wait)
         .token(SyncToken::ReusePrevious)
 }
 
-async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
+/// Does this timeline hold `user`'s own join?
+fn joins(events: &[matrix_sdk::deserialized_responses::TimelineEvent], user: &str) -> bool {
+    events.iter().any(|event| {
+        let raw = event.raw();
+        let field = |name: &str| raw.get_field::<String>(name).ok().flatten();
+        let membership = || {
+            let content = raw
+                .get_field::<serde_json::Value>("content")
+                .ok()
+                .flatten()?;
+            Some(content.get("membership")?.as_str()? == "join")
+        };
+        field("type").as_deref() == Some("m.room.member")
+            && field("state_key").as_deref() == Some(user)
+            && membership() == Some(true)
+    })
+}
+
+/// Tell the core when a sync left out a room's older events. A homeserver also marks a room the
+/// bot has just joined or made as limited: nothing was missed there.
+fn queue_gap(inner: &Inner, room_id: &str, bot: &str, timeline: &matrix_sdk::sync::Timeline) {
+    if timeline.limited && !joins(&timeline.events, bot) {
+        inner.events.lock().push_back(TransportEvent::Gap {
+            room_id: room_id.to_string(),
+        });
+    }
+}
+
+/// One sync that waits up to `wait` for something new. It is never cut short from outside: a sync
+/// dropped between its store and its handlers would lose the messages it brought.
+async fn do_sync(inner: &Arc<Inner>, wait: Duration) -> Result<(), TransportError> {
     let client = ensure_client(inner).await?;
-    let response = client.sync_once(sync_settings()).await.map_err(|e| {
+    // the first sync of a session has nothing to continue from: every long room is cut there
+    let continued = has_synced(&client).await;
+    let response = client.sync_once(sync_settings(wait)).await.map_err(|e| {
         let mapped = map_sdk(&e);
         record_error(inner, &mapped);
         mapped
@@ -1269,6 +1398,10 @@ async fn do_sync(inner: &Arc<Inner>) -> Result<(), TransportError> {
     clear_error(inner);
     scan_invites(inner, &client, &response).await;
     leave_orphan_rooms(inner, &client).await;
+    let bot = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    for (room_id, joined) in response.rooms.joined.iter().filter(|_| continued) {
+        queue_gap(inner, room_id.as_str(), &bot, &joined.timeline);
+    }
     drive_verification(inner, &client).await;
     drain_handlers(inner, HANDLER_DRAIN_MAX).await;
     flush_replay(inner);
@@ -1334,6 +1467,7 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
                     }
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
                     TransportEvent::Membership(m) => Some(m.room_id.as_str()),
+                    TransportEvent::Gap { room_id } => Some(room_id.as_str()),
                     TransportEvent::Invite(_) | TransportEvent::Ignored => None,
                 };
                 room.is_some() && pairing_room.as_deref() == room
@@ -1407,23 +1541,14 @@ impl MatrixTransport {
         bounded_call(&self.rt, REQUEST_TIMEOUT, future)
     }
 
-    fn room(&self, room_id: &str) -> Result<Room, TransportError> {
-        let owner: matrix_sdk::ruma::OwnedRoomId = room_id
-            .parse()
-            .map_err(|_| err(TransportErrorKind::Refused, "invalid room id"))?;
+    async fn require_room(&self, room_id: &str) -> Result<Room, TransportError> {
         let client = self
             .inner
             .client
             .lock()
             .clone()
             .ok_or_else(|| err(TransportErrorKind::Unconfigured, "not logged in"))?;
-        client
-            .get_room(&owner)
-            .ok_or_else(|| err(TransportErrorKind::Refused, "unknown room"))
-    }
-
-    async fn require_room(&self, room_id: &str) -> Result<Room, TransportError> {
-        let room = self.room(room_id)?;
+        let room = find_room(&client, room_id).await?;
         if !room_is_encrypted(&room).await {
             return Err(err(TransportErrorKind::Refused, "unencrypted room"));
         }
@@ -1506,7 +1631,6 @@ impl GatewayTransport for MatrixTransport {
                 // tokio timeout cannot cancel, so the client build is outside the homeserver
                 // timeout; the bound covers the network work only.
                 let client = build_client_at(&temp_store, &homeserver).await?;
-                let started = std::time::Instant::now();
                 let result =
                     tokio::time::timeout(LOGIN_TIMEOUT, async {
                         let display_name = format!("Writer {}", inner.host_name);
@@ -1592,11 +1716,10 @@ impl GatewayTransport for MatrixTransport {
                     .await
                     .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
                 drop(client);
-                let left = LOGIN_TIMEOUT.saturating_sub(started.elapsed());
-                result.map(|(session, user_id, device_id)| (session, user_id, device_id, left))
+                result
             };
             let login = login.await;
-            let (session, user_id, device_id, network_left) = match login {
+            let (session, user_id, device_id) = match login {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1706,7 +1829,6 @@ impl GatewayTransport for MatrixTransport {
                 old_session,
                 old_status,
                 password: request.password,
-                network_left,
             });
             Ok(LoginInfo {
                 user_id,
@@ -1730,7 +1852,7 @@ impl GatewayTransport for MatrixTransport {
         let _operation = inner.lifecycle.gate.read();
         let client = inner.client.lock().clone();
         if let Some(client) = client {
-            let set_up = bounded_call(&self.rt, b.network_left, async {
+            let set_up = bounded_call(&self.rt, CROSS_SIGNING_TIMEOUT, async {
                 ensure_cross_signing(&client, b.password.as_deref()).await;
                 Ok(())
             });
@@ -1804,12 +1926,14 @@ impl GatewayTransport for MatrixTransport {
             return Err(err(TransportErrorKind::Auth, "not logged in"));
         }
         let _operation = self.inner.lifecycle.gate.read();
-        self.rt.block_on(async move { do_sync(&inner).await })?;
+        self.rt
+            .block_on(async move { do_sync(&inner, SYNC_TIMEOUT).await })?;
         Ok(drain_filtered(&self.inner))
     }
 
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<RoomId, TransportError> {
         let inner = Arc::clone(&self.inner);
+        let lost_name = name.to_string();
         let name = name.to_string();
         let invite = invite.to_string();
         let joined_before: HashSet<OwnedRoomId> = {
@@ -1855,6 +1979,7 @@ impl GatewayTransport for MatrixTransport {
             }
             Err(e) if e.kind == TransportErrorKind::Network => {
                 watch.known.get_or_insert(joined_before);
+                watch.lost.insert(lost_name);
             }
             Err(_) => {}
         }
@@ -1868,58 +1993,74 @@ impl GatewayTransport for MatrixTransport {
         let user_id = user_id.to_string();
         self.bounded(async move {
             let client = ensure_client(&inner).await?;
-            let rid: OwnedRoomId = room_id
-                .parse()
-                .map_err(|_| err(TransportErrorKind::Refused, "invalid room id"))?;
             let uid: OwnedUserId = user_id
                 .parse()
                 .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
-            let room = client
-                .get_room(&rid)
-                .ok_or_else(|| err(TransportErrorKind::Refused, "unknown room"))?;
+            let room = find_room(&client, &room_id).await?;
             let member = room.get_member(&uid).await.map_err(|e| {
                 let mapped = map_sdk(&e);
                 record_error(&inner, &mapped);
                 mapped
             })?;
-            Ok(member_is_joined(member.as_ref().map(|m| m.membership())))
+            Ok(member_can_use(member.as_ref().map(|m| m.membership())))
         })
     }
 
-    fn is_private_with(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError> {
-        self.bounded(async move {
-            let room = self.require_room(room_id).await?;
-            let user: OwnedUserId = user_id
-                .parse()
-                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
-            let members = room
-                .members(RoomMemberships::ACTIVE)
-                .await
-                .map_err(|e| map_sdk(&e))?;
-            Ok(only_the_pair(
-                members.iter().map(|m| m.user_id()),
-                room.own_user_id(),
-                &user,
-            ))
-        })
-    }
-
-    fn trust_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError> {
+    fn trust_pairing_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        known_key: Option<&str>,
+    ) -> Result<String, TransportError> {
         let inner = Arc::clone(&self.inner);
         self.bounded(async move {
             let client = ensure_client(&inner).await?;
             let user: OwnedUserId = user_id
                 .parse()
                 .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
-            share_keys_with(&client, &user, device_id.into()).await
+            share_keys_with(&client, &user, device_id.into(), known_key).await
         })
     }
 
-    fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError> {
+    fn forget_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError> {
+        let inner = Arc::clone(&self.inner);
+        self.bounded(async move {
+            let store = |_| err(TransportErrorKind::Internal, "device store");
+            let client = ensure_client(&inner).await?;
+            let user: OwnedUserId = user_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            let device = client
+                .encryption()
+                .get_device(&user, device_id.into())
+                .await;
+            match device.map_err(store)? {
+                // only what the pairing gave: a trust set another way is not this one's to take
+                Some(device) if device.local_trust_state() == LocalTrust::Ignored => device
+                    .set_local_trust(LocalTrust::Unset)
+                    .await
+                    .map_err(store),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    fn join_room(
+        &self,
+        room_id: &str,
+        direct_with: Option<&str>,
+    ) -> Result<JoinedRoom, TransportError> {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
-        self.bounded(async move {
-            let allowed = inner.invite_ok.lock().remove(&room_id).unwrap_or(false);
+        let started = std::time::Instant::now();
+        let is_direct = self.bounded(async {
+            // kept until the join is through: a join that timed out is tried again
+            let allowed = inner
+                .invite_ok
+                .lock()
+                .get(&room_id)
+                .copied()
+                .unwrap_or(false);
             if !allowed {
                 return Err(err(
                     TransportErrorKind::Refused,
@@ -1951,28 +2092,36 @@ impl GatewayTransport for MatrixTransport {
             if *inner.mode.lock() == ConnectionMode::PairingOnly {
                 *inner.pairing_room.lock() = Some(room_id.clone());
             }
-            let _ = do_sync(&inner).await;
-            // newest events after the join: collect this room's decrypted messages, keep the
-            // last 10, and push every other queued event back for the next sync drain
-            let events: Vec<TransportEvent> = inner.events.lock().drain(..).collect();
-            let mut keep: VecDeque<TransportEvent> = VecDeque::new();
-            let mut messages: Vec<MessageEvent> = Vec::new();
-            for event in events {
-                match event {
-                    TransportEvent::Message(ref m) if m.room_id == room_id && m.encrypted => {
-                        messages.push(m.clone());
-                    }
-                    other => keep.push_back(other),
-                }
+            // before the invite is forgotten and the first messages are taken: a check that cannot
+            // be made fails the join, and the engine makes the same call again
+            match direct_with {
+                Some(user) => is_private_with(&room, user).await,
+                None => Ok(false),
             }
-            let mut q = inner.events.lock();
-            while let Some(e) = keep.pop_back() {
-                q.push_front(e);
+        })?;
+        // The join is through. Its first messages usually come with a sync at once; when that one
+        // fails they come with the next pass.
+        if started.elapsed() < JOIN_SYNC_AFTER_MAX {
+            let _operation = inner.lifecycle.gate.read();
+            let _ = self.rt.block_on(do_sync(&inner, Duration::ZERO));
+        }
+        inner.invite_ok.lock().remove(&room_id);
+        // newest events after the join: collect this room's decrypted messages, keep the
+        // last 10, and leave every other queued event for the next sync drain
+        let mut messages: Vec<MessageEvent> = Vec::new();
+        inner.events.lock().retain(|event| match event {
+            TransportEvent::Message(m) if m.room_id == room_id && m.encrypted => {
+                messages.push(m.clone());
+                false
             }
-            if messages.len() > 10 {
-                messages = messages.split_off(messages.len() - 10);
-            }
-            Ok(messages)
+            _ => true,
+        });
+        if messages.len() > 10 {
+            messages = messages.split_off(messages.len() - 10);
+        }
+        Ok(JoinedRoom {
+            messages,
+            is_direct,
         })
     }
 
@@ -2030,16 +2179,12 @@ impl GatewayTransport for MatrixTransport {
     ) -> Result<EventId, TransportError> {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
-        let body = body.to_string();
+        let content = message_content(body);
         let txn_id: OwnedTransactionId = txn_id.into();
         self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let sent = room
-                .send(
-                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(
-                        body,
-                    ),
-                )
+                .send(content)
                 .with_transaction_id(txn_id)
                 .await
                 .map_err(|e| {
@@ -2060,7 +2205,7 @@ impl GatewayTransport for MatrixTransport {
         let inner = Arc::clone(&self.inner);
         let room_id = room_id.to_string();
         let event_id = event_id.to_string();
-        let body = body.to_string();
+        let content = message_content(body);
         self.bounded(async move {
             let room = self.require_room(&room_id).await?;
             let eid: OwnedEventId = event_id
@@ -2069,12 +2214,14 @@ impl GatewayTransport for MatrixTransport {
             let content = room
                 .make_edit_event(
                     &eid,
-                    matrix_sdk::room::edit::EditedContent::RoomMessage(
-                        matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(body).into(),
-                    ),
+                    matrix_sdk::room::edit::EditedContent::RoomMessage(content.into()),
                 )
                 .await
-                .map_err(|_| err(TransportErrorKind::Refused, "edit refused"))?;
+                .map_err(|e| match e {
+                    // the original event could not be fetched: the edit itself was not refused
+                    matrix_sdk::room::edit::EditError::Fetch(e) => map_sdk(&e),
+                    _ => err(TransportErrorKind::Refused, "edit refused"),
+                })?;
             room.send(content).await.map_err(|e| {
                 let mapped = map_sdk(&e);
                 record_error(&inner, &mapped);
@@ -2200,13 +2347,13 @@ mod tests {
     }
 
     #[test]
-    fn member_is_joined_only_for_an_explicit_join() {
-        assert!(member_is_joined(Some(&MembershipState::Join)));
-        assert!(!member_is_joined(Some(&MembershipState::Invite)));
-        assert!(!member_is_joined(Some(&MembershipState::Leave)));
-        assert!(!member_is_joined(Some(&MembershipState::Ban)));
-        assert!(!member_is_joined(Some(&MembershipState::Knock)));
-        assert!(!member_is_joined(None));
+    fn a_member_can_use_a_room_once_joined_or_invited() {
+        assert!(member_can_use(Some(&MembershipState::Join)));
+        assert!(member_can_use(Some(&MembershipState::Invite)));
+        assert!(!member_can_use(Some(&MembershipState::Leave)));
+        assert!(!member_can_use(Some(&MembershipState::Ban)));
+        assert!(!member_can_use(Some(&MembershipState::Knock)));
+        assert!(!member_can_use(None));
     }
 
     #[test]
@@ -2283,37 +2430,98 @@ mod tests {
         t
     }
 
+    /// Alice's `device` with new keys made in `store`: the homeserver now names these for its id.
+    fn publish_device(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) {
+        t.rt.block_on(async {
+            let client = build_client_at(store, &api.url).await.unwrap();
+            let session = MatrixSession {
+                meta: matrix_sdk::SessionMeta {
+                    user_id: ALICE.parse().unwrap(),
+                    device_id: device.into(),
+                },
+                tokens: matrix_sdk::SessionTokens {
+                    access_token: format!("{ALICE}/{device}"),
+                    refresh_token: None,
+                },
+            };
+            client.restore_session(session).await.unwrap();
+            client.sync_once(sync_settings(SYNC_TIMEOUT)).await.unwrap();
+        });
+    }
+
+    fn got_room_key(api: &TestApi, device: &str) -> bool {
+        api.take_to_device(ALICE, device)
+            .contains(&"m.room.encrypted".to_string())
+    }
+
+    #[test]
+    fn a_new_crypto_store_trusts_the_paired_device_again_by_its_key_only() {
+        let api = TestApi::start();
+        let (bot_dir, phones) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let t = MatrixTransport::new(bot_dir.path(), "writer-server".into()).unwrap();
+        let room = "!dm:m.example";
+        let members = vec![test_api::member(BOT), test_api::member(ALICE)];
+        api.set_members(members.clone());
+        for device in ["PHONE", "OTHER"] {
+            publish_device(&t, &api, &phones.path().join(device), device);
+        }
+        // a password login makes a new device and so a new crypto store
+        let login = || {
+            t.login(login_request(&api, None)).unwrap();
+            t.confirm_login();
+            t.set_mode(ConnectionMode::Full).unwrap();
+            // the new store knows no room yet: that is no refusal of the room
+            let early = t.send_message(room, "early", "t0").unwrap_err();
+            assert_eq!(early.kind, TransportErrorKind::Network);
+            api.queue_sync(test_api::joined_room(room, ALICE, &members));
+            t.sync_once().unwrap();
+            let unknown = t.send_message("!nowhere:m.example", "x", "t0").unwrap_err();
+            assert_eq!(unknown.kind, TransportErrorKind::Refused);
+        };
+        login();
+        let key = t.trust_pairing_device(ALICE, "PHONE", None).unwrap();
+        t.send_message(room, "Paired.", "t1").unwrap();
+        assert!(got_room_key(&api, "PHONE"));
+
+        login();
+        t.send_message(room, "to nobody", "t2").unwrap();
+        assert!(!got_room_key(&api, "PHONE"), "a new store trusts no device");
+        assert_eq!(
+            t.trust_pairing_device(ALICE, "PHONE", Some(&key)).unwrap(),
+            key
+        );
+        t.send_message(room, "to the phone", "t3").unwrap();
+        assert!(got_room_key(&api, "PHONE"));
+        assert!(!got_room_key(&api, "OTHER"));
+
+        // the homeserver names other keys for the same device id
+        publish_device(&t, &api, &phones.path().join("impostor"), "PHONE");
+        login();
+        let e = t
+            .trust_pairing_device(ALICE, "PHONE", Some(&key))
+            .unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Refused);
+        t.send_message(room, "to nobody", "t4").unwrap();
+        assert!(!got_room_key(&api, "PHONE"));
+    }
+
     #[test]
     fn the_pairing_device_gets_the_room_key_and_stays_unverified() {
         let api = TestApi::start();
         let (bot_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let t = logged_in(&api, bot_dir.path());
         // the user's two devices, both unknown to the bot: they only publish their keys
-        t.rt.block_on(async {
-            for device in ["PHONE", "OTHER"] {
-                let client = build_client_at(&phone_dir.path().join(device), &api.url)
-                    .await
-                    .unwrap();
-                let session = MatrixSession {
-                    meta: matrix_sdk::SessionMeta {
-                        user_id: ALICE.parse().unwrap(),
-                        device_id: device.into(),
-                    },
-                    tokens: matrix_sdk::SessionTokens {
-                        access_token: format!("{ALICE}/{device}"),
-                        refresh_token: None,
-                    },
-                };
-                client.restore_session(session).await.unwrap();
-                client.sync_once(sync_settings()).await.unwrap();
-            }
-        });
+        for device in ["PHONE", "OTHER"] {
+            publish_device(&t, &api, &phone_dir.path().join(device), device);
+        }
         let room = "!dm:m.example";
         let members = vec![test_api::member(BOT), test_api::member(ALICE)];
         api.set_members(members.clone());
         api.queue_sync(test_api::joined_room(room, ALICE, &members));
         t.sync_once().unwrap();
-        assert!(t.is_private_with(room, ALICE).unwrap());
+        let private =
+            t.rt.block_on(async { is_private_with(&t.require_room(room).await?, ALICE).await });
+        assert!(private.unwrap());
 
         // before pairing neither device is given the key
         t.send_message(room, "nobody reads this", "t1").unwrap();
@@ -2321,7 +2529,7 @@ mod tests {
             let got = api.take_to_device(ALICE, device);
             assert!(!got.contains(&"m.room.encrypted".to_string()), "{got:?}");
         }
-        t.trust_pairing_device(ALICE, "PHONE").unwrap();
+        t.trust_pairing_device(ALICE, "PHONE", None).unwrap();
         t.send_message(room, "Paired.", "t2").unwrap();
         let got = api.take_to_device(ALICE, "PHONE");
         assert!(got.contains(&"m.room.encrypted".to_string()), "{got:?}");
@@ -2329,17 +2537,48 @@ mod tests {
         assert!(!got.contains(&"m.room.encrypted".to_string()), "{got:?}");
 
         let client = t.inner.client.lock().clone().unwrap();
-        let phone =
-            t.rt.block_on(
-                client
-                    .encryption()
-                    .get_device(&ALICE.parse::<OwnedUserId>().unwrap(), "PHONE".into()),
-            )
-            .unwrap()
-            .unwrap();
-        assert!(!phone.is_verified(), "commands still need the verification");
-        assert_eq!(phone.local_trust_state(), LocalTrust::Ignored);
-        assert!(t.trust_pairing_device(ALICE, "GHOST").is_err());
+        let alice: OwnedUserId = ALICE.parse().unwrap();
+        let phone = || {
+            t.rt.block_on(client.encryption().get_device(&alice, "PHONE".into()))
+                .unwrap()
+                .unwrap()
+        };
+        assert!(
+            !phone().is_verified(),
+            "commands still need the verification"
+        );
+        assert_eq!(phone().local_trust_state(), LocalTrust::Ignored);
+        let ghost = t.trust_pairing_device(ALICE, "GHOST", None).unwrap_err();
+        assert_eq!(ghost.kind, TransportErrorKind::Network, "it may still come");
+        // what the pairing gave is taken back when the user is removed
+        t.forget_pairing_device(ALICE, "PHONE").unwrap();
+        assert_eq!(phone().local_trust_state(), LocalTrust::Unset);
+        t.forget_pairing_device(ALICE, "GHOST").unwrap();
+    }
+
+    #[test]
+    fn the_sync_behind_a_join_is_never_cut_short() {
+        let api = TestApi::start();
+        let dir = tempfile::tempdir().unwrap();
+        let t = logged_in(&api, dir.path());
+        let room = "!dm:m.example";
+        let members = [test_api::member(BOT), test_api::member(ALICE)];
+        api.set_members(members.to_vec());
+        api.queue_sync(test_api::invited_room(room, ALICE, BOT));
+        assert_eq!(t.sync_once().unwrap().len(), 1);
+        // a homeserver that answers late, with the invitation to another room in the answer
+        api.slow_syncs(Duration::from_millis(1_800));
+        api.queue_sync(test_api::invited_room("!next:m.example", ALICE, BOT));
+        let joined = t.join_room(room, Some(ALICE)).unwrap();
+        assert!(joined.is_direct);
+        api.slow_syncs(Duration::ZERO);
+        let events = t.sync_once().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Invite(i) if i.room_id == "!next:m.example")),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -2385,20 +2624,31 @@ mod tests {
         ));
         t.sync_once().unwrap();
         api.lose_create_answers();
+        let named = |name: &str| {
+            test_api::state_event("m.room.name", "", BOT, serde_json::json!({"name": name}))
+        };
         let lost = t.create_encrypted_room("chat", ALICE);
         assert_eq!(lost.unwrap_err().kind, TransportErrorKind::Network);
         for (room, creator) in [("!lost:m.example", BOT), ("!theirs:m.example", ALICE)] {
             api.queue_sync(test_api::joined_room(
                 room,
                 creator,
-                &[test_api::member(BOT)],
+                &[test_api::member(BOT), named("chat")],
             ));
             t.sync_once().unwrap();
         }
+        // the bot account made it, under a name no lost answer had
+        api.queue_sync(test_api::joined_room(
+            "!own:m.example",
+            BOT,
+            &[test_api::member(BOT), named("notes")],
+        ));
+        t.sync_once().unwrap();
         let left = |room: &str| api.count(&format!("{room}/leave"));
         assert_eq!(left("lost:m.example"), 1);
         assert_eq!(left("before:m.example"), 0, "it was there before");
         assert_eq!(left("theirs:m.example"), 0, "somebody else made it");
+        assert_eq!(left("own:m.example"), 0, "not a room whose answer was lost");
     }
 
     #[test]
@@ -2447,7 +2697,45 @@ mod tests {
             device_verified: false,
             encrypted: true,
             body: "x".into(),
+            sent_at: None,
         })
+    }
+
+    #[test]
+    fn a_limited_timeline_is_reported_once_and_never_for_a_room_just_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let event = |value: serde_json::Value| {
+            matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
+                matrix_sdk::ruma::serde::Raw::from_json(
+                    serde_json::value::to_raw_value(&value).unwrap(),
+                ),
+            )
+        };
+        let member = |user: &str| {
+            event(serde_json::json!({
+                "type": "m.room.member", "state_key": user, "sender": user, "event_id": "$m",
+                "origin_server_ts": 1, "content": {"membership": "join"}
+            }))
+        };
+        let timeline = |limited: bool, events: Vec<_>| matrix_sdk::sync::Timeline {
+            limited,
+            prev_batch: None,
+            events,
+        };
+        let bot = "@bot:m.example";
+        queue_gap(&t.inner, "!whole", bot, &timeline(false, vec![]));
+        queue_gap(&t.inner, "!new", bot, &timeline(true, vec![member(bot)]));
+        queue_gap(
+            &t.inner,
+            "!cut",
+            bot,
+            &timeline(true, vec![member("@alice:m.example")]),
+        );
+        *t.inner.mode.lock() = ConnectionMode::Full;
+        let out = drain_filtered(&t.inner);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], TransportEvent::Gap { room_id } if room_id == "!cut"));
     }
 
     fn sample_invite() -> TransportEvent {
@@ -2767,6 +3055,45 @@ mod tests {
             r#"{"errcode":"M_FORBIDDEN","error":"Invalid password"}"#,
         ));
         assert_eq!(e.kind, TransportErrorKind::Auth);
+    }
+
+    #[test]
+    fn only_an_answer_of_the_homeserver_itself_is_final_for_a_send() {
+        use TransportErrorKind::{Network, RateLimited, Refused, Rejected};
+        let api = TestApi::start();
+        let dir = tempfile::tempdir().unwrap();
+        let t = logged_in(&api, dir.path());
+        let room = "!dm:m.example";
+        let members = vec![test_api::member(BOT)];
+        api.set_members(members.clone());
+        api.queue_sync(test_api::joined_room(room, BOT, &members));
+        t.sync_once().unwrap();
+        let html = "<html>not here</html>";
+        for (status, body, kind) in [
+            (403, r#"{"errcode":"M_FORBIDDEN","error":"x"}"#, Refused),
+            (404, html, Network),
+            (403, html, Network),
+            (408, html, Network),
+            (
+                429,
+                r#"{"errcode":"M_LIMIT_EXCEEDED","error":"x"}"#,
+                RateLimited,
+            ),
+            (502, html, Network),
+            (413, html, Rejected),
+            (413, r#"{"errcode":"M_TOO_LARGE","error":"x"}"#, Rejected),
+            (400, r#"{"errcode":"M_BAD_JSON","error":"x"}"#, Rejected),
+            (404, r#"{"errcode":"M_NOT_FOUND","error":"x"}"#, Rejected),
+        ] {
+            api.fail(Some(("/send/", status, body)));
+            let e = t.send_message(room, "hi", "t").unwrap_err();
+            assert_eq!(e.kind, kind, "{status} {body}");
+        }
+        api.fail(None);
+        t.send_message(room, "hi", "t").unwrap();
+        // the same for a leave: only the homeserver can say that the bot is not in the room
+        api.fail(Some(("/leave", 404, html)));
+        assert_eq!(t.leave_room(room).unwrap_err().kind, Network);
     }
 
     #[test]

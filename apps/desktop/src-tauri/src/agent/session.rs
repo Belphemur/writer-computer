@@ -473,6 +473,11 @@ pub struct StartedIds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected(pub String);
 
+/// The rejections a caller tells apart (the Matrix gateway words them for a chat room).
+pub const HANDOFF_IN_PROGRESS: &str = "a handoff is in progress for this chat";
+pub const AGENT_UNAVAILABLE: &str = "agent is not available";
+pub const OTHER_PROJECT: &str = "this chat belongs to another project";
+
 /// Chats of a project that run a turn or wait on a permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectBusy {
@@ -1157,7 +1162,7 @@ impl AgentSessions {
                 .ask(&BACKENDS, &id.to_string())
                 .ok_or_else(|| {
                     Rejected(format!(
-                        "the {id} agent is not available: turn it on in Settings > Features"
+                        "the {id} {AGENT_UNAVAILABLE}: turn it on in Settings > Features"
                     ))
                 }),
         }
@@ -1205,7 +1210,7 @@ impl AgentSessions {
 
     pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
         if self.handoff_held(&p.request.chat_id) {
-            return Err(Rejected("a handoff is in progress for this chat".into()));
+            return Err(Rejected(HANDOFF_IN_PROGRESS.into()));
         }
         // The one follow hook: every envelope leaves the pump through the existing sink, so the
         // hub sees the merged, seq-numbered stream in order.
@@ -1253,7 +1258,7 @@ impl AgentSessions {
                 return Err(Rejected("this chat belongs to another window".into()));
             }
             if s.project_path != req.project_path {
-                return Err(Rejected("this chat belongs to another project".into()));
+                return Err(Rejected(OTHER_PROJECT.into()));
             }
         }
         let existing = existing.filter(|s| !s.is_terminal());
@@ -1439,7 +1444,7 @@ impl AgentSessions {
         context: &[ContextRef],
     ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
         if self.handoff_held(chat_id) {
-            return Err(Rejected("a handoff is in progress for this chat".into()));
+            return Err(Rejected(HANDOFF_IN_PROGRESS.into()));
         }
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;

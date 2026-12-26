@@ -47,6 +47,28 @@ pub struct AgentModel {
     pub effort_levels: Vec<String>,
 }
 
+/// The model of `models` that `name` asks for: the listed id itself, else the alias the program
+/// says resolves to it (`claude-opus-5-5` is `opus`), a context-size mark (`[1m]`) aside. The
+/// `default` row is no alias. Twin of `modelOfId` in `features/agent/web/lib/live-models.ts`,
+/// pinned by `shared/agent-model-vectors.json`.
+pub fn model_named<'a>(models: &'a [AgentModel], name: &str) -> Option<&'a AgentModel> {
+    let bare = without_mark(name);
+    models.iter().find(|m| m.id == name).or_else(|| {
+        models
+            .iter()
+            .find(|m| m.id != "default" && m.resolves_to.as_deref() == Some(bare))
+    })
+}
+
+/// `id` without a trailing `[…]` mark.
+fn without_mark(id: &str) -> &str {
+    let mark = id.strip_suffix(']').and_then(|inner| {
+        let from = inner.rfind(']').map_or(0, |at| at + 1);
+        inner[from..].find('[').map(|at| from + at)
+    });
+    mark.map_or(id, |at| &id[..at])
+}
+
 /// Why a backend gave no model list: the class only, never the program's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelsFailure {
@@ -386,6 +408,33 @@ pub fn claude_shared() -> Arc<Backend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_finds_the_model_the_web_side_finds() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../shared/agent-model-vectors.json"
+        )))
+        .unwrap();
+        let models: Vec<AgentModel> = vectors["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| AgentModel {
+                id: m["id"].as_str().unwrap().into(),
+                resolves_to: m["resolvesTo"].as_str().map(str::to_string),
+                label: String::new(),
+                description: None,
+                supports_effort: false,
+                effort_levels: Vec::new(),
+            })
+            .collect();
+        for case in vectors["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let found = model_named(&models, name).map(|m| m.id.as_str());
+            assert_eq!(found, case["model"].as_str(), "{name}");
+        }
+    }
     use crate::agent::events::McpState;
 
     #[test]

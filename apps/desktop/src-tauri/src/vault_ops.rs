@@ -40,7 +40,7 @@ impl From<std::io::Error> for VaultOpError {
 }
 
 /// Directories nothing may be read or written through these helpers.
-const PROTECTED: [&str; 2] = [".obsidian", ".git"];
+pub(crate) const PROTECTED: [&str; 2] = [".obsidian", ".git"];
 
 /// Does one path component name the folder `name` (lowercase, like `.obsidian`) on some file
 /// system: any case (APFS, NTFS), with the code points HFS+ ignores, trailing dots or spaces
@@ -72,8 +72,23 @@ pub fn names_dot_git(component: &str) -> bool {
 
 /// Is a vault-relative path inside a folder nothing reads or writes (`.obsidian`, `.git`)?
 pub fn is_protected_rel(rel: &str) -> bool {
-    rel.split('/')
-        .any(|c| names_dot_git(c) || names_protected(c, ".obsidian"))
+    rel.split('/').any(is_protected_name)
+}
+
+/// Does one path component name such a folder, in any spelling a file system reads as it?
+pub fn is_protected_name(component: &str) -> bool {
+    names_dot_git(component) || names_protected(component, ".obsidian")
+}
+
+/// Would a write to `path` (relative to `cwd`, or absolute) land in such a folder: by its own words
+/// or through a link? One that cannot be resolved counts as if it did.
+pub fn writes_protected(root: &Path, cwd: &Path, path: &str) -> bool {
+    let target = cwd.join(path);
+    let below = |p: &Path| {
+        // the folders above the vault are not its configuration
+        is_protected_rel(&p.strip_prefix(root).unwrap_or(p).to_string_lossy())
+    };
+    below(&target) || resolve_lenient(&target).map_or(true, |resolved| below(&resolved))
 }
 
 /// A path accepted by [`confine`]: the resolved absolute path and the

@@ -19,6 +19,8 @@ pub struct MessageEvent {
     pub device_verified: bool,
     pub encrypted: bool,
     pub body: String,
+    /// When the sender's homeserver took the message (Unix ms); `None` counts as now.
+    pub sent_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +67,10 @@ pub enum TransportEvent {
     /// A photo, file, voice note or video (`body` is empty): the gateway only says it cannot
     /// read one.
     Attachment(MessageEvent),
+    /// The sync returned only the newest events of this room: older ones were not seen.
+    Gap {
+        room_id: RoomId,
+    },
     /// An event the adapter deliberately dropped (an edit, a non-text message, a reaction from
     /// an unlisted user...): counted by the engine as ignored, never acted on (M10/G16/M15).
     Ignored,
@@ -81,6 +87,14 @@ pub enum ConnectionMode {
     Full,
 }
 
+/// A joined room: its newest messages after the join (at most 10), and whether it is a one-to-one
+/// room with its inviter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinedRoom {
+    pub messages: Vec<MessageEvent>,
+    pub is_direct: bool,
+}
+
 /// Why a transport call failed: the class is what logs and statuses carry, never the homeserver's
 /// text or a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +103,11 @@ pub enum TransportErrorKind {
     Auth,
     Network,
     RateLimited,
+    /// The room or the homeserver does not let the bot do this: no attempt and no other message
+    /// there would work either.
     Refused,
+    /// This one request will never be taken (too large, malformed); others may be.
+    Rejected,
     Internal,
 }
 
@@ -101,6 +119,7 @@ impl TransportErrorKind {
             TransportErrorKind::Network => "network",
             TransportErrorKind::RateLimited => "rate_limited",
             TransportErrorKind::Refused => "refused",
+            TransportErrorKind::Rejected => "rejected",
             TransportErrorKind::Internal => "internal",
         }
     }
@@ -200,22 +219,35 @@ pub trait GatewayTransport: Send + Sync {
     /// Create an encrypted room with `m.room.encryption` before inviting `invite`.
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<RoomId, TransportError>;
 
-    /// Is `user_id` a joined member of `room_id` (from the room's `m.room.member` state)?
-    /// Fail-closed: an unknown room, an unreadable member or an error answers `Err`, which the
-    /// engine treats as not joined (never reuse a room the user is not in).
+    /// Can `user_id` use `room_id` as it is: joined, or invited and free to accept (from the
+    /// room's `m.room.member` state)? Fail-closed: an unknown room, an unreadable member or an
+    /// error answers `Err`, which the engine treats as no (never reuse a room the user is not in).
     fn is_joined(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError>;
 
-    /// Are the bot and `user_id` the only joined or invited members of `room_id`? A client's
-    /// "direct" flag says nothing about who is in the room.
-    fn is_private_with(&self, room_id: &str, user_id: &str) -> Result<bool, TransportError>;
-
-    /// Join an invited encrypted room and return its newest messages after the join (at most 10).
-    fn join_room(&self, room_id: &str) -> Result<Vec<MessageEvent>, TransportError>;
+    /// Join an invited encrypted room. `direct_with` is the inviter when the invite was flagged
+    /// direct: a client's flag says nothing about who is in the room, so the answer says whether
+    /// it really holds only the bot and that user. An error leaves the invite as it was (the bot
+    /// may be in the room already), so the same call can be made again.
+    fn join_room(
+        &self,
+        room_id: &str,
+        direct_with: Option<&str>,
+    ) -> Result<JoinedRoom, TransportError>;
 
     /// Let one device read the bot's messages before it is verified: the device whose encrypted
     /// message carried the valid one-time `/pair` code. It never counts as verified by this, and
-    /// a device already trusted is left as it is.
-    fn trust_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError>;
+    /// a device already trusted is left as it is. Answers the device's own key; with `known_key`
+    /// a device that has another one is `Refused` and not trusted.
+    fn trust_pairing_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        known_key: Option<&str>,
+    ) -> Result<String, TransportError>;
+
+    /// Take back what [`Self::trust_pairing_device`] gave: the device gets no more room keys
+    /// unless it is verified. Local, and nothing to do for a device that is not known.
+    fn forget_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError>;
 
     /// Leave a room the bot is in (idempotent).
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError>;
@@ -224,9 +256,9 @@ pub trait GatewayTransport: Send + Sync {
     /// invite bookkeeping so a later invite can pair.
     fn decline_invite(&self, room_id: &str) -> Result<(), TransportError>;
 
-    /// Send a message into an encrypted-room-gated room; returns the event id. `txn_id` names
-    /// this message: every retry of it passes the same one, so a homeserver that stored the
-    /// first attempt answers with that event instead of posting the message again.
+    /// Send a message into an encrypted-room-gated room; returns the event id. `txn_id` is the
+    /// same for every attempt of one message, so a homeserver that took an attempt whose answer
+    /// was lost does not post it twice.
     fn send_message(
         &self,
         room_id: &str,

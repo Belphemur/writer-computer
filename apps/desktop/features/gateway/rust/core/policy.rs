@@ -32,7 +32,8 @@ pub fn sender_allowed(
 
 /// What a verified reaction means on an approval card.
 pub fn approval_reaction(key: &str) -> Option<PermissionDecision> {
-    match key {
+    // an emoji may carry the presentation selector: it looks the same to the user
+    match key.strip_suffix('\u{fe0f}').unwrap_or(key) {
         "✅" => Some(PermissionDecision::Allow),
         "❌" => Some(PermissionDecision::Deny),
         _ => None,
@@ -69,6 +70,19 @@ impl WindowCounter {
         true
     }
 
+    /// [`Self::allow`] for an event that happened at `at` and is handled at `now`: a backlog
+    /// counts in the minutes it was written, not as one burst. A time ahead of `now` is `now`
+    /// (a wrong clock never opens the window), and times never run backwards, because the
+    /// window keeps only what is not newer than the time it is given.
+    pub fn allow_at(&mut self, key: &str, at: u64, now: u64, max: usize, window_ms: u64) -> bool {
+        let newest = self
+            .seen
+            .get(key)
+            .and_then(|seen| seen.iter().copied().filter(|t| *t <= now).max());
+        let at = at.min(now).max(newest.unwrap_or(0));
+        self.allow(key, at, max, window_ms)
+    }
+
     /// Count events for `key` inside the window at `now` (tests / status).
     #[allow(dead_code)]
     pub fn count(&mut self, key: &str, now: u64, window_ms: u64) -> usize {
@@ -82,11 +96,13 @@ impl WindowCounter {
 /// Does a permission request's tool input name a vault-config path (`.obsidian` or `.git`)?
 /// Walks the file tools' path keys (`file_path`, `path`, `notebook_path`, `file`), OpenCode's
 /// permission payload (`resources` strings, `metadata.files[].file`/`path` and their
-/// `patch`/`patchText` headers), and nested objects under those keys. The path-segment rule is
-/// `shell_gate::names_vault_config_path`, the one shared rule.
+/// `patch`/`patchText` headers), and nested objects under those keys. A file tool's path is split
+/// on its separators only (`notes/How .git works.md` is a note); the folder names are
+/// `vault_ops::is_protected_name`, shared with the shell-word rule.
 pub fn touches_vault_config(input: &serde_json::Value) -> bool {
     fn path_hit(s: &str) -> bool {
-        crate::agent::shell_gate::names_vault_config_path(s)
+        s.split(['/', '\\'])
+            .any(crate::vault_ops::is_protected_name)
     }
 
     /// A patch's file headers (`*** Update File:`, `*** Add File:`, `*** Delete File:`,
@@ -184,6 +200,17 @@ mod tests {
         assert_eq!(approval_reaction("✅"), Some(PermissionDecision::Allow));
         assert_eq!(approval_reaction("❌"), Some(PermissionDecision::Deny));
         assert_eq!(approval_reaction("👍"), None);
+        // the emoji presentation selector is stripped once, and nothing else is accepted
+        assert_eq!(
+            approval_reaction("\u{2705}\u{fe0f}"),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            approval_reaction("\u{274c}\u{fe0f}"),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(approval_reaction("\u{2705}\u{fe0f}\u{fe0f}"), None);
+        assert_eq!(approval_reaction("\u{fe0f}"), None);
     }
 
     #[test]
@@ -238,6 +265,34 @@ mod tests {
         assert!(!touches_vault_config(&serde_json::json!({
             "file_path": "src/app.ts"
         })));
+        // every spelling a file system reads as the folder
+        for spelled in [
+            ".Obsidian/x",
+            ".obsidian./x",
+            ".obsidian\u{200c}/x",
+            "git~1/x",
+        ] {
+            let input = serde_json::json!({"file_path": spelled});
+            assert!(touches_vault_config(&input), "{spelled}");
+        }
+    }
+
+    #[test]
+    fn a_backlog_is_counted_when_it_was_written() {
+        let mut c = WindowCounter::default();
+        let now = 10_000_000;
+        for i in 0..10 {
+            assert!(c.allow_at("@a", 1_000_000 + i * 30_000, now, 5, 60_000));
+        }
+        // the same instant keeps the limit
+        for i in 0..10 {
+            assert_eq!(c.allow_at("@b", 1_000_000, now, 5, 60_000), i < 5);
+        }
+        // a future time is now, and an older time than the newest counted is the newest
+        for i in 0..10 {
+            assert_eq!(c.allow_at("@c", now + i * 60_000, now, 5, 60_000), i < 5);
+            assert!(!c.allow_at("@b", i, now, 5, 60_000));
+        }
     }
 
     #[test]

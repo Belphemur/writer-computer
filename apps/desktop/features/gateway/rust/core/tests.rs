@@ -5,7 +5,7 @@ use super::render::ChangeEntry;
 use super::test_support::{pair_alice, sample_question, sample_sas, Harness};
 use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportEvent};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
-use crate::agent::events::{PermissionDecision, Question, QuestionOption};
+use crate::agent::events::{PermissionDecision, Question, QuestionOption, TurnFinishReason};
 
 const ALICE: &str = "@alice:m.example";
 const BOB: &str = "@bob:m.example";
@@ -13,6 +13,11 @@ const T: u64 = 1_000;
 
 fn rf_finished(is_error: bool) -> AgentNotification {
     AgentNotification::TurnFinished {
+        reason: if is_error {
+            TurnFinishReason::Error
+        } else {
+            TurnFinishReason::Completed
+        },
         is_error,
         errors: vec![],
         result: None,
@@ -58,6 +63,67 @@ fn sent_in(h: &Harness, room: &str) -> Vec<String> {
         .filter(|(r, _)| r == room)
         .map(|(_, body)| body)
         .collect()
+}
+
+/// Remove the owner from a chat note, as a note written before ownership existed.
+fn make_unowned(h: &Harness, chat_id: &str) {
+    let path = chat_store::find(&h.root, chat_id).unwrap().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let legacy: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("writer-chat-owner"))
+        .collect();
+    std::fs::write(&path, format!("{}\n", legacy.join("\n"))).unwrap();
+}
+
+fn owner_of(h: &Harness, chat_id: &str) -> Option<String> {
+    chat_store::load(&h.root, chat_id).unwrap().0.owner
+}
+
+/// Hand a chat note to `device`; returns the new note text and its epoch.
+fn hand_to(h: &Harness, chat_id: &str, device: &str) -> (String, u32) {
+    let (_, text) = chat_store::load(&h.root, chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    chat_store::handoff(
+        &h.root,
+        chat_id,
+        &ExpectedWriter::from_meta(&meta),
+        device,
+        chat_store::HandoffComment {
+            from: meta.owner.clone().unwrap_or_default(),
+            from_name: None,
+            to: device.into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap()
+}
+
+/// A question for the chat's user.
+fn rf_question(id: &str) -> AgentNotification {
+    AgentNotification::QuestionRequest {
+        request_id: id.into(),
+        questions: vec![sample_question()],
+    }
+}
+
+fn network_down() -> super::transport::TransportError {
+    super::transport::TransportError::new(super::transport::TransportErrorKind::Network, "down")
+}
+
+/// A message with the time its homeserver gave it.
+fn message_at(room: &str, body: &str, sent_at: u64) -> TransportEvent {
+    let TransportEvent::Message(mut m) = Harness::bound_message(room, ALICE, body) else {
+        unreachable!()
+    };
+    m.sent_at = Some(sent_at);
+    TransportEvent::Message(m)
 }
 
 fn pair_and_ready() -> Harness {
@@ -180,7 +246,6 @@ impl FileHarness {
             root.clone(),
             "serve".into(),
             "host-device-1".into(),
-            "writer-server".into(),
             transport.clone(),
             agent.clone(),
             Some(settings.clone()),
@@ -245,10 +310,11 @@ impl FileHarness {
             room_id: room.clone(),
             event_id: "$pair".into(),
             sender: ALICE.into(),
-            sender_device: None,
+            sender_device: Some("PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair {code}"),
+            sent_at: None,
         };
         self.transport.set_join_messages(&room, vec![msg]);
         self.push(Harness::invite(&room, ALICE, true), now);
@@ -432,6 +498,7 @@ fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
             device_verified: true,
             encrypted: true,
             body: "hi".into(),
+            sent_at: None,
         }),
         T,
     );
@@ -455,10 +522,11 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
         room_id: "!pre".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     h.transport.set_join_messages("!pre", vec![msg]);
     h.push(Harness::invite("!pre", ALICE, true), T + 2);
@@ -466,7 +534,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
     assert_eq!(sent_in(&h, "!pre"), vec!["Paired.".to_string()]);
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
 
-    // a join failure declines the invite and clears the bookkeeping; a later invite/sync retries
+    // a join that fails for the network keeps the invite and is tried again by itself
     let mut h = Harness::configured();
     h.login();
     let issued = h.engine.issue_pairing_code(T).unwrap();
@@ -474,20 +542,21 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
         room_id: "!retry".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     h.transport.set_join_messages("!retry", vec![msg]);
     h.transport.fail_next_joins(1);
     h.push(Harness::invite("!retry", ALICE, true), T + 1);
     assert!(h.transport.joined().is_empty());
-    assert!(h.transport.declined().contains(&"!retry".to_string()));
-    assert!(h.engine.pairing_live_room().is_none());
+    assert!(h.transport.declined().is_empty());
+    assert_eq!(h.engine.pairing_live_room(), Some("!retry"));
     assert!(h.engine.config().allowlist.is_empty());
-    // the next invite/sync joins and pairs
-    h.push(Harness::invite("!retry", ALICE, true), T + 2);
+    h.tick(T + 1_000);
+    assert!(h.transport.declined().is_empty());
     assert_eq!(h.transport.joined(), vec!["!retry"]);
     assert_eq!(sent_in(&h, "!retry"), vec!["Paired.".to_string()]);
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
@@ -519,10 +588,11 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
         room_id: "!group".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     h.transport.set_join_messages("!group", vec![msg]);
     h.push(Harness::invite_direct("!group", ALICE, true, false), T + 1);
@@ -539,7 +609,13 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
     h.push(Harness::bound_message("!group", ALICE, "/chats"), T + 2);
     h.push(Harness::bound_message("!group", ALICE, "/new"), T + 3);
     assert!(h.transport.created().is_empty());
-    assert_eq!(sent_in(&h, "!group").len(), 1);
+    assert_eq!(
+        sent_in(&h, "!group"),
+        vec![
+            "Paired.",
+            "This room is no longer linked to a chat. Invite the bot to a new direct chat."
+        ]
+    );
     // a direct pairing room binds the control room
     let mut h = Harness::configured();
     h.login();
@@ -548,10 +624,11 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
         room_id: "!dm".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     h.transport.set_join_messages("!dm", vec![msg]);
     h.push(Harness::invite_direct("!dm", ALICE, true, true), T + 1);
@@ -575,10 +652,11 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code.to_ascii_lowercase()),
+        sent_at: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     // a burst of invites beyond the per-sender cap: only the first joins
@@ -619,10 +697,11 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
             room_id: "!ctrl".into(),
             event_id: "$2".into(),
             sender: ALICE.into(),
-            sender_device: None,
+            sender_device: Some("PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: "/new".into(),
+            sent_at: None,
         }),
         T + 4,
     );
@@ -643,10 +722,11 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {wrong}"),
+        sent_at: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T);
@@ -665,10 +745,11 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
             room_id: "!burst".into(),
             event_id: format!("$p{i}"),
             sender: ALICE.into(),
-            sender_device: None,
+            sender_device: Some("PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair WRONG{i}02"),
+            sent_at: None,
         })
         .collect();
     h.transport.set_join_messages("!burst", burst);
@@ -695,10 +776,11 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         room_id: "!sixth".into(),
         event_id: "$p6".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: "/pair WRONG602".into(),
+        sent_at: None,
     };
     h.transport.set_join_messages("!sixth", vec![msg6]);
     h.push(Harness::invite("!sixth", ALICE, true), T + 4);
@@ -723,10 +805,11 @@ fn a_wrong_then_valid_pair_batch_pairs_without_leaving_the_room() {
         room_id: "!pair".into(),
         event_id: event_id.into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body,
+        sent_at: None,
     };
     h.transport.set_join_messages(
         "!pair",
@@ -938,10 +1021,39 @@ fn vault_config_file_edits_are_denied_without_a_card() {
             "{id}"
         );
     }
+    for path in [
+        ".git/config",
+        ".GIT/config",
+        ".Obsidian/app.json",
+        "a\\.obsidian\\app.json",
+    ] {
+        let before = h.agent.permissions().len();
+        let input = serde_json::json!({"file_path": path});
+        h.notify(&chat_id, rf_perm(path, "Edit", input, false), T + 1);
+        assert_eq!(h.agent.permissions().len(), before + 1, "{path}");
+    }
     assert!(
         sent_in(&h, &room).is_empty(),
         "no approvable card for vault config edits"
     );
+    // a note about these folders is an ordinary note
+    let denied = h.agent.permissions().len();
+    for (i, path) in [
+        "notes/How .git works.md",
+        "notes/The .obsidian folder.md",
+        "notes/x (.git).md",
+        "docs/.gitignore",
+        "notes/a.git/b.md",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let input = serde_json::json!({"file_path": path});
+        h.notify(&chat_id, rf_perm(path, "Edit", input, false), T + 1);
+        assert_eq!(sent_in(&h, &room).len(), i + 1, "{path}");
+    }
+    assert_eq!(h.agent.permissions().len(), denied);
+    h.transport.take_sent();
     // a normal source-file edit in OpenCode's fixture-shaped payload still gets a card
     h.notify(
         &chat_id,
@@ -992,10 +1104,11 @@ fn two_allowlisted_users_have_isolated_control_rooms() {
         room_id: "!alice".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     h.transport.set_join_messages("!alice", vec![msg]);
     h.push(Harness::invite("!alice", ALICE, true), T + 1);
@@ -1005,10 +1118,11 @@ fn two_allowlisted_users_have_isolated_control_rooms() {
         room_id: "!bob".into(),
         event_id: "$pair".into(),
         sender: BOB.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     h.transport.set_join_messages("!bob", vec![msg]);
     h.push(Harness::invite("!bob", BOB, true), T + 3);
@@ -1050,9 +1164,13 @@ fn new_creates_an_encrypted_room_owned_chat_note_and_binds_it() {
     h.make_project("Projects/Demo", "Demo");
     let (chat_id, room) = new_chat(&mut h, T, "\"Demo\" opencode");
     assert_eq!(room, "!r1");
+    // the name carries the id that /chats prints and /open takes, never a chat/note title
     assert_eq!(
         h.transport.created(),
-        vec![("Writer chat".to_string(), ALICE.to_string())]
+        vec![(
+            format!("Writer chat {}", chat_store::id8(&chat_id)),
+            ALICE.to_string()
+        )]
     );
     let (summary, text) = chat_store::load(&h.root, &chat_id).unwrap();
     let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
@@ -1077,8 +1195,6 @@ fn new_creates_an_encrypted_room_owned_chat_note_and_binds_it() {
         opened.last().unwrap().project_path.as_deref(),
         Some("Projects/Demo")
     );
-    // the room name never carries a chat/note title
-    assert_eq!(h.transport.created().last().unwrap().0, "Writer chat");
 }
 
 #[test]
@@ -1133,7 +1249,7 @@ fn new_defaults_and_validation_and_commands_are_room_scoped() {
     h.push(Harness::bound_message(&room, ALICE, "/new"), T + 10);
     assert!(sent_in(&h, &room).last().unwrap().contains("control room"));
     h.push(Harness::bound_message("!ctrl", ALICE, "/unknown"), T + 11);
-    assert!(sent_in(&h, "!ctrl").last().unwrap().contains("/new"));
+    assert!(sent_in(&h, "!ctrl").last().unwrap().contains("!new"));
     h.push(Harness::bound_message("!ctrl", ALICE, "/open"), T + 12);
     assert!(sent_in(&h, "!ctrl").last().unwrap().contains("usage:"));
 }
@@ -1266,6 +1382,24 @@ fn agent_command_changes_the_default_without_writing_project_md() {
         T + 1,
     );
     assert_eq!(h.engine.config().default_agent, "claude");
+    h.push(Harness::bound_message("!ctrl", ALICE, "/agent"), T + 1);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap().lines().next(),
+        Some("Current: claude")
+    );
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent opencode"),
+        T + 1,
+    );
+    h.push(Harness::bound_message("!ctrl", ALICE, "/agent"), T + 1);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap().lines().next(),
+        Some("Current: opencode")
+    );
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent claude"),
+        T + 1,
+    );
     assert_eq!(
         std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
         before
@@ -1441,6 +1575,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             device_verified: false,
             encrypted: true,
             body: "sneaky".into(),
+            sent_at: None,
         }),
         T + 2,
     );
@@ -1456,6 +1591,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             device_verified: true,
             encrypted: true,
             body: "hi".into(),
+            sent_at: None,
         }),
         T + 3,
     );
@@ -1470,6 +1606,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             device_verified: true,
             encrypted: false,
             body: "plain".into(),
+            sent_at: None,
         }),
         T + 4,
     );
@@ -1515,6 +1652,7 @@ fn a_queued_message_never_wipes_the_running_turns_text() {
     h.engine.on_agent_notification(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -1551,6 +1689,7 @@ fn a_queued_message_keeps_the_only_text_block_of_a_turn() {
     h.engine.on_agent_notification(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -1578,6 +1717,7 @@ fn archive_clears_the_turns_pending_buffers() {
     h.engine.on_agent_notification(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -1721,6 +1861,7 @@ fn a_finished_turns_changes_excerpt_is_never_flushed_early_by_the_next_turns_tex
     h.agent.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -1743,7 +1884,7 @@ fn a_finished_turns_changes_excerpt_is_never_flushed_early_by_the_next_turns_tex
     h.drain(T + 1);
     let sent = sent_in(&h, &room);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("Changed 1 notes"), "{:?}", sent[0]);
+    assert!(sent[0].contains("Changed 1 note\n"), "{:?}", sent[0]);
     assert!(sent[0].contains("```diff"), "{:?}", sent[0]);
     assert!(sent[0].contains("+added"), "{:?}", sent[0]);
     assert!(sent[0].contains("-removed"), "{:?}", sent[0]);
@@ -1776,7 +1917,7 @@ fn a_second_turn_finished_while_the_first_waits_for_its_excerpt_posts_both_in_or
     let sent = sent_in(&h, &room);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].contains("alpha"), "{:?}", sent[0]);
-    assert!(sent[0].contains("Changed 1 notes"), "{:?}", sent[0]);
+    assert!(sent[0].contains("Changed 1 note\n"), "{:?}", sent[0]);
     assert!(sent[0].contains("+added"), "{:?}", sent[0]);
     h.tick(T + 1 + super::engine::TURN_FLUSH_MS);
     assert_eq!(
@@ -1952,6 +2093,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -1976,13 +2118,13 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     let sent = sent_in(&h, &room);
     assert_eq!(sent.len(), 1);
     assert!(sent[0].contains("First block\n\nSecond block"));
-    assert!(sent[0].contains("Changed 1 notes"));
+    assert!(sent[0].contains("Changed 1 note\n"));
     assert!(sent[0].contains("+1 −1 Notes/a.md"));
     assert!(sent[0].contains("```diff"));
     assert!(sent[0].contains("+added"));
     assert_eq!(h.agent.excerpt_calls(), ["turn-1"]);
 
-    // error turn sends the error text only (one message)
+    // an error turn with no text sends the error text only (one message)
     h.notify(
         &chat_id,
         AgentNotification::Error {
@@ -1993,6 +2135,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Error,
             is_error: true,
             errors: vec!["boom".into()],
             result: None,
@@ -2016,6 +2159,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -2026,8 +2170,9 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     h.tick(T + 8 + super::engine::TURN_FLUSH_MS);
     assert_eq!(sent_in(&h, &room).last().unwrap(), "done");
 
-    // big turn (>60 changed lines): desktop line instead of excerpt, no store read
-    let before_excerpts = h.agent.excerpt_calls();
+    // a big turn shows the first lines too and counts the rest: the desktop has no diff of it
+    h.agent
+        .set_excerpt(&chat_id, (0..70).map(|i| format!("+line {i}")).collect());
     h.notify(
         &chat_id,
         AgentNotification::Text { text: "big".into() },
@@ -2036,6 +2181,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -2056,9 +2202,12 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
         T + 11,
     );
     let last = sent_in(&h, &room).last().unwrap().clone();
-    assert!(last.contains("Review the diff on the desktop."));
-    assert!(!last.contains("```"));
-    assert_eq!(h.agent.excerpt_calls(), before_excerpts);
+    assert!(
+        last.contains("+line 23\n") && !last.contains("+line 24"),
+        "{last}"
+    );
+    assert!(last.ends_with("… 46 more lines"), "{last}");
+    assert!(!last.contains("desktop"), "{last}");
 }
 
 #[test]
@@ -2073,6 +2222,7 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -2087,9 +2237,9 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
         assert!(p.starts_with(&format!("({}/{})\n", i + 1, parts.len())));
     }
 
-    // a send that keeps failing is attempted three times then a one-line failure is posted
+    // a send that keeps failing for the whole of its rounds posts one failure line
     h.transport.take_sent();
-    h.transport.fail_next_sends(3);
+    h.transport.fail_next_sends(24);
     let before_attempts = h.transport.send_attempts();
     h.engine.on_agent_notification(
         &chat_id,
@@ -2101,6 +2251,7 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
     h.engine.on_agent_notification(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -2109,8 +2260,10 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
         T + 101,
     );
     h.tick(T + 101 + super::engine::TURN_FLUSH_MS);
-    // 3 failed attempts + 1 fallback line attempt
-    assert_eq!(h.transport.send_attempts(), before_attempts + 4);
+    assert!(sent_in(&h, &room).is_empty(), "not given up yet");
+    h.run_for(T + 1_000, 120);
+    // 8 rounds of 3 attempts + 1 fallback line attempt
+    assert_eq!(h.transport.send_attempts(), before_attempts + 25);
     assert_eq!(sent_in(&h, &room), vec!["That message could not be sent."]);
 }
 
@@ -2193,6 +2346,10 @@ fn approval_cards_take_the_first_verified_reaction_and_timeout_denies() {
         h.agent.permissions().last().unwrap(),
         &(chat_id.clone(), "req-3".into(), PermissionDecision::Deny)
     );
+    assert_eq!(
+        h.transport.edits().last().unwrap().2,
+        "Permission: Edit\n\nTimed out"
+    );
 
     // shell over the card cap: no approvable card, auto-denied with the line
     let huge = "a".repeat(super::render::APPROVAL_CARD_MAX_CHARS + 1);
@@ -2217,8 +2374,9 @@ fn approval_cards_take_the_first_verified_reaction_and_timeout_denies() {
         &(chat_id.clone(), "req-4".into(), PermissionDecision::Deny)
     );
 
-    // truncated non-shell card refuses approve, accepts deny
-    let huge_other = "b".repeat(super::render::APPROVAL_CARD_MAX_CHARS + 10);
+    // a request too long even for the messages ahead of its card is truncated: it refuses
+    // approve and accepts deny
+    let huge_other = "b".repeat(super::render::MAX_PARTS * super::render::MAX_MESSAGE_BYTES);
     h.notify(
         &chat_id,
         AgentNotification::PermissionRequest {
@@ -2251,7 +2409,7 @@ fn approval_cards_take_the_first_verified_reaction_and_timeout_denies() {
 fn a_permission_card_whose_send_fails_is_denied_with_one_fallback_line() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
-    h.transport.fail_next_sends(3);
+    h.transport.fail_next_sends(24);
     h.notify(
         &chat_id,
         AgentNotification::PermissionRequest {
@@ -2263,8 +2421,10 @@ fn a_permission_card_whose_send_fails_is_denied_with_one_fallback_line() {
         },
         T + 1,
     );
-    // the card's three send attempts fail, then the one fallback line is posted and the request
-    // is denied by the engine (never left open)
+    // every round of the card fails, then the one fallback line is posted and the request is
+    // denied by the engine (never left open)
+    assert!(h.agent.permissions().is_empty(), "the card is tried again");
+    h.run_for(T + 1, 120);
     assert_eq!(
         sent_in(&h, &room),
         vec!["That message could not be sent.".to_string()]
@@ -2389,7 +2549,8 @@ fn secrets_only_ever_name_the_secret_and_sas_status_is_surfaced() {
     let line = sent_in(&h, &room).last().unwrap().clone();
     assert_eq!(
         line,
-        "Enter github-token on the desktop: Server → writer-server → Secrets."
+        "The agent needs github-token. Never send it here: open this chat on the desktop to \
+         enter it, or send !stop."
     );
     // a Matrix reply never becomes a secret value; the normal question-less plain text is a
     // normal chat message, not a secret answer
@@ -2425,9 +2586,13 @@ fn model_command_in_chat_sets_and_resets_and_lists() {
     h.agent
         .set_models_list("claude", vec!["m1".into(), "m2".into()]);
     h.push(Harness::bound_message(&room, ALICE, "/model"), T + 1);
-    assert_eq!(sent_in(&h, &room).last().unwrap(), "m1\nm2");
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "Current: agent default\nm1\nm2"
+    );
     // a mistyped name is refused here as in the control room
     h.push(Harness::bound_message(&room, ALICE, "/model opuz"), T + 1);
+    h.drain_until(T + 1, |h| sent_in(h, &room).len() == 2);
     assert_eq!(sent_in(&h, &room).last().unwrap(), "No such model: opuz");
     assert!(h.agent.models().is_empty());
     h.push(Harness::bound_message(&room, ALICE, "/model m2"), T + 2);
@@ -2568,13 +2733,13 @@ fn owned_by_another_device_is_not_driven() {
     assert!(h.agent.sends().is_empty());
     assert_eq!(
         sent_in(&h, &room).last().unwrap(),
-        "Owned by other-device — send /take to request it here, or open it on that device."
+        "Owned by another device — send !take to request it here, or open it on that device."
     );
     h.push(Harness::bound_message(&room, ALICE, "/help"), T + 3);
     assert!(
         sent_in(&h, &room)
             .last()
-            .is_some_and(|body| body.contains("/take")),
+            .is_some_and(|body| body.contains("!take")),
         "the chat-room /help lists /take: {:?}",
         sent_in(&h, &room)
     );
@@ -2598,10 +2763,11 @@ fn issuing_a_new_pairing_code_replaces_the_old_and_closes_its_live_room() {
             room_id: "!ctrl2".into(),
             event_id: "$p".into(),
             sender: ALICE.into(),
-            sender_device: None,
+            sender_device: Some("PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair {}", first.code),
+            sent_at: None,
         }],
     );
     h.push(Harness::invite("!ctrl2", ALICE, true), T + 3);
@@ -3026,6 +3192,7 @@ fn last_error_clears_after_a_successful_sync_and_delivery() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -3048,6 +3215,7 @@ fn last_error_clears_after_a_successful_sync_and_delivery() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -3056,8 +3224,11 @@ fn last_error_clears_after_a_successful_sync_and_delivery() {
         T + 9,
     );
     h.tick(T + 9 + super::engine::TURN_FLUSH_MS);
-    assert_eq!(h.engine.status(T + 10).last_error, None);
-    assert_eq!(sent_in(&h, &room).last().unwrap(), "works");
+    // the failed answer goes first once its backoff is over, then the next one
+    h.tick(T + 1_000);
+    h.tick(T + 5_000);
+    assert_eq!(h.engine.status(T + 5_001).last_error, None);
+    assert_eq!(sent_in(&h, &room), vec!["will fail", "works"]);
 }
 
 #[test]
@@ -3185,15 +3356,13 @@ fn rf_wire(len: usize) -> usize {
 }
 
 fn rf_body_wire(body: &str) -> usize {
-    let content =
-        matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_markdown(body);
+    let content = crate::features::gateway::matrix::matrix_transport::message_content(body);
     let v = serde_json::to_value(&content).unwrap();
     rf_wire(v.to_string().len())
 }
 
 fn rf_html(body: &str) -> String {
-    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    let c = RoomMessageEventContent::text_markdown(body);
+    let c = crate::features::gateway::matrix::matrix_transport::message_content(body);
     let v = serde_json::to_value(&c).unwrap();
     v["formatted_body"].as_str().unwrap_or("<none>").to_string()
 }
@@ -3411,7 +3580,7 @@ fn leaving_the_control_dm_allows_a_new_dm_invite() {
             user_id: ALICE.into(),
             left: true,
             sender: ALICE.into(),
-            sender_device: None,
+            sender_device: Some("PHONE".into()),
             device_verified: false,
             encrypted: true,
         }),
@@ -3473,6 +3642,7 @@ fn the_first_message_after_the_initial_invite_is_answered() {
             device_verified: true,
             encrypted: true,
             body: "/help".into(),
+            sent_at: None,
         }],
     );
     h.push(Harness::invite("!dm", ALICE, true), T);
@@ -3582,7 +3752,7 @@ fn a_late_changes_block_is_posted_even_after_the_turn_flushed() {
     assert!(
         sent_in(&h, &room)
             .iter()
-            .any(|b| b.contains("Changed 1 notes")),
+            .any(|b| b.contains("Changed 1 note\n")),
         "{:?}",
         sent_in(&h, &room)
     );
@@ -3670,7 +3840,6 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
             root.clone(),
             crate::serve::SERVE_LABEL.to_string(),
             "dev-1".into(),
-            "writer-server".into(),
             transport.clone(),
             std::sync::Arc::new(FakeAgent::new()),
             None,
@@ -3801,7 +3970,6 @@ fn an_exhausted_pairing_leave_rearms_on_a_later_login() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "dev-1".into(),
-        "writer-server".into(),
         transport.clone(),
         std::sync::Arc::new(FakeAgent::new()),
         None,
@@ -3893,7 +4061,6 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "dev-1".into(),
-        "writer-server".into(),
         transport.clone(),
         std::sync::Arc::new(FakeAgent::new()),
         None,
@@ -4040,7 +4207,6 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "dev-1".into(),
-        "writer-server".into(),
         transport.clone(),
         std::sync::Arc::new(FakeAgent::new()),
         None,
@@ -4176,7 +4342,6 @@ fn config_set_clears_a_settings_error_and_a_write_failure_records_it() {
         root.clone(),
         crate::serve::SERVE_LABEL.to_string(),
         "dev-1".into(),
-        "writer-server".into(),
         transport.clone(),
         agent,
         Some(settings.clone()),
@@ -4201,10 +4366,11 @@ fn config_set_clears_a_settings_error_and_a_write_failure_records_it() {
         room_id: "!ctrl".into(),
         event_id: "$pair".into(),
         sender: ALICE.into(),
-        sender_device: None,
+        sender_device: Some("PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
+        sent_at: None,
     };
     transport.set_join_messages("!ctrl", vec![msg]);
     engine.handle_transport_event(Harness::invite("!ctrl", ALICE, true), T);
@@ -4501,6 +4667,12 @@ fn handoff_clears_per_chat_cards_secrets_and_pending_turns() {
         .any(|(_, _, b)| b.ends_with("Allowed")));
     h.engine.forget_chat(&chat_id);
     h.pump(T + 6);
+    // the room is told once where the chat went
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "Moved to another device. Send !take to get it back."
+    );
+    let lines = sent_in(&h, &room).len();
     assert_eq!(
         h.agent.permissions(),
         vec![(chat_id.clone(), "req-hand".into(), PermissionDecision::Deny)],
@@ -4515,6 +4687,7 @@ fn handoff_clears_per_chat_cards_secrets_and_pending_turns() {
         "{:?}",
         sent_in(&h, &room)
     );
+    assert_eq!(sent_in(&h, &room).len(), lines);
     assert_eq!(h.agent.permissions().len(), 1);
 }
 
@@ -4522,9 +4695,9 @@ fn handoff_clears_per_chat_cards_secrets_and_pending_turns() {
 fn late_notifications_after_forget_chat_are_dropped() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
+    h.engine.forget_chat(&chat_id);
     h.tick(T + 1);
     let before = sent_in(&h, &room).len();
-    h.engine.forget_chat(&chat_id);
     h.engine
         .on_agent_notification(&chat_id, rf_text("late"), T + 2);
     h.engine
@@ -4542,9 +4715,9 @@ fn late_notifications_after_forget_chat_are_dropped() {
 fn late_secret_request_after_forget_chat_is_dropped() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
+    h.engine.forget_chat(&chat_id);
     h.tick(T + 1);
     let before = sent_in(&h, &room).len();
-    h.engine.forget_chat(&chat_id);
     h.engine.on_agent_notification(
         &chat_id,
         AgentNotification::SecretRequest {
@@ -4562,9 +4735,9 @@ fn late_secret_request_after_forget_chat_is_dropped() {
 fn queued_notifications_drained_after_forget_chat_are_dropped() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
+    h.engine.forget_chat(&chat_id);
     h.tick(T + 1);
     let before = sent_in(&h, &room).len();
-    h.engine.forget_chat(&chat_id);
     // the agent sink queues notifications; the worker drains them on its next pass
     h.agent.notify(&chat_id, rf_text("queued late"));
     h.agent.notify(&chat_id, rf_finished(false));
@@ -4635,6 +4808,7 @@ fn a_successful_turn_clears_the_stale_error_for_a_later_error_turn() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Error,
             is_error: true,
             errors: vec!["new".into()],
             result: None,
@@ -4858,7 +5032,10 @@ fn mode_shows_and_sets_the_host_permission_mode_from_the_agent_schema() {
         sent_in(h, "!ctrl").last().cloned().unwrap()
     };
     let shown = reply(&mut h, "/mode", T);
-    assert!(shown.starts_with("Mode: manual\n"), "{shown}");
+    assert!(
+        shown.starts_with("Mode: manual — asks before edits and commands.\n"),
+        "{shown}"
+    );
     for option in crate::config::schema_options(super::config::keys::PERMISSION_MODE) {
         assert!(shown.contains(option.as_str()), "{shown}");
     }
@@ -4869,7 +5046,7 @@ fn mode_shows_and_sets_the_host_permission_mode_from_the_agent_schema() {
     // a phone keyboard capitalises: the schema's spelling is what is stored
     assert_eq!(
         reply(&mut h, "/mode Acceptedits", T + 2),
-        "Mode: acceptEdits"
+        "Mode: acceptEdits — edits files without asking, asks before commands."
     );
     assert_eq!(
         *h.settings.strings.lock(),
@@ -4919,7 +5096,7 @@ fn take_ownership_ask_runs_off_the_pump() {
     let (chat_a, room_a) = new_chat(&mut h, T, "");
     let (chat_b, room_b) = new_chat(&mut h, T, "");
     hand_to_desktop(&h, &chat_a);
-    h.agent.set_device_name("desk-9", "Work *Mac*");
+    crate::control::devices::add(h.data.path(), "desk-9", "Work *Mac*", "token", T).unwrap();
     h.agent
         .set_ownership_result(OwnershipRequestResult::Offline);
     let gate = h.agent.block_ownership();
@@ -4935,8 +5112,8 @@ fn take_ownership_ask_runs_off_the_pump() {
     assert_eq!(
         sent_in(&h, &room_a),
         vec![
-            "Asking Work \\*Mac\\*…".to_string(),
-            "Already asking.".to_string()
+            "Asking Work \\*Mac\\* for this chat…".to_string(),
+            "Still waiting for Work \\*Mac\\*.".to_string()
         ]
     );
     gate.release();
@@ -4955,17 +5132,17 @@ fn take_says_why_the_device_did_not_hand_the_chat_over() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
     hand_to_desktop(&h, &chat_id);
-    let late = "That device did not answer in time. Try /take again.";
+    let late = "That device did not answer in time. Try !take again.";
     let closed =
-        "This chat's vault is not open on that device. Open it there, then send /take again.";
-    let elsewhere = "Owned by desk-9 — move it from that device.";
+        "This chat's vault is not open on that device. Open it there, then send !take again.";
+    let elsewhere = "Owned by another device — move it from that device.";
     for (at, result, line) in [
         (1, Asked::TimedOut, late),
         (2, Asked::Refused(Some(Why::Expired)), late),
         (
             3,
             Asked::Refused(Some(Why::Busy)),
-            "That device is busy with this chat. Send /take again in a moment.",
+            "That device is busy with this chat. Send !take again in a moment.",
         ),
         (4, Asked::Refused(Some(Why::ChatNotOpen)), closed),
         (5, Asked::Refused(Some(Why::VaultNotOpen)), closed),
@@ -4979,7 +5156,10 @@ fn take_says_why_the_device_did_not_hand_the_chat_over() {
         // an answered ask is over: the next /take asks again
         assert_eq!(
             sent_in(&h, &room)[before..],
-            ["Asking that device…".to_string(), line.to_string()]
+            [
+                "Asking another device for this chat…".to_string(),
+                line.to_string()
+            ]
         );
     }
     assert_eq!(h.agent.ownership_requests().len(), 7);
@@ -5001,7 +5181,10 @@ fn the_first_model_command_asks_the_program_and_answers_when_it_returns() {
         h.drain_until(at, |h| sent_in(h, room).len() > before);
         sent_in(h, room).pop().unwrap()
     };
-    assert_eq!(ask(&mut h, "!ctrl", "/model", T + 1), "opus\nhaiku");
+    assert_eq!(
+        ask(&mut h, "!ctrl", "/model", T + 1),
+        "Current: agent default\nopus\nhaiku"
+    );
     assert_eq!(
         ask(&mut h, "!ctrl", "/model opuz", T + 2),
         "No such model: opuz"
@@ -5024,7 +5207,7 @@ fn the_first_model_command_asks_the_program_and_answers_when_it_returns() {
     let (_, room) = new_chat(&mut h, T, "");
     assert_eq!(
         ask(&mut h, "!ctrl", "/model", T + 1),
-        "Could not read the model list."
+        "Current: agent default\nCould not read the model list."
     );
     assert_eq!(
         ask(&mut h, "!ctrl", "/model opus", T + 2),
@@ -5047,6 +5230,7 @@ fn pair_message(room: &str, code: &str) -> MessageEvent {
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
+        sent_at: None,
     }
 }
 
@@ -5138,17 +5322,25 @@ fn a_room_flagged_direct_with_other_people_in_it_never_becomes_the_control_room(
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert!(h.engine.state().control_room_of(ALICE).is_none());
 
-    // a check that fails once is asked again; one that keeps failing costs the user nothing but
-    // a new invitation (the code stays good)
+    // a check that fails is made again with the join; one that keeps failing costs the user nothing
+    // but a new invitation (the code stays good)
     let mut h = Harness::configured();
     h.login();
     let code = h.engine.issue_pairing_code(T).unwrap().code;
-    for (room, failures, bound) in [("!first", 2, None), ("!second", 1, Some("!second"))] {
+    let mut now = T;
+    for (room, failures, bound) in [
+        ("!first", usize::MAX / 2, None),
+        ("!second", 1, Some("!second")),
+    ] {
         h.transport
             .set_join_messages(room, vec![pair_message(room, &code)]);
         h.transport.fail_next_member_checks(failures);
-        h.push(Harness::invite(room, ALICE, true), T + 1);
+        h.push(Harness::invite(room, ALICE, true), now + 1);
+        assert!(h.engine.state().control_room_of(ALICE).is_none(), "{room}");
+        now = h.run_for(now + 1, 60);
         assert_eq!(h.engine.state().control_room_of(ALICE), bound, "{room}");
+        let declined = h.transport.declined().contains(&room.to_string());
+        assert_eq!(declined, bound.is_none(), "{room}");
     }
 }
 
@@ -5188,6 +5380,7 @@ fn a_late_turn_changes_is_not_attached_to_an_unrelated_pending_turn() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -5202,6 +5395,7 @@ fn a_late_turn_changes_is_not_attached_to_an_unrelated_pending_turn() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -5223,7 +5417,7 @@ fn a_late_turn_changes_is_not_attached_to_an_unrelated_pending_turn() {
     );
     let sent = sent_in(&h, &room);
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent[1].contains("Changed 1 notes") && sent[1].contains("a.md"));
+    assert!(sent[1].contains("Changed 1 note\n") && sent[1].contains("a.md"));
     assert!(!sent[1].contains("second"));
     assert!(!sent.iter().any(|m| m.contains("second")));
     // turn #2's own changes attach to its pending reply
@@ -5254,6 +5448,7 @@ fn the_normal_same_batch_turn_finished_and_changes_attach_to_the_right_turn() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: None,
@@ -5289,6 +5484,7 @@ fn a_second_turn_finished_inside_the_flush_window_posts_both_turns_in_order() {
     h.notify(
         &chat_id,
         AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Completed,
             is_error: false,
             errors: vec![],
             result: Some("second".into()),
@@ -5390,49 +5586,41 @@ fn a_login_without_setting_changes_keeps_the_settings_error() {
 }
 
 #[test]
-fn take_on_an_unowned_legacy_note_answers_that_it_has_no_owner() {
+fn take_on_an_unowned_legacy_note_claims_it() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
-    let path = chat_store::find(&h.root, &chat_id).unwrap().unwrap();
-    let text = std::fs::read_to_string(&path).unwrap();
-    let legacy: String = text
-        .lines()
-        .filter(|line| !line.starts_with("writer-chat-owner"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&path, format!("{legacy}\n")).unwrap();
+    make_unowned(&h, &chat_id);
     h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
     let last = sent_in(&h, &room).last().unwrap().clone();
     assert_ne!(last, "This chat is already here.");
-    assert_eq!(last, "This chat has no owner.");
+    assert_eq!(last, "Taken over.");
+    assert_eq!(owner_of(&h, &chat_id).as_deref(), Some("host-device-1"));
     assert!(h.agent.ownership_requests().is_empty());
 }
 
 #[test]
-fn an_unowned_legacy_note_is_never_reported_as_owned_by_another_device() {
+fn an_unowned_legacy_note_is_claimed_by_open_and_by_a_message() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");
-    let path = chat_store::find(&h.root, &chat_id).unwrap().unwrap();
-    let text = std::fs::read_to_string(&path).unwrap();
-    let legacy: String = text
-        .lines()
-        .filter(|line| !line.starts_with("writer-chat-owner"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&path, format!("{legacy}\n")).unwrap();
-    let expected = "This chat has no owner — open it on a device to claim it.";
+    make_unowned(&h, &chat_id);
     let id8 = chat_store::id8(&chat_id);
     h.push(
         Harness::bound_message("!ctrl", ALICE, &format!("/open {id8}")),
         T + 1,
     );
-    let opened = sent_in(&h, "!ctrl").last().unwrap().clone();
-    assert_eq!(opened, expected);
-    assert!(!opened.contains("another device"), "{opened}");
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        &format!("https://matrix.to/#/{room}")
+    );
+    assert_eq!(owner_of(&h, &chat_id).as_deref(), Some("host-device-1"));
+    assert!(h.agent.ownership_requests().is_empty());
+    make_unowned(&h, &chat_id);
     h.push(Harness::bound_message(&room, ALICE, "hello"), T + 2);
-    let chatted = sent_in(&h, &room).last().unwrap().clone();
-    assert_eq!(chatted, expected);
-    assert!(!chatted.contains("another device"), "{chatted}");
+    assert_eq!(
+        h.agent.sends(),
+        vec![(chat_id.clone(), "hello".to_string())]
+    );
+    assert_eq!(owner_of(&h, &chat_id).as_deref(), Some("host-device-1"));
 }
 
 #[test]
@@ -5452,4 +5640,1185 @@ fn an_invalid_model_name_in_a_chat_room_is_refused_before_queueing_or_opening() 
         !h.agent.is_chat_open(&chat_id),
         "an invalid model name must not open the agent"
     );
+}
+
+// ---- delivery and outages ------------------------------------------------------------
+
+#[test]
+fn an_answer_survives_a_short_outage() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.transport.fail_next_sends(4);
+    h.notify(&chat, rf_text("precious"), T + 1);
+    h.notify(&chat, rf_finished(false), T + 2);
+    h.tick(T + 50_000);
+    h.tick(T + 500_000);
+    assert_eq!(sent_in(&h, &room), vec!["precious"]);
+}
+
+#[test]
+fn a_retried_part_keeps_its_place_and_its_transaction() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let answer = vec!["a line of a long answer"; 2_000].join("\n");
+    for (i, n) in [
+        rf_text(&answer),
+        rf_finished(false),
+        rf_text("the next answer"),
+        rf_finished(false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.engine.on_agent_notification(&chat, n, T + 1 + i as u64);
+    }
+    // the first part arrives but its answer is lost, then the homeserver is away for a while
+    let before = h.transport.send_txns().len();
+    h.transport.lose_next_answers(1);
+    h.engine.tick(T + 5 + super::engine::TURN_FLUSH_MS);
+    let io = h.engine.io();
+    let first = h.engine.pop_action().unwrap();
+    let result = io.execute(&first);
+    h.engine.apply_action(first, result, T + 200);
+    h.transport.fail_next_sends(5);
+    let mut now = T + 200;
+    for _ in 0..20 {
+        now += 1_000;
+        h.tick(now);
+    }
+    let sent = sent_in(&h, &room);
+    let parts = sent.len() - 1;
+    assert!(parts > 2, "{parts}");
+    for (i, part) in sent.iter().take(parts).enumerate() {
+        assert!(
+            part.starts_with(&format!("({}/{parts})\n", i + 1)),
+            "part {i} is out of order or repeated"
+        );
+    }
+    assert_eq!(sent.last().unwrap(), "the next answer");
+    let txns = h.transport.send_txns()[before..].to_vec();
+    assert_eq!(txns[0], txns[1], "the lost part is sent under the same id");
+    let distinct: std::collections::HashSet<&String> = txns.iter().collect();
+    assert_eq!(distinct.len(), sent.len(), "one id for each message");
+}
+
+#[test]
+fn a_refused_room_costs_one_attempt() {
+    let mut h = pair_and_ready();
+    let (chat, _room) = new_chat(&mut h, T, "");
+    h.transport
+        .fail_sends_with(Some(super::transport::TransportErrorKind::Refused));
+    let before = h.transport.send_attempts();
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 1);
+    h.run_for(T + 1, 60);
+    assert_eq!(h.transport.send_attempts(), before + 1);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat, "r".into(), PermissionDecision::Deny)]
+    );
+}
+
+#[test]
+fn an_outage_does_not_use_up_the_archive_notice() {
+    let mut h = pair_and_ready();
+    let (_chat, room) = new_chat(&mut h, T, "");
+    h.transport.fail_next_sends(usize::MAX / 2);
+    h.push(Harness::bound_message(&room, ALICE, "/archive"), T + 1);
+    let mut now = T + 1;
+    for _ in 0..200 {
+        now += 1_000;
+        h.engine.apply_sync(Err(network_down()), now);
+        h.tick(now);
+    }
+    h.transport.fail_next_sends(0);
+    for _ in 0..120 {
+        now += 1_000;
+        h.engine.apply_sync(Ok(Vec::new()), now);
+        h.tick(now);
+    }
+    assert_eq!(sent_in(&h, &room), vec!["Archived.".to_string()]);
+    assert_eq!(h.transport.left(), vec![room]);
+}
+
+#[test]
+fn a_notice_that_is_given_up_still_leaves_the_room() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    // the homeserver answers every sync but takes no message
+    h.transport.fail_next_sends(usize::MAX / 2);
+    h.push(Harness::bound_message(&room, ALICE, "/archive"), T + 1);
+    h.run_for(T + 1, 120);
+    assert_eq!(h.transport.left(), vec![room]);
+    assert!(h.engine.state().active_room_of(&chat).is_none());
+}
+
+#[test]
+fn a_plain_leave_that_fails_is_tried_again() {
+    let mut h = pair_and_ready();
+    h.transport.fail_next_leaves(1);
+    h.push(Harness::invite("!dm-new", ALICE, true), T + 1);
+    assert!(h.transport.left().is_empty());
+    h.tick(T + 1_000);
+    assert_eq!(h.transport.left(), vec!["!ctrl"]);
+}
+
+#[test]
+fn a_pairing_room_the_bot_is_no_longer_in_is_not_left_for_ever() {
+    let mut h = Harness::configured();
+    h.login();
+    h.engine.issue_pairing_code(T).unwrap();
+    h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
+    h.transport
+        .fail_leaves_with(super::transport::TransportErrorKind::Refused);
+    h.engine.issue_pairing_code(T + 2).unwrap();
+    h.pump(T + 2);
+    h.run_for(T + 2, 30);
+    assert_eq!(h.transport.leave_attempts(), 1);
+    assert!(h.engine.state().pairing_room.is_none());
+}
+
+#[test]
+fn a_card_that_cannot_be_delivered_times_out_with_its_request() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.engine.apply_sync(Err(network_down()), T + 1);
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 2);
+    h.notify(&chat, rf_question("q"), T + 2);
+    assert!(h.agent.permissions().is_empty());
+    h.tick(T + 2 + h.engine.config().approval_timeout_ms());
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat.clone(), "r".into(), PermissionDecision::Deny)]
+    );
+    assert_eq!(h.agent.answers(), vec![(chat, "q".into(), None)]);
+    // the homeserver is back: no dead card appears
+    let now = T + 3 + h.engine.config().approval_timeout_ms();
+    h.engine.apply_sync(Ok(Vec::new()), now);
+    h.tick(now);
+    assert!(sent_in(&h, &room).is_empty());
+}
+
+#[test]
+fn a_slow_join_keeps_the_invite_and_a_dead_one_declines_it() {
+    let configured = || {
+        let mut h = Harness::new(GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            allowlist: vec![ALICE.into()],
+            ..Default::default()
+        });
+        h.login();
+        h
+    };
+    let mut h = configured();
+    h.transport.fail_next_joins(1);
+    // the homeserver reports an invite once
+    h.push(Harness::invite("!dm", ALICE, true), T);
+    assert!(h.transport.declined().is_empty());
+    h.tick(T + 1_000);
+    assert!(h.transport.declined().is_empty());
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!dm"));
+
+    let mut h = configured();
+    h.transport.fail_next_joins(usize::MAX / 2);
+    h.push(Harness::invite("!dm", ALICE, true), T);
+    h.run_for(T, 60);
+    assert_eq!(h.transport.declined(), vec!["!dm"]);
+    assert!(h.engine.state().control_room_of(ALICE).is_none());
+
+    // a refusal is final at once
+    let mut h = configured();
+    h.transport.set_join_unencrypted("!dm");
+    h.push(Harness::invite("!dm", ALICE, true), T);
+    assert_eq!(h.transport.declined(), vec!["!dm"]);
+}
+
+#[test]
+fn a_backlog_is_rated_by_when_it_was_written() {
+    let mut h = pair_and_ready();
+    let (_chat, room) = new_chat(&mut h, T, "");
+    let now = 10_000_000;
+    for i in 0..10u64 {
+        let event = message_at(&room, &format!("m{i}"), now - 600_000 + i * 30_000);
+        h.push(event, now);
+    }
+    assert_eq!(h.agent.sends().len(), 10);
+    let (_chat, room) = new_chat(&mut h, now + 120_000, "");
+    let before = h.agent.sends().len();
+    for i in 0..10u64 {
+        let event = message_at(&room, &format!("b{i}"), now + 200_000);
+        h.push(event, now + 200_000);
+    }
+    assert_eq!(h.agent.sends().len(), before + 5);
+}
+
+#[test]
+fn a_gap_in_a_bound_room_is_told_once() {
+    let mut h = pair_and_ready();
+    let (_chat, room) = new_chat(&mut h, T, "");
+    for r in [room.as_str(), "!elsewhere"] {
+        h.push(TransportEvent::Gap { room_id: r.into() }, T + 1);
+    }
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["Some messages may have been missed. Send them again."]
+    );
+    assert!(sent_in(&h, "!elsewhere").is_empty());
+}
+
+// ---- restart and hand-over -----------------------------------------------------------
+
+#[test]
+fn a_restart_during_a_turn_tells_the_room_once_and_closes_its_cards() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let (_quiet, quiet_room) = new_chat(&mut h, T + 1, "");
+    h.push(Harness::bound_message(&room, ALICE, "do it"), T + 2);
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 3);
+    let card = h.transport.last_event_id().unwrap();
+    let (sent, edits) = (sent_in(&h, &room).len(), h.transport.edits().len());
+
+    h.restart();
+    h.tick(T + 10);
+    assert_eq!(
+        sent_in(&h, &room)[sent..],
+        ["The host restarted. Send your message again."]
+    );
+    assert_eq!(
+        h.transport.edits()[edits..],
+        [(room.clone(), card, "No longer waiting".to_string())]
+    );
+    assert!(sent_in(&h, &quiet_room).is_empty());
+
+    h.restart();
+    h.tick(T + 20);
+    assert_eq!(sent_in(&h, &room).len(), sent + 1);
+    assert_eq!(h.transport.edits().len(), edits + 1);
+
+    // a turn that finished before the restart is not reported
+    h.push(Harness::bound_message(&room, ALICE, "again"), T + 30);
+    h.notify(&chat, rf_text("done"), T + 31);
+    h.notify(&chat, rf_finished(false), T + 32);
+    h.tick(T + 1_000);
+    let sent = sent_in(&h, &room).len();
+    h.restart();
+    h.tick(T + 2_000);
+    assert_eq!(sent_in(&h, &room).len(), sent);
+}
+
+#[test]
+fn a_desktop_take_over_tells_the_phone() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, rf_text("working on it"), T + 1);
+    h.engine.forget_chat(&chat);
+    h.tick(T + 100_000);
+    let sent = sent_in(&h, &room);
+    assert!(sent.iter().any(|m| m.starts_with("Moved to ")), "{sent:?}");
+}
+
+#[test]
+fn a_room_reads_a_devices_name_and_never_its_id() {
+    let desk = "0b9d6f5e-6a5e-4d57-9d3f-0c1a2b3c4d5e";
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    crate::control::devices::add(h.data.path(), desk, "Study Mac", "token", T).unwrap();
+    hand_to(&h, &chat, desk);
+    h.agent.set_waiting(&chat, true);
+    h.engine.forget_chat(&chat);
+    h.pump(T + 1);
+    h.push(Harness::bound_message(&room, ALICE, "hello"), T + 2);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec![
+            "Moved to Study Mac. Send !take to get it back. Your last message was not run.",
+            "Owned by Study Mac — send !take to request it here, or open it on that device."
+        ]
+    );
+    // a refused take names the device too
+    h.agent
+        .set_ownership_result(super::agent::OwnershipRequestResult::Refused(None));
+    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 3);
+    h.drain_until(T + 3, |h| sent_in(h, &room).len() == 4);
+    assert_eq!(
+        sent_in(&h, &room)[2..],
+        [
+            "Asking Study Mac for this chat…",
+            "Owned by Study Mac — move it from that device."
+        ]
+    );
+    assert!(h
+        .transport
+        .sent()
+        .iter()
+        .all(|(_, body)| !body.contains(desk)));
+}
+
+#[test]
+fn open_asks_the_desktop_and_makes_a_room_only_once_the_chat_is_here() {
+    use super::agent::OwnershipRequestResult;
+    let mut h = pair_and_ready();
+    // a chat of the desktop that never had a room
+    let chat = uuid::Uuid::new_v4().to_string();
+    chat_store::create_owned(
+        &h.root,
+        &chat,
+        None,
+        None,
+        Some("claude"),
+        None,
+        "desk-9",
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 1);
+    h.drain_until(T + 1, |h| {
+        sent_in(h, "!ctrl").last().unwrap() == "That chat's device is offline."
+    });
+    assert_eq!(h.agent.ownership_requests().len(), 1);
+    assert!(h.transport.created().is_empty(), "no empty room");
+    assert_eq!(owner_of(&h, &chat).as_deref(), Some("desk-9"));
+
+    let path = chat_store::find(&h.root, &chat).unwrap().unwrap();
+    let desk_text = std::fs::read_to_string(&path).unwrap();
+    let (markdown, epoch) = hand_to(&h, &chat, "host-device-1");
+    std::fs::write(&path, desk_text).unwrap();
+    h.agent
+        .set_ownership_result(OwnershipRequestResult::Accepted { markdown, epoch });
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 2);
+    h.drain_until(T + 2, |h| !h.transport.created().is_empty());
+    let room = h
+        .engine
+        .state()
+        .active_room_of(&chat)
+        .expect("the chat is bound")
+        .to_string();
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        &format!("https://matrix.to/#/{room}")
+    );
+    h.push(Harness::bound_message(&room, ALICE, "go on"), T + 3);
+    assert_eq!(h.agent.sends(), vec![(chat, "go on".to_string())]);
+}
+
+// ---- rooms ---------------------------------------------------------------------------
+
+#[test]
+fn a_failed_room_creation_on_open_keeps_the_old_room() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.transport.set_joined(&room, ALICE, false);
+    h.transport.fail_next_creates(1);
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 1);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        "Could not create the room."
+    );
+    assert!(h.transport.left().is_empty());
+    assert_eq!(h.engine.state().active_room_of(&chat), Some(room.as_str()));
+}
+
+#[test]
+fn another_users_open_tells_the_first_room_before_it_is_left() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let mut config = h.engine.config().clone();
+    config.allowlist.push(BOB.into());
+    h.engine.set_config(config, T + 1);
+    h.push(Harness::invite("!bob", BOB, true), T + 1);
+    h.transport.set_joined(&room, BOB, false);
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.engine
+        .handle_transport_event(Harness::bound_message("!bob", BOB, &open), T + 2);
+    let mut told_before_leaving = false;
+    let io = h.engine.io();
+    while let Some(action) = h.engine.pop_action() {
+        if matches!(&action, super::engine::EngineAction::LeaveRoom { .. }) {
+            told_before_leaving =
+                sent_in(&h, &room).contains(&"This chat moved to a new room.".to_string());
+        }
+        let result = io.execute(&action);
+        h.engine.apply_action(action, result, T + 2);
+    }
+    assert!(told_before_leaving);
+    assert_eq!(h.transport.left(), vec![room.clone()]);
+    assert_ne!(h.engine.state().active_room_of(&chat), Some(room.as_str()));
+}
+
+#[test]
+fn an_unbound_room_is_told_once_and_only_to_its_paired_user() {
+    let line = |next: &str| format!("This room is no longer linked to a chat. {next}");
+    let mut h = pair_and_ready();
+    h.push(Harness::bound_message("!old", "@eve:m.example", "hi"), T);
+    let TransportEvent::Message(mut unverified) = Harness::bound_message("!old", ALICE, "hi")
+    else {
+        unreachable!()
+    };
+    unverified.device_verified = false;
+    h.push(TransportEvent::Message(unverified), T);
+    assert!(sent_in(&h, "!old").is_empty());
+    for i in 0..2 {
+        h.push(Harness::bound_message("!old", ALICE, "hi"), T + i);
+    }
+    assert_eq!(
+        sent_in(&h, "!old"),
+        vec![line("Use !chats in the control room.")]
+    );
+    // a lost state file loses the control room too
+    let mut h = Harness::new(GatewayConfig {
+        homeserver: "https://m.example".into(),
+        bot_user: "@bot:m.example".into(),
+        allowlist: vec![ALICE.into()],
+        ..Default::default()
+    });
+    h.login();
+    h.push(Harness::bound_message("!old", ALICE, "hi"), T);
+    assert_eq!(
+        sent_in(&h, "!old"),
+        vec![line("Invite the bot to a new direct chat.")]
+    );
+}
+
+#[test]
+fn plain_text_in_the_control_room_shows_the_help() {
+    let mut h = pair_and_ready();
+    let help = super::commands::help_text(true);
+    for body in ["hello", "/pair ABCDEFGH"] {
+        h.transport.take_sent();
+        h.push(Harness::bound_message("!ctrl", ALICE, body), T + 1);
+        assert_eq!(sent_in(&h, "!ctrl"), vec![help.clone()], "{body}");
+    }
+}
+
+#[test]
+fn a_missing_default_project_never_blocks_new_and_can_be_cleared() {
+    let mut h = pair_and_ready();
+    h.make_project("P", "Alpha");
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project Alpha"),
+        T + 1,
+    );
+    std::fs::remove_dir_all(h.root.join("P")).unwrap();
+    let (chat, _) = new_chat(&mut h, T + 2, "");
+    assert!(h.agent.opened().last().unwrap().project_path.is_none());
+    assert!(sent_in(&h, "!ctrl")
+        .contains(&"Default project Alpha was not found; using the vault.".to_string()));
+    let _ = chat;
+    // a project the user named still fails
+    h.push(Harness::bound_message("!ctrl", ALICE, "/new Alpha"), T + 3);
+    assert_eq!(
+        sent_in(&h, "!ctrl").last().unwrap(),
+        "No such project: Alpha"
+    );
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project default"),
+        T + 4,
+    );
+    assert_eq!(h.engine.config().default_project, "");
+    h.push(Harness::bound_message("!ctrl", ALICE, "/project"), T + 5);
+    assert_eq!(sent_in(&h, "!ctrl").last().unwrap(), "Current: vault");
+    // a real project of that name wins over the word
+    h.make_project("D", "Default");
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project default"),
+        T + 6,
+    );
+    assert_eq!(h.engine.config().default_project, "Default");
+}
+
+#[test]
+fn new_takes_phone_quotes_and_an_agent_on_its_own() {
+    let mut h = pair_and_ready();
+    h.make_project("Q", "Q4 Review");
+    new_chat(&mut h, T + 1, "“Q4 Review”");
+    let last = h.agent.opened().last().cloned().unwrap();
+    assert_eq!(last.project_path.as_deref(), Some("Q"));
+    new_chat(&mut h, T + 2, "opencode");
+    let last = h.agent.opened().last().cloned().unwrap();
+    assert_eq!(last.backend.as_deref(), Some("opencode"));
+    assert!(last.project_path.is_none());
+    // a project of that name wins
+    h.make_project("O", "opencode");
+    new_chat(&mut h, T + 3, "opencode");
+    let last = h.agent.opened().last().cloned().unwrap();
+    assert_eq!(last.project_path.as_deref(), Some("O"));
+}
+
+#[test]
+fn a_command_with_a_leading_space_or_a_bang_is_not_sent_to_the_agent() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    for (i, body) in [" /stop", "!stop", "//stop"].iter().enumerate() {
+        h.push(Harness::bound_message(&room, ALICE, body), T + 1);
+        assert_eq!(h.agent.cancels().len(), i + 1, "{body}");
+    }
+    assert!(h.agent.sends().is_empty());
+    h.push(
+        Harness::bound_message(&room, ALICE, "!important note"),
+        T + 2,
+    );
+    assert_eq!(h.agent.sends(), vec![(chat, "!important note".to_string())]);
+}
+
+// ---- turns ---------------------------------------------------------------------------
+
+#[test]
+fn stop_answers_keeps_a_finished_answer_and_posts_no_error() {
+    let mut h = pair_and_ready();
+    // nothing runs
+    let (_, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 1);
+    assert_eq!(sent_in(&h, &room), vec!["Nothing is running."]);
+    // the answer was finished a moment before
+    let (chat, room) = new_chat(&mut h, T + 2, "");
+    h.notify(&chat, rf_text("the answer"), T + 3);
+    h.notify(&chat, rf_finished(false), T + 4);
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 5);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["the answer", "Nothing is running."]
+    );
+    // Claude ends a stopped turn as an error
+    let (chat, room) = new_chat(&mut h, T + 6, "");
+    h.push(Harness::bound_message(&room, ALICE, "write"), T + 7);
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 8);
+    h.notify(
+        &chat,
+        AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Interrupted,
+            is_error: true,
+            errors: vec![],
+            result: None,
+            turn_id: None,
+        },
+        T + 9,
+    );
+    h.tick(T + 5_000);
+    assert_eq!(sent_in(&h, &room), vec!["Stopped."]);
+}
+
+#[test]
+fn an_error_turn_keeps_the_text_already_written() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, rf_text("long partial answer"), T + 1);
+    h.notify(&chat, rf_finished(true), T + 2);
+    h.tick(T + 2 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["long partial answer\n\nThe agent reported an error.".to_string()]
+    );
+    // a backend that reports the same words as its last text and as its error
+    h.transport.take_sent();
+    h.notify(&chat, rf_text("so far\n\nLimit reached"), T + 1_000);
+    h.notify(
+        &chat,
+        AgentNotification::TurnFinished {
+            reason: TurnFinishReason::Error,
+            is_error: true,
+            errors: vec!["Limit reached".into()],
+            result: None,
+            turn_id: None,
+        },
+        T + 1_001,
+    );
+    h.tick(T + 2_000);
+    assert_eq!(sent_in(&h, &room), vec!["so far\n\nLimit reached"]);
+}
+
+#[test]
+fn a_rejected_message_says_why_without_the_raw_error() {
+    use crate::agent::session::{AGENT_UNAVAILABLE, HANDOFF_IN_PROGRESS};
+    let mut h = pair_and_ready();
+    let (_, room) = new_chat(&mut h, T, "");
+    let off = format!("the opencode {AGENT_UNAVAILABLE}: turn it on in Settings > Features");
+    for (error, line) in [
+        (
+            HANDOFF_IN_PROGRESS,
+            "This chat is moving to another device. Send your message again after that.",
+        ),
+        (off.as_str(), "This chat's agent is turned off on the host."),
+        (
+            super::agent::NOT_ACCEPTED,
+            "The agent did not take the message. Send it again.",
+        ),
+        (
+            "Private/Secret is not a folder",
+            "This chat's project folder was not found.",
+        ),
+        ("/home/me/Private broke", "Could not send the message."),
+    ] {
+        h.transport.take_sent();
+        h.agent.set_send_error(Some(error));
+        let now = T + 100_000 * (h.transport.send_attempts() as u64);
+        h.push(Harness::bound_message(&room, ALICE, "hello"), now);
+        assert_eq!(sent_in(&h, &room), vec![line], "{error}");
+    }
+}
+
+// ---- cards ---------------------------------------------------------------------------
+
+#[test]
+fn a_reaction_with_the_emoji_presentation_selector_decides() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 1);
+    let card = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction(&room, &card, "\u{2705}\u{fe0f}"), T + 2);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat, "r".into(), PermissionDecision::Allow)]
+    );
+}
+
+#[test]
+fn an_open_card_times_out_while_the_bot_is_logged_out() {
+    let mut h = pair_and_ready();
+    let (chat, _room) = new_chat(&mut h, T, "");
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 1);
+    h.notify(&chat, rf_question("q"), T + 1);
+    assert!(
+        h.engine.quiet_until().is_none(),
+        "logged in: the sync paces"
+    );
+    h.transport.set_logged_in(false);
+    let at = T + 1 + h.engine.config().approval_timeout_ms();
+    assert!(h.engine.wants_worker(at - 1));
+    assert_eq!(h.engine.quiet_until(), Some(at));
+    h.tick(at);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat.clone(), "r".into(), PermissionDecision::Deny)]
+    );
+    assert_eq!(h.agent.answers(), vec![(chat, "q".into(), None)]);
+    assert!(
+        !h.engine.wants_worker(at + 1),
+        "nothing is left to wait for"
+    );
+}
+
+#[test]
+fn an_answer_the_agent_no_longer_waits_for_corrects_the_card() {
+    let lost = "The agent is no longer waiting for this answer. Send your message again.";
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.agent.fail_answers(true);
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 1);
+    let card = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction(&room, &card, "✅"), T + 2);
+    assert!(h
+        .transport
+        .edits()
+        .last()
+        .unwrap()
+        .2
+        .ends_with("No longer waiting"));
+    assert_eq!(sent_in(&h, &room).last().unwrap(), lost);
+
+    h.notify(&chat, rf_question("q"), T + 3);
+    h.push(Harness::bound_message(&room, ALICE, "1"), T + 4);
+    assert!(h
+        .transport
+        .edits()
+        .last()
+        .unwrap()
+        .2
+        .ends_with("No longer waiting"));
+    assert_eq!(
+        sent_in(&h, &room).iter().filter(|b| *b == lost).count(),
+        2,
+        "one line for each answer"
+    );
+}
+
+#[test]
+fn a_request_raised_while_the_note_cannot_be_read_is_answered() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let path = chat_store::find(&h.root, &chat).unwrap().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend([0xff, 0xfe]);
+    std::fs::write(&path, bytes).unwrap();
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 1);
+    h.notify(&chat, rf_question("q"), T + 1);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat.clone(), "r".into(), PermissionDecision::Deny)]
+    );
+    assert_eq!(h.agent.answers(), vec![(chat, "q".into(), None)]);
+    assert!(sent_in(&h, &room).is_empty());
+}
+
+#[test]
+fn early_resolution_still_works_after_many_requests() {
+    let mut h = pair_and_ready();
+    let (chat, _room) = new_chat(&mut h, T, "");
+    let resolved = |id: &str| AgentNotification::PermissionResolved {
+        request_id: id.into(),
+        allowed: false,
+    };
+    for i in 0..1_100 {
+        let id = format!("d{i}");
+        let input = serde_json::json!({"file_path": ".git/config"});
+        h.notify(&chat, rf_perm(&id, "Edit", input, false), T + 1);
+        h.notify(&chat, resolved(&id), T + 1);
+    }
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.engine
+        .on_agent_notification(&chat, rf_perm("r", "Edit", input, false), T + 2);
+    h.engine.on_agent_notification(&chat, resolved("r"), T + 2);
+    h.pump(T + 2);
+    assert!(!h.engine.has_live_state());
+}
+
+#[test]
+fn a_long_note_is_shown_in_full_and_approved_with_one_reaction() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let content: String = (0..12_000)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let input = serde_json::json!({"file_path": "long.md", "content": content});
+    h.notify(&chat, rf_perm("r", "Write", input, false), T + 1);
+    let sent = sent_in(&h, &room);
+    let (card, lead) = sent.split_last().unwrap();
+    assert!(lead.concat().contains(&content), "the whole text is shown");
+    assert!(card.contains("The full request is above."), "{card}");
+    let card = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction(&room, &card, "✅"), T + 2);
+    assert_eq!(
+        h.agent.permissions(),
+        vec![(chat, "r".into(), PermissionDecision::Allow)]
+    );
+}
+
+#[test]
+fn angle_brackets_in_replies_stay_visible() {
+    assert!(rf_html(&super::commands::help_text(true)).contains("&lt;id&gt;"));
+    let two = [sample_question(), sample_question()];
+    assert!(rf_html(&super::render::question_card(&two)).contains("&lt;question&gt;"));
+    let html = rf_html("Use a Vec<String> here, or `Vec<u8>`.");
+    assert!(html.contains("Vec&lt;String&gt;"), "{html}");
+    assert!(html.contains("<code>Vec&lt;u8&gt;</code>"), "{html}");
+}
+
+// ---- what a restart and a removed user leave behind -------------------------------------
+
+/// Take the first queued action, run `between`, and only then apply its result: what another
+/// thread does while an action is under way.
+fn act_during(h: &mut Harness, now: u64, between: impl FnOnce(&mut Harness)) {
+    let io = h.engine.io();
+    let action = h.engine.pop_action().expect("an action is queued");
+    let result = io.execute(&action);
+    between(h);
+    h.engine.apply_action(action, result, now);
+}
+
+/// The host's settings no longer list Alice (Bob keeps the gateway on).
+fn remove_alice(h: &mut Harness, now: u64) {
+    let mut config = h.engine.config().clone();
+    config.allowlist = vec![BOB.into()];
+    h.engine.set_config(config, now);
+}
+
+#[test]
+fn an_answer_a_restart_kept_from_the_room_is_named_once() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "do it"), T + 1);
+    h.engine.apply_sync(Err(network_down()), T + 2);
+    h.notify(&chat, rf_text("the answer"), T + 3);
+    h.notify(&chat, rf_finished(false), T + 4);
+    h.tick(T + 1_000);
+    assert!(sent_in(&h, &room).is_empty());
+
+    let note = chat_store::find(&h.root, &chat).unwrap().unwrap();
+    let note = note.strip_prefix(&h.root).unwrap().to_str().unwrap();
+    let line = format!(
+        "The host restarted before the last answer was sent. It is in the chat's note: {note}"
+    );
+    h.restart();
+    h.run_for(T + 2_000, 60);
+    assert_eq!(sent_in(&h, &room), vec![line]);
+    h.restart();
+    h.run_for(T + 100_000, 60);
+    assert_eq!(sent_in(&h, &room).len(), 1, "told once");
+
+    // an answer that was given up had its own line: nothing more after a restart
+    h.push(Harness::bound_message(&room, ALICE, "again"), T + 200_000);
+    h.transport.fail_next_sends(24);
+    h.notify(&chat, rf_text("lost"), T + 200_001);
+    h.notify(&chat, rf_finished(false), T + 200_002);
+    h.run_for(T + 200_002, 120);
+    assert_eq!(sent_in(&h, &room)[1..], ["That message could not be sent."]);
+    h.restart();
+    h.run_for(T + 400_000, 60);
+    assert_eq!(sent_in(&h, &room).len(), 2);
+}
+
+#[test]
+fn a_removed_user_gets_no_more_of_an_answer_that_was_on_its_way() {
+    for first_fails in [false, true] {
+        let mut h = pair_and_ready();
+        let (chat, room) = new_chat(&mut h, T, "");
+        let answer = vec!["a line of a long answer"; 2_000].join("\n");
+        h.engine
+            .on_agent_notification(&chat, rf_text(&answer), T + 1);
+        h.engine
+            .on_agent_notification(&chat, rf_finished(false), T + 2);
+        h.engine.tick(T + 2 + super::engine::TURN_FLUSH_MS);
+        h.transport.fail_next_sends(usize::from(first_fails));
+        act_during(&mut h, T + 200, |h| remove_alice(h, T + 200));
+        let control = sent_in(&h, "!ctrl").len();
+        h.run_for(T + 200, 60);
+        assert_eq!(sent_in(&h, &room).len(), usize::from(!first_fails));
+        assert_eq!(sent_in(&h, "!ctrl").len(), control);
+    }
+}
+
+#[test]
+fn a_removed_user_gets_no_room_from_an_open_or_new_that_was_on_its_way() {
+    use super::agent::OwnershipRequestResult;
+    // `/open` of a desktop's chat, removed while the desktop is asked
+    let mut h = pair_and_ready();
+    let (chat, _) = new_chat(&mut h, T, "");
+    h.engine.forget_chat(&chat);
+    let (desk_text, _) = hand_to(&h, &chat, "desk-9");
+    let path = chat_store::find(&h.root, &chat).unwrap().unwrap();
+    let (markdown, epoch) = hand_to(&h, &chat, "host-device-1");
+    std::fs::write(&path, desk_text).unwrap();
+    h.agent
+        .set_ownership_result(OwnershipRequestResult::Accepted { markdown, epoch });
+    let gate = h.agent.block_ownership();
+    let created = h.transport.created().len();
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 1);
+    gate.wait_entered();
+    remove_alice(&mut h, T + 2);
+    h.pump(T + 2);
+    let sent = h.transport.sent().len();
+    gate.release();
+    h.drain_until(T + 3, |h| {
+        owner_of(h, &chat).as_deref() == Some("host-device-1")
+    });
+    h.run_for(T + 3, 5);
+    assert_eq!(h.transport.created().len(), created);
+    assert_eq!(h.transport.sent().len(), sent);
+
+    // `/new`, removed while the homeserver makes the room: the bot leaves it again
+    let mut h = pair_and_ready();
+    h.engine
+        .handle_transport_event(Harness::bound_message("!ctrl", ALICE, "/new"), T);
+    act_during(&mut h, T, |h| remove_alice(h, T));
+    h.run_for(T, 5);
+    assert_eq!(h.transport.left(), vec!["!r1"]);
+    assert!(h.engine.state().chats.is_empty());
+    assert!(h.agent.opened().is_empty());
+}
+
+#[test]
+fn a_removed_users_waiting_join_is_declined() {
+    for waits_for_a_retry in [true, false] {
+        let mut h = pair_and_ready();
+        h.transport.fail_next_joins(usize::from(waits_for_a_retry));
+        h.engine
+            .handle_transport_event(Harness::invite("!dm", ALICE, true), T + 1);
+        act_during(&mut h, T + 1, |h| remove_alice(h, T + 1));
+        h.run_for(T + 1, 60);
+        assert_ne!(h.engine.state().control_room_of(ALICE), Some("!dm"));
+        assert_eq!(h.transport.declined(), vec!["!dm"]);
+    }
+}
+
+#[test]
+fn listing_the_models_never_claims_a_note() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.agent.set_fetched_models(&["opus"]);
+    make_unowned(&h, &chat);
+    h.push(Harness::bound_message(&room, ALICE, "!model"), T + 1);
+    h.drain_until(T + 1, |h| !sent_in(h, &room).is_empty());
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["Current: agent default\nopus".to_string()]
+    );
+    assert_eq!(owner_of(&h, &chat), None);
+}
+
+#[test]
+fn a_message_and_a_stop_in_one_sync_say_that_it_was_stopped() {
+    let mut h = pair_and_ready();
+    let (_, room) = new_chat(&mut h, T, "");
+    for body in ["write", "!stop"] {
+        h.engine
+            .handle_transport_event(Harness::bound_message(&room, ALICE, body), T + 1);
+    }
+    h.pump(T + 1);
+    assert_eq!(h.agent.cancels().len(), 1);
+    assert_eq!(sent_in(&h, &room), vec!["Stopped."]);
+}
+
+#[test]
+fn a_chat_that_moves_to_a_new_room_leaves_no_card_open_behind() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, rf_question("q"), T + 1);
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(&chat, rf_perm("r", "Edit", input, false), T + 1);
+    h.transport.set_joined(&room, ALICE, false);
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 2);
+    let new_room = h.engine.state().active_room_of(&chat).unwrap().to_string();
+    assert_ne!(new_room, room);
+    assert_eq!(h.transport.edits().len(), 2, "both cards are closed");
+    assert_eq!(h.agent.answers(), vec![(chat.clone(), "q".into(), None)]);
+    assert_eq!(h.agent.permissions().len(), 1);
+    h.push(Harness::bound_message(&new_room, ALICE, "go on"), T + 3);
+    assert_eq!(h.agent.sends(), vec![(chat, "go on".to_string())]);
+}
+
+#[test]
+fn a_later_model_choice_replaces_one_that_still_waits_for_the_list() {
+    let mut h = pair_and_ready();
+    h.agent.set_fetched_models(&["opus"]);
+    let (chat, room) = new_chat(&mut h, T, "");
+    // both are asked before the list is there
+    for body in ["!model opus", "!model default"] {
+        h.engine
+            .handle_transport_event(Harness::bound_message(&room, ALICE, body), T + 1);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.agent.model_fetches().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    h.drain(T + 2);
+    assert_eq!(h.agent.models(), vec![(chat, None)]);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["Model reset to the agent default.".to_string()]
+    );
+}
+
+#[test]
+fn a_mode_is_changed_only_by_the_verified_allowed_user_in_the_control_room() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let from = |room: &str, sender: &str, verified: bool| {
+        let TransportEvent::Message(mut m) = Harness::bound_message(room, sender, "/mode auto")
+        else {
+            unreachable!()
+        };
+        m.device_verified = verified;
+        TransportEvent::Message(m)
+    };
+    for event in [
+        from("!ctrl", BOB, true),
+        from("!ctrl", ALICE, false),
+        from(&room, ALICE, true),
+        from("!elsewhere", ALICE, true),
+    ] {
+        h.push(event, T + 1);
+        assert!(h.settings.strings.lock().is_empty());
+        assert_eq!(h.agent.mode_applied(), 0);
+    }
+    assert!(h.agent.sends().iter().all(|(c, _)| *c == chat));
+    h.push(from("!ctrl", ALICE, true), T + 2);
+    assert_eq!(h.agent.mode_applied(), 1);
+}
+
+#[test]
+fn a_finished_answer_is_never_dropped_in_silence() {
+    use super::transport::TransportErrorKind as Kind;
+    for kind in [
+        Kind::Unconfigured,
+        Kind::Auth,
+        Kind::Network,
+        Kind::RateLimited,
+        Kind::Refused,
+        Kind::Rejected,
+        Kind::Internal,
+    ] {
+        let mut h = pair_and_ready();
+        let (chat, room) = new_chat(&mut h, T, "");
+        h.transport.fail_sends_with(Some(kind));
+        h.notify(&chat, rf_text("the answer"), T + 1);
+        h.notify(&chat, rf_finished(false), T + 2);
+        h.engine.tick(T + 1_000);
+        // the error is answered once, then the homeserver is well again
+        act_during(&mut h, T + 1_000, |h| h.transport.fail_sends_with(None));
+        h.run_for(T + 1_000, 400);
+        let expected: &[&str] = match kind {
+            // the bot is not in that room: nothing it says there would be read
+            Kind::Refused => &[],
+            Kind::Rejected => &["That message could not be sent."],
+            _ => &["the answer"],
+        };
+        assert_eq!(sent_in(&h, &room), expected, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_model_is_known_by_its_full_id_and_by_a_list_read_again() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let known = vec![
+        "default=claude-fable-5-2".into(),
+        "opus=claude-opus-5-5".into(),
+    ];
+    h.agent.set_models_list("claude", known);
+    let ask = |h: &mut Harness, text: &str, at: u64| -> String {
+        let before = sent_in(h, &room).len();
+        h.push(Harness::bound_message(&room, ALICE, text), at);
+        h.drain_until(at, |h| sent_in(h, &room).len() > before);
+        sent_in(h, &room).pop().unwrap()
+    };
+    // the full id of a listed alias: no program is asked, and what was typed is what is set
+    assert_eq!(
+        ask(&mut h, "!model claude-opus-5-5", T + 1),
+        "Model set: claude-opus-5-5"
+    );
+    assert!(h.agent.model_fetches().is_empty());
+    // not listed, and the program cannot be asked: the known list decides
+    assert_eq!(ask(&mut h, "!model fable", T + 2), "No such model: fable");
+    // the program was updated since
+    h.agent.set_fetched_models(&["fable=claude-fable-5-2"]);
+    assert_eq!(ask(&mut h, "!model fable", T + 3), "Model set: fable");
+    assert_eq!(h.agent.model_fetches().len(), 2);
+    let set: Vec<_> = h
+        .agent
+        .models()
+        .into_iter()
+        .map(|(c, m)| (c, m.unwrap()))
+        .collect();
+    assert_eq!(
+        set,
+        [
+            (chat.clone(), "claude-opus-5-5".into()),
+            (chat, "fable".into())
+        ]
+    );
+}
+
+// ---- the paired device ------------------------------------------------------------------
+
+fn login_again(h: &mut Harness, new_store: bool) {
+    h.transport.set_new_store(new_store);
+    h.login();
+}
+
+#[test]
+fn a_login_that_began_a_new_store_trusts_the_paired_device_again() {
+    let mut h = pair_and_ready();
+    assert_eq!(h.transport.trusted().len(), 1);
+    let paired = h.engine.state().paired_devices[ALICE].clone();
+    assert_eq!(paired.device_id, "PHONE");
+    assert_eq!(paired.ed25519.as_deref(), Some("key-PHONE"));
+
+    h.engine
+        .handle_transport_event(Harness::bound_message("!ctrl", ALICE, "/list"), T + 1);
+    let sent = h.transport.sent().len();
+    login_again(&mut h, true);
+    h.tick(T + 2);
+    let trusted = h.transport.trusted();
+    assert_eq!(trusted.len(), 2);
+    assert_eq!(trusted[1].2, sent, "before the message that was waiting");
+    assert!(h.transport.sent().len() > sent);
+    assert_eq!(h.engine.status(T + 2).last_error, None);
+
+    // another device under the same id is not trusted, and the status says what to do
+    h.transport.set_device_key("PHONE", "another");
+    login_again(&mut h, true);
+    h.tick(T + 3);
+    assert_eq!(h.transport.trusted().len(), 2);
+    let status = h.engine.status(T + 3).last_error.unwrap();
+    assert!(status.contains("pair again"), "{status}");
+    h.tick(T + 60_000);
+    assert!(h.engine.status(T + 60_000).last_error.is_some());
+
+    // one that was never seen with its key is not trusted by its id
+    let mut h = pair_and_ready();
+    let file = h.data.path().join("gateway/state.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let without = text.replace("\"ed25519\"", "\"unread\"");
+    assert_ne!(without, text);
+    std::fs::write(&file, without).unwrap();
+    h.restart();
+    login_again(&mut h, true);
+    h.tick(T + 4);
+    assert_eq!(h.transport.trusted().len(), 1);
+    assert!(h.engine.status(T + 4).last_error.is_some());
+}
+
+#[test]
+fn a_removed_user_leaves_no_trusted_device_behind() {
+    let mut h = pair_and_ready();
+    remove_alice(&mut h, T + 1);
+    h.pump(T + 1);
+    assert!(h.engine.state().paired_devices.is_empty());
+    assert_eq!(
+        h.transport.forgotten(),
+        vec![(ALICE.into(), "PHONE".into())]
+    );
+    login_again(&mut h, true);
+    h.tick(T + 2);
+    assert_eq!(h.transport.trusted().len(), 1);
+}
+
+#[test]
+fn a_device_that_could_not_be_trusted_is_reported_and_tried_after_a_restart() {
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    h.transport.fail_next_trusts(usize::MAX);
+    h.transport
+        .set_join_messages("!ctrl", vec![pair_message("!ctrl", &code)]);
+    h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
+    assert!(sent_in(&h, "!ctrl").is_empty(), "it could not be read yet");
+    let now = h.run_for(T + 1, 400);
+    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired."]);
+    assert!(h.engine.status(now).last_error.is_some());
+    h.transport.fail_next_trusts(0);
+    h.restart();
+    h.tick(now + 1_000);
+    assert_eq!(h.transport.trusted().len(), 1);
+    assert_eq!(h.engine.status(now + 1_000).last_error, None);
+}
+
+#[test]
+fn a_pairing_message_without_a_device_does_not_pair_and_says_what_to_do() {
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    let mut unknown = pair_message("!ctrl", &code);
+    unknown.sender_device = None;
+    h.transport.set_join_messages("!ctrl", vec![unknown]);
+    h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
+    assert!(!h.engine.config().allowed(ALICE));
+    assert!(h.transport.trusted().is_empty());
+    assert!(
+        h.transport.left().is_empty(),
+        "the room stays for another try"
+    );
+    h.tick(T + 60_000);
+    let status = h.engine.status(T + 60_000).last_error.unwrap();
+    assert!(status.contains("again"), "{status}");
+
+    h.push(
+        TransportEvent::Message(pair_message("!ctrl", &code)),
+        T + 61_000,
+    );
+    assert!(h.engine.config().allowed(ALICE));
+    assert_eq!(h.transport.trusted().len(), 1);
+    assert_eq!(h.engine.status(T + 61_000).last_error, None);
 }
