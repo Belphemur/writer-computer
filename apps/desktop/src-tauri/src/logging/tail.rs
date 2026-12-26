@@ -3,7 +3,9 @@
 //! of the lines that follow ([`Hub`]). Both read what the pipeline already redacted: the tail
 //! parses the file, the feed is fed by the writer thread with the very line it writes, so the view
 //! and the file can never differ. Nothing here names a feature; the targets a view may ask for
-//! are the allowlist [`WATCHABLE_TARGETS`], owned by core.
+//! are the allowlist [`WATCHABLE_TARGETS`], owned by core. A headless host's log is the one that
+//! may be read whole ([`tail_all`]): the lines that explain a broken host carry the target of
+//! whatever broke, and the file holds only that host's lines.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -74,6 +76,15 @@ pub fn parse_line(json_line: &str) -> Option<LogLine> {
 /// The last `limit` (at most [`TAIL_MAX_LINES`]) lines of `target` from the newest app file in
 /// `dir`, oldest first. Reads the last [`TAIL_BYTES`] of the file only.
 pub fn tail(dir: &Path, target: &str, limit: usize) -> Vec<LogLine> {
+    tail_where(dir, limit, |l| l.target == target)
+}
+
+/// [`tail`] of every target: a headless host's own log, for the desktop paired with it.
+pub fn tail_all(dir: &Path, limit: usize) -> Vec<LogLine> {
+    tail_where(dir, limit, |_| true)
+}
+
+fn tail_where(dir: &Path, limit: usize, keep: impl Fn(&LogLine) -> bool) -> Vec<LogLine> {
     let limit = limit.min(TAIL_MAX_LINES);
     let Some(file) = super::log_files(dir).into_iter().rev().find(|p| {
         p.file_name()
@@ -100,10 +111,7 @@ pub fn tail(dir: &Path, target: &str, limit: usize) -> Vec<LogLine> {
         // the first line starts before the window
         lines.next();
     }
-    let mut found: Vec<LogLine> = lines
-        .filter_map(parse_line)
-        .filter(|l| l.target == target)
-        .collect();
+    let mut found: Vec<LogLine> = lines.filter_map(parse_line).filter(keep).collect();
     let skip = found.len().saturating_sub(limit);
     found.drain(..skip);
     found
@@ -446,6 +454,29 @@ mod tests {
             assert_eq!(got.len(), 1, "{target}");
             assert_eq!(got[0].message, format!("{target} line"));
         }
+    }
+
+    /// P12-N6: the lines that explain a broken host carry their module's path as target.
+    #[test]
+    fn the_host_view_returns_every_line_and_a_target_only_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = [
+            json("INFO", "serve", "starting"),
+            json(
+                "ERROR",
+                "desktop_lib::workspace",
+                "Failed to start file watcher",
+            ),
+            json("WARN", "gateway", "signed out"),
+        ];
+        write_log(tmp.path(), "writer.2026-12-22.log", &lines);
+        let messages = |l: Vec<LogLine>| l.into_iter().map(|l| l.message).collect::<Vec<_>>();
+        assert_eq!(
+            messages(tail_all(tmp.path(), 2)),
+            ["Failed to start file watcher", "signed out"]
+        );
+        assert_eq!(messages(tail(tmp.path(), "serve", 100)), ["starting"]);
+        assert!(!watchable("desktop_lib::workspace"));
     }
 
     #[test]

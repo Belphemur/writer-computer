@@ -37,6 +37,7 @@ struct FakeTransportState {
     fail_sends: usize,
     send_attempts: usize,
     tags: Vec<(String, String, bool)>,
+    typing: Vec<(String, bool)>,
     pending_sas: Option<SasInfo>,
     verification_accepted: u32,
     verification_rejected: u32,
@@ -173,6 +174,11 @@ impl FakeTransport {
 
     pub fn take_sent(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.inner.lock().sent)
+    }
+
+    /// The `set_typing` calls since the last look.
+    pub fn take_typing(&self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.inner.lock().typing)
     }
 
     pub fn edits(&self) -> Vec<(String, String, String)> {
@@ -463,6 +469,10 @@ impl GatewayTransport for FakeTransport {
             .tags
             .push((room_id.to_string(), tag.to_string(), on));
         Ok(())
+    }
+
+    fn set_typing(&self, room_id: &str, on: bool) {
+        self.inner.lock().typing.push((room_id.to_string(), on));
     }
 
     fn pending_sas(&self) -> Option<SasInfo> {

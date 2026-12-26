@@ -900,7 +900,8 @@ fn status_of(features: &Features) -> Status {
 }
 
 /// The first finished start on any host: this launch got far enough, the startup counter resets.
-/// Idempotent (it runs for every desktop page load and once the headless host's vault is open).
+/// Idempotent (it runs for every desktop page load, and once on the headless host when it has
+/// lived for a short while or is asked to stop: `serve::cli::READY_AFTER`).
 pub fn mark_ready_host(host: &dyn Host) {
     if let Some(features) = host.features() {
         features.containment.mark_ready();
@@ -1348,7 +1349,7 @@ pub fn default_agent_backend(
     }
 }
 
-/// [`agent_guidance`] for a headless host (`HostKind::Host`), over the live registry: what the
+/// [`agent_guidance`] for a headless host, over every feature it can run (`HostKind::Host`): what the
 /// host's agent sessions tell the agent about the features' tools.
 pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {
     let Some(features) = host.features() else {
@@ -1736,7 +1737,6 @@ pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
         .unwrap_or_default()
 }
 
-/// The started feature's scope (any host: the desktop's `TauriHost` or the headless host).
 /// The agent feature's session store on any host (the one lookup that names the `agent` id).
 pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::AgentSessions>> {
     lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")

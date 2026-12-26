@@ -790,6 +790,7 @@ impl AgentSessions {
         // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
         if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {
             info.version = route_memory::known_version(
+                self.shared.spawn.identity().as_deref(),
                 app_data,
                 backend.id,
                 info.path.as_deref().map(Path::new),

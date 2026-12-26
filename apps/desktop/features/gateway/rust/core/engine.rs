@@ -302,6 +302,10 @@ pub(crate) enum EngineAction {
         tag: String,
         on: bool,
     },
+    SetTyping {
+        room: String,
+        on: bool,
+    },
     Permission {
         chat_id: String,
         request_id: String,
@@ -433,6 +437,10 @@ impl EngineIo {
             }
             EngineAction::SetRoomTag { room, tag, on } => {
                 let _ = self.transport.set_room_tag(room, tag, *on);
+                ActionResult::Unit
+            }
+            EngineAction::SetTyping { room, on } => {
+                self.transport.set_typing(room, *on);
                 ActionResult::Unit
             }
             EngineAction::Permission {
@@ -641,6 +649,10 @@ pub struct Engine {
     resolved_approvals: HashMap<String, bool>,
     resolved_questions: HashMap<String, bool>,
     pending_turns: HashMap<String, VecDeque<PendingTurn>>,
+    /// Chats whose agent took a message and has not finished the turn.
+    running: HashSet<String>,
+    /// Rooms that show "typing" (`refresh_typing`).
+    typing: HashSet<RoomId>,
     /// Open chats by id to their canonical project path (the agent's grant scope).
     opened: HashMap<String, String>,
     outbox: VecDeque<EngineAction>,
@@ -742,6 +754,8 @@ impl Engine {
             resolved_approvals: HashMap::new(),
             resolved_questions: HashMap::new(),
             pending_turns: HashMap::new(),
+            running: HashSet::new(),
+            typing: HashSet::new(),
             opened: HashMap::new(),
             outbox,
             pending_control_joins: HashSet::new(),
@@ -1284,7 +1298,9 @@ impl Engine {
                     }
                 }
             }
-            (EngineAction::DeclineInvite { .. }, _) | (EngineAction::SetRoomTag { .. }, _) => {}
+            (EngineAction::DeclineInvite { .. }, _)
+            | (EngineAction::SetRoomTag { .. }, _)
+            | (EngineAction::SetTyping { .. }, _) => {}
             (EngineAction::CheckJoined { room, hook, .. }, ActionResult::Membership(result)) => {
                 let reuse = matches!(&result, Ok(true))
                     && self.state.active_room_of(&hook.chat_id) == Some(room.as_str())
@@ -1358,7 +1374,10 @@ impl Engine {
             (EngineAction::SendAgent { error_room, .. }, ActionResult::Agent(Err(_))) => {
                 self.queue_deliver(&error_room, "Could not send the message.");
             }
-            (EngineAction::SendAgent { .. }, _) => {}
+            (EngineAction::SendAgent { chat_id, .. }, _) => {
+                self.running.insert(chat_id);
+                self.refresh_typing();
+            }
             (EngineAction::CloseChat { .. }, _) => {}
             (EngineAction::SetModel { room, ok_text, .. }, ActionResult::Agent(result)) => {
                 match result {
@@ -2238,6 +2257,7 @@ impl Engine {
         for (chat_id, text) in errors {
             self.error_pending.remove(&chat_id);
             self.turn_error.remove(&chat_id);
+            self.running.remove(&chat_id);
             if let Some(room) = self.state.active_room_of(&chat_id).map(str::to_string) {
                 self.deliver(&room, &text);
             }
@@ -2299,7 +2319,37 @@ impl Engine {
             self.last_reconcile = now;
             self.reconcile_chats(now);
         }
+        self.refresh_typing();
         self.log_counter_deltas();
+    }
+
+    /// Show "typing" in the room of every chat whose turn runs, unless the turn waits for the
+    /// user (a card or a secret), and clear it in the others.
+    fn refresh_typing(&mut self) {
+        let waiting: HashSet<&str> = self
+            .pending_approvals
+            .values()
+            .map(|p| p.chat_id.as_str())
+            .chain(self.pending_questions.values().map(|p| p.chat_id.as_str()))
+            .chain(self.pending_secrets.values().map(|p| p.chat_id.as_str()))
+            .collect();
+        let on: HashSet<RoomId> = self
+            .running
+            .iter()
+            .filter(|chat| !waiting.contains(chat.as_str()))
+            .filter_map(|chat| self.state.active_room_of(chat).map(str::to_string))
+            .collect();
+        let off = self
+            .typing
+            .difference(&on)
+            .map(|room| (room.clone(), false));
+        let calls: Vec<(RoomId, bool)> = off.chain(on.iter().map(|r| (r.clone(), true))).collect();
+        self.outbox.extend(
+            calls
+                .into_iter()
+                .map(|(room, on)| EngineAction::SetTyping { room, on }),
+        );
+        self.typing = on;
     }
 
     // ---- message delivery --------------------------------------------------------------
@@ -3009,6 +3059,7 @@ impl Engine {
         }
         self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
         self.pending_turns.remove(chat_id);
+        self.running.remove(chat_id);
         self.turn_text.remove(chat_id);
         self.turn_error.remove(chat_id);
         self.error_pending.remove(chat_id);
@@ -3732,6 +3783,7 @@ impl Engine {
                 turn_id,
             } => {
                 self.error_pending.remove(chat_id);
+                self.running.remove(chat_id);
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
                     self.turn_text.remove(chat_id);
                     self.turn_error.remove(chat_id);

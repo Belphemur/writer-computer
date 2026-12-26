@@ -263,7 +263,7 @@ async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderR
         };
         if to == Destination::Replace {
             // `target` has no link in it: one that appears now is replaced, not followed
-            vault_ops::write_bytes_no_follow(&target, &bytes)?;
+            vault_ops::write_bytes(&target, &bytes)?;
         } else if !vault_ops::create_bytes_in_place(&target, &bytes)? {
             return Err(already_exists(&image));
         }

@@ -13,6 +13,7 @@ use crate::commands::blocking;
 use crate::control::protocol::{ControlError, ControlErrorCode};
 use crate::error::AppError;
 use crate::plugin_secrets::PluginSecrets;
+use crate::serve::health::{VAULT_FAILED, VAULT_OPENING};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -297,7 +298,8 @@ struct CredentialsPutArgs {
 
 #[derive(Serialize)]
 struct LogsTailArgs {
-    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u32>,
 }
@@ -698,10 +700,11 @@ pub async fn server_pair<R: Runtime>(
     .await
 }
 
+/// The last lines of a paired host's log: of one target, or of all of it without a `target`.
 #[tauri::command]
 pub async fn server_logs_tail<R: Runtime>(
     id: String,
-    target: String,
+    target: Option<String>,
     limit: Option<u32>,
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<LogLine>, AppError> {
@@ -1259,7 +1262,7 @@ pub(crate) fn docker_run_args(
         format!("{bind}:{port}:8443")
     };
     // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
-    // (`close::CLOSE_TOTAL`): give the container at least the host budget to drain.
+    // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
     let stop_timeout = docker_stop_timeout_secs().to_string();
     let mut args: Vec<String> = [
         "run",
@@ -1324,9 +1327,10 @@ pub(crate) fn docker_health_args(container: &str) -> Vec<String> {
     )
 }
 
-/// The Docker stop grace period aligned with the host's own shutdown budget (`close.rs`).
+/// The Docker stop grace period: the host's own shutdown budget (`close.rs`), which starts only
+/// once the signal is noticed, and a few seconds for that and for the process to end.
 pub(crate) fn docker_stop_timeout_secs() -> u64 {
-    crate::close::CLOSE_TOTAL.as_secs()
+    crate::close::CLOSE_TOTAL.as_secs() + 6
 }
 
 pub(crate) fn docker_stop_args(container: &str) -> Vec<String> {
@@ -1488,6 +1492,52 @@ fn build_version() -> &'static str {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Why the published server image cannot run on a Docker machine, from `docker info`'s
+/// `<operating system>|<architecture>`: the image is built for x86_64 only, and a plain ARM Linux
+/// host restarts it for ever ("exec format error"). Docker Desktop and OrbStack emulate x86_64.
+pub(crate) fn image_unsupported_on(info: &str) -> Option<String> {
+    let (system, arch) = info.trim().split_once('|')?;
+    let arm = ["aarch64", "arm64", "arm", "armv7l", "armv6l"].contains(&arch.trim());
+    let emulates = ["Docker Desktop", "OrbStack"]
+        .iter()
+        .any(|s| system.contains(s));
+    (arm && !emulates).then(|| {
+        format!(
+            "the server image is for x86_64 and this Docker machine is {}",
+            arch.trim()
+        )
+    })
+}
+
+/// What a container that did not become healthy said about it: the last line of its log that the
+/// entrypoint (`writer-server: `) or `writer serve` printed, without the prefix. A good step
+/// ("the vault is open", "listening on") is no reason.
+pub(crate) fn start_reason(logs: &str) -> Option<String> {
+    logs.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let said = line
+            .strip_prefix("writer-server: ")
+            .or_else(|| line.strip_prefix("writer serve: "))?;
+        (said != "the vault is open").then(|| crate::logging::redact(bounded_tail(said, 512)))
+    })
+}
+
+/// `what`, with [`start_reason`] when the container's log has one.
+fn failed_start(context: Option<&str>, container: &str, what: &str) -> AppError {
+    let logs = docker_run(
+        context,
+        &docker_logs_args(container, Some(50)),
+        Duration::from_secs(10),
+    )
+    .ok()
+    .filter(|out| out.ok())
+    .map(|out| combined_log_text(out.stdout, &out.stderr));
+    AppError::Refused(match logs.as_deref().and_then(start_reason) {
+        Some(why) => format!("{what}: {why}"),
+        None => what.to_string(),
+    })
 }
 
 /// Whether a Docker context endpoint is on this machine: `unix://` and `npipe://` are local;
@@ -1920,6 +1970,26 @@ fn ready_to_run(
     if inspect.ok() {
         return Ok(());
     }
+    // An ARM Linux machine cannot run the published image: said before the pull. An image already
+    // there (pulled or built by hand) is the user's own choice and is not asked.
+    if image == server_image_for(build_version()) {
+        let info = docker_run(
+            context,
+            &[
+                "info".into(),
+                "--format".into(),
+                "{{.OperatingSystem}}|{{.Architecture}}".into(),
+            ],
+            Duration::from_secs(15),
+        );
+        if let Some(message) = info
+            .ok()
+            .filter(|out| out.ok())
+            .and_then(|out| image_unsupported_on(&out.stdout))
+        {
+            return Err(AppError::Refused(message));
+        }
+    }
     at(StartPhase::Pull);
     let pulled = docker_run(
         context,
@@ -1974,7 +2044,9 @@ fn inspect_state(
 
 /// Wait for the started container and `ask` its server until it answers. The control listener
 /// answers before the vault's first index scan ends, so the wait is not for the scan, only for the
-/// host process (its health record). `restarts` is how often Docker had restarted it before.
+/// host process (its health record). A vault that failed to open is no answer: the reason the
+/// container printed is, after the same few tries (the record can be the one of the run before).
+/// `restarts` is how often Docker had restarted it before.
 fn when_up<R: Runtime, T>(
     app: &tauri::AppHandle<R>,
     context: Option<&str>,
@@ -1991,33 +2063,42 @@ fn when_up<R: Runtime, T>(
         connections_of(app)?;
         // a Docker call that failed or timed out says nothing about the server: ask again
         if inspect_state(context, container).is_ok_and(|out| container_stopped(&out, restarts)) {
-            return Err(AppError::Refused(
-                "the server stopped while starting".into(),
+            return Err(failed_start(
+                context,
+                container,
+                "the server stopped while starting",
             ));
         }
-        let up = docker_run(
+        let health = docker_run(
             context,
             &docker_health_args(container),
             Duration::from_secs(10),
-        )
-        .is_ok_and(|out| out.ok() || out.stderr.contains(crate::serve::health::VAULT_NOT_OPEN));
-        if up {
-            match ask() {
-                Ok(answer) => return Ok(answer),
-                Err(AskFailed::Refused(e)) => return Err(e),
-                Err(AskFailed::Again(why)) => {
-                    tries += 1;
-                    if tries >= REACH_TRIES {
-                        return Err(AppError::Refused(why));
-                    }
-                    last = Some(why);
-                }
+        );
+        let answer = match health {
+            Ok(out) if out.ok() || out.stderr.contains(VAULT_OPENING) => Some(ask()),
+            Ok(out) if out.stderr.contains(VAULT_FAILED) => {
+                let why = failed_start(context, container, "the server did not become healthy");
+                Some(Err(AskFailed::Again(why.to_string())))
             }
+            _ => None,
+        };
+        match answer {
+            Some(Ok(answer)) => return Ok(answer),
+            Some(Err(AskFailed::Refused(e))) => return Err(e),
+            Some(Err(AskFailed::Again(why))) => {
+                tries += 1;
+                if tries >= REACH_TRIES {
+                    return Err(AppError::Refused(why));
+                }
+                last = Some(why);
+            }
+            None => {}
         }
         if Instant::now() >= limit {
-            return Err(AppError::Refused(last.unwrap_or_else(|| {
-                "the server did not answer in time".to_string()
-            })));
+            return Err(match last {
+                Some(why) => AppError::Refused(why),
+                None => failed_start(context, container, "the server did not answer in time"),
+            });
         }
         std::thread::sleep(Duration::from_millis(500));
     }

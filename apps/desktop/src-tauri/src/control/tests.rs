@@ -1089,7 +1089,17 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
             "target": "control",
             "fields": {"message": "hello from the host"}
         });
-        std::fs::write(logs.join("writer.2026-01-01.log"), format!("{line}\n")).unwrap();
+        let untagged = serde_json::json!({
+            "timestamp": "2026-01-01T00:00:01Z",
+            "level": "ERROR",
+            "target": "desktop_lib::workspace",
+            "fields": {"message": "the watcher failed"}
+        });
+        std::fs::write(
+            logs.join("writer.2026-01-01.log"),
+            format!("{line}\n{untagged}\n"),
+        )
+        .unwrap();
         let tailed = to_json(
             client
                 .call(
@@ -1106,6 +1116,10 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["message"], "hello from the host");
         assert_eq!(lines[0]["target"], "control");
+        // without a target: every line of the host's log
+        let all = to_json(client.call_empty("logs.tail").await.unwrap());
+        assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+        assert_eq!(all[1]["message"], "the watcher failed");
         let error = client
             .call(
                 "logs.tail",

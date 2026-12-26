@@ -2,8 +2,8 @@
 //! the descriptor of the one before it with `O_NOFOLLOW`, so a link a script planted anywhere on the
 //! way is refused, never followed, and a folder swapped for a link between two steps is refused
 //! too. A step-by-step walk instead of `openat2` or `O_NOFOLLOW_ANY` because it is the same on macOS
-//! and on every Linux kernel. Its users are the layer's file open (`writeback::open_source`) and the
-//! chat's temp storage tools (`chat_tmp_files`); an errno is returned as is, each caller says it in
+//! and on every Linux kernel. Its users are the layer's file open (`writeback::open_source`), the
+//! chat's temp storage tools (`chat_tmp_files`) and the vault's file operations (`open_folder`); an errno is returned as is, each caller says it in
 //! its own words.
 
 use std::ffi::{CStr, CString};

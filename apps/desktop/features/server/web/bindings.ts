@@ -17,7 +17,8 @@ export const commands = {
 	serverTestConnection: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostCheck>("plugin:server|server_test_connection", { id }, options),
 	serverInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostInfo>("plugin:server|server_info", { id }, options),
 	serverPair: (name: string, address: string, pin: string, hostId: string, code: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_pair", { name, address, pin, hostId, code }, options),
-	serverLogsTail: (id: string, target: string, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<LogLine[]>("plugin:server|server_logs_tail", { id, target, limit }, options),
+	/** The last lines of a paired host's log: of one target, or of all of it without a `target`. */
+	serverLogsTail: (id: string, target: string | null, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<LogLine[]>("plugin:server|server_logs_tail", { id, target, limit }, options),
 	serverContainerLogs: (container: string, context: string | null, lines: number | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:server|server_container_logs", { container, context, lines }, options),
 	serverDevicesList: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<ServerDevice[]>("plugin:server|server_devices_list", { id }, options),
 	serverDevicesRevoke: (id: string, deviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_devices_revoke", { id, deviceId }, options),

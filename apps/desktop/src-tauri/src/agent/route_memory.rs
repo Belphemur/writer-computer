@@ -11,7 +11,9 @@
 //! and is overwritten at the next settle, so a "blocked" learned for a stdio server never renders
 //! an in-process chat for the shell.
 
+use super::program_file::ProgramFile;
 use super::tool_route::{Reason, Route};
+use crate::spawn_identity::SpawnIdentity;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -108,23 +110,9 @@ const CLI: &str = "cli";
 
 /// A program file as the memory knows it: its size, modification time (unix seconds), device and
 /// inode (PR #70: another file of the same size and time is not it), never its path.
-fn file_identity(program: &Path) -> Option<Value> {
-    // the file the path leads to (a link followed), as the filesystem knows it
-    let meta = std::fs::metadata(program).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
-    Some(json!({ "size": meta.len(), "mtime": mtime, "dev": dev, "ino": ino }))
+fn file_identity(identity: Option<&SpawnIdentity>, program: &Path) -> Option<Value> {
+    let f = ProgramFile::of(identity, program)?;
+    Some(json!({ "size": f.size, "mtime": f.mtime.0, "dev": f.dev, "ino": f.ino }))
 }
 
 /// The version of `backend`'s program to launch with (the maintainer's decision of 2026-12-15,
@@ -132,14 +120,16 @@ fn file_identity(program: &Path) -> Option<Value> {
 /// when the probe read none (it timed out, or the answer had none), the last one this same file
 /// (same size, modification time, device and inode; never its path) gave. `None` when neither is known: a new or changed file
 /// with a slow first probe takes the stricter path for this spawn, and `init`'s `cli_version`
-/// corrects the next one. A failed write is logged and changes nothing.
+/// corrects the next one. A failed write is logged and changes nothing. `identity` is the account
+/// the program runs as.
 pub fn known_version(
+    identity: Option<&SpawnIdentity>,
     app_data: &Path,
     backend: &str,
     program: Option<&Path>,
     probed: Option<String>,
 ) -> Option<String> {
-    let Some(identity) = program.and_then(file_identity) else {
+    let Some(identity) = program.and_then(|p| file_identity(identity, p)) else {
         return probed;
     };
     let _one = FILE_LOCK.lock();
@@ -221,21 +211,21 @@ mod tests {
         let program = d.join("claude");
         std::fs::write(&program, "one").unwrap();
         assert_eq!(
-            known_version(d, "claude", Some(&program), None),
+            known_version(None, d, "claude", Some(&program), None),
             None,
             "nothing seen"
         );
         assert_eq!(
-            known_version(d, "claude", Some(&program), Some("2.1.346".into())).as_deref(),
+            known_version(None, d, "claude", Some(&program), Some("2.1.346".into())).as_deref(),
             Some("2.1.346")
         );
         write(d, "claude", T, Route::Mcp, 1).unwrap();
         assert_eq!(
-            known_version(d, "claude", Some(&program), None).as_deref(),
+            known_version(None, d, "claude", Some(&program), None).as_deref(),
             Some("2.1.346"),
             "a slow probe of the same file"
         );
-        assert_eq!(known_version(d, "other", Some(&program), None), None);
+        assert_eq!(known_version(None, d, "other", Some(&program), None), None);
         assert_eq!(
             read(d, "claude", T).unwrap().route,
             Route::Mcp,
@@ -245,7 +235,7 @@ mod tests {
         assert!(!text.contains(&*d.to_string_lossy()), "no path: {text}");
         // another file (an update): its size changed, the old version is not its own
         std::fs::write(&program, "a longer one").unwrap();
-        assert_eq!(known_version(d, "claude", Some(&program), None), None);
+        assert_eq!(known_version(None, d, "claude", Some(&program), None), None);
     }
 
     /// PR #70 (Qodo, thread 2): another program file of the same size and modification time (a
@@ -267,12 +257,12 @@ mod tests {
                 .set_modified(t)
                 .unwrap();
         }
-        known_version(d, "claude", Some(&a), Some("2.1.346".into()));
+        known_version(None, d, "claude", Some(&a), Some("2.1.346".into()));
         assert_eq!(
-            known_version(d, "claude", Some(&a), None).as_deref(),
+            known_version(None, d, "claude", Some(&a), None).as_deref(),
             Some("2.1.346")
         );
-        assert_eq!(known_version(d, "claude", Some(&b), None), None);
+        assert_eq!(known_version(None, d, "claude", Some(&b), None), None);
         let text = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!text.contains("a-claude"), "no path: {text}");
     }
@@ -298,7 +288,7 @@ mod tests {
             });
             s.spawn(|| {
                 for i in 0..200 {
-                    known_version(&d, "claude", Some(&program), Some(format!("2.1.{i}")));
+                    known_version(None, &d, "claude", Some(&program), Some(format!("2.1.{i}")));
                 }
             });
         });

@@ -223,6 +223,26 @@ fn prepare_data_dir_refuses_non_plain_control_and_logs_children() {
     }
 }
 
+/// P12-N11: a data folder that is a link to a bigger disk pairs like it serves.
+#[cfg(unix)]
+#[test]
+fn pair_accepts_a_linked_data_dir() {
+    let _g = crate::device::GlobalsGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    let link = root.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let direct = crate::serve::cli::pair_line(&real).unwrap();
+    let linked = crate::serve::cli::pair_line(&link).unwrap();
+    assert_eq!(direct.split(' ').next(), linked.split(' ').next());
+    // the folders inside stay as strict as before
+    std::fs::rename(real.join("control"), root.path().join("control")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("control"), real.join("control")).unwrap();
+    let err = crate::serve::cli::pair_line(&link).unwrap_err();
+    assert!(err.contains("not a plain directory"), "{err}");
+}
+
 #[test]
 fn prepare_data_dir_refuses_the_vault_and_a_symlink_inside_it_without_creating_or_chmodding() {
     let root = tempfile::tempdir().unwrap();

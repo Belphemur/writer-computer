@@ -629,7 +629,7 @@ fn is_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn read_project_md(abs_folder: &Path) -> Res<Option<String>> {
+fn read_project_md(root: &Path, abs_folder: &Path) -> Res<Option<String>> {
     let file = abs_folder.join(PROJECT_FILE);
     match std::fs::metadata(&file) {
         Ok(m) if m.is_file() => {
@@ -639,7 +639,7 @@ fn read_project_md(abs_folder: &Path) -> Res<Option<String>> {
                     MAX_PROJECT_MD_BYTES / 1024
                 )));
             }
-            Ok(Some(vault_ops::read_text(&file)?))
+            Ok(Some(vault_ops::read_text_in(root, &file)?))
         }
         Ok(_) => Err(ProjectError::Invalid(format!(
             "{PROJECT_FILE} exists but is not a file"
@@ -656,7 +656,7 @@ pub fn read(root: &Path, rel: &str) -> Res<ProjectDetail> {
     if !c.abs.is_dir() {
         return Err(ProjectError::NotFound(format!("{} is not a folder", c.rel)));
     }
-    let text = read_project_md(&c.abs)?
+    let text = read_project_md(&root, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     parse_project_md(&text, &c.rel, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} is not a project (no {KEY_ID})", c.rel)))
@@ -753,7 +753,7 @@ fn list_within(
         if has_project_md && !rel.is_empty() {
             // A broken or foreign project.md is skipped, not fatal: one bad file must not hide
             // every other project.
-            match read_project_md(&dir).and_then(|t| match t {
+            match read_project_md(&root, &dir).and_then(|t| match t {
                 Some(t) => parse_project_md(&t, &rel, &dir),
                 None => Ok(None),
             }) {
@@ -1010,7 +1010,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
     let mut created_project_md = false;
     let mut filled_keys = Vec::new();
     let project_file = c.abs.join(PROJECT_FILE);
-    match read_project_md(&c.abs)? {
+    match read_project_md(&root, &c.abs)? {
         None => {
             let text =
                 render_project_md(&new_id(), &folder_name, &description, &inclusions, now_ms)?;
@@ -1073,7 +1073,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
 pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
     let c = confine_dir(&root, rel)?;
-    let text = read_project_md(&c.abs)?
+    let text = read_project_md(&root, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     if parse_project_md(&text, &c.rel, &c.abs)?.is_none() {
         return Err(ProjectError::NotFound(format!(
@@ -1283,7 +1283,7 @@ pub fn archive(
 ) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
     let c = confine_dir_no_link(&root, rel)?;
-    let text = read_project_md(&c.abs)?
+    let text = read_project_md(&root, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     let detail = parse_project_md(&text, &c.rel, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} is not a project", c.rel)))?;

@@ -175,9 +175,7 @@ pub fn plan(
         };
         // a chat-note referrer is rewritten only when the acting device owns it (or it is
         // legacy/unowned); the target itself was checked above
-        if is_chat && !is_self && !super::chat_note_allows(&before, device) {
-            continue;
-        }
+        let foreign = is_chat && !is_self && !super::chat_note_allows(&before, device);
         let base = if is_self {
             own_after.clone()
         } else {
@@ -190,7 +188,13 @@ pub fn plan(
             }
             _ => (base, 0),
         };
-        if after != before {
+        if after == before {
+            continue;
+        }
+        if foreign {
+            // left as it is and reported, like a move's (`Plan::foreign`)
+            plan.foreign.push(s);
+        } else {
             plan.edits.push(FileEdit {
                 rel: s,
                 before,
