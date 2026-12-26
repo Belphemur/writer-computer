@@ -6,7 +6,9 @@ decision-makers: Writer maintainers
 
 # Let a project name its default agent in `project.md`, model config staying in settings
 
-Specs: [`SPECs/native-agent-spec.md`](../../SPECs/native-agent-spec.md) ("Projects"), [`SPECs/server-mode-spec.md`](../../SPECs/server-mode-spec.md) §6.5, §9.2 (phase 4). Related ADRs: [projects are vault folders with project.md and AGENTS.md](2026-11-17-projects-are-vault-folders-with-project-md-and-agents-md-compatible-with-copilots-format.md), [run Writer headless as a self-hosted server with a Matrix gateway and a desktop control channel](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md).
+> **Status: planned (phase 9) — not built.** No code parses `writer-project-agent` or resolves a project default agent yet; the Implementation Plan and unchecked Verification checklist below are the future work, not an as-built record. Earlier notes called this phase 4; the spec and campaign now number it phase 9.
+
+Specs: [`SPECs/native-agent-spec.md`](../../SPECs/native-agent-spec.md) ("Projects"), [`SPECs/server-mode-spec.md`](../../SPECs/server-mode-spec.md) §6.5, §9.2 (phase 9). Related ADRs: [projects are vault folders with project.md and AGENTS.md](2026-11-17-projects-are-vault-folders-with-project-md-and-agents-md-compatible-with-copilots-format.md), [run Writer headless as a self-hosted server with a Matrix gateway and a desktop control channel](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md).
 
 ## Context and Problem Statement
 
@@ -64,7 +66,7 @@ Chosen option 1: the project note names its default agent; everything about the 
   - `apps/desktop/src-tauri/src/commands/agent.rs` (or the project command module) + `src/lib/agent/project-*.ts` bindings — pass the field through the existing update/read commands.
   - `apps/desktop/features/agent/web/` — the project settings select (usable backends, "Default" blank) and the new-chat-from-project pre-fill using `resolveDefaultBackend`-style resolution.
   - `apps/desktop/features/gateway/rust/core/engine.rs` — `/new` and the room-binding project lookup resolve project → `gateway.default-agent` → core default; reuse `default_backend()`; tests for each precedence step and for an unknown backend.
-  - `SPECs/native-agent-spec.md` (§4 project.md key table + project settings), `SPECs/server-mode-spec.md` §6.5 `/new` wording and §9.2 phase 4 bullet, `CHANGELOG.md` one line.
+  - `SPECs/native-agent-spec.md` (§4 project.md key table + project settings), `SPECs/server-mode-spec.md` §6.5 `/new` wording and §9.2 phase 9 bullet, `CHANGELOG.md` one line.
 - **Patterns to follow**: `writer-agent-mode`'s key handling and `ProjectUpdate` patcher; the gateway's `default_backend()` match-and-fallback; `resolveDefaultBackend` on the web side.
 - **Patterns to avoid**: a project model key; a second settings store for projects; a gateway-only per-project config; writing project keys from the gateway.
 
