@@ -12,10 +12,11 @@ pub(crate) mod connections;
 pub(crate) mod control;
 mod login;
 pub(crate) mod store;
+mod terminal;
 
 use crate::features::scope::FeatureScope;
 use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
-use tauri::Runtime;
+use tauri::{AppHandle, Runtime};
 
 pub struct Server;
 
@@ -24,23 +25,35 @@ impl Feature for Server {
         include_str!("../feature.json")
     }
 
-    fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        let logins = scope.manage(login::LoginRegistry::new(scope.spawner()));
-        let weak = std::sync::Arc::downgrade(&logins);
-        scope.on_stop(move || {
-            if let Some(logins) = weak.upgrade() {
-                logins.kill_all();
-            }
-        });
-        let connections = scope.manage(connections::ConnectionRegistry::new(scope.spawner()));
-        let weak_connections = std::sync::Arc::downgrade(&connections);
-        scope.on_stop(move || {
-            if let Some(registry) = weak_connections.upgrade() {
-                registry.stop_all();
-            }
-        });
-        Ok(())
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        crate::features::with_tauri_app!(start, host, "server", app => start_in(app, scope))
     }
+}
+
+fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+    let logins = scope.manage(login::LoginRegistry::new(scope.spawner()));
+    let weak = std::sync::Arc::downgrade(&logins);
+    scope.on_stop(move || {
+        if let Some(logins) = weak.upgrade() {
+            logins.kill_all();
+        }
+    });
+    let connections = scope.manage(connections::ConnectionRegistry::new(scope.spawner()));
+    let weak_connections = std::sync::Arc::downgrade(&connections);
+    scope.on_stop(move || {
+        if let Some(registry) = weak_connections.upgrade() {
+            registry.stop_all();
+        }
+    });
+    // off the main thread: the host list and the keychain are read there
+    let app = app.clone();
+    let spawned = scope.spawn("server-connect", move |token| {
+        commands::connect_configured_hosts(&app, &connections, &token);
+    });
+    if let Err(e) = spawned {
+        log::warn!(target: "server", "the configured servers were not connected: {e}");
+    }
+    Ok(())
 }
 
 impl<R: Runtime> TauriFeature<R> for Server {

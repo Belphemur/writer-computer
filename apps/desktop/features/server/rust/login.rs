@@ -1,18 +1,20 @@
 //! The desktop's interactive login runner (`SPECs/server-mode-spec.md` §5.2 step 4): runs a local
-//! CLI login (`claude setup-token`) with piped stdio, streams its output to the dialog as
-//! `server:login-output` events (redacted and bounded), scans the same stdout for the `sk-ant-…`
-//! token, accepts lines on stdin (`server_login_input`) and can be killed at once
+//! CLI login (`claude setup-token`) in a terminal of its own (`terminal.rs`), streams its output
+//! to the dialog as `server:login-output` events (plain text, redacted and bounded), scans the same
+//! text for the `sk-ant-…` token, accepts typed lines (`server_login_input`) and can be killed at once
 //! (`server_login_stop`, dialog close, feature stop). On a clean exit with a token it hands the
 //! token to the caller's callback (the host `credentials.put` + keychain path) and emits
 //! `server:login-finished`. No token ever reaches an event, a log or the error text.
 
+use super::terminal::{self, PlainText};
 use crate::features::scope::{CancelToken, ScopedChild, Spawner};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
@@ -22,7 +24,10 @@ use tauri::{AppHandle, Emitter, Runtime};
 pub(crate) const LOGIN_OUTPUT_EVENT: &str = "server:login-output";
 pub(crate) const LOGIN_FINISHED_EVENT: &str = "server:login-finished";
 
-/// Most output sent to the dialog for one login, across stdout and stderr.
+/// How long after a typed line its Enter follows: a program that takes a burst of characters as a
+/// paste would take an Enter in it as text.
+const ENTER_AFTER: Duration = Duration::from_millis(50);
+/// Most output sent to the dialog for one login.
 const MAX_LOGIN_OUTPUT: usize = 64 * 1024;
 /// Most text in one output event chunk.
 const MAX_CHUNK_BYTES: usize = 2048;
@@ -64,21 +69,23 @@ pub(crate) struct LoginLaunch {
 
 struct LoginSession {
     stop: CancelToken,
-    stdin: Mutex<Option<ChildStdin>>,
+    /// Our end of the login's terminal, to type into.
+    keys: Mutex<Option<File>>,
     /// The window that started the login: events go to it alone.
     window: String,
 }
 
 impl LoginSession {
     fn send_input(&self, line: &str) -> Result<(), String> {
-        let mut guard = self.stdin.lock();
-        let stdin = guard
+        let mut guard = self.keys.lock();
+        let keys = guard
             .as_mut()
             .ok_or_else(|| "the login is not accepting input".to_string())?;
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
+        keys.write_all(line.as_bytes())
+            .and_then(|_| {
+                std::thread::sleep(ENTER_AFTER);
+                keys.write_all(b"\r")
+            })
             .map_err(|_| "the login input could not be sent".to_string())
     }
 }
@@ -101,7 +108,7 @@ impl LoginRegistry {
     }
 
     /// Spawn the login process and its coordinator, returning the login id at once. The child is
-    /// spawned before returning so its stdin is ready for the first `input` call.
+    /// spawned before returning so its terminal is ready for the first `input` call.
     pub fn start<R: Runtime>(
         self: &Arc<Self>,
         app: AppHandle<R>,
@@ -114,22 +121,25 @@ impl LoginRegistry {
         crate::host_env::apply(&mut cmd);
         cmd.args(&launch.args)
             .env_clear()
-            .envs(crate::agent::env::current_with(None, &[], None))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = self.spawner.process(&mut cmd).map_err(|e| {
+            .envs(crate::agent::env::current_with(None, &[], None));
+        let screen = terminal::attach(&mut cmd)
+            .map_err(|_| "a terminal for the login could not be opened".to_string())?;
+        let keys = screen
+            .try_clone()
+            .map_err(|_| "a terminal for the login could not be opened".to_string())?;
+        let child = self.spawner.process(&mut cmd).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 "the program was not found".to_string()
             } else {
                 "the login command could not start".to_string()
             }
         })?;
-        let stdin = child.take_stdin();
+        // it holds the child's end of the terminal: the screen would never end
+        drop(cmd);
         let stop = self.spawner.token().child();
         let session = Arc::new(LoginSession {
             stop: stop.clone(),
-            stdin: Mutex::new(stdin),
+            keys: Mutex::new(Some(keys)),
             window,
         });
         self.active.lock().insert(id.clone(), session.clone());
@@ -145,6 +155,7 @@ impl LoginRegistry {
                 launch,
                 session,
                 child,
+                screen,
                 stop,
             );
         });
@@ -179,31 +190,9 @@ impl LoginRegistry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stream {
-    Stdout,
-    Stderr,
-}
-
-impl Stream {
-    fn name(self) -> &'static str {
-        match self {
-            Stream::Stdout => "stdout",
-            Stream::Stderr => "stderr",
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Stream::Stdout => 0,
-            Stream::Stderr => 1,
-        }
-    }
-}
-
-enum StreamMsg {
-    Chunk { stream: Stream, bytes: Vec<u8> },
-    Closed(Stream),
+enum ScreenMsg {
+    Shown(Vec<u8>),
+    Closed,
 }
 
 /// Decodes one stream's bytes in read chunks without corrupting a multibyte UTF-8 character split
@@ -253,53 +242,15 @@ impl Utf8Carry {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn feed_bytes<R: Runtime>(
-    carry: &mut Utf8Carry,
-    scanner: &mut LoginStreamScanner,
-    app: &AppHandle<R>,
-    window: &str,
-    id: &str,
-    stream: Stream,
-    bytes: &[u8],
-    budget: &mut OutputBudget,
-) {
-    let text = carry.push(bytes);
-    let safe = scanner.feed(&text);
-    emit_text(app, window, id, stream, safe, budget);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn flush_carry<R: Runtime>(
-    carry: &mut Utf8Carry,
-    scanner: &mut LoginStreamScanner,
-    app: &AppHandle<R>,
-    window: &str,
-    id: &str,
-    stream: Stream,
-    budget: &mut OutputBudget,
-) {
-    let tail = carry.finish();
-    if tail.is_empty() {
-        return;
-    }
-    let safe = scanner.feed(&tail);
-    emit_text(app, window, id, stream, safe, budget);
-}
-
-fn stream_reader(mut pipe: impl Read, stream: Stream, tx: mpsc::Sender<StreamMsg>) {
+/// Sends what the terminal shows until no program holds it any more (an error on Linux, an end of
+/// file on macOS).
+fn read_screen(mut screen: File, tx: mpsc::Sender<ScreenMsg>) {
     let mut buf = [0u8; 4096];
     loop {
-        match pipe.read(&mut buf) {
+        match screen.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if tx
-                    .send(StreamMsg::Chunk {
-                        stream,
-                        bytes: buf[..n].to_vec(),
-                    })
-                    .is_err()
-                {
+                if tx.send(ScreenMsg::Shown(buf[..n].to_vec())).is_err() {
                     break;
                 }
             }
@@ -307,72 +258,71 @@ fn stream_reader(mut pipe: impl Read, stream: Stream, tx: mpsc::Sender<StreamMsg
             Err(_) => break,
         }
     }
-    let _ = tx.send(StreamMsg::Closed(stream));
+    let _ = tx.send(ScreenMsg::Closed);
 }
 
-#[derive(Default)]
-struct OutputBudget {
+/// One login's output on its way to the dialog: characters, plain text, no token, bounded.
+struct Output<'a, R: Runtime> {
+    app: &'a AppHandle<R>,
+    window: &'a str,
+    id: &'a str,
+    carry: Utf8Carry,
+    plain: PlainText,
+    scanner: LoginStreamScanner,
     used: usize,
     truncated: bool,
 }
 
-fn emit_text<R: Runtime>(
-    app: &AppHandle<R>,
-    window: &str,
-    id: &str,
-    stream: Stream,
-    text: String,
-    budget: &mut OutputBudget,
-) {
-    let mut rest = text.as_str();
-    while !rest.is_empty() {
-        let left = MAX_LOGIN_OUTPUT.saturating_sub(budget.used);
-        if left == 0 {
-            if !budget.truncated {
-                budget.truncated = true;
-                let _ = app.emit_to(
-                    window,
-                    LOGIN_OUTPUT_EVENT,
-                    LoginOutput {
-                        login_id: id.to_string(),
-                        stream: stream.name().to_string(),
-                        text: "\n[output truncated]".to_string(),
-                    },
-                );
+impl<R: Runtime> Output<'_, R> {
+    fn feed(&mut self, bytes: &[u8]) {
+        let text = self.carry.push(bytes);
+        self.show(text);
+    }
+
+    fn finish(&mut self) {
+        let rest = self.carry.finish();
+        self.show(rest);
+        let rest = self.scanner.finish();
+        self.emit(&rest);
+    }
+
+    fn show(&mut self, text: String) {
+        let plain = self.plain.push(&text);
+        let safe = self.scanner.feed(&plain);
+        self.emit(&safe);
+    }
+
+    fn emit(&mut self, text: &str) {
+        let mut rest = text;
+        while !rest.is_empty() && !self.truncated {
+            let left = MAX_LOGIN_OUTPUT.saturating_sub(self.used);
+            let mut take = rest.len().min(left).min(MAX_CHUNK_BYTES);
+            while !rest.is_char_boundary(take) {
+                take -= 1;
             }
-            return;
-        }
-        let mut take = rest.len().min(left).min(MAX_CHUNK_BYTES);
-        while take > 0 && !rest.is_char_boundary(take) {
-            take -= 1;
-        }
-        if take == 0 {
-            if !budget.truncated {
-                budget.truncated = true;
-                let _ = app.emit_to(
-                    window,
-                    LOGIN_OUTPUT_EVENT,
-                    LoginOutput {
-                        login_id: id.to_string(),
-                        stream: stream.name().to_string(),
-                        text: "\n[output truncated]".to_string(),
-                    },
-                );
+            if take == 0 {
+                self.truncated = true;
+                self.send("\n[output truncated]");
+                return;
             }
-            return;
+            let (piece, tail) = rest.split_at(take);
+            self.used += take;
+            self.send(piece);
+            rest = tail;
         }
-        let (piece, tail) = rest.split_at(take);
-        budget.used += piece.len();
-        let _ = app.emit_to(
-            window,
+    }
+
+    fn send(&self, text: &str) {
+        let _ = self.app.emit_to(
+            self.window,
             LOGIN_OUTPUT_EVENT,
             LoginOutput {
-                login_id: id.to_string(),
-                stream: stream.name().to_string(),
-                text: piece.to_string(),
+                login_id: self.id.to_string(),
+                // a terminal has one stream
+                stream: "stdout".to_string(),
+                text: text.to_string(),
             },
         );
-        rest = tail;
     }
 }
 
@@ -492,7 +442,7 @@ fn scan_redact(text: &str) -> (String, Option<String>) {
 /// Extract the first `sk-ant-…` token from captured output (tests and the parser path).
 #[cfg(test)]
 pub(crate) fn claude_token_from_stdout(stdout: &str) -> Option<String> {
-    scan_redact(stdout).1
+    scan_redact(&PlainText::default().push(stdout)).1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,59 +454,40 @@ fn run_login<R: Runtime>(
     launch: LoginLaunch,
     session: Arc<LoginSession>,
     mut child: ScopedChild,
+    screen: File,
     stop: CancelToken,
 ) {
     let window = session.window.clone();
-    let (tx, rx) = mpsc::channel::<StreamMsg>();
-    let mut open_readers = 0usize;
-    if let Some(pipe) = child.take_stdout() {
-        let tx = tx.clone();
-        if spawner
-            .spawn("server-login-stdout", move |_| {
-                stream_reader(pipe, Stream::Stdout, tx)
-            })
-            .is_err()
-        {
-            finish_login(
-                registry,
-                app,
-                &window,
-                id,
-                &launch.backend,
-                Err("the login command could not start".to_string()),
-            );
-            return;
-        }
-        open_readers += 1;
+    let (tx, rx) = mpsc::channel::<ScreenMsg>();
+    if spawner
+        .spawn("server-login-screen", move |_| read_screen(screen, tx))
+        .is_err()
+    {
+        child.kill();
+        finish_login(
+            registry,
+            app,
+            &window,
+            id,
+            &launch.backend,
+            Err("the login command could not start".to_string()),
+        );
+        return;
     }
-    if let Some(pipe) = child.take_stderr() {
-        let tx = tx.clone();
-        if spawner
-            .spawn("server-login-stderr", move |_| {
-                stream_reader(pipe, Stream::Stderr, tx)
-            })
-            .is_err()
-        {
-            child.kill();
-            finish_login(
-                registry,
-                app,
-                &window,
-                id,
-                &launch.backend,
-                Err("the login command could not start".to_string()),
-            );
-            return;
-        }
-        open_readers += 1;
-    }
-    drop(tx);
 
-    let mut scanners = [LoginStreamScanner::default(), LoginStreamScanner::default()];
-    let mut carries = [Utf8Carry::default(), Utf8Carry::default()];
-    let mut budget = OutputBudget::default();
+    let mut output = Output {
+        app,
+        window: &window,
+        id,
+        carry: Utf8Carry::default(),
+        plain: PlainText::default(),
+        scanner: LoginStreamScanner::default(),
+        used: 0,
+        truncated: false,
+    };
     let deadline = Instant::now() + launch.timeout;
     let mut exit_code: Option<Option<i32>> = None;
+    let mut open = true;
     let mut stopped = false;
     let mut timed_out = false;
 
@@ -572,34 +503,11 @@ fn run_login<R: Runtime>(
             break;
         }
         match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(StreamMsg::Chunk { stream, bytes }) => {
-                let i = stream.index();
-                feed_bytes(
-                    &mut carries[i],
-                    &mut scanners[i],
-                    app,
-                    &window,
-                    id,
-                    stream,
-                    &bytes,
-                    &mut budget,
-                );
-            }
-            Ok(StreamMsg::Closed(stream)) => {
-                open_readers = open_readers.saturating_sub(1);
-                let i = stream.index();
-                flush_carry(
-                    &mut carries[i],
-                    &mut scanners[i],
-                    app,
-                    &window,
-                    id,
-                    stream,
-                    &mut budget,
-                );
-            }
+            Ok(ScreenMsg::Shown(bytes)) => output.feed(&bytes),
+            Ok(ScreenMsg::Closed) => open = false,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {}
+            // the reader is gone and the program still runs: wait for its exit
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(10)),
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -614,56 +522,18 @@ fn run_login<R: Runtime>(
         }
     }
 
-    // Drain readers after exit (bounded); after a kill they close almost at once.
+    // Drain what is left on the screen after the exit (bounded); after a kill it ends almost at once.
     let drain_deadline =
         Instant::now() + Duration::from_millis(if stopped || timed_out { 500 } else { 2000 });
-    while open_readers > 0 && Instant::now() < drain_deadline {
+    while open && Instant::now() < drain_deadline {
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(StreamMsg::Chunk { stream, bytes }) => {
-                let i = stream.index();
-                feed_bytes(
-                    &mut carries[i],
-                    &mut scanners[i],
-                    app,
-                    &window,
-                    id,
-                    stream,
-                    &bytes,
-                    &mut budget,
-                );
-            }
-            Ok(StreamMsg::Closed(stream)) => {
-                open_readers = open_readers.saturating_sub(1);
-                let i = stream.index();
-                flush_carry(
-                    &mut carries[i],
-                    &mut scanners[i],
-                    app,
-                    &window,
-                    id,
-                    stream,
-                    &mut budget,
-                );
-            }
+            Ok(ScreenMsg::Shown(bytes)) => output.feed(&bytes),
+            Ok(ScreenMsg::Closed) | Err(RecvTimeoutError::Disconnected) => open = false,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    *session.stdin.lock() = None;
-    for stream in [Stream::Stdout, Stream::Stderr] {
-        let i = stream.index();
-        flush_carry(
-            &mut carries[i],
-            &mut scanners[i],
-            app,
-            &window,
-            id,
-            stream,
-            &mut budget,
-        );
-        let rest = scanners[i].finish();
-        emit_text(app, &window, id, stream, rest, &mut budget);
-    }
+    *session.keys.lock() = None;
+    output.finish();
 
     let result = if stopped {
         Err("the login was stopped".to_string())
@@ -672,7 +542,7 @@ fn run_login<R: Runtime>(
     } else if !matches!(exit_code, Some(Some(0))) {
         Err("the login command did not finish".to_string())
     } else {
-        match scanners[0].token() {
+        match output.scanner.token() {
             Some(token) => (launch.on_token)(token),
             None => Err("no sk-ant- login token was produced".to_string()),
         }

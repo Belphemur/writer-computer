@@ -293,6 +293,7 @@ start_container() {
   docker run -d \
     --name "$container" \
     --hostname writer-server \
+    -e TZ=America/Montreal \
     -p 127.0.0.1::8443 \
     -v "$tmp/vault:/data/vault" \
     -v "$tmp/data:/data/writer" \
@@ -332,6 +333,10 @@ host_id_line=$(host_exec id)
 printf '%s\n' "$host_id_line" | grep -q 'uid=1001(writer-host) gid=1000(writer-agent)' ||
   fail "host process id is '$host_id_line'"
 ok "host process: uid 1001, gid 1000, exact CAP_SETUID+CAP_SETGID sets"
+
+# The zone the desktop passes is known to the image (an unknown name silently means UTC).
+[ "$(host_exec date +%z)" != "+0000" ] || fail "TZ=America/Montreal reads as UTC (tzdata?)"
+ok "the container runs in the zone it was given"
 
 # 2. No file capabilities anywhere in the shipped binaries or agent directory.
 if ! caps=$(host_exec getcap -r /usr/local/bin /data/agents); then

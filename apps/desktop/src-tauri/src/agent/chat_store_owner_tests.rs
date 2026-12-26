@@ -241,6 +241,41 @@ fn two_concurrent_handoffs_bump_the_epoch_once() {
     assert_eq!(owner_of(&after).1, Some(2));
 }
 
+/// The note comes back byte for byte, session id included; one that changed after the handoff is
+/// left as it is.
+#[test]
+fn undo_handoff_restores_the_note_and_spares_a_changed_one() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let before = load(&root, ID).unwrap().1;
+    let expected = ExpectedWriter::from_meta(&meta_from_text(&before).unwrap().unwrap());
+    let give = || {
+        handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "summary"),
+            5000,
+            &Quiet,
+        )
+        .unwrap()
+        .0
+    };
+    let given = give();
+    undo_handoff(&root, ID, &given, &before, &Quiet).unwrap();
+    assert_eq!(load(&root, ID).unwrap().1, before);
+
+    let given = give();
+    let path = find(&root, ID).unwrap().unwrap();
+    let edited = format!("{given}\nadded by hand\n");
+    std::fs::write(&path, &edited).unwrap();
+    let err = undo_handoff(&root, ID, &given, &before, &Quiet).unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
 #[test]
 fn a_failing_handoff_write_leaves_the_note_intact() {
     let (_d, root) = vault();

@@ -727,8 +727,8 @@ export type McpState = "connected" | "pending" | "failed" | "needs-auth" | "disc
 export type Mode = "read" | "readWrite";
 
 /**
- *  The `server_move_chat_to_host` reply: the final handoff note and its epoch (the local note is
- *  already host-owned even if the host adopts it later through Git sync).
+ *  The `server_move_chat_to_host` reply: the final handoff note and its epoch, once the host has
+ *  them.
  */
 export type MoveToServerReply = {
 	markdown: string,

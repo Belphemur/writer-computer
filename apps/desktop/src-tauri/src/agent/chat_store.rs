@@ -2083,20 +2083,50 @@ pub fn adopt_owned_handoff(
         }
     };
     let abs = confine_chat_abs(root, &abs)?;
-    // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
+    write_exact(root, &abs, markdown, on_write)?;
+    remember(root, chat_id, &abs);
+    finish(root, &abs)
+}
+
+/// Take back a handoff its target declined: write `before`, the note as it was, over `given`, the
+/// exact text [`handoff`] wrote. The target never held the new epoch, so nobody else wrote under
+/// it, and the writer here goes on with the owner, epoch and session it knows. A note that
+/// changed since is left alone and refused.
+pub fn undo_handoff(
+    root: &Path,
+    chat_id: &str,
+    given: &str,
+    before: &str,
+    on_write: OnWrite,
+) -> Result<()> {
+    check_id(chat_id)?;
+    let _guard = write_lock().lock();
+    let abs = require(root, chat_id)?;
+    let disk = read_whole(&abs)?;
+    if disk != given {
+        let meta = meta_from_text(&disk)?
+            .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+        return Err(ownership_changed(&meta));
+    }
+    write_exact(root, &abs, before, on_write)?;
+    remember(root, chat_id, &abs);
+    Ok(())
+}
+
+/// The one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite).
+fn write_exact(root: &Path, abs: &Path, markdown: &str, on_write: OnWrite) -> Result<()> {
     let mut exact = |t: String| {
-        on_write.wrote(&abs);
+        on_write.wrote(abs);
         Ok::<_, VaultOpError>(t)
     };
     vault_ops::write_note_at_shaped(
         root,
-        &abs,
+        abs,
         markdown,
         vault_ops::Origin::Mechanical,
         &mut exact,
     )?;
-    remember(root, chat_id, &abs);
-    finish(root, &abs)
+    Ok(())
 }
 
 fn section_starts(text: &str, from: usize) -> Vec<usize> {
