@@ -2373,20 +2373,20 @@ pub async fn server_move_chat_to_host<R: Runtime>(
             .ok_or_else(|| AppError::NotFound("host".into()))?;
         let outcome = super::connections::desktop_handoff_to_host(&app, &chat_id, &host.device_id)
             .map_err(AppError::Refused)?;
-        // deliver the exact bytes over control when the host is reachable; a failed delivery is
-        // tolerated because the note is already host-owned and Git sync brings it (spec §4.5)
+        // deliver the exact bytes over control when the host is reachable; a call queued while
+        // the persistent client is still connecting is sent as soon as it connects, and a short
+        // timeout keeps an unreachable host best-effort (the note is already host-owned and Git
+        // sync brings it; spec §4.5)
         if let Ok(client) = ensure_connection(&app, &host_id) {
-            if client.is_connected() {
-                let _ = client.call_typed::<OwnershipGiveReply, _>(
-                    "ownership.give",
-                    Some(&OwnershipGiveArgs {
-                        chat_id,
-                        markdown: outcome.markdown.clone(),
-                        epoch: outcome.epoch,
-                    }),
-                    None,
-                );
-            }
+            let _ = client.call_typed::<OwnershipGiveReply, _>(
+                "ownership.give",
+                Some(&OwnershipGiveArgs {
+                    chat_id,
+                    markdown: outcome.markdown.clone(),
+                    epoch: outcome.epoch,
+                }),
+                Some(std::time::Duration::from_secs(2)),
+            );
         }
         Ok(MoveToServerReply {
             markdown: outcome.markdown,

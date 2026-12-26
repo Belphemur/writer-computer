@@ -4165,6 +4165,7 @@ struct ControlStub {
     addr: std::net::SocketAddr,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -4183,9 +4184,11 @@ impl ControlStub {
         let host_id = identity.host_id.clone();
         let subscribes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call_args = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
+        let call_args_thread = std::sync::Arc::clone(&call_args);
         let stop_thread = std::sync::Arc::clone(&stop);
         let join = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -4287,9 +4290,14 @@ impl ControlStub {
                                 .await;
                             }
                             crate::control::protocol::ControlFrame::Call(
-                                crate::control::protocol::Call { id, cmd, .. },
+                                crate::control::protocol::Call { id, cmd, args },
                             ) => {
                                 calls_thread.lock().unwrap().push(cmd.clone());
+                                call_args_thread.lock().unwrap().push((
+                                    cmd.clone(),
+                                    crate::ipc::protocol::value_to_json(&args)
+                                        .unwrap_or(serde_json::Value::Null),
+                                ));
                                 let outcome = if cmd == "ownership.take" {
                                     match &take_reply {
                                         Some(reply) => crate::ipc::protocol::to_wire(reply)
@@ -4336,6 +4344,7 @@ impl ControlStub {
             addr,
             subscribes,
             calls,
+            call_args,
             stop,
             join: Some(join),
         }
@@ -4460,6 +4469,84 @@ fn updating_a_host_address_restarts_the_persistent_connection() {
             .any(|chat| chat == chat_id),
         "the next subscribe connected to the updated address"
     );
+    registry.stop_all();
+}
+
+#[test]
+fn move_chat_to_host_delivers_ownership_give_on_a_fresh_connection() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let root = vault_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(root.clone());
+    }
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "66666666-6666-4666-8666-666666666666";
+    let fixed = note.replace(
+        &crate::agent::chat_store::meta_from_text(&note)
+            .unwrap()
+            .unwrap()
+            .chat_id,
+        chat_id,
+    );
+    crate::agent::chat_store::save(&root, chat_id, &fixed, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &root,
+        chat_id,
+        &device,
+        1000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let stub = ControlStub::start(&identity, None);
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "host-1",
+                "name": "Studio",
+                "address": stub.addr.to_string(),
+                "hostId": identity.host_id,
+                "deviceId": "host-device"
+            },
+            "token": "tok",
+            "pin": identity.pin
+        }),
+    )
+    .unwrap();
+    let registry = server_registry(&app).expect("server registry");
+    assert!(registry.get("host-1").is_none(), "no client exists yet");
+    let reply = call(
+        &app,
+        "server_move_chat_to_host",
+        json!({ "hostId": "host-1", "chatId": chat_id }),
+    )
+    .unwrap();
+    let markdown = reply["markdown"].as_str().unwrap().to_string();
+    let epoch = reply["epoch"].as_u64().unwrap();
+    let call_args = stub.call_args.lock().unwrap();
+    let give = call_args
+        .iter()
+        .find(|(cmd, _)| cmd == "ownership.give")
+        .map(|(_, args)| args)
+        .expect("the host received ownership.give on the fresh connection");
+    assert_eq!(give["chatId"], chat_id);
+    assert_eq!(give["markdown"], markdown);
+    assert_eq!(give["epoch"], epoch);
     registry.stop_all();
 }
 
