@@ -333,7 +333,7 @@ describe("server feature", () => {
     );
     expect(container.textContent).toContain("Vault vault · Writer 0.16.0");
     expect(container.textContent).toContain("Claude Code not installed");
-    expect(container.textContent).toContain("Gateway: not configured");
+    expect(container.textContent).toContain("Gateway: off");
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-done]")!.click());
     expect(done).toBe(1);
   });
@@ -919,7 +919,7 @@ describe("server feature", () => {
     expect(container.textContent).toContain("Vault vault");
     expect(container.textContent).toContain("Claude Code 2.1.325");
     expect(container.textContent).toContain("OpenCode not installed");
-    expect(container.textContent).toContain("Gateway: not configured");
+    expect(container.textContent).toContain("Gateway: off");
   });
 
   it("a pending Install shows Installing… and a repeated click does nothing", async () => {
