@@ -20,6 +20,8 @@ import {
 import {
   adoptOwnedNote,
   flushAgentChat,
+  isOwnershipRefusal,
+  makeReadOnly,
   readOnlyChat,
   refreshOwnership,
   useAgentStore,
@@ -103,6 +105,22 @@ export async function resolveRemoteTarget(
   if (!ownerDeviceId) return null;
   const target = await firstFrom((c) => c.remoteChat({ chatId, ownerDeviceId }));
   return target && adapt(target);
+}
+
+type ResolveOwner = typeof resolveRemoteTarget;
+
+/** `resolveRemoteTarget` for one pass over many chats: each owner is asked for once, however many of
+ *  the chats it has (an unreachable host takes up to 25 seconds to say so). A target serves every
+ *  chat of its owner. Made anew for each pass, so no answer outlives it. */
+export function oncePerOwner(): ResolveOwner {
+  const asked = new Map<string | null, Promise<EventTarget | null>>();
+  return (chatId, ownerDeviceId) => {
+    const known = asked.get(ownerDeviceId);
+    if (known) return known;
+    const answer = resolveRemoteTarget(chatId, ownerDeviceId);
+    asked.set(ownerDeviceId, answer);
+    return answer;
+  };
 }
 
 /** The configured target that can take a local chat (Move to server), or why there is none. */
@@ -209,8 +227,9 @@ function folded(chat: Chat, events: readonly AgentEvent[]): Chat {
   });
 }
 
-/** The host's note as this pane's transcript. `running`: the host is in a turn, so the last message
- *  of the note with no answer is the one being answered (a note reads it as finished). */
+/** The host's note as this pane's transcript, not live by itself: the follow says when it is.
+ *  `running`: the host is in a turn, so the last message of the note with no answer is the one being
+ *  answered (a note reads it as finished). */
 function followedChat(
   existing: Chat,
   markdown: string,
@@ -237,8 +256,8 @@ function followedChat(
       localNotice: existing.localNotice,
     }),
     ...(existing.remotePending ? { remotePending: existing.remotePending } : {}),
-    remoteInfo: { ...infoOf(target), state: "remote-online" },
-    remoteFollowing: true,
+    remoteInfo: infoOf(target),
+    remoteFollowing: false,
     remoteError: null,
   };
 }
@@ -290,9 +309,12 @@ async function readNote(session: Session, held: Envelope[] = []): Promise<void> 
       const events = session.held.map((e) => e.event);
       session.held = null;
       session.failed = false;
-      setChat(chatId, (chat) =>
-        folded(followedChat(chat, markdown, target, running || events.length > 0), events),
-      );
+      setChat(chatId, (chat) => ({
+        ...folded(followedChat(chat, markdown, target, running || events.length > 0), events),
+        // the host has just answered over a live subscription
+        remoteInfo: { ...infoOf(target), state: "remote-online" },
+        remoteFollowing: true,
+      }));
       return;
     }
   } catch (e) {
@@ -446,7 +468,7 @@ export function stopFollow(chatId: string, keepPending = false): void {
 function watchRemoteAvailability() {
   if (availabilityWatch) return;
   const offChanged = onRemoteHostsChanged(() => {
-    void reattachOfflineChats();
+    void reattachRemoteChats();
   });
   const offLost = onRemoteHostDisconnected(markHostOffline);
   availabilityWatch = () => {
@@ -459,34 +481,50 @@ function watchRemoteAvailability() {
  *  it again when the host is back, from the last event. */
 function markHostOffline(ownerDeviceId: string) {
   for (const { chatId, remoteInfo } of Object.values(useAgentStore.getState().chats)) {
-    if (remoteInfo?.ownerDeviceId !== ownerDeviceId) continue;
-    setChat(chatId, (chat) => ({
-      ...chat,
-      remoteInfo: { ...remoteInfo, state: "remote-offline" },
-      remoteFollowing: false,
-    }));
+    if (remoteInfo?.ownerDeviceId === ownerDeviceId) markOffline(chatId);
   }
 }
 
-/** Probe the hosts of the chats that are not live again, when the host list or a connection
- *  changes. */
-async function reattachOfflineChats() {
-  for (const { chatId, remoteInfo } of Object.values(useAgentStore.getState().chats)) {
-    const session = sessions.get(chatId);
-    if (!remoteInfo || (remoteInfo.state === "remote-online" && session && !session.failed))
-      continue;
-    if (!session || session.failed) {
-      await attachRemoteChat(chatId, remoteInfo.ownerDeviceId);
-      continue;
-    }
-    const target = await resolveRemoteTarget(chatId, remoteInfo.ownerDeviceId);
-    if (target?.state !== "remote-online" || !isCurrent(session)) continue;
-    setChat(chatId, (chat) => ({
-      ...chat,
-      remoteInfo: infoOf(target),
-      remoteFollowing: !session.failed,
-    }));
-  }
+/** The owner's name stays, so the chat is followed again when its host is back. */
+function markOffline(chatId: string) {
+  setChat(chatId, (chat) =>
+    chat.remoteInfo
+      ? {
+          ...chat,
+          remoteInfo: { ...chat.remoteInfo, state: "remote-offline" },
+          remoteFollowing: false,
+        }
+      : chat,
+  );
+}
+
+/** The host list or a connection changed: the hosts of the open chats are asked for again. A chat
+ *  that is not live is followed when its host answers, and one whose host nobody serves any more
+ *  (the server was forgotten) stops being live. */
+async function reattachRemoteChats() {
+  const resolve = oncePerOwner();
+  await Promise.all(
+    Object.values(useAgentStore.getState().chats).map(async ({ chatId, remoteInfo }) => {
+      if (!remoteInfo) return;
+      const session = sessions.get(chatId);
+      if (!session || session.failed) {
+        await attachRemoteChat(chatId, remoteInfo.ownerDeviceId, resolve);
+        return;
+      }
+      const target = await resolve(chatId, remoteInfo.ownerDeviceId);
+      if (!isCurrent(session)) return;
+      if (!target) {
+        stopFollow(chatId);
+        markOffline(chatId);
+      } else if (target.state === "remote-online") {
+        setChat(chatId, (chat) =>
+          chat.remoteInfo?.state === "remote-online"
+            ? chat
+            : { ...chat, remoteInfo: infoOf(target), remoteFollowing: !session.failed },
+        );
+      }
+    }),
+  );
 }
 
 /** Resolve the chat's remote owner and start following it read-only (pane load path). An
@@ -495,8 +533,9 @@ async function reattachOfflineChats() {
 export async function attachRemoteChat(
   chatId: string,
   ownerDeviceId: string | null,
+  resolve: ResolveOwner = resolveRemoteTarget,
 ): Promise<EventTarget | null> {
-  const target = await resolveRemoteTarget(chatId, ownerDeviceId);
+  const target = await resolve(chatId, ownerDeviceId);
   // the tab was closed, or the chat came back to this device, while its host was asked
   if (!target || !useAgentStore.getState().chats[chatId]?.ownershipRefused) return null;
   watchRemoteAvailability();
@@ -512,14 +551,18 @@ export async function attachRemoteChat(
 /** Attach a read-only chat to its owner when it is not followed there yet (restore, opening a known
  *  saved tab, a chat another device took): an online target subscribes fresh, an offline one only
  *  gets the chip and the watcher re-probes when the host comes online. */
-export function ensureRemoteChatAttached(chatId: string, ownerDeviceId: string | null): void {
+export function ensureRemoteChatAttached(
+  chatId: string,
+  ownerDeviceId: string | null,
+  resolve?: ResolveOwner,
+): void {
   if (!ownerDeviceId || attaching.has(chatId)) return;
   const chat = useAgentStore.getState().chats[chatId];
   if (!chat) return;
   const session = sessions.get(chatId);
   if (chat.remoteInfo?.ownerDeviceId === ownerDeviceId && session && !session.failed) return;
   attaching.add(chatId);
-  void attachRemoteChat(chatId, ownerDeviceId).finally(() => attaching.delete(chatId));
+  void attachRemoteChat(chatId, ownerDeviceId, resolve).finally(() => attaching.delete(chatId));
 }
 
 /** The chip facts for a chat, or null when it is a local chat (no chip). */
@@ -626,6 +669,7 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
       const done = await target.moveToServer(chatId);
       if (useAgentStore.getState().chats[chatId]) {
         watchRemoteAvailability();
+        makeReadOnly(chatId);
         setChat(chatId, (chat) => followedChat(chat, done.markdown, target, false));
         if (target.state === "remote-online") startFollow(chatId, target, undefined, true);
       }
@@ -644,13 +688,17 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
 }
 
 /** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the chat's remote
- *  owner; `handled: false` means the chat is local and the caller uses its own path. */
+ *  owner; `handled: false` means the chat is local and the caller uses its own path. `reason`: the
+ *  chat stays as it is because of who owns it (the owner is away, or it is another one by now). Any
+ *  other failure throws, as it does for a local chat. `resolve`: `oncePerOwner()` for a pass over
+ *  many chats. */
 export async function routeRemoteChatAction(
   chat: Pick<ChatSummary, "chatId" | "owner">,
   action: string,
   title?: string,
+  resolve: ResolveOwner = resolveRemoteTarget,
 ): Promise<{ handled: boolean; summary?: unknown; reason?: string }> {
-  const target = await resolveRemoteTarget(chat.chatId, chat.owner ?? null);
+  const target = await resolve(chat.chatId, chat.owner ?? null);
   if (!target) return { handled: false };
   if (target.state !== "remote-online") {
     return { handled: true, reason: "Owner is offline — actions are unavailable." };
@@ -659,7 +707,9 @@ export async function routeRemoteChatAction(
     const reply = await target.action(chat.chatId, action, title);
     return { handled: true, summary: reply.summary };
   } catch (e) {
-    return { handled: true, reason: errorText(e) };
+    const reason = errorText(e);
+    if (!isOwnershipRefusal(reason)) throw e;
+    return { handled: true, reason };
   }
 }
 

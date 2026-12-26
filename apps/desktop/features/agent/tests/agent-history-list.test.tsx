@@ -323,6 +323,53 @@ describe("HistoryList", () => {
     }
   });
 
+  describe("clean up of a server's chats", () => {
+    /** Twenty old chats of one host, and the clean-up started on them. */
+    async function cleanTwenty(state: string, action: () => Promise<unknown>) {
+      chats = Array.from({ length: 20 }, (_, i) =>
+        mk(`c${i}`, { updatedAt: NOW - 120 * DAY, owner: "host-device", ownerEpoch: 1 }),
+      );
+      const remoteChat = vi.fn(
+        async ({ ownerDeviceId }: { ownerDeviceId: string | null }) =>
+          ({ ownerDeviceId, state, action }) as never,
+      );
+      const off = agentRemoteChatContributions.add("probe.remote", {
+        id: "probe.remote",
+        owner: "builtin:probe",
+        remoteChat,
+      });
+      try {
+        await mount({ keepDays: 30 });
+        const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+        await act(async () => button(bar, "Clean up").click());
+        const move = button(bar, "Move 20 to Trash");
+        await act(async () => {
+          move.click();
+          move.click();
+        });
+        await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+      } finally {
+        off();
+      }
+      return remoteChat;
+    }
+
+    it("asks for an offline server once", async () => {
+      const action = vi.fn(async () => ({}));
+      expect(await cleanTwenty("remote-offline", action)).toHaveBeenCalledTimes(1);
+      expect(action).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Moved 0 old chats to the Trash; 20 kept");
+    });
+
+    it("stops at a failure of the server and says it, and a repeated click runs it once", async () => {
+      const action = vi.fn(async () => Promise.reject(new Error("disk full")));
+      await cleanTwenty("remote-online", action);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("disk full");
+      expect(container.textContent).not.toContain("kept");
+    });
+  });
+
   it("fifty chats ask for the host list once", async () => {
     chats = Array.from({ length: 50 }, (_, i) => mk(`c${i}`));
     const hasHost = vi.fn(async () => false);

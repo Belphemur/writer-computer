@@ -21,7 +21,10 @@ const PERMISSION_MODE = "agent.permission-mode";
 const settingOf = (feature: string, key: string) =>
   ALL_FEATURE_SETTINGS[feature]?.find((def) => def.key === key);
 
-type Busy = "login" | "pair" | "verify-accept" | "verify-reject" | "save" | "setting";
+/** What the user does with the bot: while one runs, nothing else can be pressed. */
+const ACTIONS = ["login", "pair", "verify-accept", "verify-reject"] as const;
+type Job = (typeof ACTIONS)[number] | "defaults" | keyof ipc.ConfigSet;
+const isAction = (job: Job) => (ACTIONS as readonly string[]).includes(job);
 
 export function GatewayStep({
   host,
@@ -36,18 +39,35 @@ export function GatewayStep({
 }) {
   // The bot password and access token are typed once, sent with `gateway.login` and cleared; never
   // stored, logged or emitted.
-  const [homeserver, setHomeserver] = useState("");
-  const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [token, setToken] = useState("");
-  const [busy, setBusy] = useState<Busy | null>(null);
-  const busyRef = useRef(false);
+  // What the user typed or picked; a field with no entry is untouched and shows the host's setting.
+  const [typed, setTyped] = useState<{
+    homeserver?: string;
+    user?: string;
+    project?: string;
+    agent?: string;
+  }>({});
+  const type = (patch: typeof typed) => setTyped((t) => ({ ...t, ...patch }));
+  /** The jobs that wait or run, in order; the ref is the truth, the state is for the render. */
+  const [jobs, setJobs] = useState<readonly Job[]>([]);
+  const jobsRef = useRef<readonly Job[]>([]);
+  const lastJob = useRef<Promise<void>>(Promise.resolve());
   const [error, setError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [status, setStatus] = useState<ipc.GatewayStatusData | null>(null);
   const [config, setConfig] = useState<ipc.ConfigView | null>(null);
-  const [project, setProject] = useState("");
-  const [agent, setAgent] = useState("");
+  /** The newest settings, for a job that waited while they changed. */
+  const configRef = useRef<ipc.ConfigView | null>(null);
+  const adoptConfig = useCallback((next: ipc.ConfigView) => {
+    configRef.current = next;
+    setConfig(next);
+  }, []);
+  const homeserver = typed.homeserver ?? config?.homeserver ?? "";
+  const user = typed.user ?? config?.botUser ?? "";
+  const project = typed.project ?? config?.defaultProject ?? "";
+  const agent = typed.agent ?? config?.defaultAgent ?? "";
   const [loggedInHere, setLoggedInHere] = useState(false);
   /** The code to send, and who was paired when it was made (someone new means it was used). */
   const [pairing, setPairing] = useState<{ code: string; before: string[] } | null>(null);
@@ -69,54 +89,72 @@ export function GatewayStep({
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     // One read at a time: the next is armed when this one has answered. A button's own read counts.
     const poll = async () => {
-      if (!busyRef.current) await readStatus();
+      if (jobsRef.current.length === 0) await readStatus();
       if (live) timer = setTimeout(() => void poll(), STATUS_INTERVAL_MS);
     };
-    void ipc
-      .gatewayConfigGet(host.id)
-      .then((loaded) => {
+    // Nothing here works without the settings, so a read that failed is tried again.
+    const loadConfig = async () => {
+      try {
+        const loaded = await ipc.gatewayConfigGet(host.id);
         if (!live) return;
-        setConfig(loaded);
-        setHomeserver((v) => v || loaded.homeserver);
-        setUser((v) => v || loaded.botUser);
-        setProject(loaded.defaultProject);
-        setAgent(loaded.defaultAgent);
-      })
-      .catch((e) => live && setError(message(e)));
+        adoptConfig(loaded);
+        setConfigError(null);
+      } catch (e) {
+        if (!live) return;
+        setConfigError(message(e));
+        retry = setTimeout(() => void loadConfig(), STATUS_INTERVAL_MS);
+      }
+    };
+    void loadConfig();
     void poll();
     return () => {
       live = false;
       clearTimeout(timer);
+      clearTimeout(retry);
       statusRead.current++;
     };
-  }, [host.id, readStatus]);
+  }, [host.id, readStatus, adoptConfig]);
 
-  /** One action at a time (a repeated click does nothing); the status is read again after it. */
-  const run = async (name: Busy, work: () => Promise<void>) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(name);
+  /** Everything that writes to the gateway goes one after the other, so no answer overwrites a newer
+   *  one and nothing the user did is dropped; the status is read again after each. A job still runs
+   *  when the step closes meanwhile. An error stays until the user does something else. */
+  const enqueue = (job: Job, work: () => Promise<void>) => {
+    jobsRef.current = [...jobsRef.current, job];
+    setJobs(jobsRef.current);
     setError(null);
-    try {
-      await work();
-      await readStatus();
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      busyRef.current = false;
-      setBusy(null);
-    }
+    lastJob.current = lastJob.current.then(async () => {
+      try {
+        await work();
+        await readStatus();
+      } catch (e) {
+        setError(message(e));
+      } finally {
+        const at = jobsRef.current.indexOf(job);
+        jobsRef.current = jobsRef.current.filter((_, i) => i !== at);
+        setJobs(jobsRef.current);
+      }
+    });
+  };
+  /** A control is held while its own job or an action waits or runs (a repeated click does nothing).
+   *  A setting that saves holds only itself: leaving the timeout field saves it, and the click that
+   *  left it must still count. */
+  const heldBy = (list: readonly Job[], job: Job) => list.some((j) => j === job || isAction(j));
+  const held = (job: Job) => heldBy(jobs, job);
+  const once = (job: Job, work: () => Promise<void>) => {
+    if (!heldBy(jobsRef.current, job)) enqueue(job, work);
   };
 
-  const save = (patch: ipc.ConfigSet, name: Busy = "setting") =>
-    run(name, async () => setConfig(await ipc.gatewayConfigSet(host.id, patch)));
+  const write = (patch: ipc.ConfigSet) => async () =>
+    adoptConfig(await ipc.gatewayConfigSet(host.id, patch));
 
   // A fresh host has the gateway off, and its commands answer "the gateway is turned off": `config.set`
   // works while it is off and writes `enabled` last in one batch.
   const ensureEnabled = async () => {
-    if (config?.enabled) return;
+    const config = configRef.current;
+    if (!config || config.enabled) return;
     const patch: ipc.ConfigSet = {
       enabled: true,
       homeserver: homeserver.trim(),
@@ -125,29 +163,33 @@ export function GatewayStep({
     // A host set up for the first time starts with this computer's permission mode. A host too old
     // to know the field would refuse it.
     const mode = useSettingsStore.getState().settings[PERMISSION_MODE];
-    if (config && !config.homeserver && config.permissionMode && typeof mode === "string") {
+    if (!config.homeserver && config.permissionMode && typeof mode === "string") {
       patch.permissionMode = mode;
     }
     const saved = await ipc.gatewayConfigSet(host.id, patch);
-    setConfig(saved);
+    adoptConfig(saved);
     if (!saved.enabled) throw new Error("the gateway could not be enabled");
   };
 
-  const login = () =>
-    run("login", async () => {
-      const secrets = [password.trim() || null, token.trim() || null] as const;
-      setPassword("");
-      setToken("");
+  const login = () => {
+    if (heldBy(jobsRef.current, "login")) return;
+    const secrets = [password.trim() || null, token.trim() || null] as const;
+    setPassword("");
+    setToken("");
+    enqueue("login", async () => {
       await ensureEnabled();
       await ipc.gatewayLogin(host.id, homeserver.trim(), user.trim(), ...secrets);
       setLoggedInHere(true);
+      // the host stored the homeserver and the bot of this login
+      adoptConfig(await ipc.gatewayConfigGet(host.id));
     });
+  };
 
   // While the gateway is off its status names nobody, but the accounts are still in its settings.
   const accounts = (config?.enabled && status?.allowlist) || config?.allowlist || [];
 
   const pair = () =>
-    run("pair", async () => {
+    once("pair", async () => {
       const before = accounts;
       await ensureEnabled();
       setPairing({ code: (await ipc.gatewayPairingCode(host.id)).code, before });
@@ -156,15 +198,23 @@ export function GatewayStep({
   const verify = (accept: boolean) => {
     const flowId = status?.sas?.flowId;
     if (!flowId) return;
-    void run(accept ? "verify-accept" : "verify-reject", async () => {
+    once(accept ? "verify-accept" : "verify-reject", async () => {
       if (accept) await ipc.gatewayVerificationAccept(host.id, flowId);
       else await ipc.gatewayVerificationReject(host.id, flowId);
     });
   };
 
+  /** From the host's list as it is now: an account may have been paired or removed since. */
+  const removeAccount = (account: string) =>
+    once("allowlist", async () => {
+      const { allowlist } = await ipc.gatewayConfigGet(host.id);
+      await write({ allowlist: allowlist.filter((a) => a !== account) })();
+    });
+
   const loggedIn =
     status?.loggedIn ?? (loggedInHere || LOGGED_IN_STATES.has(status?.state ?? "unconfigured"));
   const canLogin =
+    config !== null &&
     homeserver.trim() !== "" &&
     user.trim() !== "" &&
     (password.trim() !== "" || token.trim() !== "");
@@ -179,7 +229,7 @@ export function GatewayStep({
     value: id,
     label: id ? backendLabel(id) : "Default",
   }));
-  const shownError = error ?? statusError;
+  const shownError = error ?? configError ?? statusError;
 
   return (
     <div className="space-y-3" data-test="server-step-gateway">
@@ -197,8 +247,8 @@ export function GatewayStep({
             <BooleanControl
               value={config.enabled}
               label="Matrix gateway"
-              disabled={busy !== null}
-              onChange={(enabled) => void save({ enabled })}
+              disabled={held("enabled")}
+              onChange={(enabled) => once("enabled", write({ enabled }))}
             />
           </span>
         )}
@@ -209,7 +259,7 @@ export function GatewayStep({
           className={INPUT}
           value={homeserver}
           placeholder="https://matrix.example"
-          onChange={(e) => setHomeserver(e.target.value)}
+          onChange={(e) => type({ homeserver: e.target.value })}
           data-test="server-gateway-homeserver"
         />
       </label>
@@ -219,7 +269,7 @@ export function GatewayStep({
           className={INPUT}
           value={user}
           placeholder="@writer:example"
-          onChange={(e) => setUser(e.target.value)}
+          onChange={(e) => type({ user: e.target.value })}
           data-test="server-gateway-user"
         />
       </label>
@@ -251,20 +301,20 @@ export function GatewayStep({
         <button
           type="button"
           className={BUTTON}
-          disabled={busy !== null || !canLogin}
+          disabled={held("login") || !canLogin}
           data-test="server-gateway-login"
-          onClick={() => void login()}
+          onClick={login}
         >
-          {busy === "login" ? "Logging in…" : "Log in"}
+          {jobs.includes("login") ? "Logging in…" : "Log in"}
         </button>
         <button
           type="button"
           className={BUTTON}
-          disabled={busy !== null || !loggedIn}
+          disabled={held("pair") || !loggedIn || config === null}
           data-test="server-gateway-pair"
-          onClick={() => void pair()}
+          onClick={pair}
         >
-          {busy === "pair" ? "Pairing…" : "Pair my account"}
+          {jobs.includes("pair") ? "Pairing…" : "Pair my account"}
         </button>
       </div>
       {pairing && !paired && (
@@ -300,16 +350,16 @@ export function GatewayStep({
             <button
               type="button"
               className={BUTTON}
-              disabled={busy !== null || !status.sas.flowId}
+              disabled={held("verify-accept") || !status.sas.flowId}
               data-test="server-gateway-verify-accept"
               onClick={() => verify(true)}
             >
-              {busy === "verify-accept" ? "Confirming…" : "Accept"}
+              {jobs.includes("verify-accept") ? "Confirming…" : "Accept"}
             </button>
             <button
               type="button"
               className={BUTTON}
-              disabled={busy !== null || !status.sas.flowId}
+              disabled={held("verify-reject") || !status.sas.flowId}
               data-test="server-gateway-verify-reject"
               onClick={() => verify(false)}
             >
@@ -327,10 +377,10 @@ export function GatewayStep({
               <button
                 type="button"
                 className={LINK}
-                disabled={busy !== null}
+                disabled={held("allowlist")}
                 aria-label={`Remove ${account}`}
                 data-test="server-gateway-account-remove"
-                onClick={() => void save({ allowlist: accounts.filter((a) => a !== account) })}
+                onClick={() => removeAccount(account)}
               >
                 Remove
               </button>
@@ -348,8 +398,8 @@ export function GatewayStep({
                 options={permission.options ?? []}
                 labels={permission.optionLabels}
                 ariaLabel={permission.label}
-                disabled={busy !== null}
-                onChange={(permissionMode) => void save({ permissionMode })}
+                disabled={held("permissionMode")}
+                onChange={(permissionMode) => once("permissionMode", write({ permissionMode }))}
               />
             </div>
           )}
@@ -361,8 +411,8 @@ export function GatewayStep({
             <BooleanControl
               value={config.commandApprovals}
               label="Shell commands: ask in chat"
-              disabled={busy !== null}
-              onChange={(commandApprovals) => void save({ commandApprovals })}
+              disabled={held("commandApprovals")}
+              onChange={(commandApprovals) => once("commandApprovals", write({ commandApprovals }))}
             />
           </div>
           <div
@@ -375,7 +425,8 @@ export function GatewayStep({
               min={timeout?.min}
               max={timeout?.max}
               step={timeout?.step}
-              onChange={(approvalTimeout) => void save({ approvalTimeout })}
+              // never held: the field has no disabled state, and the last number typed wins
+              onChange={(approvalTimeout) => enqueue("approvalTimeout", write({ approvalTimeout }))}
             />
           </div>
         </div>
@@ -387,7 +438,7 @@ export function GatewayStep({
             className={INPUT}
             value={project}
             placeholder="Vault root"
-            onChange={(e) => setProject(e.target.value)}
+            onChange={(e) => type({ project: e.target.value })}
             data-test="server-gateway-default-project"
           />
         </label>
@@ -396,7 +447,7 @@ export function GatewayStep({
           <Dropdown
             value={agent}
             options={agents}
-            onChange={setAgent}
+            onChange={(id) => type({ agent: id })}
             ariaLabel="Default agent"
             className={`${DROPDOWN_SETTINGS_CLASS} w-full max-w-none`}
           />
@@ -405,11 +456,13 @@ export function GatewayStep({
       <button
         type="button"
         className={BUTTON}
-        disabled={busy !== null || config === null}
+        disabled={held("defaults") || config === null}
         data-test="server-gateway-save-defaults"
-        onClick={() => void save({ defaultProject: project.trim(), defaultAgent: agent }, "save")}
+        onClick={() =>
+          once("defaults", write({ defaultProject: project.trim(), defaultAgent: agent }))
+        }
       >
-        {busy === "save" ? "Saving…" : "Save defaults"}
+        {jobs.includes("defaults") ? "Saving…" : "Save defaults"}
       </button>
       <div className="flex items-center justify-between gap-2">
         <button type="button" className={BUTTON} onClick={onBack}>

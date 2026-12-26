@@ -42,6 +42,7 @@ import {
   hasMoveHost,
   moveRemoteChatToServer,
   onMoveAvailabilityChanged,
+  oncePerOwner,
   routeRemoteChatAction,
 } from "@features/agent/web/stores/remote-chat";
 import { formatRelativeTime } from "@/lib/relative-time";
@@ -382,7 +383,8 @@ export function HistoryList({
   const [moveHost, setMoveHost] = useState({ configured: false });
   /** The chat whose menu is open, when it may move there. */
   const [movable, setMovable] = useState<string | null>(null);
-  const [cleaning, setCleaning] = useState(false);
+  const [cleaning, setCleaning] = useState<"asked" | "running" | null>(null);
+  const cleanUpRuns = useRef(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [regen, setRegen] = useState<Record<string, RegenState>>({});
   // the double-click guard: one title call per chat at a time, whatever the clicks do
@@ -458,13 +460,14 @@ export function HistoryList({
 
   /** One action on a chat, from its row or the clean-up: a chat a reachable host owns goes through
    *  that host. Resolves to why it was refused because another device owns the chat, else null; any
-   *  other failure throws. */
+   *  other failure throws. `resolve`: how the owner is found, for a pass over many chats. */
   async function perform(
     chat: ChatSummary,
     action: ChatAction,
     title?: string,
+    resolve?: ReturnType<typeof oncePerOwner>,
   ): Promise<string | null> {
-    const routed = await routeRemoteChatAction(chat, action, title);
+    const routed = await routeRemoteChatAction(chat, action, title, resolve);
     if (routed.reason) return routed.reason;
     if (!routed.handled) {
       try {
@@ -568,12 +571,16 @@ export function HistoryList({
   }
 
   async function cleanUp() {
+    if (cleanUpRuns.current) return;
+    cleanUpRuns.current = true;
+    setCleaning("running");
+    const resolve = oncePerOwner();
     let failure: string | null = null;
     let moved = 0;
     let skipped = 0;
     for (const c of stale) {
       try {
-        if (await perform(c, "delete")) skipped++;
+        if (await perform(c, "delete", undefined, resolve)) skipped++;
         else moved++;
       } catch (e) {
         failure = describe(e);
@@ -585,7 +592,8 @@ export function HistoryList({
       const kept = skipped > 0 ? `; ${skipped} kept (owned elsewhere)` : "";
       setNotice(`Moved ${moved} old chat${moved === 1 ? "" : "s"} to the Trash${kept}.`);
     }
-    setCleaning(false);
+    cleanUpRuns.current = false;
+    setCleaning(null);
     await reload();
     // a successful reload clears the error; the failed move's message must stay visible
     if (failure !== null) setError(failure);
@@ -693,17 +701,21 @@ export function HistoryList({
           <span className="flex-1 text-[var(--text-muted)]">
             {stale.length} chat{stale.length === 1 ? "" : "s"} not touched for {keepDays} days.
           </span>
-          {cleaning ? (
+          {cleaning === "running" ? (
+            <span role="status" className="text-[var(--text-muted)]">
+              Moving to Trash…
+            </span>
+          ) : cleaning ? (
             <>
               <button type="button" className={SMALL} onClick={() => void cleanUp()}>
                 Move {stale.length} to Trash
               </button>
-              <button type="button" className={SMALL} onClick={() => setCleaning(false)}>
+              <button type="button" className={SMALL} onClick={() => setCleaning(null)}>
                 Cancel
               </button>
             </>
           ) : (
-            <button type="button" className={SMALL} onClick={() => setCleaning(true)}>
+            <button type="button" className={SMALL} onClick={() => setCleaning("asked")}>
               Clean up
             </button>
           )}

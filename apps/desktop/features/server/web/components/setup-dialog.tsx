@@ -153,23 +153,6 @@ export function ServerSetupDialog({
     if (existing) void refreshInfo(existing.id);
   }, [existing, refreshInfo]);
 
-  useEffect(() => {
-    if (!startBusy) return;
-    let off: (() => void) | null = null;
-    let live = true;
-    void ipc
-      .listenStartProgress((p) => live && setPhase(p.phase))
-      .then((stop) => {
-        if (live) off = stop;
-        else stop();
-      });
-    return () => {
-      live = false;
-      off?.();
-      setPhase(null);
-    };
-  }, [startBusy]);
-
   const applyLoginOutput = useCallback((p: ipc.LoginOutputPayload) => {
     setClaudeLogin((s) => {
       if (!s || !s.running || s.id !== p.loginId) return s;
@@ -211,6 +194,11 @@ export function ServerSetupDialog({
     setStartBusy(true);
     setStartError(null);
     setLogs(null);
+    // listening before the start is asked for, or its first phase is missed; a start that cannot be
+    // followed still runs
+    const stopListening = await ipc
+      .listenStartProgress((p) => setPhase(p.phase))
+      .catch(() => () => {});
     try {
       const record = await ipc.startAndPair({
         name: name.trim() || "Writer server",
@@ -232,6 +220,8 @@ export function ServerSetupDialog({
       setStartError(message(e));
       onHostsChanged?.();
     } finally {
+      stopListening();
+      setPhase(null);
       setStartBusy(false);
     }
   };

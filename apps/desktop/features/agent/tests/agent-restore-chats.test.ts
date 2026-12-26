@@ -391,6 +391,44 @@ hello there
     }
   });
 
+  it("the restored tabs of one server ask for it once", async () => {
+    const remoteChat = vi.fn(
+      () => ({ ownerDeviceId: "host-device", state: "remote-offline" }) as never,
+    );
+    const remove = agentRemoteChatContributions.add("test.remote-chats", {
+      owner: "test",
+      id: "test.remote-chats",
+      remoteChat,
+    });
+    try {
+      const history = {
+        load: vi.fn(async (chatId: string) => ({
+          summary: { ...summaryOf(chatId), owner: "host-device" },
+          markdown: noteMarkdown(chatId, chatId, null),
+          readOnly: true,
+        })),
+        save: vi.fn(),
+        list: vi.fn(async () => []),
+      } as unknown as ChatHistoryClient;
+      const ids = ["a", "b", "c"];
+      const { io } = fakeIo({
+        chats: ids.map((chatId) => ({ chatId, sessionId: null })),
+        activeChatId: "a",
+      });
+      configureChatPersistenceForTests({ history, delayMs: 2, chatsIo: io });
+      await get().restoreChats(ROOT);
+      await vi.waitFor(() =>
+        expect(ids.map((id) => get().chats[id]!.remoteInfo?.state)).toEqual(
+          ids.map(() => "remote-offline"),
+        ),
+      );
+      expect(remoteChat).toHaveBeenCalledTimes(1);
+    } finally {
+      remove();
+      resetRemoteChatsForTests();
+    }
+  });
+
   it("never saves before the restore ran, so a fresh empty chat cannot wipe the saved list", async () => {
     const history = fakeHistory({});
     const { io } = fakeIo({ chats: [{ chatId: "a", sessionId: null }], activeChatId: "a" });

@@ -6,10 +6,40 @@ import manifest from "../feature.json";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
+/** The one list of what this page is built for and the generated bindings do not carry yet, by the
+ *  names the bindings will have. The page works without each: a missing command hides its button, a
+ *  missing field its control or its label. Once `bindings.ts` has an entry, delete it here. */
+interface Later {
+  commands: {
+    /** Start the stopped container of a host again and wait until it answers. */
+    serverStartHost: (id: string) => Promise<unknown>;
+    /** Replace a host's container with this app's image, on the same volumes, port and context. */
+    serverUpdateHost: (id: string) => Promise<unknown>;
+  };
+  /** The host runs another Writer version than this app's own image. */
+  HostCheck: { updateAvailable?: boolean | null };
+  /** The host's `agent.permission-mode`; an older host does not send it. */
+  ConfigView: { permissionMode?: string | null };
+  ConfigSet: { permissionMode?: string | null };
+  /** The bot has a session, also while it is idle (`off`); an older host does not say. */
+  GatewayStatusData: { loggedIn?: boolean | null };
+  /** `server:start-progress`: what "Start and pair" is doing now. */
+  "start-progress": { phase: "pull" | "start" | "open-vault" | "pair" };
+}
+/** A command the bindings already have keeps their signature, so a call that does not fit it is a
+ *  type error. */
+type LaterCommands = {
+  [K in keyof Later["commands"]]?: K extends keyof typeof commands
+    ? (typeof commands)[K]
+    : Later["commands"][K];
+};
+const later: LaterCommands = commands as LaterCommands;
+export const startHost = later.serverStartHost ?? null;
+export const updateHost = later.serverUpdateHost ?? null;
+
 export type HostRecord = wire.HostRecord;
 export type HostPatch = wire.HostPatch;
-/** `updateAvailable`: the host runs another Writer version than this app's own image. */
-export type HostCheck = wire.HostCheck & { updateAvailable?: boolean | null };
+export type HostCheck = wire.HostCheck & Later["HostCheck"];
 export type HostInfo = wire.HostInfo;
 export type HostAgent = wire.HostAgent;
 export type LogLine = wire.LogLine;
@@ -25,27 +55,13 @@ export type ChatActionReply = wire.ChatActionReply;
 export type OwnershipTakeReply = wire.OwnershipTakeReply;
 export type OwnershipGiveReply = wire.OwnershipGiveReply;
 export type MoveToServerReply = wire.MoveToServerReply;
-/** `permissionMode` is the host's `agent.permission-mode`; an older host does not send it. */
-export type ConfigView = wire.ConfigView & { permissionMode?: string | null };
-export type ConfigSet = wire.ConfigSet & { permissionMode?: string | null };
-/** `loggedIn`: the bot has a session, also while it is idle (`off`); an older host does not say. */
-export type GatewayStatusData = wire.GatewayStatusData & { loggedIn?: boolean | null };
+export type ConfigView = wire.ConfigView & Later["ConfigView"];
+export type ConfigSet = wire.ConfigSet & Later["ConfigSet"];
+export type GatewayStatusData = wire.GatewayStatusData & Later["GatewayStatusData"];
 export type GatewayLoginReply = wire.GatewayLoginReply;
 export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
-
-/** Commands this page is built for that the generated bindings may not carry yet. Each wrapper below
- *  is null while its command is missing, and the page then leaves the action out. */
-interface LaterCommands {
-  serverStartHost: (id: string) => Promise<unknown>;
-  serverUpdateHost: (id: string) => Promise<unknown>;
-}
-const later = commands as typeof commands & Partial<LaterCommands>;
-/** Start the stopped container of a host again and wait until it answers. */
-export const startHost = later.serverStartHost ?? null;
-/** Replace a host's container with this app's image, on the same volumes, port and context. */
-export const updateHost = later.serverUpdateHost ?? null;
 
 export const hostsList = () => commands.serverHostsList();
 export const hostAdd = (
@@ -93,10 +109,7 @@ export interface LoginFinishedPayload {
   ok: boolean;
   error: string | null;
 }
-/** What "Start and pair" is doing now. */
-export interface StartProgressPayload {
-  phase: "pull" | "start" | "open-vault" | "pair";
-}
+export type StartProgressPayload = Later["start-progress"];
 const setupEvents = featureEvents<{
   "login-output": LoginOutputPayload;
   "login-finished": LoginFinishedPayload;

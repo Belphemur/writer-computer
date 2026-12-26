@@ -39,6 +39,7 @@ import {
 import { noteStateFromDoc } from "@features/agent/web/lib/chat-persist";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
+import { CHAT_OWNERSHIP_REFUSED } from "@features/agent/web/stores/agent-store";
 import {
   attachRemoteChat,
   cancelPendingRemote,
@@ -739,6 +740,47 @@ The final answer.
     expect(shown()).toContain("back");
   });
 
+  it("a server that was forgotten is not live any more, and is followed again when it is back", async () => {
+    const made = makeTarget();
+    let known = true;
+    register({ remoteChat: () => (known ? made.target : null) });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    // another change of the list leaves a live follow alone
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    expect(made.target.follow).toHaveBeenCalledTimes(1);
+    known = false;
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(container.querySelector("[data-agent-live-dot]")).toBeNull();
+    expect(container.querySelector("[data-test=ownership-take-over]")).toBeNull();
+    expect(container.textContent).toContain("Owned by Studio Linux");
+    expect(made.stops[0]).toHaveBeenCalledTimes(1);
+    known = true;
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(made.target.follow).toHaveBeenCalledTimes(2);
+  });
+
+  it("the open chats of one server ask for it once when the servers change", async () => {
+    const made = makeTarget({ state: "remote-offline" });
+    const remoteChat = vi.fn(() => made.target);
+    register({ remoteChat });
+    const chat = seedChat();
+    useAgentStore.setState({ chats: { [RID]: chat, other: { ...chat, chatId: "other" } } });
+    await attachRemoteChat(RID, OWNER);
+    await attachRemoteChat("other", OWNER);
+    remoteChat.mockClear();
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(remoteChat).toHaveBeenCalledTimes(1);
+  });
+
   it("closing the tab during the host check starts no follow", async () => {
     let release: () => void = () => {};
     const made = makeTarget();
@@ -1162,6 +1204,22 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(JSON.stringify(after.turns)).not.toContain("stale replay");
   });
 
+  it("a chat moved to a server that went away shows it offline, and is followed when it is back", async () => {
+    const made = makeTarget({ state: "remote-offline" });
+    register({ remoteChat: () => made.target, moveTarget: () => made.target });
+    seedChat({ ownershipRefused: false, state: "idle" });
+    await act(async () => void (await moveRemoteChatToServer(RID)));
+    expect(made.target.follow).not.toHaveBeenCalled();
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(current().remoteInfo?.state).toBe("remote-offline");
+    expect(container.querySelector("[data-agent-live-dot]")).toBeNull();
+    expect(container.querySelector("[data-test=ownership-take-over]")).toBeNull();
+    made.target.state = "remote-online";
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(made.target.follow).toHaveBeenCalledTimes(1);
+  });
+
   it("moves a chat from the history list while its tab is not open", async () => {
     let resolveMove: (v: { markdown: string; epoch: number }) => void = () => {};
     const moveToServer = vi.fn(
@@ -1268,6 +1326,22 @@ describe("agent remote chats: handoff and action routing", () => {
       reason: "Owner is offline — actions are unavailable.",
     });
     expect(offline.target.action).not.toHaveBeenCalled();
+  });
+
+  it("an action the owner refuses says why, and one that fails is a failure", async () => {
+    const summary = { chatId: RID, owner: OWNER };
+    const made = makeTarget({
+      action: vi
+        .fn()
+        .mockRejectedValueOnce(new Error(CHAT_OWNERSHIP_REFUSED))
+        .mockRejectedValueOnce(new Error("disk full")),
+    });
+    register({ remoteChat: () => made.target });
+    expect(await routeRemoteChatAction(summary, "delete")).toEqual({
+      handled: true,
+      reason: CHAT_OWNERSHIP_REFUSED,
+    });
+    await expect(routeRemoteChatAction(summary, "delete")).rejects.toThrow("disk full");
   });
 
   it("stop follow calls the target disposer", async () => {

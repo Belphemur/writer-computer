@@ -1,6 +1,6 @@
 // "Connect to a server": pairs a host that runs without this computer's Docker, from the line
 // `writer serve pair` prints there.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import * as ipc from "../ipc";
 import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
@@ -16,9 +16,12 @@ export function parsePairingLine(line: string) {
 export function ConnectServerDialog({
   onClose,
   onDone,
+  onHostsChanged,
 }: {
   onClose: () => void;
   onDone: (host: ipc.HostRecord) => void;
+  /** The server answered after this dialog was closed: it is paired, and nothing opens. */
+  onHostsChanged: () => void;
 }) {
   const [name, setName] = useState("Writer server");
   const [address, setAddress] = useState("");
@@ -26,6 +29,13 @@ export function ConnectServerDialog({
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
 
   const connect = async () => {
     if (busyRef.current) return;
@@ -38,15 +48,15 @@ export function ConnectServerDialog({
     setBusy(true);
     setError(null);
     try {
-      onDone(
-        await ipc.pair(
-          name.trim() || "Writer server",
-          address.trim(),
-          parsed.fingerprint,
-          parsed.hostId,
-          parsed.code,
-        ),
+      const host = await ipc.pair(
+        name.trim() || "Writer server",
+        address.trim(),
+        parsed.fingerprint,
+        parsed.hostId,
+        parsed.code,
       );
+      if (open.current) onDone(host);
+      else onHostsChanged();
     } catch (e) {
       setError(message(e));
     } finally {

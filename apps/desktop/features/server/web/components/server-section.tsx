@@ -127,10 +127,11 @@ export function ServerSection() {
 
   const remove = async (host: ipc.HostRecord, deleteVolumes: boolean) => {
     if (busy) return;
+    const kept = host.container
+      ? "Its volumes are kept, including the agent logins."
+      : "The server itself keeps running.";
     const yes = await confirmAction(
-      deleteVolumes
-        ? `Remove ${host.name} and its volumes?`
-        : `Remove ${host.name}? Its volumes are kept, including the agent logins.`,
+      deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`,
       "Remove host",
       `remove-server-host:${host.id}`,
     );
@@ -239,15 +240,19 @@ export function ServerSection() {
                         {busy === `start:${h.id}` ? "Starting…" : "Start"}
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        className={LINK}
-                        disabled={busy !== null}
-                        data-server-stop={h.id}
-                        onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
-                      >
-                        {busy === `stop:${h.id}` ? "Stopping…" : "Stop"}
-                      </button>
+                      // Stop, Start, Update and the volumes are Docker's: a server that was only
+                      // connected has no container here
+                      h.container && (
+                        <button
+                          type="button"
+                          className={LINK}
+                          disabled={busy !== null}
+                          data-server-stop={h.id}
+                          onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
+                        >
+                          {busy === `stop:${h.id}` ? "Stopping…" : "Stop"}
+                        </button>
+                      )
                     )}
                     <RemoveHost
                       host={h}
@@ -340,6 +345,7 @@ export function ServerSection() {
       </div>
       {dialog?.kind === "setup" && (
         <ServerSetupDialog
+          key={dialog.host?.id ?? "new"}
           host={dialog.host}
           step={dialog.step}
           onClose={closeDialog}
@@ -355,6 +361,7 @@ export function ServerSection() {
             setDialog({ kind: "setup", host, step: AGENTS_STEP });
             void load();
           }}
+          onHostsChanged={() => void load()}
         />
       )}
     </div>
@@ -389,14 +396,16 @@ function RemoveHost({
   }
   return (
     <span className="flex items-center gap-2" data-server-remove-panel={host.id}>
-      <label className="flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
-        <input
-          type="checkbox"
-          checked={deleteVolumes}
-          onChange={(e) => setDeleteVolumes(e.target.checked)}
-        />
-        Delete volumes
-      </label>
+      {host.container && (
+        <label className="flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
+          <input
+            type="checkbox"
+            checked={deleteVolumes}
+            onChange={(e) => setDeleteVolumes(e.target.checked)}
+          />
+          Delete volumes
+        </label>
+      )}
       <button
         type="button"
         className={LINK}
