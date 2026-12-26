@@ -44,7 +44,7 @@ import {
   recordSteer,
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
-import type { AgentEvent, ChatSummary, HandOff } from "@features/agent/web/lib/events";
+import type { AgentEvent, ChatSummary, ContextRef, HandOff } from "@features/agent/web/lib/events";
 import {
   canStop,
   createChat,
@@ -62,6 +62,7 @@ import {
   configureChatPersistenceForTests,
   flushAgentChats,
   notifyChatSaveErrorForTests,
+  refreshOwnership,
   resetAgentStoreForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
@@ -79,6 +80,12 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 import type { RegenerateOutcome } from "@features/agent/web/lib/auto-title";
 import { handOff } from "@features/agent/tests/helpers/hand-off";
+import {
+  agentRemoteChatContributions,
+  notifyChatMovedToServer,
+  notifyChatReturned,
+} from "@/lib/features/remote-chats";
+import { moveRemoteChatToServer } from "@features/agent/web/stores/remote-chat";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const g = goldens as unknown as Goldens;
@@ -1915,6 +1922,761 @@ describe("openSavedChat", () => {
     // the composer refuses to send anything for this chat
     await get().sendMessage("not allowed");
     expect(get().drafts["saved-1"]?.text ?? "").toBe("");
+  });
+
+  it("a read-only chat shows no save error: nothing was saved", async () => {
+    const { client } = fakeHistory({
+      load: vi.fn(async () => ({
+        summary: { ...SUMMARY, owner: "host-1", ownerEpoch: 1 },
+        markdown: serializeChatNote(NOTE_DOC()),
+        readOnly: true,
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      act(() => get().openPane());
+      await act(async () => root.render(<AgentPane />));
+      await act(async () => void (await get().openSavedChat("saved-1")));
+      await act(async () => void (await settle(20)));
+      expect(client.save).not.toHaveBeenCalled();
+      expect(get().chats["saved-1"]!.ownershipRefused).toBe(true);
+      expect(container.querySelector("[data-agent-save-error]")).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("an action that reclaims the note for this device gives the open tab its owner", async () => {
+    const row = { ...SUMMARY, owner: "dev-old", ownerEpoch: 1 };
+    const { client, saves } = fakeHistory({
+      list: vi.fn(async () => [row]),
+      load: vi.fn(async () => ({
+        summary: row,
+        markdown: serializeChatNote(NOTE_DOC({ owner: "dev-old", ownerEpoch: 1 })),
+        readOnly: false,
+      })),
+      action: vi.fn(async () => ({ ...row, pinned: true, owner: "dev-new", ownerEpoch: 2 })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      act(() => get().openPane());
+      await get().openSavedChat("saved-1");
+      await act(async () => root.render(<HistoryList client={client} onOpen={() => {}} />));
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
+      );
+      const pin = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Pin",
+      )!;
+      await act(async () => pin.click());
+      await act(async () => void (await get().sendMessage("next message")));
+      await act(async () => void (await settle(40)));
+      expect(saves[0]).toMatchObject({ owner: "dev-new", epoch: 2 });
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("puts the message back in the composer when its save is refused", async () => {
+    let refuse = false;
+    const saved: string[] = [];
+    const { client } = fakeHistory({
+      save: vi.fn(async (a) => {
+        if (refuse) throw new Error(CHAT_OWNERSHIP_REFUSED);
+        saved.push(a.markdown);
+        return { ...SUMMARY, chatId: a.chatId };
+      }),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await mock.idle(id);
+    await vi.waitFor(() => expect(saved.at(-1)).toContain("## assistant"));
+    refuse = true;
+    const sending = get().sendMessage("the second message");
+    get().setDraft(id, { text: "typed since" });
+    await sending;
+    await vi.waitFor(() => expect(get().chats[id]!.ownershipRefused).toBe(true));
+    await settle(20);
+    expect(saved.some((m) => m.includes("the second message"))).toBe(false);
+    expect(JSON.stringify(get().chats[id]!.turns)).toContain("the second message");
+    // what was typed meanwhile is not lost, and a message that was saved never comes back
+    expect(get().drafts[id]?.text).toBe("the second message\n\ntyped since");
+  });
+
+  describe("a message no save wrote when the chat goes to another device", () => {
+    // the automatic title writes the note first, which would save the message
+    const { settings } = useSettingsStore.getState();
+    beforeEach(() =>
+      useSettingsStore.setState({ settings: { ...settings, "agent.auto-title-chats": false } }),
+    );
+    afterEach(() => useSettingsStore.setState({ settings }));
+
+    /** A chat with one saved turn, whose next saves only run when they are flushed. */
+    async function savedChat(save: ChatHistoryClient["save"], delayMs = 0) {
+      const { client } = fakeHistory({
+        save,
+        peek: vi.fn(async () => ({
+          summary: SUMMARY,
+          markdown: serializeChatNote(NOTE_DOC({ owner: "host-1", ownerEpoch: 2 })),
+          readOnly: true,
+        })),
+      });
+      configureChatPersistenceForTests({
+        history: client,
+        delayMs: 60_000,
+        reload: async () => false,
+      });
+      const mock = createMockAgentClient({ goldens: g, delayMs });
+      configureAgentRuntimeForTests(mock);
+      resetStore();
+      get().openPane();
+      const id = get().activeChatId!;
+      await get().sendMessage("first");
+      await mock.idle(id);
+      await flushAgentChats();
+      return { id, mock };
+    }
+    const landed: ChatHistoryClient["save"] = async (a) => ({ ...SUMMARY, chatId: a.chatId });
+    const draft = (id: string) => get().drafts[id]?.text ?? "";
+
+    it("is not the only one that comes back: each unsaved message does, in order", async () => {
+      const { id, mock } = await savedChat(landed);
+      await get().sendMessage("the second message");
+      await mock.idle(id);
+      await get().sendMessage("the third message");
+      get().setDraft(id, { text: "typed since" });
+      notifyChatMovedToServer(id);
+      await settle(20);
+      expect(draft(id)).toBe("the second message\n\nthe third message\n\ntyped since");
+    });
+
+    it("waits for the save that holds it: refused it comes back, written it does not", async () => {
+      for (const refused of [true, false]) {
+        let answer: () => void = () => {};
+        let hold = false;
+        const { id } = await savedChat((a) =>
+          hold
+            ? new Promise((resolve, reject) => {
+                answer = () =>
+                  refused
+                    ? reject(new Error(CHAT_OWNERSHIP_REFUSED))
+                    : resolve({ ...SUMMARY, chatId: a.chatId });
+              })
+            : landed(a),
+        );
+        hold = true;
+        await get().sendMessage("the second message");
+        const saving = flushAgentChats();
+        notifyChatMovedToServer(id);
+        expect(draft(id)).toBe("");
+        answer();
+        await saving;
+        await settle(20);
+        expect(draft(id)).toBe(refused ? "the second message" : "");
+      }
+    });
+
+    it("a steer the user stopped before it went out does not come back later", async () => {
+      const { id } = await savedChat(landed, 15);
+      void get().sendMessage("go on");
+      await vi.waitFor(() => expect(get().chats[id]!.state).toBe("running"));
+      await flushAgentChats();
+      const steering = get().sendMessage("no, wait", { steer: true });
+      await get().stop();
+      await steering;
+      await flushAgentChats();
+      notifyChatMovedToServer(id);
+      await settle(20);
+      expect(draft(id)).not.toContain("no, wait");
+    });
+
+    /** Text the user wrote ends in the note or in the composer, once: every place it can be in, for
+     *  every way its chat stops being writable here or its send is replaced. */
+    describe("text the user wrote", () => {
+      const TEXT = "KEEP THIS TEXT";
+      const MORE = "AND THIS TOO";
+      const IMAGE: ContextRef = { kind: "image", path: ".chats/images/a.png" };
+      const event = (e: object) => e as AgentEvent;
+      const started = event({
+        type: "session-started",
+        sessionId: "s-1",
+        model: null,
+        cwd: "/",
+        permissionMode: null,
+        tools: [],
+        slashCommands: [],
+      });
+      const working = event({ type: "text-delta", messageId: "m", blockIndex: 0, text: "so" });
+      const finished = (reason: string) =>
+        event({ type: "turn-finished", reason, durationMs: 1, isError: false, errors: [] });
+      const ended = event({
+        type: "session-ended",
+        reason: "closed",
+        exitCode: null,
+        signal: null,
+      });
+
+      /** A chat with one saved turn, over a backend that answers as Rust does: it emits nothing by
+       *  itself, and refuses everything for a session that is closed or being handed off. Saves run
+       *  when they are flushed. */
+      async function scene() {
+        const at = {
+          id: "",
+          /** The note as the last save that landed left it. */
+          note: "",
+          /** Why saves are refused now. */
+          refused: null as string | null,
+          missing: false,
+          /** A handoff to a server is under way. */
+          gate: false,
+          session: false,
+          /** The CLI does not know the session any more. */
+          lost: false,
+          failNextSend: false,
+          /** Sends, and saves, are answered by `release`. */
+          hold: false,
+          holdSaves: false,
+          /** The CLI has already taken every line it was given. */
+          keepsLines: false,
+          release: () => {},
+          emit: (...events: AgentEvent[]) => get().ingest(at.id, events, 0),
+          /** A turn runs, and its message is saved. */
+          run: async () => {
+            await get().sendMessage("go on");
+            at.emit(working);
+            await flushAgentChats();
+          },
+          write: (text: string, opts?: { steer?: boolean }) => {
+            get().addDraftImages(at.id, [IMAGE]);
+            return get().sendMessage(text, opts);
+          },
+        };
+        const gated = () => {
+          if (at.gate) throw new Error("a handoff is in progress for this chat");
+        };
+        const released = () =>
+          new Promise<void>((resolve) => {
+            const before = at.release;
+            at.release = () => (before(), resolve());
+          });
+        const take = async () => {
+          gated();
+          if (!at.session) throw new Error("cannot send: Ended");
+          if (at.failNextSend) {
+            at.failNextSend = false;
+            throw new Error("pipe closed");
+          }
+          if (at.hold) await released();
+          return handOff();
+        };
+        const { client } = fakeHistory({
+          save: async (a) => {
+            if (at.holdSaves) await released();
+            if (at.refused) throw new Error(at.refused);
+            at.note = a.markdown;
+            return { ...SUMMARY, chatId: a.chatId };
+          },
+          peek: async () => {
+            if (at.missing) throw new Error(CHAT_NOT_FOUND);
+            return {
+              summary: SUMMARY,
+              markdown: at.refused
+                ? serializeChatNote(NOTE_DOC({ owner: "host-1", ownerEpoch: 2 }))
+                : at.note,
+              readOnly: at.refused !== null,
+            };
+          },
+          load: async () => ({
+            summary: { ...SUMMARY, chatId: at.id },
+            markdown: at.note,
+            readOnly: at.refused !== null,
+          }),
+        });
+        configureChatPersistenceForTests({
+          history: client,
+          delayMs: 60_000,
+          reload: async () => false,
+        });
+        configureAgentRuntimeForTests({
+          ...createMockAgentClient({ goldens: g }),
+          start: async (a) => {
+            gated();
+            if (at.lost && a.resumeSessionId)
+              throw new Error("No conversation found with session ID");
+            at.session = true;
+            return { chatId: a.chatId, sessionId: "s-1" };
+          },
+          send: take,
+          steer: take,
+          queue: take,
+          unqueue: async () => {
+            if (!at.session) throw new Error("cannot remove: Ended");
+            return !at.keepsLines;
+          },
+          cancel: async () => handOff(true),
+          close: async () => {
+            at.session = false;
+            return handOff();
+          },
+        });
+        resetStore();
+        useAgentStore.setState({ written: {} });
+        get().openPane();
+        at.id = get().activeChatId!;
+        await get().sendMessage("first");
+        at.emit(started, finished("completed"));
+        await flushAgentChats();
+        return at;
+      }
+      type Scene = Awaited<ReturnType<typeof scene>>;
+
+      /** Where the text is: `ready` brings the chat there, `write` is what the user does. */
+      const places: Record<
+        string,
+        { ready?: (s: Scene) => unknown; write: (s: Scene) => unknown }
+      > = {
+        "typed, not sent": {
+          write: (s) => {
+            get().addDraftImages(s.id, [IMAGE]);
+            get().setDraft(s.id, { text: TEXT });
+          },
+        },
+        "sent, not saved": { write: (s) => s.write(TEXT) },
+        "sent, the backend not answering yet": {
+          write: (s) => {
+            s.hold = true;
+            void s.write(TEXT);
+          },
+        },
+        "queued in the CLI": { ready: (s) => s.run(), write: (s) => s.write(TEXT) },
+        "queued in Writer": {
+          ready: (s) => s.run(),
+          write: (s) => {
+            s.failNextSend = !s.gate;
+            return s.write(TEXT);
+          },
+        },
+        "queued, with more text being merged": {
+          ready: (s) => s.run(),
+          write: async (s) => {
+            await s.write(TEXT);
+            void get().sendMessage(MORE);
+          },
+        },
+        "queued a moment ago, its turn to be handled not come": {
+          ready: (s) => s.run(),
+          write: (s) => void s.write(TEXT),
+        },
+        "taken by the CLI mid-turn, not saved": {
+          ready: async (s) => {
+            await s.run();
+            await s.write(TEXT);
+            const { id } = get().queued[s.id]!;
+            s.emit(event({ type: "message-received", messageId: id }));
+          },
+          write: () => {},
+        },
+        "steered into the turn": {
+          ready: (s) => s.run(),
+          write: (s) => s.write(TEXT, { steer: true }),
+        },
+        "steered, the backend not answering yet": {
+          ready: (s) => s.run(),
+          write: (s) => {
+            s.hold = true;
+            void s.write(TEXT, { steer: true });
+          },
+        },
+        "sent again by Retry": {
+          write: async (s) => {
+            s.failNextSend = !s.gate;
+            await s.write(TEXT);
+            await get().retry();
+          },
+        },
+        "saved as not sent, then sent again by Retry": {
+          ready: async (s) => {
+            s.failNextSend = true;
+            await s.write(TEXT);
+            await flushAgentChats();
+          },
+          write: () => get().retry(),
+        },
+        "sent again to a new session": {
+          ready: (s) => {
+            s.emit(ended);
+            s.session = false;
+            s.lost = true;
+          },
+          write: (s) => s.write(TEXT),
+        },
+        "sent again to a new session, and saved": {
+          ready: async (s) => {
+            s.emit(ended);
+            s.session = false;
+            s.lost = true;
+            await s.write(TEXT);
+            await flushAgentChats();
+          },
+          write: () => {},
+        },
+      };
+
+      /** Move to server, with a server that answers `answer`. */
+      const moveTo = async (s: Scene, answer: () => { markdown: string; epoch: number }) => {
+        const remove = agentRemoteChatContributions.add("test.move", {
+          id: "test.move",
+          owner: "test",
+          remoteChat: () => null,
+          moveTarget: () =>
+            ({
+              ownerDeviceId: "host-1",
+              state: "remote-offline",
+              moveToServer: async () => answer(),
+            }) as never,
+        });
+        await moveRemoteChatToServer(s.id).finally(remove);
+      };
+
+      /** What happens to the chat: `before` the text is written, and after. */
+      const happenings: Record<
+        string,
+        { before?: (s: Scene) => void; run: (s: Scene) => unknown }
+      > = {
+        "a Matrix take": {
+          run: (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            notifyChatMovedToServer(s.id);
+          },
+        },
+        "a Matrix take under way when it is written": {
+          before: (s) => void (s.gate = true),
+          run: async (s) => {
+            // the take stops the turn first; what waited behind it goes out and is refused
+            if (get().chats[s.id]!.state !== "idle") s.emit(finished("interrupted"));
+            await settle(5);
+            // the summary takes seconds, so a save lands before the host has the chat
+            await flushAgentChats();
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            s.gate = false;
+            notifyChatMovedToServer(s.id);
+          },
+        },
+        "a save refused after another desktop took it": {
+          run: async (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            await flushAgentChats();
+            notifyChatSaveErrorForTests(s.id, new Error(CHAT_OWNERSHIP_REFUSED));
+          },
+        },
+        "another owner on disk": {
+          run: async (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            await refreshOwnership(s.id);
+            // a running chat does not read its note: its next save says it
+            await settle(5);
+            await flushAgentChats();
+          },
+        },
+        "Move to server": {
+          run: (s) =>
+            moveTo(s, () => {
+              s.refused = CHAT_OWNERSHIP_REFUSED;
+              return { markdown: s.note, epoch: 2 };
+            }),
+        },
+        "Move to server while saves fail": {
+          run: async (s) => {
+            s.refused = "disk full";
+            await happenings["Move to server"]!.run(s);
+          },
+        },
+        "a move the server declined": {
+          run: (s) =>
+            moveTo(s, () => {
+              notifyChatReturned(s.id, "The chat stays here.");
+              throw new Error("The chat stays here.");
+            }),
+        },
+        "a move the server declined while saves fail": {
+          run: async (s) => {
+            s.refused = "disk full";
+            await happenings["a move the server declined"]!.run(s);
+          },
+        },
+        "a missing note, saved as a new one": {
+          run: async (s) => {
+            s.missing = true;
+            notifyChatSaveErrorForTests(s.id, new Error(CHAT_NOT_FOUND));
+            s.release();
+            await settle(5);
+            get().saveMissingChatAsNewNote(s.id);
+            await settle(5);
+            await flushAgentChats();
+          },
+        },
+        "its session closed": {
+          run: async (s) => {
+            s.session = false;
+            s.emit(ended);
+            s.release();
+            await settle(5);
+            await flushAgentChats();
+          },
+        },
+        "its tab closed, the save refused, and opened again": {
+          run: async (s) => {
+            s.refused = CHAT_OWNERSHIP_REFUSED;
+            get().closeChat(s.id);
+            await settle(5);
+            await get().openSavedChat(s.id);
+          },
+        },
+        "its tab closed and opened again": {
+          run: async (s) => {
+            get().closeChat(s.id);
+            await settle(5);
+            await get().openSavedChat(s.id);
+          },
+        },
+      };
+
+      const times = (text: string, part: string) => text.split(part).length - 1;
+
+      for (const [place, { ready, write }] of Object.entries(places))
+        for (const [happening, { before, run }] of Object.entries(happenings))
+          it(`${place}; ${happening}`, async () => {
+            const s = await scene();
+            await ready?.(s);
+            before?.(s);
+            await write(s);
+            await run(s);
+            s.release();
+            await settle(5);
+            const { messages } = parseChatNote(s.note);
+            const note = messages.map((m) => m.text);
+            const draft = get().drafts[s.id];
+            // refused by the handoff: not left as "not sent" in the note the server owns now
+            if (before) expect(messages.filter((m) => m.unsent)).toEqual([]);
+            // nor on a card with its own Retry, for the handoff may still fail
+            if (before && draft?.text.includes(TEXT))
+              expect(JSON.stringify(get().chats[s.id]!.turns)).not.toContain(TEXT);
+            for (const part of place.includes("more text") ? [TEXT, MORE] : [TEXT])
+              expect({
+                part,
+                note: times(note.join("\n"), part),
+                composer: times(draft?.text ?? "", part),
+              }).toSatisfy(
+                (r: { note: number; composer: number }) => r.note + r.composer === 1,
+                "in the note or in the composer, once",
+              );
+            // what it carried comes back with it
+            if (draft?.text.includes(TEXT)) expect(draft.mentions).toEqual([IMAGE]);
+            // nothing is left that cannot be sent or removed
+            expect(get().queued[s.id]).toBeUndefined();
+            expect(Object.values(get().written).filter((l) => l.chatId === s.id)).toEqual([]);
+          });
+
+      it("a send that Retry replaced while a save holds it comes back only if that save fails", async () => {
+        for (const fails of [true, false]) {
+          const s = await scene();
+          s.failNextSend = true;
+          await s.write(TEXT);
+          s.holdSaves = true;
+          const saving = flushAgentChats();
+          await get().retry();
+          s.refused = fails ? CHAT_OWNERSHIP_REFUSED : null;
+          notifyChatMovedToServer(s.id);
+          s.release();
+          await saving;
+          await settle(5);
+          expect(times(s.note, TEXT)).toBe(fails ? 0 : 1);
+          expect(get().drafts[s.id]?.text ?? "").toBe(fails ? TEXT : "");
+        }
+      });
+
+      it("a line the CLI lost after a later one became the chip is back in the composer", async () => {
+        const s = await scene();
+        await s.run();
+        s.keepsLines = true;
+        await s.write(TEXT);
+        const { id } = get().queued[s.id]!;
+        await get().sendMessage(MORE);
+        s.emit(event({ type: "steer-undelivered", messageId: id }));
+        expect(get().queued[s.id]!.text).toBe(MORE);
+        expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
+      });
+
+      it("Send now sends what was added to the chip while the CLI was asked", async () => {
+        const s = await scene();
+        await s.run();
+        await s.write(TEXT);
+        const sending = get().sendNow("");
+        const adding = get().sendMessage(MORE);
+        await Promise.all([sending, adding]);
+        await settle(5);
+        await flushAgentChats();
+        expect(get().queued[s.id]).toBeUndefined();
+        expect(parseChatNote(s.note).messages.map((m) => m.text)).toContain(`${TEXT}\n\n${MORE}`);
+      });
+
+      it("sending an undelivered steer again leaves what is typed in the composer", async () => {
+        const s = await scene();
+        get().addDraftImages(s.id, [IMAGE]);
+        get().setDraft(s.id, { text: TEXT });
+        // the card's Retry
+        await get().sendNow("the steer");
+        expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
+        expect(get().chats[s.id]!.turns.at(-1)!.user).toMatchObject({
+          text: "the steer",
+          context: [],
+        });
+      });
+
+      it("a note changed on disk does not drop a message whose save failed", async () => {
+        const s = await scene();
+        s.refused = "disk full";
+        await s.write(TEXT);
+        s.emit(finished("completed"));
+        await flushAgentChats();
+        s.refused = null;
+        await refreshOwnership(s.id);
+        await get().sendMessage("next");
+        await flushAgentChats();
+        expect(times(s.note, TEXT)).toBe(1);
+      });
+
+      it("Retry does nothing in a chat another device has", async () => {
+        const s = await scene();
+        s.failNextSend = true;
+        await s.write(TEXT);
+        await flushAgentChats();
+        s.refused = CHAT_OWNERSHIP_REFUSED;
+        notifyChatSaveErrorForTests(s.id, new Error(CHAT_OWNERSHIP_REFUSED));
+        const before = get().chats[s.id]!.turns;
+        await get().retry();
+        expect(get().chats[s.id]).toMatchObject({ state: "ended", turns: before });
+      });
+    });
+  });
+
+  it("a message sent as the chat leaves for a server is back in the composer, not in the note", async () => {
+    const { client, saves } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await mock.idle(id);
+    vi.spyOn(mock, "send").mockImplementation(async () => {
+      useAgentStore.setState((s) => ({
+        chats: { [id]: { ...s.chats[id]!, remotePending: "moving-to-server" } },
+      }));
+      throw new Error("a handoff is in progress for this chat");
+    });
+    await get().sendMessage("one more thing");
+    await settle(20);
+    expect(get().drafts[id]?.text).toBe("one more thing");
+    expect(JSON.stringify(get().chats[id]!.turns)).not.toContain("one more thing");
+    expect(get().chats[id]!.state).toBe("idle");
+    expect(saves.at(-1)!.markdown).not.toContain("one more thing");
+  });
+
+  it("after Save as new note the next message starts the agent again, with the conversation it had", async () => {
+    const { client } = fakeHistory({
+      peek: vi.fn(async () => Promise.reject(new Error(CHAT_NOT_FOUND))),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    const mock = createMockAgentClient({ goldens: g });
+    let closed = false;
+    const calls: string[] = [];
+    const realStart = mock.start.bind(mock);
+    const realSend = mock.send.bind(mock);
+    vi.spyOn(mock, "start").mockImplementation(async (a) => {
+      calls.push(`start resume=${String(a.resumeSessionId)}`);
+      closed = false;
+      return realStart(a);
+    });
+    vi.spyOn(mock, "send").mockImplementation(async (m) => {
+      calls.push("send");
+      if (closed) throw new Error("cannot send: Ended");
+      return realSend(m);
+    });
+    vi.spyOn(mock, "close").mockImplementation(async () => {
+      closed = true;
+      return handOff();
+    });
+    configureAgentRuntimeForTests(mock);
+    resetStore();
+    get().openPane();
+    const id = get().activeChatId!;
+    await get().sendMessage("first");
+    await mock.idle(id);
+    const session = get().chats[id]!.session?.sessionId;
+    notifyChatSaveErrorForTests(id, new Error(CHAT_NOT_FOUND));
+    await vi.waitFor(() => expect(closed).toBe(true));
+    get().saveMissingChatAsNewNote(id);
+    await settle(20);
+    calls.length = 0;
+    await get().sendMessage("after");
+    await settle(20);
+    expect(calls[0]).toBe(`start resume=${session}`);
+  });
+
+  it("Save as new note goes on in the note that is back, under the owner it names", async () => {
+    let readOnly = false;
+    const { client, saves } = fakeHistory({
+      peek: vi.fn(async () => ({
+        summary: SUMMARY,
+        markdown: serializeChatNote(NOTE_DOC({ owner: "dev-a", ownerEpoch: 3 })),
+        readOnly,
+      })),
+    });
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    await get().openSavedChat("saved-1");
+    notifyChatSaveErrorForTests("saved-1", new Error(CHAT_NOT_FOUND));
+    get().saveMissingChatAsNewNote("saved-1");
+    await settle(30);
+    expect(saves.at(-1)).toMatchObject({ owner: "dev-a", epoch: 3 });
+    // another device has it by now: read-only, nothing is written over it
+    const before = saves.length;
+    readOnly = true;
+    notifyChatSaveErrorForTests("saved-1", new Error(CHAT_NOT_FOUND));
+    get().saveMissingChatAsNewNote("saved-1");
+    await settle(30);
+    expect(get().chats["saved-1"]!.ownershipRefused).toBe(true);
+    expect(saves).toHaveLength(before);
+  });
+
+  it("a tab opened while its chat moves to a server says so", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    useAgentStore.setState({ movingToServer: { "saved-1": true } });
+    try {
+      get().openPane();
+      await get().openSavedChat("saved-1");
+      expect(isComposerDisabled(get().chats["saved-1"]!)).toBe(true);
+    } finally {
+      useAgentStore.setState({ movingToServer: {} });
+    }
   });
 
   it("reports a vanished note as the missing-note state and saves the transcript as a new note", async () => {

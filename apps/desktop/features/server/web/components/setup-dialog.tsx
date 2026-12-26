@@ -1,13 +1,17 @@
-// The setup wizard (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → agents →
-// logins → done. One pending state at a time (a repeated click does nothing), failures show a
-// reason and "Show logs", and closing never waits on an unreachable host.
+// The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → agents →
+// logins → Matrix gateway → done, and for a server that already exists the same steps from Agents
+// on. One pending state at a time (a repeated click does nothing), failures show a reason and "Show
+// logs", and closing never waits on an unreachable host.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
-import { logger, describeError } from "@/lib/logger";
+import { logger } from "@/lib/logger";
+import { newestQuestion } from "@/lib/newest";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
-import { BACKEND_LABELS, agentSummary, gatewaySummary } from "../lib/host-summary";
+import { agentSummary, backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
+import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
+import { GatewayStep } from "./gateway-step";
 
 const STEPS = [
   "Docker target",
@@ -17,19 +21,19 @@ const STEPS = [
   "Matrix gateway",
   "Done",
 ] as const;
-const INPUT =
-  "w-full rounded-lg border border-[var(--border-color)] bg-[var(--surface-card)] px-2 py-1 text-[13px] text-[var(--text-primary)] outline-none";
-const BUTTON =
-  "rounded-lg border border-[var(--border-color)] px-3 py-1 text-[13px] text-[var(--text-primary)] disabled:opacity-50";
-const MUTED = "text-[13px] text-[var(--text-muted)]";
+/** Where a server that already exists enters the dialog. */
+export const AGENTS_STEP = 2;
+export const GATEWAY_STEP = 4;
 
-type Backend = "claude" | "opencode";
-const BACKENDS: { id: Backend; label: string }[] = [
-  { id: "claude", label: BACKEND_LABELS.claude },
-  { id: "opencode", label: BACKEND_LABELS.opencode },
-];
+const PHASES: Record<ipc.StartProgressPayload["phase"], string> = {
+  pull: "Downloading image…",
+  start: "Starting…",
+  "open-vault": "Opening vault…",
+  pair: "Pairing…",
+};
 
-const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
+/** The last address a login printed: the page the user has to open. */
+const loginUrl = (output: string) => output.match(/https:\/\/[!-~]+/g)?.slice(-1)[0] ?? null;
 
 type BufferedLoginEvent =
   | { kind: "output"; payload: ipc.LoginOutputPayload }
@@ -47,15 +51,20 @@ const REMOTE_BIND = "0.0.0.0";
 const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
 
 export function ServerSetupDialog({
+  host: existing,
+  step: firstStep = AGENTS_STEP,
   onClose,
   onDone,
   onHostsChanged,
 }: {
+  /** A server that is already paired: opens at `step`, and nothing is started. */
+  host?: ipc.HostRecord;
+  step?: number;
   onClose: () => void;
   onDone: (host: ipc.HostRecord) => void;
   onHostsChanged?: () => void;
 }) {
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(existing ? firstStep : 0);
   const [docker, setDocker] = useState<ipc.DockerInfo | null>(null);
   const [dockerError, setDockerError] = useState<string | null>(null);
   const [name, setName] = useState("Writer server");
@@ -69,17 +78,15 @@ export function ServerSetupDialog({
   const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
+  const [phase, setPhase] = useState<ipc.StartProgressPayload["phase"] | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string | null>(null);
   const [logsBusy, setLogsBusy] = useState(false);
-  const [host, setHost] = useState<ipc.HostRecord | null>(null);
+  const [host, setHost] = useState<ipc.HostRecord | null>(existing ?? null);
   const [info, setInfo] = useState<ipc.HostInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
-  const [chosen, setChosen] = useState<Record<Backend, boolean>>({
-    claude: true,
-    opencode: true,
-  });
+  const [skipped, setSkipped] = useState<Record<string, boolean>>({});
   const [agentBusy, setAgentBusy] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -89,32 +96,17 @@ export function ServerSetupDialog({
     input: string;
     running: boolean;
   } | null>(null);
+  /** The login that runs now, a new object for each: a stopped one is known by it. */
   const claudeRef = useRef<{ id: string | null; running: boolean }>({
     id: null,
     running: false,
   });
   const loginBufferRef = useRef<BufferedLoginEvent[]>([]);
   const claudeRunning = claudeLogin?.running ?? false;
-  const [configured, setConfigured] = useState<Record<Backend, boolean>>({
-    claude: false,
-    opencode: false,
-  });
-  // Matrix gateway (optional step 5, SPECs/server-mode-spec.md §5.2): the bot password/access
-  // token are typed once, sent with gateway.login and cleared; never stored, logged or emitted.
-  const [gwHomeserver, setGwHomeserver] = useState("");
-  const [gwUser, setGwUser] = useState("");
-  const [gwPassword, setGwPassword] = useState("");
-  const [gwToken, setGwToken] = useState("");
-  const [gwBusy, setGwBusy] = useState<string | null>(null);
-  const gwBusyRef = useRef<string | null>(null);
-  const [gwError, setGwError] = useState<string | null>(null);
-  const [gwStatus, setGwStatus] = useState<ipc.GatewayStatusData | null>(null);
-  const [gwConfig, setGwConfig] = useState<ipc.ConfigView | null>(null);
-  const [gwProject, setGwProject] = useState("");
-  const [gwAgent, setGwAgent] = useState("");
-  const [gwPairing, setGwPairing] = useState<ipc.GatewayPairingReply | null>(null);
+  const [configured, setConfigured] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
+    if (existing) return;
     let live = true;
     void ipc
       .dockerInfo()
@@ -135,7 +127,7 @@ export function ServerSetupDialog({
     return () => {
       live = false;
     };
-  }, []);
+  }, [existing]);
 
   /** Locality comes from the Rust-computed endpoint flag on the listed context (B10). */
   const contextLocal = (value: string) => {
@@ -144,20 +136,32 @@ export function ServerSetupDialog({
     return hit ? hit.local : name === "default";
   };
 
-  const refreshInfo = useCallback(async (id: string) => {
-    try {
-      const next = await ipc.hostInfo(id);
-      setInfo(next);
-      setInfoError(null);
-      for (const b of BACKENDS) {
-        const ok = await ipc.credentialsStatus(id, b.id).catch(() => false);
-        setConfigured((c) => ({ ...c, [b.id]: ok }));
+  const [newestInfo] = useState(() => newestQuestion());
+  const refreshInfo = useCallback(
+    async (id: string) => {
+      const isNewest = newestInfo();
+      try {
+        const next = await ipc.hostInfo(id);
+        if (!isNewest()) return;
+        setInfo(next);
+        setInfoError(null);
+        for (const backend of runnableBackends(next)) {
+          const ok = await ipc.credentialsStatus(id, backend).catch(() => false);
+          if (!isNewest()) return;
+          setConfigured((c) => ({ ...c, [backend]: ok }));
+        }
+      } catch (e) {
+        if (!isNewest()) return;
+        setInfo(null);
+        setInfoError(message(e));
       }
-    } catch (e) {
-      setInfo(null);
-      setInfoError(message(e));
-    }
-  }, []);
+    },
+    [newestInfo],
+  );
+
+  useEffect(() => {
+    if (existing) void refreshInfo(existing.id);
+  }, [existing, refreshInfo]);
 
   const applyLoginOutput = useCallback((p: ipc.LoginOutputPayload) => {
     setClaudeLogin((s) => {
@@ -200,6 +204,11 @@ export function ServerSetupDialog({
     setStartBusy(true);
     setStartError(null);
     setLogs(null);
+    // listening before the start is asked for, or its first phase is missed; a start that cannot be
+    // followed still runs
+    const stopListening = await ipc
+      .listenStartProgress((p) => setPhase(p.phase))
+      .catch(() => () => {});
     try {
       const record = await ipc.startAndPair({
         name: name.trim() || "Writer server",
@@ -213,7 +222,7 @@ export function ServerSetupDialog({
         image: image.trim() || null,
       });
       setHost(record);
-      setStep(2);
+      setStep(AGENTS_STEP);
       onHostsChanged?.();
       await refreshInfo(record.id);
     } catch (e) {
@@ -221,6 +230,8 @@ export function ServerSetupDialog({
       setStartError(message(e));
       onHostsChanged?.();
     } finally {
+      stopListening();
+      setPhase(null);
       setStartBusy(false);
     }
   };
@@ -255,7 +266,7 @@ export function ServerSetupDialog({
     if (!bindEdited) setBind(local ? LOCAL_BIND : REMOTE_BIND);
   };
 
-  const install = async (backend: Backend, update: boolean) => {
+  const install = async (backend: string, update: boolean) => {
     if (!host || agentBusy) return;
     setAgentBusy(backend);
     setInstallError(null);
@@ -269,7 +280,7 @@ export function ServerSetupDialog({
     }
   };
 
-  const forward = async (backend: Backend) => {
+  const forward = async (backend: string) => {
     if (!host || loginBusy || claudeRef.current.running || backend !== "opencode") return;
     setLoginBusy(backend);
     setLoginError(null);
@@ -289,17 +300,19 @@ export function ServerSetupDialog({
   const startClaude = async () => {
     if (!host || loginBusy || claudeRef.current.running) return;
     loginBufferRef.current = [];
-    claudeRef.current = { id: null, running: true };
+    const mine: typeof claudeRef.current = { id: null, running: true };
+    claudeRef.current = mine;
     setLoginError(null);
     setClaudeLogin({ id: null, output: "", input: "", running: true });
     try {
       const loginId = await ipc.loginStart(host.id, "claude");
-      if (!claudeRef.current.running) {
-        loginBufferRef.current = [];
+      // stopped before its id came, and maybe another one started since (the events that wait are
+      // that one's)
+      if (claudeRef.current !== mine) {
         void ipc.loginStop(loginId).catch(() => {});
         return;
       }
-      claudeRef.current.id = loginId;
+      mine.id = loginId;
       setClaudeLogin((s) => (s && s.running ? { ...s, id: loginId } : s));
       const buffered = loginBufferRef.current;
       loginBufferRef.current = [];
@@ -319,6 +332,7 @@ export function ServerSetupDialog({
       }
     } catch (e) {
       logger.warn("server", "starting the Claude login failed");
+      if (claudeRef.current !== mine) return;
       const buffered = loginBufferRef.current;
       loginBufferRef.current = [];
       const output = buffered
@@ -410,175 +424,9 @@ export function ServerSetupDialog({
     [],
   );
 
-  const refreshGateway = useCallback(async (hostId: string, loadConfig = true) => {
-    if (loadConfig) {
-      try {
-        const config = await ipc.gatewayConfigGet(hostId);
-        setGwConfig(config);
-        setGwHomeserver((v) => v || config.homeserver || "");
-        setGwUser((v) => v || config.botUser || "");
-        setGwProject(config.defaultProject ?? "");
-        setGwAgent(config.defaultAgent ?? "");
-      } catch (e) {
-        setGwError(message(e));
-      }
-    }
-    try {
-      const status = await ipc.gatewayStatus(hostId);
-      setGwStatus(status);
-    } catch (e) {
-      setGwError(message(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    if (step !== 4 || !host) return;
-    let live = true;
-    void (async () => {
-      try {
-        const config = await ipc.gatewayConfigGet(host.id);
-        if (!live) return;
-        setGwConfig(config);
-        setGwHomeserver((v) => v || config.homeserver || "");
-        setGwUser((v) => v || config.botUser || "");
-        setGwProject(config.defaultProject ?? "");
-        setGwAgent(config.defaultAgent ?? "");
-      } catch (e) {
-        if (live) setGwError(message(e));
-      }
-      try {
-        const status = await ipc.gatewayStatus(host.id);
-        if (live) setGwStatus(status);
-      } catch (e) {
-        if (live) setGwError(message(e));
-      }
-    })();
-    return () => {
-      live = false;
-    };
-  }, [step, host]);
-
-  // A fresh host has `features.gateway.enabled` off: the gateway control commands answer
-  // "the gateway is turned off" until the wizard turns the feature on through `config.set`
-  // (which works while the feature is off and writes `enabled` last in one atomic batch).
-  const ensureGatewayEnabled = async (): Promise<boolean> => {
-    if (!host) return false;
-    if (gwConfig?.enabled === true) return true;
-    const saved = await ipc.gatewayConfigSet(host.id, {
-      enabled: true,
-      homeserver: gwHomeserver.trim(),
-      botUser: gwUser.trim(),
-    });
-    setGwConfig(saved);
-    return saved.enabled === true;
-  };
-
-  const gatewayEnable = async () => {
-    if (!host || gwBusyRef.current) return;
-    gwBusyRef.current = "enable";
-    setGwBusy("enable");
-    setGwError(null);
-    try {
-      if (!(await ensureGatewayEnabled())) {
-        throw new Error("the gateway could not be enabled");
-      }
-      await refreshGateway(host.id, false);
-    } catch (e) {
-      setGwError(message(e));
-    } finally {
-      gwBusyRef.current = null;
-      setGwBusy(null);
-    }
-  };
-
-  const gatewayLogin = async () => {
-    if (!host || gwBusyRef.current) return;
-    gwBusyRef.current = "login";
-    setGwBusy("login");
-    setGwError(null);
-    const password = gwPassword;
-    const accessToken = gwToken;
-    // the fields are sent once and cleared; no copy is kept in the dialog
-    setGwPassword("");
-    setGwToken("");
-    try {
-      if (!(await ensureGatewayEnabled())) {
-        throw new Error("the gateway could not be enabled");
-      }
-      await ipc.gatewayLogin(
-        host.id,
-        gwHomeserver.trim(),
-        gwUser.trim(),
-        password.trim() || null,
-        accessToken.trim() || null,
-      );
-      await refreshGateway(host.id, false);
-    } catch (e) {
-      setGwError(message(e));
-    } finally {
-      gwBusyRef.current = null;
-      setGwBusy(null);
-    }
-  };
-
-  const gatewayPair = async () => {
-    if (!host || gwBusyRef.current) return;
-    gwBusyRef.current = "pair";
-    setGwBusy("pair");
-    setGwError(null);
-    try {
-      if (!(await ensureGatewayEnabled())) {
-        throw new Error("the gateway could not be enabled");
-      }
-      setGwPairing(await ipc.gatewayPairingCode(host.id));
-      await refreshGateway(host.id, false);
-    } catch (e) {
-      setGwError(message(e));
-    } finally {
-      gwBusyRef.current = null;
-      setGwBusy(null);
-    }
-  };
-
-  const gatewayVerify = async (accept: boolean) => {
-    const flowId = gwStatus?.sas?.flowId;
-    if (!host || gwBusyRef.current || !flowId) return;
-    gwBusyRef.current = accept ? "verify-accept" : "verify-reject";
-    setGwBusy(accept ? "verify-accept" : "verify-reject");
-    setGwError(null);
-    try {
-      if (accept) await ipc.gatewayVerificationAccept(host.id, flowId);
-      else await ipc.gatewayVerificationReject(host.id, flowId);
-      await refreshGateway(host.id, false);
-    } catch (e) {
-      setGwError(message(e));
-    } finally {
-      gwBusyRef.current = null;
-      setGwBusy(null);
-    }
-  };
-
-  const gatewaySaveDefaults = async () => {
-    if (!host || gwBusyRef.current) return;
-    gwBusyRef.current = "save";
-    setGwBusy("save");
-    setGwError(null);
-    try {
-      const saved = await ipc.gatewayConfigSet(host.id, {
-        defaultProject: gwProject.trim(),
-        defaultAgent: gwAgent.trim(),
-      });
-      setGwConfig(saved);
-      await refreshGateway(host.id, false);
-    } catch (e) {
-      setGwError(message(e));
-    } finally {
-      gwBusyRef.current = null;
-      setGwBusy(null);
-    }
-  };
-
-  const agent = (backend: Backend) => info?.agents?.find((a) => a.backend === backend);
+  const agent = (backend: string) => info?.agents?.find((a) => a.backend === backend);
+  const backends = runnableBackends(info);
+  const signInUrl = claudeLogin ? loginUrl(claudeLogin.output) : null;
   return (
     <ModalShell
       onClose={() => {
@@ -590,7 +438,7 @@ export function ServerSetupDialog({
     >
       <div className="flex items-baseline justify-between gap-3">
         <h2 id="server-setup-title" className="text-[15px] font-medium text-[var(--text-primary)]">
-          Set up server
+          {existing ? `Configure ${existing.name}` : "Set up server"}
         </h2>
         <span className={MUTED} data-test="server-setup-step">
           {STEPS[step]}
@@ -655,7 +503,8 @@ export function ServerSetupDialog({
                 />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
-                    Writer will set this folder's group to writer-agent and make it group-writable.
+                    Writer sets this folder's group to writer-agent and makes it group-writable. You
+                    stay its owner; a note the server rewrites belongs to the server's user.
                   </p>
                 )}
               </label>
@@ -709,7 +558,7 @@ export function ServerSetupDialog({
                 />
               </label>
               <label className="block space-y-1">
-                <span className={MUTED}>Image (blank: this Writer release)</span>
+                <span className={MUTED}>Image (blank: this Writer release, amd64 only)</span>
                 <input
                   className={INPUT}
                   value={image}
@@ -743,7 +592,7 @@ export function ServerSetupDialog({
           </p>
           {startBusy ? (
             <p className={MUTED} data-test="server-starting">
-              Starting…
+              {phase ? PHASES[phase] : "Starting…"}
             </p>
           ) : (
             startError && (
@@ -813,22 +662,22 @@ export function ServerSetupDialog({
               {installError}
             </p>
           )}
-          {BACKENDS.map((b) => {
-            const a = agent(b.id);
+          {backends.map((id) => {
+            const a = agent(id);
             const version = a?.version ? `v${a.version}` : null;
             return (
               <div
-                key={b.id}
+                key={id}
                 className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
-                data-test={`server-agent-${b.id}`}
+                data-test={`server-agent-${id}`}
               >
                 <label className="flex items-center gap-2 text-[13px] text-[var(--text-primary)]">
                   <input
                     type="checkbox"
-                    checked={chosen[b.id]}
-                    onChange={(e) => setChosen((c) => ({ ...c, [b.id]: e.target.checked }))}
+                    checked={!skipped[id]}
+                    onChange={(e) => setSkipped((c) => ({ ...c, [id]: !e.target.checked }))}
                   />
-                  <span>{b.label}</span>
+                  <span>{backendLabel(id)}</span>
                   <span className={MUTED}>
                     {!info
                       ? "Checking…"
@@ -841,10 +690,10 @@ export function ServerSetupDialog({
                   type="button"
                   className={BUTTON}
                   disabled={agentBusy !== null}
-                  data-test={`server-agent-install-${b.id}`}
-                  onClick={() => void install(b.id, Boolean(a?.installed))}
+                  data-test={`server-agent-install-${id}`}
+                  onClick={() => void install(id, Boolean(a?.installed))}
                 >
-                  {agentBusy === b.id
+                  {agentBusy === id
                     ? a?.installed
                       ? "Updating…"
                       : "Installing…"
@@ -870,41 +719,53 @@ export function ServerSetupDialog({
 
       {step === 3 && host && (
         <div className="space-y-3" data-test="server-step-logins">
-          {BACKENDS.filter((b) => chosen[b.id]).map((b) => (
-            <div
-              key={b.id}
-              className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
-              data-test={`server-login-${b.id}`}
-            >
-              <div className="text-[13px] text-[var(--text-primary)]">
-                {b.label}{" "}
-                <span className={MUTED}>{configured[b.id] ? "Configured" : "Not configured"}</span>
-              </div>
-              <button
-                type="button"
-                className={BUTTON}
-                disabled={loginBusy !== null || claudeRunning}
-                data-test={`server-login-forward-${b.id}`}
-                onClick={() => (b.id === "claude" ? void startClaude() : void forward(b.id))}
+          {backends
+            .filter((id) => !skipped[id])
+            .map((id) => (
+              <div
+                key={id}
+                className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
+                data-test={`server-login-${id}`}
               >
-                {b.id === "claude"
-                  ? claudeRunning
-                    ? "Signing in…"
-                    : "Sign in to Claude Code"
-                  : loginBusy === b.id
-                    ? "Signing in…"
-                    : "Send OpenCode login"}
-              </button>
-            </div>
-          ))}
+                <div className="text-[13px] text-[var(--text-primary)]">
+                  {backendLabel(id)}{" "}
+                  <span className={MUTED}>{configured[id] ? "Configured" : "Not configured"}</span>
+                </div>
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={loginBusy !== null || claudeRunning}
+                  data-test={`server-login-forward-${id}`}
+                  onClick={() => (id === "claude" ? void startClaude() : void forward(id))}
+                >
+                  {id === "claude"
+                    ? claudeRunning
+                      ? "Signing in…"
+                      : "Sign in to Claude Code"
+                    : loginBusy === id
+                      ? "Signing in…"
+                      : "Send OpenCode login"}
+                </button>
+              </div>
+            ))}
           {claudeLogin && (
             <div className="space-y-2" data-test="server-login-stream">
               <pre
                 data-test="server-login-output"
                 className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] p-2 text-[11px] text-[var(--text-muted)]"
               >
-                {claudeLogin.output || "(waiting for output)"}
+                {claudeLogin.output || "Waiting for Claude Code…"}
               </pre>
+              {claudeLogin.running && signInUrl && (
+                <button
+                  type="button"
+                  className={BUTTON}
+                  data-test="server-login-open"
+                  onClick={() => void openExternal(signInUrl)}
+                >
+                  Open sign-in page
+                </button>
+              )}
               {claudeLogin.running && (
                 <div className="flex items-center gap-2">
                   <input
@@ -949,14 +810,14 @@ export function ServerSetupDialog({
             </p>
           )}
           <div className="flex items-center justify-between gap-2">
-            <button type="button" className={BUTTON} onClick={() => setStep(2)}>
+            <button type="button" className={BUTTON} onClick={() => setStep(AGENTS_STEP)}>
               Back
             </button>
             <button
               type="button"
               className={BUTTON}
               data-test="server-logins-next"
-              onClick={() => setStep(4)}
+              onClick={() => setStep(GATEWAY_STEP)}
             >
               Next
             </button>
@@ -964,187 +825,18 @@ export function ServerSetupDialog({
         </div>
       )}
 
-      {step === 4 && host && (
-        <div className="space-y-3" data-test="server-step-gateway">
-          {gwError && (
-            <p role="alert" className="text-[13px]" data-test="server-gateway-error">
-              {gwError}
-            </p>
-          )}
-          <p className="text-[13px] text-[var(--text-primary)]" data-test="server-gateway-state">
-            Gateway: {gwStatus?.state ?? "…"}
-          </p>
-          <div className="flex items-center justify-between gap-2">
-            <p className={MUTED} data-test="server-gateway-enabled">
-              Gateway feature: {gwConfig === null ? "…" : gwConfig.enabled ? "enabled" : "off"}
-            </p>
-            {gwConfig !== null && !gwConfig.enabled && (
-              <button
-                type="button"
-                className={BUTTON}
-                disabled={gwBusy !== null || !gwHomeserver.trim() || !gwUser.trim()}
-                data-test="server-gateway-enable"
-                onClick={() => void gatewayEnable()}
-              >
-                {gwBusy === "enable" ? "Enabling…" : "Enable gateway"}
-              </button>
-            )}
-          </div>
-          <label className="block space-y-1">
-            <span className={MUTED}>Homeserver URL</span>
-            <input
-              className={INPUT}
-              value={gwHomeserver}
-              placeholder="https://matrix.example"
-              onChange={(e) => setGwHomeserver(e.target.value)}
-              data-test="server-gateway-homeserver"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className={MUTED}>Bot user id</span>
-            <input
-              className={INPUT}
-              value={gwUser}
-              placeholder="@writer:example"
-              onChange={(e) => setGwUser(e.target.value)}
-              data-test="server-gateway-user"
-            />
-          </label>
-          <div className="flex gap-3">
-            <label className="block flex-1 space-y-1">
-              <span className={MUTED}>Password</span>
-              <input
-                type="password"
-                autoComplete="off"
-                className={INPUT}
-                value={gwPassword}
-                onChange={(e) => setGwPassword(e.target.value)}
-                data-test="server-gateway-password"
-              />
-            </label>
-            <label className="block flex-1 space-y-1">
-              <span className={MUTED}>Access token</span>
-              <input
-                type="password"
-                autoComplete="off"
-                className={INPUT}
-                value={gwToken}
-                onChange={(e) => setGwToken(e.target.value)}
-                data-test="server-gateway-token"
-              />
-            </label>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              className={BUTTON}
-              disabled={
-                gwBusy !== null ||
-                gwConfig?.enabled !== true ||
-                !gwHomeserver.trim() ||
-                !gwUser.trim()
-              }
-              data-test="server-gateway-login"
-              onClick={() => void gatewayLogin()}
-            >
-              {gwBusy === "login" ? "Logging in…" : "Log in"}
-            </button>
-            <button
-              type="button"
-              className={BUTTON}
-              disabled={gwBusy !== null || gwConfig?.enabled !== true}
-              data-test="server-gateway-pair"
-              onClick={() => void gatewayPair()}
-            >
-              {gwBusy === "pair" ? "Pairing…" : "Pair my account"}
-            </button>
-          </div>
-          {gwPairing && (
-            <p className={MUTED} data-test="server-gateway-pairing">
-              Send <code data-test="server-gateway-pairing-code">/pair {gwPairing.code}</code> from
-              your Matrix account to the bot.
-            </p>
-          )}
-          {gwStatus?.sas && (
-            <div
-              className="space-y-1 rounded-lg border border-[var(--border-subtle)] p-2"
-              data-test="server-gateway-sas"
-            >
-              <p className={MUTED}>
-                {gwStatus.sas.emojiLine ||
-                  gwStatus.sas.emojis.map((e) => e.symbol).join(" ") ||
-                  "Verify this device"}
-              </p>
-              {gwStatus.sas.emojis.length > 0 && (
-                <p className="text-[12px] text-[var(--text-muted)]">
-                  {gwStatus.sas.emojis.map((e) => `${e.symbol} ${e.description}`).join(" · ")}
-                </p>
-              )}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  className={BUTTON}
-                  disabled={gwBusy !== null || !gwStatus.sas.flowId}
-                  data-test="server-gateway-verify-accept"
-                  onClick={() => void gatewayVerify(true)}
-                >
-                  {gwBusy === "verify-accept" ? "Confirming…" : "Accept"}
-                </button>
-                <button
-                  type="button"
-                  className={BUTTON}
-                  disabled={gwBusy !== null || !gwStatus.sas.flowId}
-                  data-test="server-gateway-verify-reject"
-                  onClick={() => void gatewayVerify(false)}
-                >
-                  Reject
-                </button>
-              </div>
-            </div>
-          )}
-          <div className="flex gap-3">
-            <label className="block flex-1 space-y-1">
-              <span className={MUTED}>Default project</span>
-              <input
-                className={INPUT}
-                value={gwProject}
-                onChange={(e) => setGwProject(e.target.value)}
-                data-test="server-gateway-default-project"
-              />
-            </label>
-            <label className="block flex-1 space-y-1">
-              <span className={MUTED}>Default agent</span>
-              <input
-                className={INPUT}
-                value={gwAgent}
-                onChange={(e) => setGwAgent(e.target.value)}
-                data-test="server-gateway-default-agent"
-              />
-            </label>
-          </div>
-          <button
-            type="button"
-            className={BUTTON}
-            disabled={gwBusy !== null || gwConfig === null}
-            data-test="server-gateway-save-defaults"
-            onClick={() => void gatewaySaveDefaults()}
-          >
-            {gwBusy === "save" ? "Saving…" : "Save defaults"}
-          </button>
-          <div className="flex items-center justify-between gap-2">
-            <button type="button" className={BUTTON} onClick={() => setStep(3)}>
-              Back
-            </button>
-            <button
-              type="button"
-              className={BUTTON}
-              data-test="server-gateway-next"
-              onClick={() => setStep(5)}
-            >
-              Next
-            </button>
-          </div>
-        </div>
+      {step === GATEWAY_STEP && host && (
+        <GatewayStep
+          host={host}
+          info={info}
+          onBack={() => setStep(3)}
+          onNext={() => {
+            // what was read before this step does not know what it changed
+            setInfo(null);
+            void refreshInfo(host.id);
+            setStep(5);
+          }}
+        />
       )}
 
       {step === 5 && host && (

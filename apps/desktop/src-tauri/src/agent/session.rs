@@ -1171,7 +1171,9 @@ impl AgentSessions {
 
     pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
         if self.handoff_held(&p.request.chat_id) {
-            return Err(Rejected("a handoff is in progress for this chat".into()));
+            return Err(Rejected(
+                super::chat_store::handoff_in_progress_message().into(),
+            ));
         }
         // The one follow hook: every envelope leaves the pump through the existing sink, so the
         // hub sees the merged, seq-numbered stream in order.
@@ -1405,7 +1407,9 @@ impl AgentSessions {
         context: &[ContextRef],
     ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
         if self.handoff_held(chat_id) {
-            return Err(Rejected("a handoff is in progress for this chat".into()));
+            return Err(Rejected(
+                super::chat_store::handoff_in_progress_message().into(),
+            ));
         }
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;

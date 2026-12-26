@@ -3,6 +3,7 @@
 // The `server` feature contributes the entry when it is on and a host is configured; the agent
 // pane reads this registry and names no feature (docs/consolidation.md: registry over per-case
 // branches). This file is core and imports no feature.
+import { logger } from "@/lib/logger";
 import { OwnedRegistry } from "@/lib/owned-registry";
 
 /** One control event as the follow stream carries it (the agent pane narrows it to its AgentEvent). */
@@ -73,6 +74,8 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   moveToServer(chatId: string): Promise<RemoteTakeoverResult>;
 }
 
+export type MoveTarget<E = RemoteFollowEvent> = AgentRemoteChat<E> | { unavailable: string } | null;
+
 export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
   /** `<feature id>.<name>`. */
   id: string;
@@ -81,8 +84,9 @@ export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
     chatId: string;
     ownerDeviceId: string | null;
   }): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
-  /** A configured owner that can take a locally-owned chat (Move to server), if any. */
-  moveTarget?(): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
+  /** A configured owner that can take a locally-owned chat (Move to server); `unavailable` when one
+   *  is configured and cannot, with the sentence that tells the user why; null when there is none. */
+  moveTarget?(): Promise<MoveTarget<E>> | MoveTarget<E>;
   /** Cheap check whether any owner is configured (no host probe or connection). */
   hasHost?(): Promise<boolean> | boolean;
   /** Whether this chat can be moved to a configured owner: false when it is owned by another
@@ -94,68 +98,56 @@ export type OwnedAgentRemoteChat = AgentRemoteChatContribution & { owner: string
 
 export const agentRemoteChatContributions = new OwnedRegistry<OwnedAgentRemoteChat>();
 
-/** A chat the host took over from this desktop (`ownership.request` accepted, Matrix `/take`):
- *  the open pane goes read-only with a "Moved to server" notice. Published by the server
- *  feature's `chat-moved` event listener; the agent store listens (core bus, no cross-feature
- *  import). */
-type ChatMovedListener = (chatId: string) => void;
-const chatMovedListeners = new Set<ChatMovedListener>();
-
-export function onChatMovedToServer(fn: ChatMovedListener): () => void {
-  chatMovedListeners.add(fn);
-  return () => chatMovedListeners.delete(fn);
-}
-
-export function notifyChatMovedToServer(chatId: string): void {
-  for (const fn of chatMovedListeners) {
-    try {
-      fn(chatId);
-    } catch {
-      // a broken listener never breaks the notification
+/** One notification of the core bus: the server feature publishes, the agent store listens, and
+ *  neither imports the other. */
+function bus<A extends unknown[], R = void>() {
+  const listeners = new Set<(...args: A) => R>();
+  /** What each listener answers. */
+  const ask = (...args: A): R[] => {
+    const answers: R[] = [];
+    for (const fn of listeners) {
+      try {
+        answers.push(fn(...args));
+      } catch (e) {
+        // a broken listener never breaks the notification
+        logger.warn("app", `a remote-chats listener failed: ${String(e)}`);
+      }
     }
-  }
+    return answers;
+  };
+  return {
+    on(fn: (...args: A) => R): () => void {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    ask,
+    notify(...args: A): void {
+      ask(...args);
+    },
+  };
 }
+
+/** A chat the host took over from this desktop (`ownership.request` accepted, Matrix `/take`):
+ *  the open pane goes read-only with a "Moved to server" notice. */
+const chatMoved = bus<[chatId: string]>();
+export const onChatMovedToServer = chatMoved.on;
+export const notifyChatMovedToServer = chatMoved.notify;
+
+/** The configured-server list changed (a host was added, paired, updated or removed) or a host
+ *  came online: "Move to server" and the chats that are not live are looked at again. */
+const hostsChanged = bus<[]>();
+export const onRemoteHostsChanged = hostsChanged.on;
+export const notifyRemoteHostsChanged = hostsChanged.notify;
 
 /** A chat given to a host is this desktop's again: the host did not take it. A listener answers
  *  whether it shows `message` where the chat is open. */
-type ChatReturnedListener = (chatId: string, message: string) => boolean;
-const chatReturnedListeners = new Set<ChatReturnedListener>();
-
-export function onChatReturned(fn: ChatReturnedListener): () => void {
-  chatReturnedListeners.add(fn);
-  return () => chatReturnedListeners.delete(fn);
-}
-
+const chatReturned = bus<[chatId: string, message: string], boolean>();
+export const onChatReturned = chatReturned.on;
 /** Whether an open chat shows the message; the caller tells the user otherwise. */
-export function notifyChatReturned(chatId: string, message: string): boolean {
-  let shown = false;
-  for (const fn of chatReturnedListeners) {
-    try {
-      shown = fn(chatId, message) || shown;
-    } catch {
-      // a broken listener never breaks the notification
-    }
-  }
-  return shown;
-}
+export const notifyChatReturned = (chatId: string, message: string): boolean =>
+  chatReturned.ask(chatId, message).includes(true);
 
-/** The configured-server list changed (a host was added, paired, updated or removed): the
- *  history list re-evaluates whether "Move to server" is available. Published by the server
- *  feature's `hosts-changed` event listener (core bus, no cross-feature import). */
-type HostsChangedListener = () => void;
-const hostsChangedListeners = new Set<HostsChangedListener>();
-
-export function onRemoteHostsChanged(fn: HostsChangedListener): () => void {
-  hostsChangedListeners.add(fn);
-  return () => hostsChangedListeners.delete(fn);
-}
-
-export function notifyRemoteHostsChanged(): void {
-  for (const fn of hostsChangedListeners) {
-    try {
-      fn();
-    } catch {
-      // a broken listener never breaks the notification
-    }
-  }
-}
+/** The connection to the host with this device id (a chat note's owner) is lost. */
+const hostDisconnected = bus<[ownerDeviceId: string]>();
+export const onRemoteHostDisconnected = hostDisconnected.on;
+export const notifyRemoteHostDisconnected = hostDisconnected.notify;

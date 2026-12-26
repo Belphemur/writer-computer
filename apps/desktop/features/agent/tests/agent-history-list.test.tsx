@@ -290,6 +290,107 @@ describe("HistoryList", () => {
     );
   });
 
+  it("clean up deletes a chat a reachable host owns through that host, and keeps an offline one", async () => {
+    chats = [
+      mk("old", { updatedAt: NOW - 120 * DAY, owner: "host-device", ownerEpoch: 1 }),
+      mk("away", { updatedAt: NOW - 120 * DAY, owner: "away-device", ownerEpoch: 1 }),
+    ];
+    client.action = vi.fn(async () => {
+      throw new Error(CHAT_OWNERSHIP_REFUSED);
+    }) as never;
+    const action = vi.fn(async () => ({ summary: undefined }));
+    const off = agentRemoteChatContributions.add("probe.remote", {
+      id: "probe.remote",
+      owner: "builtin:probe",
+      remoteChat: ({ ownerDeviceId }) =>
+        ({
+          ownerDeviceId,
+          state: ownerDeviceId === "host-device" ? "remote-online" : "remote-offline",
+          action,
+        }) as never,
+    });
+    try {
+      await mount({ keepDays: 30 });
+      const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+      await act(async () => button(bar, "Clean up").click());
+      await act(async () => button(bar, "Move 2 to Trash").click());
+      await flush();
+      expect(action.mock.calls).toEqual([["old", "delete", undefined]]);
+      expect(client.action).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Moved 1 old chat to the Trash; 1 kept");
+    } finally {
+      off();
+    }
+  });
+
+  describe("clean up of a server's chats", () => {
+    /** Twenty old chats of one host, and the clean-up started on them. */
+    async function cleanTwenty(state: string, action: () => Promise<unknown>) {
+      chats = Array.from({ length: 20 }, (_, i) =>
+        mk(`c${i}`, { updatedAt: NOW - 120 * DAY, owner: "host-device", ownerEpoch: 1 }),
+      );
+      const remoteChat = vi.fn(
+        async ({ ownerDeviceId }: { ownerDeviceId: string | null }) =>
+          ({ ownerDeviceId, state, action }) as never,
+      );
+      const off = agentRemoteChatContributions.add("probe.remote", {
+        id: "probe.remote",
+        owner: "builtin:probe",
+        remoteChat,
+      });
+      try {
+        await mount({ keepDays: 30 });
+        const bar = container.querySelector<HTMLElement>("[data-agent-history-cleanup]")!;
+        await act(async () => button(bar, "Clean up").click());
+        const move = button(bar, "Move 20 to Trash");
+        await act(async () => {
+          move.click();
+          move.click();
+        });
+        await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+      } finally {
+        off();
+      }
+      return remoteChat;
+    }
+
+    it("asks for an offline server once", async () => {
+      const action = vi.fn(async () => ({}));
+      expect(await cleanTwenty("remote-offline", action)).toHaveBeenCalledTimes(1);
+      expect(action).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Moved 0 old chats to the Trash; 20 kept");
+    });
+
+    it("stops at a failure of the server and says it, and a repeated click runs it once", async () => {
+      const action = vi.fn(async () => Promise.reject(new Error("disk full")));
+      await cleanTwenty("remote-online", action);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("disk full");
+      expect(container.textContent).not.toContain("kept");
+    });
+  });
+
+  it("fifty chats ask for the host list once", async () => {
+    chats = Array.from({ length: 50 }, (_, i) => mk(`c${i}`));
+    const hasHost = vi.fn(async () => false);
+    const canMoveChat = vi.fn(async () => true);
+    const off = agentRemoteChatContributions.add("probe.remote", {
+      id: "probe.remote",
+      owner: "builtin:probe",
+      remoteChat: () => null,
+      moveTarget: () => null,
+      hasHost,
+      canMoveChat,
+    });
+    try {
+      await mount();
+      expect(hasHost).toHaveBeenCalledTimes(1);
+      expect(canMoveChat).not.toHaveBeenCalled();
+    } finally {
+      off();
+    }
+  });
+
   it("resets the clean-up bar after a non-ownership failure", async () => {
     chats = [
       mk("old1", { updatedAt: NOW - 120 * DAY }),
@@ -588,6 +689,50 @@ describe("HistoryList", () => {
           local.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
         );
         expect(menuLabels()).toContain("Move to server");
+      } finally {
+        remove();
+      }
+    });
+
+    it("each moving chat keeps its own busy state until its own move ends", async () => {
+      chats = [mk("a", { updatedAt: NOW }), mk("b", { updatedAt: NOW - 1 })];
+      const ends: Record<string, () => void> = {};
+      const { remove } = registerHost(
+        () => true,
+        vi.fn(
+          (chatId?: string) =>
+            new Promise<{ markdown: string; epoch: number }>((r) => {
+              ends[chatId!] = () => r({ markdown: "# moved", epoch: 1 });
+            }),
+        ) as never,
+      );
+      const moveItem = async (row: number) => {
+        await act(async () =>
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+        );
+        await act(async () =>
+          rows()
+            [row].querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!
+            .click(),
+        );
+        return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((b) =>
+          b.textContent?.includes("Move to server"),
+        )!;
+      };
+      try {
+        await mount();
+        await pick(rows()[0], "Move to server");
+        await pick(rows()[1], "Move to server");
+        await vi.waitFor(() => expect(Object.keys(ends)).toHaveLength(2));
+        expect((await moveItem(0)).disabled).toBe(true);
+        await act(async () => ends.a!());
+        await vi.waitFor(async () => {
+          await flush();
+          expect((await moveItem(0)).disabled).toBe(false);
+        });
+        expect((await moveItem(1)).disabled).toBe(true);
+        await act(async () => ends.b!());
+        await flush();
       } finally {
         remove();
       }

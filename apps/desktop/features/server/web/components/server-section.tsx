@@ -1,64 +1,76 @@
 // Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
-// status Connected/Offline/Not paired, version) and "Set up server". Row actions: Show logs, Stop
-// server, Remove host (volumes kept unless "Delete volumes" is ticked).
-import { useEffect, useState } from "react";
+// status Connected/Offline/Not paired, version), "Set up server" and "Connect to a server". Row
+// actions: Configure and Matrix (a connected host), Update, Show logs, Stop or Start, Remove
+// (volumes kept unless "Delete volumes" is ticked).
+import { useEffect, useRef, useState } from "react";
+import { newestQuestion } from "@/lib/newest";
 import { confirmAction } from "@/lib/tauri";
-import { describeError } from "@/lib/logger";
 import * as ipc from "../ipc";
 import { agentSummary, gatewaySummary } from "../lib/host-summary";
-import { ServerSetupDialog } from "./setup-dialog";
+import { BUTTON, LINK, message } from "../lib/ui";
+import { ConnectServerDialog } from "./connect-dialog";
+import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
 const ROW = "flex items-center justify-between gap-4 px-4 py-3 text-[13px]";
 const MUTED = "text-[var(--text-muted)]";
-const BUTTON =
-  "rounded-lg border border-[var(--border-color)] px-3 py-1 text-[13px] text-[var(--text-primary)] disabled:opacity-50";
-const LINK = "text-[13px] text-[var(--text-muted)] underline hover:text-[var(--text-primary)]";
-
 const STATUS_LABEL: Record<string, string> = {
   connected: "Connected",
   offline: "Offline",
   "not-paired": "Not paired",
 };
 
-const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
+/** The one dialog this page has open: a new server, an existing one at a step, or a connection. */
+type OpenDialog =
+  | { kind: "setup"; host?: ipc.HostRecord; step?: number }
+  | { kind: "connect" }
+  | null;
 
 export function ServerSection() {
   const [hosts, setHosts] = useState<ipc.HostRecord[] | null>(null);
   const [checks, setChecks] = useState<Record<string, ipc.HostCheck>>({});
   const [error, setError] = useState<string | null>(null);
-  const [setup, setSetup] = useState(false);
+  const [dialog, setDialog] = useState<OpenDialog>(null);
+  /** The host whose Remove failed: its row can still be forgotten. */
+  const [stuck, setStuck] = useState<string | null>(null);
   const [logsFor, setLogsFor] = useState<string | null>(null);
   const [logs, setLogs] = useState<ipc.LogLine[]>([]);
   const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
+  const [newestLoad] = useState(() => newestQuestion());
+
+  /** Reads the servers and asks each how it is. A load that a newer one overtook changes nothing. */
   const load = async () => {
+    const isNewest = newestLoad();
+    const show = (id: string, check: ipc.HostCheck) => {
+      if (isNewest()) setChecks((prev) => ({ ...prev, [id]: check }));
+    };
     try {
       const listed = await ipc.hostsList();
+      if (!isNewest()) return;
       setHosts(listed);
       setError(null);
       for (const h of listed) {
         void ipc
           .testConnection(h.id)
-          .then((c) => setChecks((prev) => ({ ...prev, [h.id]: c })))
+          .then((c) => show(h.id, c))
           .catch((e) =>
-            setChecks((prev) => ({
-              ...prev,
-              [h.id]: {
-                status: "offline",
-                version: null,
-                hostName: null,
-                vault: null,
-                error: message(e),
-              },
-            })),
+            show(h.id, {
+              status: "offline",
+              version: null,
+              hostName: null,
+              vault: null,
+              error: message(e),
+            }),
           );
       }
     } catch (e) {
+      if (!isNewest()) return;
       setError(message(e));
       setHosts([]);
     }
@@ -103,39 +115,43 @@ export function ServerSection() {
     }
   };
 
-  const stop = async (host: ipc.HostRecord) => {
-    if (busy) return;
-    setBusy(`stop:${host.id}`);
+  /** One action on a host at a time (a repeated click does nothing), then the rows are read again. */
+  const act = async (name: string, host: ipc.HostRecord, work: () => Promise<unknown>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(`${name}:${host.id}`);
+    setStuck(null);
     try {
-      await ipc.stopHost(host.id);
+      await work();
       await load();
     } catch (e) {
       setError(message(e));
+      if (name === "remove") setStuck(host.id);
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
 
   const remove = async (host: ipc.HostRecord, deleteVolumes: boolean) => {
     if (busy) return;
+    const kept = host.container
+      ? "Its volumes are kept, including the agent logins."
+      : "The server itself keeps running.";
     const yes = await confirmAction(
-      deleteVolumes
-        ? `Remove ${host.name} and its volumes?`
-        : `Remove ${host.name}? Its volumes are kept.`,
+      deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`,
       "Remove host",
       `remove-server-host:${host.id}`,
     );
     if (yes !== true) return;
-    setBusy(`remove:${host.id}`);
-    try {
-      await ipc.removeHost(host.id, deleteVolumes);
-      await load();
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(null);
-    }
+    await act("remove", host, () => ipc.removeHost(host.id, deleteVolumes));
   };
+
+  const closeDialog = () => {
+    setDialog(null);
+    void load();
+  };
+  const { updateHost } = ipc;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -154,13 +170,15 @@ export function ServerSection() {
             const check = checks[h.id];
             const status = check ? (STATUS_LABEL[check.status] ?? "Offline") : "Checking…";
             const version = check?.version ?? h.version;
+            const connected = check?.status === "connected";
+            const startable = check?.status === "offline" && h.container;
             return (
               <div key={h.id} data-server-row={h.id}>
                 <div className={`${ROW} ${i === 0 ? "" : "border-t border-[var(--line-subtler)]"}`}>
                   <div className="min-w-0">
                     <div className="font-medium text-[var(--text-primary)]">{h.name}</div>
                     <div className={MUTED}>{h.address}</div>
-                    {check?.status === "connected" && (
+                    {connected && (
                       <div
                         className="text-[12px] text-[var(--text-muted)]"
                         data-server-summary={h.id}
@@ -180,6 +198,37 @@ export function ServerSection() {
                       {status}
                     </span>
                     {version && <span className={MUTED}>v{version}</span>}
+                    {connected && (
+                      <>
+                        <button
+                          type="button"
+                          className={LINK}
+                          data-server-configure={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: AGENTS_STEP })}
+                        >
+                          Configure
+                        </button>
+                        <button
+                          type="button"
+                          className={LINK}
+                          data-server-matrix={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: GATEWAY_STEP })}
+                        >
+                          Matrix
+                        </button>
+                      </>
+                    )}
+                    {check?.updateAvailable && h.container && updateHost && (
+                      <button
+                        type="button"
+                        className={LINK}
+                        disabled={busy !== null}
+                        data-server-update={h.id}
+                        onClick={() => void act("update", h, () => updateHost(h.id))}
+                      >
+                        {busy === `update:${h.id}` ? "Updating…" : "Update"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={LINK}
@@ -193,15 +242,31 @@ export function ServerSection() {
                           ? "Hide logs"
                           : "Show logs"}
                     </button>
-                    <button
-                      type="button"
-                      className={LINK}
-                      disabled={busy !== null}
-                      data-server-stop={h.id}
-                      onClick={() => void stop(h)}
-                    >
-                      {busy === `stop:${h.id}` ? "Stopping…" : "Stop"}
-                    </button>
+                    {startable ? (
+                      <button
+                        type="button"
+                        className={LINK}
+                        disabled={busy !== null}
+                        data-server-start={h.id}
+                        onClick={() => void act("start", h, () => ipc.startHost(h.id))}
+                      >
+                        {busy === `start:${h.id}` ? "Starting…" : "Start"}
+                      </button>
+                    ) : (
+                      // Stop, Start, Update and the volumes are Docker's: a server that was only
+                      // connected has no container here
+                      h.container && (
+                        <button
+                          type="button"
+                          className={LINK}
+                          disabled={busy !== null}
+                          data-server-stop={h.id}
+                          onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
+                        >
+                          {busy === `stop:${h.id}` ? "Stopping…" : "Stop"}
+                        </button>
+                      )
+                    )}
                     <RemoveHost
                       host={h}
                       busy={busy !== null}
@@ -210,6 +275,23 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
+                {stuck === h.id && (
+                  <div
+                    className="flex items-center justify-between gap-4 border-t border-[var(--line-subtler)] px-4 py-2 text-[13px]"
+                    data-server-stuck={h.id}
+                  >
+                    <span className={MUTED}>The server may still be running.</span>
+                    <button
+                      type="button"
+                      className={LINK}
+                      disabled={busy !== null}
+                      data-server-forget={h.id}
+                      onClick={() => void act("forget", h, () => ipc.hostRemove(h.id))}
+                    >
+                      Forget this server
+                    </button>
+                  </div>
+                )}
                 {logsFor === h.id && (
                   <div
                     className="border-t border-[var(--line-subtler)] px-4 py-2"
@@ -256,19 +338,40 @@ export function ServerSection() {
           })}
         </div>
       )}
-      <div className="flex items-center justify-end px-1">
-        <button type="button" className={BUTTON} data-server-setup onClick={() => setSetup(true)}>
+      <div className="flex items-center justify-end gap-2 px-1">
+        <button
+          type="button"
+          className={BUTTON}
+          data-server-connect
+          onClick={() => setDialog({ kind: "connect" })}
+        >
+          Connect to a server
+        </button>
+        <button
+          type="button"
+          className={BUTTON}
+          data-server-setup
+          onClick={() => setDialog({ kind: "setup" })}
+        >
           Set up server
         </button>
       </div>
-      {setup && (
+      {dialog?.kind === "setup" && (
         <ServerSetupDialog
-          onClose={() => {
-            setSetup(false);
-            void load();
-          }}
-          onDone={() => {
-            setSetup(false);
+          key={dialog.host?.id ?? "new"}
+          host={dialog.host}
+          step={dialog.step}
+          onClose={closeDialog}
+          onDone={closeDialog}
+          onHostsChanged={() => void load()}
+        />
+      )}
+      {dialog?.kind === "connect" && (
+        <ConnectServerDialog
+          onClose={closeDialog}
+          onDone={(host) => {
+            // the next thing a new server needs is its agents
+            setDialog({ kind: "setup", host, step: AGENTS_STEP });
             void load();
           }}
           onHostsChanged={() => void load()}
@@ -306,14 +409,16 @@ function RemoveHost({
   }
   return (
     <span className="flex items-center gap-2" data-server-remove-panel={host.id}>
-      <label className="flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
-        <input
-          type="checkbox"
-          checked={deleteVolumes}
-          onChange={(e) => setDeleteVolumes(e.target.checked)}
-        />
-        Delete volumes
-      </label>
+      {host.container && (
+        <label className="flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
+          <input
+            type="checkbox"
+            checked={deleteVolumes}
+            onChange={(e) => setDeleteVolumes(e.target.checked)}
+          />
+          Delete volumes
+        </label>
+      )}
       <button
         type="button"
         className={LINK}

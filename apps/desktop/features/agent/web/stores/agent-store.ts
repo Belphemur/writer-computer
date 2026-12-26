@@ -54,7 +54,7 @@ import {
   reduceEvents,
   reopenStopped,
   markTaken,
-  takeBackTurn,
+  takeBackMessage,
   withCardWaits,
 } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
@@ -83,7 +83,7 @@ import {
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
 import { buildPrompt, contextRefKey, relativeToCwd } from "@features/agent/web/lib/context-text";
-import { quoteRefs, stripQuotes } from "@features/agent/web/lib/inline-quote";
+import { isQuoteRef, quoteRefs, stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { mentionsActiveNote } from "@features/agent/web/lib/mentions";
 import { openTabsBlock, openTabsFrom, type OpenTab } from "@features/agent/web/lib/open-tabs";
 import { propertyTypeInfo } from "@/stores/property-types-store";
@@ -97,10 +97,15 @@ import {
   useBranchLoadStore,
   type BranchRequest,
 } from "@features/agent/web/stores/branch-load-store";
-import { parseChatNote } from "@features/agent/web/lib/chat-note";
+import { parseChatNote, type ChatNoteDoc } from "@features/agent/web/lib/chat-note";
 import { beginOpenTrace, markOpen, traceIpc } from "@features/agent/web/lib/open-trace";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
+import {
+  createUnsavedTexts,
+  type SentDraft,
+  type UnsavedText,
+} from "@features/agent/web/lib/unsaved-text";
 import { flushSave } from "@/lib/save";
 import { registerBeforeWindowClose } from "@/lib/features/before-window-close";
 import { ownerOf } from "@/lib/features/id";
@@ -203,6 +208,8 @@ interface AgentState {
   modelPending: Record<ChatId, true>;
   /** What each chat's note holds (see `chat-persist.ts`); saved after a send and a turn end. */
   notes: Record<ChatId, NoteState>;
+  /** Chats being handed to a server now, their tab open or not (`remote-chat.ts`). */
+  movingToServer: Record<ChatId, true>;
   /** Chats that started with `--resume`: a "session not found" answer triggers the replay path. */
   resuming: Record<ChatId, boolean>;
   skills: Record<string, SkillsEntry>;
@@ -770,6 +777,10 @@ const shortId = (id: string) => id.slice(0, 8);
  *  shared source: `shared/agent-chat-errors.json`. */
 export const CHAT_OWNERSHIP_REFUSED = chatErrors.ownershipRefused;
 
+/** The refusal Rust answers a start or a send with while the chat is being handed to a server, by
+ *  Move to server or by a Matrix take. One shared source: `shared/agent-chat-errors.json`. */
+export const CHAT_HANDOFF_IN_PROGRESS = chatErrors.handoffInProgress;
+
 /** Shown when a send lands after another device took the chat: this device runs no turn. */
 export const CHAT_OWNERSHIP_REFUSED_NOTICE =
   "This chat is read-only on this device: another device now owns it.";
@@ -811,6 +822,71 @@ function settleStopWithNothing(s: AgentState, chatId: ChatId): Partial<AgentStat
 let branchSeq = 0;
 let activeBranchSeq = 0;
 
+// ---------------------------------------------------------------------------------------------
+// The text the user wrote that is not in the note yet. It is in one place at a time: the composer
+// (`drafts`), the chip (`queued`, and `written` for a line the CLI was given), or `unsaved`. It
+// leaves for the note when a save wrote it, and for the composer by `giveBack`, the one way back.
+
+const unsaved = createUnsavedTexts();
+
+/** A text that is no message of the note: it was never sent. */
+const neverSent = (t: UnsavedText) => t.messageId === null;
+
+/** A message as the composer shows it again: the open note is the composer's own chip and a quote is
+ *  in the text, neither is something the user attached. */
+function draftOf({ text, context }: { text: string; context: ContextRef[] }): SentDraft {
+  return {
+    text,
+    mentions: context.filter((c) => c.kind !== "active-note" && !isQuoteRef(c, text)),
+  };
+}
+
+/** What waits behind the turn has no turn to wait for any more: the lines the CLI was given and the
+ *  chip are unsent texts again, in the order they were written, and the chip is gone. A message
+ *  whose turn in the queue has not come (`queueMessage`) finds its entry taken and does nothing. */
+function recallWaiting(chatId: ChatId) {
+  const { queued, written } = useAgentStore.getState();
+  const chip = queued[chatId];
+  const lines = Object.entries(written).filter(([, line]) => line.chatId === chatId);
+  const later = unsaved.take(chatId, neverSent).map((t) => t.draft);
+  const earlier = [
+    // the chip shows its own line whole
+    ...lines.filter(([id]) => id !== chip?.id).map(([, line]) => line),
+    ...(chip ? [chip] : []),
+  ].map(draftOf);
+  for (const draft of [...earlier, ...later]) unsaved.add(chatId, null, draft);
+  if (!chip && lines.length === 0) return;
+  useAgentStore.setState((s) => ({
+    queued: omitKey(s.queued, chatId),
+    written: Object.fromEntries(
+      Object.entries(s.written).filter(([, line]) => line.chatId !== chatId),
+    ),
+  }));
+}
+
+/** The texts the note will not get are in the composer again, in the order they were written, before
+ *  what it holds. One that a save under way holds waits for that save's answer; those of a chat
+ *  with no tab wait until it is opened (`loadOpeningChat`). */
+function giveBack(chatId: ChatId, wanted: (t: UnsavedText) => boolean = () => true) {
+  const chat = useAgentStore.getState().chats[chatId];
+  if (!chat || chat.opening) return;
+  const back = unsaved.take(chatId, (t) => !t.inSave && wanted(t));
+  for (const { draft } of back.reverse()) returnToDraft(chatId, draft);
+}
+
+/** A message that went nowhere is in the composer again, before what was typed since. */
+function returnToDraft(chatId: ChatId, sent: SentDraft) {
+  const { drafts, setDraft } = useAgentStore.getState();
+  const now = drafts[chatId] ?? { ...EMPTY_DRAFT, activeNote: sent.activeNote ?? true };
+  const refs = [...sent.mentions, ...now.mentions];
+  setDraft(chatId, {
+    activeNote: now.activeNote,
+    text: [sent.text, now.text].filter((t) => t.trim()).join("\n\n"),
+    mentions: [...new Map(refs.map((r) => [contextRefKey(r), r])).values()],
+    removedSelections: [...(sent.removedSelections ?? []), ...(now.removedSelections ?? [])],
+  });
+}
+
 const persistence = {
   history: chatHistoryClient as ChatHistoryClient,
   delayMs: 500,
@@ -821,65 +897,61 @@ const persistence = {
   saver(): ChatSaver {
     this.instance ??= createChatSaver({
       delayMs: this.delayMs,
-      save: (chatId, req) =>
-        this.history.save({
-          chatId,
-          markdown: req.markdown,
-          titleHint: req.titleHint,
-          owner: req.owner ?? null,
-          epoch: req.epoch ?? null,
-        }),
+      save: async (chatId, req) => {
+        const held = unsaved
+          .of(chatId)
+          .filter((t) => t.messageId !== null && req.markdown.includes(t.messageId));
+        for (const text of held) text.inSave = true;
+        // settled here and not in `onSaved` / `onError`: a chat that goes read-only cancels its
+        // saver, and a cancelled save tells neither
+        try {
+          const summary = await this.history.save({
+            chatId,
+            markdown: req.markdown,
+            titleHint: req.titleHint,
+            owner: req.owner ?? null,
+            epoch: req.epoch ?? null,
+          });
+          unsaved.take(chatId, (t) => held.includes(t));
+          return summary;
+        } catch (e) {
+          for (const text of held) text.inSave = false;
+          // no later save will write it: the chat is read-only, or its note was read again since
+          const { chats, notes } = useAgentStore.getState();
+          const note = notes[chatId];
+          giveBack(
+            chatId,
+            (t) =>
+              chats[chatId]?.ownershipRefused === true ||
+              (held.includes(t) &&
+                !(note && savedMessages(note).some((m) => m.id === t.messageId))),
+          );
+          throw e;
+        }
+      },
       onSaved: (chatId, summary) => {
         const wasRefused = useAgentStore.getState().chats[chatId]?.ownershipRefused === true;
-        // a first save claims a new/legacy note for this device: adopt the claimed owner keys
-        // into the note so the next save sends the matching expectation (also into a tab closed
-        // while the first save was in flight: C6)
-        const adoptClaimed = (note: NoteState | undefined): NoteState | undefined =>
-          note &&
-          summary.owner != null &&
-          summary.ownerEpoch != null &&
-          (note.meta.owner !== summary.owner || note.meta.ownerEpoch !== summary.ownerEpoch)
-            ? {
-                ...note,
-                meta: {
-                  ...note.meta,
-                  owner: summary.owner,
-                  ownerEpoch: summary.ownerEpoch,
-                },
-              }
-            : note;
-        const closedEntry = closed.get(chatId);
-        if (closedEntry) {
-          const closedNote = adoptClaimed(closedEntry.note);
-          if (closedNote && closedNote !== closedEntry.note) closedEntry.note = closedNote;
-        }
         useAgentStore.setState((s) => {
           const chat = s.chats[chatId];
-          const note = s.notes[chatId];
-          const clearError =
-            chat?.saveError || chat?.ownershipRefused || chat?.noteMissing
-              ? {
-                  ...chat,
-                  saveError: null,
-                  ...(chat.ownershipRefused ? { ownershipRefused: false } : {}),
-                  ...(chat.noteMissing ? { noteMissing: false } : {}),
-                }
-              : null;
-          const claimed = adoptClaimed(note);
-          const changedClaim = claimed !== note;
-          if (!clearError && !changedClaim) return s;
+          if (!chat?.saveError && !chat?.ownershipRefused && !chat?.noteMissing) return s;
           return {
-            ...s,
-            ...(clearError ? { chats: { ...s.chats, [chatId]: clearError } } : {}),
-            ...(changedClaim ? { notes: { ...s.notes, [chatId]: claimed! } } : {}),
+            chats: {
+              ...s.chats,
+              [chatId]: {
+                ...chat,
+                saveError: null,
+                ...(chat.ownershipRefused ? { ownershipRefused: false } : {}),
+                ...(chat.noteMissing ? { noteMissing: false } : {}),
+              },
+            },
           };
         });
         // the refusal marker cleared by a successful save reopens the saver for this chat
         if (wasRefused) persistence.saver().reopen(chatId);
         // what the save answers is the chat's summary: known by its id, no listing of the vault
         // (the relatives are listed on open, restore and branch only)
-        followRenamedSummary(summary);
-        // Hidden folders are not watched: reload the note if an editor tab shows it.
+        adoptSummary(summary);
+        // The watcher leaves out what Writer itself wrote: reload the note if an editor tab shows it.
         this.reload(summary.path).catch((e: unknown) =>
           logger.warn("agent", `could not reload the open chat note: ${String(e)}`),
         );
@@ -896,44 +968,128 @@ export function isOwnershipRefusal(message: string): boolean {
   return message.includes(CHAT_OWNERSHIP_REFUSED);
 }
 
-/** One ownership refusal's read-only transition (spec 3.1/3.2): the pane stops saving or running
- *  the chat, this device's session is closed once and the notice is shown. Idempotent: repeated
- *  refusals (a save error after a start refusal, or two start refusals) close nothing twice. */
+export const isHandoffInProgress = (message: string): boolean =>
+  message.includes(CHAT_HANDOFF_IN_PROGRESS);
+
+/** A chat this device may read and not write: another device owns it. No save failed, so it carries
+ *  no `saveError`. What an earlier transition said ("Moved to server.") stays. */
+export function readOnlyChat(chat: Chat, notice?: string): Chat {
+  return {
+    ...chat,
+    state: "ended",
+    ownershipRefused: true,
+    localNotice:
+      notice ?? (chat.ownershipRefused ? chat.localNotice : null) ?? CHAT_OWNERSHIP_REFUSED_NOTICE,
+  };
+}
+
+/** This device stops saving and running the chat: its session is closed, and what waited behind the
+ *  turn with it. */
+function stopHere(chatId: ChatId) {
+  persistence.saver().cancel(chatId);
+  // an in-flight deliver stops at its next await, before start/send/steer
+  stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+  void ensureRuntime()
+    .then((r) => r.client.close({ chatId }))
+    .catch(() => {});
+  recallWaiting(chatId);
+}
+
+/** The one way an open pane becomes read-only: it stops saving and running a chat another device
+ *  owns now (spec 3.1/3.2), and every text no save wrote is back in the composer. Idempotent. */
+export function makeReadOnly(chatId: ChatId, notice?: string) {
+  const current = useAgentStore.getState().chats[chatId];
+  if (!current || current.ownershipRefused) return;
+  stopHere(chatId);
+  useAgentStore.setState((s) => withChat(s, chatId, readOnlyChat(s.chats[chatId]!, notice)));
+  giveBack(chatId);
+}
+
+/** A save or a start was refused because another device owns the chat: read-only, with the refusal
+ *  as the save's error, and the new owner's transcript when it can be followed. Repeated refusals
+ *  close nothing twice. */
 export function applyOwnershipRefusal(chatId: ChatId): void {
   const current = useAgentStore.getState().chats[chatId];
   if (!current) return;
-  if (!current.ownershipRefused) {
-    persistence.saver().cancel(chatId);
-    // an in-flight deliver stops at its next await, before start/send/steer
-    stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-    // stop the CLI session that is still running here; a refusal already past is idempotent
-    void ensureRuntime()
-      .then((r) => r.client.close({ chatId }))
-      .catch(() => {});
+  makeReadOnly(chatId);
+  if (current.saveError !== CHAT_OWNERSHIP_REFUSED)
+    useAgentStore.setState((s) =>
+      withChat(s, chatId, { ...s.chats[chatId]!, saveError: CHAT_OWNERSHIP_REFUSED }),
+    );
+  if (!current.ownershipRefused) void followNewOwner(chatId);
+}
+
+/** The note of a chat that just went read-only names who took it: the pane follows that device. */
+async function followNewOwner(chatId: ChatId) {
+  try {
+    const { markdown, readOnly } = await persistence.history.peek(chatId);
+    if (readOnly) followOwner(chatId, parseChatNote(markdown));
+  } catch (e) {
+    logger.log("debug", "agent", `could not read who owns the chat: ${classifyStartError(e).kind}`);
   }
+}
+
+/** The pane holds the owner its note names, and attaches the live follow when a contributor serves
+ *  that device (`remote-chat.ts` decides, and whether it is offline). */
+function followOwner(chatId: ChatId, doc: ChatNoteDoc) {
+  const { owner, ownerEpoch, ownerAt } = doc.meta;
   useAgentStore.setState((s) => {
-    const chat = s.chats[chatId];
-    if (!chat) return s;
-    if (
-      chat.state === "ended" &&
-      chat.ownershipRefused === true &&
-      chat.saveError === CHAT_OWNERSHIP_REFUSED &&
-      chat.localNotice === CHAT_OWNERSHIP_REFUSED_NOTICE
-    )
-      return s;
+    const note = s.notes[chatId];
+    if (!note || (note.meta.owner === owner && note.meta.ownerEpoch === ownerEpoch)) return s;
+    return {
+      notes: {
+        ...s.notes,
+        [chatId]: { ...note, meta: { ...note.meta, owner, ownerEpoch, ownerAt } },
+      },
+    };
+  });
+  attachToOwner(chatId, owner ?? null);
+}
+
+function attachToOwner(chatId: ChatId, owner: string | null): void {
+  if (owner) attachToOwners([{ chatId, owner }]);
+}
+
+/** Several chats at once: each owner is asked for once, however many of them it has. */
+function attachToOwners(chats: { chatId: ChatId; owner: string }[]): void {
+  if (chats.length === 0) return;
+  void import("./remote-chat").then((m) => {
+    const resolve = m.oncePerOwner();
+    for (const { chatId, owner } of chats) m.ensureRemoteChatAttached(chatId, owner, resolve);
+  });
+}
+
+/** The chat is this device's again (a take over, or a note on disk that names it): the pane shows
+ *  that note, may write it, and saves again. The host's session is never resumed here: Rust took
+ *  its id out of the note at the handoff. */
+export function adoptOwnedNote(chatId: ChatId, markdown: string): void {
+  const doc = parseChatNote(markdown);
+  useAgentStore.setState((s) => {
+    const existing = s.chats[chatId];
+    if (!existing) return s;
+    const base = chatFromNote(doc, { projectPath: existing.projectPath });
+    const choice = savedModelChoice(doc.meta, base.backendId);
+    const chatModels = omitKey(s.chatModels, chatId);
     return {
       chats: {
         ...s.chats,
         [chatId]: {
-          ...chat,
-          state: "ended" as const,
-          ownershipRefused: true,
-          saveError: CHAT_OWNERSHIP_REFUSED,
-          localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
+          ...base,
+          session: null,
+          resumeSessionId: doc.meta.sessionId ?? null,
+          ownershipRefused: false,
+          state: "idle",
+          saveError: null,
+          localNotice: null,
+          remoteError: null,
         },
       },
+      notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
+      chatModels: choice ? { ...chatModels, [chatId]: choice } : chatModels,
     };
   });
+  // the refusal's cancel is sticky: without this no later save would be written
+  persistence.saver().reopen(chatId);
 }
 
 /** Does an error text mean the chat note disappeared from disk (not an ownership handoff)? */
@@ -942,15 +1098,12 @@ export function isChatMissing(message: string): boolean {
 }
 
 /** A saved note is missing: stop saving/running this pane and show the separate missing-note
- *  state offering to save the transcript as a new note. Idempotent. */
+ *  state offering to save the transcript as a new note. The messages sent are in that transcript;
+ *  what was never sent is back in the composer. Idempotent. */
 export function applyNoteMissing(chatId: ChatId): void {
   const current = useAgentStore.getState().chats[chatId];
   if (!current) return;
-  persistence.saver().cancel(chatId);
-  stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-  void ensureRuntime()
-    .then((r) => r.client.close({ chatId }))
-    .catch(() => {});
+  stopHere(chatId);
   useAgentStore.setState((s) => {
     const chat = s.chats[chatId];
     if (!chat) return s;
@@ -975,6 +1128,7 @@ export function applyNoteMissing(chatId: ChatId): void {
       },
     };
   });
+  giveBack(chatId, neverSent);
 }
 
 /** A save failure: ownership refusal or a vanished note also stops this device's session for the
@@ -1007,62 +1161,13 @@ export function discardDeletedChat(chatId: ChatId): void {
 }
 
 /** A host took the chat over (`ownership.request` accepted, Matrix `/take`): the pane goes
- *  read-only with the "Moved to server" notice instead of failing its next save. */
+ *  read-only with the "Moved to server" notice instead of failing its next save, and follows it. */
 export function applyMovedToServer(chatId: ChatId): void {
-  const current = useAgentStore.getState().chats[chatId];
-  if (!current) return;
-  persistence.saver().cancel(chatId);
-  stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-  useAgentStore.setState((s) => {
-    const chat = s.chats[chatId];
-    if (!chat) return s;
-    return {
-      chats: {
-        ...s.chats,
-        [chatId]: {
-          ...chat,
-          state: "ended" as const,
-          ownershipRefused: true,
-          saveError: CHAT_OWNERSHIP_REFUSED,
-          localNotice: "Moved to server.",
-        },
-      },
-    };
-  });
+  makeReadOnly(chatId, "Moved to server.");
+  void followNewOwner(chatId);
 }
 
 onChatMovedToServer(applyMovedToServer);
-
-/** This device owns the chat again: the pane takes the note with its new owner keys, editable. */
-export function adoptOwnedNote(chatId: ChatId, markdown: string): void {
-  const doc = parseChatNote(markdown);
-  useAgentStore.setState((s) => {
-    const existing = s.chats[chatId];
-    if (!existing) return s;
-    const base = chatFromNote(doc, { projectPath: existing.projectPath });
-    const choice = savedModelChoice(doc.meta, base.backendId);
-    const chatModels = omitKey(s.chatModels, chatId);
-    return {
-      chats: {
-        ...s.chats,
-        [chatId]: {
-          ...base,
-          session: null,
-          resumeSessionId: doc.meta.sessionId ?? null,
-          ownershipRefused: false,
-          state: "idle",
-          saveError: null,
-          localNotice: null,
-          remoteError: null,
-        },
-      },
-      notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
-      chatModels: choice ? { ...chatModels, [chatId]: choice } : chatModels,
-    };
-  });
-  // the refusal's cancel is sticky: without this no later save would be written
-  persistence.saver().reopen(chatId);
-}
 
 /** The server did not take the chat: the note names this device again, at a newer epoch, which
  *  the open pane must know before it saves. */
@@ -1070,6 +1175,8 @@ export async function applyChatReturned(chatId: ChatId, message: string): Promis
   try {
     const { markdown } = await persistence.history.load(chatId);
     void import("./remote-chat").then((m) => m.stopFollow(chatId));
+    // a declined move never made the pane read-only: what the note lacks goes to the composer first
+    makeReadOnly(chatId);
     adoptOwnedNote(chatId, markdown);
   } catch (e) {
     logger.warn("agent", `could not read a returned chat: ${classifyStartError(e).kind}`);
@@ -1106,6 +1213,7 @@ export function configureChatPersistenceForTests(opts: {
   persistence.titleAttempts = new Set();
   sending.clear();
   closed.clear();
+  unsaved.clear();
   persistence.history = opts.history ?? chatHistoryClient;
   persistence.delayMs = opts.delayMs ?? 500;
   persistence.reload = opts.reload ?? reloadChatNoteIfOpen;
@@ -1319,38 +1427,74 @@ export async function reloadChatSession(chatId: ChatId): Promise<string | null> 
   }
 }
 
-/** A summary Rust answered with: the chat's note may have been renamed to its new title, so what
- *  holds the old path (the editor tab) follows, and the family store knows the new one. The old
- *  path is what the family store last adopted (every save's answer). */
-function followRenamedSummary(summary: ChatSummary) {
+/** A summary Rust answered with (a save, an action, a title), the one place that takes it in. The
+ *  chat's note may have been renamed to its new title, so what holds the old path (the editor tab)
+ *  follows, and the family store knows the new one (`from`: the old path, by default what that
+ *  store last adopted). And Rust may have claimed the note for this device (a new or legacy note, a
+ *  replaced device id): the note of the tab, open or just closed, takes the owner, so its next save
+ *  sends the expectation that matches. */
+export function adoptSummary(summary: ChatSummary, from?: string): void {
+  const { chatId, owner, ownerEpoch } = summary;
   const family = useChatFamilyStore.getState();
-  const from = family.byId[summary.chatId]?.path;
-  if (from) followChatNoteRename(from, summary.path);
+  const old = from ?? family.byId[chatId]?.path;
+  if (old) followChatNoteRename(old, summary.path);
   family.adopt(summary);
+  if (owner == null || ownerEpoch == null) return;
+  const claimed = (note: NoteState): NoteState =>
+    note.meta.owner === owner && note.meta.ownerEpoch === ownerEpoch
+      ? note
+      : { ...note, meta: { ...note.meta, owner, ownerEpoch } };
+  const entry = closed.get(chatId);
+  if (entry) entry.note = claimed(entry.note);
+  useAgentStore.setState((s) => {
+    const note = s.notes[chatId];
+    const next = note && claimed(note);
+    return !next || next === note ? s : { notes: { ...s.notes, [chatId]: next } };
+  });
 }
 
-/** A chat note changed on disk without the pane writing it (a rename of a note it links to
- *  rewrote a link in a message): an open chat that is quiet takes the note's messages, because its
- *  next save writes its own text over the body and would put the old link back. A chat that is
- *  running, or has a save pending, keeps its own text (its save wins). `absPath` is the changed
- *  file as the watcher names it. Returns whether the chat took the note. */
+/** A chat note changed on disk without the pane writing it: the chat open in the pane takes it in
+ *  (`syncChatFromNote`). `absPath` is the changed file as the watcher names it. Returns whether the
+ *  chat took the note. */
 export async function syncOpenChatFromDisk(absPath: string): Promise<boolean> {
   const root = useWorkspaceStore.getState().root;
   const prefix = root ? `${root.replace(/\/+$/, "")}/` : null;
   if (!prefix || !absPath.startsWith(prefix)) return false;
   const rel = absPath.slice(prefix.length);
   const byId = useChatFamilyStore.getState().byId;
-  const quiet = (id: ChatId) => {
-    const chat = useAgentStore.getState().chats[id];
-    return !!chat && !isBusy(chat) && !persistence.saver().pending(id);
-  };
   const chatId = Object.keys(useAgentStore.getState().chats).find((id) => byId[id]?.path === rel);
-  if (!chatId || !quiet(chatId)) return false;
+  return chatId ? syncChatFromNote(chatId) : false;
+}
+
+/** Reads the note of an open chat again and takes in what another program changed. Its owner: the
+ *  pane goes read-only when another device has the chat now, and is editable again when this one
+ *  has. Its messages (a rename of a note it links to rewrote a link in one): a quiet chat takes
+ *  them, because its next save writes its own text over the body and would put the old link back. A
+ *  chat that is running, or has a save pending, keeps its own text (its save wins). */
+export async function syncChatFromNote(chatId: ChatId): Promise<boolean> {
+  const refused = () => useAgentStore.getState().chats[chatId]?.ownershipRefused === true;
+  const quiet = () => {
+    const chat = useAgentStore.getState().chats[chatId];
+    // a read-only chat has no turn or save of its own to protect
+    return !!chat && (refused() || (!isBusy(chat) && !persistence.saver().pending(chatId)));
+  };
+  if (!quiet()) return false;
   // a peek: nothing is recorded as adopted until the pane has taken the text
-  const { markdown } = await persistence.history.peek(chatId);
+  const { markdown, readOnly } = await persistence.history.peek(chatId);
   // the chat may have started a turn or a save while the note was read: then it wins
-  if (!quiet(chatId)) return false;
-  const disk = noteStateFromDoc(parseChatNote(markdown));
+  if (!quiet()) return false;
+  const doc = parseChatNote(markdown);
+  if (readOnly === true) {
+    makeReadOnly(chatId);
+    followOwner(chatId, doc);
+  } else if (readOnly === false && refused()) {
+    void import("./remote-chat").then((m) => m.stopFollow(chatId));
+    adoptOwnedNote(chatId, markdown);
+    return true;
+  }
+  // a message whose save failed is only in the pane: the disk's text would drop it
+  if (unsaved.of(chatId).some((t) => !t.inSave)) return false;
+  const disk = noteStateFromDoc(doc);
   const note = useAgentStore.getState().notes[chatId];
   if (!note || JSON.stringify(disk.messages) === JSON.stringify(savedMessages(note))) return false;
   useAgentStore.setState((s) =>
@@ -1372,10 +1516,18 @@ export async function syncOpenChatFromDisk(absPath: string): Promise<boolean> {
   return true;
 }
 
+/** `syncChatFromNote` for a chat whose owner may have changed, where a note that cannot be read
+ *  changes nothing. */
+export async function refreshOwnership(chatId: ChatId): Promise<void> {
+  await syncChatFromNote(chatId).catch((e: unknown) =>
+    logger.warn("agent", `could not read the chat note again: ${classifyStartError(e).kind}`),
+  );
+}
+
 /** Show a title Rust applied to the note: the tab title and the note's flags, with no focus
  *  change. A chat that is not open in the pane changes nothing here (its note is the truth). */
 function adoptTitleSummary(chatId: ChatId, summary: ChatSummary) {
-  followRenamedSummary(summary);
+  adoptSummary(summary);
   useAgentStore.setState((s) => {
     const current = s.chats[chatId];
     const applied = current && applyTitleSummary(current, s.notes[chatId], summary);
@@ -1439,6 +1591,28 @@ function keepBranch(fresh: NoteState, old: NoteState): NoteState {
     },
     extraFrontmatter: old.extraFrontmatter,
   };
+}
+
+/** The transcript of a chat whose note was gone is saved again. The note may be back meanwhile (a
+ *  sync, a Git checkout): then the chat goes on in it under the owner it names. */
+async function saveAsNewNote(chatId: ChatId) {
+  const back = await persistence.history.peek(chatId).catch(() => null);
+  const s = useAgentStore.getState();
+  if (!s.chats[chatId] || s.chats[chatId]!.noteMissing) return;
+  if (back?.readOnly === true) {
+    makeReadOnly(chatId);
+    followOwner(chatId, parseChatNote(back.markdown));
+    return;
+  }
+  if (back?.readOnly === false) {
+    const { owner, ownerEpoch } = parseChatNote(back.markdown).meta;
+    const note = s.notes[chatId]!;
+    useAgentStore.setState({
+      notes: { ...s.notes, [chatId]: { ...note, meta: { ...note.meta, owner, ownerEpoch } } },
+    });
+  }
+  persistence.saver().reopen(chatId);
+  scheduleSave(chatId);
 }
 
 /** The parent chats' summaries for the surfaces that draw relatives: what the pane lists now. */
@@ -1550,7 +1724,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       replay?: boolean;
       steer?: boolean;
       queue?: string;
-      onOwnershipRefused?: () => void;
+      /** The message as it was typed, for the composer to show again (default: text and refs). */
+      draft?: SentDraft;
+      /** The message this one is sent instead of: the same text, which is never two (Retry, a
+       *  replay). */
+      replaces?: MessageId;
     } = {},
   ) {
     const before = get().chats[chatId];
@@ -1564,6 +1742,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
             })
           : s,
       );
+      if (opts.queue) dropChip(chatId);
+      if (!opts.replaces) returnToDraft(chatId, opts.draft ?? draftOf({ text, context }));
       return;
     }
     const live = before.session !== null && before.state !== "ended" && before.state !== "error";
@@ -1589,6 +1769,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
       });
     const flight: Sending = { chatId, dropped: false, taken: false, stopMissed: false };
     sending.set(messageId, flight);
+    const replaced = opts.replaces && unsaved.resend(chatId, opts.replaces, messageId);
+    const draft = (replaced && replaced.draft) || opts.draft || draftOf({ text, context });
+    // (a queued line is the chip's, and a replaced message without an entry is in the saved note)
+    if (!opts.queue && !opts.replaces) unsaved.add(chatId, messageId, draft);
     // the note has it at once, marked `unsent` until the backend takes it
     if (!opts.queue) scheduleSave(chatId);
     // one line per await: a send that never reaches the backend is told from the log alone
@@ -1607,12 +1791,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // the steer card was shown as sent: it says it was not, as when the backend refuses it
       if (opts.steer) {
         get().ingest(chatId, [{ type: "steer-undelivered", messageId } as AgentEvent], now.lastSeq);
+        // nobody stopped it, its note went missing: "Save as new note" writes it, as not sent
+        if (now.noteMissing) return;
         // and the note forgets it, folded into the history or still waiting for the turn's end
         set((s) =>
           s.notes[chatId]
             ? { notes: { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) } }
             : s,
         );
+        // the user stopped it, so no later handoff brings it back; one stopped by the handoff itself
+        // is given back there
+        if (!now.ownershipRefused) unsaved.take(chatId, (t) => t.messageId === messageId);
       }
     };
     const lap = (what: string) =>
@@ -1724,12 +1913,28 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (isOwnershipRefusal(message)) {
         if (opts.queue) revertLine(chatId, messageId);
         applyOwnershipRefusal(chatId);
-        opts.onOwnershipRefused?.();
         return;
       }
       if (opts.queue) {
         // the running turn is fine: the message goes back to waiting in Writer
         revertLine(chatId, messageId);
+        return;
+      }
+      if (isHandoffInProgress(message)) {
+        // the chat is on its way to a server and takes no message: this one was never sent
+        set((s) => {
+          const chat = takeBackMessage(s.chats[chatId]!, messageId);
+          return {
+            // (the turn a steer was for still runs)
+            ...withChat(s, chatId, opts.steer ? chat : { ...chat, state: "idle" }),
+            notes: s.notes[chatId]
+              ? { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) }
+              : s.notes,
+          };
+        });
+        // also when a save wrote it meanwhile: the next one takes it out of the note again
+        unsaved.take(chatId, (t) => t.messageId === messageId);
+        returnToDraft(chatId, draft);
         return;
       }
       if (!opts.replay && !live && resumeSessionId !== null && isSessionMissing(message)) {
@@ -1831,7 +2036,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const chat = get().chats[chatId];
     const last = chat?.turns[chat.turns.length - 1];
     if (!chat || !last?.user) return;
-    const { text, context } = last.user;
+    const { text, context, messageId } = last.user;
     set((s) => {
       const c = s.chats[chatId]!;
       const note = s.notes[chatId];
@@ -1848,7 +2053,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         resuming: { ...s.resuming, [chatId]: false },
       };
     });
-    await deliver(chatId, text, context, { replay: true });
+    await deliver(chatId, text, context, { replay: true, replaces: messageId });
   }
 
   // ---- messages sent while a turn runs (Enter): the chip, and the line written to the CLI ----
@@ -1863,16 +2068,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
   }
 
   /** A written line the CLI no longer holds (its write failed, it was lost or stopped): the chip
-   *  waits in Writer again, and goes out as an ordinary message once the chat is idle. */
+   *  waits in Writer again, and goes out as an ordinary message once the chat is idle. A line that
+   *  is not the chip's any more (a later message is) goes back to the composer. */
   function revertLine(chatId: ChatId, messageId: string) {
-    set((s) => {
-      const chip = s.queued[chatId];
-      return {
-        written: omitKey(s.written, messageId),
-        queued:
-          chip?.id === messageId ? { ...s.queued, [chatId]: { ...chip, id: null } } : s.queued,
-      };
-    });
+    const line = get().written[messageId];
+    const chip = get().queued[chatId];
+    set((s) => ({
+      written: omitKey(s.written, messageId),
+      queued: chip?.id === messageId ? { ...s.queued, [chatId]: { ...chip, id: null } } : s.queued,
+    }));
+    if (line && chip?.id !== messageId) returnToDraft(chatId, draftOf(line));
     flushHeld(chatId);
   }
 
@@ -1917,13 +2122,22 @@ export const useAgentStore = create<AgentState>((set, get) => {
    *  shows the merged text at once (`appendTail`), then `reconcileLine` takes the line still
    *  waiting in the CLI back and writes it again joined; one the CLI took in the meantime stays
    *  what it is (its card) and the new text waits as its own chip. */
-  function queueMessage(chatId: ChatId, text: string, context: ContextRef[]): Promise<void> {
+  function queueMessage(
+    chatId: ChatId,
+    text: string,
+    context: ContextRef[],
+    draft: SentDraft,
+  ): Promise<void> {
     const gen = removals.get(chatId) ?? 0;
     if (get().queued[chatId]?.id) {
       appendTail(chatId, { text, context });
       return inOrder(chatId, () => reconcileLine(chatId, gen));
     }
+    // nothing shows it until its turn comes
+    const waiting = unsaved.add(chatId, null, draft);
     return inOrder(chatId, async () => {
+      // the composer has it again: the chat went away meanwhile
+      if (unsaved.take(chatId, (t) => t === waiting).length === 0) return;
       const chat = get().chats[chatId];
       const chip = get().queued[chatId];
       if (!chat) return;
@@ -1945,7 +2159,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       } else if (canSteer(chat)) await writeLine(chatId, text, context);
       else if (isBusy(chat)) {
         set((s) => ({ queued: { ...s.queued, [chatId]: { text, context, id: null } } }));
-      } else await deliver(chatId, text, context);
+      } else await deliver(chatId, text, context, { draft });
     });
   }
 
@@ -2009,6 +2223,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     modelPending: {},
     notes: {},
     resuming: {},
+    movingToServer: {},
     historyError: null,
     branching: null,
     skills: {},
@@ -2169,14 +2384,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
       runtime?.pump.forget(chatId);
       useCardAnswers.getState().forgetChat(chatId);
       void persistence.saver().flush(chatId);
+      // what is in no note waits for the tab to be opened again
+      recallWaiting(chatId);
+      const draft = get().drafts[chatId];
+      if (draft && hasChatStarted(chat) && (draft.text.trim() || draft.mentions.length > 0))
+        unsaved.add(chatId, null, draft);
       set((s) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
         const { [chatId]: _d, ...drafts } = s.drafts;
-        const { [chatId]: _q, ...queued } = s.queued;
-        const written = Object.fromEntries(
-          Object.entries(s.written).filter(([, line]) => line.chatId !== chatId),
-        );
         const { [chatId]: _m, ...modes } = s.modes;
         const { [chatId]: _cm, ...chatModels } = s.chatModels;
         const { [chatId]: _mp, ...modelPending } = s.modelPending;
@@ -2191,8 +2407,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
           chats,
           order,
           drafts,
-          queued,
-          written,
           modes,
           chatModels,
           modelPending,
@@ -2212,6 +2426,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       closed.delete(chatId);
       persistence.saver().cancel(chatId);
+      recallWaiting(chatId);
+      unsaved.clear(chatId);
       if (hasChatStarted(chat) || chat.opening) {
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
@@ -2223,10 +2439,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
         const { [chatId]: _d, ...drafts } = s.drafts;
-        const { [chatId]: _q, ...queued } = s.queued;
-        const written = Object.fromEntries(
-          Object.entries(s.written).filter(([, line]) => line.chatId !== chatId),
-        );
         const { [chatId]: _m, ...modes } = s.modes;
         const { [chatId]: _cm, ...chatModels } = s.chatModels;
         const { [chatId]: _mp, ...modelPending } = s.modelPending;
@@ -2241,8 +2453,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
           chats,
           order,
           drafts,
-          queued,
-          written,
           modes,
           chatModels,
           modelPending,
@@ -2255,18 +2465,19 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (get().order.length === 0) get().newChat();
     },
     saveMissingChatAsNewNote: (chatId) => {
-      const note = get().notes[chatId];
-      const chat = get().chats[chatId];
-      if (!note || !chat) return;
+      if (!get().notes[chatId] || !get().chats[chatId]) return;
       set((s) => {
-        const current = s.chats[chatId];
-        const currentNote = s.notes[chatId];
-        if (!current || !currentNote) return s;
+        const current = s.chats[chatId]!;
+        const currentNote = s.notes[chatId]!;
         return {
           chats: {
             ...s.chats,
             [chatId]: {
               ...current,
+              // its session was closed when the note went missing: the next message starts one that
+              // goes on from it
+              session: null,
+              resumeSessionId: current.session?.sessionId ?? current.resumeSessionId,
               noteMissing: false,
               saveError: null,
               localNotice: null,
@@ -2282,8 +2493,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           },
         };
       });
-      persistence.saver().reopen(chatId);
-      scheduleSave(chatId);
+      void saveAsNewNote(chatId);
     },
     selectChat: (chatId) => {
       if (!get().chats[chatId]) return;
@@ -2372,28 +2582,34 @@ export const useAgentStore = create<AgentState>((set, get) => {
         }
         return;
       }
-      const draftNow = get().drafts[chatId] ?? EMPTY_DRAFT;
+      const inComposer = get().drafts[chatId] ?? EMPTY_DRAFT;
+      // a message that is not the composer's (the Retry of a steer) leaves what is typed there
+      const composed = !inComposer.text.trim() || inComposer.text.trim() === text;
+      const draftNow = composed
+        ? inComposer
+        : { ...EMPTY_DRAFT, activeNote: inComposer.activeNote };
       const context = contextForSend(draftNow, text);
       if (selectionsOverCap(draftNow, text)) showSelectionLimitNotice();
       // Clear the draft now; the mentions and the selection flag are consumed, the active-note
       // choice persists.
-      get().setDraft(chatId, {
-        text: "",
-        mentions: [],
-        parked: [],
-        removedSelections: [],
-      });
-      const restoreDraft = () => get().setDraft(chatId, { ...draftNow, text });
+      if (composed)
+        get().setDraft(chatId, {
+          text: "",
+          mentions: [],
+          parked: [],
+          removedSelections: [],
+        });
+      const draft: SentDraft = { ...draftNow, text };
       if (opts.steer && canSteer(chat)) {
-        await deliver(chatId, text, context, { steer: true, onOwnershipRefused: restoreDraft });
+        await deliver(chatId, text, context, { steer: true, draft });
         return;
       }
       // a message already waiting, or a turn that runs: the chip (see `queueMessage`)
       if (isBusy(chat) || get().queued[chatId]) {
-        await queueMessage(chatId, text, context);
+        await queueMessage(chatId, text, context, draft);
         return;
       }
-      await deliver(chatId, text, context, { onOwnershipRefused: restoreDraft });
+      await deliver(chatId, text, context, { draft });
     },
     sendNow: async (rawText) => {
       if (rawText.trim()) return get().sendMessage(rawText, { steer: true });
@@ -2401,6 +2617,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = chatId ? get().chats[chatId] : null;
       const queued = chatId ? get().queued[chatId] : undefined;
       if (!chatId || !chat || !queued || !(canSteer(chat) || !isBusy(chat))) return;
+      if (chat.remotePending) return;
       if (chat.ownershipRefused) {
         set((s) =>
           s.chats[chatId]
@@ -2422,8 +2639,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
         }
         if (!gone) return;
       }
+      // what the chip holds now: more was added to it, or it was given back, while the CLI was asked
+      const chip = get().queued[chatId];
+      const now = get().chats[chatId];
+      if (!now || !chip || chip.id !== queued.id) return;
       dropChip(chatId);
-      await deliver(chatId, queued.text, queued.context, { steer: canSteer(chat) });
+      await deliver(chatId, chip.text, chip.context, { steer: canSteer(now) });
     },
     hideSessionChanges: (chatId) =>
       set((s) => {
@@ -2627,7 +2848,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
     retry: async () => {
       const chatId = get().activeChatId;
       const chat = chatId ? get().chats[chatId] : null;
-      if (!chatId || !chat || isBusy(chat)) return;
+      // (a chat that takes no message keeps the one it shows)
+      if (!chatId || !chat || isBusy(chat) || chat.ownershipRefused || chat.noteMissing) return;
       const last = [...chat.turns].reverse().find((t) => t.user);
       if (!last?.user) return;
       set((s) => {
@@ -2638,11 +2860,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
         const again = isUnsent(note, id);
         const open = { ...s.chats[chatId]!, error: null, state: "idle" as const };
         return {
-          ...withChat(s, chatId, again ? takeBackTurn(open, id) : open),
+          ...withChat(s, chatId, again ? takeBackMessage(open, id) : open),
           ...(note && again ? { notes: { ...s.notes, [chatId]: unrecordSend(note, id) } } : {}),
         };
       });
-      await deliver(chatId, last.user.text, last.user.context);
+      await deliver(chatId, last.user.text, last.user.context, {
+        replaces: last.user.messageId,
+      });
     },
     detectBinary: async (backendId, override) => {
       const backend = backendOrDefault(backendId);
@@ -2681,7 +2905,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
         : incoming.filter((e) => e.type !== "turn-changes" && e.type !== "session-changes");
       const now = Date.now();
       let finished = false;
-      let received = false;
+      const received: [MessageId, WrittenLine][] = [];
+      const lost: WrittenLine[] = [];
       const refused = refusedModelFrom(events);
       set((s) => {
         const chat = s.chats[chatId];
@@ -2708,11 +2933,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
         let queued = s.queued;
         for (const e of events) {
           if (e.type !== "message-received" && e.type !== "steer-undelivered") continue;
-          if (!line(e.messageId)) continue;
+          const gone = line(e.messageId);
+          if (!gone) continue;
           written = omitKey(written, e.messageId);
-          received = received || e.type === "message-received";
+          if (e.type === "message-received") received.push([e.messageId, gone]);
           const chip = queued[chatId];
-          if (chip?.id !== e.messageId) continue;
+          if (chip?.id !== e.messageId) {
+            // a later message is the chip: nothing else shows this one
+            if (e.type === "steer-undelivered") lost.push(gone);
+            continue;
+          }
           // the tail not written yet (a merge was under way) is all that is left waiting
           if (e.type === "message-received") {
             queued = chip.tail
@@ -2748,6 +2978,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       });
       // Side effects after set(): tell the send in flight, recover a lost CLI session, save, send
       // the queued message.
+      // a line the CLI took is a message of the note, and no save has written it
+      for (const [id, text] of received) unsaved.add(chatId, id, draftOf(text));
+      for (const text of lost) returnToDraft(chatId, draftOf(text));
+      // a closed session takes nothing back and runs nothing: what waited in it is the user's again
+      if (
+        events.some((e) => e.type === "session-ended") &&
+        get().chats[chatId]?.state === "ended"
+      ) {
+        recallWaiting(chatId);
+        giveBack(chatId, neverSent);
+      }
       for (const e of events) {
         const flight = e.type === "steer-undelivered" ? sending.get(e.messageId) : undefined;
         if (flight) flight.dropped = true;
@@ -2771,7 +3012,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (finished) {
         scheduleSave(chatId);
         void maybeAutoTitle(chatId);
-      } else if (received) scheduleSave(chatId);
+      } else if (received.length > 0) scheduleSave(chatId);
       flushHeld(chatId);
     },
 
@@ -2821,13 +3062,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
         try {
           const { summary, markdown, readOnly } = await persistence.history.load(ref.chatId);
           const doc = parseChatNote(markdown);
-          const chat = chatFromNote(doc, summary);
-          if (readOnly) {
-            chat.ownershipRefused = true;
-            chat.state = "ended";
-            chat.saveError = CHAT_OWNERSHIP_REFUSED;
-            chat.localNotice = CHAT_OWNERSHIP_REFUSED_NOTICE;
-          }
+          const own = chatFromNote(doc, summary);
+          const chat = readOnly ? readOnlyChat(own) : own;
           if (!doc.meta.sessionId && ref.sessionId) chat.resumeSessionId = ref.sessionId;
           restored.push({
             chat,
@@ -2876,13 +3112,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
           return { chats, notes, chatModels, order, activeChatId: current ?? wanted };
         });
         // a restored chat is opened again on this device: no old refusal's sticky cancel stays
-        for (const id of installedIds) {
-          persistence.saver().reopen(id);
-          const entry = restored.find((r) => r.chat.chatId === id);
-          if (entry && get().chats[id]?.ownershipRefused && entry.owner) {
-            ensureRemoteAttached(id, entry.owner);
-          }
-        }
+        for (const id of installedIds) persistence.saver().reopen(id);
+        attachToOwners(
+          installedIds.flatMap((chatId) => {
+            const owner = restored.find((r) => r.chat.chatId === chatId)?.owner;
+            return owner && get().chats[chatId]?.ownershipRefused ? [{ chatId, owner }] : [];
+          }),
+        );
       }
       // No chat came back and the first tab is still empty: it starts in the remembered project.
       const first = get().activeChatId ? get().chats[get().activeChatId!] : undefined;
@@ -2901,10 +3137,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (known && !known.opening) {
         usePaneStore.getState().setOpen(true);
         get().selectChat(chatId);
-        // a restored read-only chat whose live follow is not attached yet re-evaluates now
-        const owner = known.remoteInfo?.ownerDeviceId ?? get().notes[chatId]?.meta.owner ?? null;
-        if (known.ownershipRefused && owner) ensureRemoteAttached(chatId, owner);
-        return Promise.resolve();
+        return known.ownershipRefused ? reopenReadOnly(chatId) : Promise.resolve();
       }
       // one open per chat: a repeat click shows the tab again and waits for the same read
       const pending = openingChats.get(chatId);
@@ -3100,11 +3333,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
     usePaneStore.getState().setOpen(true);
   }
 
-  /** Attaches live follow to a read-only chat with an owner through the one neutral path
-   *  (`remote-chat` decides whether a contributor serves the owner and whether it is offline). */
-  function ensureRemoteAttached(chatId: ChatId, owner: string | null): void {
-    if (!owner) return;
-    void import("./remote-chat").then((m) => m.ensureRemoteChatAttached(chatId, owner));
+  /** A read-only tab opened again from History: its note says who owns the chat now, and the follow
+   *  is attached if it is not live. */
+  async function reopenReadOnly(chatId: ChatId): Promise<void> {
+    await refreshOwnership(chatId);
+    const chat = get().chats[chatId];
+    if (chat?.ownershipRefused)
+      attachToOwner(
+        chatId,
+        get().notes[chatId]?.meta.owner ?? chat.remoteInfo?.ownerDeviceId ?? null,
+      );
   }
 
   /** Reads the note of the tab `showOpeningChat` opened and fills the tab in; a read that fails
@@ -3132,20 +3370,22 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (entry && entry.root === useWorkspaceStore.getState().root) {
         doc = { ...doc, messages: adoptDelivery(noteStateFromDoc(doc), entry.note).messages };
       }
-      const chat = chatFromNote(doc, summary);
-      if (readOnly) {
-        chat.ownershipRefused = true;
-        chat.state = "ended";
-        chat.saveError = CHAT_OWNERSHIP_REFUSED;
-        chat.localNotice = CHAT_OWNERSHIP_REFUSED_NOTICE;
-      }
+      const own = chatFromNote(doc, summary);
+      const chat = readOnly ? readOnlyChat(own) : own;
       markOpen(chatId, "parse", chat.turns.length);
       const savedChoice = savedModelChoice(doc.meta, chat.backendId);
+      let filled = false;
       set((s) => {
         // the tab was closed while it loaded, or the chat came another way: nothing to fill in
         if (!s.chats[chatId]?.opening) return s;
+        filled = true;
         return {
-          chats: { ...s.chats, [chatId]: chat },
+          chats: {
+            ...s.chats,
+            [chatId]: s.movingToServer[chatId]
+              ? { ...chat, remotePending: "moving-to-server" as const }
+              : chat,
+          },
           notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
           chatModels: savedChoice ? { ...s.chatModels, [chatId]: savedChoice } : s.chatModels,
           historyError: null,
@@ -3153,8 +3393,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
             s.activeChatId === chatId ? s.focusComposerTick + 1 : s.focusComposerTick,
         };
       });
+      if (filled) {
+        // the note says which of the texts the closed tab left it holds; the others come back
+        unsaved.take(
+          chatId,
+          (t) => !t.inSave && t.messageId !== null && markdown.includes(t.messageId),
+        );
+        giveBack(chatId);
+      }
       if (readOnly) {
-        ensureRemoteAttached(chatId, summary.owner ?? null);
+        attachToOwner(chatId, summary.owner ?? null);
       }
       markOpen(chatId, "store");
       logger.log(
@@ -3239,6 +3487,10 @@ function wireAgentStore(ctx: FeatureContext) {
     if (s.usable !== prev.usable) reresolveUntouchedChats();
   });
   ctx.onDispose(agentBackendContributions.subscribe(reresolveUntouchedChats));
+  // ... or when the projects load or one gets another default agent
+  ctx.subscribe(useProjectsStore, (s, prev) => {
+    if (s.projects !== prev.projects || s.archived !== prev.archived) reresolveUntouchedChats();
+  });
   // A program path changed (Settings, Locate, Choose binary): look again, for the not-found card
   // and for which backends are usable.
   ctx.subscribe(useSettingsStore, (s, prev) => {
@@ -3294,6 +3546,7 @@ function resetAgentStore() {
   for (const id of Object.keys(useAgentStore.getState().chats)) void persistence.saver().flush(id);
   // the off/on cycle starts clean: no sticky cancel from a refusal outlives the feature
   persistence.instance?.reset();
+  unsaved.clear();
   teardownRuntime();
   runtimeStarting = null;
   chatRestore.reset(chatRestore.io, chatRestore.delayMs);

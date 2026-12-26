@@ -6,9 +6,35 @@ import manifest from "../feature.json";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
+/** The one list of what this page is built for and the generated bindings do not carry yet, by the
+ *  names the bindings will have. The page works without each: a missing command hides its button, a
+ *  missing field its control or its label. Once `bindings.ts` has an entry, delete it here. */
+interface Later {
+  commands: {
+    /** Replace a host's container with this app's image, on the same volumes, port and context. */
+    serverUpdateHost: (id: string) => Promise<unknown>;
+  };
+  /** The host runs another Writer version than this app's own image. */
+  HostCheck: { updateAvailable?: boolean | null };
+  /** The host's `agent.permission-mode`; an older host does not send it. */
+  ConfigView: { permissionMode?: string | null };
+  ConfigSet: { permissionMode?: string | null };
+  /** The bot has a session, also while it is idle (`off`); an older host does not say. */
+  GatewayStatusData: { loggedIn?: boolean | null };
+}
+/** A command the bindings already have keeps their signature, so a call that does not fit it is a
+ *  type error. */
+type LaterCommands = {
+  [K in keyof Later["commands"]]?: K extends keyof typeof commands
+    ? (typeof commands)[K]
+    : Later["commands"][K];
+};
+const later: LaterCommands = commands as LaterCommands;
+export const updateHost = later.serverUpdateHost ?? null;
+
 export type HostRecord = wire.HostRecord;
 export type HostPatch = wire.HostPatch;
-export type HostCheck = wire.HostCheck;
+export type HostCheck = wire.HostCheck & Later["HostCheck"];
 export type HostInfo = wire.HostInfo;
 export type HostAgent = wire.HostAgent;
 export type LogLine = wire.LogLine;
@@ -23,9 +49,9 @@ export type ChatReadReply = wire.ChatReadReply;
 export type ChatActionReply = wire.ChatActionReply;
 export type OwnershipTakeReply = wire.OwnershipTakeReply;
 export type MoveToServerReply = wire.MoveToServerReply;
-export type ConfigView = wire.ConfigView;
-export type ConfigSet = wire.ConfigSet;
-export type GatewayStatusData = wire.GatewayStatusData;
+export type ConfigView = wire.ConfigView & Later["ConfigView"];
+export type ConfigSet = wire.ConfigSet & Later["ConfigSet"];
+export type GatewayStatusData = wire.GatewayStatusData & Later["GatewayStatusData"];
 export type GatewayLoginReply = wire.GatewayLoginReply;
 export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;
@@ -77,14 +103,21 @@ export interface LoginFinishedPayload {
   ok: boolean;
   error: string | null;
 }
-const loginEvents = featureEvents<{
+/** What "Start and pair" is doing now. Starting a stopped server (`startHost`) sends none. */
+export interface StartProgressPayload {
+  phase: "pull" | "start" | "open-vault" | "pair";
+}
+const setupEvents = featureEvents<{
   "login-output": LoginOutputPayload;
   "login-finished": LoginFinishedPayload;
+  "start-progress": StartProgressPayload;
 }>(manifest.id);
 export const listenLoginOutput = (fn: (p: LoginOutputPayload) => void) =>
-  loginEvents.listen("login-output", fn);
+  setupEvents.listen("login-output", fn);
 export const listenLoginFinished = (fn: (p: LoginFinishedPayload) => void) =>
-  loginEvents.listen("login-finished", fn);
+  setupEvents.listen("login-finished", fn);
+export const listenStartProgress = (fn: (p: StartProgressPayload) => void) =>
+  setupEvents.listen("start-progress", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
 export const startHost = (id: string) => commands.serverStartHost(id);
