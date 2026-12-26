@@ -3618,6 +3618,134 @@ fn a_successful_turn_clears_the_stale_error_for_a_later_error_turn() {
 }
 
 #[test]
+fn take_on_a_host_owned_chat_answers_already_here() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "This chat is already here."
+    );
+    assert!(h.agent.ownership_requests().is_empty());
+    let _ = chat_id;
+}
+
+#[test]
+fn take_on_a_desktop_owned_chat_offline_answers_the_offline_line() {
+    use super::agent::OwnershipRequestResult;
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    // hand the note to a paired desktop
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected,
+        "desk-9",
+        chat_store::HandoffComment {
+            from: "host-device-1".into(),
+            from_name: None,
+            to: "desk-9".into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    h.agent
+        .set_ownership_result(OwnershipRequestResult::Offline);
+    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 1);
+    assert_eq!(
+        h.agent.ownership_requests().last().unwrap(),
+        &(
+            chat_id.clone(),
+            "host-device-1".to_string(),
+            "desk-9".to_string()
+        )
+    );
+    assert_eq!(
+        sent_in(&h, &room).last().unwrap(),
+        "That chat's device is offline."
+    );
+}
+
+#[test]
+fn take_adopts_the_desktop_reply_and_marks_the_chat_taken_over() {
+    use super::agent::OwnershipRequestResult;
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    let expected = ExpectedWriter::from_meta(&meta);
+    let (handed, epoch) = chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected,
+        "desk-9",
+        chat_store::HandoffComment {
+            from: "host-device-1".into(),
+            from_name: None,
+            to: "desk-9".into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    // the desktop hands it back: host-owned at epoch+1
+    let desk_text = handed;
+    let desk_meta = chat_store::meta_from_text(&desk_text).unwrap().unwrap();
+    let expected2 = ExpectedWriter::from_meta(&desk_meta);
+    let (back, epoch_back) = chat_store::handoff(
+        &h.root,
+        &chat_id,
+        &expected2,
+        "host-device-1",
+        chat_store::HandoffComment {
+            from: "desk-9".into(),
+            from_name: None,
+            to: "host-device-1".into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "summary".into(),
+        },
+        T as i64,
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    assert!(epoch_back > epoch);
+    // put the desktop-owned note back on disk, as the host sees it before /take
+    std::fs::write(
+        chat_store::find(&h.root, &chat_id).unwrap().unwrap(),
+        &desk_text,
+    )
+    .unwrap();
+    h.agent
+        .set_ownership_result(OwnershipRequestResult::Accepted {
+            markdown: back.clone(),
+            epoch: epoch_back,
+        });
+    h.push(Harness::bound_message(&room, ALICE, "/take"), T + 2);
+    let (summary, disk) = chat_store::load(&h.root, &chat_id).unwrap();
+    assert_eq!(summary.owner.as_deref(), Some("host-device-1"));
+    assert_eq!(summary.owner_epoch, Some(epoch_back));
+    assert_eq!(disk, back);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "Taken over.");
+}
+
+#[test]
 fn a_late_turn_changes_is_not_attached_to_an_unrelated_pending_turn() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");

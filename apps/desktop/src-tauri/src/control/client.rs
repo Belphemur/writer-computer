@@ -320,6 +320,25 @@ impl ControlClient {
             .await
     }
 
+    /// Answer a host `Ask` (`Reply { to: Ask, id }`).
+    pub async fn reply_ask(
+        &mut self,
+        id: u64,
+        outcome: Result<rmpv::Value, ControlError>,
+    ) -> Result<(), ControlError> {
+        self.write(ControlFrame::Reply(Reply {
+            id,
+            to: ReplyTo::Ask,
+            outcome,
+        }))
+        .await
+    }
+
+    /// Answer a host `Ping` with its `Pong`.
+    pub async fn pong(&mut self, nonce: u64) -> Result<(), ControlError> {
+        self.write(ControlFrame::Pong(Pong { nonce })).await
+    }
+
     /// Read the next frame from the host (bounded by the client timeout).
     pub async fn next_frame(&mut self) -> Result<Option<ControlFrame>, ControlError> {
         self.read().await

@@ -16,6 +16,7 @@ const ipc = vi.hoisted(() => ({
   ownershipTake: vi.fn(),
   moveChatToHost: vi.fn(),
   connectionStatus: vi.fn(),
+  hostInfo: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
 
@@ -84,6 +85,14 @@ beforeEach(() => {
   ipc.chatAction.mockResolvedValue({ summary: { title: "Renamed" } });
   ipc.ownershipTake.mockResolvedValue({ markdown: "# taken", epoch: 3 });
   ipc.moveChatToHost.mockResolvedValue({ markdown: "# moved", epoch: 1 });
+  ipc.hostInfo.mockResolvedValue({
+    version: "0.16.0",
+    hostId: "host-1",
+    hostName: "Studio Host",
+    deviceId: OWNER,
+    vault: "vault",
+    features: ["gateway"],
+  });
 });
 
 describe("server agentRemoteChats contribution", () => {
@@ -102,6 +111,29 @@ describe("server agentRemoteChats contribution", () => {
     const offline = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
     expect(offline?.state).toBe("remote-offline");
     expect(offline?.ownerDeviceId).toBe(OWNER);
+  });
+
+  it("moveTarget is null when the host has no live gateway or agent", async () => {
+    const live = await serverRemoteChats.moveTarget!();
+    expect(live?.ownerDeviceId).toBe(OWNER);
+    ipc.hostInfo.mockResolvedValue({
+      version: "0.16.0",
+      hostId: "host-1",
+      hostName: "Studio Host",
+      deviceId: OWNER,
+      vault: "vault",
+      features: ["code-files"],
+    });
+    expect(await serverRemoteChats.moveTarget!()).toBeNull();
+    ipc.hostInfo.mockResolvedValue({
+      version: "0.16.0",
+      hostId: "host-1",
+      hostName: "Studio Host",
+      deviceId: OWNER,
+      vault: "vault",
+      features: ["code-files"],
+    });
+    expect(await serverRemoteChats.moveTarget!()).toBeNull();
   });
 
   it("follow delivers snapshot, pushed events, resync and unsubscribes on dispose", async () => {

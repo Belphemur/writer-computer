@@ -221,6 +221,7 @@ pub fn help_text(control_room: bool) -> String {
             "Commands:",
             "/model [id] — show or set this chat's model",
             "/stop — stop the running turn",
+            "/take — take this chat over from its owner device",
             "/archive — archive this chat and close the room",
             "/help — this list",
         ]

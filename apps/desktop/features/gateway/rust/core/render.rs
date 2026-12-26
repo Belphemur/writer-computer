@@ -531,9 +531,27 @@ pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
             if marked.len() <= MAX_PARTS {
                 return marked;
             }
-            // merge the overflow tail into the last allowed part
+            // drop the overflow tail and end the last allowed part with a truncation notice
+            // within the event budget (joining the tail would exceed Matrix's event limit)
+            const TRUNCATED_TEXT: &str = "\n… (truncated)";
             let mut kept: Vec<String> = marked[..MAX_PARTS - 1].to_vec();
-            kept.push(marked[MAX_PARTS - 1..].join("\n"));
+            let source = &marked[MAX_PARTS - 1];
+            let max_body = max_bytes.saturating_sub(TRUNCATED_TEXT.len());
+            let mut cut = source.len().min(max_body);
+            while cut > 0 && !source.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            loop {
+                let candidate = format!("{}{}", &source[..cut], TRUNCATED_TEXT);
+                if (candidate.len() <= max_bytes && fits_event_budget(&candidate)) || cut == 0 {
+                    kept.push(candidate);
+                    break;
+                }
+                cut = (cut * 3 / 4).max(0);
+                while cut > 0 && !source.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+            }
             return kept;
         }
         budget = (budget * 3 / 4).max(64);
@@ -916,5 +934,31 @@ mod tests {
         assert!(edit.ends_with("Allowed"));
         assert!(edit.len() < 600);
         assert!(!edit.contains("ls"));
+    }
+
+    #[test]
+    fn a_message_over_max_parts_stays_within_budget_and_ends_with_a_truncation_notice() {
+        let text = format!("{}\n", "a".repeat(1_500_000));
+        let parts = split_message(&text, MAX_MESSAGE_BYTES);
+        assert!(parts.len() <= MAX_PARTS, "{} parts", parts.len());
+        assert!(!parts.is_empty());
+        for (i, part) in parts.iter().enumerate() {
+            assert!(
+                fits_event_budget(part),
+                "part {i} over budget: {}",
+                part.len()
+            );
+        }
+        assert!(
+            parts.last().unwrap().ends_with("… (truncated)"),
+            "{:?}",
+            parts
+                .last()
+                .unwrap()
+                .chars()
+                .rev()
+                .take(40)
+                .collect::<String>()
+        );
     }
 }

@@ -4,7 +4,7 @@
 //! notifications, control calls and ticks, and tests drive it through the same methods with a
 //! fake transport and fake agent.
 
-use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink};
+use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult};
 use super::commands::{self, Command, Parsed};
 use super::config::{keys, GatewayConfig, SettingsWriter};
 use super::policy::{
@@ -351,6 +351,20 @@ pub(crate) enum EngineAction {
         chat_id: String,
         turn_id: String,
     },
+    /// Ask a paired desktop owner to hand `chat_id` to the host (Matrix `/take`).
+    TakeOverRequest {
+        chat_id: String,
+        room_id: String,
+        host_device_id: String,
+        owner_device_id: String,
+    },
+    /// Adopt the exact note the desktop handed back for `/take`.
+    AdoptTakenOver {
+        chat_id: String,
+        room_id: String,
+        markdown: String,
+        epoch: u32,
+    },
 }
 
 /// The handles the caller uses to execute an [`EngineAction`] outside the engine lock.
@@ -359,6 +373,9 @@ pub(crate) struct EngineIo {
     transport: Arc<dyn GatewayTransport>,
     agent: Arc<dyn AgentPort>,
     settings: Option<Arc<dyn SettingsWriter>>,
+    root: std::path::PathBuf,
+    device_id: String,
+    writes: crate::agent::chat_store::WindowWrites,
 }
 
 #[derive(Debug)]
@@ -377,6 +394,8 @@ pub(crate) enum ActionResult {
     Setting(Result<(), String>),
     Excerpt(Option<Vec<String>>),
     Membership(Result<bool, TransportError>),
+    Ownership(OwnershipRequestResult),
+    Adopted(Result<(), String>),
 }
 
 impl EngineIo {
@@ -467,6 +486,33 @@ impl EngineIo {
             EngineAction::FetchExcerpt { chat_id, turn_id } => {
                 ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
             }
+            EngineAction::TakeOverRequest {
+                chat_id,
+                host_device_id,
+                owner_device_id,
+                ..
+            } => ActionResult::Ownership(self.agent.request_ownership(
+                chat_id,
+                host_device_id,
+                owner_device_id,
+            )),
+            EngineAction::AdoptTakenOver {
+                chat_id,
+                markdown,
+                epoch,
+                ..
+            } => ActionResult::Adopted(
+                crate::agent::chat_store::adopt_owned_handoff(
+                    &self.root,
+                    chat_id,
+                    &self.device_id,
+                    markdown,
+                    *epoch,
+                    &self.writes,
+                )
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}")),
+            ),
         }
     }
 }
@@ -876,6 +922,9 @@ impl Engine {
             transport: Arc::clone(&self.transport),
             agent: Arc::clone(&self.agent),
             settings: self.settings.clone(),
+            root: self.root.clone(),
+            device_id: self.device_id.clone(),
+            writes: self.writes(),
         }
     }
 
@@ -1367,6 +1416,50 @@ impl Engine {
             (EngineAction::FinishSecretRow { .. }, _) => {}
             (EngineAction::SetModel { .. }, _) => {}
             (EngineAction::FetchExcerpt { .. }, _) => {}
+            (
+                EngineAction::TakeOverRequest {
+                    chat_id,
+                    room_id,
+                    owner_device_id,
+                    ..
+                },
+                ActionResult::Ownership(result),
+            ) => match result {
+                OwnershipRequestResult::Accepted { markdown, epoch } => {
+                    self.outbox.push_back(EngineAction::AdoptTakenOver {
+                        chat_id,
+                        room_id,
+                        markdown,
+                        epoch,
+                    });
+                }
+                OwnershipRequestResult::Offline => {
+                    self.deliver(&room_id, "That chat's device is offline.");
+                }
+                OwnershipRequestResult::Refused(_) => {
+                    self.deliver(
+                        &room_id,
+                        &format!("Owned by {owner_device_id} — move it from that device."),
+                    );
+                }
+                OwnershipRequestResult::Failed => {
+                    self.deliver(&room_id, "Could not reach that chat's device.");
+                }
+            },
+            (
+                EngineAction::AdoptTakenOver {
+                    chat_id, room_id, ..
+                },
+                ActionResult::Adopted(Ok(())),
+            ) => {
+                self.opened.remove(&chat_id);
+                self.deliver(&room_id, "Taken over.");
+            }
+            (EngineAction::AdoptTakenOver { room_id, .. }, ActionResult::Adopted(Err(_))) => {
+                self.deliver(&room_id, "Could not take over the chat.");
+            }
+            (EngineAction::TakeOverRequest { .. }, _)
+            | (EngineAction::AdoptTakenOver { .. }, _) => {}
         }
         self.log_counter_deltas();
     }
@@ -2632,7 +2725,42 @@ impl Engine {
                 }
             }
             Command::Take => {
-                self.deliver(&m.room_id, "/take needs the desktop connection (phase 2).");
+                let text = match chat_store::load(&self.root, chat_id) {
+                    Ok((_, text)) => text,
+                    Err(ChatStoreError::NotFound(_)) => {
+                        self.deleted_chat(chat_id, &m.room_id);
+                        return;
+                    }
+                    Err(_) => {
+                        self.deliver(&m.room_id, "That chat's note could not be read.");
+                        return;
+                    }
+                };
+                let meta = match chat_store::meta_from_text(&text) {
+                    Ok(Some(meta)) => meta,
+                    _ => {
+                        self.deliver(&m.room_id, "That chat's note could not be read.");
+                        return;
+                    }
+                };
+                match meta.owner.as_deref() {
+                    Some(owner) if owner == self.device_id => {
+                        self.deliver(&m.room_id, "This chat is already here.");
+                    }
+                    Some(owner) => {
+                        let host_device_id = self.device_id.clone();
+                        let owner_device_id = owner.to_string();
+                        self.outbox.push_back(EngineAction::TakeOverRequest {
+                            chat_id: chat_id.to_string(),
+                            room_id: m.room_id.clone(),
+                            host_device_id,
+                            owner_device_id,
+                        });
+                    }
+                    None => {
+                        self.deliver(&m.room_id, "This chat is already here.");
+                    }
+                }
             }
             Command::Pair { .. } => {
                 // never answered outside a pairing room

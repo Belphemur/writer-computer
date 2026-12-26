@@ -413,6 +413,58 @@ impl AgentPort for HostAgent {
         self.opens.lock().insert(request.chat_id.clone(), request);
     }
 
+    fn request_ownership(
+        &self,
+        chat_id: &str,
+        host_device_id: &str,
+        owner_device_id: &str,
+    ) -> super::core::agent::OwnershipRequestResult {
+        use super::core::agent::OwnershipRequestResult;
+        let args = serde_json::json!({
+            "chatId": chat_id,
+            "hostDeviceId": host_device_id,
+            "requester": "host",
+        });
+        let timeout = std::time::Duration::from_secs(200);
+        match self
+            .host
+            .ask_device(owner_device_id, "ownership.request", args, timeout)
+        {
+            Ok(value) => {
+                if value.get("accepted").and_then(serde_json::Value::as_bool) == Some(true) {
+                    let markdown = value
+                        .get("markdown")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    match value
+                        .get("epoch")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|e| e as u32)
+                    {
+                        Some(epoch) if !markdown.is_empty() => {
+                            OwnershipRequestResult::Accepted { markdown, epoch }
+                        }
+                        _ => OwnershipRequestResult::Failed,
+                    }
+                } else {
+                    OwnershipRequestResult::Refused(
+                        value
+                            .get("reason")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("refused")
+                            .to_string(),
+                    )
+                }
+            }
+            Err(e) if e == "offline" || e == "timeout" => OwnershipRequestResult::Offline,
+            Err(e) if e.starts_with("refused:") => OwnershipRequestResult::Refused(
+                e.strip_prefix("refused:").unwrap_or("refused").to_string(),
+            ),
+            Err(_) => OwnershipRequestResult::Failed,
+        }
+    }
+
     fn send(&self, chat_id: &str, text: &str) -> Result<(), String> {
         let sessions = self.sessions()?;
         let open = self

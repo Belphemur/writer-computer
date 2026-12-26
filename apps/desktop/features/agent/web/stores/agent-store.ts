@@ -90,6 +90,7 @@ import { propertyTypeInfo } from "@/stores/property-types-store";
 import { reconcileRefs } from "@features/agent/web/lib/draft-refs";
 import { createRefIo, prepareRefs, type RefIo } from "@features/agent/web/lib/ref-resolve";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
+import { onChatMovedToServer } from "@/lib/features/remote-chats";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import type { BranchSummary } from "@features/agent/web/lib/events";
 import {
@@ -1004,6 +1005,33 @@ function onChatSaveError(chatId: ChatId, e: unknown) {
 export function discardDeletedChat(chatId: ChatId): void {
   useAgentStore.getState().discardDeletedChat(chatId);
 }
+
+/** A host took the chat over (`ownership.request` accepted, Matrix `/take`): the pane goes
+ *  read-only with the "Moved to server" notice instead of failing its next save. */
+export function applyMovedToServer(chatId: ChatId): void {
+  const current = useAgentStore.getState().chats[chatId];
+  if (!current) return;
+  persistence.saver().cancel(chatId);
+  stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+  useAgentStore.setState((s) => {
+    const chat = s.chats[chatId];
+    if (!chat) return s;
+    return {
+      chats: {
+        ...s.chats,
+        [chatId]: {
+          ...chat,
+          state: "ended" as const,
+          ownershipRefused: true,
+          saveError: CHAT_OWNERSHIP_REFUSED,
+          localNotice: "Moved to server.",
+        },
+      },
+    };
+  });
+}
+
+onChatMovedToServer(applyMovedToServer);
 
 /** Test seam: drive the persistence failure handler (the same one the saver calls). */
 export function notifyChatSaveErrorForTests(chatId: ChatId, e: unknown) {
@@ -2094,6 +2122,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     discardDeletedChat: (chatId) => {
       const chat = get().chats[chatId];
       if (!chat) return;
+      void import("./remote-chat").then((m) => m.stopFollow(chatId));
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
       closed.delete(chatId);

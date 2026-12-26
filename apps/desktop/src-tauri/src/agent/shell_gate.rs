@@ -426,10 +426,19 @@ fn names_vault_config(command: &str) -> bool {
         .any(|word| split(word))
 }
 
-/// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`.
+/// A write command with an unresolved shell expansion (glob, brace, command substitution) could
+/// spell `.obsidian`/`.git`; fail closed so it never becomes an approvable card.
+fn has_unresolved_expansion(command: &str) -> bool {
+    ["*", "?", "[", "]", "{", "}", "$(", "`"]
+        .iter()
+        .any(|token| command.contains(token))
+}
+
+/// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`, or a
+/// write carrying an expansion that could expand to it.
 fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
     !shell_readonly::is_read_only_with_home(command, Some(&ctx.root), ctx.home.as_deref())
-        && names_vault_config(command)
+        && (names_vault_config(command) || has_unresolved_expansion(command))
 }
 
 const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
@@ -3453,6 +3462,20 @@ mod tests {
     }
 
     #[derive(Deserialize)]
+    #[serde(
+        tag = "kind",
+        rename_all = "camelCase",
+        rename_all_fields = "camelCase"
+    )]
+    enum CasePolicy {
+        Normal,
+        Gateway {
+            #[serde(default)]
+            command_approvals: bool,
+        },
+    }
+
+    #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Case {
         name: String,
@@ -3460,6 +3483,8 @@ mod tests {
         network_on: Option<bool>,
         python: Option<bool>,
         cwd: Option<String>,
+        #[serde(default)]
+        policy: Option<CasePolicy>,
         #[serde(default)]
         expect: Option<Expect>,
     }
@@ -3556,7 +3581,12 @@ mod tests {
             python: case.python.unwrap_or(v.ctx.python),
             denied: v.ctx.denied.clone(),
             script_text: Some(&read),
-            policy: ShellPolicy::Normal,
+            policy: match case.policy {
+                None | Some(CasePolicy::Normal) => ShellPolicy::Normal,
+                Some(CasePolicy::Gateway { command_approvals }) => {
+                    ShellPolicy::Gateway { command_approvals }
+                }
+            },
         };
         decide(&case.input, &ctx)
     }
@@ -3602,6 +3632,7 @@ mod tests {
             cwd: None,
             network_on: None,
             python: None,
+            policy: None,
             expect: None,
         };
         let skill = run(&v, &case("python3 .agents/skills/aws/scripts/run.py"));

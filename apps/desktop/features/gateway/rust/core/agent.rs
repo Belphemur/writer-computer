@@ -202,9 +202,36 @@ pub fn list_projects(root: &Path) -> Vec<String> {
 
 /// The agent operations the gateway uses. Implemented by the feature glue over
 /// `AgentSessions` and by the fake in the tests.
+/// The answer of one host→desktop `ownership.request` Ask (`/take`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnershipRequestResult {
+    Accepted { markdown: String, epoch: u32 },
+    Refused(String),
+    Offline,
+    Failed,
+}
+
+impl Default for OwnershipRequestResult {
+    fn default() -> Self {
+        Self::Offline
+    }
+}
+
 pub trait AgentPort: Send + Sync {
     /// Record a chat's launch parameters and its event sink; no process starts yet.
     fn open(&self, request: AgentOpen, sink: AgentSink);
+
+    /// Ask the paired desktop `owner_device_id` to hand the chat to this host
+    /// (`ownership.request`, SPECs/server-mode-spec.md §4.5). The default has no control path
+    /// (offline).
+    fn request_ownership(
+        &self,
+        _chat_id: &str,
+        _host_device_id: &str,
+        _owner_device_id: &str,
+    ) -> OwnershipRequestResult {
+        OwnershipRequestResult::Offline
+    }
 
     /// The chat was archived or deleted: flush and drop its note writer slot (the default does
     /// nothing for a port without one).

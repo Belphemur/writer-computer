@@ -286,13 +286,19 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
             .unwrap_or(serde_json::Value::Null))
         };
         match desktop_handoff_to_host(&self.app, &args.chat_id, &args.host_device_id) {
-            Ok(done) => Ok(serde_json::to_value(OwnershipRequestReply {
-                accepted: true,
-                markdown: Some(done.markdown),
-                epoch: Some(done.epoch),
-                reason: None,
-            })
-            .unwrap_or(serde_json::Value::Null)),
+            Ok(done) => {
+                let _ = self.app.emit(
+                    "server:chat-moved",
+                    serde_json::json!({ "chatId": args.chat_id }),
+                );
+                Ok(serde_json::to_value(OwnershipRequestReply {
+                    accepted: true,
+                    markdown: Some(done.markdown),
+                    epoch: Some(done.epoch),
+                    reason: None,
+                })
+                .unwrap_or(serde_json::Value::Null))
+            }
             Err(reason) => refused(&reason),
         }
     }

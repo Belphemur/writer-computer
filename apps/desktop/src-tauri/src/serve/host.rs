@@ -42,6 +42,8 @@ struct ServeHostInner {
     secrets: Option<Arc<PluginSecrets>>,
     /// The host's in-process app link for agent tools (built lazily on first use).
     app_link: OnceLock<Arc<dyn crate::agent::ports::AppLinkPort>>,
+    /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
+    ask_hub: Arc<crate::control::server::AskHub>,
 }
 
 impl std::fmt::Debug for ServeHost {
@@ -110,6 +112,7 @@ impl ServeHost {
                 features: RwLock::new(None),
                 secrets,
                 app_link: OnceLock::new(),
+                ask_hub: Arc::new(crate::control::server::AskHub::default()),
             }),
         })
     }
@@ -156,6 +159,11 @@ impl ServeHost {
     /// The host's secret store shared for a host port (the agent `CredentialsPort`).
     pub fn secrets_shared(&self) -> Option<Arc<PluginSecrets>> {
         self.inner.secrets.clone()
+    }
+
+    /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
+    pub fn ask_hub(&self) -> Arc<crate::control::server::AskHub> {
+        Arc::clone(&self.inner.ask_hub)
     }
 
     pub fn data_dir_path(&self) -> &Path {
@@ -419,6 +427,19 @@ impl Host for ServeHost {
 
     fn index_registry(&self) -> Option<IndexRegistry> {
         Some(self.inner.indices.clone())
+    }
+
+    fn ask_device(
+        &self,
+        device_id: &str,
+        cmd: &str,
+        args: serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.inner
+            .ask_hub
+            .ask(device_id, cmd, args, timeout)
+            .map_err(|e| e.to_host_error())
     }
 
     fn app_link_port(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {

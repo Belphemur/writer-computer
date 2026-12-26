@@ -161,6 +161,20 @@ pub trait Host: Send + Sync + Any {
         }
         Ok(())
     }
+    /// Ask a paired desktop device over the control channel (`ownership.request` for Matrix
+    /// `/take`, SPECs/server-mode-spec.md §4.5). Errors are classified as `offline`,
+    /// `timeout`, `refused:<reason>` or `failed:<reason>`. Hosts without a control listener
+    /// answer `offline`.
+    fn ask_device(
+        &self,
+        _device_id: &str,
+        _cmd: &str,
+        _args: serde_json::Value,
+        _timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        Err("offline".into())
+    }
+
     /// The app-link port an agent session uses for Writer's in-process tools: the headless host
     /// serves them through its own `ipc::Host`/`Dispatcher` (`ServeHost`); `None` where the host
     /// has no such dispatcher (the desktop installs its own `AppDispatch`).

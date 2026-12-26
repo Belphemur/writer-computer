@@ -347,11 +347,31 @@ fn handoff_error_text(e: &ChatStoreError) -> String {
 pub fn host_adopt_give(
     root: &Path,
     chat_id: &str,
+    caller_device: &str,
     host_device: &str,
     markdown: &str,
     epoch: u32,
     on_write: OnWrite,
 ) -> Result<bool, String> {
+    // the caller must be the chat's current owner, or the disk note is unowned/legacy, or this
+    // is an idempotent replay of the same bytes already host-owned at the same epoch
+    match chat_store::load(root, chat_id) {
+        Ok((_, disk)) => {
+            let disk_meta = chat_store::meta_from_text(&disk)
+                .map_err(|_| "the chat note could not be read".to_string())?
+                .ok_or_else(|| "the chat note could not be read".to_string())?;
+            if let Some(owner) = disk_meta.owner.as_deref() {
+                let replay = owner == host_device
+                    && disk_meta.owner_epoch == Some(epoch)
+                    && disk == markdown;
+                if owner != caller_device && !replay {
+                    return Ok(false);
+                }
+            }
+        }
+        Err(ChatStoreError::NotFound(_)) => {}
+        Err(_) => return Err("the chat note could not be read".to_string()),
+    }
     match chat_store::adopt_owned_handoff(root, chat_id, host_device, markdown, epoch, on_write) {
         Ok(_) => Ok(true),
         Err(ChatStoreError::Invalid(_)) | Err(ChatStoreError::OwnershipChanged { .. }) => Ok(false),

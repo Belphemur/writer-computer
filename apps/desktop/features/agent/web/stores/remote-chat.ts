@@ -53,7 +53,7 @@ function infoOf(target: EventTarget, snapshot?: FollowSnapshot): RemoteChatInfo 
     ownerDeviceId: target.ownerDeviceId,
     ...(target.ownerName ? { ownerName: target.ownerName } : {}),
     ...(target.hostName ? { hostName: target.hostName } : {}),
-    state: snapshot ? (snapshot.resync ? "remote-online" : "remote-online") : target.state,
+    state: snapshot ? "remote-online" : target.state,
   };
 }
 
@@ -101,6 +101,38 @@ function setChat(chatId: string, patch: (chat: Chat) => Chat) {
   });
 }
 
+/** Follower cards are muted and never answerable (spec §3.4): pending questions and permission
+ *  rows in the transcript become cancelled summaries; no answer control is rendered. */
+function muteFollowerCards(chat: Chat): Chat {
+  let changed = false;
+  const turns = chat.turns.map((turn) => {
+    let turnChanged = false;
+    const blocks = turn.blocks.map((b) => {
+      if (b.kind !== "tool") return b;
+      const qPending = b.question?.status === "pending";
+      const pPending = b.permission === "pending";
+      const waiting = b.status === "waiting";
+      if (!qPending && !pPending && !waiting) return b;
+      changed = true;
+      turnChanged = true;
+      return {
+        ...b,
+        ...(pPending ? { permission: "cancelled" as const } : {}),
+        ...(qPending ? { question: { ...b.question!, status: "cancelled" as const } } : {}),
+        ...(waiting ? { status: "interrupted" as const } : {}),
+      };
+    });
+    return turnChanged ? { ...turn, blocks } : turn;
+  });
+  if (!changed) return chat;
+  return {
+    ...chat,
+    turns,
+    pendingPermissions: [],
+    state: chat.state === "awaiting-permission" ? "running" : chat.state,
+  };
+}
+
 function applyEvents(chatId: string, events: readonly AgentEvent[]) {
   if (events.length === 0) return;
   useAgentStore.setState((s) => {
@@ -110,12 +142,12 @@ function applyEvents(chatId: string, events: readonly AgentEvent[]) {
     let next = chat;
     for (const event of events) next = reduceEvent(next, event, now);
     // follower cards are muted and never answerable; follow never writes the note
-    next = {
+    next = muteFollowerCards({
       ...next,
       pendingPermissions: [],
       secretRequest: null,
       secretRun: null,
-    };
+    });
     return { chats: { ...s.chats, [chatId]: next } };
   });
 }
@@ -370,7 +402,8 @@ export async function moveRemoteChatToServer(chatId: string): Promise<void> {
     const done = await target.moveToServer(chatId);
     replaceTranscript(chatId, done.markdown, target);
     setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
-    startFollow(chatId, target);
+    // follow only when the chat tab is still open; otherwise attachRemoteChat starts it on open
+    if (useAgentStore.getState().chats[chatId]) startFollow(chatId, target);
   } catch (e) {
     setChat(chatId, (chat) => ({
       ...chat,

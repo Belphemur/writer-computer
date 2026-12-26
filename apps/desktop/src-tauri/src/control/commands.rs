@@ -48,6 +48,7 @@ pub struct ControlHost {
     data_dir: PathBuf,
     vault: PathBuf,
     declared_secrets: Vec<String>,
+    ask_hub: Arc<std::sync::OnceLock<Arc<crate::control::server::AskHub>>>,
 }
 
 impl ControlHost {
@@ -62,7 +63,19 @@ impl ControlHost {
             data_dir,
             vault,
             declared_secrets,
+            ask_hub: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// The host→desktop `Ask` hub this control listener serves (one per host process).
+    pub fn ask_hub(&self) -> Arc<crate::control::server::AskHub> {
+        self.ask_hub
+            .get_or_init(|| Arc::new(crate::control::server::AskHub::default()))
+            .clone()
+    }
+
+    pub fn set_ask_hub(&self, hub: Arc<crate::control::server::AskHub>) {
+        let _ = self.ask_hub.set(hub);
     }
 
     pub fn data_dir_path(&self) -> &Path {
@@ -93,7 +106,7 @@ impl IpcHost for ControlHost {
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
-        vec![self.vault.clone()]
+        self.inner.open_vaults()
     }
 
     fn feature_live(&self, id: &str) -> bool {
@@ -1713,6 +1726,7 @@ impl Rpc for OwnershipGiveCmd {
         Box::pin(async move {
             let data_dir = call_data_dir(&ctx)?;
             let root = call_vault_root(&ctx)?;
+            let caller = call_device_id(&ctx);
             let writes = host_writes(&ctx);
             let chat_id = args.chat_id;
             let markdown = args.markdown;
@@ -1722,6 +1736,7 @@ impl Rpc for OwnershipGiveCmd {
                 let accepted = crate::agent::handoff::host_adopt_give(
                     &root,
                     &chat_id,
+                    &caller,
                     &host_device,
                     &markdown,
                     epoch,
@@ -1753,11 +1768,12 @@ pub fn control_ctx(
     vault_root: PathBuf,
     command: &'static dyn Endpoint,
 ) -> crate::ipc::Ctx {
+    let open = host.open_vaults().contains(&vault_root);
     crate::ipc::Ctx::for_control(
         host.as_ipc(),
         Some(Vault {
             root: vault_root,
-            open: true,
+            open,
         }),
         command,
     )

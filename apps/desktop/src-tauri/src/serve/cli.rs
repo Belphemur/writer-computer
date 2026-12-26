@@ -489,6 +489,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         vault.clone(),
         declared_secrets,
     ));
+    control_host.set_ask_hub(host.ask_hub());
     let server = match ControlServer::bind(
         options.listen,
         control_host,

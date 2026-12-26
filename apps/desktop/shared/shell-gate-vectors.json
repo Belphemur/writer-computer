@@ -4052,6 +4052,53 @@
         "kind": "deny",
         "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
       }
+    },
+    {
+      "name": "gateway: glob spelling of vault config is denied",
+      "input": "printf x > .obsidi?n/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: brace spelling of vault config is denied",
+      "input": "printf x > .{obsidian}/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: command substitution spelling of vault config is denied",
+      "input": "printf x > $(printf .obsidian)/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a normal note write still asks",
+      "input": "printf x > notes/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
     }
   ],
   "hostCtx": {

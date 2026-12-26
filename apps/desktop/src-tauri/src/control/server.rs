@@ -15,9 +15,9 @@ use super::devices;
 use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
-    write_frame_within, Call, ControlError, ControlErrorCode, ControlFrame, Event as ControlEvent,
-    FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued, Ping, Pong, Reply, ReplyTo, Subscribe,
-    Subscribed, Unsubscribe, Welcome,
+    write_frame_within, Ask as ControlAsk, Call, ControlError, ControlErrorCode, ControlFrame,
+    Event as ControlEvent, FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued, Ping, Pong,
+    Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::agent::follow::FollowQueue;
@@ -635,6 +635,130 @@ async fn authenticate(
     }
 }
 
+/// The host→desktop `Ask` hub (`ownership.request`, SPECs/server-mode-spec.md §4.3/§4.5): one
+/// authenticated session per paired device id can receive an `Ask` frame; its `Reply { to: Ask }`
+/// is routed back to the waiting caller by id. Blocking callers run on their own thread (the
+/// gateway worker / control test), never inside the async connection loop.
+#[derive(Default)]
+pub struct AskHub {
+    next: std::sync::atomic::AtomicU64,
+    next_session: std::sync::atomic::AtomicU64,
+    sessions: Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Outbound>)>>,
+    pending:
+        Mutex<HashMap<u64, std::sync::mpsc::SyncSender<Result<serde_json::Value, ControlError>>>>,
+}
+
+/// Why an `Ask` to a paired desktop did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskError {
+    Offline,
+    Timeout,
+    Refused(String),
+    Failed(String),
+}
+
+impl AskError {
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Timeout => "timeout",
+            Self::Refused(_) => "refused",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    /// The wire form `Host::ask_device` hands the gateway: `offline`, `timeout` or
+    /// `refused:<reason>`/`failed:<reason>`.
+    pub fn to_host_error(&self) -> String {
+        match self {
+            Self::Offline => "offline".into(),
+            Self::Timeout => "timeout".into(),
+            Self::Refused(reason) => format!("refused:{reason}"),
+            Self::Failed(reason) => format!("failed:{reason}"),
+        }
+    }
+}
+
+impl AskHub {
+    fn register(&self, device_id: &str, tx: mpsc::UnboundedSender<Outbound>) -> u64 {
+        let token = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
+        self.sessions
+            .lock()
+            .insert(device_id.to_string(), (token, tx));
+        token
+    }
+
+    fn unregister(&self, device_id: &str, token: u64) {
+        let mut sessions = self.sessions.lock();
+        if sessions
+            .get(device_id)
+            .is_some_and(|(current, _)| *current == token)
+        {
+            sessions.remove(device_id);
+        }
+    }
+
+    /// The desktop answered an Ask (`Reply { to: Ask, id }`). A late/unknown id is ignored.
+    pub fn complete(&self, id: u64, outcome: Result<rmpv::Value, ControlError>) {
+        let Some(tx) = self.pending.lock().remove(&id) else {
+            return;
+        };
+        let result = match outcome {
+            Ok(value) => crate::ipc::protocol::value_to_json(&value)
+                .ok_or_else(|| ControlError::internal("invalid ask reply")),
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(result);
+    }
+
+    /// Ask the paired desktop `device_id` `cmd` with JSON `args`, waiting up to `timeout`.
+    pub fn ask(
+        &self,
+        device_id: &str,
+        cmd: &str,
+        args: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, AskError> {
+        let tx = self
+            .sessions
+            .lock()
+            .get(device_id)
+            .map(|(_, tx)| tx.clone())
+            .ok_or(AskError::Offline)?;
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let wire = crate::ipc::protocol::to_wire(&args)
+            .map_err(|e| AskError::Failed(e.message.clone()))?;
+        let frame = ControlFrame::Ask(ControlAsk {
+            id,
+            cmd: cmd.to_string(),
+            args: wire,
+        });
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.pending.lock().insert(id, reply_tx);
+        if tx.send(Outbound::Ask { frame }).is_err() {
+            self.pending.lock().remove(&id);
+            return Err(AskError::Offline);
+        }
+        match reply_rx.recv_timeout(timeout) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                if error.code == ControlErrorCode::Unavailable {
+                    Err(AskError::Offline)
+                } else {
+                    Err(AskError::Refused(error.message))
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.pending.lock().remove(&id);
+                Err(AskError::Timeout)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(AskError::Failed("the answer channel closed".into()))
+            }
+        }
+    }
+}
+
 struct Subscription {
     hub: Arc<crate::agent::follow::FollowHub>,
     hub_id: u64,
@@ -650,6 +774,9 @@ enum Outbound {
         hub: Arc<crate::agent::follow::FollowHub>,
         hub_id: u64,
         chat_id: String,
+    },
+    Ask {
+        frame: ControlFrame,
     },
 }
 
@@ -777,6 +904,7 @@ async fn session(
     let write_timeout = limits.write_timeout;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+    let ask_token = host.ask_hub().register(&auth.device_id, out_tx.clone());
     let mut subs: HashMap<u64, Subscription> = HashMap::new();
     'session: loop {
         if watch.is_revoked() {
@@ -799,6 +927,11 @@ async fn session(
                         let ok = write_split_frame(&mut writer, &frame, write_timeout).await;
                         queue.done();
                         if !ok {
+                            break 'session;
+                        }
+                    }
+                    Some(Outbound::Ask { frame }) => {
+                        if !write_split_frame(&mut writer, &frame, write_timeout).await {
                             break 'session;
                         }
                     }
@@ -1052,6 +1185,13 @@ async fn session(
             ControlFrame::Unsubscribe(Unsubscribe { id }) => {
                 remove_subscription(&mut subs, id);
             }
+            ControlFrame::Reply(Reply {
+                id,
+                to: ReplyTo::Ask,
+                outcome,
+            }) => {
+                host.ask_hub().complete(id, outcome);
+            }
             ControlFrame::Reply(_)
             | ControlFrame::Pong(_)
             | ControlFrame::Event(_)
@@ -1076,6 +1216,7 @@ async fn session(
     for (_, sub) in subs.drain() {
         sub.hub.unsubscribe(sub.hub_id);
     }
+    host.ask_hub().unregister(&auth.device_id, ask_token);
     let _ = tokio::time::timeout(write_timeout, writer.shutdown()).await;
 }
 
@@ -1103,6 +1244,14 @@ pub(crate) async fn dispatch_endpoint(
     deadline: Duration,
 ) -> Result<rmpv::Value, IpcError> {
     let ctx = commands::control_ctx(host, host.vault_root().to_path_buf(), endpoint);
+    if endpoint.descriptor().vault == crate::ipc::registry::VaultRule::MustBeOpen
+        && ctx.vault.as_ref().is_some_and(|v| !v.open)
+    {
+        return Err(IpcError::new(
+            ErrorCode::VaultNotOpen,
+            "the vault is not open in Writer",
+        ));
+    }
     let origin = Origin::Control {
         device_id: device_id.to_string(),
     };

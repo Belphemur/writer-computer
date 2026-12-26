@@ -1,7 +1,7 @@
 //! Reusable fakes for the gateway core tests and the feature's end-to-end scenario suite: no
 //! network, no disk outside temp dirs.
 
-use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink};
+use super::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult};
 use super::config::{GatewayConfig, SettingsWriter};
 use super::engine::Engine;
 use super::transport::{
@@ -504,6 +504,8 @@ struct FakeAgentState {
     agents: Vec<String>,
     default_agent: String,
     models_list: HashMap<String, Vec<String>>,
+    ownership_requests: Vec<(String, String, String)>,
+    ownership_result: OwnershipRequestResult,
 }
 
 #[derive(Default)]
@@ -517,6 +519,7 @@ impl FakeAgent {
             inner: Mutex::new(FakeAgentState {
                 agents: vec!["claude".into(), "opencode".into()],
                 default_agent: "claude".into(),
+                ownership_result: OwnershipRequestResult::Offline,
                 ..Default::default()
             }),
         }
@@ -540,6 +543,14 @@ impl FakeAgent {
         let mut ids: Vec<String> = self.inner.lock().open_permissions.iter().cloned().collect();
         ids.sort();
         ids
+    }
+
+    pub fn set_ownership_result(&self, result: OwnershipRequestResult) {
+        self.inner.lock().ownership_result = result;
+    }
+
+    pub fn ownership_requests(&self) -> Vec<(String, String, String)> {
+        self.inner.lock().ownership_requests.clone()
     }
 
     pub fn opened(&self) -> Vec<AgentOpen> {
@@ -602,6 +613,21 @@ impl AgentPort for FakeAgent {
         let mut g = self.inner.lock();
         g.sinks.insert(request.chat_id.clone(), sink);
         g.opened.push(request);
+    }
+
+    fn request_ownership(
+        &self,
+        chat_id: &str,
+        host_device_id: &str,
+        owner_device_id: &str,
+    ) -> OwnershipRequestResult {
+        let mut g = self.inner.lock();
+        g.ownership_requests.push((
+            chat_id.to_string(),
+            host_device_id.to_string(),
+            owner_device_id.to_string(),
+        ));
+        g.ownership_result.clone()
     }
 
     fn send(&self, chat_id: &str, text: &str) -> Result<(), String> {

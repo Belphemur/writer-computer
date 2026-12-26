@@ -3780,3 +3780,109 @@ fn desktop_handoff_closes_the_session_only_when_the_handoff_succeeded() {
     );
     sessions.stop();
 }
+
+#[test]
+fn move_chat_to_host_offline_returns_without_waiting_the_call_timeout() {
+    let _g = app_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(vault.join("Projects/Demo")).unwrap();
+    let vault = vault.canonicalize().unwrap();
+    let appdata = dir.path().join("appdata");
+    std::fs::create_dir_all(&appdata).unwrap();
+    let mut context = test_context();
+    context.config_mut().app.app_directories_override = Some(
+        tauri::utils::config::AppDirectoriesOverride::Root(appdata.clone()),
+    );
+    let settings = crate::features::tests::settings_with(&appdata, &[]);
+    let mut app = mock_builder()
+        .setup(move |app| {
+            app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
+            app.manage(crate::state::AppState::new());
+            install_features(app.handle(), vec![&Server], &settings);
+            Ok(())
+        })
+        .build(context)
+        .unwrap();
+    #[allow(deprecated)]
+    app.run_iteration(|_, _| {});
+    with_main_window(&app);
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(vault.clone());
+    }
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "11111111-1111-4111-8111-111111111111";
+    let fixed = note.replace(
+        &crate::agent::chat_store::meta_from_text(&note)
+            .unwrap()
+            .unwrap()
+            .chat_id,
+        chat_id,
+    );
+    crate::agent::chat_store::save(&vault, chat_id, &fixed, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &vault,
+        chat_id,
+        &device,
+        1_000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    // an unreachable address: the connection attempts fail while the move must not wait 20 s
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    call(
+        &app,
+        "server_host_add",
+        json!({
+            "host": {
+                "id": "h1",
+                "name": "Offline",
+                "address": closed.to_string(),
+                "hostId": "host-1",
+                "deviceId": "host-device"
+            },
+            "token": "tok",
+            "pin": "pin"
+        }),
+    )
+    .unwrap();
+    let began = std::time::Instant::now();
+    let moved = call(
+        &app,
+        "server_move_chat_to_host",
+        json!({ "hostId": "h1", "chatId": chat_id }),
+    )
+    .unwrap();
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        moved["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("writer-chat-owner"),
+        true
+    );
+    let (summary, _) = crate::agent::chat_store::load(&vault, chat_id).unwrap();
+    assert_eq!(summary.owner.as_deref(), Some("host-device"));
+    if let Some(registry) = crate::features::state_of::<
+        tauri::test::MockRuntime,
+        connections::ConnectionRegistry,
+    >(app.handle(), "server")
+    {
+        registry.stop_all();
+    }
+}

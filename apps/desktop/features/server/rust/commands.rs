@@ -2294,15 +2294,17 @@ pub async fn server_move_chat_to_host<R: Runtime>(
         // deliver the exact bytes over control when the host is reachable; a failed delivery is
         // tolerated because the note is already host-owned and Git sync brings it (spec §4.5)
         if let Ok(client) = ensure_connection(&app, &host_id) {
-            let _ = client.call_typed::<OwnershipGiveReply, _>(
-                "ownership.give",
-                Some(&OwnershipGiveArgs {
-                    chat_id,
-                    markdown: outcome.markdown.clone(),
-                    epoch: outcome.epoch,
-                }),
-                None,
-            );
+            if client.is_connected() {
+                let _ = client.call_typed::<OwnershipGiveReply, _>(
+                    "ownership.give",
+                    Some(&OwnershipGiveArgs {
+                        chat_id,
+                        markdown: outcome.markdown.clone(),
+                        epoch: outcome.epoch,
+                    }),
+                    None,
+                );
+            }
         }
         Ok(MoveToServerReply {
             markdown: outcome.markdown,

@@ -54,7 +54,8 @@
       "server:login-finished",
       "server:follow-event",
       "server:follow-resync",
-      "server:connection-status"
+      "server:connection-status",
+      "server:chat-moved"
     ],
     "hooks": ["start"]
   },

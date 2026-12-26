@@ -143,6 +143,10 @@ export const serverRemoteChats: AgentRemoteChatContribution = {
     const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
     const host = hosts[0];
     if (!host) return null;
+    const info = await ipc.hostInfo(host.id).catch(() => null);
+    // the host can only drive a moved chat when a host feature owning agent sessions is live
+    const live = (info?.features ?? []).some((f) => f === "gateway" || f === "agent");
+    if (!info || !live) return null;
     const state = await onlineState(host);
     return targetFor(host, state, host.name);
   },

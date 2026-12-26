@@ -84,3 +84,25 @@ export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
 export type OwnedAgentRemoteChat = AgentRemoteChatContribution & { owner: string };
 
 export const agentRemoteChatContributions = new OwnedRegistry<OwnedAgentRemoteChat>();
+
+/** A chat the host took over from this desktop (`ownership.request` accepted, Matrix `/take`):
+ *  the open pane goes read-only with a "Moved to server" notice. Published by the server
+ *  feature's `chat-moved` event listener; the agent store listens (core bus, no cross-feature
+ *  import). */
+type ChatMovedListener = (chatId: string) => void;
+const chatMovedListeners = new Set<ChatMovedListener>();
+
+export function onChatMovedToServer(fn: ChatMovedListener): () => void {
+  chatMovedListeners.add(fn);
+  return () => chatMovedListeners.delete(fn);
+}
+
+export function notifyChatMovedToServer(chatId: string): void {
+  for (const fn of chatMovedListeners) {
+    try {
+      fn(chatId);
+    } catch {
+      // a broken listener never breaks the notification
+    }
+  }
+}

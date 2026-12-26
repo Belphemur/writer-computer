@@ -26,6 +26,7 @@ import type {
 import { createFeatureHost, defineFeature } from "@/lib/features/registry";
 import { createChat } from "@features/agent/web/lib/reduce";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
+import { notifyChatMovedToServer } from "@/lib/features/remote-chats";
 import {
   configureChatPersistenceForTests,
   flushAgentChats,
@@ -45,6 +46,7 @@ import {
   takeOverRemoteChat,
 } from "@features/agent/web/stores/remote-chat";
 import { RemoteChatBar } from "@features/agent/web/components/remote-chat-bar";
+import { QuestionCard } from "@features/agent/web/components/question-card";
 import { placeholder } from "@features/agent/web/components/composer";
 import type { Chat } from "@features/agent/web/lib/transcript";
 
@@ -316,6 +318,105 @@ describe("agent remote chats: resolution and follow", () => {
       { chatId: RID, afterSeq: 7 },
       expect.anything(),
     );
+  });
+
+  it("a Moved to server notice marks the open chat read-only with the notice", () => {
+    seedChat({ ownershipRefused: false, state: "idle" });
+    act(() => notifyChatMovedToServer(RID));
+    const chat = useAgentStore.getState().chats[RID]!;
+    expect(chat.ownershipRefused).toBe(true);
+    expect(chat.state).toBe("ended");
+    expect(chat.localNotice).toBe("Moved to server.");
+  });
+
+  it("a followed chat's pending question is muted with no answer controls", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    const questions = [
+      {
+        question: "Color?",
+        header: "Color",
+        multiSelect: false,
+        options: [
+          { label: "Red", description: "warm" },
+          { label: "Blue", description: "cool" },
+        ],
+      },
+    ];
+    const started = {
+      type: "tool-call-started",
+      messageId: "m",
+      toolCallId: "t1",
+      tool: "AskUserQuestion",
+      parentToolCallId: null,
+    } as unknown as AgentEvent;
+    const request = {
+      type: "question-request",
+      requestId: "q1",
+      toolCallId: "t1",
+      questions,
+    } as unknown as AgentEvent;
+    act(() =>
+      made.emitSnapshot({
+        afterSeq: 2,
+        events: [
+          { chatId: RID, seq: 1, event: started },
+          { chatId: RID, seq: 2, event: request },
+        ],
+      }),
+    );
+    const chat = useAgentStore.getState().chats[RID]!;
+    const block = chat.turns
+      .flatMap((t) => t.blocks)
+      .find((b) => b.kind === "tool" && b.id === "t1");
+    expect(block?.kind).toBe("tool");
+    if (block?.kind !== "tool") return;
+    expect(block.question?.status).toBe("cancelled");
+    expect(block.status).toBe("interrupted");
+    act(() => root.render(<QuestionCard block={block} />));
+    expect(
+      container.querySelector("[data-agent-question]")?.getAttribute("data-agent-question"),
+    ).toBe("cancelled");
+    expect(container.querySelectorAll("input").length).toBe(0);
+    expect(container.querySelectorAll("button").length).toBe(0);
+  });
+
+  it("deleting a followed chat stops its follow subscription", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    await act(async () => {
+      useAgentStore.getState().discardDeletedChat(RID);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(made.stops[0]).toHaveBeenCalled();
+  });
+
+  it("moving a chat whose tab closed does not start a follow subscription", async () => {
+    let resolveMove: (v: { markdown: string; epoch: number }) => void = () => {};
+    const made = makeTarget({
+      moveToServer: vi.fn(
+        () =>
+          new Promise<{ markdown: string; epoch: number }>((resolve) => {
+            resolveMove = resolve;
+          }),
+      ),
+    });
+    register({ remoteChat: () => made.target, moveTarget: () => made.target });
+    seedChat({ ownershipRefused: false, state: "idle" });
+    void moveRemoteChatToServer(RID);
+    useAgentStore.setState({ chats: {}, order: [], activeChatId: null });
+    await act(async () => {
+      resolveMove({ markdown: NOTE, epoch: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(made.target.follow).not.toHaveBeenCalled();
   });
 
   it("ownership chip states and follow action rendering", async () => {
