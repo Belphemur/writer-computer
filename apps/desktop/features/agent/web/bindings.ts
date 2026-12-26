@@ -1182,6 +1182,8 @@ export type ProjectDetail = {
 	youtubeUrls: string[],
 	/**  `writer-agent-mode` (`manual` or `acceptEdits`), when set. */
 	agentMode?: string | null,
+	/**  `writer-project-agent`: a registered agent backend id, when set and known. */
+	projectAgent?: string | null,
 	/**  `writer-project-icon`: a Hugeicons export name, when set and well formed. */
 	icon?: string | null,
 	/**  `writer-project-color`: one of `shared/project-colors.json`, when set and known. */
@@ -1216,6 +1218,8 @@ export type ProjectUpdate = {
 	youtubeUrls?: string[] | null,
 	/**  `Some("")` removes the key. */
 	agentMode?: string | null,
+	/**  A registered agent backend id; `Some("")` removes the key. */
+	projectAgent?: string | null,
 	/**  A Hugeicons export name; `Some("")` removes the key. */
 	icon?: string | null,
 	/**  A name from `shared/project-colors.json`; `Some("")` removes the key. */

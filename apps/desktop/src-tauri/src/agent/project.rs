@@ -39,6 +39,10 @@ pub const KEY_EXCLUSIONS: &str = "copilot-project-exclusions";
 pub const KEY_WEB_URLS: &str = "copilot-project-web-urls";
 pub const KEY_YOUTUBE_URLS: &str = "copilot-project-youtube-urls";
 pub const KEY_AGENT_MODE: &str = "writer-agent-mode";
+/// The project's default agent backend id (`writer-project-agent`); a registered backend id.
+pub const KEY_PROJECT_AGENT: &str = "writer-project-agent";
+/// Warning recorded when a hand-written [`KEY_PROJECT_AGENT`] names no registered backend.
+pub const PROJECT_AGENT_WARNING: &str = "writer-project-agent is not a registered agent backend";
 pub const KEY_ICON: &str = "writer-project-icon";
 pub const KEY_COLOR: &str = "writer-project-color";
 
@@ -81,6 +85,14 @@ fn valid_icon(name: &str) -> bool {
 
 fn valid_color(name: &str) -> bool {
     project_colors().iter().any(|c| c == name)
+}
+
+/// Is `name` a registered agent backend id? The one registry (`features::registered_agent_backends`)
+/// is the canonical list; a stale id still in a project file is ignored on read.
+fn valid_project_agent(name: &str) -> bool {
+    crate::features::registered_agent_backends()
+        .iter()
+        .any(|id| id == name)
 }
 
 /// `project.md` larger than this is not read (a project file is a few lines).
@@ -156,6 +168,8 @@ pub struct ProjectDetail {
     pub youtube_urls: Vec<String>,
     /// `writer-agent-mode` (`manual` or `acceptEdits`), when set.
     pub agent_mode: Option<String>,
+    /// `writer-project-agent`: a registered agent backend id, when set and known.
+    pub project_agent: Option<String>,
     /// `writer-project-icon`: a Hugeicons export name, when set and well formed.
     pub icon: Option<String>,
     /// `writer-project-color`: one of `shared/project-colors.json`, when set and known.
@@ -187,6 +201,8 @@ pub struct ProjectUpdate {
     pub youtube_urls: Option<Vec<String>>,
     /// `Some("")` removes the key.
     pub agent_mode: Option<String>,
+    /// A registered agent backend id; `Some("")` removes the key.
+    pub project_agent: Option<String>,
     /// A Hugeicons export name; `Some("")` removes the key.
     pub icon: Option<String>,
     /// A name from `shared/project-colors.json`; `Some("")` removes the key.
@@ -207,6 +223,7 @@ impl ProjectUpdate {
             web_urls,
             youtube_urls,
             agent_mode,
+            project_agent,
             icon,
             color,
             touch_last_used,
@@ -219,6 +236,7 @@ impl ProjectUpdate {
             && web_urls.is_none()
             && youtube_urls.is_none()
             && agent_mode.is_none()
+            && project_agent.is_none()
             && icon.is_none()
             && color.is_none()
     }
@@ -549,6 +567,16 @@ pub fn parse_project_md(
             warnings.push(format!("{KEY_AGENT_MODE} must be manual or acceptEdits"));
         }
     }
+    let project_agent = text_value(props.get(KEY_PROJECT_AGENT))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .filter(|id| {
+            let ok = valid_project_agent(id);
+            if !ok {
+                warnings.push(PROJECT_AGENT_WARNING.to_string());
+            }
+            ok
+        });
     let icon = text_value(props.get(KEY_ICON))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -588,6 +616,7 @@ pub fn parse_project_md(
         web_urls: parse_urls(&text_value(props.get(KEY_WEB_URLS)).unwrap_or_default()),
         youtube_urls: parse_urls(&text_value(props.get(KEY_YOUTUBE_URLS)).unwrap_or_default()),
         agent_mode,
+        project_agent,
         icon,
         color,
         warnings,
@@ -1089,6 +1118,15 @@ pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<Pr
                 )))
             }
         }
+    }
+    if let Some(a) = &up.project_agent {
+        next = set_or_remove(
+            &next,
+            KEY_PROJECT_AGENT,
+            a,
+            valid_project_agent,
+            "a registered agent backend",
+        )?;
     }
     if let Some(i) = &up.icon {
         next = set_or_remove(
@@ -1861,6 +1899,87 @@ custom: value\n---\nfree notes\n";
             NOW
         )
         .is_err());
+    }
+
+    #[test]
+    fn project_agent_round_trips_keeps_unknown_keys_and_removes_on_empty() {
+        let (_d, root) = vault();
+        let dir = root.join("A");
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "---\nextra: [1, 2]   # keep\ncopilot-project-id: id1\ncopilot-project-name: A\ncustom: value\n";
+        std::fs::write(
+            dir.join("project.md"),
+            format!("{head}writer-project-agent: opencode\n---\nbody\n"),
+        )
+        .unwrap();
+        let p = read(&root, "A").unwrap();
+        assert_eq!(p.project_agent.as_deref(), Some("opencode"));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        // an unrelated update leaves the key and every other line byte-identical
+        let up = ProjectUpdate {
+            description: Some("Work".into()),
+            ..Default::default()
+        };
+        let p = update(&root, "A", &up, NOW).unwrap();
+        assert_eq!(p.project_agent.as_deref(), Some("opencode"));
+        let after = std::fs::read_to_string(dir.join("project.md")).unwrap();
+        assert!(after.starts_with(head), "{after}");
+        assert!(after.contains("writer-project-agent: opencode\n"));
+        assert!(after.ends_with("---\nbody\n"));
+        // empty removes the key, exactly like writer-agent-mode
+        let p = update(
+            &root,
+            "A",
+            &ProjectUpdate {
+                project_agent: Some(String::new()),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(p.project_agent, None);
+        let after = std::fs::read_to_string(dir.join("project.md")).unwrap();
+        assert!(!after.contains(KEY_PROJECT_AGENT));
+        assert!(after.starts_with(head), "{after}");
+        // a valid id writes back, an unknown one is refused
+        assert!(update(
+            &root,
+            "A",
+            &ProjectUpdate {
+                project_agent: Some("nope".into()),
+                ..Default::default()
+            },
+            NOW
+        )
+        .is_err());
+        let p = update(
+            &root,
+            "A",
+            &ProjectUpdate {
+                project_agent: Some("opencode".into()),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(p.project_agent.as_deref(), Some("opencode"));
+    }
+
+    #[test]
+    fn an_unknown_project_agent_is_ignored_with_a_warning() {
+        let text = "---\ncopilot-project-id: x\nwriter-project-agent: nope\n---\n";
+        let d = parse_project_md(text, "X", Path::new("/nonexistent"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.project_agent, None);
+        assert_eq!(d.warnings, vec![PROJECT_AGENT_WARNING.to_string()]);
+        // a known registered backend is kept without a warning
+        let text = "---\ncopilot-project-id: x\nwriter-project-agent: opencode\n---\n";
+        let d = parse_project_md(text, "X", Path::new("/nonexistent"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.project_agent.as_deref(), Some("opencode"));
+        assert!(d.warnings.is_empty());
     }
 
     const ARCH: &str = crate::archive::DEFAULT_FOLDER;
