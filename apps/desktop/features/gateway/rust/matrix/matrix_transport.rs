@@ -55,8 +55,9 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// scope's 5 s stop join ([`crate::close::STEP_LIMIT`]), so a stalled homeserver never keeps
 /// the worker thread alive past the join.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-/// How long one login attempt may take (password or token) in production: a stalled
-/// homeserver never holds the login lock for later attempts.
+/// How long the homeserver part of one login attempt may take (password or token) in
+/// production: a stalled homeserver never holds the login lock for later attempts. The local
+/// store build runs before this bound (its sqlite PBKDF2 cannot be cancelled).
 pub(crate) const LOGIN_TIMEOUT_BOUND: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const LOGIN_TIMEOUT: Duration = LOGIN_TIMEOUT_BOUND;
@@ -598,6 +599,7 @@ fn trusted_devices_strategy<T: serde::de::DeserializeOwned>() -> T {
 async fn build_client_at(store: &Path, homeserver: &str) -> Result<Client, TransportError> {
     Client::builder()
         .homeserver_url(homeserver)
+        .disable_well_known_lookup(true)
         .sqlite_store(store, Some(STORE_PASSPHRASE))
         .request_config(request_config())
         .with_room_key_recipient_strategy(trusted_devices_strategy())
@@ -1362,96 +1364,100 @@ impl GatewayTransport for MatrixTransport {
                 .map_err(|_| err(TransportErrorKind::Internal, "matrix login folder"))?;
             let temp_store = temp_dir.join("store");
             let login = async {
+                // The SDK's sqlite store open runs synchronous PBKDF2 key derivation that a
+                // tokio timeout cannot cancel, so the client build is outside the homeserver
+                // timeout; the bound covers the network work only.
                 let client = build_client_at(&temp_store, &homeserver).await?;
-                let display_name = format!("Writer {}", inner.host_name);
-                if let Some(password) = &request.password {
-                    client
-                        .matrix_auth()
-                        .login_username(&user, password)
-                        .initial_device_display_name(&display_name)
-                        .send()
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| map_login_sdk(&e))?;
-                } else if let Some(token) = &request.access_token {
-                    // access-token login needs the device id: ask the homeserver's whoami
-                    let url = format!(
-                        "{}/_matrix/client/v3/account/whoami",
-                        homeserver.trim_end_matches('/')
-                    );
-                    let http = reqwest::Client::builder()
-                        .timeout(REQUEST_TIMEOUT)
-                        .connect_timeout(REQUEST_TIMEOUT)
-                        .build()
-                        .map_err(|_| err(TransportErrorKind::Internal, "whoami client"))?;
-                    let response = http
-                        .get(url)
-                        .bearer_auth(token)
-                        .send()
-                        .await
-                        .map_err(|_| err(TransportErrorKind::Network, "whoami failed"))?;
-                    if !response.status().is_success() {
-                        return Err(if matches!(response.status().as_u16(), 401 | 403) {
-                            err(TransportErrorKind::Auth, "token refused")
+                let result =
+                    tokio::time::timeout(LOGIN_TIMEOUT, async {
+                        let display_name = format!("Writer {}", inner.host_name);
+                        if let Some(password) = &request.password {
+                            client
+                                .matrix_auth()
+                                .login_username(&user, password)
+                                .initial_device_display_name(&display_name)
+                                .send()
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| map_login_sdk(&e))?;
+                        } else if let Some(token) = &request.access_token {
+                            // access-token login needs the device id: ask the homeserver's whoami
+                            let url = format!(
+                                "{}/_matrix/client/v3/account/whoami",
+                                homeserver.trim_end_matches('/')
+                            );
+                            let http = reqwest::Client::builder()
+                                .timeout(REQUEST_TIMEOUT)
+                                .connect_timeout(REQUEST_TIMEOUT)
+                                .build()
+                                .map_err(|_| err(TransportErrorKind::Internal, "whoami client"))?;
+                            let response =
+                                http.get(url).bearer_auth(token).send().await.map_err(|_| {
+                                    err(TransportErrorKind::Network, "whoami failed")
+                                })?;
+                            if !response.status().is_success() {
+                                return Err(if matches!(response.status().as_u16(), 401 | 403) {
+                                    err(TransportErrorKind::Auth, "token refused")
+                                } else {
+                                    err(TransportErrorKind::Refused, "whoami refused")
+                                });
+                            }
+                            let body: serde_json::Value = response
+                                .json()
+                                .await
+                                .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
+                            let user_id: OwnedUserId = body
+                                .get("user_id")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
+                                .parse()
+                                .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
+                            if !token_user_matches(&user, user_id.as_str()) {
+                                return Err(err(
+                                    TransportErrorKind::Refused,
+                                    "token belongs to another user",
+                                ));
+                            }
+                            let device_id: OwnedDeviceId = body
+                                .get("device_id")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
+                                .into();
+                            let session = MatrixSession {
+                                meta: matrix_sdk::SessionMeta { user_id, device_id },
+                                tokens: matrix_sdk::SessionTokens {
+                                    access_token: token.clone(),
+                                    refresh_token: None,
+                                },
+                            };
+                            client
+                                .restore_session(session)
+                                .await
+                                .map_err(|e| map_sdk(&e))?;
                         } else {
-                            err(TransportErrorKind::Refused, "whoami refused")
-                        });
-                    }
-                    let body: serde_json::Value = response
-                        .json()
-                        .await
-                        .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
-                    let user_id: OwnedUserId = body
-                        .get("user_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
-                        .parse()
-                        .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
-                    if !token_user_matches(&user, user_id.as_str()) {
-                        return Err(err(
-                            TransportErrorKind::Refused,
-                            "token belongs to another user",
-                        ));
-                    }
-                    let device_id: OwnedDeviceId = body
-                        .get("device_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
-                        .into();
-                    let session = MatrixSession {
-                        meta: matrix_sdk::SessionMeta { user_id, device_id },
-                        tokens: matrix_sdk::SessionTokens {
-                            access_token: token.clone(),
-                            refresh_token: None,
-                        },
-                    };
-                    client
-                        .restore_session(session)
-                        .await
-                        .map_err(|e| map_sdk(&e))?;
-                } else {
-                    return Err(err(TransportErrorKind::Refused, "missing credential"));
-                }
-                let password_for_uiaa = request.password.clone();
-                ensure_cross_signing(&client, password_for_uiaa.as_deref()).await;
-                let session = client
-                    .matrix_auth()
-                    .session()
-                    .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
-                let user_id = client
-                    .user_id()
-                    .map(|u| u.to_string())
-                    .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
-                let device_id = client
-                    .device_id()
-                    .map(|d| d.to_string())
-                    .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
+                            return Err(err(TransportErrorKind::Refused, "missing credential"));
+                        }
+                        let password_for_uiaa = request.password.clone();
+                        ensure_cross_signing(&client, password_for_uiaa.as_deref()).await;
+                        let session = client.matrix_auth().session().ok_or_else(|| {
+                            err(TransportErrorKind::Auth, "no session after login")
+                        })?;
+                        let user_id = client
+                            .user_id()
+                            .map(|u| u.to_string())
+                            .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
+                        let device_id = client
+                            .device_id()
+                            .map(|d| d.to_string())
+                            .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
+                        Ok::<_, TransportError>((session, user_id, device_id))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
                 drop(client);
-                Ok::<_, TransportError>((session, user_id, device_id))
+                result
             };
-            let login = tokio::time::timeout(LOGIN_TIMEOUT, login)
-                .await
-                .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
+            let login = login.await;
             let (session, user_id, device_id) = match login {
                 Ok(v) => v,
                 Err(e) => {
@@ -2381,10 +2387,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stop2 = std::sync::Arc::clone(&stop);
+        let accepted = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let accepted2 = std::sync::Arc::clone(&accepted);
         let _t = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        *accepted2.lock().unwrap() = Some(std::time::Instant::now());
                         std::thread::sleep(Duration::from_secs(5));
                         drop(stream);
                     }
@@ -2397,7 +2406,6 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let m = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
-        let started = std::time::Instant::now();
         let e = m
             .login(LoginRequest {
                 homeserver: format!("http://{addr}"),
@@ -2406,12 +2414,20 @@ mod tests {
                 access_token: Some("tok".into()),
             })
             .unwrap_err();
+        let returned = std::time::Instant::now();
         assert_eq!(e.kind, TransportErrorKind::Network);
+        let accepted_at = accepted
+            .lock()
+            .unwrap()
+            .expect("the login request reached the stalled server");
+        let network_elapsed = returned.duration_since(accepted_at);
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
+            network_elapsed < Duration::from_secs(3),
+            "the stalled-server login took {network_elapsed:?} after the request reached it"
         );
+        // The test timeout is the configured bound; production keeps the 30 s bound.
+        assert!(LOGIN_TIMEOUT <= Duration::from_millis(300));
+        assert!(LOGIN_TIMEOUT_BOUND >= Duration::from_secs(30));
         stop.store(true, Ordering::SeqCst);
     }
 
