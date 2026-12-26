@@ -337,7 +337,7 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let (session, fake) = open_fake(&sessions, backend, CHAT, &root, session_id, sink, true);
+        let (session, fake) = open_fake(&sessions, backend, "w", CHAT, &root, session_id, sink, true);
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -381,6 +381,7 @@ impl Rig {
 fn open_fake(
     sessions: &AgentSessions,
     backend: Arc<super::backend::Backend>,
+    label: &str,
     chat_id: &str,
     root: &std::path::Path,
     session_id: &str,
@@ -393,7 +394,7 @@ fn open_fake(
         .open_on_backend(
             backend,
             chat_id,
-            "w",
+            label,
             root,
             session_id,
             sink,
@@ -421,6 +422,27 @@ fn open_fake(
     let fake = slot.lock().take().unwrap();
     *fake.session.lock() = Arc::downgrade(&session);
     (session, fake)
+}
+
+/// A session on the fake transport for another module's test (no process starts).
+pub(crate) fn open_test_session(
+    sessions: &AgentSessions,
+    label: &str,
+    chat_id: &str,
+    root: &std::path::Path,
+    sink: Sink,
+) -> Arc<Session> {
+    let (session, _fake) = open_fake(
+        sessions,
+        super::backend::claude_shared(),
+        label,
+        chat_id,
+        root,
+        chat_id,
+        sink,
+        true,
+    );
+    session
 }
 
 fn started() -> AgentEvent {
@@ -1078,7 +1100,7 @@ fn chats_on_a_shared_server_take_no_place_in_the_window() {
         } else {
             format!("ses_{chat}")
         };
-        open_fake(&sessions, backend, chat, &root, &id, Arc::clone(&sink), own)
+        open_fake(&sessions, backend, "w", chat, &root, &id, Arc::clone(&sink), own)
     };
     // four chats on the shared server: none counts, so the limit of one stays free
     let mut on_server = Vec::new();
@@ -1149,6 +1171,7 @@ impl Window {
         open_fake(
             &self.sessions,
             super::backend::claude_shared(),
+            "w",
             &id,
             &self.root,
             &id,
@@ -2334,6 +2357,7 @@ fn a_close_answers_the_written_messages_nobody_took_once() {
         let (a, fa) = open_fake(
             &w.sessions,
             super::backend::claude_shared(),
+            "w",
             id,
             &w.root,
             id,

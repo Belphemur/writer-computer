@@ -31,10 +31,23 @@ type Session = {
   stop: (() => void) | null;
   lastSeq: number;
   counter: number;
+  /** Subscribed without `afterSeq` (attach or Move to server): the note on disk is the base, so
+   *  the initial snapshot's ring events are already in the transcript and must not be replayed. */
+  fromNow: boolean;
 };
 
 const sessions = new Map<string, Session>();
 const pendingTokens = new Map<string, number>();
+
+type MoveState = { pending: boolean; error: string | null };
+export type MoveOutcome = { ok: true } | { ok: false; error: string };
+const moveStates = new Map<string, MoveState>();
+const moveInFlight = new Map<string, Promise<MoveOutcome>>();
+
+/** The per-chat Move to server operation state (independent of whether its tab is open). */
+export function moveStateOf(chatId: string): MoveState | undefined {
+  return moveStates.get(chatId);
+}
 
 export function isChatOwnedRemotely(chat: Chat): boolean {
   return chat.remoteInfo !== undefined;
@@ -187,7 +200,13 @@ function applySnapshot(chatId: string, target: EventTarget, snapshot: FollowSnap
     remoteError: null,
   }));
   if (snapshot.resync) {
+    session.fromNow = false;
     void resyncFromNote(chatId, target, snapshot.afterSeq);
+    return;
+  }
+  if (session.fromNow) {
+    // "subscribe from now on": the ring behind the head belongs to the note already loaded
+    session.fromNow = false;
     return;
   }
   applyEvents(
@@ -233,7 +252,14 @@ async function resyncOnGap(chatId: string, target: EventTarget) {
 /** Subscribe `chatId` to `target`'s follow stream; replaces any existing subscription. */
 export function startFollow(chatId: string, target: EventTarget, afterSeq?: number): void {
   stopFollow(chatId, true);
-  const session: Session = { chatId, target, stop: null, lastSeq: afterSeq ?? 0, counter: 0 };
+  const session: Session = {
+    chatId,
+    target,
+    stop: null,
+    lastSeq: afterSeq ?? 0,
+    counter: 0,
+    fromNow: afterSeq === undefined,
+  };
   sessions.set(chatId, session);
   const handlers = {
     onSnapshot: (snapshot: FollowSnapshot) => {
@@ -384,33 +410,49 @@ export function cancelPendingRemote(chatId: string): void {
   setChat(chatId, (chat) => ({ ...chat, remotePending: undefined }));
 }
 
-/** Move a locally-owned chat to the configured host: one pending label, then follow. */
-export async function moveRemoteChatToServer(chatId: string): Promise<void> {
-  const current = useAgentStore.getState().chats[chatId];
-  if (!current || current.remotePending === "moving-to-server") return;
-  setChat(chatId, (chat) => ({ ...chat, remotePending: "moving-to-server", remoteError: null }));
-  const target = await resolveMoveTarget();
-  if (!target) {
-    setChat(chatId, (chat) => ({
-      ...chat,
-      remotePending: undefined,
-      remoteError: "No server is configured.",
-    }));
-    return;
-  }
-  try {
-    const done = await target.moveToServer(chatId);
-    replaceTranscript(chatId, done.markdown, target);
-    setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
-    // follow only when the chat tab is still open; otherwise attachRemoteChat starts it on open
-    if (useAgentStore.getState().chats[chatId]) startFollow(chatId, target);
-  } catch (e) {
-    setChat(chatId, (chat) => ({
-      ...chat,
-      remotePending: undefined,
-      remoteError: errorText(e),
-    }));
-  }
+function finishMove(chatId: string, error: string | null) {
+  moveStates.set(chatId, { pending: false, error });
+  setChat(chatId, (chat) => ({
+    ...chat,
+    remotePending: undefined,
+    remoteError: error,
+  }));
+}
+
+/** Move a locally-owned chat to the configured host: one pending label, then follow. The move
+ *  runs for a closed chat too (the history list's entry point); its tab picks up the followed
+ *  transcript on open. */
+export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
+  const existing = moveInFlight.get(chatId);
+  if (existing) return existing;
+  const run = (async (): Promise<MoveOutcome> => {
+    moveStates.set(chatId, { pending: true, error: null });
+    setChat(chatId, (chat) => ({ ...chat, remotePending: "moving-to-server", remoteError: null }));
+    try {
+      const target = await resolveMoveTarget();
+      if (!target) {
+        const error = "No server is configured.";
+        finishMove(chatId, error);
+        return { ok: false, error };
+      }
+      const done = await target.moveToServer(chatId);
+      if (useAgentStore.getState().chats[chatId]) {
+        replaceTranscript(chatId, done.markdown, target);
+        setChat(chatId, (chat) => ({ ...chat, remotePending: undefined, remoteError: null }));
+        startFollow(chatId, target);
+      }
+      finishMove(chatId, null);
+      return { ok: true };
+    } catch (e) {
+      const error = errorText(e);
+      finishMove(chatId, error);
+      return { ok: false, error };
+    } finally {
+      moveInFlight.delete(chatId);
+    }
+  })();
+  moveInFlight.set(chatId, run);
+  return run;
 }
 
 /** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the chat's remote
@@ -438,4 +480,6 @@ export function resetRemoteChatsForTests(): void {
   for (const id of Array.from(sessions.keys())) stopFollow(id);
   sessions.clear();
   pendingTokens.clear();
+  moveStates.clear();
+  moveInFlight.clear();
 }

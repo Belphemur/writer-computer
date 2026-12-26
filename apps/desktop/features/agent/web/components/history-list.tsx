@@ -89,6 +89,8 @@ type RowProps = {
   branching: boolean;
   /** This chat is the one being summarized: the entry shows a spinner. */
   summarizing: boolean;
+  /** This chat is being moved to a host: the menu item shows busy and refuses a second click. */
+  moving?: boolean;
   onAction: (action: ChatAction, title?: string) => void;
   /** Move a locally-owned chat to the configured host. */
   canMoveToServer?: boolean;
@@ -147,6 +149,8 @@ function rowActions(p: RowProps): RowMenuItem[] {
             label: "Move to server",
             icon: ServerStack01Icon,
             onSelect: () => p.onMoveToServer?.(),
+            disabled: p.moving,
+            busy: p.moving,
           },
         ]
       : []),
@@ -370,6 +374,7 @@ export function HistoryList({
   const [showArchived, setShowArchived] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [moving, setMoving] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [regen, setRegen] = useState<Record<string, RegenState>>({});
@@ -495,6 +500,16 @@ export function HistoryList({
     else void regenerate(chat);
   }
 
+  async function moveToServer(chat: ChatSummary) {
+    if (moving === chat.chatId) return;
+    setMoving(chat.chatId);
+    setError(null);
+    const outcome = await moveRemoteChatToServer(chat.chatId);
+    setMoving(null);
+    if (!outcome.ok) setError(outcome.error);
+    else setNotice(`Moved "${chat.title}" to the server.`);
+  }
+
   async function copy(chat: ChatSummary) {
     try {
       const loaded = await client.load(chat.chatId);
@@ -617,8 +632,9 @@ export function HistoryList({
                   summarizing={branchingNow?.chatId === c.chatId}
                   onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
+                  moving={moving === c.chatId}
                   canMoveToServer={canMoveToServer()}
-                  onMoveToServer={() => void moveRemoteChatToServer(c.chatId)}
+                  onMoveToServer={() => void moveToServer(c)}
                   onStartRename={() => setRenaming(c.chatId)}
                   onCancelRename={() => setRenaming(null)}
                   onAskDelete={(on) => setDeleting(on ? c.chatId : null)}

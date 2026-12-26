@@ -70,5 +70,5 @@ pub mod tool_route;
 pub mod tool_table;
 pub mod transport;
 #[cfg(test)]
-mod transport_tests;
+pub(crate) mod transport_tests;
 pub mod writer_prompt;

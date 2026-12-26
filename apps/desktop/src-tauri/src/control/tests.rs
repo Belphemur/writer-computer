@@ -3751,6 +3751,73 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
 }
 
 #[test]
+fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let sink: crate::agent::session::Sink = std::sync::Arc::new(|_| {});
+        let session = crate::agent::transport_tests::open_test_session(
+            &sessions,
+            crate::serve::SERVE_LABEL,
+            &chat_id,
+            &setup._vault,
+            sink,
+        );
+        session.log.push(crate::agent::events::AgentEvent::Notice {
+            text: "already in the note".into(),
+            lasting: false,
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.log.head() < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the event did not publish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let head = session.log.head();
+        let reply = call_cmd(
+            &setup,
+            "follow.subscribe",
+            "desk-1",
+            wire(&super::protocol::FollowSubscribeArgs {
+                chat_id: chat_id.clone(),
+                after_seq: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let json = to_json(reply);
+        assert_eq!(json["afterSeq"], head);
+        assert_eq!(json["events"].as_array().unwrap().len(), 0, "{json}");
+        assert_eq!(json["resync"], false);
+        // resuming with an explicit seq still replays the ring
+        let resumed = call_cmd(
+            &setup,
+            "follow.subscribe",
+            "desk-1",
+            wire(&super::protocol::FollowSubscribeArgs {
+                chat_id,
+                after_seq: Some(0),
+            }),
+        )
+        .await
+        .unwrap();
+        let resumed = to_json(resumed);
+        assert_eq!(resumed["events"].as_array().unwrap().len(), 1);
+        assert_eq!(resumed["afterSeq"], head);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
 fn chat_read_and_actions_on_a_host_owned_chat() {
     rt().block_on(async {
         let setup = setup().await;

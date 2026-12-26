@@ -39,12 +39,14 @@ import {
   attachRemoteChat,
   cancelPendingRemote,
   moveRemoteChatToServer,
+  moveStateOf,
   resetRemoteChatsForTests,
   resolveRemoteTarget,
   routeRemoteChatAction,
   startFollow,
   takeOverRemoteChat,
 } from "@features/agent/web/stores/remote-chat";
+import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import { RemoteChatBar } from "@features/agent/web/components/remote-chat-bar";
 import { QuestionCard } from "@features/agent/web/components/question-card";
 import { placeholder } from "@features/agent/web/components/composer";
@@ -231,12 +233,8 @@ describe("agent remote chats: resolution and follow", () => {
         onResync: expect.any(Function),
       }),
     );
-    act(() =>
-      made.emitSnapshot({
-        afterSeq: 1,
-        events: [{ chatId: RID, seq: 1, event: sessionStarted }],
-      }),
-    );
+    act(() => made.emitSnapshot({ afterSeq: 0 }));
+    act(() => made.emitEvent(1, sessionStarted));
     act(() => made.emitEvent(2, delta("hello from the host")));
     const chat = useAgentStore.getState().chats[RID]!;
     expect(chat.remoteInfo).toMatchObject({ ownerDeviceId: OWNER, state: "remote-online" });
@@ -245,6 +243,110 @@ describe("agent remote chats: resolution and follow", () => {
     expect(JSON.stringify(chat.turns)).toContain("hello from the host");
     expect(useAgentStore.getState().notes[RID]).toBeUndefined();
     expect(placeholder(chat, false)).toBe("Follow only — Take over to reply");
+  });
+
+  it("opening a note-derived chat does not replay the host ring onto its transcript", async () => {
+    const note = `---
+writer-chat-id: ${RID}
+writer-chat-title: Remote chat
+writer-chat-backend: claude
+writer-chat-owner: ${OWNER}
+writer-chat-owner-epoch: 2
+writer-chat-owner-at: 1000
+writer-chat-created: 1000
+writer-chat-updated: 1000
+writer-chat-turns: 1
+---
+
+## user · 2026-11-17 09:12
+<!-- writer:msg {"id":"m-user-1","at":1000} -->
+
+hello there
+
+## assistant · 2026-11-17 09:13
+<!-- writer:msg {"id":"m-asst-1","at":2000,"reason":"completed"} -->
+
+The final answer.
+`;
+    const base = chatFromNote(parseChatNote(note), { projectPath: null });
+    useAgentStore.setState({
+      chats: {
+        [RID]: {
+          ...base,
+          title: "Remote chat",
+          ownershipRefused: true,
+          state: "ended",
+        },
+      },
+      order: [RID],
+      activeChatId: RID,
+      notes: {},
+      drafts: {},
+    });
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    await attachRemoteChat(RID, OWNER);
+    const before = useAgentStore.getState().chats[RID]!;
+    const turnIds = before.turns.map((t) => t.id);
+    const blockIds = before.turns.flatMap((t) => t.blocks.map((b) => b.id));
+    const ring: AgentEvent[] = [
+      {
+        type: "tool-call-started",
+        messageId: "m-asst-1",
+        toolCallId: "tool-1",
+        tool: "Bash",
+        parentToolCallId: null,
+      },
+      {
+        type: "tool-call-finished",
+        toolCallId: "tool-1",
+        outcome: "ok",
+        output: null,
+        truncated: false,
+      },
+      delta("The final answer."),
+      {
+        type: "text",
+        messageId: "m-asst-1",
+        blockIndex: 0,
+        text: "The final answer.",
+      },
+      {
+        type: "usage",
+        scope: "turn",
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        costUsd: 0.01,
+        contextWindow: 200000,
+        model: null,
+      },
+      {
+        type: "turn-finished",
+        reason: "completed",
+        durationMs: 10,
+        numTurns: 1,
+        isError: false,
+        result: null,
+        sessionId: "s1",
+        errors: [],
+        turnId: null,
+      },
+    ] as unknown as AgentEvent[];
+    act(() =>
+      made.emitSnapshot({
+        afterSeq: ring.length,
+        events: ring.map((event, i) => ({ chatId: RID, seq: i + 1, event })),
+      }),
+    );
+    const after = useAgentStore.getState().chats[RID]!;
+    expect(after.turns.length).toBe(1);
+    expect(after.turns.map((t) => t.id)).toEqual(turnIds);
+    expect(after.turns.flatMap((t) => t.blocks.map((b) => b.id))).toEqual(blockIds);
+    const texts = after.turns.flatMap((t) => t.blocks.filter((b) => b.kind === "text"));
+    expect(texts).toHaveLength(1);
+    if (texts[0]?.kind === "text") expect(texts[0].text).toBe("The final answer.");
   });
 
   it("a seq gap or resync reads the note, replaces the transcript and resumes from afterSeq", async () => {
@@ -358,15 +460,9 @@ describe("agent remote chats: resolution and follow", () => {
       toolCallId: "t1",
       questions,
     } as unknown as AgentEvent;
-    act(() =>
-      made.emitSnapshot({
-        afterSeq: 2,
-        events: [
-          { chatId: RID, seq: 1, event: started },
-          { chatId: RID, seq: 2, event: request },
-        ],
-      }),
-    );
+    act(() => made.emitSnapshot({ afterSeq: 0 }));
+    act(() => made.emitEvent(1, started));
+    act(() => made.emitEvent(2, request));
     const chat = useAgentStore.getState().chats[RID]!;
     const block = chat.turns
       .flatMap((t) => t.blocks)
@@ -606,6 +702,48 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(chat.ownershipRefused).toBe(true);
     expect(chat.remoteInfo).toMatchObject({ ownerDeviceId: OWNER, state: "remote-online" });
     expect(made.target.follow).toHaveBeenCalled();
+    // the move attach subscribes from now: ring events never replay onto the handoff note
+    const turnsBefore = chat.turns.length;
+    act(() =>
+      made.emitSnapshot({
+        afterSeq: 1,
+        events: [{ chatId: RID, seq: 1, event: delta("stale replay") }],
+      }),
+    );
+    const after = useAgentStore.getState().chats[RID]!;
+    expect(after.turns.length).toBe(turnsBefore);
+    expect(JSON.stringify(after.turns)).not.toContain("stale replay");
+  });
+
+  it("moves a chat from the history list while its tab is not open", async () => {
+    let resolveMove: (v: { markdown: string; epoch: number }) => void = () => {};
+    const moveToServer = vi.fn(
+      () =>
+        new Promise<{ markdown: string; epoch: number }>((resolve) => {
+          resolveMove = resolve;
+        }),
+    );
+    const made = makeTarget({ moveToServer });
+    register({ remoteChat: () => made.target, moveTarget: () => made.target });
+    // no tab open: useAgentStore.chats is empty
+    expect(useAgentStore.getState().chats[RID]).toBeUndefined();
+    const pending = moveRemoteChatToServer(RID);
+    expect(moveStateOf(RID)).toEqual({ pending: true, error: null });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(moveToServer).toHaveBeenCalledWith(RID);
+    await act(async () => {
+      resolveMove({ markdown: NOTE, epoch: 1 });
+      await pending;
+    });
+    expect(moveStateOf(RID)).toEqual({ pending: false, error: null });
+    expect(made.target.follow).not.toHaveBeenCalled();
+    // a failed move surfaces its error per chat
+    moveToServer.mockRejectedValueOnce(new Error("host refused"));
+    const failed = await moveRemoteChatToServer(RID);
+    expect(failed).toEqual({ ok: false, error: "host refused" });
+    expect(moveStateOf(RID)).toEqual({ pending: false, error: "host refused" });
   });
 
   it("actions route to a reachable owner and are disabled with a one-line reason when offline", async () => {

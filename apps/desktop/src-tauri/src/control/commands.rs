@@ -1428,6 +1428,7 @@ impl Rpc for FollowSubscribeCmd {
             let data_dir = call_data_dir(&ctx)?;
             let root = call_vault_root(&ctx)?;
             let host = ctx.host.clone();
+            let from_head = args.after_seq.is_none();
             let after = args.after_seq.unwrap_or(0);
             let chat_id = args.chat_id;
             blocking(move || {
@@ -1456,11 +1457,16 @@ impl Rpc for FollowSubscribeCmd {
                     .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
                 let resync = gap || lagged;
                 // a resync reports the host's head (0 on a fresh/absent log), never the
-                // client's stale `after`, so a follower restarts at the host's sequence
-                let after_seq = if resync {
-                    head
+                // client's stale `after`, so a follower restarts at the host's sequence. An
+                // absent `after_seq` means "subscribe from now on": the note on disk is the
+                // base, so the ring behind the head is never replayed onto it.
+                let (events, after_seq) = if from_head {
+                    (Vec::new(), head)
+                } else if resync {
+                    (events, head)
                 } else {
-                    events.last().map(|e| e.seq).unwrap_or(after)
+                    let last = events.last().map(|e| e.seq).unwrap_or(after);
+                    (events, last)
                 };
                 Ok(FollowSnapshot {
                     chat_id,
