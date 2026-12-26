@@ -131,9 +131,9 @@ enum Command {
     Call {
         cmd: String,
         args: rmpv::Value,
-        /// The caller's deadline; the connection expires the pending entry by it even when the
-        /// caller has already stopped waiting (a stuck host never grows `pending_calls` forever).
-        timeout: Duration,
+        /// The caller's deadline, stamped when the command was enqueued: never re-armed at
+        /// dequeue, so a call the caller already gave up on is dropped instead of executed later.
+        expires_at: Instant,
         reply: SyncSender<Result<rmpv::Value, ControlError>>,
     },
     Subscribe {
@@ -271,12 +271,13 @@ impl PersistentClient {
         timeout: Option<Duration>,
     ) -> Result<rmpv::Value, ControlError> {
         let timeout = timeout.unwrap_or(self.call_timeout);
+        let expires_at = Instant::now() + timeout;
         let (tx, rx) = sync_channel(1);
         self.tx
             .send(Command::Call {
                 cmd: cmd.to_string(),
                 args,
-                timeout,
+                expires_at,
                 reply: tx,
             })
             .map_err(|_| ControlError::unavailable("the control connection is closed"))?;
@@ -505,13 +506,27 @@ enum Ended {
     Shutdown,
 }
 
-/// Drop queued subscriptions whose caller has already timed out (`call_timeout` since queueing):
-/// their reply waiter is gone, so they must never register or send a wire subscription.
-fn prune_expired_subscribes(queue: &mut VecDeque<Command>, call_timeout: Duration) {
-    queue.retain(|c| match c {
-        Command::Subscribe { created, .. } => created.elapsed() < call_timeout,
-        _ => true,
-    });
+/// Drop queued commands whose deadline has passed before they are sent: a subscription the
+/// caller already gave up on must never register or send a wire subscription, and a call the
+/// caller was told timed out must never reach the host (`Timeout` for a live waiter).
+fn prune_expired_commands(queue: &mut VecDeque<Command>, call_timeout: Duration) {
+    let now = Instant::now();
+    let mut kept = VecDeque::with_capacity(queue.len());
+    while let Some(cmd) = queue.pop_front() {
+        match cmd {
+            Command::Subscribe { created, .. } if created.elapsed() >= call_timeout => {}
+            Command::Call {
+                reply, expires_at, ..
+            } if expires_at <= now => {
+                let _ = reply.send(Err(ControlError::new(
+                    ControlErrorCode::Timeout,
+                    "the host did not answer in time",
+                )));
+            }
+            other => kept.push_back(other),
+        }
+    }
+    *queue = kept;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -527,7 +542,7 @@ async fn connected_loop(
     spawner: &Spawner,
 ) -> Ended {
     let host_id = config.host_id.clone();
-    prune_expired_subscribes(queued, config.call_timeout);
+    prune_expired_commands(queued, config.call_timeout);
     let (ask_tx, mut ask_rx) = unbounded_channel::<ControlFrame>();
     let mut ping = tokio::time::interval(config.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -572,13 +587,9 @@ async fn connected_loop(
     }
     loop {
         expire_pending_calls(&mut conn.pending_calls);
-        // process queued commands before waiting for new ones; a timed-out subscribe is dropped
-        while matches!(
-            queued.front(),
-            Some(Command::Subscribe { created, .. }) if created.elapsed() >= config.call_timeout
-        ) {
-            queued.pop_front();
-        }
+        // process queued commands before waiting for new ones; an expired subscribe or call is
+        // dropped before it can reach the wire
+        prune_expired_commands(queued, config.call_timeout);
         let queued_cmd = queued.pop_front();
         let cmd = match queued_cmd {
             Some(cmd) => cmd,
@@ -789,6 +800,12 @@ async fn connected_loop(
                             }
                             ControlFrame::Ping(protocol::Ping { nonce }) => {
                                 if write_frame(&mut conn.writer, &ControlFrame::Pong(Pong { nonce }), config.write_timeout).await.is_err() {
+                                    fail_all_pending(
+                                        &mut conn.pending_calls,
+                                        &mut conn.pending_subscribes,
+                                        subs,
+                                        "the connection closed",
+                                    );
                                     return Ended::Lost;
                                 }
                             }
@@ -823,11 +840,17 @@ async fn connected_loop(
             Command::Call {
                 cmd,
                 args,
-                timeout,
+                expires_at,
                 reply,
             } => {
+                if expires_at <= std::time::Instant::now() {
+                    let _ = reply.send(Err(ControlError::new(
+                        ControlErrorCode::Timeout,
+                        "the host did not answer in time",
+                    )));
+                    continue;
+                }
                 let id = conn.alloc_id();
-                let expires_at = std::time::Instant::now() + timeout;
                 conn.pending_calls
                     .insert(id, PendingCall { reply, expires_at });
                 if write_frame(
@@ -996,7 +1019,7 @@ async fn run_connection(
                         let _ = reply.send(Ok(()));
                     }
                     Some(cmd) => {
-                        prune_expired_subscribes(&mut queue, config.call_timeout);
+                        prune_expired_commands(&mut queue, config.call_timeout);
                         if queue.len() >= 256 {
                             // bounded offline queue: refuse the oldest caller rather than grow
                             if let Some(Command::Call { reply, .. }) = queue.pop_front() {
@@ -1746,6 +1769,327 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ControlErrorCode::Timeout);
         assert!(live_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_queued_expired_call_is_dropped_before_it_is_sent() {
+        let mut queue = VecDeque::new();
+        let (expired_tx, expired_rx) = sync_channel(1);
+        queue.push_back(Command::Call {
+            cmd: "secrets.put".into(),
+            args: rmpv::Value::Map(Vec::new()),
+            expires_at: Instant::now() - Duration::from_millis(1),
+            reply: expired_tx,
+        });
+        let (live_tx, live_rx) = sync_channel(1);
+        queue.push_back(Command::Call {
+            cmd: "chat.read".into(),
+            args: rmpv::Value::Map(Vec::new()),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            reply: live_tx,
+        });
+        prune_expired_commands(&mut queue, Duration::from_secs(1));
+        assert_eq!(queue.len(), 1, "only the live call stays queued");
+        let err = expired_rx
+            .recv_timeout(Duration::from_millis(10))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::Timeout);
+        assert!(live_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_offline_call_that_timed_out_is_never_sent_when_the_host_comes_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let pin = identity.pin.clone();
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let recorder = Arc::new(Recorder::default());
+        let config = PersistentConfig {
+            host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
+            address: addr.to_string(),
+            pin: pin.clone(),
+            device_id: "desk-1".into(),
+            device_name: "Desk".into(),
+            token: "test-token".into(),
+            connect_timeout: Duration::from_millis(200),
+            call_timeout: Duration::from_millis(200),
+            write_timeout: Duration::from_secs(1),
+            ping_interval: Duration::from_millis(100),
+            read_timeout: Duration::from_millis(500),
+            backoff_base: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(80),
+        };
+        let observer: Arc<dyn ConnectionObserver> =
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
+        let client =
+            PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
+                .unwrap();
+        // host unreachable: the caller is told the call timed out
+        let err = client
+            .call(
+                "side_effect",
+                rmpv::Value::Map(Vec::new()),
+                Some(Duration::from_millis(80)),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::Timeout, "{err:?}");
+
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let seen_calls = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_server = Arc::clone(&seen_calls);
+        let server_host_id = host_id.clone();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let accepted =
+                        tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else {
+                        continue;
+                    };
+                    let stream = acceptor.accept(tcp).await.unwrap();
+                    let (mut reader, mut writer) = tokio::io::split(stream);
+                    let first = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(first, ControlFrame::Hello(_)));
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Welcome(protocol::Welcome {
+                            v: control::PROTOCOL_VERSION,
+                            host_id: server_host_id.clone(),
+                            host_name: "Unit Host".into(),
+                            host_version: "1".into(),
+                            device_id: "host-device".into(),
+                            paired: true,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    loop {
+                        if shutdown_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        match tokio::time::timeout(
+                            Duration::from_millis(80),
+                            protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(ControlFrame::Call(Call { cmd, .. })))) => {
+                                seen_server.lock().unwrap().push(cmd);
+                            }
+                            Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
+                                let _ = protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Pong(Pong { nonce }),
+                                )
+                                .await;
+                            }
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                            Err(_) => continue,
+                            Ok(Ok(Some(_))) => {}
+                        }
+                    }
+                }
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.is_connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_connected(), "the client came online");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            seen_calls.lock().unwrap().is_empty(),
+            "the timed-out call never reached the host: {:?}",
+            *seen_calls.lock().unwrap()
+        );
+        let _ = shutdown_tx.send(());
+        client.shutdown();
+        let _ = server.join();
+    }
+
+    /// A Pong write failure while an initial subscribe awaits its snapshot drops that local
+    /// subscription (no zombie resubscribe after the reconnect), same as other write failures.
+    #[test]
+    fn a_pong_write_failure_drops_the_pending_initial_subscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let pin = identity.pin.clone();
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_host_id = host_id.clone();
+        let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_server = Arc::clone(&seen);
+        let connections = Arc::new(StdMutex::new(0usize));
+        let connections_server = Arc::clone(&connections);
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let accepted =
+                        tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else {
+                        continue;
+                    };
+                    let conn_no = {
+                        let mut n = connections_server.lock().unwrap();
+                        *n += 1;
+                        *n
+                    };
+                    let mut stream = acceptor.accept(tcp).await.unwrap();
+                    let first = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(first, ControlFrame::Hello(_)));
+                    protocol::write_frame(
+                        &mut stream,
+                        &ControlFrame::Welcome(protocol::Welcome {
+                            v: control::PROTOCOL_VERSION,
+                            host_id: server_host_id.clone(),
+                            host_name: "Unit Host".into(),
+                            host_version: "1".into(),
+                            device_id: "host-device".into(),
+                            paired: true,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    if conn_no == 1 {
+                        // read the initial Subscribe, answer with a Ping, then reset the socket so
+                        // the client's Pong write fails
+                        let frame = protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let ControlFrame::Subscribe(Subscribe { args, .. }) = frame else {
+                            panic!("expected Subscribe");
+                        };
+                        let parsed: FollowSubscribeArgs =
+                            crate::ipc::protocol::from_value(args).unwrap();
+                        seen_server.lock().unwrap().push(parsed.chat_id);
+                        protocol::write_frame(
+                            &mut stream,
+                            &ControlFrame::Ping(protocol::Ping { nonce: 7 }),
+                        )
+                        .await
+                        .unwrap();
+                        #[allow(deprecated)]
+                        let _ = stream.get_ref().0.set_linger(Some(Duration::ZERO));
+                        drop(stream);
+                        continue;
+                    }
+                    loop {
+                        if shutdown_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        match tokio::time::timeout(
+                            Duration::from_millis(80),
+                            protocol::read_frame(&mut stream, MAX_CONTROL_FRAME_BYTES),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(ControlFrame::Subscribe(Subscribe { args, .. })))) => {
+                                let parsed: FollowSubscribeArgs =
+                                    crate::ipc::protocol::from_value(args).unwrap();
+                                seen_server.lock().unwrap().push(parsed.chat_id);
+                            }
+                            Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
+                                let _ = protocol::write_frame(
+                                    &mut stream,
+                                    &ControlFrame::Pong(Pong { nonce }),
+                                )
+                                .await;
+                            }
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                            Err(_) => continue,
+                            Ok(Ok(Some(_))) => {}
+                        }
+                    }
+                }
+            });
+        });
+        let recorder = Arc::new(Recorder::default());
+        let config = PersistentConfig {
+            host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
+            address: addr.to_string(),
+            pin: pin.clone(),
+            device_id: "desk-1".into(),
+            device_name: "Desk".into(),
+            token: "test-token".into(),
+            connect_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            ping_interval: Duration::from_millis(100),
+            read_timeout: Duration::from_millis(200),
+            backoff_base: Duration::from_millis(40),
+            backoff_max: Duration::from_millis(120),
+        };
+        let observer: Arc<dyn ConnectionObserver> =
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
+        let client =
+            PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
+                .unwrap();
+        let err = client.subscribe("chat-1", None).unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::Unavailable, "{err:?}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while *connections.lock().unwrap() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *connections.lock().unwrap(),
+            2,
+            "the client reconnected after the failed Pong write"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["chat-1".to_string()],
+            "reconnect must not resubscribe the dropped initial subscription"
+        );
+        let _ = shutdown_tx.send(());
+        client.shutdown();
+        let _ = server.join();
     }
 
     #[test]
