@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.10.53
+version: 0.11.0
 author: Writer maintainers
 license: MIT
 platforms: [linux]
@@ -56,6 +56,21 @@ campaign current so any session resumes from the file, not from context. The fil
   agent is per project — the model config stays the global settings** (owner ruling 2026-12-25: "let's keep it as just default agent the rest of the
   model config stay the one set in the settings"; ADR `docs/decisions/2026-12-25-let-a-project-name-its-default-agent-in-project-md-with-model-config-staying-in-settings.md`).
   It is small and lands after phase 8 closes, then ONE PR.
+
+- **Phase 10 (added 2026-12-26, after the PR was opened and its round-3 review fixed) = guided remote Docker setup, update in place, the
+  stated encryption boundary.** ADR `docs/decisions/2026-12-26-guide-remote-docker-setup-over-ssh-and-update-in-place-what-the-desktop-set-up.md`
+  is the brief's contract. Owner rulings 2026-12-26: the setup dialog asks "This computer / Another machine" and for another machine hand-holds
+  the whole path and verifies it (SSH without a prompt, Docker answering there, the context made through Docker's own CLI, verified through the
+  context); Writer asks for the address only, never a password, key or host key, and never disables host key checking; "if the server side is
+  set up by the user, the update path should be managed by the user", so the desktop records the run shape at setup and updates in place only
+  what it set up (pull, stop, recreate with the same volumes and hostname, pairing kept, roll back to the old image when the new one is not
+  healthy), and a server paired by hand has no Update button; Writer does not encrypt the server's data, the dialog and the spec say it is as
+  protected as the Docker machine's disk, and say where the vault folder and the data volume are; controlling Docker on another machine over
+  SSH gets a user-facing how-to that the dialog links to. Pairing again after a trust change is fine while nothing is in use. It is built in its
+  own worktree on a branch cut from the review-fix join (`fix/r3-join`), gets its own blind review, and lands into `feat/server-mode` after the
+  join does. Nothing in it can be proven without a real second machine: tests use fake `ssh` and `docker` programs, and the ADR's last
+  verification line (a real remote machine, a real update between two image versions) is the owner's, before a release.
+- A PR-wide review answered by parallel fix lanes (the round-3 review of PR #122): load `references/review-fix-lanes.md`.
 
 ## Procedure
 
