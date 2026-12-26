@@ -133,6 +133,11 @@ pub fn config_set_typed(
     }
     if let Some(model) = &set.default_model {
         let trimmed = model.trim();
+        if !trimmed.is_empty() && !crate::agent::session::valid_model_name(trimmed) {
+            return Err(ConfigSetError::Invalid(
+                "defaultModel is not a valid model name".into(),
+            ));
+        }
         let backend = if trimmed.is_empty() {
             String::new()
         } else {
@@ -585,6 +590,41 @@ mod tests {
         assert_eq!(v["defaultModel"], "");
         assert_eq!(v["defaultModelBackend"], "");
         assert!(empty.get(keys::DEFAULT_MODEL_BACKEND).is_none());
+    }
+
+    #[test]
+    fn default_model_refuses_unsafe_names_before_writing_any_key() {
+        let io = MemSettings::default();
+        let before = config_get(&io).unwrap();
+        for bad in ["--x", "a\nb"] {
+            let err = config_set_typed(
+                &io,
+                ConfigSet {
+                    default_model: Some(bad.into()),
+                    default_model_backend: Some("claude".into()),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                "claude",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigSetError::Invalid(_)),
+                "{bad:?}: {err:?}"
+            );
+            assert_eq!(config_get(&io).unwrap(), before, "nothing was written");
+            assert!(io.get(keys::DEFAULT_MODEL).is_none());
+            assert!(io.get(keys::DEFAULT_MODEL_BACKEND).is_none());
+            assert!(io.get(keys::ENABLED).is_none());
+        }
+        config_set(&io, &json!({"defaultModel": "m1"})).unwrap();
+        let cleared = config_set(&io, &json!({"defaultModel": "   "})).unwrap();
+        assert_eq!(cleared["defaultModel"], "");
+        assert_eq!(cleared["defaultModelBackend"], "");
+        assert_eq!(
+            io.get(keys::DEFAULT_MODEL_BACKEND),
+            Some(ConfigValue::String(String::new()))
+        );
     }
 
     #[test]

@@ -3577,7 +3577,25 @@ fn desktop_ownership_request_from_host_hands_off_and_refuses_foreign_chats() {
 
     let asker = connections::DesktopAsk {
         app: app.handle().clone(),
+        expected_device_id: "host-device-1".into(),
     };
+    let before_handoff = std::fs::read(chat_note_path_for_tests(&vault, chat_id)).unwrap();
+    let mismatch = AskHandler::answer(
+        &asker,
+        "ownership.request",
+        json!({
+            "chatId": chat_id,
+            "hostDeviceId": "other-host-device",
+            "requester": "host"
+        }),
+    )
+    .unwrap();
+    assert_eq!(mismatch["accepted"], false, "{mismatch}");
+    assert_eq!(
+        std::fs::read(chat_note_path_for_tests(&vault, chat_id)).unwrap(),
+        before_handoff,
+        "a mismatched hostDeviceId leaves the note untouched"
+    );
     let reply = AskHandler::answer(
         &asker,
         "ownership.request",

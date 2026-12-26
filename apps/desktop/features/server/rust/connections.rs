@@ -106,6 +106,8 @@ impl<R: Runtime> ConnectionObserver for TauriObserver<R> {
 /// final note; refusals carry a short reason and change nothing.
 pub(crate) struct DesktopAsk<R: Runtime> {
     pub(crate) app: AppHandle<R>,
+    /// The configured host's `deviceId`: an `ownership.request` naming another device is refused.
+    pub(crate) expected_device_id: String,
 }
 
 /// The desktop owner side of a handoff to the host (`ownership.request` and Move to server):
@@ -285,6 +287,9 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
             })
             .unwrap_or(serde_json::Value::Null))
         };
+        if args.host_device_id != self.expected_device_id {
+            return refused("the request names a different host device");
+        }
         match desktop_handoff_to_host(&self.app, &args.chat_id, &args.host_device_id) {
             Ok(done) => {
                 let _ = self.app.emit(
@@ -333,7 +338,10 @@ impl ConnectionRegistry {
             return Ok(client);
         }
         let observer: Arc<dyn ConnectionObserver> = Arc::new(TauriObserver { app: app.clone() });
-        let asker: Arc<dyn AskHandler> = Arc::new(DesktopAsk { app: app.clone() });
+        let asker: Arc<dyn AskHandler> = Arc::new(DesktopAsk {
+            app: app.clone(),
+            expected_device_id: config.host_device_id.clone(),
+        });
         let client = PersistentClient::start(config, observer, asker, self.spawner.clone())?;
         let mut guard = self.clients.lock();
         if let Some(existing) = guard.get(&host_id).cloned() {
