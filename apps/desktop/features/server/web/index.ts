@@ -3,7 +3,7 @@
 // → done). Import-light: the page is a lazy chunk; every control call is on demand.
 import { defineFeature } from "@/lib/features/registry";
 import manifest from "../feature.json";
-import { notifyChatMovedToServer } from "@/lib/features/remote-chats";
+import { notifyChatMovedToServer, notifyRemoteHostsChanged } from "@/lib/features/remote-chats";
 import { serverRemoteChats } from "./remote-chats";
 
 export const SERVER_SECTION_ID = "server";
@@ -14,6 +14,7 @@ export default defineFeature({
   // "Moved to server" notice through the core bus (no cross-feature import).
   activate: (ctx) => {
     ctx.listen<{ chatId: string }>("chat-moved", (p) => notifyChatMovedToServer(p.chatId));
+    ctx.listen<null>("hosts-changed", () => notifyRemoteHostsChanged());
   },
   contributes: {
     agentRemoteChats: [serverRemoteChats],

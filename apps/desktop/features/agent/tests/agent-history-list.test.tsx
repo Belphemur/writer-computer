@@ -38,6 +38,10 @@ import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-cli
 import { serializeChatNote, emptyMeta } from "@features/agent/web/lib/chat-note";
 import type { RegenerateOutcome } from "@features/agent/web/lib/auto-title";
 import type { ChatSummary } from "@features/agent/web/lib/events";
+import {
+  agentRemoteChatContributions,
+  notifyRemoteHostsChanged,
+} from "@/lib/features/remote-chats";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -509,6 +513,78 @@ describe("HistoryList", () => {
       expect(regenerateTitle).toHaveBeenCalledTimes(1);
       await act(async () => d.resolve(done("alpha", "Once")));
       await flush();
+    });
+  });
+
+  describe("Move to server", () => {
+    const registerHost = (
+      hasHost: () => boolean,
+      moveToServer = vi.fn(async () => ({ markdown: "# moved", epoch: 1 })),
+    ) => {
+      const remove = agentRemoteChatContributions.add("test.remote-chats", {
+        owner: "test",
+        id: "test.remote-chats",
+        remoteChat: () => null,
+        hasHost,
+        moveTarget: async () => ({
+          ownerDeviceId: "host-device",
+          state: "remote-online" as const,
+          follow: vi.fn(async () => () => {}),
+          read: vi.fn(async () => ({ markdown: "", summary: {} })),
+          action: vi.fn(async () => ({})),
+          takeOver: vi.fn(async () => ({ markdown: "", epoch: 1 })),
+          moveToServer,
+        }),
+      });
+      return { remove, moveToServer };
+    };
+    const menuLabels = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].map(
+        (b) => b.textContent,
+      );
+    const openRowMenu = async () =>
+      act(async () =>
+        rows()[0].querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click(),
+      );
+
+    it("re-evaluates Move to server when the host list changes", async () => {
+      let hasHost = false;
+      const { remove } = registerHost(() => hasHost);
+      try {
+        await mount();
+        await openRowMenu();
+        expect(menuLabels()).not.toContain("Move to server");
+        await act(async () =>
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+        );
+        hasHost = true;
+        await act(async () => notifyRemoteHostsChanged());
+        await flush();
+        await openRowMenu();
+        expect(menuLabels()).toContain("Move to server");
+      } finally {
+        remove();
+      }
+    });
+
+    it("reloads the list after a successful move", async () => {
+      let listCalls = 0;
+      vi.mocked(client.list).mockImplementation(async () => {
+        listCalls++;
+        return chats;
+      });
+      const { remove, moveToServer } = registerHost(() => true);
+      try {
+        await mount();
+        expect(listCalls).toBe(1);
+        await pick(rows()[0], "Move to server");
+        for (let i = 0; i < 5 && listCalls < 2; i++) await flush();
+        expect(moveToServer).toHaveBeenCalledWith("alpha");
+        expect(listCalls).toBe(2);
+        expect(container.textContent).toContain("Moved");
+      } finally {
+        remove();
+      }
     });
   });
 });

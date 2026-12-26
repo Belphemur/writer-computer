@@ -39,6 +39,7 @@ import type { ChatSummary } from "@features/agent/web/lib/events";
 import {
   canMoveToServer,
   moveRemoteChatToServer,
+  onMoveAvailabilityChanged,
   routeRemoteChatAction,
 } from "@features/agent/web/stores/remote-chat";
 import { formatRelativeTime } from "@/lib/relative-time";
@@ -382,13 +383,22 @@ export function HistoryList({
   // the double-click guard: one title call per chat at a time, whatever the clicks do
   const regenerating = useRef(new Set<string>());
 
+  const refreshCanMove = useCallback(() => {
+    void canMoveToServer().then(setCanMove);
+  }, []);
+
   useEffect(() => {
     let live = true;
-    void canMoveToServer().then((ok) => {
-      if (live) setCanMove(ok);
-    });
+    const refresh = () => {
+      void canMoveToServer().then((ok) => {
+        if (live) setCanMove(ok);
+      });
+    };
+    refresh();
+    const off = onMoveAvailabilityChanged(refresh);
     return () => {
       live = false;
+      off();
     };
   }, []);
 
@@ -518,7 +528,10 @@ export function HistoryList({
     const outcome = await moveRemoteChatToServer(chat.chatId);
     setMoving(null);
     if (!outcome.ok) setError(outcome.error);
-    else setNotice(`Moved "${chat.title}" to the server.`);
+    else {
+      setNotice(`Moved "${chat.title}" to the server.`);
+      await reload();
+    }
   }
 
   async function copy(chat: ChatSummary) {
@@ -634,7 +647,10 @@ export function HistoryList({
                   confirmingDelete={deleting === c.chatId}
                   regen={regen[c.chatId]}
                   menuOpen={menuFor === c.chatId}
-                  onMenu={(open) => setMenuFor(open ? c.chatId : null)}
+                  onMenu={(open) => {
+                    setMenuFor(open ? c.chatId : null);
+                    if (open) refreshCanMove();
+                  }}
                   onRegenerate={() => askRegenerate(c)}
                   onConfirmRegenerate={() => void regenerate(c)}
                   onDismissRegen={() => setRegenFor(c.chatId, undefined)}

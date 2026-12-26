@@ -658,11 +658,15 @@ fn handle_control_with(
                     .map(|engine| engine.lock().default_backend())
                     .unwrap_or_else(|| "claude".to_string());
                 match core::control::config_set_typed(&io, set.clone(), &live_default) {
-                    Ok(view) => {
-                        if let Some(rt) = live.as_ref() {
-                            rt.apply_config(host);
-                            if let Some(engine) = rt.engine() {
-                                engine.lock().confirm_settings_written();
+                    Ok((view, wrote)) => {
+                        // a no-op config.set writes nothing and cannot resolve an earlier
+                        // settings write failure
+                        if wrote {
+                            if let Some(rt) = live.as_ref() {
+                                rt.apply_config(host);
+                                if let Some(engine) = rt.engine() {
+                                    engine.lock().confirm_settings_written();
+                                }
                             }
                         }
                         Ok(view)
@@ -963,6 +967,14 @@ impl Feature for Gateway {
             return;
         };
         agent.flush_chat(chat_id);
+    }
+
+    fn host_chat_changed(&self, host: &dyn Host, _chat_id: &str) {
+        // the note change was marked as Writer's own write and the watcher observer skipped it;
+        // flag the same reconcile the observer sets so the next worker pass mirrors it
+        if let Some(rt) = runtime(host) {
+            rt.reconcile_on_change();
+        }
     }
 }
 

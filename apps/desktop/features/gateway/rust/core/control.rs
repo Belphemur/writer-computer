@@ -79,7 +79,9 @@ pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
 pub fn config_set(io: &dyn SettingsIo, value: &Value) -> Result<Value, String> {
     let set: ConfigSet = serde_json::from_value(value.clone())
         .map_err(|e| format!("invalid gateway config: {e}"))?;
-    config_set_typed(io, set, "claude").map_err(|e| e.to_string())
+    config_set_typed(io, set, "claude")
+        .map(|(view, _)| view)
+        .map_err(|e| e.to_string())
 }
 
 /// Apply a typed [`ConfigSet`]: validate everything before writing anything. A non-blank
@@ -90,7 +92,7 @@ pub fn config_set_typed(
     io: &dyn SettingsIo,
     set: ConfigSet,
     live_default_backend: &str,
-) -> Result<Value, ConfigSetError> {
+) -> Result<(Value, bool), ConfigSetError> {
     let mut writes: Vec<(String, ConfigValue)> = Vec::new();
     if let Some(s) = &set.homeserver {
         writes.push((
@@ -190,10 +192,13 @@ pub fn config_set_typed(
     if let Some(on) = set.enabled {
         writes.push((keys::ENABLED.into(), ConfigValue::Bool(on)));
     }
-    if !writes.is_empty() {
+    let wrote = !writes.is_empty();
+    if wrote {
         io.set_many(&writes).map_err(|_| ConfigSetError::Write)?;
     }
-    config_get(io).map_err(|_| ConfigSetError::Internal)
+    config_get(io)
+        .map(|view| (view, wrote))
+        .map_err(|_| ConfigSetError::Internal)
 }
 
 /// Turn the typed control login arguments into the transport's login request (secrets exposed
@@ -409,7 +414,7 @@ mod tests {
         assert!(io.get(keys::HOMESERVER).is_none());
         assert!(io.get(keys::ENABLED).is_none());
         *io.fail_key.lock() = None;
-        let ok = config_set_typed(
+        let (ok, wrote) = config_set_typed(
             &io,
             ConfigSet {
                 enabled: Some(true),
@@ -420,6 +425,7 @@ mod tests {
             "claude",
         )
         .unwrap();
+        assert!(wrote);
         assert_eq!(ok["enabled"], true);
         assert_eq!(ok["homeserver"], "https://m.example");
         assert_eq!(ok["botUser"], "@bot:m.example");
@@ -519,7 +525,7 @@ mod tests {
         assert_eq!(v["defaultModelBackend"], "claude");
         // omitted backend falls back to the resolved live default (passed by the caller)
         let io2 = MemSettings::default();
-        let v = config_set_typed(
+        let (v, _) = config_set_typed(
             &io2,
             ConfigSet {
                 default_model: Some("m3".into()),
@@ -557,7 +563,7 @@ mod tests {
         )
         .unwrap();
         // with a stored model the backend alone rebinds the pair together
-        let v = config_set_typed(
+        let (v, _) = config_set_typed(
             &io,
             ConfigSet {
                 default_model: None,
@@ -577,7 +583,7 @@ mod tests {
         assert_eq!(stored.default_model_backend, view.default_model_backend);
         // with no stored model the lone backend is ignored, never half-written
         let empty = MemSettings::default();
-        let v = config_set_typed(
+        let (v, _) = config_set_typed(
             &empty,
             ConfigSet {
                 default_model: None,

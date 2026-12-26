@@ -472,6 +472,11 @@ pub trait Feature: Send + Sync {
     /// neutral seam beside [`close_host_chat`], walked the same way.
     fn flush_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
 
+    /// A host-owned chat note changed through the control channel (archive/delete from a paired
+    /// desktop), where the write is marked as Writer's own and the watcher observer ignores it.
+    /// The feature that owns the chat reacts (the gateway reconciles its chat bindings).
+    fn host_chat_changed(&self, _host: &dyn Host, _chat_id: &str) {}
+
     /// Secret names an agent chat of this feature asked for and the host has not answered yet
     /// (names only, never values): the gateway's pending `SecretRequest`s for the control channel.
     fn pending_secret_names(&self, _host: &dyn Host) -> Vec<String> {
@@ -1784,6 +1789,22 @@ pub fn flush_host_chat(host: &dyn Host, chat_id: &str) {
         };
         if lifecycle::is_started(&features, &id) {
             f.flush_host_chat(host, chat_id);
+        }
+    }
+}
+
+/// Notify whichever live host feature owns `chat_id` that a control-channel chat action changed
+/// its note (archive/delete, marked as Writer's own write). No feature names are read here.
+pub fn host_chat_changed(host: &dyn Host, chat_id: &str) {
+    let Some(features) = host.features() else {
+        return;
+    };
+    for f in registry() {
+        let Some(id) = f.manifest().ok().map(|m| m.id) else {
+            continue;
+        };
+        if lifecycle::is_started(&features, &id) {
+            f.host_chat_changed(host, chat_id);
         }
     }
 }

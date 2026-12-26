@@ -1711,6 +1711,153 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
 }
 
 #[test]
+fn chat_action_archive_triggers_the_gateway_reconcile_without_the_fallback_tick() {
+    use super::core::config::GatewayConfig;
+    use super::core::engine::Engine;
+    use super::core::test_support::{
+        bare_host_with, FakeAgent, FakeTransport, Harness as FakeHarness,
+    };
+    use super::core::transport::{LoginRequest, MessageEvent};
+    use crate::config::ConfigValue;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host_with(
+        data.path(),
+        &root,
+        &[("features.gateway.enabled", ConfigValue::Bool(true))],
+    );
+    let rt = super::runtime(&host).expect("the gateway runtime started");
+    // let any initial worker pass on the real (unconfigured) engine finish before swapping
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.inner.lock().worker_running {
+        assert!(Instant::now() < deadline, "the initial worker did not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let transport = Arc::new(FakeTransport::new());
+    let device_id = crate::device::existing_id(data.path()).unwrap();
+    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        device_id,
+        "writer-server".into(),
+        transport.clone(),
+        Arc::new(FakeAgent::new()),
+        None,
+        on_write,
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let issued = engine.issue_pairing_code(2).unwrap();
+    let pair_msg = MessageEvent {
+        room_id: "!ctrl".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    transport.set_join_messages("!ctrl", vec![pair_msg]);
+    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
+    engine.pump_local(3);
+    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
+    engine.pump_local(4);
+    let chat_id = engine.state().chats.keys().next().cloned().expect("chat");
+    let room = engine
+        .state()
+        .active_room_of(&chat_id)
+        .expect("bound room")
+        .to_string();
+    // set the fallback reconcile clock to now so the 30 s tick cannot account for a reconcile
+    let now = crate::features::recovery::now_ms();
+    engine.tick(now);
+    engine.pump_local(now);
+    transport.take_sent();
+    let engine = Arc::new(Mutex::new(engine));
+    rt.inner.lock().engine = Some(Arc::clone(&engine));
+    // a sync pass with no reconcile flag does not mirror an archive
+    rt.sync_pass(&engine, now);
+    assert!(!transport
+        .sent()
+        .iter()
+        .any(|(r, b)| r == &room && b == "Archived."));
+    // archive through the control chat.action (marked as Writer's own write), then one pass
+    let control_host = Arc::new(crate::control::commands::ControlHost::new(
+        Arc::new(host.clone()),
+        data.path().to_path_buf(),
+        root.clone(),
+        Vec::new(),
+    ));
+    let endpoint = crate::control::commands::find("chat.action").unwrap();
+    let ctx = crate::control::commands::control_ctx(&control_host, root.clone(), endpoint);
+    let call = crate::ipc::registry::Call::from_ctx(
+        ctx,
+        rmpv::Value::Nil,
+        crate::ipc::registry::Origin::Control {
+            device_id: "desk-1".into(),
+        },
+    );
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio_rt
+        .block_on(crate::control::commands::ChatActionCmd.call(
+            call,
+            crate::control::protocol::ChatActionArgs {
+                chat_id: chat_id.clone(),
+                action: "archive".into(),
+                title: None,
+            },
+        ))
+        .unwrap();
+    rt.sync_pass(&engine, now + 10);
+    let sent = transport.sent();
+    assert!(
+        sent.iter().any(|(r, b)| r == &room && b == "Archived."),
+        "the archive was mirrored without the 30 s tick: {sent:?}"
+    );
+    assert!(
+        transport.left().contains(&room),
+        "the archived room was left: {:?}",
+        transport.left()
+    );
+    rt.shutdown();
+    let until = Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
 fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
     use super::core::config::GatewayConfig;
     use super::core::engine::Engine;

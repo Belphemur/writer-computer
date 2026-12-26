@@ -32,8 +32,8 @@ const MAX_HELD_BYTES: usize = 16 * 1024;
 const TOKEN_PREFIX: &str = "sk-ant-";
 const REDACTED: &str = "[redacted]";
 
-/// Where a captured login token goes (the desktop's `put_credential`: host `credentials.put` plus
-/// the keychain copy).
+/// Where a captured login token goes (the desktop's `put_credential`: host `credentials.put` only;
+/// no desktop keychain copy is kept, only `features.server.host-tokens` is stored locally).
 pub(crate) type TokenHandler = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize)]

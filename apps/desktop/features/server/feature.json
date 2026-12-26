@@ -55,7 +55,8 @@
       "server:follow-event",
       "server:follow-resync",
       "server:connection-status",
-      "server:chat-moved"
+      "server:chat-moved",
+      "server:hosts-changed"
     ],
     "hooks": ["start"]
   },

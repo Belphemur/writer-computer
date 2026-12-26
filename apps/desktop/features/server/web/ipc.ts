@@ -148,6 +148,7 @@ const followEvents = featureEvents<{
   "follow-event": FollowEventPayload;
   "follow-resync": FollowResyncPayload;
   "connection-status": ConnectionStatusPayload;
+  "hosts-changed": null;
 }>(manifest.id);
 export const listenFollowEvent = (fn: (p: FollowEventPayload) => void) =>
   followEvents.listen("follow-event", fn);
@@ -155,3 +156,4 @@ export const listenFollowResync = (fn: (p: FollowResyncPayload) => void) =>
   followEvents.listen("follow-resync", fn);
 export const listenConnectionStatus = (fn: (p: ConnectionStatusPayload) => void) =>
   followEvents.listen("connection-status", fn);
+export const listenHostsChanged = (fn: () => void) => followEvents.listen("hosts-changed", fn);

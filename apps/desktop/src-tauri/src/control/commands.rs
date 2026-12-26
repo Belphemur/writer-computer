@@ -1455,7 +1455,9 @@ impl Rpc for FollowSubscribeCmd {
                 let lagged = sessions
                     .as_ref()
                     .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
-                let resync = gap || lagged;
+                // a from-now subscribe pins the shape events [], afterSeq head, resync false:
+                // the lagged mark is still consumed so it cannot leak into a later subscribe
+                let resync = !from_head && (gap || lagged);
                 // a resync reports the host's head (0 on a fresh/absent log), never the
                 // client's stale `after`, so a follower restarts at the host's sequence. An
                 // absent `after_seq` means "subscribe from now on": the note on disk is the
@@ -1601,6 +1603,7 @@ impl Rpc for ChatActionCmd {
             let chat_id = args.chat_id;
             let title = args.title;
             let writes = host_writes(&ctx);
+            let feature_host = ctx.host.feature_host();
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
                 let (_summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
@@ -1622,6 +1625,13 @@ impl Rpc for ChatActionCmd {
                     &writes,
                 )
                 .map_err(map_chat_error)?;
+                // archive/delete marks its own write, so the watcher observer skips it; tell the
+                // owning feature directly so the Matrix mirror and leave do not wait for the tick
+                if matches!(action, ChatAction::Archive | ChatAction::Delete) {
+                    if let Some(feature_host) = feature_host.as_deref() {
+                        crate::features::host_chat_changed(feature_host, &chat_id);
+                    }
+                }
                 Ok(ChatActionReply { summary })
             })
             .await

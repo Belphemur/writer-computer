@@ -4587,7 +4587,8 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         }
         assert!(gone, "the server removed the hub subscriber");
 
-        // a slow follower is marked lagged; its next subscribe answers resync true
+        // a slow follower is marked lagged; a from-now subscribe still keeps the pinned shape
+        // (events [], afterSeq head, resync false) and consumes the lagged mark
         hub.mark_lagged(&chat_id);
         let (_id2, snapshot2) = client
             .subscribe(
@@ -4599,7 +4600,35 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
             )
             .await
             .unwrap();
-        assert_eq!(to_json(snapshot2)["resync"], true);
+        let snapshot2 = to_json(snapshot2);
+        assert_eq!(snapshot2["resync"], false, "{snapshot2}");
+        assert_eq!(snapshot2["events"].as_array().unwrap().len(), 0);
+        assert_eq!(snapshot2["afterSeq"], 0);
+        // the lagged mark was consumed: a following explicit subscribe is not a resync
+        let (_id3, snapshot3) = client
+            .subscribe(
+                "follow",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: Some(0),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(snapshot3)["resync"], false);
+        // an explicit subscriber behind a fresh lagged mark asks for a resync
+        hub.mark_lagged(&chat_id);
+        let (_id4, snapshot4) = client
+            .subscribe(
+                "follow",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id,
+                    after_seq: Some(0),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_json(snapshot4)["resync"], true);
         setup.shutdown().await;
     });
 }

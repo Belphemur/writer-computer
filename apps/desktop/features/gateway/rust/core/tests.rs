@@ -4008,7 +4008,25 @@ fn config_set_clears_a_settings_error_and_a_write_failure_records_it() {
             init_error: None,
         }),
     });
-    // a successful gateway.config.set clears the stale settings error
+    // an empty gateway.config.set performs no settings write and must not clear the
+    // settings-error provenance
+    let empty = crate::features::gateway::handle_control_with(
+        &host,
+        Some(std::sync::Arc::clone(&rt)),
+        "gateway.config.set",
+        &crate::control::protocol::ControlArgs::Config(
+            crate::control::protocol::ConfigSet::default(),
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(empty["homeserver"].is_string());
+    assert_eq!(
+        engine.lock().status(T + 2).last_error.as_deref(),
+        Some("settings write failed"),
+        "a no-op config.set leaves the settings error in place"
+    );
+    // a successful gateway.config.set that wrote a key clears the stale settings error
     let ok = crate::features::gateway::handle_control_with(
         &host,
         Some(std::sync::Arc::clone(&rt)),
@@ -4091,7 +4109,7 @@ fn config_set_default_model_binds_its_backend_and_clears_both() {
     )
     .unwrap();
     let mut h = pair_and_ready();
-    let v = super::control::config_set_typed(
+    let (v, _) = super::control::config_set_typed(
         &io,
         crate::control::protocol::ConfigSet {
             default_model: Some("m2".into()),

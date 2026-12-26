@@ -5,6 +5,7 @@
 // never triggers a chat save.
 import {
   agentRemoteChatContributions,
+  onRemoteHostsChanged,
   type AgentRemoteChat,
   type RemoteFollowEvent,
   type RemoteFollowSnapshot,
@@ -117,6 +118,17 @@ export async function canMoveToServer(): Promise<boolean> {
     }
   }
   return false;
+}
+
+/** Subscribe to anything that can change `canMoveToServer()`: a remote-chat contribution being
+ *  registered/unregistered, or the configured host list changing. */
+export function onMoveAvailabilityChanged(fn: () => void): () => void {
+  const offRegistry = agentRemoteChatContributions.subscribe(fn);
+  const offHosts = onRemoteHostsChanged(fn);
+  return () => {
+    offRegistry();
+    offHosts();
+  };
 }
 
 function setChat(chatId: string, patch: (chat: Chat) => Chat) {

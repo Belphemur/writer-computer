@@ -108,3 +108,24 @@ export function notifyChatMovedToServer(chatId: string): void {
     }
   }
 }
+
+/** The configured-server list changed (a host was added, paired, updated or removed): the
+ *  history list re-evaluates whether "Move to server" is available. Published by the server
+ *  feature's `hosts-changed` event listener (core bus, no cross-feature import). */
+type HostsChangedListener = () => void;
+const hostsChangedListeners = new Set<HostsChangedListener>();
+
+export function onRemoteHostsChanged(fn: HostsChangedListener): () => void {
+  hostsChangedListeners.add(fn);
+  return () => hostsChangedListeners.delete(fn);
+}
+
+export function notifyRemoteHostsChanged(): void {
+  for (const fn of hostsChangedListeners) {
+    try {
+      fn();
+    } catch {
+      // a broken listener never breaks the notification
+    }
+  }
+}

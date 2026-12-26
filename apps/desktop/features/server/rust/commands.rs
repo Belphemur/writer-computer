@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{Manager, Runtime};
+use tauri::{Emitter, Manager, Runtime};
 
 fn app_data<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, AppError> {
     app.path()
@@ -30,6 +30,14 @@ fn secrets_of<R: Runtime>(
 ) -> Result<tauri::State<'_, PluginSecrets>, AppError> {
     app.try_state::<PluginSecrets>()
         .ok_or_else(|| AppError::Io("the secret store is not available".into()))
+}
+
+/// Emitted after any successful change to the configured host list (add, update, remove, pair):
+/// the desktop listens for it to re-evaluate host-dependent affordances (Move to server).
+pub(crate) const HOSTS_CHANGED: &str = "server:hosts-changed";
+
+fn hosts_changed<R: Runtime>(app: &tauri::AppHandle<R>) {
+    let _ = app.emit(HOSTS_CHANGED, ());
 }
 
 fn device_identity<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(String, String), AppError> {
@@ -322,13 +330,15 @@ pub async fn server_host_add<R: Runtime>(
             (Some(token), Some(pin)) => Some((token, pin)),
             _ => None,
         };
-        store::save_host_and_secret(
+        let saved = store::save_host_and_secret(
             &data,
             &secrets,
             host,
             secret.as_ref().map(|(t, p)| (*t, *p)),
         )
-        .map_err(io_err)
+        .map_err(io_err)?;
+        hosts_changed(&app);
+        Ok(saved)
     })
     .await
 }
@@ -357,7 +367,9 @@ pub async fn server_host_update<R: Runtime>(
             }
         })
         .map_err(io_err)?;
-        updated.ok_or_else(|| AppError::NotFound("host".into()))
+        let updated = updated.ok_or_else(|| AppError::NotFound("host".into()))?;
+        hosts_changed(&app);
+        Ok(updated)
     })
     .await
 }
@@ -373,7 +385,9 @@ pub async fn server_host_remove<R: Runtime>(
         }
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
-        store::remove_host_and_secret(&data, &secrets, &id).map_err(io_err)
+        store::remove_host_and_secret(&data, &secrets, &id).map_err(io_err)?;
+        hosts_changed(&app);
+        Ok(())
     })
     .await
 }
@@ -633,7 +647,7 @@ pub async fn server_pair<R: Runtime>(
         validate_secret_text(&pin, 128, "pin").map_err(AppError::Refused)?;
         validate_key_field(&host_id, "host identity").map_err(AppError::Refused)?;
         validate_secret_text(&code, 64, "pairing code").map_err(AppError::Refused)?;
-        pair_and_store(
+        let saved = pair_and_store(
             &app,
             name,
             address.trim().to_string(),
@@ -645,7 +659,9 @@ pub async fn server_pair<R: Runtime>(
             None,
             None,
         )
-        .map_err(AppError::Refused)
+        .map_err(AppError::Refused)?;
+        hosts_changed(&app);
+        Ok(saved)
     })
     .await
 }
@@ -1038,8 +1054,9 @@ pub(crate) fn claude_token_from_stdout(stdout: &str) -> Option<String> {
 }
 
 /// Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
-/// credential store (`credentials.put`), keeping Writer's copy in the keychain. Claude Code uses
-/// the interactive streaming login (`server_login_start`/`input`/`stop`). Never logs the value.
+/// credential store (`credentials.put`) only: no desktop keychain copy is kept (only
+/// `features.server.host-tokens` is stored locally). Claude Code uses the interactive streaming
+/// login (`server_login_start`/`input`/`stop`). Never logs the value.
 #[tauri::command]
 pub async fn server_forward_login<R: Runtime>(
     id: String,
@@ -1938,7 +1955,10 @@ pub async fn server_start_and_pair<R: Runtime>(
             .map_err(AppError::Refused)
         })();
         match outcome {
-            Ok(record) => Ok(record),
+            Ok(record) => {
+                hosts_changed(&app);
+                Ok(record)
+            }
             Err(e) => {
                 let captured = cleanup_failed_start(&data, context.as_deref(), &container);
                 if !captured {
@@ -2081,7 +2101,9 @@ pub async fn server_remove_host<R: Runtime>(
         }
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
-        remove_host_in(&data, &secrets, &id, delete_volumes)
+        remove_host_in(&data, &secrets, &id, delete_volumes)?;
+        hosts_changed(&app);
+        Ok(())
     })
     .await
 }
