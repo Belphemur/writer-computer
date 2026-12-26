@@ -10,9 +10,11 @@
 //! Claude's own `claude auth status --json` (local, prints JSON, exit 1 when signed out, never
 //! starts a login or opens a browser), same env and timeout; no other backend has one.
 
+use super::program_file::{self, ProgramFile};
 use crate::features::scope::Spawner;
 use crate::plugin_env;
 use crate::process_run::{self, RunOptions};
+use crate::spawn_identity::SpawnIdentity;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -140,23 +142,25 @@ pub fn locate_program(
     login: &str,
     home: Option<&Path>,
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
-    locate_program_with_dirs(program, override_path, app, login, home, &[])
+    locate_program_as(None, program, override_path, app, login, home)
 }
 
-/// [`locate_program`] with extra absolute candidate directories (the host's `/data/agents/bin`,
-/// SPECs/server-mode-spec.md §5.3), searched before the known install folders.
-pub fn locate_program_with_dirs(
+/// [`locate_program`] as `identity` sees the folders (`program_file`), with its extra directories
+/// (the host's `/data/agents/bin`, SPECs/server-mode-spec.md §5.3) searched before the known
+/// install folders.
+fn locate_program_as(
+    identity: Option<&SpawnIdentity>,
     program: &Program,
     override_path: Option<&str>,
     app: &str,
     login: &str,
     home: Option<&Path>,
-    extra_dirs: &[PathBuf],
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
+    let extra_dirs: &[PathBuf] = identity.map_or(&[], |i| &i.extra_path);
     if let Some(o) = override_path.map(str::trim).filter(|o| !o.is_empty()) {
         let found = Path::new(o)
             .is_absolute()
-            .then(|| plugin_env::which_in(o, &[]).ok().flatten())
+            .then(|| program_file::which_in(identity, o, &[]))
             .flatten();
         let searched = if found.is_some() {
             vec![]
@@ -200,7 +204,7 @@ pub fn locate_program_with_dirs(
                 || !d.exists()
         });
     }
-    let hit = plugin_env::which_in(program.name, &dirs).ok().flatten();
+    let hit = program_file::which_in(identity, program.name, &dirs);
     let Some(hit) = hit else {
         return (
             None,
@@ -259,7 +263,7 @@ pub fn can_run_hook(version: Option<&str>) -> bool {
     version.is_some_and(|v| numeric(v) >= numeric(HOOK_VERIFIED_VERSION))
 }
 
-type ProbeKey = (PathBuf, u64, std::time::SystemTime);
+type ProbeKey = (PathBuf, ProgramFile);
 
 /// What a version probe left: the CLI's answer (kept for good), or a probe that did not finish
 /// (kept for [`PROBE_RETRY_AFTER`] only).
@@ -274,7 +278,7 @@ static PROBES: Mutex<Option<HashMap<ProbeKey, Probed>>> = Mutex::new(None);
 /// wait on every chat start, and one that was only slow (under load) is asked again soon.
 const PROBE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// `claude --version`, cached per (path, size, mtime). Blocks up to 5 s: blocking thread only.
+/// `claude --version`, cached per path and file ([`ProgramFile`]). Blocks up to 5 s: blocking thread only.
 pub fn probe_version(
     spawner: &Spawner,
     program: &Path,
@@ -294,9 +298,8 @@ fn probe_version_within(
     retry_after: Duration,
     injected: &[(String, String)],
 ) -> Option<String> {
-    let key = std::fs::metadata(program)
-        .ok()
-        .and_then(|m| Some((program.to_path_buf(), m.len(), m.modified().ok()?)));
+    let key = ProgramFile::of(spawner.identity().as_deref(), program)
+        .map(|file| (program.to_path_buf(), file));
     if let Some(k) = &key {
         match PROBES.lock().as_ref().and_then(|m| m.get(k)) {
             Some(Probed::Answered(v)) => return v.clone(),
@@ -505,14 +508,13 @@ fn locate_here(
     )
 }
 
-/// [`locate_here`] with the host home and extra candidate directories (`/data/agents/bin`). The
+/// [`locate_here`] with the host identity's home and extra directories (`/data/agents/bin`). The
 /// host has no login shell to ask and never searches the desktop account's home; the process PATH
 /// is filtered of any directory under the desktop home.
 fn locate_host(
     program: &Program,
     override_path: Option<&str>,
-    home: &Path,
-    extra_dirs: &[PathBuf],
+    identity: &SpawnIdentity,
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
     let desktop_home = plugin_env::home_dir();
     let dirs: Vec<PathBuf> = std::env::split_paths(&crate::plugin_env::app_path())
@@ -522,7 +524,8 @@ fn locate_host(
         .ok()
         .and_then(|p| p.into_string().ok())
         .unwrap_or_default();
-    locate_program_with_dirs(program, override_path, &app, "", Some(home), extra_dirs)
+    let home = Some(identity.home.as_path());
+    locate_program_as(Some(identity), program, override_path, &app, "", home)
 }
 
 /// Program discovery for a spawn: when the spawner carries a host identity, the host's home and
@@ -533,7 +536,7 @@ pub fn locate_with(
     override_path: Option<&str>,
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
     match spawner.identity() {
-        Some(identity) => locate_host(program, override_path, &identity.home, &identity.extra_path),
+        Some(identity) => locate_host(program, override_path, &identity),
         None => locate_here(program, override_path),
     }
 }

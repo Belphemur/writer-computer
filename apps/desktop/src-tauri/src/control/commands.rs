@@ -467,7 +467,9 @@ static VAULT_INFO: Adapted<VaultInfoCmd> = Adapted::new(VaultInfoCmd, DEFAULT_DE
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogsTailArgs {
-    pub target: String,
+    /// One of `logging::tail::WATCHABLE_TARGETS`; absent, every line of this host's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -488,21 +490,19 @@ impl Rpc for LogsTailCmd {
         args: LogsTailArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
-            if !crate::logging::tail::watchable(&args.target) {
+            use crate::logging::tail;
+            if args.target.as_deref().is_some_and(|t| !tail::watchable(t)) {
                 return Err(IpcError::invalid_args("unknown log target"));
             }
             let data_dir = call_data_dir(&ctx)?;
             let target = args.target;
-            let limit = args
-                .limit
-                .unwrap_or(200)
-                .min(crate::logging::tail::TAIL_MAX_LINES);
+            let limit = args.limit.unwrap_or(200);
             blocking(move || {
-                Ok(crate::logging::tail::tail(
-                    &data_dir.join("logs"),
-                    &target,
-                    limit,
-                ))
+                let dir = data_dir.join("logs");
+                Ok(match target {
+                    Some(target) => tail::tail(&dir, &target, limit),
+                    None => tail::tail_all(&dir, limit),
+                })
             })
             .await
         })

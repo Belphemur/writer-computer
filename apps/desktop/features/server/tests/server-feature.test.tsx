@@ -221,6 +221,8 @@ describe("server feature", () => {
     expect(container.textContent).toContain("started");
     expect(container.textContent).toContain("container line");
     expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", null, 100);
+    // the whole host log: a watcher failure is not logged under `serve`
+    expect(ipc.logsTail).toHaveBeenCalledWith("h1", null, 100);
   });
 
   it("Show logs skips container logs for a host without container metadata", async () => {

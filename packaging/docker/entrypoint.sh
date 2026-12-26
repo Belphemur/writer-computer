@@ -12,18 +12,39 @@ set -eu
 umask 0002
 
 install -d -o root -g root -m 0755 /data
-# Host private state (0700 writer-host) and the vault directory shared with writer-agent (0770).
-# /data/writer is the container's own state, so it is recursively owned by writer-host. The vault
-# is the user's bind-mounted folder: its files keep their host owner, only their group becomes
-# writer-agent (`chgrp -R`) and the tree is group-writable (`chmod -R g+rwX`), so the host user
-# keeps ownership and both writer-host and writer-agent (gid 1000) can edit and create notes.
+# Host private state (0700 writer-host): the container's own, so recursively owned by writer-host.
 install -d -o writer-host -g writer-agent -m 0700 /data/writer
-install -d -o writer-host -g writer-agent -m 0770 /data/vault
 chown -R writer-host:writer-agent /data/writer
-chgrp -R writer-agent /data/vault
 chmod 0700 /data/writer
-chmod 0770 /data/vault
-chmod -R g+rwX /data/vault
+
+# May `uid` (group writer-agent) list the vault folder and create files in it?
+can_edit_vault() {
+  setpriv --reuid="$1" --regid=1000 --clear-groups \
+    sh -c '[ -r /data/vault ] && [ -w /data/vault ] && [ -x /data/vault ]'
+}
+
+# The vault is the user's folder: Writer changes its group to writer-agent and adds group write, on
+# the folder itself and on everything in it. The owner and what everyone else may do stay as they
+# are, so the user, their sync client and their backup keep their access. Only a new volume (empty
+# and still owned by root) has no owner to keep: it becomes writer-host's, 0770.
+mkdir -p /data/vault
+if [ "$(stat -c %u /data/vault)" = 0 ] && [ -z "$(find /data/vault -mindepth 1 -print -quit)" ]; then
+  chown writer-host:writer-agent /data/vault
+  chmod 0770 /data/vault
+fi
+# A network or read-only mount may refuse the change: that matters only when the server then cannot
+# write there. The `writer-server: ` line is what the desktop's setup shows as the reason.
+group_set=1
+chgrp -R writer-agent /data/vault 2>/dev/null || group_set=0
+chmod -R g+rwX /data/vault 2>/dev/null || group_set=0
+if [ "$group_set" = 0 ]; then
+  if can_edit_vault 1000 && can_edit_vault 1001; then
+    echo "writer-server: the group of some vault files could not be changed; the agent may not be able to edit them" >&2
+  else
+    echo "writer-server: the vault folder is not writable by the server. Mount it read-write and give group 1000 write access to it on the machine Docker runs on" >&2
+    exit 1
+  fi
+fi
 
 # Agent-readable artifacts, outside the 0700 data dir. /data/agents itself is traversable by both
 # identities; the agent-owned dirs are 0700 writer-agent, bin is 0775 group writer-agent, and
@@ -41,6 +62,9 @@ install -d -o writer-host -g writer-agent -m 0755 /data/agents/skills
 chown -R writer-host:writer-agent /data/agents/skills
 find /data/agents/skills -type d -exec chmod 0755 {} +
 find /data/agents/skills -type f -exec chmod 0644 {} +
+# bin belongs to writer-agent, which may have put a folder in the launcher's place: `ln -sfn` would
+# link inside it. `rm -rf` never follows a link.
+rm -rf /data/agents/bin/writer
 ln -sfn /usr/local/bin/writer /data/agents/bin/writer
 chown -h writer-agent:writer-agent /data/agents/bin/writer
 

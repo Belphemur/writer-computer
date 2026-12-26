@@ -9,6 +9,7 @@ use crate::agent::backend::VersionPolicy;
 use crate::agent::binary::{self, AgentBinaryInfo, Program, CLAUDE};
 use crate::agent::env;
 use crate::agent::ports::CredentialsPort;
+use crate::agent::program_file::{self, ProgramFile};
 use crate::control::commands::{CREDENTIAL_CLAUDE_KEY, CREDENTIAL_OPENCODE_KEY};
 use crate::features::scope::Spawner;
 use crate::plugin_secrets::PluginSecrets;
@@ -25,12 +26,18 @@ pub const AUTH_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// (`AUTH_IMPORT_TIMEOUT`) plus the secret store write and its margin.
 pub const CREDENTIALS_PUT_TIMEOUT: Duration = Duration::from_secs(40);
 /// The `host.info` control deadline: `statuses` runs Claude's sign-in and version probes plus
-/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), plus
-/// process-start and identity-read margin.
-pub const STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(25);
+/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), after
+/// two looks per program as the agent (4 x `program_file::LOOK_WAIT` = 12 s), plus process-start
+/// and identity-read margin.
+pub const STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(40);
+const _: () = assert!(
+    3 * binary::PROBE_TIMEOUT.as_secs() + 4 * program_file::LOOK_WAIT.as_secs() + 10
+        <= STATUS_CALL_TIMEOUT.as_secs()
+);
 /// The `agents.install`/`agents.update` control deadline: the 10-minute installer
-/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s) and a
-/// possible OpenCode auth import (`AUTH_IMPORT_TIMEOUT` = 30 s), plus margin.
+/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s), the looks for
+/// the program (`program_file::LOOK_WAIT` each) and a possible OpenCode auth import
+/// (`AUTH_IMPORT_TIMEOUT` = 30 s), plus margin.
 pub const INSTALL_CALL_TIMEOUT: Duration = Duration::from_secs(700);
 
 /// The agent backend ids the host supports.
@@ -360,30 +367,6 @@ fn link_into_bin_dir(
     Ok(target)
 }
 
-/// What the post-install check compares to reject a no-op update: size, mtime and inode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BinaryStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    inode: u64,
-}
-
-fn binary_stamp(path: &Path) -> Option<BinaryStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let inode = {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
-    };
-    #[cfg(not(unix))]
-    let inode = 0;
-    Some(BinaryStamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        inode,
-    })
-}
-
 /// The install/update command of a backend as `writer-agent` (or as the caller on a bare host).
 pub fn install_command(
     identity: Option<&SpawnIdentity>,
@@ -480,7 +463,7 @@ pub fn install_or_update(
     let spec = install_command(identity, backend, update)?;
     let before_stamp = installed_binary(identity, backend)
         .as_deref()
-        .and_then(binary_stamp);
+        .and_then(|p| ProgramFile::of(identity, p));
     let spawner = host_spawner(identity);
     let mut cmd = std::process::Command::new(&spec.program);
     crate::host_env::apply(&mut cmd);
@@ -524,7 +507,7 @@ pub fn install_or_update(
         None => found,
     };
     if let Some(before) = before_stamp {
-        if binary_stamp(&installed) == Some(before) {
+        if ProgramFile::of(identity, &installed) == Some(before) {
             // The vendor updater exits 0 without touching the binary when it is already current:
             // success with the current version (the login import below still runs).
             log::info!(target: "serve", "agent update found {backend} already current");
@@ -834,6 +817,38 @@ mod tests {
                 "{backend}: the invented install-dir overrides are not passed"
             );
         }
+    }
+
+    /// P5-N1: the vendor installer leaves the agent's home closed to every other account (0700 on
+    /// the image, where the host is another uid). The host here cannot look inside it at all (0000);
+    /// only a helper that took the agent's identity can, which the fake shell stands for.
+    #[test]
+    fn an_install_below_a_home_the_host_cannot_read_is_found_and_linked() {
+        let tmp = host_test_tempdir();
+        let mut id = current_identity_in(tmp.path());
+        let home = id.home.display().to_string();
+        id.helper_shell = tmp.path().join("agent-sh");
+        std::fs::write(
+            &id.helper_shell,
+            format!("#!/bin/sh\nchmod 0700 '{home}'\n/bin/sh \"$@\"\nrc=$?\nchmod 0000 '{home}'\nexit $rc\n"),
+        )
+        .unwrap();
+        let fake_curl = id.bin_dir.join("curl");
+        std::fs::write(
+            &fake_curl,
+            "#!/bin/sh\ncat <<'INSTALL'\n#!/bin/bash\nchmod 0700 \"$HOME\"\nmkdir -p \"$HOME/.local/bin\"\nprintf '#!/bin/sh\\necho 2.1.325\\n' > \"$HOME/.local/bin/claude\"\nchmod 0755 \"$HOME/.local/bin/claude\"\nchmod 0000 \"$HOME\"\nINSTALL\n",
+        )
+        .unwrap();
+        for f in [&id.helper_shell, &fake_curl] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let installed = install_or_update(Some(&id), None, "claude", false);
+        let found = find_program(Some(&id), "claude");
+        let link = std::fs::read_link(id.bin_dir.join("claude"));
+        std::fs::set_permissions(&id.home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        installed.unwrap();
+        assert_eq!(found, Some(id.bin_dir.join("claude")));
+        assert_eq!(link.unwrap(), id.home.join(".local/bin/claude"));
     }
 
     #[test]

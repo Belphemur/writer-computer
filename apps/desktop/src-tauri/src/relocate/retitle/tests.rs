@@ -194,6 +194,35 @@ fn chat_note_referrers_are_rewritten_only_when_the_acting_device_owns_them() {
     assert_eq!(read(&root, "Home.md"), "[[Spec|New Name]]\n");
 }
 
+/// SRV-V16: another device's chat note that shows the old title is left alone and named; one that
+/// links without it has nothing to change and is not.
+#[test]
+fn a_retitle_reports_the_foreign_chat_note_it_skips() {
+    let stale = ".writer/chats/2026-01-01-foreign-11111111.md";
+    let plain = ".writer/chats/2026-01-02-foreign-22222222.md";
+    let head = "---\nwriter-chat-id: 11111111-1111-4111-8111-111111111111\nwriter-chat-owner: dev-b\nwriter-chat-owner-epoch: 1\n---\n\n";
+    let (stale_text, plain_text) = (
+        format!("{head}[[Spec|Old Name]]\n"),
+        format!("{head}[[Spec]]\n"),
+    );
+    let (_v, _d, root, index) = vault(&[
+        ("Spec.md", "---\ntitle: Old Name\n---\n# Heading\n"),
+        (stale, &stale_text),
+        (plain, &plain_text),
+    ]);
+    let r = plan(
+        &root,
+        &index,
+        "Spec.md",
+        Some("New Name"),
+        true,
+        Some("dev-a"),
+    )
+    .unwrap();
+    assert_eq!(r.plan.foreign, [stale]);
+    assert!(r.plan.edits.iter().all(|e| e.rel == "Spec.md"));
+}
+
 #[test]
 fn retitling_a_foreign_owned_chat_note_is_refused_and_writes_nothing() {
     let foreign_path = ".writer/chats/2026-01-01-foreign-11111111.md";

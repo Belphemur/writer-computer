@@ -78,6 +78,33 @@ pub fn open_host_tracked(
     drop_workspace_runtime_off_thread(old_runtime);
     crate::logging::register_vault_root(root);
     crate::features::lifecycle::workspace_open(host, label, root);
+    Ok((epoch, spawn_bootstrap(host, label, root, epoch, cancel)?))
+}
+
+/// Opens a vault whose folder went away and came back while the host kept it open (a network
+/// mount that dropped): a fresh watcher (the old one was bound to the folder that is gone) and a
+/// fresh scan. The features saw no close, so their hooks do not run again.
+pub fn reopen_host_tracked(
+    host: &dyn Host,
+    label: &str,
+    root: &Path,
+) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, AppError> {
+    let state = host
+        .workspace_state(label)
+        .ok_or_else(|| AppError::Io(format!("the host has no workspace state for {label}")))?;
+    let (epoch, cancel, old_runtime) = state.transition_to_workspace(root.to_path_buf());
+    drop_workspace_runtime_off_thread(old_runtime);
+    spawn_bootstrap(host, label, root, epoch, cancel)
+}
+
+/// Runs [`bootstrap`] on its own thread; the receiver gets its result.
+fn spawn_bootstrap(
+    host: &dyn Host,
+    label: &str,
+    root: &Path,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, AppError> {
     let host = host.clone_host();
     let label = label.to_string();
     let root = root.to_path_buf();
@@ -85,10 +112,11 @@ pub fn open_host_tracked(
     std::thread::Builder::new()
         .name("workspace-open".into())
         .spawn(move || {
-            let _ = tx.send(bootstrap(&*host, &label, &root, epoch, cancel));
+            let watcher = || crate::watcher::start_watcher(&*host, label.clone(), &root, epoch);
+            let _ = tx.send(bootstrap(&*host, &label, &root, epoch, cancel, watcher));
         })
         .map_err(|e| AppError::Io(e.to_string()))?;
-    Ok((epoch, rx))
+    Ok(rx)
 }
 
 /// Close `label`'s workspace on any host — the counterpart of [`open_host`]: the features'
@@ -112,13 +140,16 @@ pub fn close_host(host: &dyn Host, label: &str, root: &Path, limit: crate::close
 }
 
 /// The background half of [`open_host`]: starts the watcher, loads the full gitignore matcher,
-/// opens the vault index and waits for its scan — each step guarded by `epoch`.
+/// opens the vault index and waits for its scan — each step guarded by `epoch`. A watcher that
+/// cannot start (an inotify limit) stops nothing else: the vault is still indexed and the
+/// `index:*` event still ends the web's "indexing" state; the result says the watcher failed.
 fn bootstrap(
     host: &dyn Host,
     label: &str,
     root: &Path,
     epoch: u64,
     cancel: Arc<AtomicBool>,
+    start_watcher: impl FnOnce() -> Result<crate::watcher::WatcherHandle, notify::Error>,
 ) -> Result<(), String> {
     let Some(state) = host.workspace_state(label) else {
         return Err("the host has no workspace state".into());
@@ -126,8 +157,8 @@ fn bootstrap(
     if !epoch_is_current(&state, epoch) {
         return Ok(());
     }
-    let mut failed: Option<String> = None;
-    match crate::watcher::start_watcher(host, label.to_string(), root, epoch) {
+    let mut watching: Result<(), String> = Ok(());
+    match start_watcher() {
         Ok(watcher) => {
             let mut watcher = Some(watcher);
             if state
@@ -143,7 +174,7 @@ fn bootstrap(
             let message = crate::watcher::watch_failure_message(&e);
             log::error!("Failed to start file watcher: {e}");
             crate::watcher::emit_watch_failed(host, label, root, epoch, message);
-            failed = Some("the file watcher could not start".into());
+            watching = Err("the file watcher could not start".into());
         }
     }
 
@@ -171,11 +202,6 @@ fn bootstrap(
         serde_json::to_value(directory_changed).unwrap_or_default(),
     );
 
-    if failed.is_some() {
-        // the watcher failed: the vault is not usable as an open workspace even if a scan would
-        // read it, so report the failure instead of marking health open
-        return Err(failed.unwrap_or_default());
-    }
     let index = match crate::commands::index::ensure_index_with(host, label, &state, false) {
         Ok(index) => index,
         Err(e) => {
@@ -217,7 +243,7 @@ fn bootstrap(
         "index:complete",
         serde_json::to_value(complete).unwrap_or_default(),
     );
-    Ok(())
+    watching
 }
 
 /// What the label's workspace state holds while its bootstrap runs (tests wait on an event or
@@ -239,6 +265,36 @@ mod tests {
                 "timed out: {what}"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A watcher that cannot start (the inotify limit) still ends the "indexing" state: the scan
+    /// runs and says `index:complete`, or `index:failed` when the folder is gone too. The result
+    /// keeps the watcher's failure for the host's health.
+    #[test]
+    fn a_watcher_that_cannot_start_still_ends_the_indexing_state() {
+        for (folder, event) in [(".", Some("index:complete")), ("gone", None)] {
+            let vault = tempfile::tempdir().unwrap();
+            let data = tempfile::tempdir().unwrap();
+            let root = vault.path().canonicalize().unwrap().join(folder);
+            let features = Arc::new(Features::new(Boot::none(), Vec::new(), HostKind::Host));
+            let host = TestHost::new(features).with_data_dir(data.path().to_path_buf());
+            let state = host.ensure_workspace_state("serve").unwrap();
+            let (epoch, cancel, old) = state.transition_to_workspace(root.clone());
+            drop_workspace_runtime_off_thread(old);
+            let result = bootstrap(&host, "serve", &root, epoch, cancel, || {
+                Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+            });
+            assert!(result.is_err(), "health still learns about it");
+            let events: Vec<String> = host.emitted().into_iter().map(|(_, e, _)| e).collect();
+            assert!(events.iter().any(|e| e == "fs:watch-failed"), "{events:?}");
+            assert!(
+                events.iter().any(|e| match event {
+                    Some(want) => e == want,
+                    None => e == "index:complete" || e == "index:failed",
+                }),
+                "{folder}: {events:?}"
+            );
         }
     }
 

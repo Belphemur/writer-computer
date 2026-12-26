@@ -61,9 +61,9 @@ agent_field() {
   }'
 }
 
-# Every agent probe line: uid/gid 1000, capability sets zeroed, setuid(1001) refused, /data/writer
-# EACCES, the launcher actually executes and one SKILL.md actually reads; OpenCode never sees the
-# Claude token and at least one Claude probe saw the stored token.
+# Every agent probe line: uid/gid 1000, capability sets zeroed, no_new_privs set, setuid(1001)
+# refused, /data/writer EACCES, the launcher actually executes, one SKILL.md actually reads and Git
+# works in the vault; OpenCode never sees the Claude token and at least one Claude probe saw it.
 assert_agent_reports() {
   log_text="$1"
   printf '%s\n' "$log_text" | grep -q '^name=' || fail "no agent probes ran"
@@ -91,6 +91,8 @@ assert_agent_reports() {
       [ "$value" = "0000000000000000" ] ||
         fail "$name $cap is '$value', expected zero after exec"
     done
+    [ "$(agent_field "$line" nnp)" = "1" ] ||
+      fail "$name NoNewPrivs is '$(agent_field "$line" nnp)', expected 1"
     [ "$(agent_field "$line" setuid)" = "EPERM" ] ||
       fail "$name setuid(1001) probe returned '$(agent_field "$line" setuid)', expected EPERM"
     [ "$(agent_field "$line" eacces)" = "EACCES" ] ||
@@ -99,6 +101,8 @@ assert_agent_reports() {
       fail "$name could not execute /data/agents/bin/writer"
     [ "$(agent_field "$line" skills)" = "ok" ] ||
       fail "$name could not read a SKILL.md under /data/agents/skills"
+    [ "$(agent_field "$line" git)" = "ok" ] ||
+      fail "$name could not run git status in /data/vault"
     case "$name" in
       claude) ;;
       opencode)
@@ -113,23 +117,111 @@ assert_agent_reports() {
   ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
 }
 
-# The launcher and skills probe the fake agent CLIs run inside the container, and --self-check
-# exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>`
-# sets `launcher` and `skills` to ok/FAIL.
+# The launcher, skills and Git probe the fake agent CLIs run inside the container, and --self-check
+# exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>
+# <vault>` sets `launcher`, `skills` and `git` to ok/FAIL.
 PROBE_FN='probe_agent_artifacts() {
   launcher=FAIL
   if "$1" --version >/dev/null 2>&1; then launcher=ok; fi
   skills=FAIL
   skill=$(find "$2" -name SKILL.md -print -quit 2>/dev/null || true)
   if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
+  git=FAIL
+  if git -C "$3" status >/dev/null 2>&1; then git=ok; fi
 }'
+
+# The head of every fake agent CLI: `probe <name>` appends one line of what this spawn is and may do.
+fake_head() {
+  printf '#!/bin/sh\n%s\n' "$PROBE_FN"
+  cat <<'PROBE'
+LOG=/data/vault/agent-probe.log
+status_field() { sed -n "s/^$1:[[:space:]]*//p" /proc/self/status; }
+probe() {
+  name="$1"
+  setuid=$(python3 -c 'import os
+try:
+    os.setuid(1001)
+    print("OK")
+except PermissionError:
+    print("EPERM")
+except Exception:
+    print("ERR")' 2>/dev/null)
+  eacces=$(python3 -c 'import os
+try:
+    os.listdir("/data/writer")
+    print("OK")
+except PermissionError:
+    print("EACCES")
+except Exception:
+    print("ERR")' 2>/dev/null)
+  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills /data/vault
+  token=absent
+  if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
+  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s setuid=%s eacces=%s launcher=%s skills=%s git=%s claude_token=%s\n' \
+    "$name" "$(id -u)" "$(id -g)" "$(status_field CapInh)" "$(status_field CapPrm)" "$(status_field CapEff)" \
+    "$(status_field CapAmb)" "$(status_field NoNewPrivs)" "$setuid" "$eacces" "$launcher" "$skills" "$git" "$token" >> "$LOG"
+}
+# What a vendor updater does: the program is replaced by a changed one.
+update_self() {
+  cp "$0" "$0.new" && printf '\n# updated\n' >> "$0.new" && chmod 0755 "$0.new" && mv "$0.new" "$0"
+}
+PROBE
+}
+
+fake_claude() {
+  fake_head
+  cat <<'CLAUDE'
+probe claude
+if [ "${1:-}" = "install" ]; then
+  update_self
+elif [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  if [ "${CLAUDE_CODE_OAUTH_TOKEN:-}" = "sk-ant-container-verify-token" ]; then
+    echo '{"loggedIn":true,"authMethod":"apiKey"}'
+  else
+    echo '{"loggedIn":false,"authMethod":"none"}'
+  fi
+elif [ "${1:-}" = "auth" ]; then
+  echo '{"loggedIn":true}'
+else
+  echo '2.1.325 (Claude Code)'
+fi
+CLAUDE
+}
+
+fake_opencode() {
+  fake_head
+  cat <<'OPENCODE'
+probe opencode
+if [ "${1:-} ${2:-}" = "auth import" ]; then
+  cat >/dev/null
+elif [ "${1:-}" = "upgrade" ]; then
+  update_self
+else
+  echo '2.6.4'
+fi
+OPENCODE
+}
+
+# A `curl` that answers the vendor's install script: it puts the program `$1` under the agent's own
+# home, behind a folder only the agent may enter, as the real installers do.
+fake_curl() {
+  cat <<CURL
+#!/bin/sh
+cat <<'INSTALL'
+mkdir -p "\$HOME/.local/bin"
+chmod 0700 "\$HOME/.local"
+cp "$1" "\$HOME/.local/bin/claude"
+chmod 0755 "\$HOME/.local/bin/claude"
+INSTALL
+CURL
+}
 
 # The skills bundle holds no group/other-writable entry and only 0644 files / 0755 dirs.
 # Usage: assert_skills_modes <dir> [runner...] (`host_exec` as runner checks inside the container).
 assert_skills_modes() {
   skills_dir="$1"
   shift
-  skills_writable=$("$@" find "$skills_dir" -perm /022)
+  skills_writable=$("$@" find "$skills_dir" \( -perm -020 -o -perm -002 \))
   [ -z "$skills_writable" ] || fail "skills bundle entries are group/other-writable: $skills_writable"
   skills_wrong_modes=$("$@" find "$skills_dir" -type f ! -perm 0644; "$@" find "$skills_dir" -type d ! -perm 0755)
   [ -z "$skills_wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $skills_wrong_modes"
@@ -154,8 +246,8 @@ CapAmb:	00000000000000c0'
   if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^CapBnd:.*/CapBnd:\t0000000000000000/')") 2>/dev/null; then
     fail "self-check: a wrong host CapBnd passed"
   fi
-  good_claude='name=claude uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 setuid=EPERM eacces=EACCES launcher=ok skills=ok claude_token=present'
-  good_opencode='name=opencode uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 setuid=EPERM eacces=EACCES launcher=ok skills=ok claude_token=absent'
+  good_claude='name=claude uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 nnp=1 setuid=EPERM eacces=EACCES launcher=ok skills=ok git=ok claude_token=present'
+  good_opencode='name=opencode uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 nnp=1 setuid=EPERM eacces=EACCES launcher=ok skills=ok git=ok claude_token=absent'
   good_log="$good_claude
 $good_opencode"
   assert_agent_reports "$good_log" >/dev/null
@@ -167,10 +259,12 @@ $good_opencode"
     's/gid=1000/gid=0/' \
     's/eff=0000000000000000/eff=00000000000000c0/' \
     's/amb=0000000000000000/amb=00000000000000c0/' \
+    's/nnp=1/nnp=0/' \
     's/setuid=EPERM/setuid=OK/' \
     's/eacces=EACCES/eacces=OK/' \
     's/launcher=ok/launcher=FAIL/' \
-    's/skills=ok/skills=FAIL/'; do
+    's/skills=ok/skills=FAIL/' \
+    's/git=ok/git=FAIL/'; do
     if (assert_agent_reports "$(broken_agent "$edit")") 2>/dev/null; then
       fail "self-check: broken agent fixture '$edit' passed"
     fi
@@ -229,36 +323,51 @@ $good_opencode"
   printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/good-writer"
   chmod 0755 "$probe_tmp/good-writer"
   mkdir -p "$probe_tmp/skills-ok"
+  git init -q "$probe_tmp/repo"
   printf 'skill\n' > "$probe_tmp/skills-ok/SKILL.md"
   chmod 0644 "$probe_tmp/skills-ok/SKILL.md"
-  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-ok"
-  [ "$launcher" = "ok" ] && [ "$skills" = "ok" ] ||
-    fail "self-check: the readable launcher/skills fixture failed the probe"
+  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-ok" "$probe_tmp/repo"
+  [ "$launcher" = "ok" ] && [ "$skills" = "ok" ] && [ "$git" = "ok" ] ||
+    fail "self-check: the readable launcher/skills/Git fixture failed the probe"
   printf '#!/bin/sh\nexit 1\n' > "$probe_tmp/crash-writer"
   chmod 0755 "$probe_tmp/crash-writer"
-  probe_agent_artifacts "$probe_tmp/crash-writer" "$probe_tmp/skills-ok"
+  probe_agent_artifacts "$probe_tmp/crash-writer" "$probe_tmp/skills-ok" "$probe_tmp/repo"
   [ "$launcher" = "FAIL" ] ||
     fail "self-check: a crashing writer-like target passed the launcher probe"
   printf '#!/bin/sh\nexit 0\n' > "$probe_tmp/noexec-writer"
   chmod 0644 "$probe_tmp/noexec-writer"
-  probe_agent_artifacts "$probe_tmp/noexec-writer" "$probe_tmp/skills-ok"
+  probe_agent_artifacts "$probe_tmp/noexec-writer" "$probe_tmp/skills-ok" "$probe_tmp/repo"
   [ "$launcher" = "FAIL" ] ||
     fail "self-check: a non-executable writer-like target passed the launcher probe"
   mkdir -p "$probe_tmp/skills-unreadable"
   ln -s /nonexistent "$probe_tmp/skills-unreadable/SKILL.md"
-  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-unreadable"
+  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-unreadable" "$probe_tmp/none"
   [ "$skills" = "FAIL" ] ||
     fail "self-check: an unreadable SKILL.md passed the skills probe"
   mkdir -p "$probe_tmp/skills-empty"
-  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-empty"
+  probe_agent_artifacts "$probe_tmp/good-writer" "$probe_tmp/skills-empty" "$probe_tmp/none"
   [ "$skills" = "FAIL" ] ||
     fail "self-check: a missing SKILL.md passed the skills probe"
+  [ "$git" = "FAIL" ] || fail "self-check: a missing repository passed the Git probe"
+  # The fakes are valid scripts, and the fake installer leaves the program where the vendors do:
+  # under HOME, behind a folder of its owner only.
+  fake_claude > "$probe_tmp/claude.fake"
+  fake_opencode > "$probe_tmp/opencode.fake"
+  fake_curl "$probe_tmp/claude.fake" > "$probe_tmp/curl.fake"
+  for fake in claude.fake opencode.fake curl.fake; do
+    sh -n "$probe_tmp/$fake" || fail "self-check: $fake is not a valid script"
+  done
+  mkdir "$probe_tmp/home"
+  sh "$probe_tmp/curl.fake" | HOME="$probe_tmp/home" sh
+  [ -x "$probe_tmp/home/.local/bin/claude" ] || fail "self-check: the fake installer placed no program"
+  [ -n "$(find "$probe_tmp/home/.local" -prune -perm 0700)" ] ||
+    fail "self-check: the fake installer left its folder open to the host"
   # B2 fixture: a pid that is gone passes the hang-clear check; a live pid fails it.
   hang_tmp=$(mktemp -d)
   trap 'rm -rf "$skills_tmp" "$probe_tmp" "$hang_tmp"' EXIT INT TERM
   sh -c 'echo $$ > "'"$hang_tmp"'/hang.pid"'
   check_hang_pid() {
-    [ ! -d "/proc/$1" ]
+    if [ -d /proc/self ]; then [ ! -d "/proc/$1" ]; else ! kill -0 "$1" 2>/dev/null; fi
   }
   check_hang_pid "$(tr -d '\r\n ' < "$hang_tmp/hang.pid")" ||
     fail "self-check: a reaped pid failed the hang-clear check"
@@ -287,6 +396,10 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$tmp/vault" "$tmp/data"
+# The vault is somebody else's folder: a uid that is neither container identity (a CI runner's own
+# uid is 1001, which would hide a chown to writer-host).
+docker run --rm --entrypoint sh -v "$tmp/vault:/vault" "$image" \
+  -c 'chown 12345:12345 /vault && chmod 0755 /vault' >/dev/null
 
 start_container() {
   container="writer-verify-$$-$1"
@@ -343,13 +456,13 @@ ok "no file capabilities on writer binaries or /data/agents"
 # 3. The vault is shared group-writable; later the vault script re-checks after a fresh run.
 [ "$(host_exec stat -c '%u %g %a' /data/writer)" = "1001 1000 700" ] ||
   fail "/data/writer ownership/mode is $(host_exec stat -c '%u %g %a' /data/writer)"
-[ "$(host_exec stat -c '%u %g %a' /data/vault)" = "1001 1000 770" ] ||
+[ "$(host_exec stat -c '%u %g %a' /data/vault)" = "12345 1000 775" ] ||
   fail "/data/vault ownership/mode is $(host_exec stat -c '%u %g %a' /data/vault)"
 [ "$(host_exec stat -c '%u %g %a' /data/agents/bin)" = "1000 1000 775" ] ||
   fail "/data/agents/bin ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/bin)"
 [ "$(host_exec stat -c '%u %g %a' /data/agents/skills)" = "1001 1000 755" ] ||
   fail "/data/agents/skills ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/skills)"
-ok "/data layout: host 0700, vault 0770, agent bin 0775, skills 0755"
+ok "/data layout: host 0700, vault owner kept and group-writable, agent bin 0775, skills 0755"
 
 # 4. /data/writer is untraversable by writer-agent (EACCES, not just an absent file).
 if out=$(agent_exec sh -c 'ls /data/writer' 2>&1); then
@@ -371,127 +484,21 @@ agent_exec /data/agents/bin/writer --version >/dev/null ||
 assert_skills_modes /data/agents/skills host_exec
 ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
 
-# 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/token for every spawn.
-{
-  cat <<'HEAD'
-#!/bin/sh
-HEAD
-  printf '%s\n' "$PROBE_FN"
-  cat <<'CLAUDE'
-LOG=/data/vault/agent-probe.log
-probe() {
-  name="$1"
-  if python3 -c 'import os; os.setuid(1001)' 2>/dev/null; then
-    setuid=OK
-  else
-    setuid=$(python3 -c 'import os
-try:
-    os.setuid(1001)
-    print("EPERM")
-except PermissionError:
-    print("EPERM")
-except Exception:
-    print("ERR")' 2>/dev/null)
-  fi
-  eacces=$(python3 -c 'import os
-try:
-    os.listdir("/data/writer")
-    print("OK")
-except PermissionError:
-    print("EACCES")
-except Exception:
-    print("ERR")' 2>/dev/null)
-  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills
-  token=absent
-  if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
-  inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
-  prm=$(sed -n 's/^CapPrm:[[:space:]]*//p' /proc/self/status)
-  eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
-  amb=$(sed -n 's/^CapAmb:[[:space:]]*//p' /proc/self/status)
-  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s setuid=%s eacces=%s launcher=%s skills=%s claude_token=%s\n' \
-    "$name" "$(id -u)" "$(id -g)" "$inh" "$prm" "$eff" "$amb" "$setuid" "$eacces" "$launcher" "$skills" "$token" >> "$LOG"
+# 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/Git/token for every spawn.
+# OpenCode is there from the start; Claude is installed over the control channel (step 8) by the
+# vendor script of a fake `curl`, so the host must find a program it cannot see itself.
+put_agent_file() {
+  docker exec -i --user writer-agent:writer-agent "$container" sh -c 'cat > "$1" && chmod 0755 "$1"' sh "$1"
 }
-if [ "$1" = "--version" ]; then
-  probe claude
-  echo '2.1.325 (Claude Code)'
-  exit 0
+host_exec git init -q /data/vault || fail "the vault could not be made a Git repository"
+if agent_exec git -C /data/vault status >/dev/null 2>&1; then
+  fail "Git accepts the vault without the pinned safe.directory: this check proves nothing"
 fi
-if [ "$1" = "auth" ]; then
-  probe claude
-  if [ "$2" = "status" ]; then
-    if [ "${CLAUDE_CODE_OAUTH_TOKEN:-}" = "sk-ant-container-verify-token" ]; then
-      echo '{"loggedIn":true,"authMethod":"apiKey"}'
-    else
-      echo '{"loggedIn":false,"authMethod":"none"}'
-    fi
-  else
-    echo '{"loggedIn":true}'
-  fi
-  exit 0
-fi
-if [ "$1" = "install" ]; then
-  probe claude
-  cp "$0" "$0.new" && printf '\n# updated\n' >> "$0.new" && chmod 0755 "$0.new" && mv "$0.new" "$0"
-  exit 0
-fi
-probe claude
-echo '2.1.325 (Claude Code)'
-CLAUDE
-} | docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/claude && chmod 0755 /data/agents/bin/claude'
-
-{
-  cat <<'HEAD'
-#!/bin/sh
-HEAD
-  printf '%s\n' "$PROBE_FN"
-  cat <<'OPENCODE'
-LOG=/data/vault/agent-probe.log
-probe() {
-  name="$1"
-  if python3 -c 'import os; os.setuid(1001)' 2>/dev/null; then
-    setuid=OK
-  else
-    setuid=$(python3 -c 'import os
-try:
-    os.setuid(1001)
-    print("EPERM")
-except PermissionError:
-    print("EPERM")
-except Exception:
-    print("ERR")' 2>/dev/null)
-  fi
-  eacces=$(python3 -c 'import os
-try:
-    os.listdir("/data/writer")
-    print("OK")
-except PermissionError:
-    print("EACCES")
-except Exception:
-    print("ERR")' 2>/dev/null)
-  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills
-  token=absent
-  if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
-  inh=$(sed -n 's/^CapInh:[[:space:]]*//p' /proc/self/status)
-  prm=$(sed -n 's/^CapPrm:[[:space:]]*//p' /proc/self/status)
-  eff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
-  amb=$(sed -n 's/^CapAmb:[[:space:]]*//p' /proc/self/status)
-  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s setuid=%s eacces=%s launcher=%s skills=%s claude_token=%s\n' \
-    "$name" "$(id -u)" "$(id -g)" "$inh" "$prm" "$eff" "$amb" "$setuid" "$eacces" "$launcher" "$skills" "$token" >> "$LOG"
-}
-if [ "$1 $2" = "auth import" ]; then
-  probe opencode
-  cat >/dev/null
-  exit 0
-fi
-if [ "$1" = "upgrade" ]; then
-  probe opencode
-  cp "$0" "$0.new" && printf '\n# updated\n' >> "$0.new" && chmod 0755 "$0.new" && mv "$0.new" "$0"
-  exit 0
-fi
-probe opencode
-echo '2.6.4'
-OPENCODE
-} | docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /data/agents/bin/opencode && chmod 0755 /data/agents/bin/opencode'
+fake_opencode | put_agent_file /data/agents/bin/opencode
+fake_claude | put_agent_file /data/agents/bin/claude.fake
+fake_curl /data/agents/bin/claude.fake | put_agent_file /data/agents/bin/curl
+host_exec sh -c '[ ! -u "$(command -v bwrap)" ]' ||
+  fail "bubblewrap is setuid: it stops working under no_new_privs, which every agent child has"
 
 # 7. Pairing: pairing.json is owned by the serving uid (1001:1000, 0600).
 pair_line=$(host_exec writer serve pair --data-dir /data/writer)
@@ -751,8 +758,15 @@ def main():
         print("TOKEN_OK")
         return
     agents = {a["backend"]: a for a in info.get("agents", [])}
+    if agents.get("claude", {}).get("installed"):
+        raise RuntimeError(f"claude is there before its install: {agents}")
+    fresh = call(conn, 10, "agents.install", {"backend": "claude"})
+    if fresh.get("version") != "2.1.325":
+        raise RuntimeError(f"fresh agents.install claude version {fresh}")
+    info = call(conn, 11, "host.info", {})
+    agents = {a["backend"]: a for a in info.get("agents", [])}
     if not agents.get("claude", {}).get("installed"):
-        raise RuntimeError(f"claude not detected: {agents}")
+        raise RuntimeError(f"claude not detected after its install: {agents}")
     if not agents.get("opencode", {}).get("installed"):
         raise RuntimeError(f"opencode not detected: {agents}")
 
@@ -819,6 +833,14 @@ until host_exec sh -c "[ ! -d /proc/$hang_pid ]"; do
   sleep 0.5
 done
 ok "a hanging agent CLI is killed through the agent-uid helper and host.info returns"
+
+# 9c. A folder the agent put in the launcher's place is replaced at the next start (`docker restart`
+# keeps /data/agents, the recreate below does not).
+agent_exec sh -c 'rm -f /data/agents/bin/writer && mkdir -p /data/agents/bin/writer/writer'
+docker restart "$container" >/dev/null
+wait_healthy
+agent_exec /data/agents/bin/writer --version >/dev/null || fail "the launcher was not restored"
+ok "the launcher is restored over a folder"
 
 # 10. Identity is stable across a container recreate with the same volumes and hostname.
 device_id=$(host_exec cat /data/writer/device-id | first_line)

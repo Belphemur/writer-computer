@@ -21,6 +21,16 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "atomic write: a temp file next to the target",
     ),
     (
+        "open_folder.rs",
+        2,
+        "`Folder::rename` itself, whose callers are counted where they call it",
+    ),
+    (
+        "pysandbox/chat_tmp_files.rs",
+        1,
+        "atomic write of a file in a chat's temp storage, outside the vault",
+    ),
+    (
         "pysandbox/skill.rs",
         1,
         "a run's staged skill folder, moved out of the run's reach into its layers folder",
@@ -113,7 +123,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Renames in `text`: `fs::rename(`, and a bare call of `rename` (or an alias it was imported
+/// Renames in `text`: `fs::rename(`, `renameat(`, `folder.rename(` (an open folder's,
+/// `open_folder.rs`), and a bare call of `rename` (or an alias it was imported
 /// as: `use std::fs::rename as mv`) in a file that imported it, however it is imported
 /// (`use std::fs::rename`, `use std::{fs::rename, ..}`, `use std::fs::{.., rename}`). A bare call
 /// follows whitespace, `=`, `{`, `(`, `;`, `,` or `!`, never `.`, `::` or `fn `. Comment lines
@@ -123,7 +134,15 @@ fn renames_in(text: &str) -> usize {
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect();
-    let mut n: usize = code.iter().map(|l| l.matches("fs::rename(").count()).sum();
+    let mut n: usize = code
+        .iter()
+        .map(|l| {
+            ["fs::rename(", "renameat(", "folder.rename("]
+                .iter()
+                .map(|call| l.matches(call).count())
+                .sum::<usize>()
+        })
+        .sum();
     let mut names: Vec<String> = Vec::new();
     for l in code
         .iter()

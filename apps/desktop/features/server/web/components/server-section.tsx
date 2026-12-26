@@ -83,7 +83,8 @@ export function ServerSection() {
       // host logs (control channel) and container logs (Docker) are independent: an offline
       // server still shows its container logs and vice versa (B11)
       const [tailResult, containerResult] = await Promise.allSettled([
-        ipc.logsTail(host.id, "serve", 100),
+        // every line of the host's log: what broke it is logged where it broke, not under `serve`
+        ipc.logsTail(host.id, null, 100),
         host.container
           ? ipc.containerLogs(host.container, host.context ?? null, 100)
           : Promise.resolve(""),

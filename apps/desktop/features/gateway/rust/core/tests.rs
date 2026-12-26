@@ -2275,6 +2275,52 @@ fn a_permission_card_whose_send_fails_is_denied_with_one_fallback_line() {
 }
 
 #[test]
+fn the_bot_types_while_a_turn_runs_and_not_while_a_card_waits() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    let (on, off) = (vec![(room.clone(), true)], vec![(room.clone(), false)]);
+    h.tick(T + 1);
+    assert!(h.transport.take_typing().is_empty(), "nothing runs");
+
+    h.push(Harness::bound_message(&room, ALICE, "go"), T + 2);
+    assert_eq!(h.transport.take_typing(), on, "at once, with the message");
+    h.tick(T + 3);
+    assert_eq!(h.transport.take_typing(), on, "again, before it expires");
+
+    let question = AgentNotification::QuestionRequest {
+        request_id: "q-1".into(),
+        questions: vec![sample_question()],
+    };
+    h.notify(&chat_id, question, T + 4);
+    h.tick(T + 5);
+    assert_eq!(
+        h.transport.take_typing(),
+        off,
+        "the turn waits for the user"
+    );
+    h.tick(T + 6);
+    assert!(h.transport.take_typing().is_empty(), "cleared once");
+    h.push(Harness::bound_message(&room, ALICE, "2"), T + 7);
+    h.tick(T + 8);
+    assert_eq!(h.transport.take_typing(), on, "answered: it works again");
+
+    let finished = AgentNotification::TurnFinished {
+        is_error: false,
+        errors: vec![],
+        result: Some("done".into()),
+        turn_id: None,
+    };
+    h.notify(&chat_id, finished, T + 9);
+    h.tick(T + 10);
+    assert_eq!(h.transport.take_typing(), off, "finished");
+
+    h.push(Harness::bound_message(&room, ALICE, "more"), T + 11);
+    h.push(Harness::bound_message(&room, ALICE, "/stop"), T + 12);
+    h.tick(T + 13);
+    assert_eq!(h.transport.take_typing(), [on, off].concat(), "stopped");
+}
+
+#[test]
 fn questions_are_numbered_answered_by_numbers_and_timeouts_skip() {
     let mut h = pair_and_ready();
     let (chat_id, room) = new_chat(&mut h, T, "");

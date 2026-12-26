@@ -109,6 +109,78 @@ pub(super) fn captured_log(f: impl FnOnce()) -> Vec<String> {
     lines
 }
 
+/// An exit hook that runs until it is told to end.
+struct SlowExit(&'static std::sync::atomic::AtomicBool);
+impl Feature for SlowExit {
+    fn manifest_source(&self) -> &'static str {
+        r#"{"id":"gateway","name":"Gateway"}"#
+    }
+    fn on_exit(&self, _host: &dyn Host) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.0.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// A kill while an exit hook runs is a crash, unless the stop was asked for: then the next start
+/// leaves the feature on.
+#[test]
+fn a_kill_during_a_requested_shutdown_keeps_the_feature_on() {
+    for (requested, on_after) in [(false, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let files = Files::new(dir.path());
+        let release: &'static std::sync::atomic::AtomicBool =
+            Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        let feature = leak(SlowExit(release));
+        let features = Arc::new(Features::new(
+            Boot::from_parts(Some(files.clone()), false, Vec::new()),
+            vec![feature],
+            HostKind::Host,
+        ));
+        features.running.started.lock().push(super::runtime::Live {
+            feature,
+            id: "gateway".into(),
+            scope: FeatureScope::new("gateway", None),
+        });
+        if requested {
+            features.containment.begin_shutdown();
+        }
+        let host = super::host::fake_host::TestHost::new(features);
+        let exit = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            lifecycle::exit_until(&host, until)
+        });
+        // what a kill inside the hook would leave behind
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut marker = None;
+        while marker.is_none() && std::time::Instant::now() < end {
+            marker = files.read_all().inside;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release.store(true, Ordering::SeqCst);
+        exit.join().unwrap();
+        if let Some(mut m) = marker {
+            m.run = "earlier-run".into();
+            Files::new(next.path()).write_inside(&m);
+        }
+        let mut settings =
+            Settings::new_with_schema(next.path().to_path_buf(), HostKind::Host).unwrap();
+        settings
+            .set_global(
+                "features.gateway.enabled",
+                crate::config::ConfigValue::Bool(true),
+            )
+            .unwrap();
+        boot(next.path(), &mut settings);
+        let on = settings
+            .get_global_or_default("features.gateway.enabled")
+            .and_then(|v| v.as_bool());
+        assert_eq!(on, Some(on_after), "requested: {requested}");
+    }
+}
+
 fn assert_one_clean_line(lines: &[String], id: &str, boundary: &str) {
     let ours: Vec<&String> = lines
         .iter()

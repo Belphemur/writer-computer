@@ -87,9 +87,7 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         };
         return Ok(format!("Created {made}\n"));
     }
-    if let Some(parent) = c.abs.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    vault_ops::create_parent(&c.abs)?;
     vault_ops::write_note(ctx.root()?, &c.rel, &text, vault_ops::Origin::Edit)?;
     Ok(format!(
         "{} {}\n",

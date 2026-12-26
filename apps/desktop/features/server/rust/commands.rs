@@ -295,7 +295,8 @@ struct CredentialsPutArgs {
 
 #[derive(Serialize)]
 struct LogsTailArgs {
-    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u32>,
 }
@@ -695,10 +696,11 @@ pub async fn server_pair<R: Runtime>(
     .await
 }
 
+/// The last lines of a paired host's log: of one target, or of all of it without a `target`.
 #[tauri::command]
 pub async fn server_logs_tail<R: Runtime>(
     id: String,
-    target: String,
+    target: Option<String>,
     limit: Option<u32>,
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<LogLine>, AppError> {
@@ -1254,7 +1256,7 @@ pub(crate) fn docker_run_args(
         format!("{bind}:{port}:8443")
     };
     // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
-    // (`close::CLOSE_TOTAL`): give the container at least the host budget to drain.
+    // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
     let stop_timeout = docker_stop_timeout_secs().to_string();
     let mut args: Vec<String> = [
         "run",
@@ -1315,9 +1317,10 @@ pub(crate) fn docker_health_args(container: &str) -> Vec<String> {
     )
 }
 
-/// The Docker stop grace period aligned with the host's own shutdown budget (`close.rs`).
+/// The Docker stop grace period: the host's own shutdown budget (`close.rs`), which starts only
+/// once the signal is noticed, and a few seconds for that and for the process to end.
 pub(crate) fn docker_stop_timeout_secs() -> u64 {
-    crate::close::CLOSE_TOTAL.as_secs()
+    crate::close::CLOSE_TOTAL.as_secs() + 6
 }
 
 pub(crate) fn docker_stop_args(container: &str) -> Vec<String> {
@@ -1418,6 +1421,52 @@ fn build_version() -> &'static str {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Why the published server image cannot run on a Docker machine, from `docker info`'s
+/// `<operating system>|<architecture>`: the image is built for x86_64 only, and a plain ARM Linux
+/// host restarts it for ever ("exec format error"). Docker Desktop and OrbStack emulate x86_64.
+pub(crate) fn image_unsupported_on(info: &str) -> Option<String> {
+    let (system, arch) = info.trim().split_once('|')?;
+    let arm = ["aarch64", "arm64", "arm", "armv7l", "armv6l"].contains(&arch.trim());
+    let emulates = ["Docker Desktop", "OrbStack"]
+        .iter()
+        .any(|s| system.contains(s));
+    (arm && !emulates).then(|| {
+        format!(
+            "the server image is for x86_64 and this Docker machine is {}",
+            arch.trim()
+        )
+    })
+}
+
+/// What a container that did not become healthy said about it: the last line of its log that the
+/// entrypoint (`writer-server: `) or `writer serve` printed, without the prefix. A good step
+/// ("the vault is open", "listening on") is no reason.
+pub(crate) fn start_reason(logs: &str) -> Option<String> {
+    logs.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let said = line
+            .strip_prefix("writer-server: ")
+            .or_else(|| line.strip_prefix("writer serve: "))?;
+        (said != "the vault is open").then(|| crate::logging::redact(bounded_tail(said, 512)))
+    })
+}
+
+/// `what`, with [`start_reason`] when the container's log has one.
+fn failed_start(context: Option<&str>, container: &str, what: &str) -> AppError {
+    let logs = docker_run(
+        context,
+        &docker_logs_args(container, Some(50)),
+        Duration::from_secs(10),
+    )
+    .ok()
+    .filter(|out| out.ok())
+    .map(|out| combined_log_text(out.stdout, &out.stderr));
+    AppError::Refused(match logs.as_deref().and_then(start_reason) {
+        Some(why) => format!("{what}: {why}"),
+        None => what.to_string(),
+    })
 }
 
 /// Whether a Docker context endpoint is on this machine: `unix://` and `npipe://` are local;
@@ -1857,6 +1906,26 @@ pub async fn server_start_and_pair<R: Runtime>(
             }
         };
         if !inspect.ok() {
+            // An ARM Linux machine cannot run the published image: said before the pull. An image
+            // already there (pulled or built by hand) is the user's own choice and is not asked.
+            let info = docker_run(
+                context.as_deref(),
+                &[
+                    "info".into(),
+                    "--format".into(),
+                    "{{.OperatingSystem}}|{{.Architecture}}".into(),
+                ],
+                Duration::from_secs(15),
+            );
+            let published = image == server_image_for(build_version());
+            if let Some(message) = info
+                .ok()
+                .filter(|out| published && out.ok())
+                .and_then(|out| image_unsupported_on(&out.stdout))
+            {
+                store_failed_reason(&data, context.as_deref(), &container, &message);
+                return Err(AppError::Refused(message));
+            }
             let pulled = match docker_run(
                 context.as_deref(),
                 &["pull".into(), image.clone()],
@@ -1932,8 +2001,10 @@ pub async fn server_start_and_pair<R: Runtime>(
                 std::thread::sleep(Duration::from_millis(250));
             }
             if !running {
-                return Err(AppError::Refused(
-                    "the server container did not start".into(),
+                return Err(failed_start(
+                    context.as_deref(),
+                    &container,
+                    "the server container did not start",
                 ));
             }
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -1951,8 +2022,10 @@ pub async fn server_start_and_pair<R: Runtime>(
                 std::thread::sleep(Duration::from_millis(250));
             }
             if !healthy {
-                return Err(AppError::Refused(
-                    "the server did not become healthy".into(),
+                return Err(failed_start(
+                    context.as_deref(),
+                    &container,
+                    "the server did not become healthy",
                 ));
             }
             // Every docker exec names --user writer-host:writer-agent (a bare exec would be root).

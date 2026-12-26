@@ -451,7 +451,7 @@ fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
     let err = commands::stop_host_in(data.path(), &secrets, "host-1").unwrap_err();
     assert!(err.to_string().contains("could not be stopped"), "{err}");
     let logged = std::fs::read_to_string(&log).unwrap();
-    assert!(logged.contains("stop -t 24 writer-server"), "{logged}");
+    assert!(logged.contains("stop -t 30 writer-server"), "{logged}");
     // the record and its secret are kept on failure
     assert_eq!(store::load(data.path()).unwrap().len(), 1);
     assert!(store::host_secret(&secrets, "h-host-1").unwrap().is_some());
@@ -492,7 +492,7 @@ exit 0
     commands::stop_host_in(data.path(), &secrets, "host-1").unwrap();
     commands::remove_host_in(data.path(), &secrets, "host-1", true).unwrap();
     let logged = std::fs::read_to_string(&log).unwrap();
-    assert!(logged.contains("stop -t 24 writer-server"), "{logged}");
+    assert!(logged.contains("stop -t 30 writer-server"), "{logged}");
     assert!(logged.contains("rm -f writer-server"), "{logged}");
     assert!(logged.contains("volume rm writer-data"), "{logged}");
     assert!(logged.contains("volume rm writer-vault"), "{logged}");
@@ -2091,6 +2091,75 @@ fn start_input(address: &str) -> serde_json::Value {
             "image": "test:1"
         }
     })
+}
+
+/// P5-N10, P12-N7: setup shows what the container itself said, not only "did not become healthy".
+#[test]
+fn a_failed_start_shows_the_line_the_container_printed() {
+    let entrypoint = "chgrp: Operation not permitted\nwriter-server: the vault folder is not writable by the server\n";
+    assert_eq!(
+        commands::start_reason(entrypoint).as_deref(),
+        Some("the vault folder is not writable by the server")
+    );
+    let host = "writer serve 0.16.0 listening on 0.0.0.0:8443 (pair a desktop: writer serve pair --data-dir <dir>)\nwriter serve: the vault could not be opened: the file watcher could not start\n";
+    assert_eq!(
+        commands::start_reason(host).as_deref(),
+        Some("the vault could not be opened: the file watcher could not start")
+    );
+    assert_eq!(
+        commands::start_reason("writer serve: the vault is open\n"),
+        None
+    );
+    assert_eq!(commands::start_reason("some other line\n"), None);
+}
+
+/// P5-O3: the published image is x86_64 only: an ARM Linux Docker machine is told so before the
+/// pull, and Docker Desktop (which emulates x86_64) is not stopped.
+#[test]
+fn start_says_the_image_is_x86_64_on_an_arm_linux_docker_before_the_pull() {
+    for (info, refused) in [
+        ("Debian GNU/Linux 12 (bookworm)|aarch64", true),
+        ("Docker Desktop|aarch64", false),
+        ("Ubuntu 24.04|x86_64", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            commands::image_unsupported_on(info).is_some(),
+            refused,
+            "{info}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("docker.log");
+        let docker = fake_docker_in(
+            dir.path(),
+            "fake-docker",
+            &format!(
+                r#"#!/bin/sh
+case $1 in --context) shift 2;; esac
+printf '%s\n' "$*" >> '{log}'
+if [ "$1 $2" = "image inspect" ]; then exit 1; fi
+if [ "$1" = "info" ]; then echo '{info}'; exit 0; fi
+if [ "$1" = "pull" ]; then exit 1; fi
+exit 0
+"#,
+                log = log.display()
+            ),
+        );
+        let _guard = DockerOverrideGuard::new(&docker);
+        let _app_guard = app_lock();
+        let app = app();
+        let mut input = start_input("127.0.0.1:9");
+        input["input"]["image"] = serde_json::Value::Null;
+        let err = call(&app, "server_start_and_pair", input).unwrap_err();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(err.contains("is for x86_64"), refused, "{info}: {err}");
+        assert_eq!(
+            logged.lines().any(|l| l.starts_with("pull")),
+            !refused,
+            "{info}: {logged}"
+        );
+        let _ = store::set_failed_logs(&app.path().app_data_dir().unwrap(), None);
+    }
 }
 
 /// H1 (a): a pre-existing container named writer-server is a clean refusal: the probe reports it,

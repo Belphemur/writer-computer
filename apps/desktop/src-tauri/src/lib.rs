@@ -41,6 +41,7 @@ pub mod managed_skills;
 pub mod markdown_mask;
 pub mod md_table;
 pub mod note_stamp;
+mod open_folder;
 pub mod open_target;
 pub mod platform;
 mod plugin_consent;

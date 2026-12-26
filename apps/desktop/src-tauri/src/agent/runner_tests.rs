@@ -9022,6 +9022,7 @@ fn a_version_probe_that_reads_nothing_uses_the_last_version_of_the_same_file() {
         if remembered {
             // what an earlier run of the app read from this same file
             super::route_memory::known_version(
+                None,
                 &h.app_data(),
                 "claude",
                 Some(&h.fake),
@@ -9059,7 +9060,7 @@ fn the_version_init_reports_is_remembered_for_the_program_file() {
     h.send(CHAT, "x");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let remembered =
-        || super::route_memory::known_version(&h.app_data(), "claude", Some(&h.fake), None);
+        || super::route_memory::known_version(None, &h.app_data(), "claude", Some(&h.fake), None);
     h.wait_until("init's version is remembered", || {
         remembered().as_deref() == Some("2.1.325")
     });
@@ -10548,12 +10549,23 @@ impl super::shell_gate::GateSource for GatewayTestGate {
 }
 
 fn hook_round_gateway(command: &str, approvals: bool) -> (Harness, Option<serde_json::Value>) {
+    hook_round_gateway_with(approvals, |input| {
+        input["tool_input"]["command"] = command.into();
+    })
+}
+
+/// A gateway chat whose CLI asks the hook about the recorded `Bash` call as `edit` changes it: the
+/// harness and Writer's answer.
+fn hook_round_gateway_with(
+    approvals: bool,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> (Harness, Option<serde_json::Value>) {
     let mut h = Harness::new(&["ok-turn"], "hook");
     std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
     let fx: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap();
     let mut call = fx["hookCallback"].clone();
-    call["request"]["input"]["tool_input"]["command"] = command.into();
+    edit(&mut call["request"]["input"]);
     std::fs::write(h.fdir.join("hook-request.json"), format!("{call}\n")).unwrap();
     h.sessions
         .ports()
@@ -10596,13 +10608,28 @@ fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on(
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
 }
 
-/// S3/S4: a host gateway chat on a CLI too old for the shell gate hook refuses to start (no
-/// ungated process is spawned); a capable CLI registers the hook matcher on every shell-role
-/// tool (Bash and Monitor).
+/// SRV-V15: `Monitor` on a WebSocket has no command, and the chat's policy still decides it.
 #[test]
-fn a_gateway_chat_without_a_hook_capable_cli_refuses_to_start() {
-    let mut h = Harness::new(&["ok-turn"], "ok");
-    std::fs::write(h.fdir.join("version.txt"), "2.1.325").unwrap();
+fn a_monitor_call_without_a_command_follows_the_gateway_policy() {
+    for (approvals, want) in [(false, "deny"), (true, "ask")] {
+        let (_h, reply) = hook_round_gateway_with(approvals, |input| {
+            input["tool_name"] = "Monitor".into();
+            input["tool_input"] = serde_json::json!({
+                "ws": {"url": "wss://example.test/x"}, "description": "watch"});
+        });
+        let reply = reply.expect("a reply");
+        assert_eq!(
+            hook_output(&reply)["permissionDecision"],
+            want,
+            "approvals {approvals}: {reply}"
+        );
+    }
+}
+
+/// A gateway chat on a CLI that answers `version` and behaves as `mode`: the error it stops with.
+fn gateway_start_error(version: &str, mode: &str) -> (Harness, String) {
+    let mut h = Harness::new(&["ok-turn"], mode);
+    std::fs::write(h.fdir.join("version.txt"), version).unwrap();
     h.sessions
         .ports()
         .set_shell_gate(Arc::new(GatewayTestGate { approvals: true }));
@@ -10614,15 +10641,47 @@ fn a_gateway_chat_without_a_hook_capable_cli_refuses_to_start() {
     let err = h.next(CHAT, "a start error", |e| {
         matches!(e, crate::agent::events::AgentEvent::Error { .. })
     });
-    assert!(
-        format!("{err:?}").contains("shell gate"),
-        "the refusal names the missing gate: {err:?}"
+    let crate::agent::events::AgentEvent::Error { message, .. } = err else {
+        unreachable!("an error was asked for");
+    };
+    (h, message)
+}
+
+/// S3/S4: a host gateway chat on a CLI too old for the shell gate hook, or one whose version is not
+/// known, refuses to start (no ungated process is spawned) and says which it is.
+#[test]
+fn a_gateway_chat_without_a_hook_capable_cli_refuses_to_start() {
+    for (version, want) in [
+        (
+            "2.1.325",
+            "Claude Code 2.1.325 on the server is too old. Update it.",
+        ),
+        (
+            "not a version",
+            "Claude Code on the server did not report its version. Send the message again in a \
+             minute.",
+        ),
+    ] {
+        let (h, message) = gateway_start_error(version, "ok");
+        assert_eq!(message, want);
+        assert!(
+            h.lines("argv.log").is_empty(),
+            "an ungated host chat started a process: {:?}",
+            h.lines("argv.log")
+        );
+    }
+}
+
+/// SRV-V9: the third cause, a CLI that refuses the hook's registration. No turn runs on it, and
+/// the text is for a person (no Rust debug form).
+#[test]
+fn a_gateway_chat_whose_hook_is_refused_says_so() {
+    let (h, message) = gateway_start_error(HOOK_VERIFIED_VERSION, "init-error");
+    assert_eq!(
+        message,
+        "Claude Code did not accept Writer's shell check. Start a new chat."
     );
-    assert!(
-        h.lines("argv.log").is_empty(),
-        "an ungated host chat started a process: {:?}",
-        h.lines("argv.log")
-    );
+    assert!(h.lines("user-pids.log").is_empty(), "a turn ran ungated");
 }
 
 #[test]

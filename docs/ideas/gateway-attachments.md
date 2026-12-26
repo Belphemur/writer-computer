@@ -13,7 +13,7 @@ a excalidraw or chart and sending it to the user", "gateway should send generate
 a new campaign phase**: making it real is a renderer problem on a headless host, not a Matrix send
 call.
 
-## What exists today (at `feat/server-mode`, 2026-12-27)
+## What exists today (at `feat/server-mode`, 2026-12-26)
 
 - **Sending** is text only: `matrix_transport.rs` `send_message(room_id, body)` →
   `room.send(RoomMessageEventContent::text_markdown(body))` (the Markdown body, via `matrix-sdk`'s

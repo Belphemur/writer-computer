@@ -217,6 +217,10 @@ pub trait GatewayTransport: Send + Sync {
     /// Set or clear a room tag (`m.tag`). Used for the bot's own room bookkeeping only.
     fn set_room_tag(&self, room_id: &str, tag: &str, on: bool) -> Result<(), TransportError>;
 
+    /// Show or clear "typing" in a room. Called again while a turn runs (the notice expires by
+    /// itself); returns at once and says nothing when it fails, so it never delays a message.
+    fn set_typing(&self, room_id: &str, on: bool);
+
     /// The Matrix user ids allowed to talk to the bot (the flow gates verification requests
     /// on it too).
     fn set_allowlist(&self, _users: &[String]) {}

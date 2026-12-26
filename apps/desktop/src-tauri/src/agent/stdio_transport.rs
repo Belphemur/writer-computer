@@ -837,11 +837,14 @@ impl StdioTransport {
             )
         };
         let command = call.tool_input.get("command").and_then(Value::as_str);
-        let answer = match (gate, command) {
-            (Some(gate), Some(command)) if call.callback_id == SHELL_GATE_CALLBACK => {
-                let decided = gate.decide_policy(command);
+        let answer = match gate {
+            Some(gate) if call.callback_id == SHELL_GATE_CALLBACK => {
+                // a shell tool can be called with no command (`Monitor` on a WebSocket): there is
+                // no line to judge, and the chat's own policy still decides (a gateway chat
+                // refuses it or asks; on the desktop nothing is decided)
+                let decided = gate.decide_policy(command.unwrap_or_default());
                 let mut decision = decided.decision;
-                if read_only {
+                if let (true, Some(command)) = (read_only, command) {
                     decision = super::read_only_role::confine(decision, command, &self.root);
                 }
                 encode_hook_answer_with(
@@ -851,15 +854,9 @@ impl StdioTransport {
                     decided.force_ask,
                 )
             }
-            // a hook call with no command to run: nothing to decide
-            (Some(_), None) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
-                &call.request_id,
-                &super::shell_gate::Decision::Allow,
-                &call.tool_input,
-            ),
             // our hook, asked of a process that has no gate now (a stale one, or the registration
             // was refused): the call does not run, the agent is told to ask again
-            (None, _) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
+            None if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
                 &call.request_id,
                 &super::shell_gate::Decision::Deny {
                     reason: "Writer's shell check is not running for this process; run the command again".into(),
@@ -1030,6 +1027,26 @@ impl StdioTransport {
     }
 }
 
+/// Why a host chat cannot start: its shell check cannot run. Shown in the chat (on a phone, in the
+/// room), so each cause says what to do.
+fn ungated_host_chat(version: Option<&str>, hook_failed: bool) -> String {
+    match version {
+        _ if hook_failed => {
+            "Claude Code did not accept Writer's shell check. Start a new chat.".into()
+        }
+        Some(v) if !can_run_hook(version) => {
+            format!("Claude Code {v} on the server is too old. Update it.")
+        }
+        None => {
+            "Claude Code on the server did not report its version. Send the message again in a \
+                 minute."
+                .into()
+        }
+        // the CLI is fine and the chat came with no gate: a fault of Writer's own
+        Some(_) => "Writer's shell check is missing for this chat. Start a new chat.".into(),
+    }
+}
+
 impl StdioTransport {
     /// Spawn the process of `req`: the CLI, its hook registration when it can be gated, and the
     /// timer that treats a registration nobody answers as refused.
@@ -1082,14 +1099,10 @@ impl StdioTransport {
         if non_desktop && gate.is_none() {
             // a host chat never runs a shell-capable CLI without the gate (issue #121 S3):
             // refuse to start (never an ungated shell, never an approvable card with no gate)
-            for name in ClaudeAdapter.tool_table().names_of(Role::Shell) {
-                if !settings.disallowed_tools.iter().any(|d| d == name) {
-                    settings.disallowed_tools.push(name.to_string());
-                }
-            }
-            return Err(SpawnError::Invalid(
-                "the shell gate is unavailable for this host chat".into(),
-            ));
+            return Err(SpawnError::Invalid(ungated_host_chat(
+                launch.cli_version.as_deref(),
+                hook_failed,
+            )));
         }
         // Writer's server goes only with the hook that approves its tools: where it cannot run, or
         // where it did not start for an earlier process of the chat, the server is withheld and
@@ -1355,6 +1368,7 @@ impl StdioTransport {
                         message,
                         retryable,
                     } => (kind, message, retryable),
+                    SpawnError::Invalid(message) => (AgentErrorKind::SpawnFailed, message, true),
                     other => (AgentErrorKind::SpawnFailed, format!("{other:?}"), true),
                 };
                 self.push(

@@ -1889,6 +1889,16 @@ impl GatewayTransport for MatrixTransport {
         result
     }
 
+    fn set_typing(&self, room_id: &str, on: bool) {
+        // the SDK sends only when the notice changes or is about to expire
+        if let Ok(room) = self.room(room_id) {
+            // runs beside the next request or sync pass, never in front of one
+            self.rt.spawn(async move {
+                let _ = tokio::time::timeout(REQUEST_TIMEOUT, room.typing_notice(on)).await;
+            });
+        }
+    }
+
     fn set_allowlist(&self, users: &[String]) {
         *self.inner.allowlist.lock() = users.iter().cloned().collect();
     }

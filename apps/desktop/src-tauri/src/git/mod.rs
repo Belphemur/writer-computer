@@ -85,7 +85,8 @@ pub fn local_path(root: &Path, name: &str) -> PathBuf {
 
 /// The one write of a device-local file: atomic (`vault_ops::write_bytes`), the folder made first.
 pub fn write_local(root: &Path, name: &str, text: &str) -> std::io::Result<()> {
-    crate::vault_ops::write_bytes_creating(&local_path(root, name), text.as_bytes())
+    crate::vault_ops::settle(root, &local_path(root, name))
+        .and_then(|abs| crate::vault_ops::write_bytes_creating(&abs, text.as_bytes()))
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 

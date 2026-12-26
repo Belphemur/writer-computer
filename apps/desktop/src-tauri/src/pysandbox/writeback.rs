@@ -1569,7 +1569,7 @@ fn write_one(
         (None, _) => vault_ops::remove_file(&r.abs).map(|()| true),
         // a file another program made since the check stays
         (Some(b), Kind::Created) => vault_ops::create_bytes(&r.abs, b),
-        (Some(b), _) => vault_ops::write_bytes_creating_no_follow(&r.abs, b).map(|()| true),
+        (Some(b), _) => vault_ops::write_bytes_creating(&r.abs, b).map(|()| true),
     };
     match done {
         Ok(true) => Outcome::Written,

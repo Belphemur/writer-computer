@@ -151,7 +151,9 @@ jobs:
 
   draft:
     name: Draft release
-    needs: [prepare, build]
+    # the image too: a desktop pulls the server image of its own version, so a release without it
+    # could not set up a server
+    needs: [prepare, build, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

@@ -45,7 +45,7 @@ export const testConnection = (id: string) => commands.serverTestConnection(id);
 export const hostInfo = (id: string) => commands.serverInfo(id);
 export const pair = (name: string, address: string, pin: string, hostId: string, code: string) =>
   commands.serverPair(name, address, pin, hostId, code);
-export const logsTail = (id: string, target: string, limit: number | null = null) =>
+export const logsTail = (id: string, target: string | null, limit: number | null = null) =>
   commands.serverLogsTail(id, target, limit);
 export const containerLogs = (
   container: string,

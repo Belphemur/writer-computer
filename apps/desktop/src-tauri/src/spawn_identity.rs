@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// Where the host keeps its agent-owned folders and the identity its agent children run as.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub struct SpawnIdentity {
     pub env: Vec<(String, String)>,
     /// Directories placed on the child's PATH after the launcher directory.
     pub extra_path: Vec<PathBuf>,
+    /// The shell the host's own short helpers run in as the agent ([`run_as_agent`]).
+    pub helper_shell: PathBuf,
 }
 
 /// The explicit container-mode signal `packaging/docker/entrypoint.sh` exports for `writer serve`.
@@ -161,6 +164,12 @@ impl SpawnIdentity {
             ),
             ("CLAUDE_CONFIG_DIR".to_string(), path(&claude_dir)),
             ("TMPDIR".to_string(), path(&tmp_dir)),
+            // the vault root belongs to the host, or to whoever owns the mounted folder, never to
+            // the agent, so Git refuses it ("dubious ownership") unless it is named: this one
+            // folder, for the agent's children only
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            ("GIT_CONFIG_KEY_0".to_string(), "safe.directory".to_string()),
+            ("GIT_CONFIG_VALUE_0".to_string(), path(&base.join("vault"))),
         ];
         Self {
             uid: 1000,
@@ -174,6 +183,7 @@ impl SpawnIdentity {
             data_dir: data_dir.to_path_buf(),
             env,
             extra_path: vec![bin_dir],
+            helper_shell: PathBuf::from("/bin/sh"),
         }
     }
 
@@ -189,7 +199,7 @@ impl SpawnIdentity {
             let uid = self.uid;
             let gid = self.gid;
             // SAFETY: the closure runs in the forked child before exec; it only makes the
-            // setgroups/setresgid/setresuid/capset/prctl syscalls and returns an io::Error on
+            // setgroups/setresgid/setresuid/prctl/capset syscalls and returns an io::Error on
             // failure (no allocation, no locks, no logging).
             unsafe {
                 cmd.pre_exec(move || {
@@ -205,6 +215,12 @@ impl SpawnIdentity {
                             return Err(io::Error::last_os_error());
                         }
                     }
+                    // a setuid program or one with file capabilities gives the agent nothing back;
+                    // inherited by everything it starts, and set whatever Docker was told
+                    let (on, off): (libc::c_ulong, libc::c_ulong) = (1, 0);
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, off, off, off) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     clear_capabilities()
                 });
             }
@@ -219,6 +235,42 @@ impl SpawnIdentity {
 fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
+
+/// Runs a short fixed `script` (its arguments are `$1`…) as the agent, for what the host uid may
+/// not do or see itself, and waits at most `limit`. The host holds no `CAP_KILL`, so a helper that
+/// outlives the limit is not killed: the thread that started it stays to reap it, and the caller
+/// gets an error in time.
+pub fn run_as_agent(
+    identity: &SpawnIdentity,
+    script: &str,
+    args: &[&std::ffi::OsStr],
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(&identity.helper_shell);
+    crate::host_env::apply(&mut cmd);
+    cmd.arg("-c")
+        .arg(script)
+        .arg("sh")
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    identity.apply(&mut cmd);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("agent-helper".into())
+        .spawn(move || {
+            let _ = tx.send(cmd.output());
+        })
+        .map_err(|e| format!("the helper could not start ({})", e.kind()))?;
+    match rx.recv_timeout(limit) {
+        Ok(out) => out.map_err(|e| format!("the helper could not start ({})", e.kind())),
+        Err(_) => Err(format!("the helper did not finish within {limit:?}")),
+    }
+}
+
+/// How long a signal's helper may take: a stop waits on it. (Test builds wait longer: a loaded
+/// machine starts a process late, and the limit itself has its own test.)
+#[cfg(unix)]
+const SIGNAL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 1 });
 
 /// Sends `signal` to `target` (a pid, or the process group `-pid` when negative). The host uid
 /// holds no `CAP_KILL` and its children run as the agent uid (1000), so on the host the signal
@@ -248,20 +300,12 @@ pub fn send_signal(
         libc::SIGHUP => "HUP",
         other => return Err(format!("unsupported signal {other}")),
     };
-    let mut cmd = std::process::Command::new("/bin/sh");
-    crate::host_env::apply(&mut cmd);
-    cmd.arg("-c")
-        .arg("kill -s \"$1\" -- \"$2\"")
-        .arg("sh")
-        .arg(name)
-        .arg(target.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    identity.apply(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("the signal helper could not start ({})", e.kind()))?;
+    let out = run_as_agent(
+        identity,
+        "kill -s \"$1\" -- \"$2\"",
+        &[name.as_ref(), target.to_string().as_ref()],
+        SIGNAL_WAIT,
+    )?;
     if out.status.success() {
         return Ok(());
     }
@@ -601,6 +645,10 @@ mod tests {
         assert_eq!(env["XDG_CONFIG_HOME"], "/data/agents/opencode/config");
         assert_eq!(env["CLAUDE_CONFIG_DIR"], "/data/agents/claude");
         assert_eq!(env["TMPDIR"], "/data/agents/tmp");
+        // Git takes the vault, and only the vault, whoever owns its root
+        assert_eq!(env["GIT_CONFIG_COUNT"], "1");
+        assert_eq!(env["GIT_CONFIG_KEY_0"], "safe.directory");
+        assert_eq!(env["GIT_CONFIG_VALUE_0"], "/data/vault");
         // a temp data dir in tests gets its sibling agents root, never /data
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("writer");
@@ -723,6 +771,24 @@ mod tests {
         }
     }
 
+    /// A helper that hangs gives its caller an error in time (`send_signal` and the program lookup
+    /// both go through it).
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_hangs_is_an_error_within_its_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("sh");
+        std::fs::write(&shell, "#!/bin/sh\nexec sleep 20\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut id = tests_support::identity_for_current_user(&dir.path().join("writer"));
+        id.helper_shell = shell;
+        let at = std::time::Instant::now();
+        let err = run_as_agent(&id, "exit 0", &[], Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn apply_is_a_no_op_off_linux() {
@@ -748,7 +814,7 @@ mod tests {
         let script = dir.path().join("probe.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho uid=$(id -u) gid=$(id -g)\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n",
+            "#!/bin/sh\necho uid=$(id -u) gid=$(id -g)\ngrep -E '^(Cap(Eff|Prm|Inh|Amb)|NoNewPrivs):' /proc/self/status\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -766,5 +832,10 @@ mod tests {
                 "{cap} not cleared: {text}"
             );
         }
+        assert_eq!(
+            capability_value(&text, "NoNewPrivs").as_deref(),
+            Some("1"),
+            "{text}"
+        );
     }
 }

@@ -56,6 +56,8 @@ pub struct Containment {
     closing: Mutex<BTreeMap<String, u32>>,
     /// Open `inside` markers, innermost last; the file holds the innermost.
     inside: Mutex<Vec<(u64, recovery::Marker)>>,
+    /// Set by [`Self::begin_shutdown`]: no marker is written from then on.
+    stopping: std::sync::atomic::AtomicBool,
     active: Mutex<Vec<recovery::Active>>,
     next_token: AtomicU64,
     ready: std::sync::atomic::AtomicBool,
@@ -72,6 +74,7 @@ impl Containment {
             strikes: Mutex::new(BTreeMap::new()),
             closing: Mutex::new(BTreeMap::new()),
             inside: Mutex::new(Vec::new()),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(0),
             ready: std::sync::atomic::AtomicBool::new(false),
@@ -150,7 +153,7 @@ impl Containment {
             run: recovery::run_id().to_string(),
         };
         let mut stack = self.inside.lock();
-        if let Some(files) = &self.files {
+        if let Some(files) = self.marker_files() {
             files.write_inside(&marker);
         }
         stack.push((token, marker));
@@ -160,7 +163,7 @@ impl Containment {
     pub(crate) fn leave(&self, token: u64) {
         let mut stack = self.inside.lock();
         stack.retain(|(t, _)| *t != token);
-        if let Some(files) = &self.files {
+        if let Some(files) = self.marker_files() {
             match stack.last() {
                 Some((_, outer)) => files.write_inside(outer),
                 None => files.clear_inside(),
@@ -183,6 +186,22 @@ impl Containment {
         }
     }
 
+    /// Where the `inside` marker goes; nowhere once the shutdown began.
+    fn marker_files(&self) -> Option<&recovery::Files> {
+        let stopping = self.stopping.load(std::sync::atomic::Ordering::SeqCst);
+        self.files.as_ref().filter(|_| !stopping)
+    }
+
+    /// The user or the supervisor asked this process to stop. A kill from here on (a second
+    /// Ctrl-C, the end of Docker's grace period) is not a crash of the feature whose exit hook was
+    /// running, so the marker goes and none is written again. A panic in a hook is still caught.
+    pub(crate) fn begin_shutdown(&self) {
+        let _stack = self.inside.lock();
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.clean_exit();
+    }
+
     /// A clean exit: nothing is live any more.
     pub(crate) fn clean_exit(&self) {
         self.active.lock().clear();
@@ -202,7 +221,7 @@ impl Containment {
         }
     }
 
-    /// The first window finished loading: this launch got far enough, the startup counter resets.
+    /// This launch got far enough (`features::mark_ready_host`): the startup counter resets.
     pub(crate) fn mark_ready(&self) {
         if self.ready.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;

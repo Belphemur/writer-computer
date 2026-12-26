@@ -2470,8 +2470,15 @@ impl Session {
             return;
         };
         let backend = self.backend.id;
-        self.spawn_helper("agent-cli-version", move |_| {
-            route_memory::known_version(&dir, backend, Some(&program), Some(version));
+        self.spawn_helper("agent-cli-version", move |spawner| {
+            let identity = spawner.identity();
+            route_memory::known_version(
+                identity.as_deref(),
+                &dir,
+                backend,
+                Some(&program),
+                Some(version),
+            );
         });
     }
 
