@@ -2,7 +2,7 @@ use super::agent::AgentNotification;
 use super::config::GatewayConfig;
 use super::policy::{PAIRING_ROOM_MAX_MS, PAIRING_TTL_MS};
 use super::render::ChangeEntry;
-use super::test_support::{pair_alice, sample_question, sample_sas, Harness};
+use super::test_support::{pair_alice, sample_question, sample_sas, Harness, SyncGate};
 use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportEvent};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
 use crate::agent::events::{PermissionDecision, Question, QuestionOption, TurnFinishReason};
@@ -124,6 +124,19 @@ fn message_at(room: &str, body: &str, sent_at: u64) -> TransportEvent {
     };
     m.sent_at = Some(sent_at);
     TransportEvent::Message(m)
+}
+
+/// `user` left `room`.
+fn left_room(room: &str, user: &str) -> TransportEvent {
+    TransportEvent::Membership(MembershipEvent {
+        room_id: room.into(),
+        user_id: user.into(),
+        left: true,
+        sender: user.into(),
+        sender_device: Some("PHONE".into()),
+        device_verified: false,
+        encrypted: true,
+    })
 }
 
 fn pair_and_ready() -> Harness {
@@ -311,6 +324,7 @@ impl FileHarness {
             event_id: "$pair".into(),
             sender: ALICE.into(),
             sender_device: Some("PHONE".into()),
+            sender_key: Some("key-PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair {code}"),
@@ -495,6 +509,7 @@ fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
             event_id: "$1".into(),
             sender: BOB.into(),
             sender_device: Some("D".into()),
+            sender_key: Some("key-D".into()),
             device_verified: true,
             encrypted: true,
             body: "hi".into(),
@@ -523,6 +538,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -543,6 +559,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -589,6 +606,7 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -625,6 +643,7 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -653,6 +672,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code.to_ascii_lowercase()),
@@ -698,6 +718,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
             event_id: "$2".into(),
             sender: ALICE.into(),
             sender_device: Some("PHONE".into()),
+            sender_key: Some("key-PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: "/new".into(),
@@ -723,6 +744,7 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {wrong}"),
@@ -746,6 +768,7 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
             event_id: format!("$p{i}"),
             sender: ALICE.into(),
             sender_device: Some("PHONE".into()),
+            sender_key: Some("key-PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair WRONG{i}02"),
@@ -777,6 +800,7 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         event_id: "$p6".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: "/pair WRONG602".into(),
@@ -806,6 +830,7 @@ fn a_wrong_then_valid_pair_batch_pairs_without_leaving_the_room() {
         event_id: event_id.into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body,
@@ -1105,6 +1130,7 @@ fn two_allowlisted_users_have_isolated_control_rooms() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -1119,6 +1145,7 @@ fn two_allowlisted_users_have_isolated_control_rooms() {
         event_id: "$pair".into(),
         sender: BOB.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -1572,6 +1599,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             event_id: "$u".into(),
             sender: ALICE.into(),
             sender_device: Some("USERDEV".into()),
+            sender_key: Some("key-USERDEV".into()),
             device_verified: false,
             encrypted: true,
             body: "sneaky".into(),
@@ -1588,6 +1616,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             event_id: "$b".into(),
             sender: BOB.into(),
             sender_device: Some("B".into()),
+            sender_key: Some("key-B".into()),
             device_verified: true,
             encrypted: true,
             body: "hi".into(),
@@ -1603,6 +1632,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             event_id: "$p".into(),
             sender: ALICE.into(),
             sender_device: Some("USERDEV".into()),
+            sender_key: Some("key-USERDEV".into()),
             device_verified: true,
             encrypted: false,
             body: "plain".into(),
@@ -2764,6 +2794,7 @@ fn issuing_a_new_pairing_code_replaces_the_old_and_closes_its_live_room() {
             event_id: "$p".into(),
             sender: ALICE.into(),
             sender_device: Some("PHONE".into()),
+            sender_key: Some("key-PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair {}", first.code),
@@ -3574,18 +3605,7 @@ fn an_error_without_a_turn_finished_is_posted() {
 #[test]
 fn leaving_the_control_dm_allows_a_new_dm_invite() {
     let mut h = pair_and_ready();
-    h.push(
-        TransportEvent::Membership(crate::features::gateway::core::transport::MembershipEvent {
-            room_id: "!ctrl".into(),
-            user_id: ALICE.into(),
-            left: true,
-            sender: ALICE.into(),
-            sender_device: Some("PHONE".into()),
-            device_verified: false,
-            encrypted: true,
-        }),
-        T + 1,
-    );
+    h.push(left_room("!ctrl", ALICE), T + 1);
     assert!(h.engine.state().control_room_of(ALICE).is_none());
     h.push(Harness::invite("!dm2", ALICE, true), T + 2);
     assert!(h.transport.joined().contains(&"!dm2".to_string()));
@@ -3639,6 +3659,7 @@ fn the_first_message_after_the_initial_invite_is_answered() {
             event_id: "$1".into(),
             sender: ALICE.into(),
             sender_device: Some("USERDEV".into()),
+            sender_key: Some("key-USERDEV".into()),
             device_verified: true,
             encrypted: true,
             body: "/help".into(),
@@ -4367,6 +4388,7 @@ fn config_set_clears_a_settings_error_and_a_write_failure_records_it() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -5033,7 +5055,8 @@ fn mode_shows_and_sets_the_host_permission_mode_from_the_agent_schema() {
     };
     let shown = reply(&mut h, "/mode", T);
     assert!(
-        shown.starts_with("Mode: manual — asks before edits and commands.\n"),
+        shown
+            .starts_with("Mode: manual — asks before editing files. Shell commands are refused.\n"),
         "{shown}"
     );
     for option in crate::config::schema_options(super::config::keys::PERMISSION_MODE) {
@@ -5046,7 +5069,7 @@ fn mode_shows_and_sets_the_host_permission_mode_from_the_agent_schema() {
     // a phone keyboard capitalises: the schema's spelling is what is stored
     assert_eq!(
         reply(&mut h, "/mode Acceptedits", T + 2),
-        "Mode: acceptEdits — edits files without asking, asks before commands."
+        "Mode: acceptEdits — edits files without asking. Shell commands are refused."
     );
     assert_eq!(
         *h.settings.strings.lock(),
@@ -5227,6 +5250,7 @@ fn pair_message(room: &str, code: &str) -> MessageEvent {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
@@ -6431,6 +6455,23 @@ fn remove_alice(h: &mut Harness, now: u64) {
     h.engine.set_config(config, now);
 }
 
+/// Alice opens a chat that the desktop `desk-9` owns. The desktop hands it over once the returned
+/// gate is released; until then it is being asked.
+fn open_from_desktop(h: &mut Harness, chat: &str, now: u64) -> std::sync::Arc<SyncGate> {
+    h.engine.forget_chat(chat);
+    let (desk_text, _) = hand_to(h, chat, "desk-9");
+    let path = chat_store::find(&h.root, chat).unwrap().unwrap();
+    let (markdown, epoch) = hand_to(h, chat, "host-device-1");
+    std::fs::write(&path, desk_text).unwrap();
+    h.agent
+        .set_ownership_result(super::agent::OwnershipRequestResult::Accepted { markdown, epoch });
+    let gate = h.agent.block_ownership();
+    let open = format!("/open {}", chat_store::id8(chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), now);
+    gate.wait_entered();
+    gate
+}
+
 #[test]
 fn an_answer_a_restart_kept_from_the_room_is_named_once() {
     let mut h = pair_and_ready();
@@ -6488,22 +6529,11 @@ fn a_removed_user_gets_no_more_of_an_answer_that_was_on_its_way() {
 
 #[test]
 fn a_removed_user_gets_no_room_from_an_open_or_new_that_was_on_its_way() {
-    use super::agent::OwnershipRequestResult;
     // `/open` of a desktop's chat, removed while the desktop is asked
     let mut h = pair_and_ready();
     let (chat, _) = new_chat(&mut h, T, "");
-    h.engine.forget_chat(&chat);
-    let (desk_text, _) = hand_to(&h, &chat, "desk-9");
-    let path = chat_store::find(&h.root, &chat).unwrap().unwrap();
-    let (markdown, epoch) = hand_to(&h, &chat, "host-device-1");
-    std::fs::write(&path, desk_text).unwrap();
-    h.agent
-        .set_ownership_result(OwnershipRequestResult::Accepted { markdown, epoch });
-    let gate = h.agent.block_ownership();
     let created = h.transport.created().len();
-    let open = format!("/open {}", chat_store::id8(&chat));
-    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 1);
-    gate.wait_entered();
+    let gate = open_from_desktop(&mut h, &chat, T + 1);
     remove_alice(&mut h, T + 2);
     h.pump(T + 2);
     let sent = h.transport.sent().len();
@@ -6745,19 +6775,6 @@ fn a_login_that_began_a_new_store_trusts_the_paired_device_again() {
     assert!(status.contains("pair again"), "{status}");
     h.tick(T + 60_000);
     assert!(h.engine.status(T + 60_000).last_error.is_some());
-
-    // one that was never seen with its key is not trusted by its id
-    let mut h = pair_and_ready();
-    let file = h.data.path().join("gateway/state.json");
-    let text = std::fs::read_to_string(&file).unwrap();
-    let without = text.replace("\"ed25519\"", "\"unread\"");
-    assert_ne!(without, text);
-    std::fs::write(&file, without).unwrap();
-    h.restart();
-    login_again(&mut h, true);
-    h.tick(T + 4);
-    assert_eq!(h.transport.trusted().len(), 1);
-    assert!(h.engine.status(T + 4).last_error.is_some());
 }
 
 #[test]
@@ -6802,7 +6819,10 @@ fn a_pairing_message_without_a_device_does_not_pair_and_says_what_to_do() {
     let code = h.engine.issue_pairing_code(T).unwrap().code;
     let mut unknown = pair_message("!ctrl", &code);
     unknown.sender_device = None;
-    h.transport.set_join_messages("!ctrl", vec![unknown]);
+    let mut no_key = pair_message("!ctrl", &code);
+    no_key.sender_key = None;
+    h.transport
+        .set_join_messages("!ctrl", vec![unknown, no_key]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
     assert!(!h.engine.config().allowed(ALICE));
     assert!(h.transport.trusted().is_empty());
@@ -6821,4 +6841,382 @@ fn a_pairing_message_without_a_device_does_not_pair_and_says_what_to_do() {
     assert!(h.engine.config().allowed(ALICE));
     assert_eq!(h.transport.trusted().len(), 1);
     assert_eq!(h.engine.status(T + 61_000).last_error, None);
+}
+
+// ---- whose a chat is --------------------------------------------------------------------
+
+/// Alice is removed while her chat's turn runs: the turn is cancelled and nothing more leaves.
+fn assert_removal_reaches(h: &mut Harness, chat: &str, now: u64) {
+    let room = h.engine.state().active_room_of(chat).unwrap().to_string();
+    h.push(Harness::bound_message(&room, ALICE, "write"), now);
+    assert_eq!(h.agent.sends().last().unwrap().0, chat);
+    let sent = h.transport.sent().len();
+    remove_alice(h, now + 1);
+    h.pump(now + 1);
+    assert_eq!(h.agent.cancels().last().map(String::as_str), Some(chat));
+    h.notify(chat, rf_text("PRIVATE"), now + 2);
+    let input = serde_json::json!({"file_path": "a.md"});
+    h.notify(chat, rf_perm("late", "Edit", input, false), now + 2);
+    h.notify(chat, rf_finished(false), now + 3);
+    h.run_for(now + 3, 5);
+    assert_eq!(h.transport.sent().len(), sent, "{:?}", h.transport.sent());
+    assert_eq!(
+        h.engine.state().chats[chat].user_id.as_deref(),
+        Some(ALICE),
+        "the chat is hers"
+    );
+}
+
+#[test]
+fn a_chat_opened_while_its_users_control_room_changes_is_still_theirs() {
+    // `/open` of a desktop's chat: a new direct chat replaces the control room meanwhile, or the
+    // user only leaves it
+    for replaced in [true, false] {
+        let mut h = pair_and_ready();
+        let (chat, old_room) = new_chat(&mut h, T, "");
+        h.transport.set_joined(&old_room, ALICE, false);
+        let gate = open_from_desktop(&mut h, &chat, T + 1);
+        if replaced {
+            h.push(Harness::invite("!dm2", ALICE, true), T + 2);
+        } else {
+            h.push(left_room("!ctrl", ALICE), T + 2);
+        }
+        assert_ne!(h.engine.state().control_room_of(ALICE), Some("!ctrl"));
+        gate.release();
+        h.drain_until(T + 3, |h| {
+            h.engine.state().active_room_of(&chat) != Some(old_room.as_str())
+        });
+        assert_removal_reaches(&mut h, &chat, T + 4);
+    }
+
+    // `/new`, while the homeserver makes the room
+    let mut h = pair_and_ready();
+    h.engine
+        .handle_transport_event(Harness::bound_message("!ctrl", ALICE, "/new"), T);
+    act_during(&mut h, T, |h| {
+        h.push(Harness::invite("!dm2", ALICE, true), T + 1)
+    });
+    h.pump(T + 1);
+    let chat = h.agent.opened().last().unwrap().chat_id.clone();
+    assert_removal_reaches(&mut h, &chat, T + 2);
+}
+
+#[test]
+fn nothing_leaves_for_a_chat_room_whose_user_is_not_known() {
+    // a chat bound before chats had a user
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let file = h.data.path().join("gateway/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let binding = state["chats"][&chat].as_object_mut().unwrap();
+    binding.remove("user_id").unwrap();
+    binding.insert("running".into(), true.into());
+    std::fs::write(&file, state.to_string()).unwrap();
+    h.restart();
+    h.tick(T + 1);
+    assert!(sent_in(&h, &room).is_empty());
+    // its room says whose it is: the verified user who writes there
+    h.push(Harness::bound_message(&room, BOB, "mine"), T + 2);
+    assert_eq!(h.engine.state().chats[&chat].user_id, None);
+    h.push(Harness::bound_message(&room, ALICE, "hello"), T + 3);
+    assert_removal_reaches(&mut h, &chat, T + 4);
+}
+
+#[test]
+fn a_message_on_its_way_belongs_to_the_user_it_was_written_for() {
+    // the chat moves to a new room while its answer waits for the homeserver, then the user goes
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let hold = super::transport::TransportErrorKind::Network;
+    h.transport.fail_sends_with(Some(hold));
+    h.notify(&chat, rf_text("the answer"), T + 1);
+    h.notify(&chat, rf_finished(false), T + 2);
+    h.tick(T + 1_000);
+    h.transport.set_joined(&room, ALICE, false);
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 1_001);
+    assert_ne!(h.engine.state().active_room_of(&chat), Some(room.as_str()));
+    remove_alice(&mut h, T + 1_002);
+    h.transport.fail_sends_with(None);
+    h.run_for(T + 1_002, 120);
+    assert!(sent_in(&h, &room).is_empty(), "{:?}", sent_in(&h, &room));
+}
+
+#[test]
+fn an_answer_that_is_finished_when_its_chat_moves_is_not_lost() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.transport.set_joined(&room, ALICE, false);
+    h.notify(&chat, rf_text("the answer"), T + 1);
+    h.notify(&chat, rf_finished(false), T + 2);
+    let open = format!("/open {}", chat_store::id8(&chat));
+    h.push(Harness::bound_message("!ctrl", ALICE, &open), T + 3);
+    h.run_for(T + 3, 5);
+    assert_eq!(
+        sent_in(&h, &room),
+        vec!["the answer", "This chat moved to a new room."]
+    );
+}
+
+// ---- the paired device's key --------------------------------------------------------------
+
+#[test]
+fn a_paired_device_is_trusted_again_only_by_the_key_it_paired_with() {
+    for (recorded, key_now, trusted) in [
+        (true, "key-PHONE", true),
+        (true, "another", false),
+        (false, "key-PHONE", false),
+        (false, "another", false),
+    ] {
+        for (new_store, restarted) in [(false, false), (true, false), (true, true)] {
+            let case = format!("recorded {recorded}, {key_now}, {new_store}, {restarted}");
+            let mut h = pair_and_ready();
+            let before = h.transport.trusted().len();
+            h.transport.set_device_key("PHONE", key_now);
+            if !recorded {
+                let file = h.data.path().join("gateway/state.json");
+                let text = std::fs::read_to_string(&file).unwrap();
+                let without = text.replace("\"ed25519\"", "\"unread\"");
+                assert_ne!(without, text);
+                std::fs::write(&file, without).unwrap();
+                h.restart();
+            }
+            login_again(&mut h, new_store);
+            h.tick(T + 1);
+            if restarted {
+                h.restart();
+                h.tick(T + 2);
+            }
+            assert_eq!(h.transport.trusted().len() > before, trusted, "{case}");
+            let error = h.engine.status(T + 3).last_error;
+            assert_eq!(error.is_none(), trusted, "{case}: {error:?}");
+        }
+    }
+}
+
+#[test]
+fn a_device_that_changed_before_it_could_be_trusted_is_not() {
+    // the host stops after the pairing and before the trust is through; the homeserver then
+    // names another device under the same id
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    h.transport.fail_next_trusts(usize::MAX);
+    h.transport
+        .set_join_messages("!ctrl", vec![pair_message("!ctrl", &code)]);
+    h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+    h.transport.fail_next_trusts(0);
+    h.transport.set_device_key("PHONE", "another");
+    h.restart();
+    h.tick(T + 2);
+    assert!(h.transport.trusted().is_empty());
+    assert!(h.engine.status(T + 3).last_error.is_some());
+}
+
+// ---- a pairing room is checked before a code counts in it ----------------------------------
+
+#[test]
+fn a_code_that_arrives_before_the_join_is_checked_waits_for_the_check() {
+    for crowd in [true, false] {
+        let mut h = Harness::configured();
+        h.login();
+        let code = h.engine.issue_pairing_code(T).unwrap().code;
+        if crowd {
+            h.transport.set_shared_room("!room");
+        }
+        h.transport.fail_next_member_checks(1);
+        h.push(Harness::invite("!room", ALICE, true), T + 1);
+        let message = pair_message("!room", &code);
+        h.push(TransportEvent::Message(message.clone()), T + 2);
+        assert!(!h.engine.config().allowed(ALICE), "not before the check");
+        // the join answers with the same message
+        h.transport.set_join_messages("!room", vec![message]);
+        h.run_for(T + 2, 10);
+        assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+        assert_eq!(
+            h.engine.state().control_room_of(ALICE),
+            (!crowd).then_some("!room")
+        );
+        assert_eq!(h.engine.counters.pairing_paired, 1);
+        assert_eq!(h.engine.counters.pairing_refused, 0);
+    }
+}
+
+// ---- `/mode` ------------------------------------------------------------------------------
+
+#[test]
+fn mode_says_what_the_shell_gate_does_with_a_command() {
+    use super::config::keys;
+    use crate::agent::gate_source::DiskGateSource;
+    use crate::agent::session::SessionOrigin;
+    use crate::agent::shell_gate::{Decision, OriginGateSource, ShellGate};
+    use crate::config::ConfigValue;
+    for approvals in [None, Some(false), Some(true)] {
+        // the stored setting is all that the gate and the answer have in common
+        let host = tempfile::tempdir().unwrap();
+        let stored = FileSettings::new(host.path(), false);
+        if let Some(on) = approvals {
+            stored
+                .settings
+                .lock()
+                .set_global(keys::COMMAND_APPROVALS, ConfigValue::Bool(on))
+                .unwrap();
+        }
+        let read = GatewayConfig::from_lookup(|key| {
+            stored.settings.lock().get_global_or_default(key).cloned()
+        });
+        let mut h = pair_and_ready();
+        let mut config = h.engine.config().clone();
+        config.command_approvals = read.command_approvals;
+        h.engine.set_config(config, T);
+        let gate = ShellGate::new(
+            std::sync::Arc::new(OriginGateSource {
+                inner: std::sync::Arc::new(DiskGateSource::for_bare_host(host.path().into())),
+                origin: SessionOrigin::HostGateway,
+            }),
+            h.root.clone(),
+            h.root.clone(),
+            false,
+            Vec::new(),
+        );
+        let expected = match gate.decide("ls") {
+            Decision::Deny { .. } => "Shell commands are refused.",
+            Decision::Ask => "No shell command runs without your approval.",
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(expected.contains("approval"), approvals == Some(true));
+        for option in crate::config::schema_options(keys::PERMISSION_MODE) {
+            let text = format!("/mode {option}");
+            h.push(Harness::bound_message("!ctrl", ALICE, &text), T + 1);
+            let answer = sent_in(&h, "!ctrl").pop().unwrap();
+            assert!(
+                answer.starts_with(&format!("Mode: {option} — ")),
+                "{answer}"
+            );
+            assert!(answer.ends_with(expected), "{answer}");
+            assert_eq!(answer.matches("ommand").count(), 1, "said once: {answer}");
+        }
+        h.push(Harness::bound_message("!ctrl", ALICE, "/mode"), T + 2);
+        let shown = sent_in(&h, "!ctrl").pop().unwrap();
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+// ---- a failed settings write ----------------------------------------------------------------
+
+#[test]
+fn a_failed_settings_write_undoes_only_what_it_wrote() {
+    let mut h = pair_and_ready();
+    let mut config = h.engine.config().clone();
+    config.allow_once(BOB);
+    h.engine.set_config(config, T);
+    *h.settings.fail.lock() = true;
+    h.engine
+        .handle_transport_event(Harness::bound_message("!ctrl", ALICE, "/agent opencode"), T);
+    // Bob is removed while the write is on its way
+    act_during(&mut h, T, |h| {
+        let mut config = h.engine.config().clone();
+        config.allowlist = vec![ALICE.into()];
+        h.engine.set_config(config, T);
+    });
+    h.pump(T);
+    assert_eq!(h.engine.config().default_agent, "");
+    assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+    assert_eq!(h.transport.allowlist(), vec![ALICE]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edit_through_a_link_into_the_vault_configuration_gets_no_card() {
+    use std::os::unix::fs::symlink;
+    let mut h = pair_and_ready();
+    h.make_project("work", "Work");
+    std::fs::create_dir_all(h.root.join(".git")).unwrap();
+    symlink(h.root.join(".git"), h.root.join("linked")).unwrap();
+    symlink(h.root.join(".git"), h.root.join("work/inside")).unwrap();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let (project_chat, project_room) = new_chat(&mut h, T, "Work");
+    // as OpenCode asks, with paths relative to the folder the chat runs in
+    let edit = |path: &str| serde_json::json!({"resources": [path], "metadata": {}});
+    for (chat, room, path) in [
+        (&chat, &room, "linked/config"),
+        (&project_chat, &project_room, "inside/config"),
+    ] {
+        let before = h.agent.permissions().len();
+        h.notify(chat, rf_perm(path, "edit", edit(path), false), T + 1);
+        assert!(sent_in(&h, room).is_empty(), "{path}");
+        assert_eq!(h.agent.permissions().len(), before + 1, "{path}");
+        h.notify(
+            chat,
+            rf_perm("plain", "edit", edit("new/note.md"), false),
+            T + 2,
+        );
+        assert_eq!(sent_in(&h, room).len(), 1);
+        h.notify(
+            chat,
+            AgentNotification::PermissionResolved {
+                request_id: "plain".into(),
+                allowed: true,
+            },
+            T + 3,
+        );
+    }
+    // the resources of a shell request are its text, not paths
+    let mut config = h.engine.config().clone();
+    config.command_approvals = true;
+    h.engine.set_config(config, T + 4);
+    let command =
+        serde_json::json!({"command": "ls nowhere/../x", "resources": ["ls nowhere/../x"]});
+    h.notify(&chat, rf_perm("shell", "bash", command, true), T + 5);
+    assert_eq!(sent_in(&h, &room).len(), 2);
+}
+
+#[test]
+fn a_removed_users_device_is_forgotten_however_often_it_takes() {
+    let is_forgotten = |h: &Harness| {
+        h.transport.forgotten() == vec![(ALICE.to_string(), "PHONE".to_string())]
+            && h.engine.state().forget_devices.is_empty()
+    };
+    // the call fails and is made again
+    let mut h = pair_and_ready();
+    h.transport.fail_next_forgets(2);
+    remove_alice(&mut h, T + 1);
+    h.run_for(T + 1, 10);
+    assert!(is_forgotten(&h));
+
+    // it keeps failing until the host stops: the next start does it
+    let mut h = pair_and_ready();
+    h.transport.fail_next_forgets(usize::MAX);
+    remove_alice(&mut h, T + 1);
+    h.run_for(T + 1, 400);
+    assert!(h.transport.forgotten().is_empty());
+    h.transport.fail_next_forgets(0);
+    h.restart();
+    h.tick(T + 500_000);
+    assert!(is_forgotten(&h));
+
+    // she is taken off the list while the host is off
+    let mut h = pair_and_ready();
+    let mut config = h.engine.config().clone();
+    config.allowlist = vec![BOB.into()];
+    h.restart_with(config);
+    h.tick(T + 1);
+    assert!(is_forgotten(&h));
+
+    // she pairs the same phone again before it is through: the phone keeps the new trust
+    let mut h = pair_and_ready();
+    h.transport.fail_next_forgets(1);
+    remove_alice(&mut h, T + 1);
+    h.pump(T + 1);
+    let code = h.engine.issue_pairing_code(T + 2).unwrap().code;
+    let mut message = pair_message("!again", &code);
+    message.event_id = "$again".into();
+    h.transport.set_join_messages("!again", vec![message]);
+    h.push(Harness::invite("!again", ALICE, true), T + 3);
+    h.run_for(T + 3, 60);
+    assert_eq!(h.transport.trusted().len(), 2);
+    assert!(h.transport.forgotten().is_empty());
+    assert!(h.engine.state().forget_devices.is_empty());
 }

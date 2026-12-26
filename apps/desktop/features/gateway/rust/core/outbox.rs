@@ -26,7 +26,7 @@ pub(crate) enum Retry {
     /// It stays queued at the head of its room.
     Queued,
     /// Its attempts are used up: the caller settles it.
-    GaveUp(EngineAction),
+    GaveUp(Box<EngineAction>),
 }
 
 #[derive(Default)]
@@ -57,7 +57,13 @@ fn retry_of(action: &mut EngineAction) -> Option<(&str, &mut u32, u32, u32)> {
         }
         EngineAction::EditCard { room, attempts, .. }
         | EngineAction::LeaveRoom { room, attempts, .. }
-        | EngineAction::TrustPairingDevice { room, attempts, .. } => {
+        | EngineAction::TrustPairingDevice { room, attempts, .. }
+        | EngineAction::ForgetPairingDevice {
+            user: room,
+            attempts,
+            ..
+        } => {
+            // a device that is forgotten has no room: its user stands for one
             Some((room, attempts, 1, RETRY_ROUNDS_MAX))
         }
         EngineAction::JoinRoom { room, attempts, .. } => Some((room, attempts, 1, JOIN_ROUNDS_MAX)),
@@ -71,7 +77,8 @@ fn room_of(action: &EngineAction) -> Option<&str> {
         | EngineAction::EditCard { room, .. }
         | EngineAction::LeaveRoom { room, .. }
         | EngineAction::JoinRoom { room, .. }
-        | EngineAction::TrustPairingDevice { room, .. } => Some(room),
+        | EngineAction::TrustPairingDevice { room, .. }
+        | EngineAction::ForgetPairingDevice { user: room, .. } => Some(room),
         _ => None,
     }
 }
@@ -114,11 +121,11 @@ impl Outbox {
     /// for the backoff once a round is used up.
     pub fn retry(&mut self, mut action: EngineAction, now: u64) -> Retry {
         let Some((room, attempts, burst, rounds)) = retry_of(&mut action) else {
-            return Retry::GaveUp(action);
+            return Retry::GaveUp(Box::new(action));
         };
         *attempts += 1;
         if *attempts >= burst * rounds {
-            return Retry::GaveUp(action);
+            return Retry::GaveUp(Box::new(action));
         }
         if (*attempts).is_multiple_of(burst) {
             let at = now.saturating_add(backoff_ms(*attempts / burst));
@@ -178,6 +185,13 @@ impl Outbox {
     /// Withdraw the trust of pairing devices that has not run yet (the crypto store changed).
     pub fn withdraw_trusts(&mut self) {
         self.take(|a| matches!(a, EngineAction::TrustPairingDevice { .. }));
+    }
+
+    /// Withdraw the devices still to be forgotten that `pick` chooses, by user and device.
+    pub fn withdraw_forgets(&mut self, pick: impl Fn(&str, &str) -> bool) {
+        self.take(|a| {
+            matches!(a, EngineAction::ForgetPairingDevice { user, device, .. } if pick(user, device))
+        });
     }
 
     /// Withdraw the queued join of a pairing room that is no longer wanted.

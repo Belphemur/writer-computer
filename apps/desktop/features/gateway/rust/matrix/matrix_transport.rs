@@ -22,7 +22,7 @@ use crate::features::gateway::core::transport::{
 };
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::{RequestConfig, SyncSettings, SyncToken};
-use matrix_sdk::deserialized_responses::EncryptionInfo;
+use matrix_sdk::deserialized_responses::{AlgorithmInfo, EncryptionInfo};
 use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
 };
@@ -39,7 +39,8 @@ use matrix_sdk::ruma::events::{
     InitialStateEvent, SyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::{
-    DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, UserId,
+    DeviceId, DeviceKeyAlgorithm, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId,
+    OwnedUserId, UserId,
 };
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, RoomState};
 use parking_lot::{Mutex, RwLock};
@@ -729,24 +730,33 @@ async fn room_is_encrypted(room: &Room) -> bool {
     }
 }
 
-/// The sender and device an event claims: the decrypted `EncryptionInfo` when present, else the
-/// fallback sender with no device (which fails closed: unverified).
+/// The sender, device and device key an event claims: the decrypted `EncryptionInfo` when present,
+/// else the fallback sender with no device (which fails closed: unverified).
 fn attribution_fields(
     fallback_sender: &UserId,
     info: Option<&EncryptionInfo>,
-) -> (OwnedUserId, Option<OwnedDeviceId>) {
-    match info {
-        Some(info) => (info.sender.clone(), info.sender_device.clone()),
-        None => (fallback_sender.to_owned(), None),
-    }
+) -> (OwnedUserId, Option<OwnedDeviceId>, Option<String>) {
+    let Some(info) = info else {
+        return (fallback_sender.to_owned(), None, None);
+    };
+    let key = match &info.algorithm_info {
+        AlgorithmInfo::MegolmV1AesSha2 {
+            sender_claimed_keys,
+            ..
+        } => sender_claimed_keys
+            .get(&DeviceKeyAlgorithm::Ed25519)
+            .cloned(),
+        _ => None,
+    };
+    (info.sender.clone(), info.sender_device.clone(), key)
 }
 
 async fn attribution(
     client: &Client,
     fallback_sender: &UserId,
     info: Option<&EncryptionInfo>,
-) -> (String, Option<String>, bool) {
-    let (sender, device) = attribution_fields(fallback_sender, info);
+) -> (String, Option<String>, Option<String>, bool) {
+    let (sender, device, key) = attribution_fields(fallback_sender, info);
     let verified = match &device {
         Some(device) => client
             .encryption()
@@ -757,7 +767,8 @@ async fn attribution(
             .is_some_and(|d| d.is_verified()),
         None => false,
     };
-    (sender.to_string(), device.map(|d| d.to_string()), verified)
+    let device = device.map(|d| d.to_string());
+    (sender.to_string(), device, key, verified)
 }
 
 /// An in-room verification request (`m.key.verification.request` sent as a room message): its
@@ -857,14 +868,14 @@ async fn is_private_with(room: &Room, user_id: &str) -> Result<bool, TransportEr
 /// Let `device` receive the bot's room keys while it is still unverified: `Ignored` is the SDK's
 /// "share with it, do not call it verified" (`OnlyTrustedDevices` withholds the key from an
 /// `Unset` device; `is_verified()` stays false, so commands still need the verification). A
-/// device that already has a trust state keeps it. Answers the device's own key; one that is not
-/// `known_key` is another device under the same id.
+/// device that already has a trust state keeps it. One whose own key is not `key` is another device
+/// under the same id.
 async fn share_keys_with(
     client: &Client,
     user: &UserId,
     device: &DeviceId,
-    known_key: Option<&str>,
-) -> Result<String, TransportError> {
+    key: &str,
+) -> Result<(), TransportError> {
     let store = |_| err(TransportErrorKind::Internal, "device store");
     let encryption = client.encryption();
     let mut found = encryption.get_device(user, device).await.map_err(store)?;
@@ -878,18 +889,16 @@ async fn share_keys_with(
     }
     // a device that just sent a message is known to the homeserver: it is late, not absent
     let found = found.ok_or_else(|| err(TransportErrorKind::Network, "unknown device"))?;
-    let key = found
-        .ed25519_key()
-        .map(|key| key.to_base64())
-        .filter(|key| known_key.is_none_or(|known| known == key))
-        .ok_or_else(|| err(TransportErrorKind::Refused, "another device key"))?;
+    if found.ed25519_key().map(|own| own.to_base64()).as_deref() != Some(key) {
+        return Err(err(TransportErrorKind::Refused, "another device key"));
+    }
     if !found.is_verified() && found.local_trust_state() == LocalTrust::Unset {
         found
             .set_local_trust(LocalTrust::Ignored)
             .await
             .map_err(store)?;
     }
-    Ok(key)
+    Ok(())
 }
 
 /// Has this store seen a sync? Before the first one (a new login) it knows no room, whatever the
@@ -955,7 +964,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         inner.events.lock().push_back(TransportEvent::Ignored);
                         return;
                     }
-                    let (sender, sender_device, device_verified) =
+                    let (sender, sender_device, sender_key, device_verified) =
                         attribution(&client, &original.sender, info.as_ref()).await;
                     // G3 replay guard: the per-message identity (outer event id) plus the
                     // authenticated plaintext hash; a homeserver that rewrites the event id is
@@ -977,6 +986,7 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         event_id: original.event_id.to_string(),
                         sender,
                         sender_device,
+                        sender_key,
                         device_verified,
                         encrypted: true,
                         body,
@@ -1833,7 +1843,7 @@ impl GatewayTransport for MatrixTransport {
             Ok(LoginInfo {
                 user_id,
                 device_id,
-                verify_again: had_old_session && !keep_store,
+                verify_again: (had_old_session || had_old_store) && !keep_store,
             })
         })
     }
@@ -2010,15 +2020,15 @@ impl GatewayTransport for MatrixTransport {
         &self,
         user_id: &str,
         device_id: &str,
-        known_key: Option<&str>,
-    ) -> Result<String, TransportError> {
+        key: &str,
+    ) -> Result<(), TransportError> {
         let inner = Arc::clone(&self.inner);
         self.bounded(async move {
             let client = ensure_client(&inner).await?;
             let user: OwnedUserId = user_id
                 .parse()
                 .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
-            share_keys_with(&client, &user, device_id.into(), known_key).await
+            share_keys_with(&client, &user, device_id.into(), key).await
         })
     }
 
@@ -2431,7 +2441,8 @@ mod tests {
     }
 
     /// Alice's `device` with new keys made in `store`: the homeserver now names these for its id.
-    fn publish_device(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) {
+    /// Answers its own key.
+    fn publish_device(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) -> String {
         t.rt.block_on(async {
             let client = build_client_at(store, &api.url).await.unwrap();
             let session = MatrixSession {
@@ -2446,7 +2457,8 @@ mod tests {
             };
             client.restore_session(session).await.unwrap();
             client.sync_once(sync_settings(SYNC_TIMEOUT)).await.unwrap();
-        });
+            client.encryption().ed25519_key().await.unwrap()
+        })
     }
 
     fn got_room_key(api: &TestApi, device: &str) -> bool {
@@ -2462,9 +2474,8 @@ mod tests {
         let room = "!dm:m.example";
         let members = vec![test_api::member(BOT), test_api::member(ALICE)];
         api.set_members(members.clone());
-        for device in ["PHONE", "OTHER"] {
-            publish_device(&t, &api, &phones.path().join(device), device);
-        }
+        let [key, _] = ["PHONE", "OTHER"]
+            .map(|device| publish_device(&t, &api, &phones.path().join(device), device));
         // a password login makes a new device and so a new crypto store
         let login = || {
             t.login(login_request(&api, None)).unwrap();
@@ -2479,27 +2490,24 @@ mod tests {
             assert_eq!(unknown.kind, TransportErrorKind::Refused);
         };
         login();
-        let key = t.trust_pairing_device(ALICE, "PHONE", None).unwrap();
+        t.trust_pairing_device(ALICE, "PHONE", &key).unwrap();
         t.send_message(room, "Paired.", "t1").unwrap();
         assert!(got_room_key(&api, "PHONE"));
 
         login();
         t.send_message(room, "to nobody", "t2").unwrap();
         assert!(!got_room_key(&api, "PHONE"), "a new store trusts no device");
-        assert_eq!(
-            t.trust_pairing_device(ALICE, "PHONE", Some(&key)).unwrap(),
-            key
-        );
+        t.trust_pairing_device(ALICE, "PHONE", &key).unwrap();
         t.send_message(room, "to the phone", "t3").unwrap();
         assert!(got_room_key(&api, "PHONE"));
         assert!(!got_room_key(&api, "OTHER"));
 
-        // the homeserver names other keys for the same device id
+        // the homeserver names other keys for the same device id, to a new store that was begun
+        // because the session file is gone
         publish_device(&t, &api, &phones.path().join("impostor"), "PHONE");
+        std::fs::remove_file(&t.inner.session_file).unwrap();
         login();
-        let e = t
-            .trust_pairing_device(ALICE, "PHONE", Some(&key))
-            .unwrap_err();
+        let e = t.trust_pairing_device(ALICE, "PHONE", &key).unwrap_err();
         assert_eq!(e.kind, TransportErrorKind::Refused);
         t.send_message(room, "to nobody", "t4").unwrap();
         assert!(!got_room_key(&api, "PHONE"));
@@ -2511,9 +2519,8 @@ mod tests {
         let (bot_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let t = logged_in(&api, bot_dir.path());
         // the user's two devices, both unknown to the bot: they only publish their keys
-        for device in ["PHONE", "OTHER"] {
-            publish_device(&t, &api, &phone_dir.path().join(device), device);
-        }
+        let [key, _] = ["PHONE", "OTHER"]
+            .map(|device| publish_device(&t, &api, &phone_dir.path().join(device), device));
         let room = "!dm:m.example";
         let members = vec![test_api::member(BOT), test_api::member(ALICE)];
         api.set_members(members.clone());
@@ -2529,7 +2536,7 @@ mod tests {
             let got = api.take_to_device(ALICE, device);
             assert!(!got.contains(&"m.room.encrypted".to_string()), "{got:?}");
         }
-        t.trust_pairing_device(ALICE, "PHONE", None).unwrap();
+        t.trust_pairing_device(ALICE, "PHONE", &key).unwrap();
         t.send_message(room, "Paired.", "t2").unwrap();
         let got = api.take_to_device(ALICE, "PHONE");
         assert!(got.contains(&"m.room.encrypted".to_string()), "{got:?}");
@@ -2548,7 +2555,7 @@ mod tests {
             "commands still need the verification"
         );
         assert_eq!(phone().local_trust_state(), LocalTrust::Ignored);
-        let ghost = t.trust_pairing_device(ALICE, "GHOST", None).unwrap_err();
+        let ghost = t.trust_pairing_device(ALICE, "GHOST", &key).unwrap_err();
         assert_eq!(ghost.kind, TransportErrorKind::Network, "it may still come");
         // what the pairing gave is taken back when the user is removed
         t.forget_pairing_device(ALICE, "PHONE").unwrap();
@@ -2610,6 +2617,10 @@ mod tests {
         t.confirm_login();
         assert_ne!(new.device_id, first.device_id);
         assert!(new.verify_again);
+
+        // also when the store was there but its session file was not
+        std::fs::remove_file(&t.inner.session_file).unwrap();
+        assert!(t.login(login_request(&api, None)).unwrap().verify_again);
     }
 
     #[test]
@@ -2694,6 +2705,7 @@ mod tests {
             event_id: "$e".into(),
             sender: "@a:m.example".into(),
             sender_device: None,
+            sender_key: None,
             device_verified: false,
             encrypted: true,
             body: "x".into(),
@@ -2859,32 +2871,32 @@ mod tests {
 
     #[test]
     fn attribution_fields_take_the_decrypted_sender_or_fail_closed() {
-        use matrix_sdk::deserialized_responses::{
-            AlgorithmInfo, EncryptionInfo, VerificationLevel, VerificationState,
-        };
+        use matrix_sdk::deserialized_responses::{VerificationLevel, VerificationState};
         let fallback: OwnedUserId = "@fallback:m.example".parse().unwrap();
-        let (sender, device) = attribution_fields(&fallback, None);
+        let (sender, device, key) = attribution_fields(&fallback, None);
         assert_eq!(sender, fallback);
         assert!(
             device.is_none(),
             "no encryption info: no device, fail closed"
         );
+        assert!(key.is_none());
         let info = EncryptionInfo {
             sender: "@alice:m.example".parse().unwrap(),
             sender_device: Some("DEV".into()),
             forwarder: None,
             algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
                 curve25519_key: String::new(),
-                sender_claimed_keys: Default::default(),
+                sender_claimed_keys: [(DeviceKeyAlgorithm::Ed25519, "its key".into())].into(),
                 session_id: None,
             },
             verification_state: VerificationState::Unverified(
                 VerificationLevel::UnverifiedIdentity,
             ),
         };
-        let (sender, device) = attribution_fields(&fallback, Some(&info));
+        let (sender, device, key) = attribution_fields(&fallback, Some(&info));
         assert_eq!(sender, "@alice:m.example");
         assert_eq!(device.map(|d| d.to_string()), Some("DEV".to_string()));
+        assert_eq!(key.as_deref(), Some("its key"));
     }
 
     #[test]

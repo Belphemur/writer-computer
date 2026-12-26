@@ -792,7 +792,7 @@ fn handle_control_with(
             let now = now_ms();
             {
                 let mut eng = engine.lock();
-                eng.finish_login(&info, &entries, now);
+                eng.finish_login(&entries, now);
             }
             if let Some(rt) = live.as_ref() {
                 rt.pump_if_idle(&engine, now);

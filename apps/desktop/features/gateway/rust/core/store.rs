@@ -2,7 +2,7 @@
 //! `pairing.json` (one outstanding pairing code's SHA-256 + expiry) and `state.json` (room
 //! bindings). Neither lives in the vault, Git or a log. Never stores message text or secrets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -205,7 +205,8 @@ pub struct ChatBinding {
     #[serde(default)]
     pub archived_rooms: Vec<String>,
     /// The allowlisted Matrix user this chat was opened for (issue #121 G9: output stops when
-    /// that user leaves the allowlist).
+    /// that user leaves the allowlist). `None` only in a state older than this field: nothing is
+    /// sent to the room until its user writes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     /// A message of this chat was taken and its turn has not ended: after a restart the turn is
@@ -220,18 +221,30 @@ pub struct ChatBinding {
     pub unsent_answer: bool,
 }
 
+/// Whether a paired device has been given the bot's room keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairTrust {
+    /// Not yet: tried again by the next start.
+    #[default]
+    Waiting,
+    Given,
+    /// It could not be: it cannot read the bot until the user pairs again.
+    Failed,
+}
+
 /// The device a user sent the valid `/pair` code from: it is given the bot's room keys before it
 /// is verified, also after a login that began a new crypto store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PairedDevice {
     pub device_id: String,
-    /// The device's own key as it was at pairing. A homeserver could offer another device under
-    /// the same id to a new store, so only this key is trusted again.
+    /// The device's own key, from the message that carried the code. A homeserver could offer
+    /// another device under the same id, so only this key is ever trusted; a record without one
+    /// (written before the key was taken from the message) is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ed25519: Option<String>,
-    /// The device could not be given the keys: it cannot read the bot until the user pairs again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub failed: bool,
+    #[serde(default)]
+    pub trust: PairTrust,
 }
 
 /// `chat_id -> binds`, `user_id -> control room`, and the reverse `room_id -> chat_id` for chat
@@ -251,6 +264,9 @@ pub struct GatewayState {
     /// `user_id -> the device they paired with`, dropped when the user leaves the allowlist.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paired_devices: BTreeMap<String, PairedDevice>,
+    /// `(user, device)` whose pairing trust is still to be taken back: kept until it is.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub forget_devices: BTreeSet<(String, String)>,
 }
 
 impl GatewayState {
@@ -298,7 +314,8 @@ impl GatewayState {
         self.users.get(user_id).map(String::as_str)
     }
 
-    pub fn bind_chat(&mut self, chat_id: &str, room_id: &str) {
+    /// Make `room_id` the chat's room, for `user_id`: a chat room never exists without its user.
+    pub fn bind_chat(&mut self, chat_id: &str, room_id: &str, user_id: &str) {
         if let Some(old) = self.chats.get(chat_id).and_then(|b| b.active_room.clone()) {
             if old != room_id {
                 self.rooms.remove(&old);
@@ -306,6 +323,7 @@ impl GatewayState {
         }
         let entry = self.chats.entry(chat_id.to_string()).or_default();
         entry.active_room = Some(room_id.to_string());
+        entry.user_id = Some(user_id.to_string());
         self.rooms.insert(room_id.to_string(), chat_id.to_string());
     }
 
@@ -315,12 +333,6 @@ impl GatewayState {
 
     pub fn unbind_control(&mut self, user_id: &str) -> Option<String> {
         self.users.remove(user_id)
-    }
-
-    pub fn set_chat_user(&mut self, chat_id: &str, user_id: Option<String>) {
-        if let Some(binding) = self.chats.get_mut(chat_id) {
-            binding.user_id = user_id;
-        }
     }
 
     /// Detach the chat's active room without archiving it (allowlist removal, G9): notifications
@@ -407,7 +419,7 @@ mod tests {
         let gw = dir.path().join("gateway");
         ensure_gateway_dir(&gw).unwrap();
         let mut s = GatewayState::default();
-        s.bind_chat("chat-1", "!room1");
+        s.bind_chat("chat-1", "!room1", "@a:m");
         s.bind_control("@a:m", "!ctrl");
         assert_eq!(s.chat_of_room("!room1"), Some("chat-1"));
         assert_eq!(s.control_user_of("!ctrl"), Some("@a:m"));
@@ -427,8 +439,10 @@ mod tests {
         assert_eq!(a.active_room_of("chat-1"), None);
         assert_eq!(a.chats["chat-1"].archived_rooms, ["!room1"]);
         assert_eq!(a.chat_of_room("!room1"), None);
-        a.bind_chat("chat-1", "!room2");
+        a.bind_chat("chat-1", "!room2", "@b:m");
         assert_eq!(a.active_room_of("chat-1"), Some("!room2"));
+        assert_eq!(a.user_of_room("!room2"), Some("@b:m"));
+        assert_eq!(a.user_of_room("!room1"), None);
         assert_eq!(a.chats["chat-1"].archived_rooms, ["!room1"]);
         a.remove_chat("chat-1");
         assert!(!a.chats.contains_key("chat-1"));

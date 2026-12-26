@@ -69,6 +69,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
@@ -88,6 +89,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
             event_id: "$u".into(),
             sender: ALICE.into(),
             sender_device: Some("USERDEV".into()),
+            sender_key: Some("key-USERDEV".into()),
             device_verified: false,
             encrypted: true,
             body: "/new".into(),
@@ -341,6 +343,7 @@ fn an_invited_room_whose_joined_encryption_is_missing_never_pairs() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),
@@ -511,6 +514,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -2236,6 +2240,7 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -2366,6 +2371,7 @@ fn chat_action_archive_triggers_the_gateway_reconcile_without_the_fallback_tick(
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -2506,6 +2512,7 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -3166,6 +3173,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         event_id: "$pair".into(),
         sender: ALICE.into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {}", issued.code),
@@ -3685,6 +3693,7 @@ fn a_permission_card_uses_the_post_sync_clock() {
             event_id: "$pair".into(),
             sender: ALICE.into(),
             sender_device: Some("PHONE".into()),
+            sender_key: Some("key-PHONE".into()),
             device_verified: false,
             encrypted: true,
             body: format!("/pair {}", issued.code),
@@ -3896,6 +3905,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 event_id: "$sentinel-event-id".into(),
                 sender: BOB.into(),
                 sender_device: Some("BOBDEV".into()),
+                sender_key: Some("key-BOBDEV".into()),
                 device_verified: true,
                 encrypted: true,
                 body: "SENTINEL-TEXT-XYZ".into(),
@@ -3917,6 +3927,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 event_id: "$pair".into(),
                 sender: BOB.into(),
                 sender_device: Some("PHONE".into()),
+                sender_key: Some("key-PHONE".into()),
                 device_verified: false,
                 encrypted: true,
                 body: format!("/pair {wrong}"),
@@ -4137,6 +4148,12 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
     let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
         Arc::new(Mutex::new(VecDeque::new()));
     let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
+    // the room is somebody's: nothing is sent to one that is not
+    let gateway_dir = data.path().join("gateway");
+    super::core::store::ensure_gateway_dir(&gateway_dir).unwrap();
+    let mut state = super::core::store::GatewayState::default();
+    state.bind_control("@alice:m.example", "!room");
+    state.save(&gateway_dir).unwrap();
     let mut engine = Engine::new(
         GatewayConfig {
             homeserver: "https://m.example".into(),

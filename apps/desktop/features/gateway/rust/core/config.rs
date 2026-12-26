@@ -114,14 +114,17 @@ pub fn permission_mode_option(name: &str) -> Option<&'static str> {
         .find(|option| option.eq_ignore_ascii_case(name.trim()))
 }
 
-/// What a permission mode lets the agent do, in the few words `/mode` answers with (a test asks
-/// for one per option of the schema).
+/// What a permission mode does with a file edit, in the few words `/mode` answers with (a test asks
+/// for one per option of the schema). Only edits: no mode decides a shell command of a host chat,
+/// [`GatewayConfig::command_words`] says what does.
 pub fn permission_mode_words(mode: &str) -> Option<&'static str> {
     Some(match mode {
-        "manual" | "dontAsk" => "asks before edits and commands",
-        "acceptEdits" => "edits files without asking, asks before commands",
-        "plan" => "plans only, changes nothing",
-        "auto" => "approves routine edits and commands, asks for risky ones",
+        "manual" => "asks before editing files",
+        "acceptEdits" => "edits files without asking",
+        "plan" => "plans only, edits no files",
+        "auto" => "makes routine edits without asking, asks before risky ones",
+        // Claude Code denies what it would ask about in this mode; OpenCode runs it as manual
+        "dontAsk" => "Claude refuses edits instead of asking, other agents ask first",
         _ => return None,
     })
 }
@@ -217,19 +220,52 @@ impl GatewayConfig {
         }
     }
 
-    /// The one mapping from a persisted string setting key to its config field; false when the
-    /// key is not a string setting.
+    /// The one mapping from a persisted string setting key to its config field.
+    fn string_mut(&mut self, key: &str) -> Option<&mut String> {
+        Some(match key {
+            keys::HOMESERVER => &mut self.homeserver,
+            keys::BOT_USER => &mut self.bot_user,
+            keys::DEFAULT_PROJECT => &mut self.default_project,
+            keys::DEFAULT_AGENT => &mut self.default_agent,
+            keys::DEFAULT_MODEL => &mut self.default_model,
+            keys::DEFAULT_MODEL_BACKEND => &mut self.default_model_backend,
+            _ => return None,
+        })
+    }
+
+    /// Set a string setting's field; false when the key is not a string setting.
     pub fn apply_setting_string(&mut self, key: &str, value: &str) -> bool {
-        match key {
-            keys::HOMESERVER => self.homeserver = value.to_string(),
-            keys::BOT_USER => self.bot_user = value.to_string(),
-            keys::DEFAULT_PROJECT => self.default_project = value.to_string(),
-            keys::DEFAULT_AGENT => self.default_agent = value.to_string(),
-            keys::DEFAULT_MODEL => self.default_model = value.to_string(),
-            keys::DEFAULT_MODEL_BACKEND => self.default_model_backend = value.to_string(),
-            _ => return false,
-        }
+        let Some(field) = self.string_mut(key) else {
+            return false;
+        };
+        *field = value.to_string();
         true
+    }
+
+    /// The write of `value` failed: back to what `before` had, unless it was changed again since.
+    pub fn undo_setting_string(&mut self, key: &str, value: &str, before: &mut Self) {
+        if let (Some(field), Some(old)) = (self.string_mut(key), before.string_mut(key)) {
+            if field == value {
+                field.clone_from(old);
+            }
+        }
+    }
+
+    /// The write of the allowlist `values` failed: without the users it would have added. One that
+    /// was removed meanwhile stays removed.
+    pub fn undo_allowlist(&mut self, values: &[String], before: &Self) {
+        self.allowlist
+            .retain(|user| before.allowed(user) || !values.contains(user));
+    }
+
+    /// What becomes of a shell command of a host chat, whatever the permission mode: the shell gate
+    /// decides it by `gateway.command-approvals` alone (`ShellPolicy::Gateway`).
+    pub fn command_words(&self) -> &'static str {
+        if self.command_approvals {
+            "No shell command runs without your approval."
+        } else {
+            "Shell commands are refused."
+        }
     }
 
     /// The one mapping from a persisted list setting key to its config field.

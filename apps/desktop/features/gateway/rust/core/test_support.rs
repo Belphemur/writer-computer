@@ -46,6 +46,7 @@ struct FakeTransportState {
     /// `device id -> its key` where it is not `key-<device id>`.
     device_keys: HashMap<String, String>,
     forgotten: Vec<(String, String)>,
+    fail_forgets: usize,
     /// The next logins begin a new crypto store.
     new_store: bool,
     /// Rooms with members besides the bot and the inviter.
@@ -190,6 +191,11 @@ impl FakeTransport {
 
     pub fn forgotten(&self) -> Vec<(String, String)> {
         self.inner.lock().forgotten.clone()
+    }
+
+    /// The next `n` attempts to take a device's trust back fail.
+    pub fn fail_next_forgets(&self, n: usize) {
+        self.inner.lock().fail_forgets = n;
     }
 
     pub fn set_new_store(&self, new_store: bool) {
@@ -527,8 +533,8 @@ impl GatewayTransport for FakeTransport {
         &self,
         user_id: &str,
         device_id: &str,
-        known_key: Option<&str>,
-    ) -> Result<String, TransportError> {
+        key: &str,
+    ) -> Result<(), TransportError> {
         let mut g = self.inner.lock();
         if g.fail_trusts > 0 {
             g.fail_trusts -= 1;
@@ -537,9 +543,8 @@ impl GatewayTransport for FakeTransport {
                 "trust failed",
             ));
         }
-        let key = g.device_keys.get(device_id).cloned();
-        let key = key.unwrap_or_else(|| format!("key-{device_id}"));
-        if known_key.is_some_and(|known| known != key) {
+        let own = g.device_keys.get(device_id).cloned();
+        if own.unwrap_or_else(|| format!("key-{device_id}")) != key {
             return Err(TransportError::new(
                 TransportErrorKind::Refused,
                 "another device key",
@@ -548,11 +553,18 @@ impl GatewayTransport for FakeTransport {
         let sent = g.sent.len();
         g.trusted
             .push((user_id.to_string(), device_id.to_string(), sent));
-        Ok(key)
+        Ok(())
     }
 
     fn forget_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError> {
         let mut g = self.inner.lock();
+        if g.fail_forgets > 0 {
+            g.fail_forgets -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Internal,
+                "device store",
+            ));
+        }
         g.forgotten.push((user_id.into(), device_id.into()));
         Ok(())
     }
@@ -1125,9 +1137,14 @@ impl Harness {
 
     /// A host restart: a new engine and a new agent on the same data folder and session.
     pub fn restart(&mut self) {
+        self.restart_with(self.engine.config().clone());
+    }
+
+    /// [`Self::restart`] after the settings were changed while the host was off.
+    pub fn restart_with(&mut self, config: GatewayConfig) {
         self.agent = Arc::new(FakeAgent::new());
         self.engine = Self::start(
-            self.engine.config().clone(),
+            config,
             self.data.path(),
             self.root.clone(),
             self.transport.clone(),
@@ -1244,6 +1261,7 @@ impl Harness {
             event_id: event_id.into(),
             sender: sender.into(),
             sender_device: Some("USERDEV".into()),
+            sender_key: Some("key-USERDEV".into()),
             device_verified: true,
             encrypted: true,
             body: body.into(),
@@ -1307,6 +1325,7 @@ pub fn pair_alice(h: &mut Harness, now: u64) -> String {
         event_id: "$pair".into(),
         sender: "@alice:m.example".into(),
         sender_device: Some("PHONE".into()),
+        sender_key: Some("key-PHONE".into()),
         device_verified: false,
         encrypted: true,
         body: format!("/pair {code}"),

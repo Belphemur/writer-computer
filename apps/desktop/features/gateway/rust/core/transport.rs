@@ -16,6 +16,9 @@ pub struct MessageEvent {
     pub event_id: EventId,
     pub sender: String,
     pub sender_device: Option<String>,
+    /// The sending device's own (ed25519) key, as the encrypted session the message came in
+    /// names it.
+    pub sender_key: Option<String>,
     pub device_verified: bool,
     pub encrypted: bool,
     pub body: String,
@@ -236,14 +239,14 @@ pub trait GatewayTransport: Send + Sync {
 
     /// Let one device read the bot's messages before it is verified: the device whose encrypted
     /// message carried the valid one-time `/pair` code. It never counts as verified by this, and
-    /// a device already trusted is left as it is. Answers the device's own key; with `known_key`
-    /// a device that has another one is `Refused` and not trusted.
+    /// a device already trusted is left as it is. `key` is the one that message was sent with: a
+    /// device that has another one is `Refused` and not trusted.
     fn trust_pairing_device(
         &self,
         user_id: &str,
         device_id: &str,
-        known_key: Option<&str>,
-    ) -> Result<String, TransportError>;
+        key: &str,
+    ) -> Result<(), TransportError>;
 
     /// Take back what [`Self::trust_pairing_device`] gave: the device gets no more room keys
     /// unless it is verified. Local, and nothing to do for a device that is not known.
