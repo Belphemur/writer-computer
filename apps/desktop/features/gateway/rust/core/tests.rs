@@ -1197,7 +1197,10 @@ fn explicit_agent_argument_overrides_the_project_key() {
 fn new_uses_the_default_projects_agent_and_gateway_default_agent_without_a_project() {
     let mut h = pair_and_ready();
     make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
-    h.push(Harness::bound_message("!ctrl", ALICE, "/project demo"), T + 1);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/project demo"),
+        T + 1,
+    );
     assert_eq!(h.engine.config().default_project, "Demo");
     let (chat_id, _) = new_chat(&mut h, T + 2, "");
     let last = h.agent.opened().last().cloned().unwrap();
@@ -1209,7 +1212,10 @@ fn new_uses_the_default_projects_agent_and_gateway_default_agent_without_a_proje
 
     // no project: gateway.default-agent (set by /agent) is used
     let mut h = pair_and_ready();
-    h.push(Harness::bound_message("!ctrl", ALICE, "/agent opencode"), T + 1);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent opencode"),
+        T + 1,
+    );
     assert_eq!(h.engine.config().default_agent, "opencode");
     let _ = new_chat(&mut h, T + 2, "");
     assert_eq!(
@@ -1222,7 +1228,10 @@ fn new_uses_the_default_projects_agent_and_gateway_default_agent_without_a_proje
 fn an_unknown_project_agent_falls_back_to_the_default_agent_with_a_reply_note() {
     let mut h = pair_and_ready();
     make_project_with_agent(&h, "Projects/Demo", "Demo", "stale-backend");
-    h.push(Harness::bound_message("!ctrl", ALICE, "/agent opencode"), T + 1);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent opencode"),
+        T + 1,
+    );
     let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
     let (chat_id, _) = new_chat(&mut h, T + 2, "Demo");
     let last = h.agent.opened().last().cloned().unwrap();
@@ -1232,9 +1241,8 @@ fn an_unknown_project_agent_falls_back_to_the_default_agent_with_a_reply_note() 
     assert_eq!(meta.backend.as_deref(), Some("opencode"));
     let ctrl = sent_in(&h, "!ctrl");
     assert!(
-        ctrl.iter().any(|b| {
-            b.contains("Unknown project agent ignored") && b.contains("opencode")
-        }),
+        ctrl.iter()
+            .any(|b| { b.contains("Unknown project agent ignored") && b.contains("opencode") }),
         "a stale project key gets one reply note: {ctrl:?}"
     );
     assert_eq!(
@@ -1248,7 +1256,10 @@ fn agent_command_changes_the_default_without_writing_project_md() {
     let mut h = pair_and_ready();
     make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
     let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
-    h.push(Harness::bound_message("!ctrl", ALICE, "/agent claude"), T + 1);
+    h.push(
+        Harness::bound_message("!ctrl", ALICE, "/agent claude"),
+        T + 1,
+    );
     assert_eq!(h.engine.config().default_agent, "claude");
     assert_eq!(
         std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
