@@ -423,7 +423,9 @@ impl ChatNoteWriter {
         }
     }
 
-    /// Flush everything, stop the worker thread and join it.
+    /// Flush everything, stop the worker thread and join it. A slot whose write keeps failing
+    /// stays dirty for the next start; stop never waits on it (`flush_all` already made its one
+    /// attempt), and the join has a bounded backstop.
     pub fn shutdown(&self) {
         let worker_alive = !self.shared.lock().worker_done;
         if worker_alive {
@@ -434,9 +436,20 @@ impl ChatNoteWriter {
             g.stop = true;
         }
         self.shared.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut g = self.shared.lock();
         while !g.worker_done {
-            g = self.shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                log::warn!(target: "agent", "agent: chat note writer worker did not stop in time");
+                break;
+            }
+            let (next, _) = self
+                .shared
+                .cv
+                .wait_timeout(g, left)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
         }
     }
 }
@@ -476,7 +489,7 @@ fn worker(shared: Arc<Shared>) {
         let job = {
             let mut g = shared.lock();
             loop {
-                if g.stop && g.slots.values().all(|s| !s.dirty && !s.writing) {
+                if g.stop && g.slots.values().all(|s| !s.writing) {
                     g.worker_done = true;
                     shared.cv.notify_all();
                     return;

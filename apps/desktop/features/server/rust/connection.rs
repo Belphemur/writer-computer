@@ -63,6 +63,9 @@ pub trait AskHandler: Send + Sync {
 #[derive(Clone)]
 pub struct PersistentConfig {
     pub host_id: String,
+    /// The host's `device.rs` id (`writer-chat-owner`), the only owner id an
+    /// `ownership.request` Ask from this connection may name.
+    pub host_device_id: String,
     pub address: String,
     pub pin: String,
     pub device_id: String,
@@ -81,6 +84,7 @@ impl std::fmt::Debug for PersistentConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistentConfig")
             .field("host_id", &self.host_id)
+            .field("host_device_id", &self.host_device_id)
             .field("address", &self.address)
             .field("pin", &"<redacted>")
             .field("device_id", &self.device_id)
@@ -95,6 +99,7 @@ impl PersistentConfig {
     /// bounded writes (10 s), 20 s default calls.
     pub fn production(
         host_id: impl Into<String>,
+        host_device_id: impl Into<String>,
         address: impl Into<String>,
         pin: impl Into<String>,
         device_id: impl Into<String>,
@@ -103,6 +108,7 @@ impl PersistentConfig {
     ) -> Self {
         Self {
             host_id: host_id.into(),
+            host_device_id: host_device_id.into(),
             address: address.into(),
             pin: pin.into(),
             device_id: device_id.into(),
@@ -470,6 +476,29 @@ fn snapshot_json(snapshot: &rmpv::Value) -> serde_json::Value {
     value_to_json(snapshot).unwrap_or(serde_json::Value::Null)
 }
 
+/// A host-shaped resync snapshot for a resubscribe the host refused: there is no fresh host
+/// snapshot, so the observer reads the note and subscribes again (or surfaces the read error)
+/// from the last applied seq.
+fn refused_resubscribe_snapshot(
+    chat_id: &str,
+    host_device_id: &str,
+    after_seq: Option<u64>,
+) -> serde_json::Value {
+    to_wire(&FollowSnapshot {
+        chat_id: chat_id.to_string(),
+        owner_device_id: host_device_id.to_string(),
+        owner_epoch: 0,
+        summary: None,
+        state: crate::agent::events::AgentSessionState::Idle,
+        session_id: None,
+        after_seq: after_seq.unwrap_or(0),
+        events: Vec::new(),
+        resync: true,
+    })
+    .map(|v| snapshot_json(&v))
+    .unwrap_or(serde_json::Value::Null)
+}
+
 enum Ended {
     Lost,
     Shutdown,
@@ -608,14 +637,31 @@ async fn connected_loop(
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
                                 if let Some(p) = conn.pending_calls.remove(&id) {
                                     let _ = p.reply.send(outcome);
-                                } else if let Some(PendingSubscribe::Initial {
-                                    local_id,
-                                    reply,
-                                }) = conn.pending_subscribes.remove(&id)
-                                {
-                                    subs.remove(&local_id);
-                                    let _ =
-                                        reply.send(outcome.map(|_| (0, rmpv::Value::Nil)));
+                                } else if let Some(pending) = conn.pending_subscribes.remove(&id) {
+                                    match pending {
+                                        PendingSubscribe::Initial { local_id, reply } => {
+                                            subs.remove(&local_id);
+                                            let _ = reply
+                                                .send(outcome.map(|_| (0, rmpv::Value::Nil)));
+                                        }
+                                        PendingSubscribe::Resubscribe { local_id } => {
+                                            // the resubscribe failed: drop the dead local
+                                            // subscription and tell the observer to read/resubscribe
+                                            if let Some(sub) = subs.remove(&local_id) {
+                                                let snapshot = refused_resubscribe_snapshot(
+                                                    &sub.chat_id,
+                                                    &config.host_device_id,
+                                                    sub.after_seq,
+                                                );
+                                                observer.resync(FollowResyncNotice {
+                                                    host_id: host_id.clone(),
+                                                    subscription_id: local_id,
+                                                    snapshot,
+                                                    resync: true,
+                                                });
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Ask, outcome }) => {
@@ -1043,6 +1089,7 @@ mod tests {
     fn config_debug_redacts_the_pin_and_token() {
         let config = PersistentConfig::production(
             "h1",
+            "host-device",
             "127.0.0.1:1",
             "PIN-SENTINEL",
             "d1",
@@ -1262,6 +1309,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
             address: addr.to_string(),
             pin: pin.clone(),
             device_id: "desk-1".into(),
@@ -1489,6 +1537,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
             address: addr.to_string(),
             pin: pin.clone(),
             device_id: "desk-1".into(),
@@ -1547,6 +1596,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
             address: addr.to_string(),
             pin: pin.clone(),
             device_id: "desk-1".into(),
@@ -1796,6 +1846,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
             address: addr.to_string(),
             pin: pin.clone(),
             device_id: "desk-1".into(),
@@ -1932,6 +1983,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
             address: addr.to_string(),
             pin: pin.clone(),
             device_id: "desk-1".into(),
@@ -1976,5 +2028,366 @@ mod tests {
         let _ = shutdown_tx.send(());
         client.shutdown();
         let _ = server.join();
+    }
+    #[derive(Clone, Copy)]
+    enum ResubscribeFailure {
+        Gap,
+        Reconnect,
+    }
+
+    type TestReader = tokio::io::ReadHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>;
+    type TestWriter = tokio::io::WriteHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>;
+
+    async fn accept_control(
+        acceptor: &tokio_rustls::TlsAcceptor,
+        listener: &tokio::net::TcpListener,
+        host_id: &str,
+    ) -> (TestReader, TestWriter) {
+        loop {
+            let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+            let Ok(Ok((tcp, _))) = accepted else {
+                continue;
+            };
+            let stream = acceptor.accept(tcp).await.unwrap();
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let first = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(first, ControlFrame::Hello(_)));
+            protocol::write_frame(
+                &mut writer,
+                &ControlFrame::Welcome(protocol::Welcome {
+                    v: control::PROTOCOL_VERSION,
+                    host_id: host_id.to_string(),
+                    host_name: "Unit Host".into(),
+                    host_version: "1".into(),
+                    device_id: "host-device".into(),
+                    paired: true,
+                }),
+            )
+            .await
+            .unwrap();
+            return (reader, writer);
+        }
+    }
+
+    async fn next_frame_or_ping(
+        reader: &mut TestReader,
+        writer: &mut TestWriter,
+    ) -> Option<ControlFrame> {
+        let frame = match tokio::time::timeout(
+            Duration::from_millis(80),
+            protocol::read_frame(reader, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return None,
+        };
+        if let ControlFrame::Ping(protocol::Ping { nonce }) = frame {
+            let _ = protocol::write_frame(writer, &ControlFrame::Pong(Pong { nonce })).await;
+            return None;
+        }
+        Some(frame)
+    }
+
+    async fn expect_subscribe(
+        reader: &mut TestReader,
+        writer: &mut TestWriter,
+        seen: &StdMutex<Vec<Option<u64>>>,
+    ) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(ControlFrame::Subscribe(Subscribe { id, topic, args })) =
+                next_frame_or_ping(reader, writer).await
+            {
+                assert_eq!(topic, "follow");
+                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
+                seen.lock().unwrap().push(parsed.after_seq);
+                return id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no Subscribe frame arrived"
+            );
+        }
+    }
+
+    async fn drain_control(
+        reader: &mut TestReader,
+        writer: &mut TestWriter,
+        seen: &StdMutex<Vec<Option<u64>>>,
+        window: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + window;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(ControlFrame::Subscribe(Subscribe { args, .. })) =
+                next_frame_or_ping(reader, writer).await
+            {
+                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
+                seen.lock().unwrap().push(parsed.after_seq);
+            }
+        }
+    }
+
+    fn follow_snapshot_frame(id: u64, after_seq: u64, resync: bool) -> ControlFrame {
+        ControlFrame::Subscribed(protocol::Subscribed {
+            id,
+            snapshot: to_wire(&serde_json::json!({
+                "chatId": "chat-1",
+                "ownerDeviceId": "host-device",
+                "ownerEpoch": 1,
+                "state": "idle",
+                "afterSeq": after_seq,
+                "events": [],
+                "resync": resync,
+            }))
+            .unwrap(),
+        })
+    }
+
+    fn follow_event_frame(id: u64, seq: u64, text: &str) -> ControlFrame {
+        ControlFrame::Event(ControlEvent {
+            id,
+            seq,
+            event: to_wire(&serde_json::json!({
+                "type": "notice",
+                "text": text,
+                "lasting": false,
+            }))
+            .unwrap(),
+        })
+    }
+
+    fn resubscribe_failure_case(mode: ResubscribeFailure) {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let pin = identity.pin.clone();
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_host_id = host_id.clone();
+        let subscribes = Arc::new(StdMutex::new(Vec::<Option<u64>>::new()));
+        let seen = Arc::clone(&subscribes);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                match mode {
+                    ResubscribeFailure::Gap => {
+                        {
+                            let (mut reader, mut writer) =
+                                accept_control(&acceptor, &listener, &server_host_id).await;
+                            let old_id = expect_subscribe(&mut reader, &mut writer, &seen).await;
+                            protocol::write_frame(
+                                &mut writer,
+                                &follow_snapshot_frame(old_id, 0, false),
+                            )
+                            .await
+                            .unwrap();
+                            protocol::write_frame(
+                                &mut writer,
+                                &follow_event_frame(old_id, 1, "one"),
+                            )
+                            .await
+                            .unwrap();
+                            protocol::write_frame(
+                                &mut writer,
+                                &follow_event_frame(old_id, 3, "three"),
+                            )
+                            .await
+                            .unwrap();
+                            let new_id = expect_subscribe(&mut reader, &mut writer, &seen).await;
+                            protocol::write_frame(
+                                &mut writer,
+                                &ControlFrame::Reply(Reply {
+                                    id: new_id,
+                                    to: ReplyTo::Call,
+                                    outcome: Err(ControlError::new(
+                                        ControlErrorCode::NotFound,
+                                        "the chat note is gone",
+                                    )),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            // an event still in flight on the refused wire id must not reach
+                            // the observer nor trigger another resubscribe
+                            protocol::write_frame(
+                                &mut writer,
+                                &follow_event_frame(new_id, 4, "stray"),
+                            )
+                            .await
+                            .unwrap();
+                            drain_control(
+                                &mut reader,
+                                &mut writer,
+                                &seen,
+                                Duration::from_millis(250),
+                            )
+                            .await;
+                        }
+                        {
+                            let (mut reader, mut writer) =
+                                accept_control(&acceptor, &listener, &server_host_id).await;
+                            drain_control(
+                                &mut reader,
+                                &mut writer,
+                                &seen,
+                                Duration::from_millis(300),
+                            )
+                            .await;
+                        }
+                    }
+                    ResubscribeFailure::Reconnect => {
+                        {
+                            let (mut reader, mut writer) =
+                                accept_control(&acceptor, &listener, &server_host_id).await;
+                            let old_id = expect_subscribe(&mut reader, &mut writer, &seen).await;
+                            protocol::write_frame(
+                                &mut writer,
+                                &follow_snapshot_frame(old_id, 0, false),
+                            )
+                            .await
+                            .unwrap();
+                            let _ = go_rx.await;
+                        }
+                        {
+                            let (mut reader, mut writer) =
+                                accept_control(&acceptor, &listener, &server_host_id).await;
+                            let new_id = expect_subscribe(&mut reader, &mut writer, &seen).await;
+                            protocol::write_frame(
+                                &mut writer,
+                                &ControlFrame::Reply(Reply {
+                                    id: new_id,
+                                    to: ReplyTo::Call,
+                                    outcome: Err(ControlError::new(
+                                        ControlErrorCode::BadRequest,
+                                        "the chat is no longer owned here",
+                                    )),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            drain_control(
+                                &mut reader,
+                                &mut writer,
+                                &seen,
+                                Duration::from_millis(150),
+                            )
+                            .await;
+                        }
+                        {
+                            let (mut reader, mut writer) =
+                                accept_control(&acceptor, &listener, &server_host_id).await;
+                            drain_control(
+                                &mut reader,
+                                &mut writer,
+                                &seen,
+                                Duration::from_millis(300),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                let _ = done_tx.send(());
+                while shutdown_rx.try_recv().is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        });
+        let recorder = Arc::new(Recorder::default());
+        let config = PersistentConfig {
+            host_id: host_id.clone(),
+            host_device_id: "host-device".into(),
+            address: addr.to_string(),
+            pin: pin.clone(),
+            device_id: "desk-1".into(),
+            device_name: "Desk".into(),
+            token: "test-token".into(),
+            connect_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            ping_interval: Duration::from_millis(60),
+            read_timeout: Duration::from_millis(200),
+            backoff_base: Duration::from_millis(40),
+            backoff_max: Duration::from_millis(120),
+        };
+        let observer: Arc<dyn ConnectionObserver> =
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
+        let client =
+            PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
+                .unwrap();
+        let (sub_id, snapshot) = client.subscribe("chat-1", None).unwrap();
+        assert!(!snapshot.resync);
+        if matches!(mode, ResubscribeFailure::Reconnect) {
+            let _ = go_tx.send(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let resyncs = recorder.resyncs.lock().unwrap().clone();
+            if resyncs.contains(&(sub_id, true)) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no resync was surfaced: {resyncs:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("the host finished watching the reconnects");
+        let expected = match mode {
+            ResubscribeFailure::Gap => vec![None, Some(1)],
+            ResubscribeFailure::Reconnect => vec![None, Some(0)],
+        };
+        assert_eq!(
+            *subscribes.lock().unwrap(),
+            expected,
+            "the failed resubscribe local subscription is dropped and never retried"
+        );
+        let expected_events = match mode {
+            ResubscribeFailure::Gap => vec![1u64],
+            ResubscribeFailure::Reconnect => Vec::new(),
+        };
+        assert_eq!(
+            *recorder
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.1)
+                .collect::<Vec<_>>(),
+            expected_events,
+            "the skipped event and the stray event on the refused wire id never reached the observer"
+        );
+        let _ = shutdown_tx.send(());
+        client.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_failed_gap_resubscribe_surfaces_a_resync_and_drops_the_subscription() {
+        resubscribe_failure_case(ResubscribeFailure::Gap);
+    }
+
+    #[test]
+    fn a_failed_reconnect_resubscribe_surfaces_a_resync_and_drops_the_subscription() {
+        resubscribe_failure_case(ResubscribeFailure::Reconnect);
     }
 }

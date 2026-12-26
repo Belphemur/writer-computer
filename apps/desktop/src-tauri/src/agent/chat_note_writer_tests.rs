@@ -884,3 +884,64 @@ fn a_panicking_write_becomes_a_failed_write_and_the_worker_recovers() {
     assert!(md.contains("After the panic."), "{md}");
     let _ = writer.close(ID);
 }
+
+#[test]
+fn shutdown_returns_when_the_only_pending_write_fails_persistently() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = Arc::new(ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    ));
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    // make the chats folder a file so every save keeps failing
+    let folder = root.join("Projects/Demo/.chats");
+    std::fs::write(&folder, "blocked").unwrap();
+    assert!(writer.send(ID, &msg("m-u1", "Never saved.")));
+    let first = writer.flush(ID);
+    assert!(first.is_some(), "the blocked write reports its error");
+    assert!(writer.last_error(ID).is_some(), "the error is kept");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w = Arc::clone(&writer);
+    let stopper = std::thread::spawn(move || {
+        w.shutdown();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("shutdown waits for a persistently failing slot to flush");
+    stopper.join().unwrap();
+    assert!(
+        writer.shared.lock().worker_done,
+        "the writer worker exited on stop"
+    );
+}
+
+#[test]
+fn shutdown_flushes_a_transiently_failed_write_before_stopping() {
+    let (_d, root) = vault();
+    let (_rec, writes) = recording("main");
+    let writer = ChatNoteWriter::with_clock(
+        root.clone(),
+        Duration::from_millis(10),
+        writes,
+        Arc::new(|| T0),
+        Some("dev-a".into()),
+    );
+    writer.open(ID, "main", chat_facts(true), fresh_state(), None, None);
+    let folder = root.join("Projects/Demo/.chats");
+    std::fs::write(&folder, "blocked").unwrap();
+    writer.send(ID, &msg("m-u1", "Saved on stop."));
+    let first = writer.flush(ID);
+    assert!(first.is_some(), "the blocked write reports its error");
+    std::fs::remove_file(&folder).unwrap();
+    writer.shutdown();
+    assert!(
+        writer.shared.lock().worker_done,
+        "the writer worker exited on stop"
+    );
+    let (_, md) = chat_store::load(&root, ID).unwrap();
+    assert!(md.contains("Saved on stop."), "{md}");
+}

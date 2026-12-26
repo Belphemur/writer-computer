@@ -2110,6 +2110,7 @@ fn ensure_connection<R: Runtime>(
     let registry = connections_of(app)?;
     let config = super::connection::PersistentConfig::production(
         host.id.clone(),
+        host.device_id.clone(),
         host.address.clone(),
         pin,
         device_id,
