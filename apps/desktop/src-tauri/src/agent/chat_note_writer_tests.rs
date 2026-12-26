@@ -91,6 +91,7 @@ fn turn_finished() -> AgentEvent {
         result: None,
         session_id: None,
         errors: Vec::new(),
+        turn_id: None,
     }
 }
 

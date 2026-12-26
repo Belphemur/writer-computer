@@ -959,6 +959,7 @@ impl TInner {
                 result: None,
                 session_id: self.st.lock().session.clone(),
                 errors: vec![message],
+                turn_id: None,
             });
         }
         self.events(gen, events);

@@ -484,6 +484,10 @@ pub enum AgentEvent {
         result: Option<String>,
         session_id: Option<String>,
         errors: Vec<String>,
+        /// The change record's turn id when the turn touched vault files, matching the following
+        /// `TurnChanges` summary; the gateway pairs a late `TurnChanges` exactly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
     Error {
         kind: AgentErrorKind,
@@ -1423,6 +1427,7 @@ mod tests {
                 result: None,
                 session_id: None,
                 errors: vec!["e".into()],
+                turn_id: None,
             },
             AgentEvent::Error {
                 kind: AgentErrorKind::BinaryNotFound,

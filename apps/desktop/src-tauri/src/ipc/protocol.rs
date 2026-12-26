@@ -52,6 +52,8 @@ pub enum ErrorCode {
     /// Writer is busy (too many connections) or the window did not answer.
     Unavailable,
     Internal,
+    /// Control-channel state conflict (ownership/handoff); never returned over the local socket.
+    Conflict,
 }
 
 impl ErrorCode {
@@ -70,6 +72,7 @@ impl ErrorCode {
             Self::TooLarge => "too_large",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
+            Self::Conflict => "conflict",
         }
     }
 }

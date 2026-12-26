@@ -209,6 +209,7 @@ fn run(input: &Fixture) -> BuiltNote {
                     result: None,
                     session_id: None,
                     errors: vec![],
+                    turn_id: None,
                 };
                 record_events(note, &[ev], *ts, Some(&lookup)).note
             }

@@ -1884,6 +1884,15 @@ impl Session {
                 {
                     *by = g.subs.author_of(tool_call_id.as_deref()).map(|a| a.label);
                 }
+                // the turn's change record id pairs this TurnFinished with its TurnChanges
+                if let AgentEvent::TurnFinished { turn_id, .. } = &mut ev {
+                    if turn_id.is_none() {
+                        *turn_id = closed
+                            .as_ref()
+                            .map(|c| c.turn_id().to_string())
+                            .or_else(|| self.changes.open_turn_id(&self.chat_id));
+                    }
+                }
                 // a resume goes first: it marks where in the run's calls it restarted
                 for r in resumes {
                     self.apply(&mut g, r, &mut started);
@@ -2800,6 +2809,7 @@ impl Session {
                             });
                             if init_seen {
                                 // the interrupted turn is over for the transcript
+                                let turn_id = self.changes.open_turn_id(&self.chat_id);
                                 self.log.push(AgentEvent::TurnFinished {
                                     reason: TurnFinishReason::Error,
                                     duration_ms: 0,
@@ -2809,6 +2819,7 @@ impl Session {
                                     result: None,
                                     session_id: Some(g.session_id.clone()),
                                     errors: vec![self.transport.phrases().ended_in_turn.into()],
+                                    turn_id,
                                 });
                             }
                             respawn = Some(None);
@@ -3988,6 +3999,7 @@ impl Session {
             if !g.terminal {
                 self.set_state(&mut g, AgentSessionState::Idle, "cancel");
             }
+            let turn_id = self.changes.open_turn_id(&self.chat_id);
             self.log.push(AgentEvent::TurnFinished {
                 reason: TurnFinishReason::Interrupted,
                 duration_ms: 0,
@@ -3997,6 +4009,7 @@ impl Session {
                 result: None,
                 session_id: Some(g.session_id.clone()),
                 errors: Vec::new(),
+                turn_id,
             });
             return answer(true);
         }

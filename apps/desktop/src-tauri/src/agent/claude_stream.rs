@@ -1007,6 +1007,7 @@ impl ClaudeStreamMapper {
             result: str_of(v, "result").map(String::from),
             session_id: str_of(v, "session_id").map(String::from),
             errors,
+            turn_id: None,
         });
         if reason == TurnFinishReason::Error {
             let (kind, retryable) = match status {

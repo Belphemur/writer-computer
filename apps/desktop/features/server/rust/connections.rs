@@ -7,9 +7,9 @@ use super::connection::{
     AskHandler, ConnectionObserver, FollowEventNotice, FollowResyncNotice, PersistentClient,
     PersistentConfig,
 };
-use crate::agent::branch::Fallback;
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::handoff;
+use crate::agent::session::AgentSessions;
 use crate::control::protocol::{ControlError, OwnershipRequestArgs, OwnershipRequestReply};
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
@@ -117,6 +117,20 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
     chat_id: &str,
     host_device_id: &str,
 ) -> Result<handoff::HandoffOutcome, String> {
+    let sessions: Option<Arc<AgentSessions>> = app
+        .try_state::<Arc<crate::features::runtime::Features>>()
+        .and_then(|features| crate::features::agent_sessions(&features));
+    desktop_handoff_to_host_with(app, chat_id, host_device_id, sessions)
+}
+
+/// [`desktop_handoff_to_host`] with the agent session store supplied (production looks up the
+/// window's `AgentSessions`; tests pass a real one to observe the gate and session close).
+pub(crate) fn desktop_handoff_to_host_with<R: Runtime>(
+    app: &AppHandle<R>,
+    chat_id: &str,
+    host_device_id: &str,
+    sessions: Option<Arc<AgentSessions>>,
+) -> Result<handoff::HandoffOutcome, String> {
     let data_dir = app
         .path()
         .app_data_dir()
@@ -152,17 +166,33 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
     {
         return Err("the chat is not owned by this device".to_string());
     }
+    // the per-chat handoff gate (spec §3.3 step 2) spans quiesce → summarize → handoff; released
+    // on both success and failure
+    let _gate = match &sessions {
+        Some(s) => match s.begin_handoff(chat_id) {
+            Some(g) => Some(g),
+            None => return Err("a handoff is already in progress for this chat".to_string()),
+        },
+        None => None,
+    };
     // quiesce: stop the chat's live turn/session before summarizing
-    if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
-        if let Some(sessions) = crate::features::agent_sessions(&features) {
-            let _ = sessions.cancel(&label, chat_id);
-        }
+    if let Some(sessions) = &sessions {
+        let _ = sessions.cancel(&label, chat_id);
     }
     let workspace = state.get(&label);
     let writes: Arc<dyn Writes + Send + Sync> =
         Arc::new(WindowWrites::for_state(label.clone(), workspace));
-    let outcome = handoff::desktop_handoff(
-        Err(Fallback::Unavailable),
+    // the chat backend's own summariser (falling back to the capped replay inside branch)
+    let feature_host = crate::features::host::TauriHost::for_workspace(app);
+    let summary = handoff::summarize_chat(
+        Some(&feature_host),
+        sessions.as_deref(),
+        &root,
+        chat_id,
+        &label,
+    )?;
+    let outcome = handoff::desktop_handoff_with_summary(
+        &summary,
         &root,
         chat_id,
         &device_id,
@@ -171,9 +201,10 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
         crate::features::recovery::now_ms() as i64,
         writes.as_ref(),
     );
-    // close the chat's desktop session before answering (the handoff is the final write)
-    if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
-        if let Some(sessions) = crate::features::agent_sessions(&features) {
+    // close the chat's desktop session only when the handoff succeeded (the final write landed);
+    // a failed handoff leaves ownership here and its session alone
+    if outcome.is_ok() {
+        if let Some(sessions) = &sessions {
             let _ = sessions.close(&label, chat_id);
         }
     }

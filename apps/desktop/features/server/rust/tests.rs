@@ -3644,3 +3644,139 @@ fn chat_note_path_for_tests(root: &Path, chat_id: &str) -> std::path::PathBuf {
         .unwrap()
         .unwrap()
 }
+
+#[test]
+fn desktop_handoff_closes_the_session_only_when_the_handoff_succeeded() {
+    use crate::agent::events::{
+        AgentMemory, AgentPermissionMode, AgentSettings, StartSessionRequest,
+    };
+    use crate::agent::ports::InjectAgentsMd;
+    use crate::agent::session::{AgentSessions, SessionOrigin, StartParams, Timing};
+    use std::sync::Arc;
+    let _g = app_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(vault.join("Projects/Demo")).unwrap();
+    let vault = vault.canonicalize().unwrap();
+    let appdata = dir.path().join("appdata");
+    std::fs::create_dir_all(&appdata).unwrap();
+    let mut context = test_context();
+    context.config_mut().app.app_directories_override =
+        Some(tauri::utils::config::AppDirectoriesOverride::Root(appdata));
+    let mut app = mock_builder()
+        .setup(|app| {
+            app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
+            app.manage(crate::state::AppState::new());
+            Ok(())
+        })
+        .build(context)
+        .unwrap();
+    #[allow(deprecated)]
+    app.run_iteration(|_, _| {});
+    with_main_window(&app);
+    {
+        let state = app.state::<crate::state::AppState>();
+        let ws = state.get_or_create("main");
+        *ws.workspace_root.write() = Some(vault.clone());
+    }
+    let data = app.path().app_data_dir().unwrap();
+    let device = crate::device::desktop_id(&data).unwrap();
+    let note = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    let chat_id = "11111111-1111-4111-8111-111111111111";
+    let fixed = note.replace(
+        &crate::agent::chat_store::meta_from_text(&note)
+            .unwrap()
+            .unwrap()
+            .chat_id,
+        chat_id,
+    );
+    crate::agent::chat_store::save(&vault, chat_id, &fixed, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &vault,
+        chat_id,
+        &device,
+        1_000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let sessions = Arc::new(AgentSessions::with_timing(Timing::default()));
+    let settings = AgentSettings {
+        binary_path: Some("/nonexistent-writer-claude".into()),
+        model: None,
+        effort: None,
+        permission_mode: AgentPermissionMode::Manual,
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        orchestrate: false,
+        show_thinking: false,
+        memory: AgentMemory::Default,
+        auto_reload: false,
+        tier_models: Default::default(),
+    };
+    let sink: crate::agent::session::Sink = Arc::new(|_| {});
+    sessions
+        .start(StartParams {
+            label: "main".into(),
+            root: vault.clone(),
+            request: StartSessionRequest {
+                chat_id: chat_id.into(),
+                project_path: None,
+                resume_session_id: None,
+                settings,
+                append_system_prompt: None,
+                backend: None,
+            },
+            inject_agents_md: InjectAgentsMd::Auto,
+            cli_dir: None,
+            skills_bundle: None,
+            user_skills: None,
+            denied_skills: Vec::new(),
+            sources: None,
+            sink,
+            origin: SessionOrigin::Desktop,
+            note_exists: None,
+        })
+        .unwrap();
+    assert!(!sessions.by_chat(chat_id).unwrap().is_terminal());
+    // a failing handoff (wrong owner) leaves the desktop session open
+    let other_id = "22222222-2222-4222-8222-222222222222";
+    let other = fixed.replace(chat_id, other_id);
+    crate::agent::chat_store::save(&vault, other_id, &other, None).unwrap();
+    crate::agent::chat_store::claim_if_unowned(
+        &vault,
+        other_id,
+        "other-device",
+        1_000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap();
+    let err = connections::desktop_handoff_to_host_with(
+        &app.handle().clone(),
+        other_id,
+        "host-1",
+        Some(Arc::clone(&sessions)),
+    )
+    .unwrap_err();
+    assert!(err.contains("not owned"), "{err}");
+    assert!(
+        sessions.by_chat(chat_id).is_some(),
+        "session left open after the failed handoff"
+    );
+    // a successful handoff closes it
+    connections::desktop_handoff_to_host_with(
+        &app.handle().clone(),
+        chat_id,
+        "host-1",
+        Some(Arc::clone(&sessions)),
+    )
+    .unwrap();
+    assert!(
+        sessions.by_chat(chat_id).is_none_or(|s| s.is_terminal()),
+        "session closed after the successful handoff"
+    );
+    sessions.stop();
+}

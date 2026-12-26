@@ -34,6 +34,8 @@ pub enum AgentNotification {
         is_error: bool,
         errors: Vec<String>,
         result: Option<String>,
+        /// The turn's change-record id, pairing it with its following `TurnChanges`.
+        turn_id: Option<String>,
     },
     /// The turn's changed paths (`AgentEvent::TurnChanges`).
     TurnChanges {
@@ -86,11 +88,13 @@ pub fn notification_from_event(
             is_error,
             errors,
             result,
+            turn_id,
             ..
         } => Some(AgentNotification::TurnFinished {
             is_error: *is_error,
             errors: errors.clone(),
             result: result.clone(),
+            turn_id: turn_id.clone(),
         }),
         AgentEvent::TurnChanges(summary) => Some(AgentNotification::TurnChanges {
             turn_id: summary.turn_id.clone(),

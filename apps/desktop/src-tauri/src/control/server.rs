@@ -653,6 +653,89 @@ enum Outbound {
     },
 }
 
+/// The subscribe snapshot/subscription race gate: a subscriber registered before the snapshot is
+/// taken buffers hub events until the snapshot's `afterSeq` is known, then drops the events the
+/// snapshot already carries and lets later ones flow in order.
+#[derive(Default)]
+struct FollowGate {
+    after: Option<u64>,
+    buffered: Vec<crate::agent::events::AgentEventEnvelope>,
+}
+
+impl FollowGate {
+    /// Buffer an event until the snapshot's `afterSeq` is known; once known, drop the events the
+    /// snapshot already carries and let later ones through.
+    fn admit(
+        &mut self,
+        env: crate::agent::events::AgentEventEnvelope,
+    ) -> Option<crate::agent::events::AgentEventEnvelope> {
+        match self.after {
+            None => {
+                self.buffered.push(env);
+                None
+            }
+            Some(after) if env.seq <= after => None,
+            Some(_) => Some(env),
+        }
+    }
+
+    /// The snapshot's `afterSeq` is known: keep only the buffered events after it, in order.
+    fn activate(&mut self, after: u64) -> Vec<crate::agent::events::AgentEventEnvelope> {
+        self.after = Some(after);
+        std::mem::take(&mut self.buffered)
+            .into_iter()
+            .filter(|env| env.seq > after)
+            .collect()
+    }
+}
+
+fn emit_follow_event(
+    out_tx: &mpsc::UnboundedSender<Outbound>,
+    server_id: u64,
+    queue: &Arc<FollowQueue>,
+    dropped: &AtomicBool,
+    hub: &Arc<crate::agent::follow::FollowHub>,
+    hub_id: u64,
+    chat_id: &str,
+    env: crate::agent::events::AgentEventEnvelope,
+) {
+    if dropped.load(Ordering::Acquire) {
+        return;
+    }
+    if !queue.try_push() {
+        if !dropped.swap(true, Ordering::AcqRel) {
+            let _ = out_tx.send(Outbound::Lagged {
+                server_id,
+                hub: Arc::clone(hub),
+                hub_id,
+                chat_id: chat_id.to_string(),
+            });
+        }
+        return;
+    }
+    let event = match crate::ipc::protocol::to_wire(&env.event) {
+        Ok(value) => value,
+        Err(_) => {
+            queue.done();
+            return;
+        }
+    };
+    let frame = ControlFrame::Event(ControlEvent {
+        id: server_id,
+        seq: env.seq,
+        event,
+    });
+    if out_tx
+        .send(Outbound::Event {
+            frame,
+            queue: Arc::clone(queue),
+        })
+        .is_err()
+    {
+        queue.done();
+    }
+}
+
 fn remove_subscription(subs: &mut HashMap<u64, Subscription>, id: u64) {
     if let Some(sub) = subs.remove(&id) {
         sub.hub.unsubscribe(sub.hub_id);
@@ -721,7 +804,31 @@ async fn session(
                     }
                     Some(Outbound::Lagged { server_id, hub, hub_id, chat_id }) => {
                         if subs.get(&server_id).is_some_and(|s| s.hub_id == hub_id) {
+                            // Tell the client its follower lagged: a fresh resync snapshot with
+                            // the host's head (forced by an unreachable after_seq) so it reads
+                            // the note and resubscribes from there.
+                            let args = crate::ipc::protocol::to_wire(&FollowSubscribeArgs {
+                                chat_id: chat_id.clone(),
+                                after_seq: Some(u64::MAX),
+                            });
+                            let snapshot = match args {
+                                Ok(args) => {
+                                    dispatch_call(&host, &auth.device_id, "follow.subscribe", args)
+                                        .await
+                                        .ok()
+                                }
+                                Err(_) => None,
+                            };
                             remove_subscription(&mut subs, server_id);
+                            if let Some(snapshot) = snapshot {
+                                let frame = ControlFrame::Subscribed(Subscribed {
+                                    id: server_id,
+                                    snapshot,
+                                });
+                                if !write_split_frame(&mut writer, &frame, write_timeout).await {
+                                    break 'session;
+                                }
+                            }
                             hub.mark_lagged(&chat_id);
                         }
                     }
@@ -848,7 +955,77 @@ async fn session(
                             continue;
                         }
                     };
-                let snapshot_value =
+                remove_subscription(&mut subs, id);
+                let snapshot_value = if let Some(sessions) = host.control_chat_sessions() {
+                    let hub = sessions.follow_hub();
+                    let queue = Arc::new(FollowQueue::default());
+                    let dropped = Arc::new(AtomicBool::new(false));
+                    let hub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let gate = Arc::new(Mutex::new(FollowGate::default()));
+                    let out_tx_sink = out_tx.clone();
+                    let hub_sink = Arc::clone(&hub);
+                    let queue_sink = Arc::clone(&queue);
+                    let dropped_sink = Arc::clone(&dropped);
+                    let hub_id_sink = Arc::clone(&hub_id_cell);
+                    let gate_sink = Arc::clone(&gate);
+                    let chat_id_sink = chat_id.clone();
+                    let sink: Sink = Arc::new(move |env| {
+                        let Some(env) = gate_sink.lock().admit(env) else {
+                            return;
+                        };
+                        emit_follow_event(
+                            &out_tx_sink,
+                            id,
+                            &queue_sink,
+                            &dropped_sink,
+                            &hub_sink,
+                            hub_id_sink.load(Ordering::Acquire),
+                            &chat_id_sink,
+                            env,
+                        );
+                    });
+                    // register first, then take the snapshot: events published in between are
+                    // buffered and dropped if the snapshot already carries them, or delivered
+                    let hub_id = hub.subscribe(&chat_id, sink);
+                    hub_id_cell.store(hub_id, Ordering::Release);
+                    let snapshot =
+                        dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await;
+                    match snapshot {
+                        Ok(value) => {
+                            let after = crate::ipc::protocol::from_value::<
+                                super::protocol::FollowSnapshot,
+                            >(value.clone())
+                            .map(|s| s.after_seq)
+                            .unwrap_or(0);
+                            let buffered = gate.lock().activate(after);
+                            for env in buffered {
+                                emit_follow_event(
+                                    &out_tx, id, &queue, &dropped, &hub, hub_id, &chat_id, env,
+                                );
+                            }
+                            subs.insert(
+                                id,
+                                Subscription {
+                                    hub: Arc::clone(&hub),
+                                    hub_id,
+                                },
+                            );
+                            value
+                        }
+                        Err(error) => {
+                            hub.unsubscribe(hub_id);
+                            let reply = ControlFrame::Reply(Reply {
+                                id,
+                                to: ReplyTo::Call,
+                                outcome: Err(ControlError::from(error)),
+                            });
+                            if !write_split_frame(&mut writer, &reply, write_timeout).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
                     match dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await {
                         Ok(value) => value,
                         Err(error) => {
@@ -862,62 +1039,8 @@ async fn session(
                             }
                             continue;
                         }
-                    };
-                remove_subscription(&mut subs, id);
-                if let Some(sessions) = host.control_chat_sessions() {
-                    let hub = sessions.follow_hub();
-                    let queue = Arc::new(FollowQueue::default());
-                    let dropped = Arc::new(AtomicBool::new(false));
-                    let out_tx_sink = out_tx.clone();
-                    let hub_sink = Arc::clone(&hub);
-                    let queue_sink = Arc::clone(&queue);
-                    let dropped_sink = Arc::clone(&dropped);
-                    let chat_id_sink = chat_id.clone();
-                    // reserve a hub id lazily: the sink needs it for the lagged notice, so wrap it
-                    // in an Arc<AtomicU64> filled right after subscribe
-                    let hub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    let hub_id_sink = Arc::clone(&hub_id_cell);
-                    let sink: Sink = Arc::new(move |env| {
-                        if dropped_sink.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if !queue_sink.try_push() {
-                            if !dropped_sink.swap(true, Ordering::AcqRel) {
-                                let _ = out_tx_sink.send(Outbound::Lagged {
-                                    server_id: id,
-                                    hub: Arc::clone(&hub_sink),
-                                    hub_id: hub_id_sink.load(Ordering::Acquire),
-                                    chat_id: chat_id_sink.clone(),
-                                });
-                            }
-                            return;
-                        }
-                        let event = match crate::ipc::protocol::to_wire(&env.event) {
-                            Ok(value) => value,
-                            Err(_) => {
-                                queue_sink.done();
-                                return;
-                            }
-                        };
-                        let frame = ControlFrame::Event(ControlEvent {
-                            id,
-                            seq: env.seq,
-                            event,
-                        });
-                        if out_tx_sink
-                            .send(Outbound::Event {
-                                frame,
-                                queue: Arc::clone(&queue_sink),
-                            })
-                            .is_err()
-                        {
-                            queue_sink.done();
-                        }
-                    });
-                    let hub_id = hub.subscribe(&chat_id, sink);
-                    hub_id_cell.store(hub_id, Ordering::Release);
-                    subs.insert(id, Subscription { hub, hub_id });
-                }
+                    }
+                };
                 let subscribed = ControlFrame::Subscribed(Subscribed {
                     id,
                     snapshot: snapshot_value,
@@ -1000,5 +1123,36 @@ pub(crate) async fn dispatch_endpoint(
             Err(IpcError::new(ErrorCode::Internal, "the command failed"))
         }
         Ok(Ok(result)) => result,
+    }
+}
+
+#[cfg(test)]
+mod subscribe_gate_tests {
+    use super::FollowGate;
+    use crate::agent::events::{AgentEvent, AgentEventEnvelope};
+
+    fn env(seq: u64) -> AgentEventEnvelope {
+        AgentEventEnvelope {
+            chat_id: "chat-1".into(),
+            seq,
+            event: AgentEvent::Notice {
+                text: format!("e{seq}"),
+                lasting: false,
+            },
+        }
+    }
+
+    #[test]
+    fn events_before_the_snapshot_are_kept_if_newer_and_dropped_if_already_in_it() {
+        let mut gate = FollowGate::default();
+        assert!(gate.admit(env(1)).is_none());
+        assert!(gate.admit(env(2)).is_none());
+        // the snapshot carried seq 1; seq 2 arrived between snapshot and subscribe and must
+        // still be delivered in order, while seq 1 is dropped as a duplicate
+        let flushed: Vec<u64> = gate.activate(1).into_iter().map(|e| e.seq).collect();
+        assert_eq!(flushed, vec![2]);
+        // after activation, events flow directly and duplicates are dropped
+        assert!(gate.admit(env(1)).is_none());
+        assert_eq!(gate.admit(env(3)).map(|e| e.seq), Some(3));
     }
 }

@@ -447,6 +447,7 @@ fn finished(reason: TurnFinishReason) -> AgentEvent {
         result: None,
         session_id: Some(CHAT.into()),
         errors: vec![],
+        turn_id: None,
     }
 }
 

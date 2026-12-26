@@ -573,7 +573,27 @@ async fn connected_loop(
                                             resync,
                                         });
                                     }
-                                    None => {}
+                                    None => {
+                                        // an unsolicited Subscribed for an active wire id (the
+                                        // host dropped a slow follower and sent a fresh resync
+                                        // snapshot): surface it as a resync so the pane reads the
+                                        // note and resubscribes from the snapshot's afterSeq
+                                        let local = subs
+                                            .iter()
+                                            .find(|(_, s)| s.wire_id == Some(id))
+                                            .map(|(local, _)| *local);
+                                        if let Some(local_id) = local {
+                                            if let Some(sub) = subs.get_mut(&local_id) {
+                                                sub.after_seq = after;
+                                            }
+                                            observer.resync(FollowResyncNotice {
+                                                host_id: host_id.clone(),
+                                                subscription_id: local_id,
+                                                snapshot: snapshot_json(&snapshot),
+                                                resync: true,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             ControlFrame::Event(ControlEvent { id, seq, event }) => {
@@ -583,17 +603,22 @@ async fn connected_loop(
                                     .find(|(_, s)| s.wire_id == Some(id))
                                     .map(|(local, _)| *local);
                                 if let Some(local_id) = local {
-                                    let gap = {
-                                        let sub = subs.get_mut(&local_id).unwrap();
-                                        let gap = seq > sub.after_seq.saturating_add(1);
-                                        if seq > sub.after_seq {
-                                            sub.after_seq = seq;
-                                        }
-                                        gap
-                                    };
+                                    let gap = subs
+                                        .get(&local_id)
+                                        .is_some_and(|sub| seq > sub.after_seq.saturating_add(1));
                                     if gap {
-                                        // request a fresh snapshot from the last applied seq: the
-                                        // next Subscribed answers resync (or the live tail)
+                                        // resubscribe from the last applied seq (never from the
+                                        // skipping event's seq); drop the old wire subscription first
+                                        let old_wire =
+                                            subs.get(&local_id).and_then(|sub| sub.wire_id);
+                                        if let Some(old) = old_wire {
+                                            let _ = write_frame(
+                                                &mut conn.writer,
+                                                &ControlFrame::Unsubscribe(Unsubscribe { id: old }),
+                                                config.write_timeout,
+                                            )
+                                            .await;
+                                        }
                                         if let Some(sub) = subs.get_mut(&local_id) {
                                             let wire_id = conn.alloc_id();
                                             if let Ok(args) = to_wire(&FollowSubscribeArgs {
@@ -621,6 +646,11 @@ async fn connected_loop(
                                             }
                                         }
                                     } else {
+                                        if let Some(sub) = subs.get_mut(&local_id) {
+                                            if seq > sub.after_seq {
+                                                sub.after_seq = seq;
+                                            }
+                                        }
                                         observer.event(FollowEventNotice {
                                             host_id: host_id.clone(),
                                             subscription_id: local_id,
@@ -1203,6 +1233,211 @@ mod tests {
         }
         // unsubscribe stops the subscription and the server sees the frame
         client.unsubscribe(sub_id).unwrap();
+        let _ = shutdown_tx.send(());
+        client.shutdown();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_gap_resubscribes_from_the_last_applied_seq_not_the_skipped_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = {
+            let _g = crate::device::lock_globals();
+            crate::control::identity::load_or_create(dir.path()).unwrap()
+        };
+        let pin = identity.pin.clone();
+        let host_id = identity.host_id.clone();
+        let server_cfg =
+            crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let gap_arg = Arc::new(StdMutex::new(None::<Option<u64>>));
+        let gap_arg_server = Arc::clone(&gap_arg);
+        let server_host_id = host_id.clone();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let accepted =
+                        tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else {
+                        continue;
+                    };
+                    let stream = acceptor.accept(tcp).await.unwrap();
+                    let (mut reader, mut writer) = tokio::io::split(stream);
+                    let first = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(first, ControlFrame::Hello(_)));
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Welcome(protocol::Welcome {
+                            v: control::PROTOCOL_VERSION,
+                            host_id: server_host_id.clone(),
+                            host_name: "Unit Host".into(),
+                            host_version: "1".into(),
+                            device_id: "host-device".into(),
+                            paired: true,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let frame = protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let ControlFrame::Subscribe(Subscribe { id, topic, .. }) = frame else {
+                        panic!("expected Subscribe");
+                    };
+                    assert_eq!(topic, "follow");
+                    let snapshot = to_wire(&serde_json::json!({
+                        "chatId": "chat-1",
+                        "ownerDeviceId": "host-device",
+                        "ownerEpoch": 1,
+                        "state": "idle",
+                        "afterSeq": 0,
+                        "events": [],
+                        "resync": false
+                    }))
+                    .unwrap();
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Subscribed(protocol::Subscribed { id, snapshot }),
+                    )
+                    .await
+                    .unwrap();
+                    let ev = |text: &str| {
+                        to_wire(&serde_json::json!({
+                            "type": "notice",
+                            "text": text,
+                            "lasting": false
+                        }))
+                        .unwrap()
+                    };
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Event(ControlEvent {
+                            id,
+                            seq: 1,
+                            event: ev("one"),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    // seq 2 is skipped: the client must resubscribe from the last applied seq 1
+                    protocol::write_frame(
+                        &mut writer,
+                        &ControlFrame::Event(ControlEvent {
+                            id,
+                            seq: 3,
+                            event: ev("three"),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    loop {
+                        let frame = match tokio::time::timeout(
+                            Duration::from_secs(2),
+                            protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(frame))) => frame,
+                            _ => break,
+                        };
+                        match frame {
+                            ControlFrame::Unsubscribe(Unsubscribe { id: old }) => {
+                                assert_eq!(old, id);
+                            }
+                            ControlFrame::Subscribe(Subscribe {
+                                id: new_id, args, ..
+                            }) => {
+                                let parsed: FollowSubscribeArgs =
+                                    crate::ipc::protocol::from_value(args).unwrap();
+                                *gap_arg_server.lock().unwrap() = Some(parsed.after_seq);
+                                let snapshot = to_wire(&serde_json::json!({
+                                    "chatId": "chat-1",
+                                    "ownerDeviceId": "host-device",
+                                    "ownerEpoch": 1,
+                                    "state": "idle",
+                                    "afterSeq": parsed.after_seq.unwrap_or(0),
+                                    "events": [],
+                                    "resync": true
+                                }))
+                                .unwrap();
+                                protocol::write_frame(
+                                    &mut writer,
+                                    &ControlFrame::Subscribed(protocol::Subscribed {
+                                        id: new_id,
+                                        snapshot,
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                                break;
+                            }
+                            _ => continue,
+                        }
+                    }
+                    loop {
+                        if shutdown_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            });
+        });
+        let recorder = Arc::new(Recorder::default());
+        let config = PersistentConfig {
+            host_id: host_id.clone(),
+            address: addr.to_string(),
+            pin: pin.clone(),
+            device_id: "desk-1".into(),
+            device_name: "Desk".into(),
+            token: "test-token".into(),
+            connect_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            ping_interval: Duration::from_millis(60),
+            read_timeout: Duration::from_millis(200),
+            backoff_base: Duration::from_millis(40),
+            backoff_max: Duration::from_millis(120),
+        };
+        let observer: Arc<dyn ConnectionObserver> =
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>;
+        let client =
+            PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
+                .unwrap();
+        let (_sub_id, snapshot) = client.subscribe("chat-1", None).unwrap();
+        assert!(!snapshot.resync);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if gap_arg.lock().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the client never resubscribed after the gap"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *gap_arg.lock().unwrap(),
+            Some(Some(1)),
+            "the gap resubscribe carries the last applied seq, not the skipped event's 3"
+        );
         let _ = shutdown_tx.send(());
         client.shutdown();
         let _ = server.join();

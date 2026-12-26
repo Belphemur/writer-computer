@@ -137,6 +137,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 10,
     );
@@ -2366,6 +2367,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
     ));
     queue.lock().push_back((

@@ -16,6 +16,7 @@ fn rf_finished(is_error: bool) -> AgentNotification {
         is_error,
         errors: vec![],
         result: None,
+        turn_id: None,
     }
 }
 
@@ -1320,6 +1321,7 @@ fn a_queued_message_never_wipes_the_running_turns_text() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         now,
     );
@@ -1355,6 +1357,7 @@ fn a_queued_message_keeps_the_only_text_block_of_a_turn() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         now,
     );
@@ -1381,6 +1384,7 @@ fn archive_clears_the_turns_pending_buffers() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         now + 1,
     );
@@ -1522,6 +1526,7 @@ fn a_finished_turns_changes_excerpt_is_never_flushed_early_by_the_next_turns_tex
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
     );
     h.agent.notify(
@@ -1704,6 +1709,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 3,
     );
@@ -1744,6 +1750,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
             is_error: true,
             errors: vec!["boom".into()],
             result: None,
+            turn_id: None,
         },
         T + 6,
     );
@@ -1766,6 +1773,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 8,
     );
@@ -1785,6 +1793,7 @@ fn agent_turns_send_final_text_once_with_changes_and_errors() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 10,
     );
@@ -1821,6 +1830,7 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 2,
     );
@@ -1848,6 +1858,7 @@ fn message_splitting_marks_parts_and_send_failure_retries_then_posts_one_line() 
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 101,
     );
@@ -2742,6 +2753,7 @@ fn last_error_clears_after_a_successful_sync_and_delivery() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 6,
     );
@@ -2763,6 +2775,7 @@ fn last_error_clears_after_a_successful_sync_and_delivery() {
             is_error: false,
             errors: vec![],
             result: None,
+            turn_id: None,
         },
         T + 9,
     );
@@ -3595,12 +3608,113 @@ fn a_successful_turn_clears_the_stale_error_for_a_later_error_turn() {
             is_error: true,
             errors: vec!["new".into()],
             result: None,
+            turn_id: None,
         },
         T + 1_001,
     );
     h.tick(T + 1_001 + super::engine::TURN_FLUSH_MS);
     let sent = sent_in(&h, &room);
     assert_eq!(sent, vec!["new".to_string()]);
+}
+
+#[test]
+fn a_late_turn_changes_is_not_attached_to_an_unrelated_pending_turn() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    // turn #1 finishes and its 150 ms tick flushes it before its TurnChanges arrives
+    h.notify(&chat_id, rf_text("first"), T + 1);
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+            turn_id: Some("t1".into()),
+        },
+        T + 2,
+    );
+    h.tick(T + 2 + super::engine::TURN_FLUSH_MS);
+    assert_eq!(sent_in(&h, &room), vec!["first".to_string()]);
+    // turn #2 is pending with no changes when turn #1's late TurnChanges lands
+    h.notify(&chat_id, rf_text("second"), T + 100);
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+            turn_id: Some("t2".into()),
+        },
+        T + 101,
+    );
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "t1".into(),
+            files: vec![ChangeEntry {
+                path: "a.md".into(),
+                added: 1,
+                removed: 0,
+            }],
+        },
+        T + 102,
+    );
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("Changed 1 notes") && sent[1].contains("a.md"));
+    assert!(!sent[1].contains("second"));
+    assert!(!sent.iter().any(|m| m.contains("second")));
+    // turn #2's own changes attach to its pending reply
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "t2".into(),
+            files: vec![ChangeEntry {
+                path: "b.md".into(),
+                added: 2,
+                removed: 0,
+            }],
+        },
+        T + 103,
+    );
+    h.tick(T + 103 + super::engine::TURN_FLUSH_MS);
+    let sent = sent_in(&h, &room);
+    let last = sent.last().unwrap();
+    assert!(last.contains("second") && last.contains("b.md"), "{sent:?}");
+    assert_eq!(sent.len(), 3, "{sent:?}");
+}
+
+#[test]
+fn the_normal_same_batch_turn_finished_and_changes_attach_to_the_right_turn() {
+    let mut h = pair_and_ready();
+    let (chat_id, room) = new_chat(&mut h, T, "");
+    h.notify(&chat_id, rf_text("hello"), T + 1);
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnFinished {
+            is_error: false,
+            errors: vec![],
+            result: None,
+            turn_id: Some("t1".into()),
+        },
+        T + 2,
+    );
+    h.notify(
+        &chat_id,
+        AgentNotification::TurnChanges {
+            turn_id: "t1".into(),
+            files: vec![ChangeEntry {
+                path: "a.md".into(),
+                added: 1,
+                removed: 1,
+            }],
+        },
+        T + 3,
+    );
+    // no excerpt gate in this fake: the turn flushes at once with its changes
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("hello") && sent[0].contains("a.md"));
 }
 
 #[test]
@@ -3616,6 +3730,7 @@ fn a_second_turn_finished_inside_the_flush_window_posts_both_turns_in_order() {
             is_error: false,
             errors: vec![],
             result: Some("second".into()),
+            turn_id: None,
         },
         T + 80,
     );

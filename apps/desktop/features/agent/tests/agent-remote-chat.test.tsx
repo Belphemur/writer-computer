@@ -298,6 +298,26 @@ describe("agent remote chats: resolution and follow", () => {
     expect((made.target.read as ReturnType<typeof vi.fn>).mock.calls.length).toBe(reads);
   });
 
+  it("a dropped subscription resync notice reads the note and resubscribes from afterSeq", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    act(() => made.emitResync({ resync: true, afterSeq: 7 }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(made.target.read).toHaveBeenCalledWith(RID);
+    expect(made.target.follow).toHaveBeenLastCalledWith(
+      { chatId: RID, afterSeq: 7 },
+      expect.anything(),
+    );
+  });
+
   it("ownership chip states and follow action rendering", async () => {
     const base = seedChat();
     act(() =>

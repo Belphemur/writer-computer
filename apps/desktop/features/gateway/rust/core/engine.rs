@@ -111,6 +111,8 @@ struct PendingTurn {
     chat_id: String,
     room_id: String,
     text: String,
+    /// The turn's change-record id (from `TurnFinished`), matched exactly by `TurnChanges`.
+    turn_id: Option<String>,
     changes: Option<ChangesBlock>,
     excerpt: Option<Vec<String>>,
     /// The excerpt read is queued on the outbox; the tick will not flush before it lands.
@@ -3416,6 +3418,7 @@ impl Engine {
                 is_error,
                 errors,
                 result,
+                turn_id,
             } => {
                 self.error_pending.remove(chat_id);
                 let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
@@ -3455,6 +3458,7 @@ impl Engine {
                             chat_id: chat_id.to_string(),
                             room_id: room,
                             text: err_text,
+                            turn_id: turn_id.clone(),
                             changes: None,
                             excerpt: None,
                             excerpt_pending: false,
@@ -3469,6 +3473,7 @@ impl Engine {
                             chat_id: chat_id.to_string(),
                             room_id: room,
                             text,
+                            turn_id: turn_id.clone(),
                             changes: None,
                             excerpt: None,
                             excerpt_pending: false,
@@ -3489,9 +3494,18 @@ impl Engine {
                 let needs_excerpt =
                     !changes.files.is_empty() && total <= render::CHANGES_EXCERPT_LIMIT;
                 let matched = self.pending_turns.get_mut(chat_id).and_then(|turns| {
-                    turns
-                        .iter_mut()
-                        .find(|turn| turn.changes.as_ref().is_none_or(|c| c.turn_id == turn_id))
+                    // exact turn_id match only; when the pending turn carries no id (older
+                    // notifications/fakes), a single pending turn with no changes takes it
+                    let exact = turns
+                        .iter()
+                        .position(|turn| turn.turn_id.as_deref() == Some(turn_id.as_str()));
+                    let idx = exact.or_else(|| {
+                        (turns.len() == 1
+                            && turns[0].turn_id.is_none()
+                            && turns[0].changes.is_none())
+                        .then_some(0)
+                    });
+                    idx.map(|i| &mut turns[i])
                 });
                 if let Some(turn) = matched {
                     turn.changes = Some(changes);
@@ -3507,13 +3521,15 @@ impl Engine {
                     }
                 } else if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
                     // the Changes block landed after its turn flushed: post it on its own (G11)
+                    // ahead of newer pending turns, so its own flush never sends their reply
                     self.pending_turns
                         .entry(chat_id.to_string())
                         .or_default()
-                        .push_back(PendingTurn {
+                        .push_front(PendingTurn {
                             chat_id: chat_id.to_string(),
                             room_id: room,
                             text: String::new(),
+                            turn_id: Some(turn_id.clone()),
                             changes: Some(changes),
                             excerpt: None,
                             excerpt_pending: needs_excerpt,

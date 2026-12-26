@@ -37,7 +37,7 @@ use crate::managed_skills::{Bundle, UserSkills};
 use crate::plugin_proc::ProcManager;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Weak};
@@ -274,6 +274,9 @@ pub(crate) struct Shared {
     pub model_probes: Probes,
     /// Live follow subscribers (`agent/follow.rs`), fed once by the wrapped session sink.
     pub follow: Arc<FollowHub>,
+    /// The per-chat handoff gates (spec §3.3 step 2): a chat being handed off refuses new input
+    /// and starts; other chats are unaffected.
+    pub handoff_gates: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -431,6 +434,20 @@ pub struct AgentSessions {
     shared: Arc<Shared>,
 }
 
+/// Holds a chat's per-chat handoff gate (spec §3.3 step 2) until dropped: on failure or success
+/// the gate is released. While held, `start` and any send for that chat are refused with a
+/// conflict; other chats are unaffected, and `close`/`cancel` stay allowed.
+pub struct HandoffGuard {
+    shared: Arc<Shared>,
+    chat_id: String,
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        self.shared.handoff_gates.lock().remove(&self.chat_id);
+    }
+}
+
 impl Default for AgentSessions {
     fn default() -> Self {
         Self::with_timing(Timing::default())
@@ -568,6 +585,7 @@ impl AgentSessions {
             probe: Arc::clone(&probe),
             model_probes: Probes::default(),
             follow: Arc::new(FollowHub::new()),
+            handoff_gates: Mutex::new(HashSet::new()),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         let worker = Worker {
@@ -1125,7 +1143,27 @@ impl AgentSessions {
         }
     }
 
+    /// Acquire the per-chat handoff gate for `chat_id`; `None` when a handoff already holds it
+    /// (the caller answers a typed `conflict` without running a second summary).
+    pub fn begin_handoff(&self, chat_id: &str) -> Option<HandoffGuard> {
+        let mut gates = self.shared.handoff_gates.lock();
+        if !gates.insert(chat_id.to_string()) {
+            return None;
+        }
+        Some(HandoffGuard {
+            shared: Arc::clone(&self.shared),
+            chat_id: chat_id.to_string(),
+        })
+    }
+
+    fn handoff_held(&self, chat_id: &str) -> bool {
+        self.shared.handoff_gates.lock().contains(chat_id)
+    }
+
     pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
+        if self.handoff_held(&p.request.chat_id) {
+            return Err(Rejected("a handoff is in progress for this chat".into()));
+        }
         // The one follow hook: every envelope leaves the pump through the existing sink, so the
         // hub sees the merged, seq-numbered stream in order.
         let base_sink = Arc::clone(&p.sink);
@@ -1357,6 +1395,9 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
+        if self.handoff_held(chat_id) {
+            return Err(Rejected("a handoff is in progress for this chat".into()));
+        }
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;
         let files = files::load_parts(&s.root, context).map_err(Rejected)?;

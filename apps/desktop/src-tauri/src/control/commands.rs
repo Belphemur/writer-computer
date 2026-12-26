@@ -1666,6 +1666,10 @@ impl Rpc for OwnershipTakeCmd {
                     crate::agent::handoff::TakeOverError::NotOwned => {
                         IpcError::new(ErrorCode::BadRequest, "the chat is not owned by this host")
                     }
+                    crate::agent::handoff::TakeOverError::Conflict => IpcError::new(
+                        crate::ipc::protocol::ErrorCode::Conflict,
+                        "a handoff is already in progress for this chat",
+                    ),
                     crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
                         IpcError::new(ErrorCode::Internal, "the handoff summary failed")
                     }

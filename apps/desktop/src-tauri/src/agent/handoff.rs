@@ -78,6 +78,18 @@ pub fn summarize_host_chat(
     root: &Path,
     chat_id: &str,
 ) -> Result<HandoffSummary, String> {
+    summarize_chat(host, sessions, root, chat_id, crate::serve::SERVE_LABEL)
+}
+
+/// Summarize a chat with its backend's one-shot asker under the given session `label` (the host's
+/// `serve`, a desktop window's `main`). No host or no asker falls back to the replay.
+pub fn summarize_chat(
+    host: Option<&dyn Host>,
+    sessions: Option<&AgentSessions>,
+    root: &Path,
+    chat_id: &str,
+    label: &str,
+) -> Result<HandoffSummary, String> {
     let (_, markdown) = chat_store::load(root, chat_id).map_err(|e| match e {
         ChatStoreError::NotFound(_) => "the chat note is missing".to_string(),
         _ => "the chat note could not be read".to_string(),
@@ -98,7 +110,6 @@ pub fn summarize_host_chat(
     };
     let backend = sessions.and_then(|s| s.backend_for(meta.backend.as_deref()).ok());
     let spawner = sessions.map(|s| s.spawner());
-    let label = crate::serve::SERVE_LABEL;
     let program = match (backend.as_ref(), spawner.as_ref()) {
         (Some(b), Some(spawner)) => {
             let override_path = host
@@ -193,6 +204,16 @@ pub fn host_take_over(
     if meta.owner.as_deref() != Some(host_device) {
         return Err(TakeOverError::NotOwned);
     }
+    let _gate = match sessions {
+        Some(s) => match s.begin_handoff(chat_id) {
+            Some(g) => Some(g),
+            None => return Err(TakeOverError::Conflict),
+        },
+        None => None,
+    };
+    if let Some(s) = sessions {
+        let _ = s.cancel(crate::serve::SERVE_LABEL, chat_id);
+    }
     let summary =
         summarize_host_chat(host, sessions, root, chat_id).map_err(TakeOverError::SummaryFailed)?;
     let outcome = handoff_chat(
@@ -218,6 +239,8 @@ pub fn host_take_over(
 #[derive(Debug)]
 pub enum TakeOverError {
     NotOwned,
+    /// Another handoff already holds the chat's per-chat gate (spec §3.3 step 2).
+    Conflict,
     SummaryFailed(String),
     Store(ChatStoreError),
 }
@@ -235,6 +258,47 @@ pub fn desktop_handoff(
     now: i64,
     on_write: OnWrite,
 ) -> Result<HandoffOutcome, String> {
+    check_desktop_owner(root, chat_id, from_device)?;
+    let summary = summarize_handoff(root, chat_id, asker)?;
+    write_desktop_handoff(
+        &summary,
+        root,
+        chat_id,
+        from_device,
+        from_name,
+        to_device,
+        now,
+        on_write,
+    )
+}
+
+/// The desktop handoff with a summary already produced by [`summarize_chat`] (the production path
+/// builds the chat backend's asker; tests pass a fake asker through [`desktop_handoff`]).
+#[allow(clippy::too_many_arguments)]
+pub fn desktop_handoff_with_summary(
+    summary: &HandoffSummary,
+    root: &Path,
+    chat_id: &str,
+    from_device: &str,
+    from_name: Option<String>,
+    to_device: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<HandoffOutcome, String> {
+    check_desktop_owner(root, chat_id, from_device)?;
+    write_desktop_handoff(
+        summary,
+        root,
+        chat_id,
+        from_device,
+        from_name,
+        to_device,
+        now,
+        on_write,
+    )
+}
+
+fn check_desktop_owner(root: &Path, chat_id: &str, from_device: &str) -> Result<(), String> {
     let (_, markdown) = chat_store::load(root, chat_id).map_err(|e| handoff_error_text(&e))?;
     let meta = chat_store::meta_from_text(&markdown)
         .map_err(|_| "the chat note could not be read".to_string())?
@@ -242,14 +306,27 @@ pub fn desktop_handoff(
     if chat_store::owner_allows(&meta, Some(from_device)).is_err() {
         return Err("chat is not owned by this device".to_string());
     }
-    let summary = summarize_handoff(root, chat_id, asker)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_desktop_handoff(
+    summary: &HandoffSummary,
+    root: &Path,
+    chat_id: &str,
+    from_device: &str,
+    from_name: Option<String>,
+    to_device: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<HandoffOutcome, String> {
     handoff_chat(
         root,
         chat_id,
         from_device,
         from_name,
         to_device,
-        &summary,
+        summary,
         now,
         on_write,
     )
@@ -280,5 +357,76 @@ pub fn host_adopt_give(
         Err(ChatStoreError::Invalid(_)) | Err(ChatStoreError::OwnershipChanged { .. }) => Ok(false),
         Err(ChatStoreError::NotFound(_)) => Ok(false),
         Err(ChatStoreError::Io(_)) => Err("the chat note could not be written".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::title::TitleFailure;
+
+    struct FakeAsker(Result<String, TitleFailure>);
+
+    impl TitleAsker for FakeAsker {
+        fn ask(&self, _: Option<&str>, _: &str, _: &str) -> Result<String, TitleFailure> {
+            Err(TitleFailure::Other)
+        }
+        fn ask_text(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: std::time::Duration,
+        ) -> Result<String, TitleFailure> {
+            self.0.clone()
+        }
+    }
+
+    fn fixture_owned_by(owner: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        let note = include_str!("../../../tests/fixtures/agent-chat-notes/basic.md");
+        let meta = chat_store::meta_from_text(note).unwrap().unwrap();
+        chat_store::save(&root, &meta.chat_id, note, None).unwrap();
+        chat_store::claim_if_unowned(&root, &meta.chat_id, owner, 1_000, &chat_store::Quiet)
+            .unwrap();
+        (dir, root, meta.chat_id)
+    }
+
+    #[test]
+    fn desktop_handoff_uses_the_agent_summary_when_the_asker_answers_and_replays_without_one() {
+        let (_d, root, chat_id) = fixture_owned_by("desk-1");
+        let long =
+            "Goal\nShip the handoff.\n\nDecisions\nKeep the client notes tagged #client and \
+                    review them weekly.\n\nWork done\nRead the notes and wrote the plan.\n\nFiles \
+                    changed\nPlan.md\n\nOpen items\nSend it to the team.";
+        let asker = FakeAsker(Ok(long.into()));
+        let outcome = desktop_handoff(
+            Ok(&asker),
+            &root,
+            &chat_id,
+            "desk-1",
+            Some("Desk".into()),
+            "host-1",
+            2_000,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(outcome.source, HandoffSource::Agent);
+
+        let (_d2, root2, chat2) = fixture_owned_by("desk-1");
+        let replay = desktop_handoff(
+            Err(Fallback::NoProgram),
+            &root2,
+            &chat2,
+            "desk-1",
+            Some("Desk".into()),
+            "host-1",
+            2_000,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        assert_eq!(replay.source, HandoffSource::Replay);
     }
 }

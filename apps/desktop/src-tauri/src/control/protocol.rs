@@ -75,6 +75,7 @@ impl From<ErrorCode> for ControlErrorCode {
             ErrorCode::TooLarge => Self::TooLarge,
             ErrorCode::Unavailable => Self::Unavailable,
             ErrorCode::Internal => Self::Internal,
+            ErrorCode::Conflict => Self::Conflict,
         }
     }
 }
@@ -927,6 +928,7 @@ mod tests {
             ErrorCode::TooLarge,
             ErrorCode::Unavailable,
             ErrorCode::Internal,
+            ErrorCode::Conflict,
         ];
         for code in all {
             let mapped: ControlErrorCode = code.into();

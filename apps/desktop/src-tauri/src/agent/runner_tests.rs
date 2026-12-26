@@ -10635,3 +10635,33 @@ fn a_gateway_chat_registers_the_hook_on_every_shell_role_tool() {
     );
     assert!(reply.is_some(), "the hook was not answered");
 }
+
+#[test]
+fn a_handoff_gate_refuses_sends_and_starts_for_that_chat_only() {
+    let h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.start(CHAT);
+    let gate = h.sessions.begin_handoff(CHAT).expect("gate acquired");
+    assert!(
+        h.sessions.begin_handoff(CHAT).is_none(),
+        "second gate conflicts"
+    );
+    assert!(
+        h.sessions
+            .send("w", CHAT, "m", "blocked".into(), &[])
+            .is_err(),
+        "send for the handing-off chat is refused"
+    );
+    assert!(
+        h.sessions.start(h.params(CHAT, "w", None)).is_err(),
+        "start for the handing-off chat is refused"
+    );
+    // another chat is unaffected
+    let other = "11111111-1111-4111-8111-111111111111";
+    h.start(other);
+    h.send(other, "other-chat-ok");
+    drop(gate);
+    // the gate released on drop
+    h.sessions
+        .send("w", CHAT, "m", "after".into(), &[])
+        .expect("send resumes after gate drop");
+}

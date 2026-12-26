@@ -3947,6 +3947,126 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
 }
 
 #[test]
+fn ownership_take_conflicts_while_a_handoff_gate_is_held() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let gate = sessions.begin_handoff(&chat_id).expect("gate");
+        let err = call_cmd(
+            &setup,
+            "ownership.take",
+            "desk-1",
+            wire(&super::protocol::OwnershipTakeArgs {
+                chat_id: chat_id.clone(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::ipc::protocol::ErrorCode::Conflict,
+            "{err:?}"
+        );
+        drop(gate);
+        // released: the take proceeds once and moves ownership
+        let reply = call_cmd(
+            &setup,
+            "ownership.take",
+            "desk-1",
+            wire(&super::protocol::OwnershipTakeArgs {
+                chat_id: chat_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(to_json(reply)["epoch"], 2);
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_slow_follower_that_fills_its_queue_is_sent_a_resync_snapshot() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = std::sync::Arc::new(crate::agent::session::AgentSessions::with_timing(
+            crate::agent::session::Timing::default(),
+        ));
+        setup
+            .test_host
+            .set_chat_sessions(std::sync::Arc::clone(&sessions));
+        let token = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
+        let Connected::Welcome { mut client, .. } = ControlClient::connect(
+            setup.addr,
+            &setup.identity.pin,
+            &setup.identity.host_id,
+            Hello::with_token("desk-1", "Desk", &token),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Welcome");
+        };
+        let (sub_id, _snapshot) = client
+            .subscribe(
+                "follow",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let hub = sessions.follow_hub();
+        // do not read: the socket write blocks while the sink fills the 256-event queue
+        let big = "x".repeat(64 * 1024);
+        for seq in 1..=300u64 {
+            hub.publish(&crate::agent::events::AgentEventEnvelope {
+                chat_id: chat_id.clone(),
+                seq,
+                event: crate::agent::events::AgentEvent::Notice {
+                    text: big.clone(),
+                    lasting: false,
+                },
+            });
+        }
+        let mut saw_resync = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            let frame = tokio::time::timeout(Duration::from_secs(5), client.next_frame())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for the resync notice"))
+                .unwrap()
+                .unwrap();
+            match frame {
+                ControlFrame::Event(_) => continue,
+                ControlFrame::Subscribed(sub) if sub.id == sub_id => {
+                    let snap = to_json(sub.snapshot);
+                    assert_eq!(snap["resync"], true, "{snap}");
+                    saw_resync = true;
+                    break;
+                }
+                other => panic!("unexpected frame while draining: {other:?}"),
+            }
+        }
+        assert!(
+            saw_resync,
+            "the dropped follower received a resync snapshot"
+        );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
 fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
     rt().block_on(async {
         let setup = setup().await;
