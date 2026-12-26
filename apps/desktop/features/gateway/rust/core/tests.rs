@@ -90,6 +90,18 @@ fn new_chat(h: &mut Harness, now: u64, args: &str) -> (String, String) {
     (opened.last().unwrap().chat_id.clone(), link)
 }
 
+/// A project whose `project.md` declares `writer-project-agent: <agent>`.
+fn make_project_with_agent(h: &Harness, rel: &str, name: &str, agent: &str) {
+    h.make_project(rel, name);
+    let path = h.root.join(rel).join("project.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replacen("---\n", &format!("---\nwriter-project-agent: {agent}\n"), 1),
+    )
+    .unwrap();
+}
+
 /// A real host Settings-backed writer for the settings-failure tests: every write lands in the
 /// real atomic config file (or refuses while `fail` is set).
 struct FileSettings {
@@ -1119,6 +1131,127 @@ fn new_defaults_and_validation_and_commands_are_room_scoped() {
     assert!(sent_in(&h, "!ctrl").last().unwrap().contains("/new"));
     h.push(Harness::bound_message("!ctrl", ALICE, "/open"), T + 12);
     assert!(sent_in(&h, "!ctrl").last().unwrap().contains("usage:"));
+}
+
+#[test]
+fn new_uses_the_projects_default_agent_and_names_it() {
+    let mut h = pair_and_ready();
+    make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
+    let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
+    let (chat_id, _) = new_chat(&mut h, T, "Demo");
+    let opened = h.agent.opened();
+    let last = opened.last().unwrap();
+    assert_eq!(last.backend.as_deref(), Some("opencode"));
+    assert_eq!(last.project_path.as_deref(), Some("Projects/Demo"));
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(meta.backend.as_deref(), Some("opencode"));
+    let ctrl = sent_in(&h, "!ctrl");
+    assert!(
+        ctrl.iter().any(|b| b == "Agent: opencode"),
+        "the /new reply names the resolved agent: {ctrl:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
+        before,
+        "the gateway never rewrites project.md"
+    );
+}
+
+#[test]
+fn explicit_agent_argument_overrides_the_project_key() {
+    let mut h = pair_and_ready();
+    make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
+    let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
+    let (chat_id, _) = new_chat(&mut h, T, "Demo claude");
+    let last = h.agent.opened().last().cloned().unwrap();
+    assert_eq!(last.backend.as_deref(), Some("claude"));
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(meta.backend.as_deref(), Some("claude"));
+    assert!(sent_in(&h, "!ctrl").iter().any(|b| b == "Agent: claude"));
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn new_uses_the_default_projects_agent_and_gateway_default_agent_without_a_project() {
+    let mut h = pair_and_ready();
+    make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
+    h.push(Harness::bound_message("!ctrl", ALICE, "/project demo"), T + 1);
+    assert_eq!(h.engine.config().default_project, "Demo");
+    let (chat_id, _) = new_chat(&mut h, T + 2, "");
+    let last = h.agent.opened().last().cloned().unwrap();
+    assert_eq!(last.backend.as_deref(), Some("opencode"));
+    assert_eq!(last.project_path.as_deref(), Some("Projects/Demo"));
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(meta.backend.as_deref(), Some("opencode"));
+
+    // no project: gateway.default-agent (set by /agent) is used
+    let mut h = pair_and_ready();
+    h.push(Harness::bound_message("!ctrl", ALICE, "/agent opencode"), T + 1);
+    assert_eq!(h.engine.config().default_agent, "opencode");
+    let _ = new_chat(&mut h, T + 2, "");
+    assert_eq!(
+        h.agent.opened().last().unwrap().backend.as_deref(),
+        Some("opencode")
+    );
+}
+
+#[test]
+fn an_unknown_project_agent_falls_back_to_the_default_agent_with_a_reply_note() {
+    let mut h = pair_and_ready();
+    make_project_with_agent(&h, "Projects/Demo", "Demo", "stale-backend");
+    h.push(Harness::bound_message("!ctrl", ALICE, "/agent opencode"), T + 1);
+    let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
+    let (chat_id, _) = new_chat(&mut h, T + 2, "Demo");
+    let last = h.agent.opened().last().cloned().unwrap();
+    assert_eq!(last.backend.as_deref(), Some("opencode"));
+    let (_, text) = chat_store::load(&h.root, &chat_id).unwrap();
+    let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(meta.backend.as_deref(), Some("opencode"));
+    let ctrl = sent_in(&h, "!ctrl");
+    assert!(
+        ctrl.iter().any(|b| {
+            b.contains("Unknown project agent ignored") && b.contains("opencode")
+        }),
+        "a stale project key gets one reply note: {ctrl:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn agent_command_changes_the_default_without_writing_project_md() {
+    let mut h = pair_and_ready();
+    make_project_with_agent(&h, "Projects/Demo", "Demo", "opencode");
+    let before = std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap();
+    h.push(Harness::bound_message("!ctrl", ALICE, "/agent claude"), T + 1);
+    assert_eq!(h.engine.config().default_agent, "claude");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
+        before
+    );
+    // the project key still wins for that project, while an explicit /new argument wins over it
+    let _ = new_chat(&mut h, T + 2, "Demo");
+    assert_eq!(
+        h.agent.opened().last().unwrap().backend.as_deref(),
+        Some("opencode")
+    );
+    let _ = new_chat(&mut h, T + 3, "Demo claude");
+    assert_eq!(
+        h.agent.opened().last().unwrap().backend.as_deref(),
+        Some("claude")
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("Projects/Demo/project.md")).unwrap(),
+        before
+    );
 }
 
 #[test]

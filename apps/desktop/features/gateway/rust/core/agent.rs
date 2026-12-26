@@ -181,6 +181,10 @@ pub fn change_entries(summary: &TurnChangesSummary) -> Vec<ChangeEntry> {
 pub struct ProjectChoice {
     pub name: String,
     pub path: Option<String>,
+    /// The project's `writer-project-agent`, when it names a registered backend.
+    pub agent: Option<String>,
+    /// The project declared a `writer-project-agent` that names no registered backend.
+    pub unknown_agent: bool,
 }
 
 /// Resolve a project by name or path, case-insensitive, from the vault's project library.
@@ -197,6 +201,11 @@ pub fn resolve_project(root: &Path, name: &str) -> Result<ProjectChoice, String>
         .map(|p| ProjectChoice {
             name: p.info.name,
             path: Some(p.info.path),
+            agent: p.project_agent,
+            unknown_agent: p
+                .warnings
+                .iter()
+                .any(|w| w == crate::agent::project::PROJECT_AGENT_WARNING),
         })
         .ok_or_else(|| format!("No such project: {}", name.trim()))
 }

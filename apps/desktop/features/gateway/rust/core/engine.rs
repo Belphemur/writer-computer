@@ -209,6 +209,8 @@ pub(crate) enum CreateHook {
         project_path: Option<String>,
         backend: String,
         model: Option<String>,
+        /// The project's `writer-project-agent` was unknown or stale; the reply says so.
+        project_agent_ignored: bool,
     },
     Open {
         control_room: String,
@@ -1656,6 +1658,7 @@ impl Engine {
                         project_path,
                         backend,
                         model,
+                        project_agent_ignored,
                     } => {
                         let chat_id = uuid::Uuid::new_v4().to_string();
                         let created = self.create_chat_note(
@@ -1676,6 +1679,14 @@ impl Engine {
                                 self.state.set_chat_user(&chat_id, user);
                                 self.save_state();
                                 self.ensure_agent_open(&chat_id, &meta);
+                                self.queue_deliver(
+                                    &control_room,
+                                    &if project_agent_ignored {
+                                        format!("Unknown project agent ignored; using {backend}")
+                                    } else {
+                                        format!("Agent: {backend}")
+                                    },
+                                );
                                 self.queue_deliver(
                                     &control_room,
                                     &format!("https://matrix.to/#/{room}"),
@@ -3279,7 +3290,9 @@ impl Engine {
                 }
             }
         };
-        // resolve the agent backend
+        // resolve the agent backend: explicit argument -> the project's default agent when it
+        // is registered and live -> gateway.default-agent when live -> the core default
+        let mut project_agent_ignored = false;
         let backend = match agent_arg
             .as_deref()
             .map(str::trim)
@@ -3292,7 +3305,24 @@ impl Engine {
                     return;
                 }
             },
-            None => self.default_backend(),
+            None => {
+                let project_agent = project_choice.as_ref().and_then(|p| {
+                    if p.unknown_agent {
+                        project_agent_ignored = true;
+                    }
+                    match p.agent.as_deref() {
+                        Some(id) => match self.match_agent(id) {
+                            Some(live) => Some(live),
+                            None => {
+                                project_agent_ignored = true;
+                                None
+                            }
+                        },
+                        None => None,
+                    }
+                });
+                project_agent.unwrap_or_else(|| self.default_backend())
+            }
         };
         // the default model is stored with its backend and applies only when they match (G15)
         let model = (!self.config.default_model.trim().is_empty()
@@ -3309,6 +3339,7 @@ impl Engine {
                 project_path,
                 backend,
                 model,
+                project_agent_ignored,
             }),
         });
         let _ = now;
