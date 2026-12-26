@@ -1748,6 +1748,7 @@ impl Engine {
                         }
                     }
                     let mut wrong = false;
+                    let mut paired = false;
                     for msg in messages.into_iter().take(10) {
                         if msg.sender != sender || msg.room_id != room_id || !msg.encrypted {
                             continue;
@@ -1758,12 +1759,15 @@ impl Engine {
                             continue;
                         };
                         match self.try_pair(&msg, &code, now) {
-                            PairOutcome::Paired => break,
+                            PairOutcome::Paired => {
+                                paired = true;
+                                break;
+                            }
                             PairOutcome::Wrong => wrong = true,
                             PairOutcome::Throttled => {}
                         }
                     }
-                    if wrong && self.pairing_live.is_some() {
+                    if wrong && !paired && !self.pairing_pending && self.pairing_live.is_some() {
                         self.pairing_live = None;
                         self.request_pairing_leave(&room_id);
                         let _ = self.sync_mode(now);
@@ -1794,6 +1798,8 @@ impl Engine {
     /// detaches their rooms so no further output is delivered (issue #121 G9).
     pub fn set_config(&mut self, config: GatewayConfig, now: u64) {
         self.config = config;
+        // a confirmed host settings write resolves an earlier settings-write failure
+        self.settings_error = None;
         self.transport.set_allowlist(&self.config.allowlist);
         let removed: Vec<String> = self
             .state
@@ -1981,6 +1987,16 @@ impl Engine {
     /// Record a failed login settings write (the transport was rolled back).
     pub fn fail_login_settings(&mut self, detail: impl Into<String>) {
         self.fail_setting(detail);
+    }
+
+    /// Record a failed host settings write from a control command (`gateway.config.set`).
+    pub fn fail_settings_write(&mut self, detail: impl Into<String>) {
+        self.fail_setting(detail);
+    }
+
+    /// Confirm a successful host settings write from a control command.
+    pub fn confirm_settings_written(&mut self) {
+        self.settings_error = None;
     }
 
     /// Commit a successful login whose host settings are already saved: apply the entries to the
@@ -2466,6 +2482,8 @@ impl Engine {
         // leave or join of a bound room so `/open` does not hand back a room the user left.
         if !m.encrypted {
             self.counters.refused_unencrypted += 1;
+            self.counters.ignored += 1;
+            return;
         }
         self.counters.ignored += 1;
         let mut state_changed = false;

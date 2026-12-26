@@ -657,17 +657,31 @@ fn handle_control_with(
                     .and_then(|rt| rt.engine())
                     .map(|engine| engine.lock().default_backend())
                     .unwrap_or_else(|| "claude".to_string());
-                core::control::config_set_typed(&io, set.clone(), &live_default)
-                    .map_err(|e| match e {
-                        core::control::ConfigSetError::Invalid(msg) => invalid(msg),
-                        core::control::ConfigSetError::Write
-                        | core::control::ConfigSetError::Internal => internal(e.to_string()),
-                    })
-                    .inspect(|_| {
+                match core::control::config_set_typed(&io, set.clone(), &live_default) {
+                    Ok(view) => {
                         if let Some(rt) = live.as_ref() {
                             rt.apply_config(host);
+                            if let Some(engine) = rt.engine() {
+                                engine.lock().confirm_settings_written();
+                            }
                         }
-                    })
+                        Ok(view)
+                    }
+                    Err(e) => {
+                        if matches!(e, core::control::ConfigSetError::Write) {
+                            if let Some(engine) = live.as_ref().and_then(|rt| rt.engine()) {
+                                engine
+                                    .lock()
+                                    .fail_settings_write("the gateway settings could not be saved");
+                            }
+                        }
+                        Err(match e {
+                            core::control::ConfigSetError::Invalid(msg) => invalid(msg),
+                            core::control::ConfigSetError::Write
+                            | core::control::ConfigSetError::Internal => internal(e.to_string()),
+                        })
+                    }
+                }
             }
             _ => Err(invalid("config arguments must be typed")),
         },

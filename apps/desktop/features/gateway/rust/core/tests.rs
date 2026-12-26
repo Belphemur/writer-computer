@@ -693,6 +693,49 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
 }
 
 #[test]
+fn a_wrong_then_valid_pair_batch_pairs_without_leaving_the_room() {
+    let mut h = Harness::configured();
+    h.login();
+    let issued = h.engine.issue_pairing_code(T).unwrap();
+    let wrong = if issued.code == "ABCDEFGH" {
+        "23ABCDEF"
+    } else {
+        "ABCDEFGH"
+    };
+    let msg = |event_id: &str, body: String| MessageEvent {
+        room_id: "!pair".into(),
+        event_id: event_id.into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body,
+    };
+    h.transport.set_join_messages(
+        "!pair",
+        vec![
+            msg("$wrong", format!("/pair {wrong}")),
+            msg("$right", format!("/pair {}", issued.code)),
+        ],
+    );
+    h.push(Harness::invite("!pair", ALICE, true), T);
+    assert!(
+        h.transport.left().is_empty(),
+        "the paired room must not be left: {:?}",
+        h.transport.left()
+    );
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!pair"));
+    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.config().allowed(ALICE));
+    let sent = sent_in(&h, "!pair");
+    assert_eq!(
+        sent.iter().filter(|b| *b == "Paired.").count(),
+        1,
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn the_per_sender_join_cap_refuses_the_fourth_invite_not_a_live_pairing_room() {
     let mut h = Harness::configured();
     h.login();
@@ -3153,6 +3196,29 @@ fn leaving_the_control_dm_allows_a_new_dm_invite() {
 }
 
 #[test]
+fn an_unencrypted_membership_event_is_counted_and_ignored() {
+    let mut h = pair_and_ready();
+    let refused_before = h.engine.counters.refused_unencrypted;
+    let ignored_before = h.engine.counters.ignored;
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!ctrl"));
+    h.push(
+        TransportEvent::Membership(MembershipEvent {
+            room_id: "!ctrl".into(),
+            user_id: ALICE.into(),
+            left: true,
+            sender: ALICE.into(),
+            sender_device: Some("USERDEV".into()),
+            device_verified: true,
+            encrypted: false,
+        }),
+        T + 1,
+    );
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!ctrl"));
+    assert_eq!(h.engine.counters.refused_unencrypted, refused_before + 1);
+    assert_eq!(h.engine.counters.ignored, ignored_before + 1);
+}
+
+#[test]
 fn a_replacement_dm_invite_replaces_the_old_control_room() {
     let mut h = pair_and_ready();
     h.push(Harness::invite("!dm-new", ALICE, true), T + 1);
@@ -3467,6 +3533,115 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
 }
 
 #[test]
+fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
+    use super::config::GatewayConfig;
+    use super::engine::Engine;
+    use super::test_support::{bare_host, FakeAgent};
+    use crate::features::gateway::matrix::MatrixTransport;
+    use crate::features::gateway::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+    std::fs::write(
+        data.path().join("gateway/state.json"),
+        serde_json::json!({
+            "chats": {},
+            "users": {},
+            "rooms": {},
+            "pairing_room": "!orphan"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host = bare_host(data.path(), &root);
+    // no session.json: the real adapter has no client and cannot leave the room
+    let transport =
+        std::sync::Arc::new(MatrixTransport::new(data.path(), "writer-server".into()).unwrap());
+    let queue: std::sync::Arc<Mutex<VecDeque<(String, super::agent::AgentNotification)>>> =
+        std::sync::Arc::new(Mutex::new(VecDeque::new()));
+    let q2 = std::sync::Arc::clone(&queue);
+    let notify = std::sync::Arc::new(move |chat: String, n: super::agent::AgentNotification| {
+        q2.lock().push_back((chat, n));
+    });
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "dev-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        std::sync::Arc::new(FakeAgent::new()),
+        None,
+        std::sync::Arc::new(|_| {}),
+        notify,
+    )
+    .unwrap();
+    assert_eq!(engine.state().pairing_room.as_deref(), Some("!orphan"));
+    assert!(engine.wants_worker(1_000));
+    let engine = std::sync::Arc::new(Mutex::new(engine));
+    let clock_val = std::sync::Arc::new(AtomicU64::new(1_000));
+    let clock = std::sync::Arc::clone(&clock_val);
+    let rt = std::sync::Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: std::sync::Arc::new(move || clock.load(Ordering::SeqCst)),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        worker_starts: AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(std::sync::Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    rt.sync_pass(&engine, 1_000);
+    assert_eq!(
+        engine.lock().state().pairing_room.as_deref(),
+        Some("!orphan"),
+        "a leave with no client is not a successful leave"
+    );
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data.path().join("gateway/state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["pairing_room"], "!orphan");
+    assert!(
+        engine.lock().wants_worker(1_000),
+        "the pending leave retry keeps the worker wanted"
+    );
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
 fn the_default_model_is_stored_with_its_backend_and_only_applies_there() {
     let mut h = pair_and_ready();
     h.agent.set_models_list("claude", vec!["claude-x".into()]);
@@ -3494,6 +3669,160 @@ fn the_default_model_is_stored_with_its_backend_and_only_applies_there() {
     h.make_project("Projects/Demo", "Demo");
     let _ = new_chat(&mut h, T + 5, "Demo opencode");
     assert_eq!(h.agent.opened().pop().unwrap().model, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_clears_a_settings_error_and_a_write_failure_records_it() {
+    use super::config::GatewayConfig;
+    use super::engine::Engine;
+    use super::test_support::{bare_host, FakeAgent, FakeTransport, RecordingSettings};
+    use crate::features::gateway::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    std::fs::write(
+        root.join("Projects/Demo/project.md"),
+        "---\ncopilot-project-id: Demo-id\ncopilot-project-name: Demo\n---\n",
+    )
+    .unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = std::sync::Arc::new(FakeTransport::new());
+    let agent = std::sync::Arc::new(FakeAgent::new());
+    let settings = std::sync::Arc::new(RecordingSettings::default());
+    let queue: std::sync::Arc<Mutex<VecDeque<(String, super::agent::AgentNotification)>>> =
+        std::sync::Arc::new(Mutex::new(VecDeque::new()));
+    let notify = std::sync::Arc::new(|_: String, _: super::agent::AgentNotification| {});
+    let on_write = std::sync::Arc::new(|_: &std::path::Path| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            allowlist: vec![ALICE.into()],
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "dev-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        agent,
+        Some(settings.clone()),
+        on_write,
+        notify,
+    )
+    .unwrap();
+    // seed a live control room and fail a /project settings write
+    engine
+        .login(
+            super::transport::LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1,
+        )
+        .unwrap();
+    let issued = engine.issue_pairing_code(T).unwrap();
+    let msg = MessageEvent {
+        room_id: "!ctrl".into(),
+        event_id: "$pair".into(),
+        sender: ALICE.into(),
+        sender_device: None,
+        device_verified: false,
+        encrypted: true,
+        body: format!("/pair {}", issued.code),
+    };
+    transport.set_join_messages("!ctrl", vec![msg]);
+    engine.handle_transport_event(Harness::invite("!ctrl", ALICE, true), T);
+    engine.pump_local(T);
+    assert_eq!(engine.state().control_room_of(ALICE), Some("!ctrl"));
+    *settings.fail.lock() = true;
+    engine.handle_transport_event(
+        Harness::bound_message("!ctrl", ALICE, "/project demo"),
+        T + 1,
+    );
+    engine.pump_local(T + 1);
+    assert!(engine.status(T + 1).last_error.is_some());
+    assert_eq!(
+        engine.status(T + 1).last_error.as_deref(),
+        Some("settings write failed")
+    );
+    let engine = std::sync::Arc::new(Mutex::new(engine));
+    let rt = std::sync::Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: std::sync::Arc::new(|| T + 2),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        worker_starts: AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(std::sync::Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    // a successful gateway.config.set clears the stale settings error
+    let ok = crate::features::gateway::handle_control_with(
+        &host,
+        Some(std::sync::Arc::clone(&rt)),
+        "gateway.config.set",
+        &crate::control::protocol::ControlArgs::Config(
+            serde_json::from_value(serde_json::json!({"defaultProject": "Demo"})).unwrap(),
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok["defaultProject"], "Demo");
+    assert_eq!(engine.lock().status(T + 2).last_error, None);
+    // a failed host settings write answers internal and records the failure class
+    let original = std::fs::metadata(data.path()).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_mode(0o555);
+    std::fs::set_permissions(data.path(), read_only).unwrap();
+    let result = crate::features::gateway::handle_control_with(
+        &host,
+        Some(std::sync::Arc::clone(&rt)),
+        "gateway.config.set",
+        &crate::control::protocol::ControlArgs::Config(
+            serde_json::from_value(serde_json::json!({"defaultProject": "Other"})).unwrap(),
+        ),
+    );
+    std::fs::set_permissions(data.path(), original).unwrap();
+    let err = result.unwrap().unwrap_err();
+    assert_eq!(err.code, crate::ipc::protocol::ErrorCode::Internal);
+    assert_eq!(
+        engine.lock().status(T + 3).last_error.as_deref(),
+        Some("the gateway settings could not be saved")
+    );
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
 }
 
 #[test]

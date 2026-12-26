@@ -156,6 +156,34 @@ struct IncomingVerification {
 /// dropped after a few failed lookups so an attacker or stale request cannot grow it forever.
 const VERIFICATION_INCOMING_MAX: usize = 32;
 const VERIFICATION_INCOMING_MAX_ATTEMPTS: u32 = 4;
+/// Cap on the accepted verification-request vector (incoming is bounded too); the oldest
+/// request is dropped when full and terminal requests are pruned every pass.
+const VERIFICATION_REQUESTS_MAX: usize = 32;
+
+/// The terminal-state fact the request-vector cap needs; implemented for the SDK handle and test
+/// fakes.
+trait VerificationRequestEntry {
+    fn is_terminal(&self) -> bool;
+}
+
+impl VerificationRequestEntry for VerificationRequest {
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self.state(),
+            VerificationRequestState::Done | VerificationRequestState::Cancelled(_)
+        )
+    }
+}
+
+/// Prune terminal requests and keep the vector bounded: drop the oldest non-terminal entry when
+/// the cap is reached before pushing the new one.
+fn push_verification_request<T: VerificationRequestEntry>(requests: &mut Vec<T>, request: T) {
+    requests.retain(|r| !r.is_terminal());
+    if requests.len() >= VERIFICATION_REQUESTS_MAX {
+        requests.remove(0);
+    }
+    requests.push(request);
+}
 
 #[derive(Default)]
 struct VerificationState {
@@ -196,6 +224,15 @@ impl VerificationState {
         if attempts < VERIFICATION_INCOMING_MAX_ATTEMPTS {
             self.push_incoming(user, flow, attempts);
         }
+    }
+
+    fn push_request(&mut self, request: VerificationRequest) {
+        push_verification_request(&mut self.requests, request);
+    }
+
+    fn prune_terminal_requests(&mut self) {
+        self.requests
+            .retain(|r| !VerificationRequestEntry::is_terminal(r));
     }
 }
 
@@ -946,6 +983,7 @@ async fn accept_transitioned_sas(
 }
 
 async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
+    inner.verification.lock().prune_terminal_requests();
     let allowlist = inner.allowlist.lock().clone();
     let incoming: Vec<IncomingVerification> = {
         let mut v = inner.verification.lock();
@@ -983,7 +1021,7 @@ async fn drive_verification(inner: &Arc<Inner>, client: &Client) {
                 }
                 let mut v = inner.verification.lock();
                 if !v.requests.iter().any(|r| r.flow_id() == flow) {
-                    v.requests.push(request);
+                    v.push_request(request);
                 }
             }
             Some(None) | None => retry.push((user, flow, attempts + 1)),
@@ -1734,11 +1772,18 @@ impl GatewayTransport for MatrixTransport {
         self.bounded(async move {
             let client = match inner.client.lock().clone() {
                 Some(c) => c,
-                None => return Ok(()),
+                None => {
+                    // no session/client to leave with: a real room was not left, so the caller
+                    // keeps its persisted pairing room and retries
+                    return Err(err(
+                        TransportErrorKind::Unconfigured,
+                        "no matrix session to leave the room",
+                    ));
+                }
             };
             let rid: matrix_sdk::ruma::OwnedRoomId = match room_id.parse() {
                 Ok(r) => r,
-                Err(_) => return Ok(()),
+                Err(_) => return Err(err(TransportErrorKind::Refused, "invalid room id")),
             };
             let Some(room) = client.get_room(&rid) else {
                 return Ok(());
@@ -1755,8 +1800,12 @@ impl GatewayTransport for MatrixTransport {
     }
 
     fn decline_invite(&self, room_id: &str) -> Result<(), TransportError> {
-        // leave + forget (idempotent, NotFound ignored) and clear the invite bookkeeping
-        self.leave_room(room_id)
+        // leave + forget (idempotent, NotFound ignored) and clear the invite bookkeeping; with
+        // no session there is nothing to leave, so declining stays harmless
+        match self.leave_room(room_id) {
+            Err(e) if e.kind == TransportErrorKind::Unconfigured => Ok(()),
+            other => other,
+        }
     }
 
     fn send_message(&self, room_id: &str, body: &str) -> Result<EventId, TransportError> {
@@ -2414,6 +2463,63 @@ mod tests {
         assert!(v.incoming.is_empty(), "stuck flow was not dropped");
         assert!(attempts <= VERIFICATION_INCOMING_MAX_ATTEMPTS + 1);
         assert_eq!(attempts, VERIFICATION_INCOMING_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn leave_room_without_a_session_reports_unconfigured_and_decline_stays_harmless() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
+        let e = t.leave_room("!orphan").unwrap_err();
+        assert_eq!(e.kind, TransportErrorKind::Unconfigured);
+        t.inner.invite_ok.lock().insert("!inv".into(), true);
+        t.decline_invite("!inv").unwrap();
+        assert!(t.inner.invite_ok.lock().is_empty());
+    }
+
+    struct FakeRequest {
+        flow: String,
+        terminal: bool,
+    }
+
+    impl VerificationRequestEntry for FakeRequest {
+        fn is_terminal(&self) -> bool {
+            self.terminal
+        }
+    }
+
+    #[test]
+    fn accepted_verification_requests_are_capped_and_terminal_ones_pruned() {
+        let mut requests: Vec<FakeRequest> = Vec::new();
+        for i in 0..VERIFICATION_REQUESTS_MAX + 10 {
+            push_verification_request(
+                &mut requests,
+                FakeRequest {
+                    flow: format!("flow-{i}"),
+                    terminal: false,
+                },
+            );
+        }
+        assert_eq!(requests.len(), VERIFICATION_REQUESTS_MAX);
+        assert_eq!(requests.first().unwrap().flow, "flow-10");
+        assert!(requests.iter().all(|r| r.flow != "flow-0"));
+        // a terminal request is pruned when the next one arrives
+        push_verification_request(
+            &mut requests,
+            FakeRequest {
+                flow: "done".into(),
+                terminal: true,
+            },
+        );
+        push_verification_request(
+            &mut requests,
+            FakeRequest {
+                flow: "next".into(),
+                terminal: false,
+            },
+        );
+        assert!(requests.len() <= VERIFICATION_REQUESTS_MAX);
+        assert!(requests.iter().all(|r| r.flow != "done"));
+        assert_eq!(requests.last().unwrap().flow, "next");
     }
 
     #[test]

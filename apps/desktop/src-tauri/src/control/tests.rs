@@ -4446,10 +4446,7 @@ fn a_one_shot_control_session_does_not_evict_the_persistent_ask_target() {
             }
         };
         persistent
-            .reply_ask(
-                ask.id,
-                Ok(wire(&serde_json::json!({"accepted": true}))),
-            )
+            .reply_ask(ask.id, Ok(wire(&serde_json::json!({"accepted": true}))))
             .await
             .unwrap();
         let reply = tokio::task::spawn_blocking(move || ask_thread.join().unwrap())

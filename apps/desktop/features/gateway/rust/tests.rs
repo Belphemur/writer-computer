@@ -1680,7 +1680,7 @@ fn gateway_boundary_violations(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (path, raw) in files {
         let name = path.rsplit('/').next().unwrap_or(path);
-        if name == "tests.rs" || name.ends_with("_tests.rs") {
+        if name == "tests.rs" || name == "test_support.rs" || name.ends_with("_tests.rs") {
             continue;
         }
         let text: String = gateway_production(raw)
@@ -1757,12 +1757,18 @@ fn only_the_matrix_adapter_imports_matrix_sdk_and_the_core_is_tauri_free() {
     assert!(found.iter().any(|v| v.contains("rust/core/bad.rs")));
     assert!(found.iter().any(|v| v.contains("rust/core/tauri.rs")));
     assert!(!found.iter().any(|v| v.contains("rust/matrix/ok.rs")));
-    // test-only sections are stripped before the scan
+    // test-only sections are stripped before the scan; a production filename proves the sample
+    // passes through stripping, never through the test-file name skip
     let test_only = vec![(
-        "rust/core/tests.rs".to_string(),
+        "rust/core/embedded.rs".to_string(),
         "#[cfg(test)]\nmod tests { use matrix_sdk::Client; }".to_string(),
     )];
     assert!(gateway_boundary_violations(&test_only).is_empty());
+    let unstripped = vec![(
+        "rust/core/embedded.rs".to_string(),
+        "use matrix_sdk::Client;".to_string(),
+    )];
+    assert!(!gateway_boundary_violations(&unstripped).is_empty());
 }
 
 #[test]
