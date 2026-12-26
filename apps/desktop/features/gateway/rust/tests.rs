@@ -865,6 +865,162 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
 }
 
 #[test]
+fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
+    use super::core::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink};
+    use super::core::test_support::bare_host_with;
+    use crate::agent::chat_store::{self, ExpectedWriter};
+    use crate::config::ConfigValue;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    if !std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        eprintln!("skipped: node not installed");
+        return;
+    }
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
+        .canonicalize()
+        .unwrap();
+    let log = data.path().join("fake-claude.log");
+    let fake_home = data.path().join("fake-claude-home");
+    let wrapper = data.path().join("fake-claude.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
+            log.display(),
+            fake_home.display(),
+            fake.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // enable the gateway feature so the runtime builds its host agent with the real 500 ms note
+    // writer debounce (mod.rs `Duration::from_millis(500)`)
+    let host = bare_host_with(
+        data.path(),
+        &root,
+        &[
+            (
+                "agent.binary-path",
+                ConfigValue::String(wrapper.to_string_lossy().into_owned()),
+            ),
+            ("agent.effort", ConfigValue::String("high".into())),
+            ("features.gateway.enabled", ConfigValue::Bool(true)),
+        ],
+    );
+    let rt = super::runtime(&host).expect("the gateway runtime started");
+    let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
+    let device_id = crate::device::existing_id(data.path()).unwrap();
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let md = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Resync\"\n---\n");
+    chat_store::save_with(
+        &root,
+        &chat_id,
+        &md,
+        Some("Resync"),
+        &ExpectedWriter::none(),
+        &chat_store::Quiet,
+    )
+    .unwrap();
+    chat_store::claim_if_unowned(&root, &chat_id, &device_id, 1_000, &chat_store::Quiet).unwrap();
+    let (tx, rx) = mpsc::channel::<AgentNotification>();
+    let sink: AgentSink = Arc::new(move |n| {
+        let _ = tx.send(n);
+    });
+    host_agent.open(
+        AgentOpen {
+            root: root.clone(),
+            label: crate::serve::SERVE_LABEL.to_string(),
+            chat_id: chat_id.clone(),
+            project_path: None,
+            backend: Some("claude".into()),
+            model: None,
+        },
+        sink,
+    );
+    host_agent.send(&chat_id, "hello").unwrap();
+    // wait for the turn's finish notification: at this instant the writer slot is dirty and the
+    // note on disk still lacks the reply (the 500 ms debounce has not elapsed)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let finished_at = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(AgentNotification::TurnFinished { .. }) => break Instant::now(),
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "the fake turn never finished")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the sink disconnected"),
+        }
+    };
+    let on_disk = chat_store::load(&root, &chat_id).unwrap().1;
+    assert!(
+        !on_disk.contains("FAKE-CLAUDE-REPLY"),
+        "the writer is still debouncing: {on_disk}"
+    );
+    // the resync path reads the note through the control `chat.read`: it must flush the host
+    // note writer first instead of returning the stale note
+    let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
+        std::sync::Arc::new(host.clone()),
+        data.path().to_path_buf(),
+        root.clone(),
+        Vec::new(),
+    ));
+    let endpoint = crate::control::commands::find("chat.read").unwrap();
+    let ctx = crate::control::commands::control_ctx(&control_host, root.clone(), endpoint);
+    let call = crate::ipc::registry::Call::from_ctx(
+        ctx,
+        rmpv::Value::Nil,
+        crate::ipc::registry::Origin::Control {
+            device_id: "desk-1".into(),
+        },
+    );
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = tokio_rt
+        .block_on(crate::control::commands::ChatReadCmd.call(
+            call,
+            crate::control::protocol::ChatReadArgs {
+                chat_id: chat_id.clone(),
+            },
+        ))
+        .unwrap();
+    assert!(
+        reply.markdown.contains("FAKE-CLAUDE-REPLY"),
+        "chat.read returned the stale note without flushing the writer: {}",
+        reply.markdown
+    );
+    assert!(
+        finished_at.elapsed() < Duration::from_millis(500),
+        "chat.read waited for the debounce instead of flushing ({:?})",
+        finished_at.elapsed()
+    );
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
+}
+
+#[test]
 fn card_helpers_and_unknown_commands_are_scoped() {
     use super::core::test_support::pair_alice;
     assert!(matches!(

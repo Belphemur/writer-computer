@@ -164,6 +164,14 @@ impl HostAgent {
         self.writer.lock().is_some()
     }
 
+    /// Flush a chat's pending note write now (a control read must see a finished turn before the
+    /// debounce elapses). No-op when no writer or slot exists.
+    pub fn flush_chat(&self, chat_id: &str) {
+        if let Some(writer) = self.existing_writer() {
+            let _ = writer.flush(chat_id);
+        }
+    }
+
     /// Open the chat's writer slot from the note on disk (lazy: the first send or session start
     /// of a chat). A missing or unreadable note leaves the slot closed (nothing to write).
     fn ensure_writer_slot(&self, open: &AgentOpen) {

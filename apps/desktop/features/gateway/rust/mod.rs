@@ -954,6 +954,16 @@ impl Feature for Gateway {
             engine.lock().forget_chat(chat_id);
         }
     }
+
+    fn flush_host_chat(&self, host: &dyn Host, chat_id: &str) {
+        let Some(rt) = runtime(host) else {
+            return;
+        };
+        let Some(agent) = rt.inner.lock().host_agent.clone() else {
+            return;
+        };
+        agent.flush_chat(chat_id);
+    }
 }
 
 #[cfg(test)]

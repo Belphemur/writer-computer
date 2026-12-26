@@ -1544,8 +1544,13 @@ impl Rpc for ChatReadCmd {
         Box::pin(async move {
             let data_dir = call_data_dir(&ctx)?;
             let root = call_vault_root(&ctx)?;
+            let host = ctx.host.clone();
             let chat_id = args.chat_id;
             blocking(move || {
+                // a resync read must observe the host's note writer even inside its debounce
+                if let Some(feature_host) = host.feature_host() {
+                    crate::features::flush_host_chat(feature_host.as_ref(), &chat_id);
+                }
                 let host_device = host_device_id(&data_dir)?;
                 let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
                 Ok(ChatReadReply { markdown, summary })

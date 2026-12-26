@@ -467,6 +467,11 @@ pub trait Feature: Send + Sync {
     /// the handoff uses instead of naming the feature's session store.
     fn close_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
 
+    /// Flush a host-owned chat's pending note write before the control channel reads the note
+    /// (the gateway's host agent flushes its `ChatNoteWriter` slot past the debounce). The
+    /// neutral seam beside [`close_host_chat`], walked the same way.
+    fn flush_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
+
     /// Secret names an agent chat of this feature asked for and the host has not answered yet
     /// (names only, never values): the gateway's pending `SecretRequest`s for the control channel.
     fn pending_secret_names(&self, _host: &dyn Host) -> Vec<String> {
@@ -1763,6 +1768,22 @@ pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
         };
         if lifecycle::is_started(&features, &id) {
             f.close_host_chat(host, chat_id);
+        }
+    }
+}
+
+/// Flush a host-owned chat's pending note write through whichever live host feature owns its
+/// note writer (the gateway's host agent). No feature names are read here.
+pub fn flush_host_chat(host: &dyn Host, chat_id: &str) {
+    let Some(features) = host.features() else {
+        return;
+    };
+    for f in registry() {
+        let Some(id) = f.manifest().ok().map(|m| m.id) else {
+            continue;
+        };
+        if lifecycle::is_started(&features, &id) {
+            f.flush_host_chat(host, chat_id);
         }
     }
 }

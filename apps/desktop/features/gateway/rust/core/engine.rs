@@ -673,17 +673,22 @@ impl Engine {
         let state = GatewayState::load(&gateway_dir)?;
         transport.set_allowlist(&config.allowlist);
         let mut outbox = VecDeque::new();
-        // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21)
+        // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21).
+        // Logged out there is nothing to leave with, so arm it without burning an attempt: a
+        // later login re-arms/retries it.
+        let logged_in = transport.status().logged_in;
         let pairing_leave = state.pairing_room.clone().map(|room| {
-            outbox.push_back(EngineAction::LeaveRoom {
-                room: room.clone(),
-                notice: None,
-            });
+            if logged_in {
+                outbox.push_back(EngineAction::LeaveRoom {
+                    room: room.clone(),
+                    notice: None,
+                });
+            }
             PendingPairingLeave {
                 room,
-                attempts: 1,
+                attempts: if logged_in { 1 } else { 0 },
                 next_at: 0,
-                in_flight: true,
+                in_flight: logged_in,
             }
         });
         let engine = Self {
@@ -1863,6 +1868,26 @@ impl Engine {
                 }
             }
         }
+        if self.mode != ConnectionMode::Idle {
+            self.rearm_pairing_leave();
+        }
+    }
+
+    /// Re-arm a persisted pairing-room leave that earlier retries gave up on, once a session can
+    /// actually leave the room. Never touches one already armed; the attempt cap still bounds
+    /// genuine network failures while logged in.
+    fn rearm_pairing_leave(&mut self) {
+        if self.pairing_leave.is_some() || !self.transport.status().logged_in {
+            return;
+        }
+        if let Some(room) = self.state.pairing_room.clone() {
+            self.pairing_leave = Some(PendingPairingLeave {
+                room,
+                attempts: 0,
+                next_at: 0,
+                in_flight: false,
+            });
+        }
     }
 
     /// Ask the transport to match the desired mode; records the class of a failure.
@@ -2013,6 +2038,8 @@ impl Engine {
         self.clear_error();
         self.synced = false;
         self.sync_mode(now);
+        self.rearm_pairing_leave();
+        self.retry_pairing_leave(now);
     }
 
     /// Record a class-only transport failure on the `gateway.status` error field.
@@ -3039,6 +3066,9 @@ impl Engine {
     }
 
     fn retry_pairing_leave(&mut self, now: u64) {
+        if !self.transport.status().logged_in {
+            return;
+        }
         let Some(p) = self.pairing_leave.as_ref() else {
             return;
         };

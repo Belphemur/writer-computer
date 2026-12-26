@@ -3420,6 +3420,8 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         .unwrap();
         let host = bare_host(data.path(), &root);
         let transport = std::sync::Arc::new(FakeTransport::new());
+        // a working session: the persisted leave runs on the next start
+        transport.set_logged_in(true);
         if fail_first_leave {
             transport.fail_next_leaves(1);
         }
@@ -3448,7 +3450,7 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
             notify,
         )
         .unwrap();
-        assert!(!transport.status().logged_in, "the session is unlogged");
+        assert!(transport.status().logged_in, "the session is logged in");
         assert_eq!(
             engine.state().pairing_room.as_deref(),
             Some("!orphan"),
@@ -3505,7 +3507,7 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         assert_eq!(
             transport.left(),
             vec!["!orphan".to_string()],
-            "the orphan leave ran with an Idle/unlogged session"
+            "the orphan leave ran on the next start with a session"
         );
         assert!(engine.lock().state().pairing_room.is_none());
         assert!(
@@ -3530,6 +3532,231 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
     };
     run(false);
     run(true);
+}
+
+#[test]
+fn an_exhausted_pairing_leave_rearms_on_a_later_login() {
+    use super::config::GatewayConfig;
+    use super::engine::Engine;
+    use super::test_support::{bare_host, FakeAgent, FakeTransport};
+    use super::transport::{LoginRequest, TransportErrorKind};
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+    std::fs::write(
+        data.path().join("gateway/state.json"),
+        serde_json::json!({
+            "chats": {},
+            "users": {},
+            "rooms": {},
+            "pairing_room": "!orphan"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _host = bare_host(data.path(), &root);
+    let transport = std::sync::Arc::new(FakeTransport::new());
+    transport.set_logged_in(true);
+    // genuine network failures while logged in still hit the attempt cap
+    transport.fail_leaves_with(TransportErrorKind::Network);
+    let notify = std::sync::Arc::new(|_: String, _: super::agent::AgentNotification| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "dev-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        std::sync::Arc::new(FakeAgent::new()),
+        None,
+        std::sync::Arc::new(|_| {}),
+        notify,
+    )
+    .unwrap();
+    // drain the initial action and every backoff retry until the cap gives up
+    for i in 0..12 {
+        let now = 1_000 + i * 60_000;
+        engine.tick(now);
+        engine.pump_local(now);
+    }
+    assert_eq!(
+        transport.leave_attempts(),
+        8,
+        "logged-in network failures are capped (NOTICE_RETRY_MAX)"
+    );
+    assert_eq!(
+        engine.state().pairing_room.as_deref(),
+        Some("!orphan"),
+        "the persisted room survives the exhausted leave"
+    );
+    // a later login re-arms the leave and it succeeds once the network is back
+    transport.clear_leave_error();
+    engine
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            1_000_000,
+        )
+        .unwrap();
+    engine.pump_local(1_000_000);
+    assert_eq!(
+        transport.left(),
+        vec!["!orphan".to_string()],
+        "the re-armed leave runs after login"
+    );
+    assert!(engine.state().pairing_room.is_none());
+}
+
+#[test]
+fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_room() {
+    use super::config::GatewayConfig;
+    use super::engine::Engine;
+    use super::test_support::{bare_host, FakeAgent, FakeTransport};
+    use super::transport::{GatewayTransport, LoginRequest, TransportErrorKind};
+    use crate::features::gateway::{GatewayRuntime, RuntimeInner};
+    use crate::features::host::Host;
+    use crate::features::scope::Spawner;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::create_dir_all(data.path().join("gateway")).unwrap();
+    std::fs::write(
+        data.path().join("gateway/state.json"),
+        serde_json::json!({
+            "chats": {},
+            "users": {},
+            "rooms": {},
+            "pairing_room": "!orphan"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host = bare_host(data.path(), &root);
+    let transport = std::sync::Arc::new(FakeTransport::new());
+    // logged out, every leave answers Unconfigured exactly like the Matrix adapter
+    transport.fail_leaves_with(TransportErrorKind::Unconfigured);
+    let queue: std::sync::Arc<Mutex<VecDeque<(String, super::agent::AgentNotification)>>> =
+        std::sync::Arc::new(Mutex::new(VecDeque::new()));
+    let notify = std::sync::Arc::new(|_: String, _: super::agent::AgentNotification| {});
+    let mut engine = Engine::new(
+        GatewayConfig {
+            homeserver: "https://m.example".into(),
+            bot_user: "@bot:m.example".into(),
+            ..Default::default()
+        },
+        data.path(),
+        root.clone(),
+        crate::serve::SERVE_LABEL.to_string(),
+        "dev-1".into(),
+        "writer-server".into(),
+        transport.clone(),
+        std::sync::Arc::new(FakeAgent::new()),
+        None,
+        std::sync::Arc::new(|_| {}),
+        notify,
+    )
+    .unwrap();
+    assert!(!transport.status().logged_in);
+    // tick past the whole backoff window (~51 s) while logged out: no attempt is burned and the
+    // leave stays armed, keeping the worker wanted
+    for i in 0..120 {
+        let now = 1_000 + i * 1_000;
+        engine.tick(now);
+        engine.pump_local(now);
+    }
+    assert_eq!(
+        transport.leave_attempts(),
+        0,
+        "logged out, the leave is not attempted"
+    );
+    assert!(transport.left().is_empty());
+    assert_eq!(
+        engine.state().pairing_room.as_deref(),
+        Some("!orphan"),
+        "the persisted room stays until the leave succeeds"
+    );
+    assert!(
+        engine.wants_worker(200_000),
+        "the armed leave keeps the worker wanted"
+    );
+    assert_eq!(
+        engine.status(200_000).last_error,
+        None,
+        "no failed leave class was recorded while logged out"
+    );
+
+    // a later login re-arms and retries the leave; with a working session it succeeds
+    transport.clear_leave_error();
+    let engine = std::sync::Arc::new(Mutex::new(engine));
+    let rt = std::sync::Arc::new(GatewayRuntime {
+        host: host.clone_host(),
+        spawner: Spawner::detached(),
+        queue,
+        reconcile_pending: AtomicBool::new(false),
+        clock: std::sync::Arc::new(|| 200_000),
+        pump_lock: Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+        login_lock: Mutex::new(()),
+        worker_starts: std::sync::atomic::AtomicU64::new(0),
+        inner: Mutex::new(RuntimeInner {
+            label: crate::serve::SERVE_LABEL.to_string(),
+            root: Some(root.clone()),
+            engine: Some(std::sync::Arc::clone(&engine)),
+            host_agent: None,
+            worker_running: false,
+            worker_generation: 0,
+            stopped: false,
+            init_error: None,
+        }),
+    });
+    engine
+        .lock()
+        .login(
+            LoginRequest {
+                homeserver: "https://m.example".into(),
+                user: "@bot:m.example".into(),
+                password: Some("pw".into()),
+                access_token: None,
+            },
+            200_000,
+        )
+        .unwrap();
+    engine.lock().pump_local(200_000);
+    rt.sync_pass(&engine, 200_000);
+    assert_eq!(transport.left(), vec!["!orphan".to_string()]);
+    assert!(engine.lock().state().pairing_room.is_none());
+    assert!(
+        super::store::GatewayState::load(&data.path().join("gateway"))
+            .unwrap()
+            .pairing_room
+            .is_none()
+    );
+    rt.shutdown();
+    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
+    crate::workspace::close_host(
+        &host,
+        crate::serve::SERVE_LABEL,
+        &root,
+        crate::close::Limit::until(until),
+    );
+    crate::features::lifecycle::exit_until(&host, until);
 }
 
 #[test]
