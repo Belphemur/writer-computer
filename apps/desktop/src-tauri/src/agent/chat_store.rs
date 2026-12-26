@@ -1832,6 +1832,14 @@ pub fn update_session_fields_result(
     }))
 }
 
+/// `text` with its three owner keys set, ending in one newline.
+fn with_owner(text: &str, device_id: &str, epoch: u32, now: i64) -> Result<String> {
+    let mut t = set(text, K_OWNER, &json!(device_id))?;
+    t = set(&t, K_OWNER_EPOCH, &json!(epoch))?;
+    t = set(&t, K_OWNER_AT, &json!(now))?;
+    Ok(finish_newline(&t))
+}
+
 /// Claim a legacy (unowned) note for `device_id`: set the owner keys with epoch 1. Idempotent
 /// when the note already names `device_id`; `OwnershipChanged` when another device owns it or the
 /// epoch is missing.
@@ -1857,10 +1865,7 @@ pub fn claim_if_unowned(
         // the one ownership-shape rule: a half-owned note (an epoch or `owner-at` without an
         // owner) is refused, never claimed
         owner_allows(&meta, Some(device_id))?;
-        let mut t = set(&text, K_OWNER, &json!(device_id))?;
-        t = set(&t, K_OWNER_EPOCH, &json!(1))?;
-        t = set(&t, K_OWNER_AT, &json!(now))?;
-        let t = finish_newline(&t);
+        let t = with_owner(&text, device_id, 1, now)?;
         write_store_note(root, &abs, &t, vault_ops::Origin::Mechanical, on_write)?;
         remember(root, chat_id, &abs);
         return finish(root, &abs);
@@ -1924,10 +1929,7 @@ fn reclaim_meta(
         .checked_add(1)
         .ok_or_else(|| ownership_changed(meta))?;
     let text = read_whole(abs)?;
-    let mut t = set(&text, K_OWNER, &json!(device_id))?;
-    t = set(&t, K_OWNER_EPOCH, &json!(epoch))?;
-    t = set(&t, K_OWNER_AT, &json!(now))?;
-    let t = finish_newline(&t);
+    let t = with_owner(&text, device_id, epoch, now)?;
     write_store_note(root, abs, &t, vault_ops::Origin::Mechanical, on_write)?;
     remember(root, &meta.chat_id, abs);
     let updated = meta_from_text(&t)?
@@ -1986,9 +1988,7 @@ pub fn handoff(
     c.epoch = new_epoch;
     c.at = now;
     let c = c.sanitized();
-    let mut t = set(&text, K_OWNER, &json!(target))?;
-    t = set(&t, K_OWNER_EPOCH, &json!(new_epoch))?;
-    t = set(&t, K_OWNER_AT, &json!(now))?;
+    let mut t = with_owner(&text, &target, new_epoch, now)?;
     t = remove_optional_key(&t, K_SESSION)?;
     t = remove_optional_key(&t, K_CLI_VERSION)?;
     t = set(&t, K_UPDATED, &json!(now))?;
@@ -2083,20 +2083,98 @@ pub fn adopt_owned_handoff(
         }
     };
     let abs = confine_chat_abs(root, &abs)?;
-    // the one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite)
+    write_exact(root, &abs, markdown, on_write)?;
+    remember(root, chat_id, &abs);
+    finish(root, &abs)
+}
+
+/// Put `before`, the note as it was, over `written`, the exact text one of the ownership writes
+/// here left. A note that changed since is left alone and refused.
+pub fn put_back(
+    root: &Path,
+    chat_id: &str,
+    written: &str,
+    before: &str,
+    on_write: OnWrite,
+) -> Result<()> {
+    check_id(chat_id)?;
+    let _guard = write_lock().lock();
+    let abs = require(root, chat_id)?;
+    let disk = read_whole(&abs)?;
+    if disk != written {
+        let meta = meta_from_text(&disk)?
+            .ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+        return Err(ownership_changed(&meta));
+    }
+    write_exact(root, &abs, before, on_write)?;
+    remember(root, chat_id, &abs);
+    Ok(())
+}
+
+/// Take back a handoff its target declined: `before`, the note as it was with the session it had,
+/// over `given`, the exact text [`handoff`] wrote. `device_id` owns it one epoch above `given`,
+/// never at the old one: a sync may have carried `given` to another copy meanwhile, and the epoch
+/// says which of the two is newer.
+pub fn undo_handoff(
+    root: &Path,
+    chat_id: &str,
+    given: &str,
+    before: &str,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<()> {
+    let epoch = meta_from_text(given)?
+        .and_then(|m| m.owner_epoch)
+        .and_then(|e| e.checked_add(1))
+        .ok_or_else(|| ChatStoreError::Invalid("the note was not handed off".into()))?;
+    let back = with_owner(before, device_id, epoch, now)?;
+    put_back(root, chat_id, given, &back, on_write)
+}
+
+/// Take back a chat that `holder` was given at `epoch` and does not have, when the note as it was
+/// before is not known any more: a [`handoff`] the other way, with the summary the note carries.
+pub fn take_back(
+    root: &Path,
+    chat_id: &str,
+    holder: &str,
+    epoch: u32,
+    device_id: &str,
+    now: i64,
+    on_write: OnWrite,
+) -> Result<()> {
+    let (_, text) = load(root, chat_id)?;
+    let body_start = chat_frontmatter(&text).map_or(0, |c| c.body_start);
+    let comment = parse_body(&text[body_start..])
+        .handoff
+        .unwrap_or(HandoffComment {
+            from: String::new(),
+            from_name: None,
+            to: String::new(),
+            epoch: 0,
+            at: 0,
+            source: HandoffSource::Replay,
+            reason: None,
+            summary: String::new(),
+        });
+    let expected = ExpectedWriter::at(Some(holder.to_string()), Some(epoch));
+    handoff(root, chat_id, &expected, device_id, comment, now, on_write).map(|_| ())
+}
+
+/// The one note write path, mechanical: the exact bytes are kept (no stamping, no rewrite).
+fn write_exact(root: &Path, abs: &Path, markdown: &str, on_write: OnWrite) -> Result<()> {
     let mut exact = |t: String| {
-        on_write.wrote(&abs);
+        on_write.wrote(abs);
         Ok::<_, VaultOpError>(t)
     };
     vault_ops::write_note_at_shaped(
         root,
-        &abs,
+        abs,
         markdown,
         vault_ops::Origin::Mechanical,
         &mut exact,
     )?;
-    remember(root, chat_id, &abs);
-    finish(root, &abs)
+    Ok(())
 }
 
 fn section_starts(text: &str, from: usize) -> Vec<usize> {

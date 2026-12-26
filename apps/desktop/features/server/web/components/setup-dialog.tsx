@@ -803,6 +803,11 @@ export function ServerSetupDialog({
               {infoError}
             </p>
           )}
+          {info?.warning && (
+            <p role="alert" className="text-[13px]" data-test="server-warning">
+              {info.warning}
+            </p>
+          )}
           {installError && (
             <p role="alert" className="text-[13px]" data-test="server-install-error">
               {installError}

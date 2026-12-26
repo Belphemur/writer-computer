@@ -241,6 +241,73 @@ fn two_concurrent_handoffs_bump_the_epoch_once() {
     assert_eq!(owner_of(&after).1, Some(2));
 }
 
+/// The note comes back as it was, session id included, owned one epoch above the handoff; one that
+/// changed after the handoff is left as it is.
+#[test]
+fn undo_handoff_restores_the_note_at_a_newer_epoch_and_spares_a_changed_one() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let give = || {
+        let before = load(&root, ID).unwrap().1;
+        let expected = ExpectedWriter::from_meta(&meta_from_text(&before).unwrap().unwrap());
+        let given = handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "summary"),
+            5000,
+            &Quiet,
+        )
+        .unwrap()
+        .0;
+        (before, given)
+    };
+    let (before, given) = give();
+    undo_handoff(&root, ID, &given, &before, "dev-a", 6000, &Quiet).unwrap();
+    let back = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&back), (Some("dev-a".into()), Some(3), Some(6000)));
+    // but for the epoch and the time of the change, byte for byte
+    assert_eq!(
+        back,
+        before
+            .replace("writer-chat-owner-epoch: 1", "writer-chat-owner-epoch: 3")
+            .replace("writer-chat-owner-at: 1000", "writer-chat-owner-at: 6000")
+    );
+
+    let (before, given) = give();
+    let path = find(&root, ID).unwrap().unwrap();
+    let edited = format!("{given}\nadded by hand\n");
+    std::fs::write(&path, &edited).unwrap();
+    let err = undo_handoff(&root, ID, &given, &before, "dev-a", 6000, &Quiet).unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
+/// A chat its holder never had comes back with what the agent must know of it; one that went on
+/// is not touched.
+#[test]
+fn take_back_keeps_the_summary_and_refuses_a_chat_that_moved_on() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let note = comment("dev-b", "the summary");
+    handoff(&root, ID, &expected, "dev-b", note, 5000, &Quiet).unwrap();
+    take_back(&root, ID, "dev-b", 2, "dev-a", 6000, &Quiet).unwrap();
+    let back = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&back), (Some("dev-a".into()), Some(3), Some(6000)));
+    let kept = parse_body(&back).handoff.unwrap();
+    assert_eq!(
+        (kept.to.as_str(), kept.epoch, kept.summary.as_str()),
+        ("dev-a", 3, "the summary")
+    );
+    let err = take_back(&root, ID, "dev-b", 2, "dev-a", 7000, &Quiet).unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(load(&root, ID).unwrap().1, back);
+}
+
 #[test]
 fn a_failing_handoff_write_leaves_the_note_intact() {
     let (_d, root) = vault();

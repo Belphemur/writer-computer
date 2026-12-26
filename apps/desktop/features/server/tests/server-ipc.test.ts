@@ -94,6 +94,7 @@ describeFeatureIpc({
     },
     server_docker_info: { call: () => ipc.dockerInfo(), args: {} },
     server_start_and_pair: { call: () => ipc.startAndPair(input), args: { input } },
+    server_start_host: { call: () => ipc.startHost("h1"), args: { id: "h1" } },
     server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },
     server_remove_host: {
       call: () => ipc.removeHost("h1", true),
@@ -122,10 +123,6 @@ describeFeatureIpc({
     server_ownership_take_cancel: {
       call: () => ipc.ownershipTakeCancel("h1", "c1", "req-1"),
       args: { hostId: "h1", chatId: "c1", requestId: "req-1" },
-    },
-    server_ownership_give: {
-      call: () => ipc.ownershipGive("h1", "c1", "md", 2),
-      args: { hostId: "h1", chatId: "c1", markdown: "md", epoch: 2 },
     },
     server_move_chat_to_host: {
       call: () => ipc.moveChatToHost("h1", "c1"),

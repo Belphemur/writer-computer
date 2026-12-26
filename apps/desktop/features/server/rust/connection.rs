@@ -4,6 +4,7 @@
 //! The codec and TLS pinning are the shared control primitives (`control::client`/`protocol`); no
 //! frame encoding is duplicated here.
 
+use super::control::{parse_addrs, Resolver};
 use crate::control::client::{Connected, ControlClient};
 use crate::control::protocol::{
     self, Call, ControlError, ControlErrorCode, ControlFrame, Event as ControlEvent,
@@ -46,6 +47,8 @@ pub struct FollowResyncNotice {
 pub trait ConnectionObserver: Send + Sync {
     fn connected(&self, host_id: &str, host_name: &str);
     fn disconnected(&self, host_id: &str);
+    /// The host refused the device token; the connection does not retry (pair again).
+    fn refused(&self, host_id: &str);
     fn event(&self, notice: FollowEventNotice);
     fn resync(&self, notice: FollowResyncNotice);
 }
@@ -75,6 +78,8 @@ pub struct PersistentConfig {
     pub call_timeout: Duration,
     pub write_timeout: Duration,
     pub ping_interval: Duration,
+    /// How long the host may be silent (it answers every ping, also while it runs a long call)
+    /// before the connection counts as dead.
     pub read_timeout: Duration,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
@@ -95,6 +100,22 @@ impl std::fmt::Debug for PersistentConfig {
 }
 
 impl PersistentConfig {
+    /// Whether both reach the same host in the same name, whatever their timings.
+    fn same_target(&self, other: &Self) -> bool {
+        let target = |c: &Self| {
+            [
+                &c.host_id,
+                &c.host_device_id,
+                &c.address,
+                &c.pin,
+                &c.device_id,
+                &c.token,
+            ]
+            .map(String::clone)
+        };
+        target(self) == target(other)
+    }
+
     /// Production timings: reconnect backoff 1 s -> 60 s, ping every 30 s (90 s server idle),
     /// bounded writes (10 s), 20 s default calls.
     pub fn production(
@@ -118,9 +139,8 @@ impl PersistentConfig {
             call_timeout: Duration::from_secs(20),
             write_timeout: Duration::from_secs(10),
             ping_interval: Duration::from_secs(30),
-            // a host handoff call may legitimately keep the session busy for its 200 s handle;
-            // the connection must not reconnect under a reply that is still coming
-            read_timeout: Duration::from_secs(240),
+            // two unanswered pings and some slack
+            read_timeout: Duration::from_secs(75),
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
         }
@@ -192,7 +212,7 @@ impl Conn {
 /// route to the background runtime thread; the connection reconnects with backoff and
 /// re-subscribes live follows from their last applied seq.
 pub struct PersistentClient {
-    host_id: String,
+    config: PersistentConfig,
     tx: UnboundedSender<Command>,
     call_timeout: Duration,
     connected: Arc<AtomicBool>,
@@ -202,7 +222,7 @@ pub struct PersistentClient {
 impl std::fmt::Debug for PersistentClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistentClient")
-            .field("host_id", &self.host_id)
+            .field("host_id", &self.config.host_id)
             .finish_non_exhaustive()
     }
 }
@@ -215,11 +235,22 @@ impl PersistentClient {
         asker: Arc<dyn AskHandler>,
         spawner: Spawner,
     ) -> Result<Arc<Self>, String> {
+        Self::start_with(config, observer, asker, spawner, parse_addrs)
+    }
+
+    /// [`Self::start`] with the name lookup given (a stalled one in a test).
+    fn start_with(
+        config: PersistentConfig,
+        observer: Arc<dyn ConnectionObserver>,
+        asker: Arc<dyn AskHandler>,
+        spawner: Spawner,
+        resolver: Resolver,
+    ) -> Result<Arc<Self>, String> {
         if config.host_id.is_empty() || config.address.is_empty() {
             return Err("the host connection needs an id and an address".into());
         }
         let (tx, rx) = unbounded_channel();
-        let host_id = config.host_id.clone();
+        let kept = config.clone();
         let call_timeout = config.call_timeout;
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
@@ -228,35 +259,34 @@ impl PersistentClient {
         let child_spawner = spawner.clone();
         spawner
             .spawn("server-control", move |_scope_token| {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    let mut finished = done_bg.0.lock();
-                    *finished = true;
-                    done_bg.1.notify_all();
-                    return;
-                };
-                rt.block_on(run_connection(
+                if let Err(e) = super::control::block_on(run_connection(
                     config,
                     observer,
                     asker,
                     rx,
                     connected_bg,
                     child_spawner,
-                ));
+                    resolver,
+                )) {
+                    log::error!(target: "server", "{e}");
+                }
                 let mut finished = done_bg.0.lock();
                 *finished = true;
                 done_bg.1.notify_all();
             })
             .map_err(|_| "the control connection thread did not start".to_string())?;
         Ok(Arc::new(Self {
-            host_id,
+            config: kept,
             tx,
             call_timeout,
             connected,
             done,
         }))
+    }
+
+    /// Whether this client is the one `config` asks for.
+    pub fn serves(&self, config: &PersistentConfig) -> bool {
+        self.config.same_target(config)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -445,9 +475,10 @@ fn fail_all_pending(
 
 async fn connect_once(
     config: &PersistentConfig,
+    resolver: Resolver,
 ) -> Result<(Conn, protocol::Welcome), ControlError> {
-    let addrs = crate::features::server::control::parse_addrs(&config.address)
-        .map_err(ControlError::invalid_args)?;
+    let deadline = tokio::time::Instant::now() + config.connect_timeout;
+    let addrs = super::control::resolve_addrs_within(resolver, &config.address, deadline).await?;
     let hello = Hello {
         v: control::PROTOCOL_VERSION,
         device_id: config.device_id.clone(),
@@ -456,7 +487,6 @@ async fn connect_once(
         pair_code: None,
         persistent: true,
     };
-    let deadline = tokio::time::Instant::now() + config.connect_timeout;
     let connected =
         crate::features::server::control::connect_any(&addrs, &config.pin, hello, deadline).await?;
     let Connected::Welcome { client, welcome } = connected else {
@@ -563,6 +593,7 @@ async fn connected_loop(
     let host_id = config.host_id.clone();
     prune_expired_commands(queued, config.call_timeout);
     let (ask_tx, mut ask_rx) = unbounded_channel::<ControlFrame>();
+    let mut last_frame_at = tokio::time::Instant::now();
     let mut ping = tokio::time::interval(config.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // re-subscribe every live subscription from its last applied seq (or from now while the
@@ -645,8 +676,8 @@ async fn connected_loop(
                         expire_pending_calls(&mut conn.pending_calls);
                         continue;
                     }
-                    frame = tokio::time::timeout(
-                        config.read_timeout,
+                    frame = tokio::time::timeout_at(
+                        last_frame_at + config.read_timeout,
                         protocol::read_frame(&mut conn.reader, MAX_CONTROL_FRAME_BYTES),
                     ) => {
                         let frame = match frame {
@@ -664,6 +695,7 @@ async fn connected_loop(
                             }
                             Ok(Ok(Some(frame))) => frame,
                         };
+                        last_frame_at = tokio::time::Instant::now();
                         match frame {
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
                                 if let Some(p) = conn.pending_calls.remove(&id) {
@@ -844,6 +876,7 @@ async fn connected_loop(
                                     let _ = tx.send(frame);
                                 });
                             }
+                            // it counted as a sign of life above
                             ControlFrame::Pong(_) => {}
                             other => {
                                 log::debug!(target: "control", "ignoring stray control frame {}", other.tag());
@@ -975,6 +1008,85 @@ async fn connected_loop(
     }
 }
 
+/// What a command that arrives while no connection is up asks of the connection thread.
+#[derive(PartialEq, Eq)]
+enum Offline {
+    Stop,
+    Goon,
+}
+
+/// Takes one command while no connection is up: a call or a subscribe waits in the bounded
+/// queue, an unsubscribe is done at once.
+fn take_offline(
+    cmd: Option<Command>,
+    queue: &mut VecDeque<Command>,
+    subs: &mut HashMap<u64, Subscription>,
+    call_timeout: Duration,
+) -> Offline {
+    match cmd {
+        None | Some(Command::Shutdown) => return Offline::Stop,
+        Some(Command::Unsubscribe { local_id, reply }) => {
+            subs.remove(&local_id);
+            let _ = reply.send(Ok(()));
+        }
+        Some(cmd) => {
+            prune_expired_commands(queue, call_timeout);
+            if queue.len() >= 256 {
+                // bounded offline queue: refuse the oldest caller rather than grow
+                if let Some(oldest) = queue.pop_front() {
+                    fail_command(oldest, &ControlError::unavailable("the host is offline"));
+                }
+            }
+            queue.push_back(cmd);
+        }
+    }
+    Offline::Goon
+}
+
+/// Answers the waiting caller of a command that will not be sent.
+fn fail_command(cmd: Command, error: &ControlError) {
+    match cmd {
+        Command::Call { reply, .. } => {
+            let _ = reply.send(Err(error.clone()));
+        }
+        Command::Subscribe { reply, .. } => {
+            let _ = reply.send(Err(error.clone()));
+        }
+        Command::Unsubscribe { reply, .. } => {
+            let _ = reply.send(Ok(()));
+        }
+        Command::Shutdown => {}
+    }
+}
+
+/// The host refused the device token: no attempt can succeed until the desktop is paired again
+/// (which replaces this client), so every caller is told that at once.
+async fn refuse_until_stopped(rx: &mut UnboundedReceiver<Command>, queue: &mut VecDeque<Command>) {
+    let error = ControlError::new(
+        ControlErrorCode::Unauthorized,
+        "This server no longer knows this computer. Pair it again.",
+    );
+    for cmd in queue.drain(..) {
+        fail_command(cmd, &error);
+    }
+    while let Some(cmd) = rx.recv().await {
+        if matches!(cmd, Command::Shutdown) {
+            return;
+        }
+        fail_command(cmd, &error);
+    }
+}
+
+/// How soon after a failed attempt a waiting call or subscribe may start the next one, whatever
+/// the backoff of idle retries.
+const WANTED_RETRY: Duration = Duration::from_secs(1);
+
+/// `backoff` less up to a quarter of it, by `random`: desktops that lost the same host do not all
+/// come back in the same instant.
+fn jittered(backoff: Duration, random: u8) -> Duration {
+    backoff - backoff.mul_f64(f64::from(random) / 255.0 / 4.0)
+}
+
 async fn run_connection(
     config: PersistentConfig,
     observer: Arc<dyn ConnectionObserver>,
@@ -982,99 +1094,104 @@ async fn run_connection(
     mut rx: UnboundedReceiver<Command>,
     connected: Arc<AtomicBool>,
     spawner: Spawner,
+    resolver: Resolver,
 ) {
     let host_id = config.host_id.clone();
     let mut subs: HashMap<u64, Subscription> = HashMap::new();
     let mut queue: VecDeque<Command> = VecDeque::new();
     let mut next_local: u64 = 0;
     let mut backoff = config.backoff_base;
-    let mut wake_at = tokio::time::Instant::now();
+    // when the last attempt or connection ended, and how long an idle retry waits after it
+    let mut pause: Option<(tokio::time::Instant, Duration)> = None;
+    let mut last_failure: Option<ControlErrorCode> = None;
 
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= wake_at {
-            match connect_once(&config).await {
-                Ok((conn, welcome)) => {
-                    backoff = config.backoff_base;
-                    connected.store(true, Ordering::Release);
-                    observer.connected(&host_id, &welcome.host_name);
-                    let ended = connected_loop(
-                        conn,
-                        &config,
-                        &observer,
-                        &asker,
-                        &mut rx,
-                        &mut queue,
-                        &mut subs,
-                        &mut next_local,
-                        &spawner,
-                    )
-                    .await;
-                    connected.store(false, Ordering::Release);
-                    observer.disconnected(&host_id);
-                    match ended {
-                        Ended::Shutdown => break,
-                        Ended::Lost => {
-                            // carry live subscriptions over; their wire id is cleared
-                            for sub in subs.values_mut() {
-                                sub.wire_id = None;
-                            }
-                            wake_at = tokio::time::Instant::now() + backoff;
-                            backoff = (backoff * 2).min(config.backoff_max);
+    'run: loop {
+        while let Some((ended_at, delay)) = pause {
+            prune_expired_commands(&mut queue, config.call_timeout);
+            let wait = if queue.is_empty() {
+                delay
+            } else {
+                delay.min(WANTED_RETRY)
+            };
+            tokio::select! {
+                cmd = rx.recv() => {
+                    if take_offline(cmd, &mut queue, &mut subs, config.call_timeout) == Offline::Stop {
+                        break 'run;
+                    }
+                }
+                _ = tokio::time::sleep_until(ended_at + wait) => break,
+            }
+        }
+        let attempt = connect_once(&config, resolver);
+        tokio::pin!(attempt);
+        let outcome = loop {
+            tokio::select! {
+                done = &mut attempt => break done,
+                cmd = rx.recv() => {
+                    if take_offline(cmd, &mut queue, &mut subs, config.call_timeout) == Offline::Stop {
+                        break 'run;
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok((conn, welcome)) => {
+                backoff = config.backoff_base;
+                last_failure = None;
+                connected.store(true, Ordering::Release);
+                observer.connected(&host_id, &welcome.host_name);
+                let ended = connected_loop(
+                    conn,
+                    &config,
+                    &observer,
+                    &asker,
+                    &mut rx,
+                    &mut queue,
+                    &mut subs,
+                    &mut next_local,
+                    &spawner,
+                )
+                .await;
+                connected.store(false, Ordering::Release);
+                match ended {
+                    Ended::Shutdown => break 'run,
+                    Ended::Lost => {
+                        observer.disconnected(&host_id);
+                        // carry live subscriptions over; their wire id is cleared
+                        for sub in subs.values_mut() {
+                            sub.wire_id = None;
                         }
                     }
                 }
-                Err(_) => {
-                    wake_at = tokio::time::Instant::now() + backoff;
-                    backoff = (backoff * 2).min(config.backoff_max);
+            }
+            Err(e) if crate::features::server::control::token_refused(&e) => {
+                log::warn!(target: "server", "the server refused this computer's pairing");
+                observer.refused(&host_id);
+                refuse_until_stopped(&mut rx, &mut queue).await;
+                break 'run;
+            }
+            Err(e) => {
+                // once per kind of failure: a host that stays off adds no line a minute
+                if last_failure != Some(e.code) {
+                    last_failure = Some(e.code);
+                    log::info!(
+                        target: "server",
+                        "connecting to the server failed ({})",
+                        e.code.as_str()
+                    );
                 }
             }
-            continue;
         }
-        tokio::select! {
-            cmd = rx.recv() => {
-                match cmd {
-                    Some(Command::Shutdown) => break,
-                    Some(Command::Unsubscribe { local_id, reply }) => {
-                        // remove queued subscriptions as well, no frame while offline
-                        queue.retain(|c| !matches!(c, Command::Unsubscribe { local_id: l, .. } if *l == local_id));
-                        subs.remove(&local_id);
-                        let _ = reply.send(Ok(()));
-                    }
-                    Some(cmd) => {
-                        prune_expired_commands(&mut queue, config.call_timeout);
-                        if queue.len() >= 256 {
-                            // bounded offline queue: refuse the oldest caller rather than grow
-                            if let Some(Command::Call { reply, .. }) = queue.pop_front() {
-                                let _ = reply.send(Err(ControlError::unavailable("the host is offline")));
-                            }
-                        }
-                        queue.push_back(cmd);
-                    }
-                    None => break,
-                }
-            }
-            _ = tokio::time::sleep_until(wake_at) => {}
-        }
+        pause = Some((
+            tokio::time::Instant::now(),
+            jittered(backoff, uuid::Uuid::new_v4().as_bytes()[0]),
+        ));
+        backoff = (backoff * 2).min(config.backoff_max);
     }
     // wake anyone still waiting when the thread ends
+    let closed = ControlError::unavailable("the control connection is closed");
     for cmd in queue.drain(..) {
-        match cmd {
-            Command::Call { reply, .. } => {
-                let _ = reply.send(Err(ControlError::unavailable(
-                    "the control connection is closed",
-                )));
-            }
-            Command::Subscribe { reply, .. } => {
-                let _ = reply.send(Err(ControlError::unavailable(
-                    "the control connection is closed",
-                )));
-            }
-            Command::Unsubscribe { reply, .. } => {
-                let _ = reply.send(Ok(()));
-            }
-            Command::Shutdown => {}
-        }
+        fail_command(cmd, &closed);
     }
     connected.store(false, Ordering::Release);
     observer.disconnected(&host_id);
@@ -1090,6 +1207,7 @@ mod tests {
         events: StdMutex<Vec<(u64, u64, serde_json::Value)>>,
         resyncs: StdMutex<Vec<(u64, bool)>>,
         connected: StdMutex<Vec<String>>,
+        refused: StdMutex<usize>,
     }
 
     impl ConnectionObserver for Recorder {
@@ -1097,6 +1215,9 @@ mod tests {
             self.connected.lock().unwrap().push(host_name.to_string());
         }
         fn disconnected(&self, _host_id: &str) {}
+        fn refused(&self, _host_id: &str) {
+            *self.refused.lock().unwrap() += 1;
+        }
         fn event(&self, notice: FollowEventNotice) {
             self.events
                 .lock()
@@ -2774,5 +2895,338 @@ mod tests {
     #[test]
     fn a_failed_reconnect_resubscribe_surfaces_a_resync_and_drops_the_subscription() {
         resubscribe_failure_case(ResubscribeFailure::Reconnect);
+    }
+
+    /// What [`TinyHost`] does with a connection once it has read the Hello.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Behave {
+        /// Welcome, then never reads or answers.
+        Silent,
+        /// Welcome, then answers every Call and Ping.
+        Answer,
+        /// The one generic refusal of an unknown device token.
+        Refuse,
+    }
+
+    struct TinyHost {
+        addr: std::net::SocketAddr,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TinyHost {
+        fn start(
+            listener: std::net::TcpListener,
+            identity: &crate::control::identity::ControlIdentity,
+            behave: Behave,
+        ) -> Self {
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server_cfg =
+                crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
+            let host_id = identity.host_id.clone();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (count, halt) = (Arc::clone(&connections), Arc::clone(&stop));
+            let join = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+                    while !halt.load(Ordering::SeqCst) {
+                        let accepted =
+                            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                                .await;
+                        let Ok(Ok((tcp, _))) = accepted else {
+                            continue;
+                        };
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let (acceptor, host_id) = (acceptor.clone(), host_id.clone());
+                        tokio::spawn(async move {
+                            let Ok(stream) = acceptor.accept(tcp).await else {
+                                return;
+                            };
+                            let (mut reader, mut writer) = tokio::io::split(stream);
+                            let _ =
+                                protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES).await;
+                            if behave == Behave::Refuse {
+                                let refusal = ControlFrame::Reply(Reply {
+                                    id: 0,
+                                    to: ReplyTo::Call,
+                                    outcome: Err(ControlError::unauthorized()),
+                                });
+                                let _ = protocol::write_frame(&mut writer, &refusal).await;
+                                return;
+                            }
+                            let welcome = ControlFrame::Welcome(protocol::Welcome {
+                                v: control::PROTOCOL_VERSION,
+                                host_id,
+                                host_name: "Unit Host".into(),
+                                host_version: "1".into(),
+                                device_id: "host-device".into(),
+                                paired: true,
+                            });
+                            let _ = protocol::write_frame(&mut writer, &welcome).await;
+                            if behave == Behave::Silent {
+                                std::future::pending::<()>().await;
+                            }
+                            while let Ok(Some(frame)) =
+                                protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES).await
+                            {
+                                let answer = match frame {
+                                    ControlFrame::Ping(protocol::Ping { nonce }) => {
+                                        ControlFrame::Pong(Pong { nonce })
+                                    }
+                                    ControlFrame::Call(Call { id, .. }) => {
+                                        ControlFrame::Reply(Reply {
+                                            id,
+                                            to: ReplyTo::Call,
+                                            outcome: Ok(rmpv::Value::Map(vec![])),
+                                        })
+                                    }
+                                    _ => continue,
+                                };
+                                let _ = protocol::write_frame(&mut writer, &answer).await;
+                            }
+                        });
+                    }
+                });
+            });
+            Self {
+                addr,
+                connections,
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for TinyHost {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn tiny_identity(dir: &std::path::Path) -> crate::control::identity::ControlIdentity {
+        let _g = crate::device::lock_globals();
+        crate::control::identity::load_or_create(dir).unwrap()
+    }
+
+    fn quick_config(
+        identity: &crate::control::identity::ControlIdentity,
+        address: String,
+    ) -> PersistentConfig {
+        PersistentConfig {
+            connect_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(2),
+            ..PersistentConfig::production(
+                identity.host_id.clone(),
+                "host-device",
+                address,
+                identity.pin.clone(),
+                "desk-1",
+                "Desk",
+                "test-token",
+            )
+        }
+    }
+
+    fn until(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check()
+    }
+
+    fn loopback() -> std::net::TcpListener {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    }
+
+    #[test]
+    fn a_host_that_stops_answering_is_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = tiny_identity(dir.path());
+        let host = TinyHost::start(loopback(), &identity, Behave::Silent);
+        let mut config = quick_config(&identity, host.addr.to_string());
+        config.ping_interval = Duration::from_millis(50);
+        config.read_timeout = Duration::from_millis(300);
+        config.backoff_base = Duration::from_secs(30);
+        config.backoff_max = Duration::from_secs(30);
+        let client = PersistentClient::start(
+            config,
+            Arc::new(Recorder::default()),
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+        )
+        .unwrap();
+        assert!(until(Duration::from_secs(5), || client.is_connected()));
+        let lost = until(Duration::from_secs(3), || !client.is_connected());
+        client.shutdown();
+        assert!(lost, "still connected long after a 300 ms read timeout");
+    }
+
+    #[test]
+    fn an_answering_host_stays_connected_past_the_read_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = tiny_identity(dir.path());
+        let host = TinyHost::start(loopback(), &identity, Behave::Answer);
+        let mut config = quick_config(&identity, host.addr.to_string());
+        config.ping_interval = Duration::from_millis(100);
+        config.read_timeout = Duration::from_millis(1_000);
+        let client = PersistentClient::start(
+            config,
+            Arc::new(Recorder::default()),
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+        )
+        .unwrap();
+        assert!(until(Duration::from_secs(5), || client.is_connected()));
+        let lost = until(Duration::from_secs(3), || !client.is_connected());
+        client.shutdown();
+        assert!(!lost, "pongs keep an idle connection up");
+        assert_eq!(host.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_call_during_the_backoff_reconnects_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = tiny_identity(dir.path());
+        let addr = loopback().local_addr().unwrap();
+        let mut config = quick_config(&identity, addr.to_string());
+        config.call_timeout = Duration::from_secs(5);
+        config.backoff_base = Duration::from_secs(30);
+        config.backoff_max = Duration::from_secs(30);
+        let client = PersistentClient::start(
+            config,
+            Arc::new(Recorder::default()),
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let _host = TinyHost::start(
+            std::net::TcpListener::bind(addr).unwrap(),
+            &identity,
+            Behave::Answer,
+        );
+        let got = client.call("chat.read", rmpv::Value::Map(vec![]), None);
+        client.shutdown();
+        assert!(
+            got.is_ok(),
+            "the host was back but the call failed: {got:?}"
+        );
+    }
+
+    /// A revoked token: one attempt, the reason is reported, and a call says so at once.
+    #[test]
+    fn a_refused_token_stops_the_retries_and_reports_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = tiny_identity(dir.path());
+        let host = TinyHost::start(loopback(), &identity, Behave::Refuse);
+        let mut config = quick_config(&identity, host.addr.to_string());
+        config.backoff_base = Duration::from_millis(20);
+        config.backoff_max = Duration::from_millis(20);
+        let recorder = Arc::new(Recorder::default());
+        let client = PersistentClient::start(
+            config,
+            Arc::clone(&recorder) as Arc<dyn ConnectionObserver>,
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+        )
+        .unwrap();
+        let reported = until(Duration::from_secs(5), || {
+            *recorder.refused.lock().unwrap() == 1
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let began = Instant::now();
+        let got = client.call("chat.read", rmpv::Value::Map(vec![]), None);
+        let waited = began.elapsed();
+        client.shutdown();
+        assert!(reported, "the refusal was not reported");
+        assert_eq!(host.connections.load(Ordering::SeqCst), 1, "it retried");
+        let err = got.unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::Unauthorized);
+        assert!(err.message.contains("Pair it again"), "{}", err.message);
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+    }
+
+    /// A stop during a connect that cannot finish returns at once.
+    #[test]
+    fn a_stop_interrupts_a_connect_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = tiny_identity(dir.path());
+        // completes TCP, never the TLS handshake
+        let silent = loopback();
+        let mut config = quick_config(&identity, silent.local_addr().unwrap().to_string());
+        config.connect_timeout = Duration::from_secs(30);
+        let client = PersistentClient::start(
+            config,
+            Arc::new(Recorder::default()),
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let began = Instant::now();
+        client.shutdown();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    /// The system resolver can hang (VPN down, laptop just woken): the attempt keeps its own
+    /// limit, and neither it nor a stop waits for the lookup.
+    #[test]
+    fn a_stalled_name_lookup_outlives_neither_the_attempt_nor_a_stop() {
+        fn stalled(_: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+            std::thread::sleep(Duration::from_secs(6));
+            Err("too late".into())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let identity = tiny_identity(dir.path());
+        let mut config = quick_config(&identity, "nas.example:8443".into());
+        config.connect_timeout = Duration::from_millis(200);
+        let began = Instant::now();
+        let tried = super::super::control::block_on(connect_once(&config, stalled)).unwrap();
+        let waited = began.elapsed();
+        assert_eq!(tried.err().map(|e| e.code), Some(ControlErrorCode::Timeout));
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+
+        config.connect_timeout = Duration::from_secs(30);
+        let client = PersistentClient::start_with(
+            config,
+            Arc::new(Recorder::default()),
+            Arc::new(EchoAsk),
+            Spawner::detached(),
+            stalled,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let began = Instant::now();
+        client.shutdown();
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+    }
+
+    #[test]
+    fn the_jitter_only_shortens_the_backoff_and_by_a_quarter_at_most() {
+        let base = Duration::from_secs(60);
+        assert_eq!(jittered(base, 0), base);
+        assert_eq!(jittered(base, 255), Duration::from_secs(45));
+        let mid = jittered(base, 128);
+        assert!(mid < base && mid > Duration::from_secs(45), "{mid:?}");
     }
 }

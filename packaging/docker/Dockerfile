@@ -9,7 +9,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Runtime libraries for writer-desktop (WebKitGTK/GTK and their direct dependencies, verified
 # against the binary's ldd output), CA certificates, git + git-lfs for the vault, bubblewrap
-# and python3 for the agent sandbox, and util-linux for setpriv in the entrypoint.
+# and python3 for the agent sandbox, tzdata for the zone the desktop passes in TZ (an unknown
+# name means UTC) with tzdata-legacy for the older names a computer may still have
+# (US/Eastern, America/Montreal: Ubuntu keeps them apart since 24.04), and util-linux for
+# setpriv in the entrypoint.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -26,6 +29,8 @@ RUN apt-get update \
         libxdo3 \
         libssl3t64 \
         libcap2-bin \
+        tzdata \
+        tzdata-legacy \
         util-linux \
     && rm -rf /var/lib/apt/lists/*
 

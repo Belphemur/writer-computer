@@ -124,6 +124,20 @@ PROBE_FN='probe_agent_artifacts() {
   if [ -n "$skill" ] && head -c 1 "$skill" >/dev/null 2>&1; then skills=ok; fi
 }'
 
+# The zone the container runs in and one whose name only tzdata-legacy has. Both are west of UTC
+# the whole year, so UTC is never their offset.
+ZONE=America/Toronto
+OLD_ZONE=US/Eastern
+
+# An offset (`date +%z`) that is not UTC: a zone the image does not have reads as UTC, silently.
+# Usage: assert_zone <name> <offset>
+assert_zone() {
+  case "$2" in
+    -0[45]00) ;;
+    *) fail "TZ=$1 reads as '$2' (tzdata?)" ;;
+  esac
+}
+
 # The skills bundle holds no group/other-writable entry and only 0644 files / 0755 dirs.
 # Usage: assert_skills_modes <dir> [runner...] (`host_exec` as runner checks inside the container).
 assert_skills_modes() {
@@ -184,6 +198,13 @@ $good_opencode"
   if (assert_agent_reports "$(printf '%s\n' "$good_claude")") 2>/dev/null; then
     fail "self-check: a log without an OpenCode probe passed"
   fi
+  assert_zone "$ZONE" -0500
+  assert_zone "$ZONE" -0400
+  for offset in +0000 -0000 ''; do
+    if (assert_zone "$ZONE" "$offset") 2>/dev/null; then
+      fail "self-check: the offset '$offset' passed"
+    fi
+  done
   uuid_fixture='3f9c2b6e-7a41-4d8e-9a10-5b6c7d8e9f01'
   got=$(printf '%s\n%s\n%s\n' "$uuid_fixture" writer-server '' | first_line)
   [ "$got" = "$uuid_fixture" ] || fail "self-check: first_line returned '$got'"
@@ -293,6 +314,7 @@ start_container() {
   docker run -d \
     --name "$container" \
     --hostname writer-server \
+    -e TZ="$ZONE" \
     -p 127.0.0.1::8443 \
     -v "$tmp/vault:/data/vault" \
     -v "$tmp/data:/data/writer" \
@@ -332,6 +354,11 @@ host_id_line=$(host_exec id)
 printf '%s\n' "$host_id_line" | grep -q 'uid=1001(writer-host) gid=1000(writer-agent)' ||
   fail "host process id is '$host_id_line'"
 ok "host process: uid 1001, gid 1000, exact CAP_SETUID+CAP_SETGID sets"
+
+# The zone the desktop passes is known to the image, an older name too.
+assert_zone "$ZONE" "$(host_exec date +%z)"
+assert_zone "$OLD_ZONE" "$(host_exec env TZ="$OLD_ZONE" date +%z)"
+ok "the container runs in the zone it was given"
 
 # 2. No file capabilities anywhere in the shipped binaries or agent directory.
 if ! caps=$(host_exec getcap -r /usr/local/bin /data/agents); then

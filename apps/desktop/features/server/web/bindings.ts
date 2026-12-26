@@ -42,6 +42,11 @@ export const commands = {
 	serverLoginStop: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_stop", { loginId }, options),
 	serverDockerInfo: (options?: InvokeOptions) => __TAURI_INVOKE<DockerInfo>("plugin:server|server_docker_info", undefined, options),
 	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_start_and_pair", { input }, options),
+	/**
+	 * Start the stored host's stopped container and wait until its server answers. A failed start
+	 * leaves the container: it is the user's, with its logs.
+	 */
+	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_start_host", { id }, options),
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
 	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
 	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq }, options),
@@ -54,7 +59,6 @@ export const commands = {
 	 * it writes the ownership change and answers whether the cancel took effect (false: too late).
 	 */
 	serverOwnershipTakeCancel: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_ownership_take_cancel", { hostId, chatId, requestId }, options),
-	serverOwnershipGive: (hostId: string, chatId: string, markdown: string, epoch: number, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipGiveReply>("plugin:server|server_ownership_give", { hostId, chatId, markdown, epoch }, options),
 	serverMoveChatToHost: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<MoveToServerReply>("plugin:server|server_move_chat_to_host", { hostId, chatId }, options),
 	serverConnectionStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_connection_status", { hostId }, options),
 	/**
@@ -626,6 +630,7 @@ export type HostCheck = {
 	version?: string | null,
 	hostName?: string | null,
 	vault?: string | null,
+	/**  Why it is not connected; of a connected host, what the user should know about it. */
 	error?: string | null,
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,
@@ -648,6 +653,8 @@ export type HostInfo = {
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,
 	pairedDevices?: number,
+	/**  Something the user should know about this host, in words to show. */
+	warning?: string | null,
 };
 
 export type HostPatch = {
@@ -727,16 +734,12 @@ export type McpState = "connected" | "pending" | "failed" | "needs-auth" | "disc
 export type Mode = "read" | "readWrite";
 
 /**
- *  The `server_move_chat_to_host` reply: the final handoff note and its epoch (the local note is
- *  already host-owned even if the host adopts it later through Git sync).
+ *  The `server_move_chat_to_host` reply: the final handoff note and its epoch, once the host has
+ *  them.
  */
 export type MoveToServerReply = {
 	markdown: string,
 	epoch: number,
-};
-
-export type OwnershipGiveReply = {
-	accepted: boolean,
 };
 
 export type OwnershipTakeReply = {

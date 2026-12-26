@@ -22,7 +22,6 @@ export type FollowSubscribeReply = wire.FollowSubscribeReply;
 export type ChatReadReply = wire.ChatReadReply;
 export type ChatActionReply = wire.ChatActionReply;
 export type OwnershipTakeReply = wire.OwnershipTakeReply;
-export type OwnershipGiveReply = wire.OwnershipGiveReply;
 export type MoveToServerReply = wire.MoveToServerReply;
 export type ConfigView = wire.ConfigView;
 export type ConfigSet = wire.ConfigSet;
@@ -88,6 +87,7 @@ export const listenLoginFinished = (fn: (p: LoginFinishedPayload) => void) =>
   loginEvents.listen("login-finished", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
+export const startHost = (id: string) => commands.serverStartHost(id);
 export const stopHost = (id: string) => commands.serverStopHost(id);
 export const removeHost = (id: string, deleteVolumes: boolean) =>
   commands.serverRemoveHost(id, deleteVolumes);
@@ -107,8 +107,6 @@ export const ownershipTake = (hostId: string, chatId: string, requestId: string)
   commands.serverOwnershipTake(hostId, chatId, requestId);
 export const ownershipTakeCancel = (hostId: string, chatId: string, requestId: string) =>
   commands.serverOwnershipTakeCancel(hostId, chatId, requestId);
-export const ownershipGive = (hostId: string, chatId: string, markdown: string, epoch: number) =>
-  commands.serverOwnershipGive(hostId, chatId, markdown, epoch);
 export const moveChatToHost = (hostId: string, chatId: string) =>
   commands.serverMoveChatToHost(hostId, chatId);
 export const connectionStatus = (hostId: string) => commands.serverConnectionStatus(hostId);

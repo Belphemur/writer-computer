@@ -90,7 +90,7 @@ import { propertyTypeInfo } from "@/stores/property-types-store";
 import { reconcileRefs } from "@features/agent/web/lib/draft-refs";
 import { createRefIo, prepareRefs, type RefIo } from "@features/agent/web/lib/ref-resolve";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
-import { onChatMovedToServer } from "@/lib/features/remote-chats";
+import { onChatMovedToServer, onChatReturned } from "@/lib/features/remote-chats";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import type { BranchSummary } from "@features/agent/web/lib/events";
 import {
@@ -1032,6 +1032,60 @@ export function applyMovedToServer(chatId: ChatId): void {
 }
 
 onChatMovedToServer(applyMovedToServer);
+
+/** This device owns the chat again: the pane takes the note with its new owner keys, editable. */
+export function adoptOwnedNote(chatId: ChatId, markdown: string): void {
+  const doc = parseChatNote(markdown);
+  useAgentStore.setState((s) => {
+    const existing = s.chats[chatId];
+    if (!existing) return s;
+    const base = chatFromNote(doc, { projectPath: existing.projectPath });
+    const choice = savedModelChoice(doc.meta, base.backendId);
+    const chatModels = omitKey(s.chatModels, chatId);
+    return {
+      chats: {
+        ...s.chats,
+        [chatId]: {
+          ...base,
+          session: null,
+          resumeSessionId: doc.meta.sessionId ?? null,
+          ownershipRefused: false,
+          state: "idle",
+          saveError: null,
+          localNotice: null,
+          remoteError: null,
+        },
+      },
+      notes: { ...s.notes, [chatId]: noteStateFromDoc(doc) },
+      chatModels: choice ? { ...chatModels, [chatId]: choice } : chatModels,
+    };
+  });
+  // the refusal's cancel is sticky: without this no later save would be written
+  persistence.saver().reopen(chatId);
+}
+
+/** The server did not take the chat: the note names this device again, at a newer epoch, which
+ *  the open pane must know before it saves. */
+export async function applyChatReturned(chatId: ChatId, message: string): Promise<void> {
+  try {
+    const { markdown } = await persistence.history.load(chatId);
+    void import("./remote-chat").then((m) => m.stopFollow(chatId));
+    adoptOwnedNote(chatId, markdown);
+  } catch (e) {
+    logger.warn("agent", `could not read a returned chat: ${classifyStartError(e).kind}`);
+  }
+  useAgentStore.setState((s) => {
+    const chat = s.chats[chatId];
+    if (!chat) return s;
+    return { chats: { ...s.chats, [chatId]: { ...chat, localNotice: message } } };
+  });
+}
+
+onChatReturned((chatId, message) => {
+  if (!useAgentStore.getState().chats[chatId]) return false;
+  void applyChatReturned(chatId, message);
+  return true;
+});
 
 /** Test seam: drive the persistence failure handler (the same one the saver calls). */
 export function notifyChatSaveErrorForTests(chatId: ChatId, e: unknown) {

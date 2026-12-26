@@ -116,6 +116,29 @@ export function notifyChatMovedToServer(chatId: string): void {
   }
 }
 
+/** A chat given to a host is this desktop's again: the host did not take it. A listener answers
+ *  whether it shows `message` where the chat is open. */
+type ChatReturnedListener = (chatId: string, message: string) => boolean;
+const chatReturnedListeners = new Set<ChatReturnedListener>();
+
+export function onChatReturned(fn: ChatReturnedListener): () => void {
+  chatReturnedListeners.add(fn);
+  return () => chatReturnedListeners.delete(fn);
+}
+
+/** Whether an open chat shows the message; the caller tells the user otherwise. */
+export function notifyChatReturned(chatId: string, message: string): boolean {
+  let shown = false;
+  for (const fn of chatReturnedListeners) {
+    try {
+      shown = fn(chatId, message) || shown;
+    } catch {
+      // a broken listener never breaks the notification
+    }
+  }
+  return shown;
+}
+
 /** The configured-server list changed (a host was added, paired, updated or removed): the
  *  history list re-evaluates whether "Move to server" is available. Published by the server
  *  feature's `hosts-changed` event listener (core bus, no cross-feature import). */

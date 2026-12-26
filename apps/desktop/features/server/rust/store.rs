@@ -54,6 +54,22 @@ pub struct FailedContainerLogs {
     pub text: String,
 }
 
+/// A chat this desktop gave to a host whose receipt is not known yet: written before the note
+/// names the host as owner, dropped when the host answers. The note says who owns the chat; only
+/// this says whether the host was told. It survives the host's removal, so pairing the same host
+/// again still delivers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingGive {
+    /// The host record's id.
+    pub host: String,
+    /// The vault that holds the note.
+    pub vault: PathBuf,
+    pub chat_id: String,
+    /// The owner epoch the note gets with the handoff: a note still below it is not given yet.
+    pub epoch: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostsFile {
@@ -63,6 +79,9 @@ pub struct HostsFile {
     /// target, bounded at capture time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_container_logs: Option<FailedContainerLogs>,
+    /// Chats given to a host that has not confirmed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_gives: Vec<PendingGive>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +197,32 @@ pub fn update_host(
     let updated = host.clone();
     write_file(data_dir, &file)?;
     Ok(Some(updated))
+}
+
+/// The chats `host` has not confirmed yet, oldest first.
+pub fn pending_gives(data_dir: &Path, host: &str) -> Result<Vec<PendingGive>, String> {
+    let mut gives = read_file(data_dir)?.pending_gives;
+    gives.retain(|g| g.host == host);
+    Ok(gives)
+}
+
+/// Remember `give` until [`settle_give`] (once per handoff).
+pub fn add_pending_give(data_dir: &Path, give: PendingGive) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    if file.pending_gives.contains(&give) {
+        return Ok(());
+    }
+    file.pending_gives.push(give);
+    write_file(data_dir, &file)
+}
+
+/// The host answered for `give` (or the chat was never given): nothing is left to send.
+pub fn settle_give(data_dir: &Path, give: &PendingGive) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    file.pending_gives.retain(|g| g != give);
+    write_file(data_dir, &file)
 }
 
 /// Store the bounded logs of a failed container start; `None` clears them (a fresh start).
@@ -520,7 +565,7 @@ mod tests {
         }
         let file = HostsFile {
             hosts,
-            failed_container_logs: None,
+            ..HostsFile::default()
         };
         std::fs::write(path(dir.path()), serde_json::to_vec(&file).unwrap()).unwrap();
         let result = remove_host_and_secret(dir.path(), &secrets, "host-1");

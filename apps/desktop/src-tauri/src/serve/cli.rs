@@ -397,6 +397,9 @@ fn serve(mut options: ServeOptions) -> ExitCode {
             e.kind()
         );
     }
+    if let Some(warning) = crate::local_time::zone_warning() {
+        log::warn!(target: "serve", "{warning}");
+    }
     signals::install();
     log::info!(
         target: "serve",
