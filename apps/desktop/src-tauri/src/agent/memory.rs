@@ -11,10 +11,10 @@
 //!
 //! Never logged: memory contents, file names and paths (counts only).
 
+use crate::open_folder::{self, Folder};
 use crate::vault_ops::{self, VaultOpError};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The vault memory folder, relative to the vault root.
@@ -62,18 +62,19 @@ pub fn scope_dir(
     }
 }
 
-/// [`memory_dir`], created, and confined again once it exists (a folder that turned out to be a
-/// link out is refused). Call it before a spawn.
+/// [`memory_dir`], created. Its links are resolved: one that appears on the way since is an error,
+/// never followed (`open_folder`). Call it before a spawn.
 pub fn prepare_dir(root: &Path, project_path: Option<&str>) -> Result<PathBuf, VaultOpError> {
     let dir = memory_dir(root, project_path)?;
-    fs::create_dir_all(&dir)?;
-    let canon = dir.canonicalize()?;
-    if !canon.starts_with(root) {
-        return Err(VaultOpError::Invalid(
-            "the memory folder is outside the vault".into(),
-        ));
-    }
+    swapped_here(&dir);
+    Folder::make(&dir)?;
     Ok(dir)
+}
+
+/// Where a test swaps a folder for a link: after the path was confined, before it is used.
+fn swapped_here(_dir: &Path) {
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(_dir);
 }
 
 /// The vault memory's index as a chat running in `cwd` should name it: relative to `cwd`
@@ -210,7 +211,9 @@ pub fn delete(
             "a memory file is named, not given as a path".into(),
         ));
     }
-    let target = scope_dir(root, scope, project_path)?.join(name);
+    let dir = scope_dir(root, scope, project_path)?;
+    swapped_here(&dir);
+    let target = dir.join(name);
     let meta = fs::symlink_metadata(&target)?;
     if !meta.is_file() && !meta.file_type().is_symlink() {
         return Err(VaultOpError::Invalid(
@@ -218,8 +221,7 @@ pub fn delete(
         ));
     }
     // a link is removed itself, never followed
-    fs::remove_file(&target)?;
-    Ok(())
+    Ok(open_folder::remove(&target)?)
 }
 
 /// Empties a memory folder (files and sub-folders; links are removed, never followed); the
@@ -230,23 +232,17 @@ pub fn forget_all(
     project_path: Option<&str>,
 ) -> Result<usize, VaultOpError> {
     let dir = scope_dir(root, scope, project_path)?;
-    let rd = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
+    swapped_here(&dir);
+    let folder = match Folder::open(&dir) {
+        Ok(folder) => folder,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e.into()),
     };
-    let mut n = 0;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
-        n += 1;
+    let names = folder.names()?;
+    for name in &names {
+        folder.remove_tree(name)?;
     }
-    Ok(n)
+    Ok(names.len())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -341,29 +337,18 @@ fn import_folder(src: &Path, dst: &Path, report: &mut ImportReport) -> Result<()
             report.skipped += 1;
             continue;
         };
-        fs::create_dir_all(dst)?;
         let mut placed = false;
         for n in 0..=MAX_SUFFIXES {
             let target = dst.join(candidate(&name, n));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-            {
-                Ok(mut f) => {
-                    f.write_all(text.as_bytes())?;
-                    report.imported += 1;
-                    placed = true;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if fs::read_to_string(&target).is_ok_and(|t| t == text) {
-                        placed = true;
-                        report.skipped += 1;
-                        break;
-                    }
-                }
-                Err(e) => return Err(e.into()),
+            if vault_ops::create_bytes(&target, text.as_bytes())? {
+                report.imported += 1;
+                placed = true;
+                break;
+            }
+            if vault_ops::read_text(&target).is_ok_and(|t| t == text) {
+                placed = true;
+                report.skipped += 1;
+                break;
             }
         }
         if !placed {

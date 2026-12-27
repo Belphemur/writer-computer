@@ -17,6 +17,7 @@ pub const LINES: &[&str] = &[
     ".writer/index/",
     ".writer/cache/",
     ".writer/git/",
+    ".writer/trash/",
     ".trash/",
     "node_modules/",
     ".DS_Store",

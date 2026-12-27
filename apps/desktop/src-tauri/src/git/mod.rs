@@ -86,20 +86,22 @@ pub fn local_path(root: &Path, name: &str) -> PathBuf {
 
 /// The one write of a device-local file: atomic (`vault_ops::write_bytes`), the folder made first.
 pub fn write_local(root: &Path, name: &str, text: &str) -> std::io::Result<()> {
-    crate::vault_ops::settle(root, &local_path(root, name))
-        .and_then(|abs| crate::vault_ops::write_bytes_creating(&abs, text.as_bytes()))
+    crate::vault_ops::write_settings(root, &format!("{LOCAL_DIR}/{name}"), text.as_bytes())
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// The text of a device-local file, `None` when there is none to read.
 pub fn read_local(root: &Path, name: &str) -> Option<String> {
-    crate::vault_ops::read_text_in(root, &local_path(root, name)).ok()
+    let abs = crate::vault_ops::settle_own(root, &format!("{LOCAL_DIR}/{name}")).ok()?;
+    crate::vault_ops::read_text(&abs).ok()
 }
 
 /// The text of the rule file `rel` of the vault (`.gitignore`, `.gitattributes`), empty when there
-/// is none. One that leads out of the vault is an error: what it holds would be committed.
+/// is none. A link that leads out of the vault is the user's own setup on the desktop and an error
+/// on a headless host (`vault_ops::follows_own_links`).
 pub fn read_rules(root: &Path, rel: &str) -> std::io::Result<String> {
-    match crate::vault_ops::read_text_in(root, &root.join(rel)) {
+    let read = crate::vault_ops::settle_own(root, rel);
+    match read.and_then(|abs| crate::vault_ops::read_text(&abs)) {
         Err(crate::vault_ops::VaultOpError::NotFound(_)) => Ok(String::new()),
         read => read.map_err(|e| std::io::Error::other(e.to_string())),
     }
@@ -107,14 +109,14 @@ pub fn read_rules(root: &Path, rel: &str) -> std::io::Result<String> {
 
 /// Writes what [`read_rules`] reads, atomically.
 pub fn write_rules(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
-    crate::vault_ops::settle(root, &root.join(rel))
+    crate::vault_ops::settle_own(root, rel)
         .and_then(|abs| crate::vault_ops::write_text(&abs, text))
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Removes a device-local file; one already gone is fine.
 pub fn remove_local(root: &Path, name: &str) -> std::io::Result<()> {
-    crate::vault_ops::settle(root, &local_path(root, name))
+    crate::vault_ops::settle_own(root, &format!("{LOCAL_DIR}/{name}"))
         .and_then(|abs| crate::vault_ops::remove_file(&abs))
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
@@ -174,6 +176,7 @@ pub fn operation(root: &Path) -> Option<Operation> {
     if let Some((_, op)) = MARKERS.iter().find(|(m, _)| dir.join(m).exists()) {
         return Some(*op);
     }
+    // only whether it names a branch is kept, never what it says
     let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
     let head = head.trim();
     (!head.is_empty() && !head.starts_with("ref:")).then_some(Operation::DetachedHead)

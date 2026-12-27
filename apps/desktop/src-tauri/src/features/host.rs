@@ -27,7 +27,57 @@ pub enum HostKind {
     Host,
 }
 
+/// Set (to `1`) in the environment of every child a headless host starts for a chat
+/// (`agent::env::with_vault`), so a `writer` command or `writer mcp` run there follows the host's
+/// rules too. It can only make a process stricter, and a child has none of the host's rights to
+/// lose: the host process itself never relies on it.
+pub const HOST_ENV: &str = "WRITER_HOST";
+
+#[cfg(test)]
+thread_local! {
+    static RUNNING: std::cell::Cell<HostKind> = const { std::cell::Cell::new(HostKind::Desktop) };
+}
+
+/// Makes this test's thread (and no other) a headless host's until it is dropped.
+#[cfg(test)]
+pub(crate) struct HostGuard(HostKind);
+
+#[cfg(test)]
+impl HostGuard {
+    pub(crate) fn host() -> Self {
+        Self(RUNNING.replace(HostKind::Host))
+    }
+}
+
+#[cfg(test)]
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        RUNNING.set(self.0);
+    }
+}
+
 impl HostKind {
+    /// The kind of this process: the headless host (`writer serve`, marked once at startup by
+    /// `device::set_host_mode`) or a child it started for a chat ([`HOST_ENV`]); the desktop
+    /// otherwise. What code with no host in hand asks before it trusts what a vault says (spec 5.4).
+    #[cfg(not(test))]
+    pub fn running() -> HostKind {
+        static CHILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if crate::device::host_mode()
+            || *CHILD.get_or_init(|| std::env::var_os(HOST_ENV).is_some_and(|v| v == "1"))
+        {
+            HostKind::Host
+        } else {
+            HostKind::Desktop
+        }
+    }
+
+    /// In tests: this thread's kind ([`HostGuard`]), never the process-wide mark other tests set.
+    #[cfg(test)]
+    pub fn running() -> HostKind {
+        RUNNING.get()
+    }
+
     /// May `manifest` run on this host (SPECs/server-mode-spec.md 2.2)? The desktop skips a
     /// `hostOnly` feature even when its switch is on; the host runs only `host: true` features.
     /// A nested feature runs only where its parent runs (ADR 2026-12-02: a child is live only

@@ -1561,9 +1561,9 @@ fn write_one(
         Verdict::Done => return Outcome::Done,
         Verdict::Apply => {}
     }
-    // The only remaining window is a folder on the way swapped for a link between this check
-    // and the temp file; closing it needs an openat/dirfd write, which is beyond a copy-back.
-    // The two windows are now the same as every vault write's.
+    // A folder on the way (or the file) swapped for a link since the check is an error of these
+    // writes, never followed: they name the file in its opened folder (`open_folder`). What another
+    // program writes in the file between the check and the rename is still replaced.
     // A deletion removes the link itself, never its target.
     let done = match (&r.bytes, r.kind) {
         (None, _) => vault_ops::remove_file(&r.abs).map(|()| true),

@@ -86,6 +86,7 @@ Everything in the vault except device-local state. Writer keeps a managed block 
 .writer/index/
 .writer/cache/
 .writer/git/
+.writer/trash/
 .trash/
 node_modules/
 .DS_Store

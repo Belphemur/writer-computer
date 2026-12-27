@@ -384,11 +384,14 @@ pub fn seed_values(mut observed: Vec<(String, i64)>) -> Vec<String> {
 }
 
 /// A types file read leniently: an unreadable or invalid one is empty (a broken file must not break
-/// the panel).
+/// the panel, which infers the types from the notes then). A write of it is refused by
+/// [`read_file`], so what the file holds is never lost.
 fn read_lenient(root: &Path, rel: &str) -> TypesFile {
     vault_ops::read_settings(root, rel, u64::MAX)
-        .ok()
-        .flatten()
+        .unwrap_or_else(|_| {
+            log::warn!("property types: {rel} cannot be read, the types are inferred");
+            None
+        })
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -983,16 +986,14 @@ where
 /// pointing elsewhere is refused).
 pub(crate) fn writer_dir(root: &Path) -> Result<PathBuf, PropertyTypeError> {
     let io = |e: std::io::Error| PropertyTypeError::Io(e.to_string());
-    let dir = root.join(".writer");
-    std::fs::create_dir_all(&dir).map_err(io)?;
-    let canonical = dir.canonicalize().map_err(io)?;
-    let root = root.canonicalize().map_err(io)?;
-    if canonical != root.join(".writer") {
-        return Err(PropertyTypeError::Invalid(
-            ".writer must be a folder inside the vault".into(),
-        ));
-    }
-    Ok(canonical)
+    let dir = root.canonicalize().map_err(io)?.join(".writer");
+    crate::open_folder::Folder::make(&dir).map_err(|e| {
+        if dir.is_symlink() || (vault_ops::taken(&dir) && !dir.is_dir()) {
+            return PropertyTypeError::Invalid(".writer must be a folder inside the vault".into());
+        }
+        io(e)
+    })?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -1106,7 +1107,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_types_file_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+    fn a_types_file_that_links_out_of_the_vault_is_the_users_on_the_desktop_and_refused_on_a_host()
+    {
         use std::os::unix::fs::symlink;
         let (v, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let theirs = out.path().join("types.json");
@@ -1117,11 +1119,21 @@ mod tests {
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             symlink(&theirs, at).unwrap();
         }
+        {
+            let _host = crate::features::HostGuard::host();
+            let table = TypeTable::load(v.path());
+            assert!(table.writer.is_empty() && table.obsidian.is_empty());
+            assert!(set_type(v.path(), "a", PropertyType::Text, None, vec![]).is_err());
+            assert!(set_pinned(v.path(), "a", true).is_err());
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), text);
+        }
         let table = TypeTable::load(v.path());
-        assert!(table.writer.is_empty() && table.obsidian.is_empty());
-        assert!(set_type(v.path(), "a", PropertyType::Text, None, vec![]).is_err());
-        assert!(set_pinned(v.path(), "a", true).is_err());
-        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), text);
+        assert!(table.writer.contains_key("secret") && table.obsidian.contains_key("secret"));
+        set_type(v.path(), "a", PropertyType::Text, None, vec![]).unwrap();
+        assert!(std::fs::read_to_string(&theirs)
+            .unwrap()
+            .contains("\"secret\""));
+        assert!(v.path().join(WRITER_FILE).is_symlink(), "the link stays");
     }
 
     #[cfg(unix)]

@@ -8,6 +8,7 @@
 //! writes of a sync or a merge) refuses device-local prefixes instead and never writes through a
 //! link.
 
+use crate::features::HostKind;
 use crate::index::patch::{self, PatchError, ValueType};
 use crate::note_stamp;
 use crate::note_stamp::Stamping;
@@ -464,12 +465,37 @@ pub fn read_bytes_in(root: &Path, path: &Path) -> Result<Vec<u8>, VaultOpError> 
     Ok(open_folder::read(&settle(root, path)?)?)
 }
 
+/// May a link in the vault that leads out of it be followed to one of the user's own files (a
+/// settings file, a rule file of git, the store of large files)? The one place that decides. On the
+/// desktop the user put it there (settings kept in a dotfiles folder) and it is followed, to read
+/// and to write. On a headless host the agent can have put it there to reach what only Writer may
+/// read, and it is refused.
+pub(crate) fn follows_own_links() -> bool {
+    HostKind::running() == HostKind::Desktop
+}
+
+/// The path of the user's own file `rel` of the vault `root` with its links resolved, by the rule of
+/// [`follows_own_links`]. A refusal names the file in the vault only: these errors reach the log.
+pub(crate) fn settle_own(root: &Path, rel: &str) -> Result<PathBuf, VaultOpError> {
+    let path = root.join(rel);
+    if follows_own_links() {
+        return resolve_lenient(&crate::fs_entry::write_target(&path)?);
+    }
+    settle(root, &path).map_err(|e| match e {
+        VaultOpError::Invalid(_) => {
+            VaultOpError::Invalid(format!("{rel} is a link that leads out of the vault"))
+        }
+        other => other,
+    })
+}
+
 /// The text of a settings file of the vault `root` (`rel`: Writer's own under `.writer`, or one of
-/// Obsidian's, read only), `None` when there is none. A link that stays in the vault is followed; one
-/// that leads out of it, anything but a regular file and a file over `max` bytes are errors.
+/// Obsidian's, read only), `None` when there is none. Links as [`settle_own`] says. A file that is
+/// there and cannot be read (refused, not a regular file, over `max` bytes, not text) is an error,
+/// never `None`: the caller must not take it for the defaults.
 pub fn read_settings(root: &Path, rel: &str, max: u64) -> Result<Option<String>, VaultOpError> {
     let read = || -> Result<String, VaultOpError> {
-        let file = open_folder::open(&settle_settings(root, rel)?)?;
+        let file = open_folder::open(&settle_own(root, rel)?)?;
         let mut bytes = Vec::new();
         file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > max {
@@ -483,25 +509,19 @@ pub fn read_settings(root: &Path, rel: &str, max: u64) -> Result<Option<String>,
     };
     match read() {
         Ok(text) => Ok(Some(text)),
+        // a link to a file that is not there (a drive that is not mounted) is not "no settings"
+        Err(VaultOpError::NotFound(_)) if taken(&root.join(rel)) => Err(VaultOpError::Invalid(
+            format!("{rel} is a link to a file that is not there"),
+        )),
         Err(VaultOpError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 /// Replaces the settings file `rel` of the vault `root` atomically, its folder made when missing.
-/// Links as in [`read_settings`]: nothing outside the vault is ever written.
+/// Links as in [`read_settings`]: a link that is followed stays, the file it leads to is written.
 pub fn write_settings(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), VaultOpError> {
-    write_bytes_creating(&settle_settings(root, rel)?, bytes)
-}
-
-/// [`settle`] whose refusal names the file in the vault only: these errors reach the log.
-fn settle_settings(root: &Path, rel: &str) -> Result<PathBuf, VaultOpError> {
-    settle(root, &root.join(rel)).map_err(|e| match e {
-        VaultOpError::Invalid(_) => {
-            VaultOpError::Invalid(format!("{rel} is a link that leads out of the vault"))
-        }
-        other => other,
-    })
+    write_bytes_creating(&settle_own(root, rel)?, bytes)
 }
 
 /// The app's one atomic write (temp file + rename, `commands::fs`).
@@ -655,7 +675,15 @@ pub fn create_copy_in_place(abs: &Path, from: &Path) -> Result<bool, VaultOpErro
 
 /// The name of a temporary file beside the one it becomes.
 pub(crate) fn temp_name() -> std::ffi::OsString {
-    format!(".~{}", uuid::Uuid::new_v4()).into()
+    format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()).into()
+}
+
+const TEMP_PREFIX: &str = ".~";
+
+/// Is `name` one [`temp_name`] gives (left behind by a write that was cut short)?
+pub(crate) fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix(TEMP_PREFIX)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
 /// Writes the file `name` of `folder`, which must not exist, removed again when it could not be
@@ -819,19 +847,21 @@ pub fn write_bytes_creating(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError
     write_bytes(abs, bytes)
 }
 
-/// Sets or clears the executable bits of a file (git's `100755` / `100644`); a no-op off Unix.
+/// Sets or clears the executable bits of a file (git's `100755` / `100644`); a no-op off Unix. The
+/// file is opened through no link and changed by that handle, so one swapped in meanwhile is not.
 pub fn set_executable(abs: &Path, executable: bool) -> Result<(), VaultOpError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(abs)?.permissions().mode();
+        let file = open_folder::open(abs)?;
+        let mode = file.metadata()?.permissions().mode();
         let bits = if executable {
             mode | ((mode & 0o444) >> 2)
         } else {
             mode & !0o111
         };
         if bits != mode {
-            std::fs::set_permissions(abs, std::fs::Permissions::from_mode(bits))?;
+            file.set_permissions(std::fs::Permissions::from_mode(bits))?;
         }
     }
     #[cfg(not(unix))]
@@ -1741,6 +1771,39 @@ mod tests {
         assert!(matches!(over, Err(VaultOpError::Invalid(_))), "{over:?}");
         std::fs::create_dir(r.join(".writer/dir")).unwrap();
         assert!(read_settings(&r, ".writer/dir", 4).is_err());
+        #[cfg(unix)]
+        {
+            let link = r.join(".writer/away.json");
+            std::os::unix::fs::symlink(r.join("not mounted"), link).unwrap();
+            let away = read_settings(&r, ".writer/away.json", 4);
+            assert!(matches!(away, Err(VaultOpError::Invalid(_))), "{away:?}");
+        }
+    }
+
+    /// The bits go to the file that was opened, never to what a link put at its name leads to.
+    #[cfg(unix)]
+    #[test]
+    fn the_executable_bits_are_set_through_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, r) = root();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let outside = tempfile::tempdir().unwrap();
+        let theirs = outside.path().join("secrets");
+        std::fs::write(&theirs, "x").unwrap();
+        std::fs::write(r.join("run.sh"), "x").unwrap();
+        for p in [&theirs, &r.join("run.sh")] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        set_executable(&r.join("run.sh"), true).unwrap();
+        assert_eq!(mode(&r.join("run.sh")), 0o755);
+        set_executable(&r.join("run.sh"), false).unwrap();
+        assert_eq!(mode(&r.join("run.sh")), 0o644);
+        std::os::unix::fs::symlink(&theirs, r.join("planted")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), r.join("dir")).unwrap();
+        for at in ["planted", "dir/secrets"] {
+            assert!(set_executable(&r.join(at), true).is_err(), "{at}");
+        }
+        assert_eq!(mode(&theirs), 0o644);
     }
 
     #[test]
@@ -3046,8 +3109,8 @@ mod tests {
     /// Every call of the `vault_ops` write helpers (`write_text`, `write_bytes*`, `create_bytes`) outside this file
     /// is listed here with its reason: a new one fails this test, so it is looked at, and a note
     /// goes through [`write_note`]. It cannot see a write that does not use them: `relocate`'s
-    /// staged rewrites (phase 4, `Mechanical`), the memory import (a copy, kept as it is), `dropped.rs` and the config
-    /// files, which are listed in the spec instead.
+    /// staged rewrites (phase 4, `Mechanical`), `dropped.rs` and the config files, which are listed in
+    /// the spec instead.
     #[test]
     fn no_other_code_writes_a_notes_bytes_through_vault_ops() {
         use std::collections::BTreeMap;
@@ -3075,7 +3138,11 @@ mod tests {
                 (1, "`create_new_file`: a new chart or drawing, not a note"),
             ),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
-            ("git/mod.rs", (2, "device-local git files under .writer/git, `.gitignore`, `.gitattributes`")),
+            ("agent/memory.rs", (1, "the memory import: a copy, kept as it is")),
+            ("managed_skills/mod.rs", (1, "a file of a managed skill, not eligible")),
+            ("managed_skills/claude_folder.rs", (1, "Writer's marker of the links it made")),
+            ("skills_store.rs", (2, "a skill's file and its rollback, not eligible")),
+            ("git/mod.rs", (1, "device-local git files under .writer/git, `.gitignore`, `.gitattributes`")),
             (
                 "git/sync.rs",
                 (1, "the conflict copy of a large file, never read whole"),
@@ -3104,12 +3171,7 @@ mod tests {
                 ),
             ),
         ]);
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
-        let mut found: BTreeMap<String, usize> = BTreeMap::new();
-        for (base, prefix) in [(src.clone(), ""), (features, "features/")] {
-            scan(&base, &base, prefix, &WRITES, &mut found);
-        }
+        let found = counted(&WRITES);
         let allowed_features: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
             (
                 "features/dataview/rust/commands.rs",
@@ -3126,10 +3188,6 @@ mod tests {
             (
                 "features/excalidraw/rust/cli.rs",
                 (2, "a drawing, not eligible"),
-            ),
-            (
-                "features/gateway/rust/core/test_support.rs",
-                (1, "test fakes writing inside a tempdir only"),
             ),
         ]);
         for (file, n) in &found {
@@ -3151,130 +3209,13 @@ mod tests {
         }
     }
 
-    /// Every read of a file by its plain path in the code that answers an agent's tool, builds a
-    /// prompt, lists the vault or commits it. On a host these run as Writer's own user, which may
-    /// read what the agent may not, and the agent can put a link where a vault file was: a vault
-    /// file is read through [`read_text`], [`read_text_in`], [`read_bytes_in`] or `open_folder`,
-    /// and any other read is listed here with its reason.
-    #[test]
-    fn no_other_code_reads_a_vault_file_by_its_plain_path() {
-        use std::collections::BTreeMap;
-        let answers = [
-            "agent/",
-            "bases/",
-            "cli/",
-            "git/",
-            "index/",
-            "lint/",
-            "note_stamp/",
-            "relocate/",
-            "attachments.rs",
-            "code_files.rs",
-            "config.rs",
-            "device_tabs.rs",
-            "icons.rs",
-            "md_table.rs",
-            "property_types.rs",
-            "skills_run.rs",
-            "skills_state.rs",
-            "spellcheck/personal.rs",
-            "features/",
-        ];
-        let allowed: BTreeMap<&str, (usize, &str)> = BTreeMap::from(READS_OK);
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
-        let mut found: BTreeMap<String, usize> = BTreeMap::new();
-        for (base, prefix) in [(src, ""), (features, "features/")] {
-            scan(&base, &base, prefix, &READS, &mut found);
-        }
-        found.retain(|file, _| answers.iter().any(|a| file.starts_with(a)));
-        let listed: BTreeMap<String, usize> = allowed
-            .iter()
-            .map(|(file, (n, _))| (file.to_string(), *n))
-            .collect();
-        assert_eq!(
-            found, listed,
-            "a vault file is read through `vault_ops` or `open_folder`; list any other read with its reason"
-        );
-    }
-
     /// The system's trash takes a path, so it is asked in one place, right after that path was checked.
     #[test]
     fn only_open_folder_asks_the_trash() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
-        let mut found = std::collections::BTreeMap::new();
-        for (base, prefix) in [(src, ""), (features, "features/")] {
-            scan(&base, &base, prefix, &["trash::delete"], &mut found);
-        }
+        let found = counted(&["trash::delete"]);
         assert_eq!(found, [("open_folder.rs".to_string(), 1)].into());
     }
 
-    const READS: [&str; 3] = ["fs::read(", "fs::read_to_string(", "File::open("];
-    const READS_OK: [(&str, (usize, &str)); 25] = [
-        // a file of the vault or of the agent's home of which only a yes or no leaves the function
-        (
-            "agent/gate_source.rs",
-            (1, "whether a skill says it goes online"),
-        ),
-        (
-            "agent/project_context.rs",
-            (1, "whether CLAUDE.md imports AGENTS.md"),
-        ),
-        (
-            "agent/shell_gate.rs",
-            (1, "the header of a script a command names"),
-        ),
-        (
-            "agent/skills.rs",
-            (1, "whether two skill folders are the same"),
-        ),
-        (
-            "features/skills/rust/write.rs",
-            (1, "whether a skill says it goes online"),
-        ),
-        (
-            "git/lfs.rs",
-            (
-                3,
-                "whether a file is a pointer; the repository's own folder",
-            ),
-        ),
-        // the user's own files, on a desktop only
-        ("attachments.rs", (1, "the file the user dropped")),
-        (
-            "agent/memory.rs",
-            (2, "the import of Claude Code's own memory"),
-        ),
-        ("git/signing.rs", (1, "the signature a program just wrote")),
-        (
-            "git/forgejo.rs",
-            (1, "the user's own login file of the `tea` program"),
-        ),
-        // the repository's own folder
-        ("git/mod.rs", (1, "`.git/HEAD`")),
-        ("git/repo.rs", (1, "`.git/info/attributes`")),
-        // Writer's own folders, which the agent may not write
-        ("agent/model_cache.rs", (1, "app data")),
-        ("agent/pending_delete.rs", (1, "app data")),
-        ("agent/route_memory.rs", (1, "app data")),
-        ("cli/vault.rs", (1, "app data")),
-        ("config.rs", (3, "app data: the global config")),
-        (
-            "skills_state.rs",
-            (1, "app data: the global skill switches"),
-        ),
-        ("features/gateway/rust/core/store.rs", (2, "app data")),
-        (
-            "features/gateway/rust/matrix/matrix_transport.rs",
-            (5, "app data"),
-        ),
-        ("features/opencode/rust/plugin_tools.rs", (2, "app data")),
-        ("features/opencode/rust/server.rs", (1, "app data")),
-        ("features/recovery.rs", (1, "app data")),
-        ("features/server/rust/store.rs", (1, "app data")),
-        ("features/skills/rust/manifests.rs", (1, "app data")),
-    ];
     const WRITES: [&str; 8] = [
         "vault_ops::write_text(",
         "vault_ops::write_bytes",
@@ -3286,68 +3227,23 @@ mod tests {
         "write_file_impl(",
     ];
 
-    fn scan(
-        dir: &Path,
-        base: &Path,
-        prefix: &str,
-        calls: &[&str],
-        found: &mut std::collections::BTreeMap<String, usize>,
-    ) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|n| {
-                    n == "web" || n == "tests" || n == "node_modules" || n == "target"
-                }) {
-                    continue;
-                }
-                scan(&path, base, prefix, calls, found);
-                continue;
-            }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs")
-                || name.ends_with("tests.rs")
-                || name.ends_with("_test.rs")
-                || name == "vault_ops.rs"
-                || name == "test_child.rs"
-                || name == "testkit.rs"
-            {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            // Live code is what comes before the file's inline test module (a column-0
-            // `#[cfg(test)]` or `#[cfg(all(test, ..))]` followed by `mod name {`).
-            let live = text.lines().collect::<Vec<_>>();
-            let end = (0..live.len())
-                .find(|&i| {
-                    (live[i].starts_with("#[cfg(test)]") || live[i].starts_with("#[cfg(all(test"))
-                        && live[i + 1..]
-                            .iter()
-                            .find(|l| !l.starts_with("#["))
-                            .is_some_and(|l| {
-                                let l = l.strip_prefix("pub(crate) ").unwrap_or(l);
-                                l.starts_with("mod ") && l.ends_with('{')
-                            })
-                })
-                .unwrap_or(live.len());
-            let live = &live[..end];
-            let n = live
-                .iter()
-                .map(|l| l.trim_start())
-                .filter(|l| !l.starts_with("//") && !l.starts_with("pub fn "))
-                // the sanctioned route of a write that is not an edit of a note (a sync, a merge
-                // result, a restore): it records the note's exemption first
-                .filter(|l| !l.contains("_bytes_mechanical("))
-                .filter(|l| calls.iter().any(|p| l.contains(p)))
-                .count();
-            if n > 0 {
-                let rel = path
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                found.insert(format!("{prefix}{rel}"), n);
-            }
-        }
+    /// How many lines of each file's live code have one of `calls`, this file left out.
+    fn counted(calls: &[&str]) -> std::collections::BTreeMap<String, usize> {
+        crate::path_inventory_tests::live_code()
+            .into_iter()
+            .filter(|(file, _)| file != "vault_ops.rs")
+            .map(|(file, code)| {
+                let n = code
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("pub fn "))
+                    // the sanctioned route of a write that is not an edit of a note (a sync, a merge
+                    // result, a restore): it records the note's exemption first
+                    .filter(|l| !l.contains("_bytes_mechanical("))
+                    .filter(|l| calls.iter().any(|call| l.contains(call)))
+                    .count();
+                (file, n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 }

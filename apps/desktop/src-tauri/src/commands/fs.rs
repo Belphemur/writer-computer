@@ -637,7 +637,7 @@ fn save_recording(
 ) -> Result<WriteResult, AppError> {
     let mut before = None;
     if path.contains("/.agents/skills/") {
-        before = match std::fs::read(path) {
+        before = match crate::open_folder::read(resolved) {
             Ok(b) => Some(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
             Err(_) => None,
@@ -1298,13 +1298,7 @@ pub fn delete_resolved(entry: &Path, permanent: bool) -> Result<(), AppError> {
     if !permanent {
         return crate::open_folder::trash(entry).map_err(|e| trash_failure(&e));
     }
-    if fs::symlink_metadata(entry)?.is_dir() {
-        crate::open_folder::Folder::of(entry)?;
-        fs::remove_dir_all(entry)?;
-    } else {
-        crate::open_folder::remove(entry)?;
-    }
-    Ok(())
+    Ok(crate::open_folder::remove_tree(entry)?)
 }
 
 /// A failed move to the trash, in words that name the likely cause: on Linux a mount (an external

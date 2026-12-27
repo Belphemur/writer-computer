@@ -11,6 +11,7 @@
 use super::events::AgentMemory;
 use crate::cli::vault::VAULT_ENV;
 use crate::cli::{CHAT_ENV, CHAT_KEY_ENV};
+use crate::features::{HostKind, HOST_ENV};
 use crate::platform::Os;
 use crate::plugin_env::secret_looking;
 use crate::spawn_identity::SpawnIdentity;
@@ -179,13 +180,17 @@ fn child_env_on_with(
 /// Writer's own the child gets, so `writer` in the agent's shell targets this vault from any
 /// working directory (the CLI route when Writer's MCP server is blocked). Set here, never read
 /// from the app's environment (`allowed` drops every `WRITER_*` name, a stale one included); both
-/// backends call it where they build the child's environment.
+/// backends call it where they build the child's environment. A child of a headless host is told so
+/// too ([`HOST_ENV`]): the `writer` it runs serves only what the host serves.
 pub fn with_vault(mut env: Vec<(String, String)>, root: &Path) -> Vec<(String, String)> {
-    env.retain(|(k, _)| k != VAULT_ENV);
+    env.retain(|(k, _)| k != VAULT_ENV && k != HOST_ENV);
     if let Some(root) = root.to_str().filter(|r| !r.contains('\0')) {
         env.push((VAULT_ENV.into(), root.into()));
-        env.sort();
     }
+    if HostKind::running() == HostKind::Host {
+        env.push((HOST_ENV.into(), "1".into()));
+    }
+    env.sort();
     env
 }
 
@@ -485,6 +490,15 @@ mod tests {
             [&("WRITER_VAULT".to_string(), "/v/notes".to_string())]
         );
         assert!(e.windows(2).all(|w| w[0].0 <= w[1].0), "stays sorted");
+    }
+
+    /// Spec 5.4: `writer` in a host chat's shell is told it is the host's; on the desktop it is not.
+    #[test]
+    fn a_child_of_the_host_is_told_so() {
+        let told = |e: Vec<(String, String)>| e.iter().any(|(k, v)| k == HOST_ENV && v == "1");
+        assert!(!told(with_vault(Vec::new(), Path::new("/v"))));
+        let _host = crate::features::HostGuard::host();
+        assert!(told(with_vault(Vec::new(), Path::new("/v"))));
     }
 
     /// ADR 2026-12-02: the chat the child is started for is a second `WRITER_*` variable, set

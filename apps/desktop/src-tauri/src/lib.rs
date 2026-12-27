@@ -43,6 +43,8 @@ pub mod md_table;
 pub mod note_stamp;
 mod open_folder;
 pub mod open_target;
+#[cfg(test)]
+mod path_inventory_tests;
 pub mod platform;
 mod plugin_consent;
 mod plugin_env;

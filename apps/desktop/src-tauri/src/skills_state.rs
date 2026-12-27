@@ -35,29 +35,33 @@ struct File {
     off: Vec<String>,
 }
 
-/// The switched-off entries of one file.
+/// The switched-off entries of one file; `unknown` for one that is there and cannot be read: then
+/// every skill of it is off, as nobody can tell which the user switched off.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Off(BTreeSet<String>);
+pub struct Off {
+    entries: BTreeSet<String>,
+    unknown: bool,
+}
 
 impl Off {
     pub fn contains(&self, key: &str) -> bool {
-        self.0.contains(key)
+        self.unknown || self.entries.contains(key)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        !self.unknown && self.entries.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.entries.iter().map(String::as_str)
     }
 
     /// Switches `key` off or on; whether the set changed.
     fn set(&mut self, key: &str, on: bool) -> bool {
         if on {
-            self.0.remove(key)
+            self.entries.remove(key)
         } else {
-            self.0.insert(key.to_string())
+            self.entries.insert(key.to_string())
         }
     }
 }
@@ -72,7 +76,10 @@ pub struct Switches {
 
 fn parse(text: &str) -> Off {
     match serde_json::from_str::<File>(text) {
-        Ok(f) if f.version == VERSION => Off(f.off.into_iter().collect()),
+        Ok(f) if f.version == VERSION => Off {
+            entries: f.off.into_iter().collect(),
+            unknown: false,
+        },
         // an unreadable file never switches anything off by guess; the next write replaces it
         _ => {
             log::warn!("skills: a switch file is not valid and is ignored");
@@ -84,7 +91,7 @@ fn parse(text: &str) -> Off {
 fn render(off: &Off) -> Result<String, String> {
     let body = serde_json::to_string_pretty(&File {
         version: VERSION,
-        off: off.0.iter().cloned().collect(),
+        off: off.entries.iter().cloned().collect(),
     })
     .map_err(|e| e.to_string())?;
     Ok(body + "\n")
@@ -92,7 +99,7 @@ fn render(off: &Off) -> Result<String, String> {
 
 /// The one write of a vault's file.
 fn write_vault(root: &Path, off: &Off) -> Result<(), String> {
-    ensure_dir(root, ".writer")?;
+    crate::property_types::writer_dir(root).map_err(|e| e.to_string())?;
     vault_ops::write_settings(root, VAULT_FILE, render(off)?.as_bytes()).map_err(|e| e.to_string())
 }
 
@@ -109,19 +116,27 @@ fn ensure_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn read_vault(root: &Path) -> Off {
-    match vault_ops::read_settings(root, VAULT_FILE, u64::MAX) {
-        Ok(text) => text.map(|t| parse(&t)).unwrap_or_default(),
-        Err(_) => {
-            log::warn!("skills: the vault's switch file cannot be read and is ignored");
-            Off::default()
+    load_vault(root).unwrap_or_else(|_| {
+        log::warn!("skills: the vault's switch file cannot be read: its skills are off");
+        Off {
+            entries: BTreeSet::new(),
+            unknown: true,
         }
-    }
+    })
+}
+
+/// The vault's switches for a write of them: an error for a file that cannot be read, which is
+/// never replaced.
+fn load_vault(root: &Path) -> Result<Off, String> {
+    vault_ops::read_settings(root, VAULT_FILE, u64::MAX)
+        .map(|text| text.map(|t| parse(&t)).unwrap_or_default())
+        .map_err(|e| e.to_string())
 }
 
 /// Switches the skill whose folder is `rel_dir` (vault-relative, forward slashes) on or off.
 pub fn set_vault(root: &Path, rel_dir: &str, on: bool) -> Result<(), String> {
     let _guard = locked();
-    let mut off = read_vault(root);
+    let mut off = load_vault(root)?;
     if !off.set(rel_dir, on) {
         return Ok(());
     }
@@ -154,7 +169,7 @@ pub fn on_move(root: &Path, from: &str, to: &str) -> Result<(), String> {
         return Ok(());
     }
     let _guard = locked();
-    let mut off = read_vault(root);
+    let mut off = load_vault(root)?;
     let moving: Vec<(String, String)> = off
         .iter()
         .filter_map(|k| crate::vault_events::moved_key(k, from, to).map(|n| (k.to_string(), n)))
@@ -163,8 +178,8 @@ pub fn on_move(root: &Path, from: &str, to: &str) -> Result<(), String> {
         return Ok(());
     }
     for (old, new) in moving {
-        off.0.remove(&old);
-        off.0.insert(new);
+        off.entries.remove(&old);
+        off.entries.insert(new);
     }
     write_vault(root, &off)
 }
@@ -173,7 +188,7 @@ pub fn on_move(root: &Path, from: &str, to: &str) -> Result<(), String> {
 /// path starts on.
 pub fn on_delete(root: &Path, rel: &str) -> Result<(), String> {
     let _guard = locked();
-    let mut off = read_vault(root);
+    let mut off = load_vault(root)?;
     let gone: Vec<String> = off
         .iter()
         .filter(|k| crate::vault_events::moved_key(k, rel, rel).is_some())
@@ -183,7 +198,7 @@ pub fn on_delete(root: &Path, rel: &str) -> Result<(), String> {
         return Ok(());
     }
     for k in gone {
-        off.0.remove(&k);
+        off.entries.remove(&k);
     }
     write_vault(root, &off)
 }
@@ -307,20 +322,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_switch_file_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+    fn a_switch_file_that_links_out_of_the_vault_is_followed_on_the_desktop_only() {
         let (t, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let theirs = out.path().join("skills.json");
         let text = r#"{"version":1,"off":["a"]}"#;
         fs::write(&theirs, text).unwrap();
         fs::create_dir(t.path().join(".writer")).unwrap();
         std::os::unix::fs::symlink(&theirs, t.path().join(VAULT_FILE)).unwrap();
-        assert!(read_vault(t.path()).is_empty());
-        let refused = set_vault(t.path(), "b", false).unwrap_err();
-        assert_eq!(
-            refused,
-            ".writer/skills.json is a link that leads out of the vault"
-        );
+        let host = crate::features::HostGuard::host();
+        // not read, and not taken for "every skill is on": a skill the user switched off stays off
+        let off = read_vault(t.path());
+        assert!(off.contains("a") && off.contains("anything") && !off.is_empty());
+        for refused in [
+            set_vault(t.path(), "b", false),
+            on_move(t.path(), "a", "c"),
+            on_delete(t.path(), "a"),
+        ] {
+            assert_eq!(
+                refused.unwrap_err(),
+                ".writer/skills.json is a link that leads out of the vault"
+            );
+        }
         assert_eq!(fs::read_to_string(&theirs).unwrap(), text);
+        drop(host);
+        let off = read_vault(t.path());
+        assert!(off.contains("a") && !off.contains("b"));
+        set_vault(t.path(), "b", false).unwrap();
+        assert!(fs::read_to_string(&theirs).unwrap().contains("\"b\""));
+        assert!(t.path().join(VAULT_FILE).is_symlink());
+    }
+
+    /// Security review R5, on both: a file that is there and cannot be read is not replaced.
+    #[test]
+    fn a_switch_file_that_cannot_be_read_turns_no_skill_on_and_is_not_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join(".writer")).unwrap();
+        fs::write(t.path().join(VAULT_FILE), b"\xff\xfe").unwrap();
+        assert!(read_vault(t.path()).contains("a"));
+        assert!(set_vault(t.path(), "a", true).is_err());
+        assert_eq!(fs::read(t.path().join(VAULT_FILE)).unwrap(), b"\xff\xfe");
     }
 
     #[cfg(unix)]

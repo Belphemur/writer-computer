@@ -5,7 +5,6 @@
 //! it is listed with the reason no link can point at what it renames, or goes through `relocate`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 /// (file under `src-tauri/src` or `features/*/rust`, how many renames, why a bare rename is fine
 /// there). The count is pinned: a second rename in a listed file fails too.
@@ -22,8 +21,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "open_folder.rs",
-        3,
-        "`Folder::rename` and `open_folder::rename` themselves, whose callers are counted where they call it",
+        4,
+        "`Folder::rename` and `open_folder::rename` themselves, whose callers are counted where they call it, and a host's trash (a delete, not a move: no link follows it)",
     ),
     (
         "pysandbox/chat_tmp_files.rs",
@@ -93,11 +92,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "the sandbox's environment folder in the app's data dir",
     ),
-    (
-        "managed_skills/mod.rs",
-        1,
-        "atomic write of a managed skill file (never linked)",
-    ),
     ("git/lfs.rs", 2, "atomic write of an LFS object"),
     (
         "control/pairing.rs",
@@ -105,23 +99,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "claim/restore of the host's own control/pairing.json in its app data dir (never a vault note)",
     ),
 ];
-
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        if p.is_dir() {
-            if name != "tests" && name != "node_modules" {
-                rust_files(&p, out);
-            }
-        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
-            out.push(p);
-        }
-    }
-}
 
 /// Renames in `text`: `fs::rename(`, `renameat(`, `folder.rename(` and `open_folder::rename` (an
 /// open folder's, `open_folder.rs`), and a bare call of `rename` (or an alias it was imported
@@ -190,41 +167,13 @@ fn renames_in(text: &str) -> usize {
     n
 }
 
-/// The lines of `path` before its test module, which may rename what it likes.
-fn production_text(path: &Path) -> String {
-    let text = std::fs::read_to_string(path).unwrap();
-    match text.find("#[cfg(test)]\nmod tests {") {
-        Some(i) => text[..i].to_string(),
-        None => text,
-    }
-}
-
 #[test]
 fn only_relocate_renames_a_vault_file() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    rust_files(&manifest.join("src"), &mut files);
-    for f in std::fs::read_dir(manifest.join("../features"))
-        .unwrap()
-        .flatten()
-    {
-        rust_files(&f.path().join("rust"), &mut files);
-    }
-    let mut found: BTreeMap<String, usize> = BTreeMap::new();
-    for f in &files {
-        let n = renames_in(&production_text(f));
-        if n > 0 {
-            let rel = f
-                .strip_prefix(manifest.join("src"))
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| {
-                    f.strip_prefix(manifest.join("../features"))
-                        .map(|r| format!("features/{}", r.to_string_lossy()))
-                        .unwrap_or_else(|_| f.to_string_lossy().into_owned())
-                });
-            found.insert(rel, n);
-        }
-    }
+    let found: BTreeMap<String, usize> = crate::path_inventory_tests::live_code()
+        .into_iter()
+        .map(|(file, code)| (file, renames_in(&code)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
     let allowed: Vec<&str> = ALLOWED.iter().map(|(f, _, _)| *f).collect();
     let unlisted: Vec<_> = found
         .keys()

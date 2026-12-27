@@ -736,7 +736,7 @@ fn apply_with(
     if let Err(err) = moved {
         cleanup(&staged);
         if let Some(d) = &created_dir {
-            let _ = std::fs::remove_dir(d);
+            let _ = open_folder::remove_dir(d);
         }
         return Err(fail(
             format!("cannot move {} to {}: {err}", plan.from, plan.to),
@@ -781,7 +781,7 @@ fn apply_with(
     let moved_back = !moves || rename_atomic(&plan.to_abs, &plan.from_abs, plan.case_only).is_ok();
     if moved_back {
         if let Some(d) = &created_dir {
-            let _ = std::fs::remove_dir(d);
+            let _ = open_folder::remove_dir(d);
         }
     }
     Err(fail(message, still_changed, !moved_back))
