@@ -1915,6 +1915,48 @@ pub fn validate_context(root: &Path, refs: &[ContextRef]) -> Result<(), String> 
     Ok(())
 }
 
+/// A log whose pump is inside the sink with the first event: what is pushed from then on stays in
+/// the outbox until [`Self::release`], however the threads are scheduled.
+#[cfg(test)]
+pub(crate) struct HeldLog {
+    pub log: Arc<EventLog>,
+    pub sent: std::sync::mpsc::Receiver<AgentEventEnvelope>,
+    go: Sender<()>,
+}
+
+#[cfg(test)]
+impl HeldLog {
+    pub fn new(chat_id: &str, first: AgentEvent) -> Self {
+        let (entered_tx, entered) = channel();
+        let (go, wait) = channel();
+        let (out, sent) = channel();
+        let held = Mutex::new(Some(wait));
+        let sink: Sink = Arc::new(move |e| {
+            if let Some(wait) = held.lock().take() {
+                let _ = entered_tx.send(());
+                let _ = wait.recv();
+            }
+            let _ = out.send(e);
+        });
+        let log = EventLog::new(chat_id.into(), sink, &Spawner::detached()).unwrap();
+        log.push(first);
+        entered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the pump took the first event");
+        Self { log, sent, go }
+    }
+
+    pub fn release(&self) {
+        let _ = self.go.send(());
+    }
+
+    pub fn next(&self) -> AgentEventEnvelope {
+        self.sent
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a published event")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1968,22 +2010,8 @@ mod tests {
 
     #[test]
     fn pending_text_deltas_of_one_block_merge() {
-        // hold the pump off by taking the inner lock while pushing is not possible, so use a
-        // sink that blocks the pump on the first event
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let (out_tx, out_rx) = mpsc::channel();
-        let gate_rx = Mutex::new(gate_rx);
-        let out_tx = Mutex::new(out_tx);
-        let first = std::sync::atomic::AtomicBool::new(true);
-        let sink: Sink = Arc::new(move |e| {
-            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                let _ = gate_rx.lock().recv();
-            }
-            let _ = out_tx.lock().send(e);
-        });
-        let log = EventLog::new("c".into(), sink, &Spawner::detached()).unwrap();
-        log.push(delta("m", 0, "x")); // taken by the pump, blocked in the sink
-        std::thread::sleep(Duration::from_millis(100));
+        let held = HeldLog::new("c", delta("m", 0, "x")); // with the pump: not merged into
+        let log = &held.log;
         log.push(delta("m", 0, "a"));
         log.push(delta("m", 0, "b"));
         log.push(delta("m", 1, "c")); // other block: no merge
@@ -1993,9 +2021,9 @@ mod tests {
             text: "ab".into(),
         });
         log.push(delta("m", 0, "d")); // after a non-delta: no merge across it
-        gate_tx.send(()).unwrap();
+        held.release();
         log.close();
-        let got = collect(&out_rx);
+        let got: Vec<_> = (0..5).map(|_| held.next()).collect();
         let texts: Vec<String> = got
             .iter()
             .map(|e| match &e.event {

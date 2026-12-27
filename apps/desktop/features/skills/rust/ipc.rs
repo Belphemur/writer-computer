@@ -2163,21 +2163,8 @@ pub(crate) mod tests {
                     .unwrap()
                     .unwrap(),
             );
-            // the store is the process's, shared with tests running beside this one: a card their
-            // cards pushed out (past the store's own bound) is gone, and then one run again is
-            // right; the card itself is the repeat's, with no run
-            let runs = std::fs::read_to_string(&count).unwrap();
-            if again == id {
-                assert_eq!(runs, "run\n", "the same card, one run");
-            } else {
-                assert!(
-                    review::global()
-                        .get(&id, &h.wait.vault, Some("chat-w"), Instant::now())
-                        .is_err(),
-                    "a second card only for a card the store let go"
-                );
-                assert_eq!(runs, "run\nrun\n", "one run again");
-            }
+            assert_eq!(again, id, "the same card");
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n", "one run");
         }
 
         /// A script's card is its own: not the card of the same change given whole, nor of

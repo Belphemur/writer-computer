@@ -699,9 +699,8 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
         &commands::docker_stop_timeout_secs().to_string(),
         "-p",
         "127.0.0.1:8443:8443",
-        "-v",
-        "writer-data:/data",
         "--mount",
+        "type=volume,source=writer-data,target=/data,volume-label=computer.writer.setup=setup-1",
         "type=bind,source=/srv/vault,target=/data/vault",
         "img:1",
     ] {
@@ -710,6 +709,14 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
             "{expected} missing in {run:?}"
         );
     }
+    let labels = |args: &[String]| {
+        let labelled = args.iter().filter(|a| a.contains("volume-label="));
+        labelled.count()
+    };
+    assert_eq!(labels(&run), 1, "a folder of the user has no label");
+    let vault = "type=volume,source=v,target=/data/vault,volume-label=computer.writer.setup=s";
+    assert!(unknown.iter().any(|a| a == vault), "{unknown:?}");
+    assert_eq!(labels(&unknown), 2);
     assert_eq!(
         commands::docker_pair_args("writer-server"),
         [
@@ -7880,14 +7887,28 @@ fn in_place(id: &str, name: &str, context: &str, setup: &str) -> store::HostReco
     host
 }
 
-const SAYS_LABEL: &str = r#"case "$*" in *Labels*) if [ -s '{label}' ]; then cat '{label}'; else echo 'Error: No such container: writer-server' >&2; exit 1; fi; exit 0;; esac"#;
+const SAYS_LABEL: &str = r#"case "$*" in
+  *"--type volume"*)
+    for volume in "$@"; do :; done
+    if [ -e '{label}-'"$volume" ]; then cat '{label}-'"$volume"; exit 0; fi
+    echo "Error response from daemon: get $volume: no such volume" >&2; exit 1;;
+  *Labels*) if [ -s '{label}' ]; then cat '{label}'; exit 0; fi
+    echo 'Error: No such container: writer-server' >&2; exit 1;;
+esac
+"#;
 
 /// A Docker whose `writer-server` has the label in the file it returns; empty or gone: there is no
-/// such container.
+/// such container. Its volumes are those of [`volume_is`].
 fn docker_with_label(dir: &Path, log: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let label = dir.join("label");
     let rules = SAYS_LABEL.replace("{label}", &label.display().to_string());
     (fake_docker_running(dir, log, &rules), label)
+}
+
+/// The Docker of the container label file `label` has `volume`, with the setup it was made in, if
+/// Writer made it.
+fn volume_is(label: &Path, volume: &str, setup: &str) {
+    std::fs::write(format!("{}-{volume}", label.display()), setup).unwrap();
 }
 
 /// What Docker was asked to change.
@@ -7926,6 +7947,9 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
         let data = app.path().app_data_dir().unwrap();
         store::upsert(&data, in_place("dead", "Studio", "default", "setup-a")).unwrap();
         std::fs::write(&label, "setup-b").unwrap();
+        // also not the volumes the dead one made: they are in use by the other one
+        volume_is(&label, "writer-data", "setup-a");
+        volume_is(&label, "writer-vault", "setup-a");
         let live = commands::store_paired(
             app.handle(),
             &control::Paired {
@@ -7981,7 +8005,13 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
 /// nothing is removed.
 #[test]
 fn a_container_that_changed_while_the_question_was_open_is_left() {
-    for (then, now) in [("", SETUP), (SETUP, "setup-b"), ("setup-b", SETUP)] {
+    // the container's label, and that of the volume with the logins
+    for (then, now) in [
+        (("", SETUP), (SETUP, SETUP)),
+        ((SETUP, SETUP), ("setup-b", SETUP)),
+        (("setup-b", SETUP), (SETUP, SETUP)),
+        (("", SETUP), ("", "setup-b")),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("docker.log");
         let (docker, label) = docker_with_label(dir.path(), &log);
@@ -7990,18 +8020,22 @@ fn a_container_that_changed_while_the_question_was_open_is_left() {
         let app = app();
         let data = app.path().app_data_dir().unwrap();
         store::upsert(&data, in_place("host-1", "Studio", "default", SETUP)).unwrap();
-        std::fs::write(&label, then).unwrap();
-        ask_in(&app, true, move || std::fs::write(&label, now).unwrap());
+        let docker_has = move |(container, volume): (&str, &str)| {
+            std::fs::write(&label, container).unwrap();
+            volume_is(&label, "writer-data", volume);
+        };
+        docker_has(then);
+        ask_in(&app, true, move || docker_has(now));
         let err = remove_in(&app, "host-1").unwrap_err();
-        assert!(err.contains("changed meanwhile"), "{then} {now}: {err}");
-        assert_eq!(changes(&log), [""; 0], "{then} {now}");
+        assert!(err.contains("changed meanwhile"), "{then:?} {now:?}: {err}");
+        assert_eq!(changes(&log), [""; 0], "{then:?} {now:?}");
         assert!(store::find(&data, "host-1").unwrap().is_some());
     }
 }
 
 /// A Docker that does not say anything about the container, also in words that sound like "gone":
-/// the removal began and failed, which is when Forget is offered. A later try after a volume could
-/// not be deleted takes the entry alone.
+/// the removal began and failed, which is when Forget is offered. A volume of its own that could not
+/// be deleted is deleted by a later try.
 #[test]
 fn a_removal_that_docker_fails_says_so_and_keeps_the_entry() {
     let dir = tempfile::tempdir().unwrap();
@@ -8032,26 +8066,106 @@ fn a_removal_that_docker_fails_says_so_and_keeps_the_entry() {
         r#"
 case "$*" in
   'rm -f'*) : > '{label}';;
-  'volume rm writer-vault') echo 'volume is in use' >&2; exit 1;;
+  'volume rm writer-vault') if [ -e '{label}-busy' ]; then echo 'volume is in use' >&2; exit 1; fi;;
+  'volume rm writer-data') rm '{label}-writer-data';;
 esac"#,
     );
     let rules = rules.replace("{label}", &label.display().to_string());
     std::fs::write(&label, SETUP).unwrap();
+    for (name, setup) in [
+        ("writer-data", SETUP),
+        ("writer-vault", SETUP),
+        ("busy", ""),
+    ] {
+        volume_is(&label, name, setup);
+    }
     DockerOverrideGuard::docker_is(&fake_docker_running(dir.path(), &log, &rules));
-    let ended = remove_in(&app, "host-1").unwrap();
-    let why = ended["error"].as_str().unwrap();
-    assert!(
-        why.contains("writer-vault") && !why.contains("writer-data"),
-        "{why}"
-    );
+    // the second try has no container to go by
+    for changed in [4, 1] {
+        let _ = std::fs::remove_file(&log);
+        let ended = remove_in(&app, "host-1").unwrap();
+        let why = ended["error"].as_str().unwrap();
+        assert!(
+            why.contains("writer-vault") && !why.contains("writer-data"),
+            "{why}"
+        );
+        assert_eq!(changes(&log).len(), changed, "{:?}", changes(&log));
+        assert!(store::find(&data, "host-1").unwrap().is_some());
+    }
+    std::fs::remove_file(dir.path().join("label-busy")).unwrap();
     std::fs::remove_file(&log).unwrap();
     assert_eq!(
         remove_in(&app, "host-1").unwrap(),
         json!({"end": "removed"})
     );
-    assert!(last().contains("not there any more"), "{}", last());
-    assert_eq!(changes(&log), [""; 0]);
+    let said = "not there any more. The notes in its vault are deleted for good.";
+    assert!(last().contains(said), "{}", last());
+    assert_eq!(changes(&log), ["volume rm writer-vault"]);
+    assert!(store::find(&data, "host-1").unwrap().is_none());
     drop(guard);
+}
+
+/// Without its container, a server's volumes are deleted only when they carry its own setup: one that
+/// was there before, or that another setup made, is named for Docker. With its container they go as
+/// the user was told, whoever made them.
+#[test]
+fn only_the_volumes_a_setup_made_are_deleted_without_its_container() {
+    let (data_goes, vault_goes) = ("volume rm writer-data", "volume rm writer-vault");
+    for (container, data_volume, vault_volume, goes, said) in [
+        (
+            "",
+            Some(SETUP),
+            Some(""),
+            vec![data_goes],
+            "The agent logins are deleted with its volume. To delete the volume writer-vault, use Docker.",
+        ),
+        (
+            "",
+            Some("setup-0"),
+            Some(SETUP),
+            vec![vault_goes],
+            "The notes in its vault are deleted for good. To delete the volume writer-data, use Docker.",
+        ),
+        (
+            "",
+            Some("setup-0"),
+            None,
+            vec![],
+            "Only the entry here is removed. To delete the volume writer-data, use Docker.",
+        ),
+        (
+            SETUP,
+            Some("setup-0"),
+            Some(""),
+            vec![data_goes, vault_goes],
+            "The notes in its vault are deleted for good, and the agent logins.",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("docker.log");
+        let (docker, label) = docker_with_label(dir.path(), &log);
+        let _guard = DockerOverrideGuard::new(&docker);
+        let _app_guard = app_lock();
+        let app = app();
+        let data = app.path().app_data_dir().unwrap();
+        store::upsert(&data, in_place("host-1", "Studio", "default", SETUP)).unwrap();
+        std::fs::write(&label, container).unwrap();
+        for (name, setup) in [("writer-data", data_volume), ("writer-vault", vault_volume)] {
+            if let Some(setup) = setup {
+                volume_is(&label, name, setup);
+            }
+        }
+        let asked = ask_in(&app, true, || {});
+        assert_eq!(
+            remove_in(&app, "host-1").unwrap(),
+            json!({"end": "removed"})
+        );
+        let message = asked.messages.lock().unwrap()[0].clone();
+        assert!(message.contains(said), "{message}");
+        let volumes = changes(&log);
+        let volumes: Vec<_> = volumes.iter().filter(|c| c.starts_with("volume")).collect();
+        assert_eq!(volumes, goes);
+    }
 }
 
 /// A name that is taken is refused before anything is pulled, also when the server that has it was

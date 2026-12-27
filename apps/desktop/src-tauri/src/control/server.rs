@@ -2045,57 +2045,40 @@ mod ask_hub_tests {
 #[cfg(test)]
 mod published_head_tests {
     use super::*;
-    use crate::agent::events::{AgentEvent, AgentEventEnvelope};
-    use crate::agent::session::{EventLog, Sink};
+    use crate::agent::events::AgentEvent;
+    use crate::agent::session::HeldLog;
 
     /// A resync snapshot's `afterSeq` is the highest published seq: events queued in the outbox
     /// or held inside a blocked sink are not dropped by the new subscription's gate.
     #[test]
     fn resync_after_seq_excludes_unpublished_events_and_the_follower_keeps_them() {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = parking_lot::Mutex::new(release_rx);
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let first = std::sync::atomic::AtomicBool::new(true);
-        let sink: Sink = Arc::new(move |e: AgentEventEnvelope| {
-            if first.swap(false, Ordering::SeqCst) {
-                let _ = entered_tx.send(());
-                let _ = release_rx.lock().recv();
-            }
-            let _ = out_tx.send(e);
-        });
-        let log = EventLog::new(
-            "chat-1".into(),
-            sink,
-            &crate::features::scope::Spawner::detached(),
-        )
-        .unwrap();
-        for i in 1..=3 {
-            log.push(AgentEvent::Notice {
-                text: format!("e{i}"),
-                lasting: false,
-            });
-        }
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the pump entered the sink");
+        let event = |i: u32| AgentEvent::Notice {
+            text: format!("e{i}"),
+            lasting: false,
+        };
+        let held = HeldLog::new("chat-1", event(1));
+        let log = &held.log;
+        log.push(event(2));
+        log.push(event(3));
         let (_, gap) = log.snapshot_with_gap(u64::MAX);
         assert!(gap, "a follower driven from beyond the log resyncs");
         let after = log.head();
         assert_eq!(after, 0, "unpublished events are not the head");
         let mut gate = FollowGate::default();
         assert!(gate.activate(after).unwrap().is_empty());
-        release_tx.send(()).unwrap();
+        held.release();
         let mut delivered = Vec::new();
         while delivered.len() < 3 {
-            let env = out_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("a published event");
-            if let Some(env) = gate.admit(env) {
+            if let Some(env) = gate.admit(held.next()) {
                 delivered.push(env.seq);
             }
         }
         assert_eq!(delivered, vec![1, 2, 3]);
+        // an event counts as published once the sink has returned, a moment after it is received
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while log.head() < 3 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert_eq!(log.head(), 3, "the published head catches up");
         log.close();
     }

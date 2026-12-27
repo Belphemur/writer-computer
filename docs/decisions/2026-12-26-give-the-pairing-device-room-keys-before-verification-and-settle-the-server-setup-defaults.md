@@ -145,7 +145,10 @@ Decided while the maintainer was away. Except for what is answered above, none o
     - Cost: one native dialog for each removal. A name stays taken by a server that is gone until its entry is removed, also for a setup that would use the same container.
 11. **A container is a server's own only when its label says so.** Each setup puts its id on the container as `computer.writer.setup` and in the server's record; Start, Stop, Remove and the clean-up of a failed setup compare the two. A container has one record.
     - Why: every setup uses the same container name and, by default, the same volumes, so removing an old entry could delete the server that came after it, with the notes in its vault.
-    - Cost: a container made before there was a label (development builds only) has to be removed by hand, and Remove takes only its entry. When the container is gone, its volumes are named and have to be deleted with Docker.
+    - Cost: a container made before there was a label (development builds only) has to be removed by hand, and Remove takes only its entry. When the container is gone, entry 13 says which volumes are still deleted.
 12. **A host reads no Git config of its machine** (system, global or from the environment), as it trusts none of the repository's (entry 3).
     - Why: that config can name programs to run and files to include, and on a host nobody chose it for Writer.
     - Cost: settings made there for Git, such as an identity, an ignore file or a credential helper, have no effect on what Writer reads.
+13. **A volume that a setup makes carries the setup's id too, and without its container a server's volumes are deleted only on that label.** The label is part of `docker run`, and Docker puts it on no volume that was there before. While the server's own container is there, Delete volumes deletes the volumes the user was told about, also older ones.
+    - Why: when a volume could not be deleted, the container was gone already and nothing showed whose the volumes were, so the next Remove took the entry only and left the notes and logins behind.
+    - Cost: volumes made before there was a label, or by an earlier setup (also one that failed and was tried again with the same names), are not deleted once the container is gone. They are named, to be deleted with Docker.

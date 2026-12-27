@@ -240,50 +240,37 @@ mod tests {
 
     #[test]
     fn the_event_log_merges_deltas_and_numbers_in_order() {
-        use crate::agent::session::EventLog;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let log = EventLog::new(
-            "chat-a".into(),
-            Arc::new(move |e| {
-                let _ = tx.send(e);
-            }),
-            &crate::features::scope::Spawner::detached(),
-        )
-        .unwrap();
-        log.push(AgentEvent::TextDelta {
+        use crate::agent::session::HeldLog;
+        let delta = |text: &str| AgentEvent::TextDelta {
             message_id: "m1".into(),
             block_index: 0,
-            text: "a".into(),
-        });
-        log.push(AgentEvent::TextDelta {
-            message_id: "m1".into(),
-            block_index: 0,
-            text: "b".into(),
-        });
-        log.push(AgentEvent::Notice {
-            text: "n".into(),
+            text: text.into(),
+        };
+        let notice = |text: &str| AgentEvent::Notice {
+            text: text.into(),
             lasting: false,
-        });
-        let first = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        let second = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        assert_eq!(first.seq, 1);
-        assert_eq!(second.seq, 2);
-        match first.event {
+        };
+        // only deltas that wait together are merged: the pump is held while they are pushed
+        let held = HeldLog::new("chat-a", notice("first"));
+        let log = &held.log;
+        log.push(delta("a"));
+        log.push(delta("b"));
+        log.push(notice("n"));
+        held.release();
+        let sent = [held.next(), held.next(), held.next()];
+        assert_eq!(sent.each_ref().map(|e| e.seq), [1, 2, 3]);
+        match &sent[1].event {
             AgentEvent::TextDelta { text, .. } => assert_eq!(text, "ab"),
             other => panic!("expected merged delta, got {other:?}"),
         }
-        let (events, gap) = log.snapshot_with_gap(0);
-        assert!(!gap);
-        assert_eq!(events.len(), 2);
-        assert_eq!((events[0].seq, events[1].seq), (1, 2));
-        let (events, gap) = log.snapshot_with_gap(1);
-        assert!(!gap);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].seq, 2);
-        let (events, gap) = log.snapshot_with_gap(2);
-        assert!(!gap && events.is_empty());
-        let (_, gap) = log.snapshot_with_gap(3);
-        assert!(gap, "a follower ahead of the host needs a resync");
+        let after = |seq: u64| {
+            let (events, gap) = log.snapshot_with_gap(seq);
+            (events.iter().map(|e| e.seq).collect::<Vec<_>>(), gap)
+        };
+        assert_eq!(after(0), (vec![1, 2, 3], false));
+        assert_eq!(after(2), (vec![3], false));
+        assert_eq!(after(3), (vec![], false));
+        assert!(after(4).1, "a follower ahead of the host needs a resync");
         log.close();
     }
 

@@ -1555,12 +1555,13 @@ fn docker_timeout(timeout: Duration) -> Duration {
     }
 }
 
-/// The label of a container Writer made: the id of the setup it was made in.
+/// The label of a container and of a volume Writer made: the id of the setup it was made in.
 pub(crate) const SETUP_LABEL: &str = "computer.writer.setup";
 
 /// The `docker run` argv for one server container: named `writer-server`, labelled with its setup's
 /// id, restart unless stopped, pinned hostname, the published control port, the data volume, the
-/// vault bind and this computer's time zone (`TZ`), so "today" is the same day on both.
+/// vault bind and this computer's time zone (`TZ`), so "today" is the same day on both. Docker
+/// gives a volume its label only when this command makes it: one that was there stays as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn docker_run_args(
     container: &str,
@@ -1580,13 +1581,17 @@ pub(crate) fn docker_run_args(
     // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
     // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
     let stop_timeout = docker_stop_timeout_secs().to_string();
+    let label = format!("{SETUP_LABEL}={setup}");
+    let volume = |source: &str, target: &str| {
+        format!("type=volume,source={source},target={target},volume-label={label}")
+    };
     let mut args: Vec<String> = [
         "run",
         "-d",
         "--name",
         container,
         "--label",
-        &format!("{SETUP_LABEL}={setup}"),
+        &label,
         "--restart",
         "unless-stopped",
         "--hostname",
@@ -1595,22 +1600,19 @@ pub(crate) fn docker_run_args(
         &stop_timeout,
         "-p",
         &published,
-        "-v",
-        &format!("{data_volume}:/data"),
+        "--mount",
+        &volume(data_volume, "/data"),
     ]
     .into_iter()
     .map(str::to_string)
     .collect();
-    if vault_source.starts_with('/') {
+    args.push("--mount".into());
+    args.push(if vault_source.starts_with('/') {
         // a bind mount errors on a missing source folder instead of creating it (B5)
-        args.push("--mount".into());
-        args.push(format!(
-            "type=bind,source={vault_source},target=/data/vault"
-        ));
+        format!("type=bind,source={vault_source},target=/data/vault")
     } else {
-        args.push("-v".into());
-        args.push(format!("{vault_source}:/data/vault"));
-    }
+        volume(vault_source, "/data/vault")
+    });
     if let Some(zone) = zone {
         args.push("-e".into());
         args.push(format!("TZ={zone}"));
@@ -1734,10 +1736,31 @@ fn container_exists(docker: &Docker, container: &str) -> Result<bool, AppError> 
 /// not resolve ("no such host") says nothing about its containers.
 const NO_CONTAINER: &[&str] = &["no such container", "no such object"];
 
-/// Who made a container, as its label says ([`SETUP_LABEL`]).
+/// How Docker says that a volume is not there.
+const NO_VOLUME: &[&str] = &["no such volume", "no such object"];
+
+/// A kind of thing a setup makes and labels.
+struct Labelled {
+    kind: &'static str,
+    labels: &'static str,
+    missing: &'static [&'static str],
+}
+
+const CONTAINER: Labelled = Labelled {
+    kind: "container",
+    labels: ".Config.Labels",
+    missing: NO_CONTAINER,
+};
+const VOLUME: Labelled = Labelled {
+    kind: "volume",
+    labels: ".Labels",
+    missing: NO_VOLUME,
+};
+
+/// Who made a container or a volume, as its label says ([`SETUP_LABEL`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Maker {
-    /// There is no such container.
+    /// There is none of that name.
     Gone,
     /// It has no label: Writer did not make it, or made it before there was one.
     Unnamed,
@@ -1745,12 +1768,14 @@ enum Maker {
 }
 
 /// An error: Docker did not say, so nothing is known.
-fn maker_of(docker: &Docker, container: &str) -> Result<Maker, AppError> {
-    let format = format!("{{{{index .Config.Labels \"{SETUP_LABEL}\"}}}}");
-    let args = ["inspect", "-f", &format, "--type", "container", container].map(String::from);
+fn maker_of(docker: &Docker, what: &Labelled, name: &str) -> Result<Maker, AppError> {
+    // a volume without any label has no map to look in
+    let labels = what.labels;
+    let format = format!("{{{{with {labels}}}}}{{{{index . \"{SETUP_LABEL}\"}}}}{{{{end}}}}");
+    let args = ["inspect", "-f", &format, "--type", what.kind, name].map(String::from);
     let out = docker.run(&args, Duration::from_secs(10))?;
     if !out.ok() {
-        return if docker_step_ok(&out, NO_CONTAINER) {
+        return if docker_step_ok(&out, what.missing) {
             Ok(Maker::Gone)
         } else {
             Err(docker_failure("Docker did not answer", &out))
@@ -1762,9 +1787,23 @@ fn maker_of(docker: &Docker, container: &str) -> Result<Maker, AppError> {
     })
 }
 
-/// What is behind the container name of `host` now.
+/// What is behind the container name of `host` now and, when nothing is, which of its volumes are
+/// there.
 pub(crate) fn behind(host: &HostRecord) -> Result<Behind, AppError> {
-    behind_in(&Docker::of(host), host)
+    let docker = Docker::of(host);
+    let found = behind_in(&docker, host)?;
+    if !matches!(found, Behind::Gone { .. }) {
+        return Ok(found);
+    }
+    let (mut own, mut others) = (Vec::new(), Vec::new());
+    for volume in host.volumes() {
+        match maker_of(&docker, &VOLUME, volume)? {
+            Maker::Gone => {}
+            Maker::Setup(id) if host.setup.as_deref() == Some(&id) => own.push(volume.into()),
+            _ => others.push(volume.into()),
+        }
+    }
+    Ok(Behind::Gone { own, others })
 }
 
 fn behind_in(docker: &Docker, host: &HostRecord) -> Result<Behind, AppError> {
@@ -1772,10 +1811,16 @@ fn behind_in(docker: &Docker, host: &HostRecord) -> Result<Behind, AppError> {
         return Ok(Behind::NoContainer);
     };
     Ok(
-        match (maker_of(docker, container)?, host.setup.as_deref()) {
+        match (
+            maker_of(docker, &CONTAINER, container)?,
+            host.setup.as_deref(),
+        ) {
             // in a context that is only guessed, a container that is missing may be on another machine
             (Maker::Gone, _) if !has_context(host) => Behind::Unknown,
-            (Maker::Gone, _) => Behind::Gone,
+            (Maker::Gone, _) => Behind::Gone {
+                own: Vec::new(),
+                others: Vec::new(),
+            },
             (Maker::Setup(id), Some(own)) if id == own => Behind::Own,
             (Maker::Unnamed, None) => Behind::Unknown,
             _ => Behind::Other,
@@ -2535,7 +2580,7 @@ impl<'a, R: Runtime> Start<'a, R> {
         let context = self.docker.context.as_deref();
         let docker = Docker::in_context(context);
         // `None`: Docker did not say
-        let is_there = || match maker_of(&docker, self.container) {
+        let is_there = || match maker_of(&docker, &CONTAINER, self.container) {
             Ok(maker) => Some(maker == Maker::Setup(setup.to_string())),
             Err(e) => {
                 log::warn!(target: "server", "the container of a failed start could not be looked at: {e}");
@@ -2606,7 +2651,7 @@ fn unfinished_setup_of(
     if container_is_managed(data, container, docker.context.as_deref()) {
         return Ok(None);
     }
-    let Maker::Setup(setup) = maker_of(docker, container)? else {
+    let Maker::Setup(setup) = maker_of(docker, &CONTAINER, container)? else {
         return Ok(None);
     };
     let left = store::is_unfinished_setup(data, &setup).map_err(io_err)?;
@@ -3080,10 +3125,10 @@ fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(
 }
 
 /// Takes the entry off this computer, and before it what is shown to be the server's own: the
-/// container its setup made and, when `delete_volumes`, the volumes it named. `behind` is what the
-/// user was told is there. In every other case Docker is not touched: the container can be another
-/// server's by now, and the volumes with it (their names are the same for every setup), or be on
-/// another machine (issue #121 S2, decision 4).
+/// container its setup made and, when `delete_volumes`, the volumes it named; without that container
+/// only the volumes its setup made. `behind` is what the user was told is there. In every other case
+/// Docker is not touched: the container can be another server's by now, and the volumes with it
+/// (their names are the same for every setup), or be on another machine (issue #121 S2, decision 4).
 pub(crate) fn remove_host_in(
     data: &Path,
     secrets: &PluginSecrets,
@@ -3091,7 +3136,8 @@ pub(crate) fn remove_host_in(
     delete_volumes: bool,
     behind: Behind,
 ) -> Result<(), AppError> {
-    if let Some(container) = host.container_name().filter(|_| behind == Behind::Own) {
+    let own = behind == Behind::Own;
+    if let Some(container) = host.container_name().filter(|_| own) {
         // Stop first so the host gets its shutdown budget instead of `rm -f`'s immediate SIGKILL.
         container_step(
             host,
@@ -3105,21 +3151,27 @@ pub(crate) fn remove_host_in(
             &docker_remove_args(container),
             "the server container could not be removed",
         )?;
-        if delete_volumes {
-            remove_volumes(host)?;
+    }
+    if delete_volumes {
+        match &behind {
+            Behind::Own => remove_volumes(host, &host.volumes())?,
+            Behind::Gone { own, .. } => {
+                remove_volumes(host, &own.iter().map(String::as_str).collect::<Vec<_>>())?
+            }
+            Behind::NoContainer | Behind::Other | Behind::Unknown => {}
         }
     }
     store::remove_host_and_secret(data, secrets, &host.id).map_err(io_err)
 }
 
-/// Deletes the volumes of a server whose container was just removed. With the container goes what
-/// shows that they are its own, so a later try deletes none: the error names those that are left.
-fn remove_volumes(host: &HostRecord) -> Result<(), AppError> {
+/// Deletes `volumes` of a server whose container is gone. The error names those that are left: a
+/// later try deletes the ones its setup made, which their label shows.
+fn remove_volumes(host: &HostRecord, volumes: &[&str]) -> Result<(), AppError> {
     let docker = Docker::of(host);
     let (mut left, mut why) = (Vec::new(), None);
-    for volume in host.volumes() {
+    for &volume in volumes {
         let failed = match docker.run(&docker_volume_rm_args(volume), Duration::from_secs(30)) {
-            Ok(out) if docker_step_ok(&out, &["no such volume"]) => continue,
+            Ok(out) if docker_step_ok(&out, NO_VOLUME) => continue,
             Ok(out) => docker_failure("Docker did not delete it", &out),
             Err(e) => e,
         };
@@ -3129,7 +3181,7 @@ fn remove_volumes(host: &HostRecord) -> Result<(), AppError> {
     match why {
         None => Ok(()),
         Some(why) => Err(AppError::Refused(format!(
-            "The container is removed, but {} could not be deleted. Delete it with Docker. {why}",
+            "Its container is gone, but {} could not be deleted. Try again, or delete it with Docker. {why}",
             left.join(" and ")
         ))),
     }
@@ -3193,7 +3245,7 @@ struct Removal<'a> {
     what: Operation,
     /// Looks at what the removal would act on.
     behind: &'a dyn Fn(&HostRecord) -> Result<Behind, AppError>,
-    question: &'a dyn Fn(&HostRecord, &store::WaitingChats, Behind) -> Question,
+    question: &'a dyn Fn(&HostRecord, &store::WaitingChats, &Behind) -> Question,
     /// The window that asked for it.
     window: &'a str,
 }
@@ -3215,12 +3267,12 @@ fn remove_on_yes<R: Runtime>(
     let id = id.trim();
     let stored = || store::find_with_waiting(&data, id).map_err(io_err);
     // what the user is asked about, and what the removal then works on
-    let subject = |host: &HostRecord, chats: &store::WaitingChats, behind: Behind| {
+    let subject = |host: &HostRecord, chats: &store::WaitingChats, behind: &Behind| {
         (
             (removal.question)(host, chats, behind),
             host.host_id.clone(),
             operation_keys(host),
-            behind,
+            behind.clone(),
         )
     };
     // gone already: there is nothing to ask about
@@ -3236,7 +3288,7 @@ fn remove_on_yes<R: Runtime>(
     // Docker did not answer: the most the removal can do is what the user is asked about, and the
     // removal itself then says why it failed
     let told = (removal.behind)(&host).unwrap_or(Behind::Own);
-    let asked = subject(&host, &chats, told);
+    let asked = subject(&host, &chats, &told);
     if !ask_user(app, &held, asked.0.clone(), &StopSignal::default())? {
         return Ok(Some(RemovalEnd::Kept));
     }
@@ -3245,7 +3297,7 @@ fn remove_on_yes<R: Runtime>(
         return Ok(Some(RemovalEnd::Removed));
     };
     let behind = (removal.behind)(&now);
-    if subject(&now, &chats, *behind.as_ref().unwrap_or(&told)) != asked {
+    if subject(&now, &chats, behind.as_ref().unwrap_or(&told)) != asked {
         return Err(AppError::Refused(
             "This server changed meanwhile. Nothing was removed: try again.".into(),
         ));
