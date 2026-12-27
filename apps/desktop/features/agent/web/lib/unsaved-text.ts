@@ -51,6 +51,16 @@ export function createUnsavedTexts(currentRoot: () => string | null) {
       byChat.set(chatId, [...all(chatId), text]);
       return text;
     },
+    /** The note does not hold the message any more: its text is here, once, as it was typed, and no
+     *  save under way answers for it. */
+    restore(chatId: ChatId, messageId: MessageId, draft: SentDraft) {
+      const old = of(chatId).find((t) => t.messageId === messageId);
+      if (!old) return void this.add(chatId, messageId, draft);
+      byChat.set(
+        chatId,
+        all(chatId).map((t) => (t === old ? { ...old, inSave: false } : t)),
+      );
+    },
     /** The message `old` goes out again as `messageId`. No entry when a save wrote `old`: the note
      *  has the text. */
     resend(chatId: ChatId, old: MessageId, messageId: MessageId): UnsavedText | undefined {

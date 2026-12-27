@@ -31,8 +31,9 @@ const REPORT_AFTER: u32 = 5;
 const GONE_AFTER: u32 = 8;
 
 /// Can no retry change this refusal? The note belongs to another device, or a note that existed
-/// (its slot expects an owner) is gone: it was deleted, and the writer never re-creates it. A chat
-/// being closed does not wait for the file to come back.
+/// (its slot expects an owner) is gone: it was deleted (`chat_store::confirm_gone`: a vault that is
+/// away is an `Io` error, retried), and the writer never re-creates it. A chat being closed does
+/// not wait for the file to come back.
 fn is_final(err: &ChatStoreError, expects_owner: bool, failures: u32, closing: bool) -> bool {
     match err {
         ChatStoreError::OwnershipChanged { .. } => true,
@@ -647,6 +648,13 @@ fn worker(shared: Arc<Shared>) {
                     ),
                     Err(e) => Err(e),
                 }
+                .map_err(|e| {
+                    if job.expected.owner.is_some() {
+                        chat_store::confirm_gone(&shared.root, &job.chat_id, e)
+                    } else {
+                        e
+                    }
+                })
             }))
             .unwrap_or_else(|_| {
                 log::error!(target: "agent", "agent: chat note write panicked");

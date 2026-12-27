@@ -1472,18 +1472,25 @@ fn host_device_id(data_dir: &Path) -> Result<String, IpcError> {
 
 fn map_chat_error(error: crate::agent::chat_store::ChatStoreError) -> IpcError {
     use crate::agent::chat_store::ChatStoreError;
-    match error {
+    match &error {
         ChatStoreError::NotFound(_) => {
             IpcError::new(ErrorCode::NotFound, "the chat note was not found")
         }
         ChatStoreError::OwnershipChanged { .. } => {
             IpcError::new(ErrorCode::BadRequest, "the chat is not owned by this host")
         }
-        ChatStoreError::Invalid(message) => IpcError::invalid_args(message),
-        ChatStoreError::Io(_) => {
-            IpcError::new(ErrorCode::Internal, "the chat note could not be written")
-        }
+        ChatStoreError::Invalid(message) => IpcError::invalid_args(message.clone()),
+        ChatStoreError::Io(_) => IpcError::new(ErrorCode::Internal, error.save_reason()),
     }
+}
+
+/// [`map_chat_error`] for a chat that exists: `not_found` only when its note is gone, so a client
+/// never takes a vault that is away for a deleted chat.
+fn map_existing_chat<'a>(
+    root: &'a Path,
+    chat_id: &'a str,
+) -> impl Fn(crate::agent::chat_store::ChatStoreError) -> IpcError + 'a {
+    move |e| map_chat_error(crate::agent::chat_store::confirm_gone(root, chat_id, e))
 }
 
 /// Load a chat note the host must own: a missing note is `not_found`, a note whose owner is
@@ -1494,7 +1501,7 @@ fn load_host_owned_chat(
     host_device: &str,
 ) -> Result<(crate::agent::events::ChatSummary, String), IpcError> {
     let (summary, markdown) =
-        crate::agent::chat_store::load(root, chat_id).map_err(map_chat_error)?;
+        crate::agent::chat_store::load(root, chat_id).map_err(map_existing_chat(root, chat_id))?;
     if summary.owner.as_deref() != Some(host_device) {
         return Err(IpcError::new(
             ErrorCode::BadRequest,
@@ -1798,7 +1805,7 @@ impl Rpc for ChatActionCmd {
                     Some(&host_device),
                     &writes,
                 )
-                .map_err(map_chat_error)?;
+                .map_err(map_existing_chat(&root, &chat_id))?;
                 // archive/delete marks its own write, so the watcher observer skips it; tell the
                 // owning feature directly so the Matrix mirror and leave do not wait for the tick
                 if matches!(action, ChatAction::Archive | ChatAction::Delete) {
@@ -1823,7 +1830,10 @@ static CHAT_ACTION: Adapted<ChatActionCmd> = Adapted::new(
     },
 );
 
-/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3).
+/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3). The one
+/// number of every side: the host's own take, its question to a desktop
+/// (`gateway::core::agent::OWNERSHIP_ASK_TIMEOUT`) and a desktop's whole Take over, which adds its
+/// margin.
 pub const OWNERSHIP_TAKE_TIMEOUT: Duration = Duration::from_secs(200);
 
 pub struct OwnershipTakeCmd;
@@ -1896,7 +1906,9 @@ impl Rpc for OwnershipTakeCmd {
                     crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
                         IpcError::new(ErrorCode::Internal, "the handoff summary failed")
                     }
-                    crate::agent::handoff::TakeOverError::Store(e) => map_chat_error(e),
+                    crate::agent::handoff::TakeOverError::Store(e) => {
+                        map_existing_chat(&root, &chat_id)(e)
+                    }
                 })?;
                 Ok(OwnershipTakeReply {
                     markdown: outcome.markdown,

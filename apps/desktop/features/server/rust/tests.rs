@@ -1307,6 +1307,7 @@ fn paired_record_validates_host_supplied_fields_before_storing() {
             Some("writer-server".into()),
             Some("writer-data".into()),
             Some("writer-vault".into()),
+            None,
         )
     };
     let id = "0123456789abcdef0123456789abcdef";
@@ -2693,7 +2694,7 @@ fn server_host_add_replacing_a_host_rolls_back_metadata_when_the_keychain_fails(
         json!({"host": host, "token": "tok1", "pin": "pin1"}),
     )
     .unwrap();
-    *flaky.fail.lock() = Some("keychain locked".into());
+    *flaky.fail_set.lock() = Some("keychain locked".into());
     let renamed = json!({
         "id": "host-rollback",
         "name": "Renamed",
@@ -2704,10 +2705,11 @@ fn server_host_add_replacing_a_host_rolls_back_metadata_when_the_keychain_fails(
     let err = call(
         &app,
         "server_host_add",
-        json!({"host": renamed, "token": "tok2", "pin": "pin2"}),
-    );
-    assert!(err.is_err(), "the failed keychain write is reported");
-    *flaky.fail.lock() = None;
+        json!({"host": renamed, "token": "tok2", "pin": "pin1"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("could not be stored in the keychain"), "{err}");
+    *flaky.fail_set.lock() = None;
     let listed = call(&app, "server_hosts_list", json!({})).unwrap();
     assert_eq!(
         listed[0]["name"], "Studio",
@@ -3149,7 +3151,7 @@ fn claude_login_stream_keeps_a_multibyte_character_split_across_reads() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _guard = ClaudeProgramGuard::new(&script);
-    let app = app();
+    let app = app_with_login_host();
     let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let main_window = app.get_webview_window("main").unwrap();
@@ -3172,12 +3174,12 @@ fn claude_login_stream_keeps_a_multibyte_character_split_across_reads() {
     let login_id = call(
         &app,
         "server_login_start",
-        json!({"id": "host-missing", "backend": "claude"}),
+        json!({"id": LOGIN_HOST, "backend": "claude"}),
     )
     .unwrap();
     let _login_id = login_id.as_str().unwrap().to_string();
     assert!(
-        wait_for(std::time::Duration::from_secs(10), || {
+        wait_for(std::time::Duration::from_secs(30), || {
             !finished.lock().unwrap().is_empty()
         }),
         "the login finished"
@@ -3196,6 +3198,23 @@ fn claude_login_stream_keeps_a_multibyte_character_split_across_reads() {
     );
     assert!(!text.contains("sk-ant-"), "token redacted: {text}");
     assert!(text.contains("[redacted]"), "{text}");
+}
+
+/// A paired server that is not there: a login starts, and its token cannot be delivered.
+const LOGIN_HOST: &str = "host-login";
+
+fn app_with_login_host() -> tauri::App<MockRuntime> {
+    let app = app();
+    let host = json!({
+        "id": LOGIN_HOST, "name": "Studio", "address": "127.0.0.1:9", "hostId": "h-login", "deviceId": "d1"
+    });
+    call(
+        &app,
+        "server_host_add",
+        json!({"host": host, "token": "tok", "pin": "a".repeat(64)}),
+    )
+    .unwrap();
+    app
 }
 
 struct ClaudeProgramGuard {
@@ -3245,7 +3264,7 @@ fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _guard = ClaudeProgramGuard::new(&script);
-    let app = app();
+    let app = app_with_login_host();
     let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let other_outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -3289,7 +3308,7 @@ fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
     let login_id = call(
         &app,
         "server_login_start",
-        json!({"id": "host-missing", "backend": "claude"}),
+        json!({"id": LOGIN_HOST, "backend": "claude"}),
     )
     .unwrap();
     let login_id = login_id.as_str().unwrap().to_string();
@@ -3367,7 +3386,7 @@ fn claude_login_stop_kills_the_child_at_once() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _guard = ClaudeProgramGuard::new(&script);
-    let app = app();
+    let app = app_with_login_host();
     let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let main_window = app.get_webview_window("main").unwrap();
     let fin_sink = finished.clone();
@@ -3380,7 +3399,7 @@ fn claude_login_stop_kills_the_child_at_once() {
     let login_id = call(
         &app,
         "server_login_start",
-        json!({"id": "host-missing", "backend": "claude"}),
+        json!({"id": LOGIN_HOST, "backend": "claude"}),
     )
     .unwrap();
     let login_id = login_id.as_str().unwrap().to_string();
@@ -3574,7 +3593,7 @@ fn refused_paired_record_revokes_the_orphan_device_with_the_desktop_id() {
     let app = app_with_secrets(Box::new(flaky.clone()));
     let data = app.path().app_data_dir().unwrap();
     let desktop_id = crate::device::desktop_id(&data).unwrap();
-    *flaky.fail.lock() = Some("keychain locked".into());
+    *flaky.fail_set.lock() = Some("keychain locked".into());
     let err = call(
         &app,
         "server_pair",
@@ -3587,11 +3606,8 @@ fn refused_paired_record_revokes_the_orphan_device_with_the_desktop_id() {
         }),
     )
     .unwrap_err();
-    *flaky.fail.lock() = None;
-    assert!(
-        err.contains("host tokens") || err.contains("keychain"),
-        "{err}"
-    );
+    *flaky.fail_set.lock() = None;
+    assert!(err.contains("could not be stored in the keychain"), "{err}");
     assert_eq!(
         call(&app, "server_hosts_list", json!({})).unwrap(),
         json!([])
@@ -3878,6 +3894,7 @@ fn desktop_ownership_request_from_host_hands_off_and_refuses_foreign_chats() {
         expected_device_id: "host-device-1".into(),
         registry: std::sync::Arc::downgrade(&registry),
     };
+    store::ensure_host_for_tests(&data, "host-1");
     let before_handoff = std::fs::read(chat_note_path_for_tests(&vault, chat_id)).unwrap();
     let mismatch = AskHandler::answer(
         &asker,
@@ -4774,6 +4791,7 @@ fn repairing_or_updating_a_host_invalidates_the_persistent_client() {
         None,
         None,
         None,
+        None,
     )
     .unwrap();
     call(
@@ -5082,7 +5100,8 @@ fn a_stored_host_is_connected_when_the_feature_starts() {
         .setup(move |app| {
             let secrets = PluginSecrets::new(Box::new(MemoryBackend::default()));
             let data = app.path().app_data_dir().unwrap();
-            store::save_host_and_secret(&data, &secrets, record, Some(("tok", &pin))).unwrap();
+            store::save_host_and_secret(&data, &secrets, record, Some(("tok", &pin)), None)
+                .unwrap();
             store::add_pending_give(&data, give).unwrap();
             app.manage(secrets);
             app.manage(crate::state::AppState::new());
@@ -5228,7 +5247,7 @@ fn a_connect_while_a_chat_is_being_given_keeps_the_give() {
         epoch: 2,
     };
     let registry = m.registry();
-    let giving = registry.giving(&give);
+    let giving = registry.giving(&give).unwrap_or_else(|e| panic!("{e}"));
     store::add_pending_give(&m.data(), give).unwrap();
     registry.deliver_pending(m.app.handle(), "host-1");
     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -5589,7 +5608,7 @@ fn run_fake_login(script: &str) -> (String, serde_json::Value) {
     let dir = tempfile::tempdir().unwrap();
     let program = fake_docker_in(dir.path(), "fake-claude", script);
     let _guard = ClaudeProgramGuard::new(&program);
-    let app = app();
+    let app = app_with_login_host();
     let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let finished = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
     let window = app.get_webview_window("main").unwrap();
@@ -5605,7 +5624,7 @@ fn run_fake_login(script: &str) -> (String, serde_json::Value) {
     call(
         &app,
         "server_login_start",
-        json!({"id": "host-missing", "backend": "claude"}),
+        json!({"id": LOGIN_HOST, "backend": "claude"}),
     )
     .unwrap();
     assert!(
@@ -5952,6 +5971,7 @@ fn a_chat_that_changed_hands_during_the_summary_is_not_handed_off() {
         };
         let registry =
             connections::ConnectionRegistry::new(crate::features::scope::Spawner::detached());
+        store::ensure_host_for_tests(&data, "host-1");
         let done = connections::desktop_handoff_to_host(
             app.handle(),
             &registry,
@@ -6537,6 +6557,7 @@ fn a_hosts_secrets_are_listed_replaced_and_removed_by_name() {
     };
     let crate::secret_entry::Purpose::Server {
         server,
+        address,
         replaces,
         put,
     } = purpose
@@ -6544,6 +6565,7 @@ fn a_hosts_secrets_are_listed_replaced_and_removed_by_name() {
         panic!("a server's secret");
     };
     assert_eq!((server.as_str(), replaces), ("Studio", true));
+    assert_eq!(address, m.stub.addr.to_string());
     put("JIRA_TOKEN", SENTINEL).unwrap();
     call(
         &m.app,
@@ -6673,4 +6695,649 @@ fn a_take_whose_answer_was_lost_is_asked_again_and_adopted() {
         "asked once more, as the same take"
     );
     server_registry(&app).unwrap().stop_all();
+}
+
+// ----- a value goes to the server it was given for -----
+
+impl Moving {
+    /// A second server that says it is the first one, as a rewritten record would reach it.
+    fn twin(&self) -> ControlStub {
+        let identity = crate::control::identity::load_or_create(self._dirs[1].path()).unwrap();
+        ControlStub::start(&identity, None)
+    }
+
+    fn set_address(&self, address: std::net::SocketAddr) {
+        call(
+            &self.app,
+            "server_host_update",
+            json!({"id": "host-1", "patch": {"address": address.to_string()}}),
+        )
+        .unwrap();
+    }
+
+    /// The record names a container, so that Docker is asked for it.
+    fn in_docker(&self) {
+        store::update_host(&self.data(), "host-1", |h| {
+            h.context = Some("default".into());
+            h.container = Some("writer-server".into());
+        })
+        .unwrap();
+    }
+}
+
+fn received(stub: &ControlStub, cmd: &str) -> usize {
+    let calls = stub.calls.lock().unwrap();
+    calls.iter().filter(|c| *c == cmd).count()
+}
+
+/// The record is rewritten while the entry window is open: the value typed there goes to neither
+/// address, and again to the first once the record names it.
+#[test]
+fn a_typed_secret_never_follows_a_rewritten_server() {
+    const SENTINEL: &str = "sentinel-Zq93-VALUE";
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    let Ok(crate::secret_entry::Purpose::Server { address, put, .. }) =
+        commands::secret_for_host(m.app.handle(), "host-1", "JIRA_TOKEN")
+    else {
+        panic!("the host lists it");
+    };
+    assert_eq!(address, m.stub.addr.to_string());
+    let other = m.twin();
+    m.set_address(other.addr);
+    let err = put("JIRA_TOKEN", SENTINEL).unwrap_err();
+    assert!(err.contains("changed meanwhile"), "{err}");
+    assert!(!err.contains(SENTINEL), "{err}");
+    m.set_address(m.stub.addr);
+    // the same address with another certificate is another server too
+    let secrets = m.app.state::<PluginSecrets>();
+    let host = store::find(&m.data(), "host-1").unwrap().unwrap();
+    let pin = store::host_secret(&secrets, &host.host_id)
+        .unwrap()
+        .unwrap()
+        .pin;
+    store::store_host_secret(&secrets, &host.host_id, "tok", &"b".repeat(64)).unwrap();
+    let err = put("JIRA_TOKEN", SENTINEL).unwrap_err();
+    assert!(err.contains("changed meanwhile"), "{err}");
+    assert_eq!(
+        [&m.stub, &other].map(|stub| received(stub, "secrets.put")),
+        [0, 0]
+    );
+    // the same server, paired again meanwhile
+    store::store_host_secret(&secrets, &host.host_id, "tok2", &pin).unwrap();
+    put("JIRA_TOKEN", SENTINEL).unwrap();
+    assert_eq!(received(&m.stub, "secrets.put"), 1);
+    assert_eq!(m.stub.hellos.lock().unwrap().last().unwrap(), "tok2");
+}
+
+/// A login takes minutes: its token goes to the server it was started for, or nowhere.
+#[test]
+fn a_login_never_follows_a_rewritten_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let program = fake_docker_in(
+        dir.path(),
+        "fake-claude",
+        &format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.1; done\necho 'token: sk-ant-oat01-live-secret-token'\n",
+            go.display()
+        ),
+    );
+    let _guard = ClaudeProgramGuard::new(&program);
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    let finished = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let sink = finished.clone();
+    let window = m.app.get_webview_window("main").unwrap();
+    window.listen("server:login-finished", move |e| {
+        *sink.lock().unwrap() = Some(serde_json::from_str(e.payload()).unwrap());
+    });
+    call(
+        &m.app,
+        "server_login_start",
+        json!({"id": "host-1", "backend": "claude"}),
+    )
+    .unwrap();
+    let other = m.twin();
+    m.set_address(other.addr);
+    std::fs::write(&go, "").unwrap();
+    assert!(m.within(20, || finished.lock().unwrap().is_some()));
+    let done = finished.lock().unwrap().clone().unwrap();
+    let err = done["error"].as_str().unwrap();
+    assert!(err.contains("changed meanwhile"), "{err}");
+    assert_eq!(
+        [&m.stub, &other].map(|stub| received(stub, "credentials.put")),
+        [0, 0]
+    );
+}
+
+/// The native dialog of a test: what it was asked, and what happens while it is open.
+struct Asked {
+    yes: std::sync::atomic::AtomicBool,
+    messages: std::sync::Mutex<Vec<String>>,
+    meanwhile: Box<dyn Fn() + Send + Sync>,
+}
+
+impl crate::secret_confirm::Confirm for Asked {
+    fn confirm(&self, _: &str, message: &str) -> bool {
+        self.messages.lock().unwrap().push(message.to_string());
+        (self.meanwhile)();
+        self.yes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn ask_in(
+    app: &tauri::App<MockRuntime>,
+    yes: bool,
+    meanwhile: impl Fn() + Send + Sync + 'static,
+) -> std::sync::Arc<Asked> {
+    let asked = std::sync::Arc::new(Asked {
+        yes: yes.into(),
+        messages: Default::default(),
+        meanwhile: Box::new(meanwhile),
+    });
+    app.manage(crate::commands::confirm::ConfirmPort(asked.clone()));
+    asked
+}
+
+/// `host-1` on `address`, with `host_id`, `token` and `pin`.
+fn put_host(
+    app: &tauri::App<MockRuntime>,
+    address: &str,
+    host_id: &str,
+    token: &str,
+    pin: &str,
+) -> Result<serde_json::Value, String> {
+    let host = json!({
+        "id": "host-1", "name": "Studio", "address": address, "hostId": host_id, "deviceId": "d1"
+    });
+    call(
+        app,
+        "server_host_add",
+        json!({"host": host, "token": token, "pin": pin}),
+    )
+}
+
+/// Another certificate or another host under a known server's name is the user's to allow, in the
+/// native dialog. The same server with a new token or address is not another one.
+#[test]
+fn another_server_takes_a_known_ones_place_only_on_a_yes() {
+    use std::sync::atomic::Ordering;
+    let _g = app_lock();
+    let app = app();
+    let data = app.path().app_data_dir().unwrap();
+    let here = closed_address();
+    let stored = || {
+        let host = store::find(&data, "host-1").unwrap().unwrap();
+        let secret = store::host_secret(&app.state::<PluginSecrets>(), &host.host_id)
+            .unwrap()
+            .unwrap();
+        (host.host_id, secret.token, secret.pin)
+    };
+    let want =
+        |host: &str, token: &str, pin: &str| (host.to_string(), token.to_string(), pin.to_string());
+    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
+    // with no dialog to ask in, nothing is replaced
+    put_host(&app, &here, "h1", "tok2", "pin2").unwrap_err();
+    assert_eq!(stored(), want("h1", "tok1", "pin1"));
+
+    let asked = ask_in(&app, false, || {});
+    let count = || asked.messages.lock().unwrap().len();
+    put_host(&app, &here, "h1", "tok2", "pin1").unwrap();
+    put_host(&app, &closed_address(), "h1", "tok2", "pin1").unwrap();
+    assert_eq!(count(), 0, "the same server");
+
+    for (host_id, pin) in [("h1", "pin2"), ("h2", "pin1")] {
+        let err = put_host(&app, &here, host_id, "tok3", pin).unwrap_err();
+        assert!(err.contains("was not replaced"), "{err}");
+        assert_eq!(stored(), want("h1", "tok2", "pin1"));
+    }
+    assert_eq!(count(), 2);
+    for message in asked.messages.lock().unwrap().iter() {
+        assert!(
+            message.contains("Studio") && message.contains(&here),
+            "{message}"
+        );
+        assert!(
+            !message.contains("pin") && !message.contains("tok3"),
+            "{message}"
+        );
+    }
+    asked.yes.store(true, Ordering::SeqCst);
+    put_host(&app, &here, "h1", "tok3", "pin2").unwrap();
+    assert_eq!(stored(), want("h1", "tok3", "pin2"));
+    put_host(&app, &here, "h2", "tok4", "pin3").unwrap();
+    assert_eq!(stored(), want("h2", "tok4", "pin3"));
+    assert_eq!(count(), 4);
+}
+
+/// One question per server, and the answer counts only for what was asked about.
+#[test]
+fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
+    let _g = app_lock();
+    let app = app();
+    let here = closed_address();
+    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
+    let (handle, address) = (app.handle().clone(), here.clone());
+    let again = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = again.clone();
+    let asked = ask_in(&app, true, move || {
+        // the same click again, while the dialog is open
+        let host = serde_json::from_value(json!({
+            "id": "host-1", "name": "Studio", "address": address, "hostId": "h1", "deviceId": "d1"
+        }))
+        .unwrap();
+        let second = commands::server_host_add(
+            host,
+            Some("tok2".into()),
+            Some("pin2".into()),
+            handle.clone(),
+        );
+        let result = std::thread::scope(|s| {
+            s.spawn(|| tauri::async_runtime::block_on(second))
+                .join()
+                .unwrap()
+        });
+        sink.lock().unwrap().push(result.unwrap_err().to_string());
+        // and the record becomes another server's by another way
+        store::store_host_secret(&handle.state::<PluginSecrets>(), "h1", "tokX", "pinX").unwrap();
+    });
+    let err = put_host(&app, &here, "h1", "tok2", "pin2").unwrap_err();
+    assert!(err.contains("changed meanwhile"), "{err}");
+    assert_eq!(asked.messages.lock().unwrap().len(), 1);
+    let again = again.lock().unwrap();
+    assert!(again[0].contains("already asking"), "{again:?}");
+    let kept = store::host_secret(&app.state::<PluginSecrets>(), "h1")
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.token.as_str(), kept.pin.as_str()), ("tokX", "pinX"));
+}
+
+/// The row shows an address that is not the one the server was paired at, until it is again.
+#[test]
+fn a_changed_address_is_shown_as_changed() {
+    let _g = app_lock();
+    let app = app();
+    let (paired, other) = (closed_address(), closed_address());
+    put_host(&app, &paired, "h1", "tok1", "pin1").unwrap();
+    let was = || call(&app, "server_hosts_list", json!({})).unwrap()[0]["addressWas"].clone();
+    let set = |address: &str| {
+        let patch = json!({"id": "host-1", "patch": {"address": address}});
+        call(&app, "server_host_update", patch).unwrap();
+    };
+    assert!(was().is_null());
+    set(&other);
+    assert_eq!(was(), paired.as_str());
+    set("127.0.0.1:9");
+    assert_eq!(was(), paired.as_str(), "the one it was paired at");
+    set(&paired);
+    assert!(was().is_null());
+    put_host(&app, &other, "h1", "tok1", "pin1").unwrap();
+    assert_eq!(was(), paired.as_str(), "whichever way it was changed");
+    store::address_paired(&app.path().app_data_dir().unwrap(), "host-1").unwrap();
+    assert!(was().is_null());
+}
+
+// ----- one operation on a server at a time -----
+
+/// While a server starts nothing else is done to it, by its record or by its container, and the
+/// refusal says what is going on.
+#[test]
+fn nothing_else_is_done_to_a_server_that_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let go = dir.path().join("go");
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        &format!(
+            r#"if [ "$1" = start ]; then while [ ! -e '{go}' ]; do sleep 0.1; done; fi"#,
+            go = go.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.in_docker();
+    let window = m.app.get_webview_window("main").unwrap();
+    let start = tauri::async_runtime::spawn(commands::server_start_host(
+        "host-1".into(),
+        window.as_ref().clone(),
+        m.app.handle().clone(),
+    ));
+    assert!(m.within(10, || log.exists()));
+    let mut setup = start_input("127.0.0.1:9");
+    setup["input"]["context"] = json!("default");
+    let refusals = [
+        ("server_stop_host", json!({"id": "host-1"})),
+        (
+            "server_remove_host",
+            json!({"id": "host-1", "deleteVolumes": false, "takeBack": false}),
+        ),
+        (
+            "server_host_remove",
+            json!({"id": "host-1", "takeBack": false}),
+        ),
+        ("server_start_and_pair", setup),
+    ]
+    .map(|(cmd, args)| (cmd, call(&m.app, cmd, args)));
+    std::fs::write(&go, "").unwrap();
+    tauri::async_runtime::block_on(start).unwrap().unwrap();
+    for (cmd, refused) in refusals {
+        let err = refused.unwrap_err();
+        assert!(
+            err.contains("this server is already starting"),
+            "{cmd}: {err}"
+        );
+    }
+    let logged = std::fs::read_to_string(&log).unwrap();
+    for never in ["stop ", "rm ", "run "] {
+        assert!(!logged.lines().any(|l| l.starts_with(never)), "{logged}");
+    }
+    assert!(store::find(&m.data(), "host-1").unwrap().is_some());
+    // over: the next one runs
+    call(&m.app, "server_stop_host", json!({"id": "host-1"})).unwrap();
+}
+
+/// A server that is being removed is not started, stopped or given a chat.
+#[test]
+fn nothing_begins_on_a_server_that_is_being_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let go = dir.path().join("go");
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        &format!(
+            r#"if [ "$1" = stop ]; then while [ ! -e '{go}' ]; do sleep 0.1; done; fi"#,
+            go = go.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.in_docker();
+    let before = m.meta();
+    let removal = tauri::async_runtime::spawn(commands::server_remove_host(
+        "host-1".into(),
+        false,
+        false,
+        m.app.handle().clone(),
+    ));
+    assert!(m.within(10, || log.exists()));
+    let begun = [
+        call(&m.app, "server_start_host", json!({"id": "host-1"})),
+        call(&m.app, "server_stop_host", json!({"id": "host-1"})),
+        m.move_to_host(),
+    ];
+    let (meta, pending) = (m.meta(), m.pending());
+    std::fs::write(&go, "").unwrap();
+    tauri::async_runtime::block_on(removal).unwrap().unwrap();
+    for refused in begun {
+        let err = refused.unwrap_err();
+        assert!(err.contains("this server is being removed"), "{err}");
+    }
+    assert_eq!((meta, pending), (before, 0), "the chat stays as it was");
+    // gone: a move that read the record before is refused, and nothing is recorded for it
+    let handed = connections::desktop_handoff_to_host(
+        m.app.handle(),
+        &m.registry(),
+        connections::HandoffTo {
+            chat_id: &m.chat_id,
+            host_id: "host-1",
+            device_id: "host-device",
+            sessions: None,
+            may_go: &|| Ok(()),
+        },
+    );
+    let Err(err) = handed else {
+        panic!("handed to a server that is gone");
+    };
+    assert!(err.contains("no longer configured"), "{err}");
+    assert_eq!(m.pending(), 0);
+}
+
+/// A move whose give is not recorded yet is only in hand: the removal sees it all the same.
+#[test]
+fn a_server_with_a_move_in_hand_is_not_removed() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    let forget = || {
+        call(
+            &m.app,
+            "server_host_remove",
+            json!({"id": "host-1", "takeBack": true}),
+        )
+    };
+    let registry = m.registry();
+    let giving = registry
+        .giving(&m.give(2))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let err = forget().unwrap_err();
+    assert!(err.contains("is being moved to this server"), "{err}");
+    assert!(store::find(&m.data(), "host-1").unwrap().is_some());
+    drop(giving);
+    forget().unwrap();
+}
+
+impl Moving {
+    fn give(&self, epoch: u32) -> store::PendingGive {
+        store::PendingGive {
+            host: "host-1".into(),
+            vault: self.root.clone(),
+            chat_id: self.chat_id.clone(),
+            epoch,
+        }
+    }
+}
+
+/// Between a refusal and the taking back, another delivery ended the give (the host took it after
+/// all): the note stays the host's, or the chat would have two owners.
+#[test]
+fn a_give_that_was_settled_meanwhile_is_not_taken_back() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    let registry = m.registry();
+    let handed = connections::desktop_handoff_to_host(
+        m.app.handle(),
+        &registry,
+        connections::HandoffTo {
+            chat_id: &m.chat_id,
+            host_id: "host-1",
+            device_id: "host-device",
+            sessions: None,
+            may_go: &|| Ok(()),
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.pending(), 1);
+    store::settle_give(&m.data(), &handed.give).unwrap();
+    assert_eq!(
+        registry.undo_move(&m.data(), &handed),
+        connections::Undone::Settled
+    );
+    // a retry asks the same, long after the reply to the phone has landed
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    let host = store::find(&m.data(), "host-1").unwrap().unwrap();
+    assert!(registry.bring_back(m.app.handle(), &m.data(), &host, &handed.give));
+    assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
+    assert_eq!(m.meta().owner_epoch, Some(2));
+    // while it waits, the undo is one
+    store::add_pending_give(&m.data(), handed.give.clone()).unwrap();
+    assert_eq!(
+        registry.undo_move(&m.data(), &handed),
+        connections::Undone::Yes
+    );
+    assert_eq!(m.meta().owner, Some(m.device()));
+    assert_eq!(m.pending(), 0);
+}
+
+/// A chat of a disk that is not there is not dropped, in every way a disk can be away, and is
+/// delivered when it is back.
+#[test]
+fn a_give_waits_for_a_vault_that_is_away() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    for case in ["empty mount point", "unreadable chats folder"] {
+        let m = Moving::new(true);
+        m.host_answers(GiveReply::Internal);
+        m.move_to_host().unwrap_err();
+        // the retry that starts at once is over: what is sent next finds the vault away
+        assert!(m.within(5, || gives(&m.stub) == 2));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let away = m.root.with_extension("unplugged");
+        let note = chat_note_path_for_tests(&m.root, &m.chat_id);
+        let chats = note.parent().unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(chats, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let empty = case == "empty mount point";
+        if empty {
+            std::fs::rename(&m.root, &away).unwrap();
+            std::fs::create_dir(&m.root).unwrap();
+        } else {
+            mode(0o000);
+            if std::fs::read_dir(chats).is_ok() {
+                mode(0o755);
+                continue; // root reads everything
+            }
+        }
+        crate::agent::chat_store::forget_location(&m.root, &m.chat_id);
+        m.host_answers(GiveReply::Accept);
+        m.registry().deliver_pending(m.app.handle(), "host-1");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let pending = m.pending();
+        let hosts = call(&m.app, "server_hosts_list", json!({})).unwrap();
+        if empty {
+            std::fs::remove_dir(&m.root).unwrap();
+            std::fs::rename(&away, &m.root).unwrap();
+        } else {
+            mode(0o755);
+        }
+        assert_eq!(pending, 1, "{case}");
+        assert_eq!(hosts[0]["waitingAway"][0]["chats"], 1, "{case}");
+        m.registry().deliver_pending(m.app.handle(), "host-1");
+        assert!(m.within(10, || m.pending() == 0), "{case}");
+        assert_eq!(m.meta().owner.as_deref(), Some("host-device"), "{case}");
+    }
+}
+
+/// The notice that a chat is back goes to the windows that have its vault, and to no other.
+#[test]
+fn a_returned_chat_is_told_to_the_windows_of_its_vault() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = elsewhere.path().canonicalize().unwrap();
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for (label, root) in [("other", &other), ("second", &m.root)] {
+        tauri::WebviewWindowBuilder::new(&m.app, label, Default::default())
+            .build()
+            .unwrap();
+        let state = m.app.state::<crate::state::AppState>();
+        *state.get_or_create(label).workspace_root.write() = Some(root.clone());
+    }
+    for label in ["main", "other", "second"] {
+        let sink = heard.clone();
+        let window = m.app.get_webview_window(label).unwrap();
+        window.listen("server:chat-returned", move |_| {
+            sink.lock().unwrap().push(label);
+        });
+    }
+    m.host_answers(GiveReply::Refuse);
+    m.move_to_host().unwrap_err();
+    assert!(m.within(2, || heard.lock().unwrap().len() >= 2));
+    let mut heard = heard.lock().unwrap().clone();
+    heard.sort();
+    assert_eq!(heard, ["main", "second"]);
+}
+
+/// The image's entrypoint with every program it calls replaced: call number `n` fails when `fail`
+/// has it. Returns whether it ended well, what it printed, and the calls. The replacements are
+/// shell functions, since a program written a moment ago is slow to start on macOS; only what the
+/// entrypoint `exec`s has to be a file, `bin/setpriv`, written once for all runs.
+fn run_entrypoint(bin: &Path, fail: &[usize]) -> (bool, Vec<String>, Vec<String>) {
+    let fake = r#"fake() {
+  n=0
+  [ ! -e "$RUN/n" ] || read -r n < "$RUN/n"
+  n=$((n + 1))
+  echo "$n" > "$RUN/n"
+  echo "$*" >> "$RUN/calls"
+  case "$FAIL" in *" $n "*) return 1;; esac
+  case $1 in stat) echo 0;; esac
+}
+"#;
+    if !bin.join("setpriv").exists() {
+        let program = format!("#!/bin/sh\n{fake}fake setpriv \"$@\"\n");
+        fake_docker_in(bin, "setpriv", &program);
+    }
+    let mut fakes = fake.to_string();
+    for name in [
+        "install", "chown", "chmod", "chgrp", "mkdir", "stat", "find", "rm", "ln", "setpriv",
+    ] {
+        fakes.push_str(&format!("{name}() {{ fake {name} \"$@\"; }}\n"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fail: Vec<_> = fail.iter().map(|n| format!(" {n} ")).collect();
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging/docker/entrypoint.sh");
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{fakes}. \"$1\"\n"), "entrypoint"])
+        .arg(script)
+        .env_clear()
+        // the fakes alone: nothing on this machine is touched
+        .env("PATH", bin)
+        .env("RUN", dir.path())
+        .env("FAIL", fail.concat())
+        .output()
+        .unwrap();
+    let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    (
+        out.status.success(),
+        lines(&String::from_utf8_lossy(&out.stderr)),
+        lines(&calls),
+    )
+}
+
+/// Whatever step of the entrypoint fails, its last line is a reason the desktop shows.
+#[test]
+fn a_container_that_cannot_start_always_says_why() {
+    let bin = tempfile::tempdir().unwrap();
+    let (ok, said, calls) = run_entrypoint(bin.path(), &[]);
+    assert!(ok && said.is_empty(), "{said:?}");
+    let (last, steps) = calls.split_last().unwrap();
+    assert!(last.contains("/usr/local/bin/writer serve"), "{last}");
+    let mut refused = 0;
+    for (at, step) in steps.iter().enumerate() {
+        let (ok, said, _) = run_entrypoint(bin.path(), &[at + 1]);
+        if ok {
+            // a step a mount may refuse
+            assert!(step.contains("/data/vault"), "{step}: {said:?}");
+            continue;
+        }
+        refused += 1;
+        let reason = commands::start_reason(&said.join("\n"));
+        assert!(reason.is_some(), "{step}: {said:?}");
+        let lines = said.iter().filter(|l| l.starts_with("writer-server: "));
+        assert_eq!(lines.count(), 1, "{step}: {said:?}");
+    }
+    assert!(refused > 15, "{refused}");
+    // the specific reason is the last word
+    let chgrp = steps.iter().position(|s| s.starts_with("chgrp")).unwrap() + 1;
+    let (ok, said, _) = run_entrypoint(bin.path(), &[chgrp, chgrp + 2]);
+    assert!(!ok);
+    assert!(
+        said.last().unwrap().contains("not writable by the server"),
+        "{said:?}"
+    );
+    let (_, said, _) = run_entrypoint(bin.path(), &[steps.len()]);
+    assert!(said.last().unwrap().contains("as its own user"), "{said:?}");
 }

@@ -340,6 +340,36 @@ pub async fn server_hosts_list<R: Runtime>(
     blocking(move || store::summaries(&app_data(&app)?).map_err(io_err)).await
 }
 
+/// The user's yes to `record` (and `pin`) taking the place of a server this desktop knows; `None`
+/// when it takes nobody's. One question per server at a time, and the save checks the answer
+/// against what is stored then ([`store::save_host_and_secret`]).
+fn agreed_identity<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    record: &HostRecord,
+    pin: Option<&str>,
+) -> Result<Option<store::IdentityChange>, AppError> {
+    let change =
+        store::identity_change(&app_data(app)?, &*secrets_of(app)?, record, pin).map_err(io_err)?;
+    let Some(change) = change else {
+        return Ok(None);
+    };
+    let _only = connections_of(app)?.operate(
+        Operation::Replace,
+        vec![OperationKey::Host(record.id.clone())],
+    )?;
+    let confirm = app
+        .try_state::<crate::commands::confirm::ConfirmPort>()
+        .ok_or_else(|| AppError::Refused(crate::secret_confirm::UNAVAILABLE.into()))?;
+    let message = format!(
+        "Another server at {} would take the place of \u{201c}{}\u{201d}. The secrets, logins and chats you send to it would go there. Allow this only if you set the server up again yourself.",
+        record.address, change.server,
+    );
+    if !confirm.0.confirm("Replace this server?", &message) {
+        return Err(AppError::Refused("The server was not replaced.".into()));
+    }
+    Ok(Some(change))
+}
+
 #[tauri::command]
 pub async fn server_host_add<R: Runtime>(
     host: HostRecord,
@@ -372,13 +402,9 @@ pub async fn server_host_add<R: Runtime>(
             (Some(token), Some(pin)) => Some((token, pin)),
             _ => None,
         };
-        let saved = store::save_host_and_secret(
-            &data,
-            &secrets,
-            host,
-            secret.as_ref().map(|(t, p)| (*t, *p)),
-        )
-        .map_err(io_err)?;
+        let agreed = agreed_identity(&app, &host, secret.map(|(_, pin)| pin))?;
+        let saved = store::save_host_and_secret(&data, &secrets, host, secret, agreed.as_ref())
+            .map_err(io_err)?;
         restart_host_connection(&app, &saved.id);
         hosts_changed(&app);
         Ok(saved)
@@ -434,7 +460,7 @@ pub async fn server_host_remove<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        with_host_disconnected(&app, &id, take_back, |data, secrets| {
+        with_host_disconnected(&app, &id, Operation::Forget, take_back, |data, secrets| {
             store::remove_host_and_secret(data, secrets, &id).map_err(io_err)
         })?;
         hosts_changed(&app);
@@ -456,6 +482,84 @@ fn stored_connection<R: Runtime>(
         .ok_or_else(|| AppError::Refused("this host has no stored device token".into()))?;
     let (device_id, device_name) = device_identity(app)?;
     Ok((host, secret.token, secret.pin, device_id, device_name))
+}
+
+/// A server as it was when something for it began: a value typed, printed or exported later goes to
+/// this address, with this certificate, or nowhere. The record can be rewritten meanwhile by
+/// anything that runs in the main window, so it is never resolved again by its id alone.
+#[derive(Clone)]
+pub(crate) struct Target {
+    host: HostRecord,
+    token: String,
+    pin: String,
+    device_id: String,
+    device_name: String,
+}
+
+impl Target {
+    fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
+        let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
+        Ok(Self {
+            host,
+            token,
+            pin,
+            device_id,
+            device_name,
+        })
+    }
+
+    fn is_same_server(&self, other: &Target) -> bool {
+        (
+            &self.host.id,
+            &self.host.host_id,
+            &self.host.address,
+            &self.pin,
+        ) == (
+            &other.host.id,
+            &other.host.host_id,
+            &other.host.address,
+            &other.pin,
+        )
+    }
+
+    fn call<T: serde::de::DeserializeOwned, A: Serialize>(
+        &self,
+        limit: Duration,
+        cmd: &str,
+        args: Option<&A>,
+    ) -> Result<T, AppError> {
+        control::call(
+            &self.host.address,
+            &self.pin,
+            &self.token,
+            &self.device_id,
+            &self.device_name,
+            limit,
+            cmd,
+            args,
+        )
+        .map_err(AppError::Refused)
+    }
+
+    /// Send a value that was given for this server: refused when the record names another one now.
+    fn send_value<R: Runtime, A: Serialize>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        limit: Duration,
+        cmd: &str,
+        args: &A,
+    ) -> Result<(), AppError> {
+        // the same address and certificate, with the token of now: pairing the same server again
+        // changes only that
+        let now = Target::of(app, &self.host.id)?;
+        if !now.is_same_server(self) {
+            return Err(AppError::Refused(
+                "This server was changed meanwhile. Nothing was sent: start again.".into(),
+            ));
+        }
+        now.call::<serde_json::Value, _>(limit, cmd, Some(args))
+            .map(|_| ())
+    }
 }
 
 /// Classify a failed `host.info` by the typed control error code (never by message substrings):
@@ -551,6 +655,23 @@ pub async fn server_info<R: Runtime>(
     .await
 }
 
+/// The record a pairing makes, before the host said more than its id.
+fn paired_record(host_id: &str, name: &str, address: &str) -> HostRecord {
+    HostRecord {
+        id: host_id.to_string(),
+        name: name.to_string(),
+        address: address.to_string(),
+        host_id: host_id.to_string(),
+        device_id: String::new(),
+        version: None,
+        last_seen: None,
+        context: None,
+        container: None,
+        data_volume: None,
+        vault_volume: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_paired<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -562,12 +683,9 @@ pub(crate) fn store_paired<R: Runtime>(
     container: Option<String>,
     data_volume: Option<String>,
     vault_volume: Option<String>,
+    agreed: Option<&store::IdentityChange>,
 ) -> Result<HostRecord, String> {
     let mut record = HostRecord {
-        id: paired.host_id.clone(),
-        name,
-        address,
-        host_id: paired.host_id.clone(),
         device_id: paired.host_device_id.clone(),
         version: paired.host_version.clone(),
         last_seen: Some(crate::features::recovery::now_ms() as f64),
@@ -575,6 +693,7 @@ pub(crate) fn store_paired<R: Runtime>(
         container,
         data_volume,
         vault_volume,
+        ..paired_record(&paired.host_id, &name, &address)
     };
     // The paired host supplies these fields: apply the same trim + validation as every other
     // record write before saving, so a malformed version/device id never lands in servers.json.
@@ -582,7 +701,12 @@ pub(crate) fn store_paired<R: Runtime>(
     validate_host_record(&record)?;
     let secrets = secrets_of(app).map_err(|e| e.to_string())?;
     let data = app_data(app).map_err(|e| e.to_string())?;
-    let saved = store::save_host_and_secret(&data, &secrets, record, Some((&paired.token, &pin)))?;
+    let secret = Some((paired.token.as_str(), pin.as_str()));
+    let saved = store::save_host_and_secret(&data, &secrets, record, secret, agreed)?;
+    // the server answered there with its certificate: this address is no surprise any more
+    if let Err(e) = store::address_paired(&data, &saved.id) {
+        log::warn!(target: "server", "the changed address of a server is still shown: {e}");
+    }
     restart_host_connection(app, &saved.id);
     Ok(saved)
 }
@@ -602,6 +726,13 @@ fn pair_and_store<R: Runtime>(
 ) -> Result<HostRecord, ControlError> {
     let (device_id, device_name) =
         device_identity(app).map_err(|e| ControlError::internal(e.to_string()))?;
+    // before the code is used up; the host id of the pairing output is the record's id
+    let agreed = agreed_identity(
+        app,
+        &paired_record(&expected_host_id, &name, &address),
+        Some(&pin),
+    )
+    .map_err(|e| ControlError::new(ControlErrorCode::Conflict, e.to_string()))?;
     let paired = control::pair(
         &address,
         &pin,
@@ -645,6 +776,7 @@ fn pair_and_store<R: Runtime>(
         container,
         data_volume,
         vault_volume,
+        agreed.as_ref(),
     ) {
         Ok(saved) => saved,
         Err(e) => {
@@ -1014,18 +1146,7 @@ fn short_call<R: Runtime, T: serde::de::DeserializeOwned, A: Serialize>(
     cmd: &str,
     args: Option<&A>,
 ) -> Result<T, AppError> {
-    let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
-    control::call(
-        &host.address,
-        &pin,
-        &token,
-        &device_id,
-        &device_name,
-        SHORT,
-        cmd,
-        args,
-    )
-    .map_err(AppError::Refused)
+    Target::of(app, id)?.call(SHORT, cmd, args)
 }
 
 /// The names of the host's secrets and their state, never a value.
@@ -1037,33 +1158,33 @@ pub async fn server_secrets_list<R: Runtime>(
     blocking(move || short_call(&app, &id, "secrets.list", None::<&()>)).await
 }
 
-/// What the secret-entry window does with a value for `name` on the host `id`: it sends it there,
-/// over a connection made at that moment. Only a name the host lists: `secrets.put` grants nothing
-/// new (`SPECs/server-mode-spec.md` §6.8).
+/// What the secret-entry window does with a value for `name` on the host `id`: it sends it to the
+/// server as it is now ([`Target`]), over a connection made at that moment. Only a name the host
+/// lists: `secrets.put` grants nothing new (`SPECs/server-mode-spec.md` §6.8).
 pub(crate) fn secret_for_host<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
     name: &str,
 ) -> Result<Purpose, AppError> {
-    let host = store::find(&app_data(app)?, id)
-        .map_err(io_err)?
-        .ok_or_else(|| AppError::NotFound("host".into()))?;
-    let listed: Vec<ListedSecret> = short_call(app, id, "secrets.list", None::<&()>)?;
+    let target = Target::of(app, id)?;
+    let server = target.host.name.clone();
+    let listed: Vec<ListedSecret> = target.call(SHORT, "secrets.list", None::<&()>)?;
     let known = listed
         .iter()
         .find(|s| s.name == name)
-        .ok_or_else(|| AppError::Refused(format!("{} does not ask for this secret", host.name)))?;
-    let (app, id) = (app.clone(), id.to_string());
+        .ok_or_else(|| AppError::Refused(format!("{server} does not ask for this secret")))?;
+    let app = app.clone();
     Ok(Purpose::Server {
-        server: host.name,
+        server,
+        address: target.host.address.clone(),
         replaces: known.set,
         put: Arc::new(move |name, value| {
             let args = SecretsPutArgs {
                 name: name.to_string(),
                 value: SecretWire::new(value),
             };
-            short_call(&app, &id, "secrets.put", Some(&args))
-                .map(|_: serde_json::Value| ())
+            target
+                .send_value(&app, SHORT, "secrets.put", &args)
                 .map_err(|e| e.to_string())
         }),
     })
@@ -1116,7 +1237,7 @@ fn credential_secret_key(backend: &str) -> Option<(&'static str, &'static str)> 
 
 fn put_credential<R: Runtime>(
     app: &tauri::AppHandle<R>,
-    id: &str,
+    target: &Target,
     backend: &str,
     kind: &str,
     value: &str,
@@ -1128,25 +1249,20 @@ fn put_credential<R: Runtime>(
         return Err("unknown credential".into());
     }
     let value = crate::serve::agents::normalize_credential(kind, value)?;
-    let (host, token, pin, device_id, device_name) =
-        stored_connection(app, id).map_err(|e| e.to_string())?;
-    let _: serde_json::Value = control::call(
-        &host.address,
-        &pin,
-        &token,
-        &device_id,
-        &device_name,
-        CREDENTIALS_PUT,
-        "credentials.put",
-        Some(&CredentialsPutArgs {
-            backend: backend.to_string(),
-            kind: kind.to_string(),
-            value: value.clone(),
-        }),
-    )?;
     // No desktop copy is kept: the login lives on the host (B16; "use what the user already has,
     // never a copy of it").
-    Ok(())
+    target
+        .send_value(
+            app,
+            CREDENTIALS_PUT,
+            "credentials.put",
+            &CredentialsPutArgs {
+                backend: backend.to_string(),
+                kind: kind.to_string(),
+                value,
+            },
+        )
+        .map_err(|e| e.to_string())
 }
 
 fn sort_credentials_checked(backend: &str, kind: &str) -> Result<(), AppError> {
@@ -1169,7 +1285,8 @@ pub async fn server_credentials_put<R: Runtime>(
 ) -> Result<(), AppError> {
     blocking(move || {
         sort_credentials_checked(&backend, &kind)?;
-        put_credential(&app, &id, &backend, &kind, &value).map_err(AppError::Refused)
+        let target = Target::of(&app, &id)?;
+        put_credential(&app, &target, &backend, &kind, &value).map_err(AppError::Refused)
     })
     .await
 }
@@ -1245,13 +1362,14 @@ pub async fn server_forward_login<R: Runtime>(
                 "unknown backend".into()
             }));
         }
+        let target = Target::of(&app, &id)?;
         let program = local_program("opencode")
             .ok_or_else(|| AppError::Refused("OpenCode is not installed".into()))?;
         let stdout = capture_program(&program, &["auth", "export"], Duration::from_secs(30))
             .map_err(AppError::Refused)?;
         let value = crate::serve::agents::normalize_credential("auth-export", stdout.trim())
             .map_err(AppError::Refused)?;
-        put_credential(&app, &id, "opencode", "auth-export", &value).map_err(AppError::Refused)
+        put_credential(&app, &target, "opencode", "auth-export", &value).map_err(AppError::Refused)
     })
     .await
 }
@@ -1284,10 +1402,10 @@ pub async fn server_login_start<R: Runtime>(
         let registry = login_registry(&app)?;
         let program = local_program("claude")
             .ok_or_else(|| AppError::Refused("Claude Code is not installed".into()))?;
-        let host_id = id;
+        let target = Target::of(&app, &id)?;
         let app_for_token = app.clone();
         let on_token: super::login::TokenHandler = Arc::new(move |token: &str| {
-            put_credential(&app_for_token, &host_id, "claude", "oauth-token", token)
+            put_credential(&app_for_token, &target, "claude", "oauth-token", token)
         });
         registry
             .start(
@@ -2104,14 +2222,29 @@ pub struct StartProgress {
     phase: StartPhase,
 }
 
+/// What an operation on `host` holds: the record, and the container it names.
+fn operation_keys(host: &HostRecord) -> Vec<OperationKey> {
+    let container = host.container.as_deref().filter(|c| !c.trim().is_empty());
+    let mut keys = vec![OperationKey::Host(host.id.clone())];
+    keys.extend(container.map(|c| container_key(host.context.as_deref(), c)));
+    keys
+}
+
+fn container_key(context: Option<&str>, container: &str) -> OperationKey {
+    OperationKey::Container {
+        context: pinned_context(context),
+        name: container.trim().to_string(),
+    }
+}
+
 /// The one way a server's container is started, new or stopped: its steps are told to the window
-/// that asked, and a second start of the same container is refused while it runs.
+/// that asked, and nothing else is done to the same server while it runs.
 struct Start<'a, R: Runtime> {
     app: &'a tauri::AppHandle<R>,
     window: &'a str,
     context: Option<&'a str>,
     container: &'a str,
-    _only: super::connections::Starting,
+    _only: super::connections::Operating,
 }
 
 impl<'a, R: Runtime> Start<'a, R> {
@@ -2120,10 +2253,9 @@ impl<'a, R: Runtime> Start<'a, R> {
         window: &'a str,
         context: Option<&'a str>,
         container: &'a str,
+        keys: Vec<OperationKey>,
     ) -> Result<Self, AppError> {
-        let only = connections_of(app)?
-            .starting(&pinned_context(context), container)
-            .ok_or_else(|| AppError::Refused("this server is already starting".into()))?;
+        let only = connections_of(app)?.operate(Operation::Start, keys)?;
         Ok(Self {
             app,
             window,
@@ -2415,7 +2547,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_image(&image).map_err(AppError::Refused)?;
         let _ = docker_program()?;
         let container = "writer-server".to_string();
-        let start = Start::begin(&app, &window, context.as_deref(), &container)?;
+        let keys = vec![container_key(context.as_deref(), &container)];
+        let start = Start::begin(&app, &window, context.as_deref(), &container, keys)?;
         // Every attempt clears the previous attempt's failed-start logs first, so a failure
         // before `docker run` (probe, image inspect/pull) never shows stale logs.
         let _ = store::set_failed_logs(&data, None);
@@ -2526,6 +2659,10 @@ pub async fn server_stop_host<R: Runtime>(
     blocking(move || {
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
+        let host = store::find(&data, &id)
+            .map_err(io_err)?
+            .ok_or_else(|| AppError::NotFound("host".into()))?;
+        let _only = connections_of(&app)?.operate(Operation::Stop, operation_keys(&host))?;
         stop_host_in(&data, &secrets, &id)
     })
     .await
@@ -2554,7 +2691,7 @@ pub async fn server_start_host<R: Runtime>(
                 )
             })?;
         let context = host.context.as_deref();
-        let start = Start::begin(&app, &window, context, container)?;
+        let start = Start::begin(&app, &window, context, container, operation_keys(&host))?;
         let started = start.run(&["start".into(), container.to_string()])?;
         if !started.ok() {
             return Err(not_in_guessed_context(&host, container, &started)
@@ -2665,7 +2802,7 @@ pub async fn server_remove_host<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        with_host_disconnected(&app, &id, take_back, |data, secrets| {
+        with_host_disconnected(&app, &id, Operation::Remove, take_back, |data, secrets| {
             remove_host_in(data, secrets, &id, delete_volumes)
         })?;
         hosts_changed(&app);
@@ -2677,7 +2814,7 @@ pub async fn server_remove_host<R: Runtime>(
 // ----- persistent connection: follow, routed chat actions, handoff, gateway setup -----
 
 use super::connection::PersistentClient;
-use super::connections::ConnectionRegistry;
+use super::connections::{ConnectionRegistry, Operation, OperationKey};
 use crate::control::protocol::{
     ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, FollowSnapshot,
     OwnershipTakeReply,
@@ -2705,14 +2842,24 @@ fn restart_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
 
 /// Runs a removal with the host's connection closed; a refused one leaves the host, and its
 /// connection with it. A chat that still waits to be delivered to the host refuses it, or is this
-/// desktop's again first when the caller says `take_back`.
+/// desktop's again first when the caller says `take_back`. `what` is held to the end: no start, stop
+/// or move of a chat begins on a host that is going.
 fn with_host_disconnected<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
+    what: Operation,
     take_back: bool,
     remove: impl FnOnce(&Path, &PluginSecrets) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     let (data, registry) = (app_data(app)?, connections_of(app)?);
+    let host = store::find(&data, id).map_err(io_err)?;
+    let _only = registry.operate(
+        what,
+        host.map_or_else(
+            || vec![OperationKey::Host(id.trim().to_string())],
+            |host| operation_keys(&host),
+        ),
+    )?;
     registry.remove(id);
     let done = registry
         .leave_none_waiting(app, &data, id, take_back)
@@ -2991,6 +3138,8 @@ pub async fn server_gateway_login<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<crate::control::commands::GatewayLoginReply, AppError> {
     blocking(move || {
+        // the client keeps the address and the pin it was started with: a record changed from here
+        // on cannot turn the login to another server
         let client = ensure_connection(&app, &host_id)?;
         let args = crate::control::protocol::LoginArgs {
             homeserver,

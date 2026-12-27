@@ -2,8 +2,10 @@ import { useEffect } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { createSettingsTab, useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
+import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
 import { getWorkspaceChromeMode } from "@/lib/compact-mode";
 import { CLOSE_REQUESTED_EVENT } from "@/lib/close-window";
+import { SECRET_ENTRY_FAILED, type SecretEntryFailed } from "@/lib/secrets-client";
 import { saveAndDestroyWindow } from "@/stores/window-close";
 
 // Native menu items that drive in-app navigation emit a Tauri event from the
@@ -13,10 +15,15 @@ import { saveAndDestroyWindow } from "@/stores/window-close";
 // Handlers must read store state at call time (`useStore.getState()`) rather
 // than closing over hook callbacks, so the listener registration can stay
 // stable across renders.
-export const MENU_EVENT_HANDLERS: Record<string, () => void> = {
+export const MENU_EVENT_HANDLERS: Record<string, (payload?: unknown) => void> = {
   "menu:open-preferences": openPreferences,
   // Every close of this window off macOS: Rust prevents the close and asks for this.
   [CLOSE_REQUESTED_EVENT]: () => void saveAndDestroyWindow(),
+  // The secret-entry window this one opened was cancelled while it saved, and the save failed.
+  [SECRET_ENTRY_FAILED]: (payload) => {
+    const { name, message } = payload as SecretEntryFailed;
+    showEditorNotice(`"${name}" was not saved: ${message}`, { sticky: true });
+  },
 };
 
 /** Opens (or focuses) the Settings tab: the macOS menu item and Linux's Ctrl+, both come here. */
@@ -35,7 +42,7 @@ export function useMenuEvents() {
     // would hear an event meant for one, and closing one window closed them all).
     const here = getCurrentWebviewWindow();
     const unlistens = Object.entries(MENU_EVENT_HANDLERS).map(([event, handler]) =>
-      here.listen(event, handler),
+      here.listen(event, (e) => handler(e.payload)),
     );
     return () => {
       for (const p of unlistens) {

@@ -26,6 +26,7 @@ import {
   makeReadOnly,
   readOnlyChat,
   refreshOwnership,
+  takeUpTexts,
   useAgentStore,
 } from "./agent-store";
 import { reduceEvent } from "../lib/reduce";
@@ -345,6 +346,7 @@ async function readNote(session: Session, held: Envelope[] = []): Promise<void> 
         remoteInfo: { ...infoOf(target), state: "remote-online" },
         remoteFollowing: true,
       }));
+      takeUpTexts(chatId, markdown);
       return;
     }
   } catch (e) {
@@ -541,9 +543,12 @@ function notServed(chatId: string) {
  *  (the server was forgotten) stops being live. */
 async function reattachRemoteChats() {
   const resolve = oncePerOwner();
+  const { chats, notes } = useAgentStore.getState();
   await Promise.all(
-    Object.values(useAgentStore.getState().chats).map(async ({ chatId, remoteInfo }) => {
-      const owner = asking.get(chatId) ?? remoteInfo?.ownerDeviceId;
+    Object.values(chats).map(async ({ chatId, remoteInfo, ownershipRefused }) => {
+      // (nobody could say who serves it when it was opened: its note still names the owner)
+      const named = ownershipRefused ? notes[chatId]?.meta.owner : null;
+      const owner = asking.get(chatId) ?? remoteInfo?.ownerDeviceId ?? named;
       if (!owner) return;
       const session = sessions.get(chatId);
       if (!session || session.failed) {
@@ -715,6 +720,7 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
         watchRemoteAvailability();
         makeReadOnly(chatId);
         setChat(chatId, (chat) => followedChat(chat, done.markdown, target, false));
+        takeUpTexts(chatId, done.markdown);
         if (target.state === "remote-online") startFollow(chatId, target, undefined, true);
       }
       setMoving(chatId, false, null);

@@ -3808,6 +3808,38 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
         .await
         .unwrap_err();
         assert_eq!(missing.code, crate::ipc::protocol::ErrorCode::NotFound);
+
+        // a vault that is away is no deleted chat, and the answer names no path
+        let away = setup._vault.with_extension("unplugged");
+        std::fs::rename(&setup._vault, &away).unwrap();
+        std::fs::create_dir(&setup._vault).unwrap();
+        let read = wire(&super::protocol::ChatReadArgs {
+            chat_id: chat_id.clone(),
+        });
+        let action = wire(&super::protocol::ChatActionArgs {
+            chat_id: chat_id.clone(),
+            action: "archive".into(),
+            title: None,
+        });
+        let mut answers = Vec::new();
+        for (cmd, args) in [("chat.read", read), ("chat.action", action)] {
+            answers.push((
+                cmd,
+                call_cmd(&setup, cmd, "desk-1", args).await.unwrap_err(),
+            ));
+        }
+        std::fs::remove_dir_all(&setup._vault).unwrap();
+        std::fs::rename(&away, &setup._vault).unwrap();
+        for (cmd, err) in answers {
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (
+                    crate::ipc::protocol::ErrorCode::Internal,
+                    crate::agent::chat_store::VAULT_UNREADABLE
+                ),
+                "{cmd}"
+            );
+        }
         setup.shutdown().await;
     });
 }

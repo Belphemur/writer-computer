@@ -29,6 +29,10 @@ pub const PAGE: &str = "secret-entry.html";
 /// The event the opener hears when a value was stored: a name and a flag, never the value.
 pub const DONE_EVENT: &str = "secret-entry:done";
 
+/// The event the opener hears when a save failed after its window was cancelled: nobody else is
+/// left to show why.
+pub const FAILED_EVENT: &str = "secret-entry:failed";
+
 /// Sends a secret `(name, value)` to the server it is for.
 pub type Put = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
@@ -45,10 +49,12 @@ pub enum Purpose {
     /// A built-in feature's own declared secret (Settings > Features, the Git token): stored under
     /// the request's name (the key) for that feature, and granted to nobody else.
     Feature { id: String },
-    /// Settings > Server > Secrets: the value goes to the paired server `server` (its name) and is
-    /// stored there, never in this computer's keychain. `replaces`: the server has a value.
+    /// Settings > Server > Secrets: the value goes to the paired server `server` (its name) at
+    /// `address` and is stored there, never in this computer's keychain. `put` is bound to that
+    /// address and its certificate when the window opens. `replaces`: the server has a value.
     Server {
         server: String,
+        address: String,
         replaces: bool,
         put: Put,
     },
@@ -85,6 +91,13 @@ pub struct Saved {
     pub replaced: bool,
 }
 
+/// What a save that failed after its window was cancelled tells the opener, never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Failed {
+    pub name: String,
+    pub message: String,
+}
+
 /// What the window may be told: what is asked, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,6 +114,8 @@ pub struct Info {
     pub feature: Option<String>,
     /// The value goes to this server (its name), for the server's agent.
     pub server: Option<String>,
+    /// Where that server is: two servers can have the same name.
+    pub server_address: Option<String>,
     /// A secret of this name is stored: saving replaces it.
     pub replaces: bool,
 }
@@ -113,12 +128,34 @@ pub struct Ctx<'a> {
     /// Stores a feature's declared secret `(id, key, value)`: the one write path of Settings >
     /// Features (`features::secrets`, which refuses a key the manifest does not declare).
     pub feature_set: &'a dyn Fn(&str, &str, &str) -> Result<(), String>,
+    /// Tells the opener (its label) of a save that failed after its window was cancelled.
+    pub failed: &'a dyn Fn(&str, &Failed),
+}
+
+/// A request, and how far it is.
+struct Open {
+    request: Request,
+    /// A save is under way: its result settles the request, also after a cancel.
+    saving: bool,
+    /// The window was cancelled or closed during the save.
+    cancelled: bool,
 }
 
 /// The windows that are open and what each was opened for.
 #[derive(Default)]
 pub struct Entries {
-    open: Mutex<HashMap<String, Request>>,
+    open: Mutex<HashMap<String, Open>>,
+}
+
+/// Ends the request of `label`. A save under way goes on: what it stores cannot be taken back, so
+/// the request stays until its result is known and the opener is told.
+fn cancel_in(open: &mut HashMap<String, Open>, label: &str) {
+    match open.get_mut(label) {
+        Some(entry) if entry.saving => entry.cancelled = true,
+        _ => {
+            open.remove(label);
+        }
+    }
 }
 
 /// The message a window shows when the request is gone (answered, or not its own).
@@ -135,13 +172,20 @@ impl Entries {
         let mut open = self.open.lock();
         let stale: Vec<String> = open
             .iter()
-            .filter(|(_, r)| r.opener == request.opener)
+            .filter(|(_, o)| !o.cancelled && o.request.opener == request.opener)
             .map(|(l, _)| l.clone())
             .collect();
         for l in &stale {
-            open.remove(l);
+            cancel_in(&mut open, l);
         }
-        open.insert(label, request);
+        open.insert(
+            label,
+            Open {
+                request,
+                saving: false,
+                cancelled: false,
+            },
+        );
         stale
     }
 
@@ -149,7 +193,11 @@ impl Entries {
     /// window (the main window, a stale window): nothing is told.
     pub fn info(&self, label: &str, store: &PluginSecrets) -> Result<Info, String> {
         let open = self.open.lock();
-        let r = open.get(label).ok_or(GONE)?;
+        let r = &open
+            .get(label)
+            .filter(|entry| !entry.cancelled)
+            .ok_or(GONE)?
+            .request;
         let replaces = match (&r.name, &r.purpose) {
             (_, Purpose::Server { replaces, .. }) => *replaces,
             (Some(n), Purpose::Feature { .. }) => !store
@@ -178,6 +226,10 @@ impl Entries {
                 Purpose::Server { server, .. } => Some(server.clone()),
                 _ => None,
             },
+            server_address: match &r.purpose {
+                Purpose::Server { address, .. } => Some(address.clone()),
+                _ => None,
+            },
             replaces,
         })
     }
@@ -186,7 +238,8 @@ impl Entries {
     /// replaces a value that came with the request. A declined dialog, a name or value the
     /// consumer refuses or a store that cannot be written is an `Err` that never carries the
     /// value, and the request stays open for another try. On success the request is closed, its
-    /// `done` runs and the opener's [`Saved`] is returned.
+    /// `done` runs and the opener's [`Saved`] is returned. A window cancelled meanwhile changes
+    /// neither: `done` runs for a value that was stored, and the opener is told why one was not.
     pub fn submit(
         &self,
         label: &str,
@@ -196,8 +249,12 @@ impl Entries {
     ) -> Result<Saved, String> {
         // the request stays registered while the dialog is up and while the write can fail
         let (name, value, purpose) = {
-            let open = self.open.lock();
-            let r = open.get(label).ok_or(GONE)?;
+            let mut open = self.open.lock();
+            let entry = open
+                .get_mut(label)
+                .filter(|entry| !entry.cancelled && !entry.saving)
+                .ok_or(GONE)?;
+            let r = &entry.request;
             let name = match (&r.name, typed_name) {
                 (Some(n), _) => n.clone(),
                 (None, Some(n)) if !n.trim().is_empty() => n.trim().to_string(),
@@ -208,57 +265,82 @@ impl Entries {
                 (None, Some(p)) => p.0.clone(),
                 (None, None) => return Err("Enter a value.".into()),
             };
-            (name, value, r.purpose.clone())
+            let accepted = (name, value, r.purpose.clone());
+            entry.saving = true;
+            accepted
         };
-        let replaced = match &purpose {
-            Purpose::Settings => {
-                let existed = ctx.store.list_ids()?.contains(&name);
-                ctx.store.user_set(&name, &value)?;
-                existed
+        // a panic is a failed save too: the request must be settled whatever happens
+        let write = std::panic::AssertUnwindSafe(|| write(&name, &value, &purpose, ctx));
+        let written = std::panic::catch_unwind(write)
+            .unwrap_or_else(|_| Err("Writer could not save the value".into()));
+        let mut open = self.open.lock();
+        let mut entry = open.remove(label).ok_or(GONE)?;
+        match written {
+            Ok(replaced) => {
+                drop(open);
+                let saved = Saved { name, replaced };
+                (entry.request.done)(&saved);
+                Ok(saved)
             }
-            Purpose::Feature { id } => {
-                let existed = ctx
-                    .store
-                    .feature_keys_set(std::slice::from_ref(&name))?
-                    .iter()
-                    .any(|k| k == &name);
-                (ctx.feature_set)(id, &name, &value)?;
-                existed
+            Err(message) if entry.cancelled => {
+                drop(open);
+                let failed = Failed { name, message };
+                (ctx.failed)(&entry.request.opener, &failed);
+                Err(failed.message)
             }
-            Purpose::Server { replaces, put, .. } => {
-                put(&name, &value)?;
-                *replaces
+            Err(message) => {
+                entry.saving = false;
+                open.insert(label.to_string(), entry);
+                Err(message)
             }
-            Purpose::Agent { project } => {
-                let consumer = ctx
-                    .agent
-                    .ok_or_else(|| "The agent cannot use secrets right now".to_string())?;
-                (consumer.check)(&name, &value)?;
-                secret_confirm::save_from_card(
-                    ctx.store,
-                    ctx.confirm,
-                    &name,
-                    &value,
-                    consumer,
-                    project.as_deref(),
-                )?
-            }
-        };
-        let request = self.open.lock().remove(label).ok_or(GONE)?;
-        let saved = Saved { name, replaced };
-        (request.done)(&saved);
-        Ok(saved)
+        }
     }
 
     /// The window was cancelled or closed: the request goes, nothing is stored, and the value it
-    /// held goes with it. Cancelling is not an answer: the card that asked stays as it was.
+    /// held goes with it. Cancelling is not an answer: the card that asked stays as it was. A save
+    /// already under way is not undone; [`Entries::submit`] tells the opener how it ended.
     pub fn cancel(&self, label: &str) {
-        self.open.lock().remove(label);
+        cancel_in(&mut self.open.lock(), label);
     }
 
     #[cfg(test)]
     pub fn is_open(&self, label: &str) -> bool {
-        self.open.lock().contains_key(label)
+        let open = self.open.lock();
+        open.get(label).is_some_and(|entry| !entry.cancelled)
+    }
+}
+
+/// Stores the value where `purpose` says; returns whether it replaced one.
+fn write(name: &str, value: &str, purpose: &Purpose, ctx: &Ctx<'_>) -> Result<bool, String> {
+    match purpose {
+        Purpose::Settings => {
+            let existed = ctx.store.list_ids()?.iter().any(|id| id == name);
+            ctx.store.user_set(name, value)?;
+            Ok(existed)
+        }
+        Purpose::Feature { id } => {
+            let existed = !ctx.store.feature_keys_set(&[name.to_string()])?.is_empty();
+            (ctx.feature_set)(id, name, value)?;
+            Ok(existed)
+        }
+        Purpose::Server { replaces, put, .. } => {
+            put(name, value)?;
+            Ok(*replaces)
+        }
+        Purpose::Agent { project } => {
+            let consumer = ctx
+                .agent
+                .ok_or_else(|| "The agent cannot use secrets right now".to_string())?;
+            (consumer.check)(name, value)?;
+            secret_confirm::save_from_card(
+                ctx.store,
+                ctx.confirm,
+                name,
+                value,
+                consumer,
+                project.as_deref(),
+            )
+        }
     }
 }
 
@@ -325,6 +407,7 @@ mod tests {
             confirm: d,
             agent: Some(agent()),
             feature_set: &|_, _, _| Err("no feature here".into()),
+            failed: &|_, failed| panic!("the opener is told: {failed:?}"),
         }
     }
 
@@ -603,6 +686,7 @@ mod tests {
                 Some("JIRA_TOKEN"),
                 Purpose::Server {
                     server: "Studio".into(),
+                    address: "studio.example:8443".into(),
                     replaces: true,
                     put: Arc::new(move |name, value| {
                         if *gone.lock() {
@@ -619,6 +703,8 @@ mod tests {
         *kc.fail.lock() = Some("keychain locked".into());
         let info = entries.info("w", &s).unwrap();
         assert_eq!(info.server.as_deref(), Some("Studio"));
+        // where the value goes, not only what the server is called
+        assert_eq!(info.server_address.as_deref(), Some("studio.example:8443"));
         assert!(info.agent && info.replaces && info.folder.is_none() && info.feature.is_none());
         let submit = || entries.submit("w", None, Some(SENTINEL.into()), &ctx(&s, &d));
         assert_eq!(submit().unwrap_err(), "the server is away");
@@ -632,6 +718,111 @@ mod tests {
         );
         assert_eq!(told.lock().as_slice(), [saved]);
         assert!(doc(&kc).is_empty() && d.asked.lock().is_empty());
+    }
+
+    /// The window is cancelled or closed while its value is being saved: the opener hears how the
+    /// save ended, once, and never the value. Cancelled with no save under way it hears nothing.
+    #[test]
+    fn a_save_that_outlives_its_window_tells_the_opener_how_it_ended() {
+        enum Ends {
+            Stored,
+            Fails,
+            Panics,
+        }
+        for (ends, replaced_window) in [
+            (Ends::Stored, false),
+            (Ends::Fails, false),
+            (Ends::Panics, false),
+            (Ends::Stored, true),
+            (Ends::Fails, true),
+        ] {
+            let (s, _) = store();
+            let (d, told) = (dialog(false), Arc::default());
+            let entries = Arc::new(Entries::default());
+            let failures = Mutex::new(Vec::new());
+            let stored = matches!(ends, Ends::Stored);
+            let (inner, other) = (entries.clone(), Arc::default());
+            let put: Put = Arc::new(move |_, _| {
+                if replaced_window {
+                    // the same opener asks for something else
+                    let next = request(Some("OTHER"), Purpose::Settings, &other);
+                    assert_eq!(inner.register("next".into(), next), ["w"]);
+                } else {
+                    inner.cancel("w");
+                }
+                assert!(!inner.is_open("w"));
+                match ends {
+                    Ends::Stored => Ok(()),
+                    Ends::Fails => Err("the server is away".into()),
+                    Ends::Panics => panic!("the store broke"),
+                }
+            });
+            entries.register(
+                "w".into(),
+                request(
+                    Some("JIRA_TOKEN"),
+                    Purpose::Server {
+                        server: "Studio".into(),
+                        address: "studio.example:8443".into(),
+                        replaces: true,
+                        put,
+                    },
+                    &told,
+                ),
+            );
+            let failed = |opener: &str, failed: &Failed| {
+                failures.lock().push((opener.to_string(), failed.clone()));
+            };
+            let ctx = Ctx {
+                failed: &failed,
+                ..ctx(&s, &d)
+            };
+            let answer = entries.submit("w", None, Some(SENTINEL.into()), &ctx);
+            assert_eq!(answer.is_ok(), stored);
+            assert_eq!(told.lock().len(), usize::from(stored));
+            assert_eq!(failures.lock().len(), usize::from(!stored));
+            for (opener, failed) in failures.lock().iter() {
+                assert_eq!(
+                    (opener.as_str(), failed.name.as_str()),
+                    ("main", "JIRA_TOKEN")
+                );
+                assert_eq!(Err(failed.message.clone()), answer.clone().map(|_| ()));
+                assert!(!format!("{failed:?}").contains(SENTINEL));
+            }
+            // settled: nothing of it is left, and what came after it still asks
+            assert!(entries.info("w", &s).is_err());
+            assert_eq!(entries.open.lock().len(), usize::from(replaced_window));
+            assert_eq!(entries.is_open("next"), replaced_window);
+        }
+    }
+
+    /// A window whose save is under way takes no second one.
+    #[test]
+    fn a_value_is_saved_once_at_a_time() {
+        let (s, _) = store();
+        let (d, told) = (dialog(false), Arc::default());
+        let entries = Arc::new(Entries::default());
+        let (inner, calls) = (entries.clone(), Arc::new(Mutex::new(0)));
+        let counted = calls.clone();
+        let put: Put = Arc::new(move |_, _| {
+            *counted.lock() += 1;
+            let (s, _) = store();
+            let d = dialog(false);
+            let again = inner.submit("w", None, Some("another".into()), &ctx(&s, &d));
+            assert_eq!(again.unwrap_err(), GONE);
+            Ok(())
+        });
+        let purpose = Purpose::Server {
+            server: "Studio".into(),
+            address: "studio.example:8443".into(),
+            replaces: false,
+            put,
+        };
+        entries.register("w".into(), request(Some("JIRA_TOKEN"), purpose, &told));
+        entries
+            .submit("w", None, Some(SENTINEL.into()), &ctx(&s, &d))
+            .unwrap();
+        assert_eq!((*calls.lock(), told.lock().len()), (1, 1));
     }
 
     /// A feature's own secret goes to the feature's write path under its key and nowhere else, and
@@ -658,10 +849,8 @@ mod tests {
             s.feature_set(key, value)
         };
         let ctx = Ctx {
-            store: &s,
-            confirm: &d,
-            agent: Some(agent()),
             feature_set: &set,
+            ..ctx(&s, &d)
         };
         let saved = entries
             .submit("w", None, Some(SENTINEL.into()), &ctx)

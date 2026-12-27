@@ -41,6 +41,8 @@ pub const TURN_FLUSH_MS: u64 = 150;
 /// Fallback interval for reconciling the bound chats with the vault's notes (archive/delete
 /// mapping); the watcher flag triggers the same reconcile on changes and overrides this.
 pub const RECONCILE_INTERVAL_MS: u64 = 30_000;
+/// The answer of `!chats` and `!open` while it cannot be told which chats there are.
+const VAULT_UNREADABLE: &str = "The vault could not be read.";
 /// The one line posted when a message could not be sent after retries.
 const SEND_FAILURE_LINE: &str = "That message could not be sent.";
 /// How long an Error notification waits for its TurnFinished before it is posted on its own (G4).
@@ -526,7 +528,8 @@ pub(crate) enum ActionResult {
     Excerpt(Option<Vec<String>>),
     Membership(Result<bool, TransportError>),
     OwnershipStarted,
-    Adopted(Result<(), String>),
+    /// Why not in words fit for a log line (`ChatStoreError::save_reason`), never a path.
+    Adopted(Result<(), &'static str>),
 }
 
 impl EngineIo {
@@ -658,7 +661,7 @@ impl EngineIo {
                     &self.writes,
                 )
                 .map(|_| ())
-                .map_err(|e| format!("{e:?}")),
+                .map_err(|e| e.save_reason()),
             ),
         }
     }
@@ -2062,7 +2065,10 @@ impl Engine {
                         self.opened.remove(&chat_id);
                         self.deliver(&room_id, "Taken over.");
                     }
-                    (Err(_), _) => self.deliver(&room_id, "Could not take over the chat."),
+                    (Err(why), _) => {
+                        log::warn!(target: "gateway", "gateway: a chat was not taken over ({why})");
+                        self.deliver(&room_id, "Could not take over the chat.");
+                    }
                 }
             }
             (EngineAction::TakeOverRequest { .. }, _)
@@ -3563,10 +3569,14 @@ impl Engine {
 
     // ---- chat room ---------------------------------------------------------------------
 
+    /// `NotFound` only when the note is gone (`chat_store::is_gone`); every other failure, a
+    /// vault that is away among them, is `Unreadable`.
     fn note_meta(&self, chat_id: &str) -> Result<ChatMeta, NoteError> {
-        let (_, text) = chat_store::load(&self.root, chat_id).map_err(|e| match e {
-            ChatStoreError::NotFound(_) => NoteError::NotFound,
-            _ => NoteError::Unreadable,
+        let (_, text) = chat_store::load(&self.root, chat_id).map_err(|e| {
+            match chat_store::confirm_gone(&self.root, chat_id, e) {
+                ChatStoreError::NotFound(_) => NoteError::NotFound,
+                _ => NoteError::Unreadable,
+            }
         })?;
         match chat_store::meta_from_text(&text) {
             Ok(Some(meta)) => Ok(meta),
@@ -3785,10 +3795,7 @@ impl Engine {
                     Ok(Some(_)) => {
                         self.archive_chat(chat_id, &m.room_id);
                     }
-                    Ok(None) => {
-                        self.deleted_chat(chat_id, &m.room_id);
-                    }
-                    Err(_) => {
+                    Ok(None) | Err(_) => {
                         self.deliver(&m.room_id, "Could not archive the chat.");
                     }
                 }
@@ -3980,10 +3987,10 @@ impl Engine {
     /// Is a pending notice still wanted? Re-read the chat note so an unarchived chat cancels a
     /// pending archive notice (and a re-created note cancels a delete) (G12b).
     fn notice_still_wanted(&mut self, chat_id: &str, kind: ChatNoticeKind) -> bool {
-        let meta = self.note_meta(chat_id).ok();
+        let meta = self.note_meta(chat_id);
         match kind {
-            ChatNoticeKind::Archived => meta.is_some_and(|m| m.archived_at.is_some()),
-            ChatNoticeKind::Deleted => meta.is_none(),
+            ChatNoticeKind::Archived => meta.is_ok_and(|m| m.archived_at.is_some()),
+            ChatNoticeKind::Deleted => matches!(meta, Err(NoteError::NotFound)),
         }
     }
 
@@ -4217,6 +4224,15 @@ impl Engine {
             .find(|id| id.to_lowercase() == needle)
     }
 
+    /// Is an empty list of chats no answer? The bound chats have notes: when it cannot be told
+    /// whether one of them is gone, the vault is away.
+    fn vault_unreadable(&self) -> bool {
+        match self.state.chats.keys().next() {
+            Some(chat) => chat_store::is_gone(&self.root, chat).is_err(),
+            None => !self.root.is_dir(),
+        }
+    }
+
     fn handle_chats(&mut self, room: &str) {
         let list = chat_store::list(
             &self.root,
@@ -4250,7 +4266,12 @@ impl Engine {
             ));
         }
         if lines.is_empty() {
-            self.deliver(room, "No chats.");
+            let line = if self.vault_unreadable() {
+                VAULT_UNREADABLE
+            } else {
+                "No chats."
+            };
+            self.deliver(room, line);
         } else {
             self.deliver(room, &lines.join("\n"));
         }
@@ -4279,7 +4300,12 @@ impl Engine {
             })
             .collect();
         if matches.is_empty() {
-            self.deliver(control_room, "NotFound");
+            let line = if self.vault_unreadable() {
+                VAULT_UNREADABLE
+            } else {
+                "NotFound"
+            };
+            self.deliver(control_room, line);
             return;
         }
         if matches.len() > 1 {
@@ -5125,8 +5151,9 @@ impl Engine {
     // ---- archive/delete reconciliation -------------------------------------------------
 
     /// Reconcile every bound chat with its note: an archived note makes the room post
-    /// "Archived.", leave and move to `archived_rooms`; a deleted note posts "Deleted.", leaves
-    /// and removes the binding.
+    /// "Archived.", leave and move to `archived_rooms`; a deleted note (`chat_store::is_gone`)
+    /// posts "Deleted.", leaves and removes the binding. A vault that cannot be read changes
+    /// nothing: the next call looks again.
     pub fn reconcile_chats(&mut self, now: u64) {
         let _ = now;
         #[cfg(test)]
@@ -5146,11 +5173,9 @@ impl Engine {
             let path = match chat_store::find(&self.root, &chat_id) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
-                    self.deleted_chat(&chat_id, &room_id);
-                    continue;
-                }
-                Err(ChatStoreError::NotFound(_)) => {
-                    self.deleted_chat(&chat_id, &room_id);
+                    if chat_store::is_gone(&self.root, &chat_id).is_ok_and(|gone| gone) {
+                        self.deleted_chat(&chat_id, &room_id);
+                    }
                     continue;
                 }
                 Err(_) => continue,

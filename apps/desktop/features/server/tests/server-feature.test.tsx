@@ -52,7 +52,6 @@ const ipc = vi.hoisted(() => ({
   canMoveChat: vi.fn(),
   listenFollowEvent: vi.fn(),
   listenFollowResync: vi.fn(),
-  listenConnectionStatus: vi.fn(),
   gatewayConfigGet: vi.fn(),
   gatewayConfigSet: vi.fn(),
   gatewayLogin: vi.fn(),
@@ -2010,6 +2009,80 @@ describe("server feature", () => {
       // signed in: nothing to paste
       expect(field()).toBeNull();
     });
+
+    it("a token entered while another login is under way stays in the field", async () => {
+      const field = () => at("[data-test=server-login-token]") as HTMLInputElement;
+      await openLogins(false);
+      let sent: () => void = () => {};
+      ipc.forwardLogin.mockImplementation(() => new Promise<void>((r) => (sent = r)));
+      await click("[data-test=server-login-forward-opencode]");
+      setInput(field(), "SECRET-TOKEN");
+      const enter = () =>
+        act(async () => {
+          field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        });
+      await enter();
+      expect(ipc.credentialsPut).not.toHaveBeenCalled();
+      expect(field().value).toBe("SECRET-TOKEN");
+      await act(async () => sent());
+      await flush();
+      await enter();
+      expect(ipc.credentialsPut).toHaveBeenCalledTimes(1);
+      expect(field().value).toBe("");
+    });
+
+    it("a typed token is gone once its field is: another step, a login that starts", async () => {
+      const field = () => at("[data-test=server-login-token]") as HTMLInputElement | null;
+      await openLogins(false);
+      setInput(field()!, "SECRET-TOKEN");
+      const back = [...at("[data-test=server-step-logins]")!.querySelectorAll("button")].find(
+        (b) => b.textContent === "Back",
+      )!;
+      await act(async () => back.click());
+      await click("[data-test=server-agents-next]");
+      expect(field()!.value).toBe("");
+      setInput(field()!, "SECRET-TOKEN");
+      await click("[data-test=server-login-forward-claude]");
+      expect(field()).toBeNull();
+      await click("[data-test=server-login-stop]");
+      expect(field()!.value).toBe("");
+    });
+
+    it("a yes to Sign out that another login overtook is not applied, and says so", async () => {
+      await openLogins(true);
+      let answer: (yes: boolean) => void = () => {};
+      confirmAction.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+      ipc.forwardLogin.mockImplementation(() => new Promise(() => {}));
+      await click(OUT);
+      await click("[data-test=server-login-forward-opencode]");
+      await act(async () => answer(true));
+      expect(ipc.credentialsDelete).not.toHaveBeenCalled();
+      expect(at("[data-test=server-step-logins] [role=alert]")!.textContent).toBe(
+        "Another action is running. Try again when it ends.",
+      );
+    });
+  });
+
+  it("a yes to Remove or Forget that another action overtook is not applied, and says so", async () => {
+    ipc.stopHost.mockImplementation(() => new Promise(() => {}));
+    ipc.removeHost.mockRejectedValue(new Error("Docker did not answer in time"));
+    for (const what of ["remove", "forget"]) {
+      await showHost({}, { ...STUDIO, waitingChats: 1 });
+      await click("[data-server-remove-menu=h1]");
+      if (what === "forget") await click("[data-server-remove=h1]");
+      ipc.removeHost.mockClear();
+      let answer: (yes: boolean) => void = () => {};
+      confirmAction.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+      await click(`[data-server-${what}=h1]`);
+      await click("[data-server-stop=h1]");
+      await act(async () => answer(true));
+      expect(ipc.removeHost).not.toHaveBeenCalled();
+      expect(ipc.hostRemove).not.toHaveBeenCalled();
+      expect(at("[data-server-settings] > [role=alert]")!.textContent).toBe(
+        "Another action is running. Try again when it ends.",
+      );
+      act(() => root.render(<></>));
+    }
   });
 
   describe("Secrets of a server", () => {

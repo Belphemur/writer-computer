@@ -20,7 +20,7 @@ use crate::error::AppError;
 use crate::features::scope::{CancelToken, Spawner};
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -198,6 +198,8 @@ pub(crate) fn desktop_handoff_to_host_with<R: Runtime>(
     sessions: Option<Arc<AgentSessions>>,
 ) -> Result<handoff::HandoffOutcome, String> {
     let registry = ConnectionRegistry::new(Spawner::detached());
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    store::ensure_host_for_tests(&data, "host-1");
     let handed = desktop_handoff_to_host(
         app,
         &registry,
@@ -286,7 +288,12 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
         // a chat from before ownership keys is claimed below, at epoch 1
         epoch: expected.epoch.unwrap_or(1).saturating_add(1),
     };
-    let _giving = registry.giving(&give);
+    let _giving = registry.giving(&give)?;
+    // after the give is in hand: a removal that ends before this has dropped the record, one that
+    // begins after it finds the give
+    if store::find(&data_dir, to.host_id)?.is_none() {
+        return Err("the server is no longer configured".to_string());
+    }
     store::add_pending_give(&data_dir, give.clone())?;
     let written = (|| {
         // a chat with no owner cannot be handed off: this desktop claims it, as its next save
@@ -318,7 +325,7 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
             let Some(claimed) = &claimed else { return };
             if let Err(e) = chat_store::put_back(&root, chat_id, claimed, &before, writes.as_ref())
             {
-                log::warn!(target: "server", "a chat that did not move stays claimed: {e:?}");
+                log::warn!(target: "server", "a chat that did not move stays claimed ({})", e.save_reason());
             }
         })
     })();
@@ -347,12 +354,19 @@ fn emit_chat_moved<R: Runtime>(app: &AppHandle<R>, chat_id: &str) {
     );
 }
 
-/// Tells the open pane that its chat is this desktop's again (its owner keys changed), and why.
-fn emit_chat_returned<R: Runtime>(app: &AppHandle<R>, chat_id: &str, message: &str) {
-    let _ = app.emit(
-        CHAT_RETURNED,
-        serde_json::json!({ "chatId": chat_id, "message": message }),
-    );
+/// Tells the windows that have the chat's vault open that it is this desktop's again (its owner
+/// keys changed), and why. A window on another vault has no such chat.
+fn emit_chat_returned<R: Runtime>(app: &AppHandle<R>, give: &PendingGive, message: &str) {
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let payload = serde_json::json!({ "chatId": give.chat_id, "message": message });
+    for label in state.labels() {
+        let open = state.get(&label);
+        if open.is_some_and(|w| w.workspace_root.read().as_deref() == Some(&*give.vault)) {
+            let _ = app.emit_to(label.as_str(), CHAT_RETURNED, &payload);
+        }
+    }
 }
 
 const STAYS_HERE: &str = "The chat stays here.";
@@ -401,18 +415,7 @@ pub(crate) fn move_chat_to_host<R: Runtime>(
             handed.close_session();
             Ok(handed.outcome)
         }
-        // a run of `deliver_pending` had the answer first, or the note went on from there
-        Delivery::Gone => {
-            handed.close_session();
-            let owner = chat_store::load(&handed.give.vault, chat_id)
-                .ok()
-                .and_then(|(summary, _)| summary.owner);
-            if owner.as_deref() == Some(host.device_id.as_str()) {
-                Ok(handed.outcome)
-            } else {
-                Err("The chat did not move to the server.".to_string())
-            }
-        }
+        Delivery::Gone => settled_elsewhere(handed, host),
         // the answer never came: the host may have the chat, so it is the host's from here on
         Delivery::Later(e) if may_have_arrived(&e) => {
             handed.close_session();
@@ -433,20 +436,48 @@ pub(crate) fn move_chat_to_host<R: Runtime>(
         Delivery::Declined(_) | Delivery::Later(_) => {
             // the pane and the session know the old owner epoch: both start again from the note
             handed.close_session();
-            if let Err(e) = handed.undo() {
-                log::warn!(target: "server", "a declined chat could not be taken back: {e:?}");
-                emit_chat_moved(app, chat_id);
-                registry.deliver_pending(app, &host.id);
-                return Err(
-                    "The server did not take the chat, and its note could not be written. Writer keeps trying."
-                        .to_string(),
-                );
+            match registry.undo_move(&data, &handed) {
+                Undone::Yes => {
+                    let message = format!("The server did not take the chat. {STAYS_HERE}");
+                    emit_chat_returned(app, &handed.give, &message);
+                    Err(message)
+                }
+                Undone::Settled => settled_elsewhere(handed, host),
+                Undone::No => {
+                    emit_chat_moved(app, chat_id);
+                    registry.deliver_pending(app, &host.id);
+                    Err("The server did not take the chat, and its note could not be written. Writer keeps trying.".to_string())
+                }
             }
-            settle(&data, &handed.give);
-            let message = format!("The server did not take the chat. {STAYS_HERE}");
-            emit_chat_returned(app, chat_id, &message);
-            Err(message)
         }
+    }
+}
+
+/// How the undo of a declined move ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Undone {
+    /// The chat is this desktop's again.
+    Yes,
+    /// Another delivery ended the give first: the note is not touched.
+    Settled,
+    /// The note, or whether the give still waits, could not be read or written.
+    No,
+}
+
+/// The end of a move whose give another delivery settled first, or whose note went on from there:
+/// the note says whose the chat is.
+fn settled_elsewhere(
+    handed: HandedOff,
+    host: &HostRecord,
+) -> Result<handoff::HandoffOutcome, String> {
+    handed.close_session();
+    let owner = chat_store::load(&handed.give.vault, &handed.give.chat_id)
+        .ok()
+        .and_then(|(summary, _)| summary.owner);
+    if owner.as_deref() == Some(host.device_id.as_str()) {
+        Ok(handed.outcome)
+    } else {
+        Err("The chat did not move to the server.".to_string())
     }
 }
 
@@ -507,10 +538,23 @@ fn settle(data: &Path, give: &PendingGive) {
     }
 }
 
-/// Whether `error` says that the note of `give` is gone for good. One that is missing with its vault
-/// (a disk pulled after the vault was seen) is only away, and stays recorded.
+/// Whether `give` still waits for its host; `None` when the record cannot be read. Asked under the
+/// host's delivery lock.
+fn is_pending(data: &Path, give: &PendingGive) -> Option<bool> {
+    store::pending_gives(data, &give.host)
+        .map_err(|e| log::warn!(target: "server", "the chats to deliver are unreadable: {e}"))
+        .ok()
+        .map(|pending| pending.contains(give))
+}
+
+/// Whether `error` says that the note of `give` is gone for good (`chat_store::is_gone`). One that
+/// is missing with its vault (a disk pulled after the vault was seen) is only away, and stays
+/// recorded.
 fn note_is_gone(give: &PendingGive, error: &chat_store::ChatStoreError) -> bool {
-    matches!(error, chat_store::ChatStoreError::NotFound(_)) && store::vault_is_there(&give.vault)
+    matches!(
+        chat_store::confirm_gone(&give.vault, &give.chat_id, error.clone()),
+        chat_store::ChatStoreError::NotFound(_)
+    )
 }
 
 /// What became of one [`PendingGive`]. The first two are settled, the others are still pending.
@@ -714,20 +758,56 @@ pub struct ConnectionRegistry {
     in_hand: Mutex<Vec<PendingGive>>,
     /// The takes in flight by request id; `true` once the host acknowledged a cancel.
     takes: Mutex<HashMap<String, bool>>,
-    /// The containers being started, by context and name ([`Self::starting`]).
-    starts: Arc<Mutex<HashSet<(String, String)>>>,
+    /// What runs on which server now ([`Self::operate`]).
+    running: Running,
     spawner: Spawner,
 }
 
-/// One start of a container, until it is dropped.
-pub(crate) struct Starting {
-    starts: Arc<Mutex<HashSet<(String, String)>>>,
-    key: (String, String),
+/// What is done to a server that nothing else may be done beside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operation {
+    Start,
+    Stop,
+    Remove,
+    Forget,
+    /// The user is asked whether another server may take its place.
+    Replace,
 }
 
-impl Drop for Starting {
+impl Operation {
+    /// What another operation on the same server is refused with while this one runs.
+    fn running(self) -> &'static str {
+        match self {
+            Operation::Start => "this server is already starting",
+            Operation::Stop => "this server is being stopped",
+            Operation::Remove => "this server is being removed",
+            Operation::Forget => "this server is being forgotten",
+            Operation::Replace => "Writer is already asking about this server",
+        }
+    }
+}
+
+/// What an operation holds: a setup knows only its container, a removal the host and its container.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum OperationKey {
+    Host(String),
+    Container { context: String, name: String },
+}
+
+type Running = Arc<Mutex<HashMap<OperationKey, Operation>>>;
+
+/// One operation on a server, until it is dropped.
+pub(crate) struct Operating {
+    running: Running,
+    keys: Vec<OperationKey>,
+}
+
+impl Drop for Operating {
     fn drop(&mut self) {
-        self.starts.lock().remove(&self.key);
+        let mut running = self.running.lock();
+        for key in &self.keys {
+            running.remove(key);
+        }
     }
 }
 
@@ -755,7 +835,7 @@ fn take_back_from<R: Runtime>(
         Ok(()) => {
             log::warn!(target: "server", "the server did not take a given chat: it is back here");
             settle(data, give);
-            emit_chat_returned(app, &give.chat_id, message);
+            emit_chat_returned(app, give, message);
             true
         }
         Err(chat_store::ChatStoreError::Io(_)) => {
@@ -791,7 +871,8 @@ impl Drop for Giving<'_> {
 }
 
 /// The whole time of a Take over, repeats included: the host's own deadline and an answer.
-const TAKE_BUDGET: Duration = Duration::from_secs(205);
+const TAKE_BUDGET: Duration =
+    crate::control::commands::OWNERSHIP_TAKE_TIMEOUT.saturating_add(Duration::from_secs(5));
 /// Between two tries while the host still runs the take whose answer was lost.
 const TAKE_RETRY: Duration = Duration::from_millis(500);
 
@@ -803,27 +884,46 @@ impl ConnectionRegistry {
             runs: Mutex::default(),
             in_hand: Mutex::default(),
             takes: Mutex::default(),
-            starts: Arc::default(),
+            running: Arc::default(),
             spawner,
         }
     }
 
     /// Taken before `give` is recorded and held until the note names the host: a recorded give
-    /// with an older note is dropped otherwise, as what a crash left ([`Self::deliver`]).
-    pub(crate) fn giving(&self, give: &PendingGive) -> Giving<'_> {
+    /// with an older note is dropped otherwise, as what a crash left ([`Self::deliver`]). Refused
+    /// while the host is being removed. The give is in hand before that is asked, and a removal
+    /// holds its operation before it looks at what is in hand ([`Self::leave_none_waiting`]): one
+    /// of the two always sees the other.
+    pub(crate) fn giving(&self, give: &PendingGive) -> Result<Giving<'_>, String> {
         self.in_hand.lock().push(give.clone());
-        Giving {
+        let giving = Giving {
             registry: self,
             give: give.clone(),
+        };
+        let running = self.running.lock();
+        match running.get(&OperationKey::Host(give.host.clone())) {
+            Some(leaving @ (Operation::Remove | Operation::Forget)) => {
+                Err(leaving.running().to_string())
+            }
+            _ => Ok(giving),
         }
     }
 
-    /// The one start of `container` in `context`; `None` while another one runs.
-    pub(crate) fn starting(&self, context: &str, container: &str) -> Option<Starting> {
-        let key = (context.to_string(), container.to_string());
-        self.starts.lock().insert(key.clone()).then(|| Starting {
-            starts: Arc::clone(&self.starts),
-            key,
+    /// The one operation on what `keys` name; while another one runs on any of it, the refusal
+    /// says which.
+    pub(crate) fn operate(
+        &self,
+        what: Operation,
+        keys: Vec<OperationKey>,
+    ) -> Result<Operating, AppError> {
+        let mut running = self.running.lock();
+        if let Some(other) = keys.iter().find_map(|key| running.get(key)) {
+            return Err(AppError::Refused(other.running().into()));
+        }
+        running.extend(keys.iter().map(|key| (key.clone(), what)));
+        Ok(Operating {
+            running: Arc::clone(&self.running),
+            keys,
         })
     }
 
@@ -898,25 +998,22 @@ impl ConnectionRegistry {
     ) -> Delivery {
         let one = self.delivery_of(&give.host);
         let _one = one.lock();
-        let pending = store::pending_gives(data, &give.host)
-            .map_err(|e| log::warn!(target: "server", "the chats to deliver are unreadable: {e}"));
-        if pending.is_ok_and(|p| !p.contains(give)) {
+        if is_pending(data, give) == Some(false) {
             return Delivery::Gone;
         }
         // asked before the note is read: once it is not in hand, the note says what was written
         let in_hand = self.in_hand.lock().contains(give);
-        if !store::vault_is_there(&give.vault) {
-            // an unplugged disk: the chat is given when the vault is back
-            return Delivery::Later(ControlError::unavailable("the vault is not available"));
-        }
         let note = match chat_store::load(&give.vault, &give.chat_id) {
             Ok((_, note)) => note,
             Err(e) if note_is_gone(give, &e) => {
                 settle(data, give);
                 return Delivery::Gone;
             }
+            // an unplugged disk among them: the chat is given when the vault is back
             Err(_) => {
-                return Delivery::Later(ControlError::internal("the chat note could not be read"))
+                return Delivery::Later(ControlError::unavailable(
+                    "the chat note could not be read",
+                ))
             }
         };
         let (owner, epoch) = chat_store::meta_from_text(&note)
@@ -960,6 +1057,7 @@ impl ConnectionRegistry {
     /// would be nobody's to go on with. The user can take them back, which only they can decide: a
     /// server that did not answer may have one. A chat whose vault is not there (an unplugged disk)
     /// cannot be written; it stays recorded, and is delivered if the same server is paired again.
+    /// The caller holds the removal's [`Operation`], so no move begins while this looks and after.
     pub(crate) fn leave_none_waiting<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -967,6 +1065,12 @@ impl ConnectionRegistry {
         host_id: &str,
         take_back: bool,
     ) -> Result<(), AppError> {
+        // before anything is recorded for it, a move is only in hand
+        if self.in_hand.lock().iter().any(|give| give.host == host_id) {
+            return Err(AppError::Refused(
+                "A chat is being moved to this server: try again in a moment.".into(),
+            ));
+        }
         // ends the delivery run
         *self.runs.lock().entry(host_id.to_string()).or_insert(0) += 1;
         let one = self.delivery_of(host_id);
@@ -983,16 +1087,8 @@ impl ConnectionRegistry {
                 "Some chats still wait to be sent to this server: take them back first.".into(),
             ));
         }
-        if waiting
-            .iter()
-            .any(|give| self.in_hand.lock().contains(give))
-        {
-            return Err(AppError::Refused(
-                "A chat is being moved to this server: try again in a moment.".into(),
-            ));
-        }
         for give in &waiting {
-            if !store::vault_is_there(&give.vault) {
+            if give.is_away() {
                 log::warn!(target: "server", "a chat of a vault that is not there still waits for a removed server");
             } else if !take_back_from(
                 app,
@@ -1009,9 +1105,28 @@ impl ConnectionRegistry {
         Ok(())
     }
 
+    /// The host declined the move `handed`. The give may have been sent again since that answer (a
+    /// new connection): the note is written back only while it still waits, or the chat would have
+    /// two owners.
+    pub(crate) fn undo_move(&self, data: &Path, handed: &HandedOff) -> Undone {
+        let one = self.delivery_of(&handed.give.host);
+        let _one = one.lock();
+        match is_pending(data, &handed.give) {
+            Some(true) => {}
+            Some(false) => return Undone::Settled,
+            None => return Undone::No,
+        }
+        if let Err(e) = handed.undo() {
+            log::warn!(target: "server", "a declined chat could not be taken back ({})", e.save_reason());
+            return Undone::No;
+        }
+        settle(data, &handed.give);
+        Undone::Yes
+    }
+
     /// A chat the host does not take and does not have is this desktop's again. Returns whether
     /// the give is settled.
-    fn bring_back<R: Runtime>(
+    pub(crate) fn bring_back<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         data: &Path,
@@ -1020,6 +1135,12 @@ impl ConnectionRegistry {
     ) -> bool {
         let one = self.delivery_of(&host.id);
         let _one = one.lock();
+        // another delivery may have ended it since the refusal: the host took it after all
+        match is_pending(data, give) {
+            Some(true) => {}
+            Some(false) => return true,
+            None => return false,
+        }
         let handed_at = chat_store::load(&give.vault, &give.chat_id)
             .ok()
             .and_then(|(_, note)| chat_store::meta_from_text(&note).ok().flatten())
@@ -1226,7 +1347,13 @@ mod tests {
             chat_id: "4b0f8a53-1c1e-4a53-9f0c-0d5a3f1c2b7e".into(),
             epoch: 2,
         };
-        for (vault, gone) in [(root.clone(), true), (root.join("unplugged"), false)] {
+        let empty = root.join("mount point");
+        std::fs::create_dir(&empty).unwrap();
+        for (vault, gone) in [
+            (root.clone(), true),
+            (root.join("unplugged"), false),
+            (empty, false),
+        ] {
             let give = give(vault);
             let error = chat_store::load(&give.vault, &give.chat_id).unwrap_err();
             assert_eq!(note_is_gone(&give, &error), gone, "{error:?}");

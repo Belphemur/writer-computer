@@ -14,7 +14,7 @@ import {
   waitingChatsText,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
-import { BUTTON, LINK, message } from "../lib/ui";
+import { ANOTHER_ACTION, BUTTON, LINK, message } from "../lib/ui";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
 import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
@@ -127,9 +127,10 @@ export function ServerSection() {
     }
   };
 
-  /** One action on a host at a time (a repeated click does nothing), then the rows are read again. */
+  /** One action on a host at a time (a repeated click does nothing), then the rows are read again.
+   *  False: another one is under way, and nothing was done. */
   const act = async (name: string, host: ipc.HostRecord, work: () => Promise<unknown>) => {
-    if (busyRef.current) return;
+    if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(`${name}:${host.id}`);
     setStuck(null);
@@ -143,6 +144,14 @@ export function ServerSection() {
       busyRef.current = false;
       setBusy(null);
     }
+    return true;
+  };
+
+  /** `act` for what the user said yes to: a yes that cannot be applied any more is told. */
+  const actOnYes: typeof act = async (name, host, work) => {
+    const ran = await act(name, host, work);
+    if (!ran) setError(ANOTHER_ACTION);
+    return ran;
   };
 
   /** The host as it is now: a chat may have been moved, or delivered, since the rows were read. */
@@ -166,7 +175,9 @@ export function ServerSection() {
       `remove-server-host:${host.id}`,
     );
     if (yes !== true) return;
-    await act("remove", host, () => ipc.removeHost(host.id, deleteVolumes, host.waitingChats > 0));
+    await actOnYes("remove", host, () =>
+      ipc.removeHost(host.id, deleteVolumes, host.waitingChats > 0),
+    );
   };
 
   /** Drops the row of a host whose Remove failed. Asks only when chats still wait for it. */
@@ -181,7 +192,7 @@ export function ServerSection() {
       );
       if (yes !== true) return;
     }
-    await act("forget", host, () => ipc.hostRemove(host.id, host.waitingChats > 0));
+    await actOnYes("forget", host, () => ipc.hostRemove(host.id, host.waitingChats > 0));
   };
 
   const closeDialog = () => {

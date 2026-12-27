@@ -1971,7 +1971,7 @@ mod ask_hub_tests {
         let _ = token_a;
     }
 
-    /// Closing the session an ask was sent to fails the pending ask at once (no 200 s wait).
+    /// Closing the session an ask was sent to fails the pending ask at once (no wait for its deadline).
     #[test]
     fn unregistering_the_ask_session_fails_pending_asks_at_once() {
         let hub = std::sync::Arc::new(AskHub::default());
@@ -1985,7 +1985,7 @@ mod ask_hub_tests {
                 "dev",
                 "ownership.request",
                 serde_json::json!({"chatId": "c"}),
-                Duration::from_secs(200),
+                crate::control::commands::OWNERSHIP_TAKE_TIMEOUT,
                 &|| false,
             );
             let _ = done_tx.send((result, start.elapsed()));

@@ -1642,3 +1642,161 @@ fn window_writes_marks_paths_and_reports_its_label() {
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     assert_eq!(writes.window(), "main");
 }
+
+// ----- is this chat gone, or is the vault away? -----
+
+/// Makes `dir` unreadable until it is dropped. `None` for a user no mode stops (root).
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = Self(path.to_path_buf());
+        let readable = std::fs::read_dir(path).is_ok() || std::fs::read(path).is_ok();
+        (!readable).then_some(locked)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn unreadable<T: std::fmt::Debug>(answer: Result<T>) {
+    let error = answer.unwrap_err();
+    assert!(matches!(error, ChatStoreError::Io(_)), "{error:?}");
+    assert_eq!(error.save_reason(), VAULT_UNREADABLE);
+}
+
+#[test]
+fn a_chat_is_gone_only_when_the_vault_was_read() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, Some("Projects/Demo"), "Plan", 1), None).unwrap();
+    assert!(!is_gone(&root, ID).unwrap());
+
+    // the vault's folder is missing
+    let away = root.with_extension("unplugged");
+    std::fs::rename(&root, &away).unwrap();
+    unreadable(is_gone(&root, ID));
+    let missing = load(&root, ID).unwrap_err();
+    assert!(matches!(missing, ChatStoreError::NotFound(_)));
+    unreadable(Err::<(), _>(confirm_gone(&root, ID, missing)));
+
+    // an unmounted mount point, also with what a running host puts into it
+    std::fs::create_dir(&root).unwrap();
+    unreadable(is_gone(&root, ID));
+    std::fs::create_dir_all(root.join(VAULT_CHATS_DIR)).unwrap();
+    std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(root.join(LOST_AND_FOUND)).unwrap();
+    unreadable(is_gone(&root, ID));
+
+    // back again
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    assert!(!is_gone(&root, ID).unwrap());
+
+    // the file alone is deleted: that is a deletion
+    std::fs::remove_file(find(&root, ID).unwrap().unwrap()).unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+    let missing = load(&root, ID).unwrap_err();
+    assert!(matches!(
+        confirm_gone(&root, ID, missing),
+        ChatStoreError::NotFound(_)
+    ));
+}
+
+#[test]
+fn a_folder_or_a_note_that_cannot_be_read_hides_no_deletion() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, Some("Projects/Demo"), "Plan", 1), None).unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+    for locked in [
+        path.parent().unwrap().to_path_buf(),
+        root.join("Projects"),
+        path.clone(),
+    ] {
+        forget_location(&root, ID);
+        let Some(_locked) = Locked::new(&locked) else {
+            return;
+        };
+        unreadable(is_gone(&root, ID));
+        // a copy that is there is never taken for none; a folder on the way says nothing about it
+        if locked != root.join("Projects") {
+            unreadable(find_readable(&root, ID));
+        }
+    }
+    assert!(!is_gone(&root, ID).unwrap());
+    assert_eq!(find_readable(&root, ID).unwrap(), Some(path));
+    assert_eq!(find_readable(&root, ID2).unwrap(), None);
+}
+
+/// A vault that holds nothing but chats looks like an empty mount point: only a deletion Writer
+/// made itself is one there.
+#[test]
+fn a_chat_writer_deleted_is_gone_in_a_vault_with_nothing_else() {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    for id in [ID, ID2] {
+        save(&root, id, &note(id, None, "Plan", 1), None).unwrap();
+    }
+    let expected = ExpectedWriter::at(None, None);
+    action_with(
+        &root,
+        ID,
+        ChatAction::Delete,
+        None,
+        true,
+        &expected,
+        None,
+        &Quiet,
+    )
+    .unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+    std::fs::remove_file(find(&root, ID2).unwrap().unwrap()).unwrap();
+    unreadable(is_gone(&root, ID2));
+    // written again: a later look is a new question
+    save(&root, ID, &note(ID, None, "Plan", 2), None).unwrap();
+    std::fs::remove_file(find(&root, ID).unwrap().unwrap()).unwrap();
+    unreadable(is_gone(&root, ID));
+}
+
+/// An error printed with `{:?}` carries its text, and that can be a path or a title: the features
+/// that log about chats on a server name the reason instead.
+#[test]
+fn no_log_line_of_the_server_prints_a_whole_error() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    let mut dirs: Vec<PathBuf> = [
+        "../features/server/rust",
+        "../features/gateway/rust",
+        "src/control",
+        "src/serve",
+    ]
+    .iter()
+    .map(|d| base.join(d))
+    .collect();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.len() > 20, "{}", files.len());
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for macro_name in ["error", "warn", "info", "debug", "trace"] {
+            for (at, _) in text.match_indices(&format!("log::{macro_name}!(")) {
+                let statement = text[at..].split(");\n").next().unwrap();
+                let line = text[..at].lines().count();
+                assert!(!statement.contains(":?}"), "{}:{line}", path.display());
+            }
+        }
+    }
+}

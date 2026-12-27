@@ -37,7 +37,7 @@ import {
   flushAgentChats,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
-import { noteStateFromDoc } from "@features/agent/web/lib/chat-persist";
+import { newNoteState, noteStateFromDoc } from "@features/agent/web/lib/chat-persist";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { CHAT_OWNERSHIP_REFUSED } from "@features/agent/web/stores/agent-store";
@@ -940,6 +940,27 @@ The final answer.
       reason: "The servers could not be read.",
     });
     expect(failures()).toBe(failed);
+  });
+
+  it("a chat whose owner could not be looked up when it opened is followed once it can", async () => {
+    const made = makeTarget();
+    let unreadable = true;
+    register({
+      remoteChat: () =>
+        unreadable ? { unavailable: "The servers could not be read." } : made.target,
+    });
+    seedChat();
+    const note = newNoteState(RID, null, 0);
+    useAgentStore.setState({
+      notes: { [RID]: { ...note, meta: { ...note.meta, owner: OWNER, ownerEpoch: 1 } } },
+    });
+    await attachRemoteChat(RID, OWNER);
+    expect(current().remoteInfo).toBeUndefined();
+    unreadable = false;
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current().remoteInfo?.state).toBe("remote-online");
+    expect(made.target.follow).toHaveBeenCalledTimes(1);
   });
 
   it("a failing contributor is recorded and the next one is asked", async () => {

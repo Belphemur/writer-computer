@@ -1186,3 +1186,29 @@ fn a_save_reason_names_the_kind_and_never_the_path() {
         assert_eq!(ChatStoreError::from(error).save_reason(), reason);
     }
 }
+
+/// A disk that was unplugged is no deleted note: what was said is kept, and written when it is
+/// back, also by a chat that is closed meanwhile.
+#[test]
+fn a_vault_that_is_away_keeps_what_was_said_until_it_is_back() {
+    let o = owned();
+    let away = o.root.with_extension("unplugged");
+    std::fs::rename(&o.root, &away).unwrap();
+    o.writer.send(ID, &msg("m-u9", "Said while it was away."));
+    let closed = o.writer.close(ID);
+    let kept = o.writer.note(ID).is_some();
+    std::fs::rename(&away, &o.root).unwrap();
+    let error = closed.expect("the note was not written");
+    assert!(matches!(error, ChatStoreError::Io(_)), "{error:?}");
+    assert_eq!(error.save_reason(), chat_store::VAULT_UNREADABLE);
+    assert!(kept, "the slot waits for the vault");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !chat_store::load(&o.root, ID)
+        .unwrap()
+        .1
+        .contains("Said while it was away.")
+    {
+        assert!(Instant::now() < deadline, "it is written when it is back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

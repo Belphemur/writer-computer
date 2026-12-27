@@ -40,6 +40,8 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { saveAndDestroyWindow } from "@/stores/window-close";
 import { useEditorStore } from "@/stores/editor-store";
+import { SECRET_ENTRY_FAILED } from "@/lib/secrets-client";
+import { useEditorNoticeStore } from "@/components/editor-area/editor-notice-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 
 // a fresh path per test: the save engine keeps a controller per path (a hung save stays in flight)
@@ -230,8 +232,16 @@ describe("one close path", () => {
     const heard = events.here.mock.calls.map((c) => (c as unknown[])[0]);
     expect(heard).toContain(CLOSE_REQUESTED_EVENT);
     expect(heard).toContain("menu:open-preferences");
+    expect(heard).toContain(SECRET_ENTRY_FAILED);
     expect(events.listen).not.toHaveBeenCalled();
     await act(async () => root.unmount());
+  });
+
+  it("a save the user had cancelled, and that failed, is told in the window that asked", () => {
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ name: "JIRA_TOKEN", message: "keychain locked" });
+    expect(useEditorNoticeStore.getState().message).toBe(
+      '"JIRA_TOKEN" was not saved: keychain locked',
+    );
   });
 
   it("a registered flusher settles before the window is destroyed", async () => {

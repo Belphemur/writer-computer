@@ -12,7 +12,9 @@ use super::blocking;
 use super::confirm::ConfirmPort;
 use crate::error::AppError;
 use crate::plugin_secrets::PluginSecrets;
-use crate::secret_entry::{Ctx, Entries, Info, Request, Saved, DONE_EVENT, LABEL_PREFIX, PAGE};
+use crate::secret_entry::{
+    Ctx, Entries, Info, Request, Saved, DONE_EVENT, FAILED_EVENT, LABEL_PREFIX, PAGE,
+};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
@@ -65,7 +67,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
             return Err(AppError::Io(e.to_string()));
         }
     };
-    // closing the window by any means is a cancel: nothing was stored and the value goes
+    // closing the window by any means is a cancel (`Entries::cancel`)
     let handle = app.clone();
     let closing = label.clone();
     window.on_window_event(move |event| {
@@ -119,6 +121,9 @@ async fn submit<R: Runtime>(
                 crate::features::secrets::set_secret(&app, id, key, value)
                     .map_err(|e| e.to_string())
             },
+            failed: &|opener, failed| {
+                let _ = app.emit_to(opener, FAILED_EVENT, failed);
+            },
         };
         entries
             .submit(&label, name, value, &ctx)
@@ -137,7 +142,7 @@ async fn submit<R: Runtime>(
     Ok(())
 }
 
-/// The window's Cancel: nothing is stored.
+/// The window's Cancel: nothing is stored, unless a save is already under way.
 #[tauri::command]
 async fn cancel<R: Runtime>(webview: tauri::Webview<R>, app: AppHandle<R>) -> Result<(), AppError> {
     let label = webview.label().to_string();
@@ -327,17 +332,21 @@ mod tests {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)).unwrap()
     }
 
-    /// The event the opener hears is named once on each side: Rust emits `DONE_EVENT` and the
-    /// web side listens for `SECRET_ENTRY_DONE`.
+    /// The events the opener hears are named once on each side: what Rust emits is what the web
+    /// side listens for.
     #[test]
-    fn the_done_event_is_named_the_same_in_rust_and_the_web_client() {
+    fn the_events_are_named_the_same_in_rust_and_the_web_client() {
         let ts = read("src/lib/secrets-client.ts");
-        let line = ts
-            .lines()
-            .find(|l| l.starts_with("export const SECRET_ENTRY_DONE"))
-            .unwrap();
-        let name = line.split('"').nth(1).unwrap();
-        assert_eq!(name, crate::secret_entry::DONE_EVENT);
+        for (constant, event) in [
+            ("SECRET_ENTRY_DONE", crate::secret_entry::DONE_EVENT),
+            ("SECRET_ENTRY_FAILED", crate::secret_entry::FAILED_EVENT),
+        ] {
+            let line = ts
+                .lines()
+                .find(|l| l.starts_with(&format!("export const {constant}")))
+                .unwrap();
+            assert_eq!(line.split('"').nth(1).unwrap(), event);
+        }
     }
 
     /// What `info` sends is exactly the fields of the page's `EntryInfo` type (a field on one
@@ -365,6 +374,7 @@ mod tests {
             folder: None,
             feature: None,
             server: None,
+            server_address: None,
             replaces: false,
         };
         let mut rust_keys: Vec<String> = serde_json::to_value(&info)
@@ -390,5 +400,13 @@ mod tests {
             .collect();
         keys.sort();
         assert_eq!(keys, ["name", "replaced"]);
+        let failed = serde_json::to_value(crate::secret_entry::Failed {
+            name: "X".into(),
+            message: "why".into(),
+        });
+        assert_eq!(
+            failed.unwrap(),
+            serde_json::json!({"name": "X", "message": "why"})
+        );
     }
 }

@@ -123,6 +123,7 @@ const INFO: EntryInfo = {
   folder: "Work",
   feature: null,
   server: null,
+  serverAddress: null,
   replaces: false,
 };
 const VALUE = "sentinel-Zq93-VALUE";
@@ -198,9 +199,9 @@ describe("the window", () => {
   });
 
   it("names the server the value goes to, never this computer's keychain", async () => {
-    await mount({ ...INFO, folder: null, server: "Studio" });
+    await mount({ ...INFO, folder: null, server: "Studio", serverAddress: "studio:8443" });
     const where = $("[data-entry-where]")?.textContent;
-    expect(where).toContain("Stored on Studio, for its agent");
+    expect(where).toContain("Stored on Studio (studio:8443), for its agent");
     expect(where).not.toContain("keychain");
   });
 
@@ -254,6 +255,25 @@ describe("the window", () => {
       $("main")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     expect(calls.cancel).toBe(1);
+  });
+
+  it("Cancel and Escape close the window at once while a save is under way", async () => {
+    for (const how of ["click", "Escape"]) {
+      calls.cancel = 0;
+      await mount(INFO, { submit: () => new Promise(() => {}) });
+      await type(container.querySelector<HTMLInputElement>("input")!, VALUE);
+      await act(async () => button("Save").click());
+      expect((button("Saving…") as HTMLButtonElement).disabled).toBe(true);
+      expect((button("Cancel") as HTMLButtonElement).disabled).toBe(false);
+      await act(async () => {
+        if (how === "click") button("Cancel").click();
+        else
+          $("main")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(calls.cancel).toBe(1);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
   });
 
   it("needs a value, and for the agent a value of at least eight characters, before any dialog", async () => {

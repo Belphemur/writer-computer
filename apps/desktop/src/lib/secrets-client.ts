@@ -9,6 +9,14 @@ import rules from "@shared/secret-rules.json";
  *  `DONE_EVENT`): a name and a flag. */
 export const SECRET_ENTRY_DONE = "secret-entry:done";
 
+/** The event the opener hears when a save the user had cancelled meanwhile failed: the window that
+ *  would have shown it is closed. Never the value. */
+export const SECRET_ENTRY_FAILED = "secret-entry:failed";
+export interface SecretEntryFailed {
+  name: string;
+  message: string;
+}
+
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */
 

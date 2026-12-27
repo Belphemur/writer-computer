@@ -188,6 +188,11 @@ export function savedMessages(note: NoteState): ChatNoteMessage[] {
   return note.steers?.length ? [...note.messages, ...note.steers] : note.messages;
 }
 
+/** Will the next save write `messageId`? */
+export function holdsMessage(note: NoteState | undefined, messageId: string | null): boolean {
+  return !!note && savedMessages(note).some((m) => m.id === messageId);
+}
+
 /** The message taken back out of the note: it never went out and the pane no longer shows it
  *  as sent (a stopped steer, a retry of a send that was not taken). */
 export function unrecordSend(note: NoteState, messageId: string): NoteState {

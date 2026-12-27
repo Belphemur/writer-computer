@@ -1346,6 +1346,7 @@ mod tests {
             confirm: &yes,
             agent: Some(&CONSUMER),
             feature_set: &|_, _, _| Err("not a feature".into()),
+            failed: &|_, _| {},
         };
         entries
             .submit("secret-entry-1", None, Some(SENTINEL.into()), &ctx)

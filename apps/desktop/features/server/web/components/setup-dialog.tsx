@@ -19,7 +19,7 @@ import {
   TONE_CLASS,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
-import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
+import { ANOTHER_ACTION, BUTTON, INPUT, MUTED, message } from "../lib/ui";
 import { GatewayStep } from "./gateway-step";
 
 const STEPS = [
@@ -96,8 +96,6 @@ export function ServerSetupDialog({
    *  render. */
   const [loginBusy, setLoginBusy] = useState<LoginJob | null>(null);
   const loginBusyRef = useRef(false);
-  /** The Claude token typed here: sent once and cleared, never stored or logged. */
-  const [claudeToken, setClaudeToken] = useState("");
   /** What a sign-out left for the user to do on the server. */
   const [signOutNote, setSignOutNote] = useState<{ backend: string; text: string } | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -286,10 +284,13 @@ export function ServerSetupDialog({
     }
   };
 
+  /** A login is being changed or signed in to: nothing else may touch one. */
+  const loginHeld = () => loginBusyRef.current || claudeRef.current.running;
+
   /** One change of a login at a time (a repeated click does nothing), then every login is read
-   *  again. */
+   *  again. False: another one is under way, and nothing was done. */
   const changeLogin = async (job: LoginJob, change: (hostId: string) => Promise<void>) => {
-    if (!host || loginBusyRef.current || claudeRef.current.running) return;
+    if (!host || loginHeld()) return false;
     loginBusyRef.current = true;
     setLoginBusy(job);
     setLoginError(null);
@@ -304,6 +305,7 @@ export function ServerSetupDialog({
       loginBusyRef.current = false;
       setLoginBusy(null);
     }
+    return true;
   };
 
   const forward = () =>
@@ -311,14 +313,14 @@ export function ServerSetupDialog({
       await ipc.forwardLogin(id, "opencode");
     });
 
-  const saveClaudeToken = () => {
-    const token = claudeToken.trim();
-    if (!token) return;
-    setClaudeToken("");
+  /** False: a login is under way, and the token was not taken. */
+  const saveClaudeToken = (token: string) => {
+    if (loginHeld()) return false;
     void changeLogin("token", async (id) => {
       await ipc.credentialsPut(id, "claude", "oauth-token", token);
       setClaudeLogin(null);
     });
+    return true;
   };
 
   const signOut = async (backend: string) => {
@@ -329,15 +331,17 @@ export function ServerSetupDialog({
       `sign-out-server:${host.id}:${backend}`,
     );
     if (yes !== true) return;
-    await changeLogin(`sign-out:${backend}`, async (id) => {
+    const ran = await changeLogin(`sign-out:${backend}`, async (id) => {
       const note = (await ipc.credentialsDelete(id, backend))?.note;
       setConfigured((c) => ({ ...c, [backend]: false }));
       if (note) setSignOutNote({ backend, text: note });
     });
+    // a login began while the question was open: the yes was not applied
+    if (!ran) setLoginError(ANOTHER_ACTION);
   };
 
   const startClaude = async () => {
-    if (!host || loginBusyRef.current || claudeRef.current.running) return;
+    if (!host || loginHeld()) return;
     setSignOutNote(null);
     loginBufferRef.current = [];
     const mine: typeof claudeRef.current = { id: null, running: true };
@@ -873,33 +877,7 @@ export function ServerSetupDialog({
             </p>
           )}
           {!skipped.claude && !claudeRunning && (!configured.claude || claudeLogin !== null) && (
-            <div className="flex items-center gap-2">
-              <input
-                type="password"
-                autoComplete="off"
-                className={INPUT}
-                value={claudeToken}
-                placeholder="or a token from claude setup-token"
-                aria-label="Claude Code token"
-                onChange={(e) => setClaudeToken(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    saveClaudeToken();
-                  }
-                }}
-                data-test="server-login-token"
-              />
-              <button
-                type="button"
-                className={BUTTON}
-                disabled={loginBusy !== null || claudeToken.trim() === ""}
-                data-test="server-login-token-save"
-                onClick={saveClaudeToken}
-              >
-                {loginBusy === "token" ? "Saving…" : "Save"}
-              </button>
-            </div>
+            <ClaudeToken busy={loginBusy} onSave={saveClaudeToken} />
           )}
           <div className="flex items-center justify-between gap-2">
             <button type="button" className={BUTTON} onClick={() => setStep(AGENTS_STEP)}>
@@ -977,5 +955,52 @@ export function ServerSetupDialog({
         </div>
       )}
     </ModalShell>
+  );
+}
+
+/** The Claude token typed here: sent once and cleared, never stored or logged. It lives in this field
+ *  alone, so it is gone as soon as the field is: another step, a login that starts, one that is
+ *  configured. */
+function ClaudeToken({
+  busy,
+  onSave,
+}: {
+  busy: LoginJob | null;
+  /** False: it was not taken, and stays in the field. */
+  onSave: (token: string) => boolean;
+}) {
+  const [token, setToken] = useState("");
+  const save = () => {
+    const typed = token.trim();
+    if (typed && onSave(typed)) setToken("");
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        type="password"
+        autoComplete="off"
+        className={INPUT}
+        value={token}
+        placeholder="or a token from claude setup-token"
+        aria-label="Claude Code token"
+        onChange={(e) => setToken(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            save();
+          }
+        }}
+        data-test="server-login-token"
+      />
+      <button
+        type="button"
+        className={BUTTON}
+        disabled={busy !== null || token.trim() === ""}
+        data-test="server-login-token-save"
+        onClick={save}
+      >
+        {busy === "token" ? "Saving…" : "Save"}
+      </button>
+    </div>
   );
 }

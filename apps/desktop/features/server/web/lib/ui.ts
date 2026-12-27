@@ -11,3 +11,6 @@ export const LINK =
 export const MUTED = "text-[13px] text-[var(--text-muted)]";
 
 export const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");
+
+/** Said when the yes to a question can no longer be applied: something else began meanwhile. */
+export const ANOTHER_ACTION = "Another action is running. Try again when it ends.";

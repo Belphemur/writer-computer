@@ -74,6 +74,7 @@ import {
   adoptDelivery,
   markDelivered,
   markUndelivered,
+  holdsMessage,
   savedMessages,
   unrecordSend,
   recordSteer,
@@ -874,12 +875,53 @@ function recallWaiting(chatId: ChatId) {
 
 /** The texts the note will not get are in the composer again, in the order they were written, before
  *  what it holds. One that a save under way holds waits for that save's answer; those of a chat
- *  with no tab wait until it is opened (`loadOpeningChat`). */
+ *  with no tab wait until it is opened (`loadOpeningChat`). A text the note does not hold (a stopped
+ *  steer) was shown by its card alone, which goes with it. */
 function giveBack(chatId: ChatId, wanted: (t: UnsavedText) => boolean = () => true) {
   const chat = useAgentStore.getState().chats[chatId];
   if (!chat || chat.opening) return;
   const back = unsaved.take(chatId, (t) => !t.inSave && wanted(t));
-  for (const { draft } of back.reverse()) returnToDraft(chatId, draft);
+  for (const { messageId, draft } of back.reverse()) {
+    returnToDraft(chatId, draft);
+    if (messageId === null) continue;
+    useAgentStore.setState((s) =>
+      holdsMessage(s.notes[chatId], messageId)
+        ? s
+        : withChat(s, chatId, takeBackMessage(s.chats[chatId]!, messageId)),
+    );
+  }
+}
+
+/** The pane shows the note `markdown`: the texts it holds are kept there. */
+function dropWritten(chatId: ChatId, markdown: string) {
+  unsaved.take(chatId, (t) => !t.inSave && t.messageId !== null && markdown.includes(t.messageId));
+}
+
+/** A note filled the pane in (`opening` ended, or the chat came another way first): the texts it
+ *  does not hold are in the composer. Whoever puts a note in a pane calls this. */
+export function takeUpTexts(chatId: ChatId, markdown: string) {
+  dropWritten(chatId, markdown);
+  giveBack(chatId);
+}
+
+/** The note forgets a message that never went out and that the pane still shows: from here on its
+ *  text is `unsaved`, whatever a save wrote before. Saved now, not after the debounce: once another
+ *  device has the chat no save of ours lands, and the text would be there and here. */
+function unsend(chatId: ChatId, messageId: MessageId, draft: SentDraft) {
+  // (not in this note: the chat was read again since, and the composer has the text)
+  if (!holdsMessage(useAgentStore.getState().notes[chatId], messageId)) return;
+  unsaved.restore(chatId, messageId, draft);
+  unrecord(chatId, messageId);
+}
+
+function unrecord(chatId: ChatId, messageId: MessageId) {
+  useAgentStore.setState((s) =>
+    s.notes[chatId]
+      ? { notes: { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) } }
+      : s,
+  );
+  scheduleSave(chatId);
+  void persistence.saver().flush(chatId);
 }
 
 /** A message that went nowhere is in the composer again, before what was typed since. */
@@ -931,8 +973,7 @@ const persistence = {
             chatId,
             (t) =>
               chats[chatId]?.ownershipRefused === true ||
-              (held.includes(t) &&
-                !(note && savedMessages(note).some((m) => m.id === t.messageId))),
+              (held.includes(t) && !holdsMessage(note, t.messageId)),
           );
           throw e;
         }
@@ -1098,6 +1139,7 @@ export function adoptOwnedNote(chatId: ChatId, markdown: string): void {
   });
   // the refusal's cancel is sticky: without this no later save would be written
   persistence.saver().reopen(chatId);
+  takeUpTexts(chatId, markdown);
 }
 
 /** Does an error text mean the chat note disappeared from disk (not an ownership handoff)? */
@@ -1500,10 +1542,10 @@ export async function syncChatFromNote(chatId: ChatId): Promise<boolean> {
     adoptOwnedNote(chatId, markdown);
     return true;
   }
-  // a message whose save failed is only in the pane: the disk's text would drop it
-  if (unsaved.of(chatId).some((t) => !t.inSave)) return false;
   const disk = noteStateFromDoc(doc);
   const note = useAgentStore.getState().notes[chatId];
+  // a message whose save failed is only in the pane: the disk's text would drop it
+  if (unsaved.of(chatId).some((t) => !t.inSave && holdsMessage(note, t.messageId))) return false;
   if (!note || JSON.stringify(disk.messages) === JSON.stringify(savedMessages(note))) return false;
   useAgentStore.setState((s) =>
     s.notes[chatId]
@@ -1515,6 +1557,7 @@ export async function syncChatFromNote(chatId: ChatId): Promise<boolean> {
         }
       : s,
   );
+  dropWritten(chatId, markdown);
   // the pane holds that text now (no await since the check): tell Rust, the baseline of its next
   // carry. It arrives late if a turn started meanwhile, which can only make that carry's proof
   // fail (the pane's text stands), never retarget a wrong link.
@@ -1799,17 +1842,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // the steer card was shown as sent: it says it was not, as when the backend refuses it
       if (opts.steer) {
         get().ingest(chatId, [{ type: "steer-undelivered", messageId } as AgentEvent], now.lastSeq);
-        // nobody stopped it, its note went missing: "Save as new note" writes it, as not sent
-        if (now.noteMissing) return;
-        // and the note forgets it, folded into the history or still waiting for the turn's end
-        set((s) =>
-          s.notes[chatId]
-            ? { notes: { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) } }
-            : s,
-        );
-        // the user stopped it, so no later handoff brings it back; one stopped by the handoff itself
-        // is given back there
-        if (!now.ownershipRefused) unsaved.take(chatId, (t) => t.messageId === messageId);
+        // nobody stopped it: its note went missing ("Save as new note" writes it, as not sent), or
+        // its chat went to another device, which gave its text back
+        if (now.noteMissing || now.ownershipRefused) return;
+        // the user did: the card and its Retry have it until the chat is closed or moves
+        unsend(chatId, messageId, draft);
       }
     };
     const lap = (what: string) =>
@@ -1939,18 +1976,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
               ...(opts.steer ? {} : { state: "idle" as const }),
               localNotice: CHAT_MOVING_NOTICE,
             }),
-            notes: s.notes[chatId]
-              ? { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) }
-              : s.notes,
           };
         });
         // also when a save wrote it meanwhile: the next one takes it out of the note again
         unsaved.take(chatId, (t) => t.messageId === messageId);
         returnToDraft(chatId, draft);
-        // now, not after the debounce: once the server has the chat no save of ours lands, and the
-        // text would be in its note and in the composer
-        scheduleSave(chatId);
-        void persistence.saver().flush(chatId);
+        unrecord(chatId, messageId);
         return;
       }
       if (!opts.replay && !live && resumeSessionId !== null && isSessionMissing(message)) {
@@ -2053,9 +2084,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const last = chat?.turns[chat.turns.length - 1];
     if (!chat || !last?.user) return;
     const { text, context, messageId } = last.user;
+    // what was sent into the exchange goes with it: only its first message is sent again
+    const sentInto = last.blocks.flatMap((b) => (b.kind === "steer" ? [b.message] : []));
+    const texts = sentInto.map((m) => {
+      const [entry] = unsaved.take(chatId, (t) => t.messageId === m.messageId);
+      return entry?.draft ?? draftOf(m);
+    });
     set((s) => {
       const c = s.chats[chatId]!;
-      const note = s.notes[chatId];
+      const now = s.notes[chatId];
+      const note = now && sentInto.reduce((n, m) => unrecordSend(n, m.messageId), now);
       return {
         ...withChat(s, chatId, {
           ...c,
@@ -2069,6 +2107,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         resuming: { ...s.resuming, [chatId]: false },
       };
     });
+    for (const sent of texts.reverse()) returnToDraft(chatId, sent);
     await deliver(chatId, text, context, { replay: true, replaces: messageId });
   }
 
@@ -2860,8 +2899,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // a send the backend never took is in the note, marked: the new send replaces it, and its
       // card in the pane
       const recorded = isUnsent(note, id);
-      // a steer the user stopped is on its card only: from here on it is a text to keep
-      if (steerId !== undefined && !recorded) unsaved.add(chatId, id, draftOf({ text, context }));
+      // (a steer the user stopped is in no note: `deliver` takes its text over)
+      if (steerId !== undefined && !recorded)
+        unsaved.restore(chatId, id, draftOf({ text, context }));
       set((s) => {
         const now = s.chats[chatId]!;
         // (a steer leaves the turn, and an error that is not its own, to `deliver`)
@@ -3402,14 +3442,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
             s.activeChatId === chatId ? s.focusComposerTick + 1 : s.focusComposerTick,
         };
       });
-      if (filled) {
-        // the note says which of the texts the closed tab left it holds; the others come back
-        unsaved.take(
-          chatId,
-          (t) => !t.inSave && t.messageId !== null && markdown.includes(t.messageId),
-        );
-        giveBack(chatId);
-      }
+      // (not filled: whoever put the chat there took them up)
+      if (filled) takeUpTexts(chatId, markdown);
       if (readOnly) {
         attachToOwner(chatId, summary.owner ?? null);
       }

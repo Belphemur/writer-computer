@@ -1128,6 +1128,8 @@ impl Harness {
         let data = tempfile::tempdir().unwrap();
         let vault = tempfile::tempdir().unwrap();
         let root = vault.path().canonicalize().unwrap();
+        // a vault that holds a note of the user's is not an empty mount point
+        std::fs::write(root.join("Welcome.md"), "# Welcome\n").unwrap();
         let transport = Arc::new(FakeTransport::new());
         let agent = Arc::new(FakeAgent::new());
         let settings = Arc::new(RecordingSettings::default());

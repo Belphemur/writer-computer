@@ -608,38 +608,52 @@ pub fn host_adopt_give(
     match chat_store::load(root, chat_id) {
         Ok((_, disk)) => {
             let disk_meta = chat_store::meta_from_text(&disk)
-                .map_err(|_| "the chat note could not be read".to_string())?
-                .ok_or_else(|| "the chat note could not be read".to_string())?;
+                .map_err(|_| UNREADABLE.to_string())?
+                .ok_or_else(|| UNREADABLE.to_string())?;
             if let Some(owner) = disk_meta.owner.as_deref() {
                 let replay = owner == host_device
                     && disk_meta.owner_epoch == Some(epoch)
                     && disk == markdown;
                 if !caller.is(owner) && !replay {
-                    return Ok(Some(refusal(root, chat_id, epoch)));
+                    return refusal(root, chat_id, epoch).map(Some);
                 }
             }
         }
-        Err(ChatStoreError::NotFound(_)) => {}
-        Err(_) => return Err("the chat note could not be read".to_string()),
+        // a copy that is here but cannot be read is not written over
+        Err(ChatStoreError::NotFound(_))
+            if matches!(chat_store::find_readable(root, chat_id), Ok(None)) => {}
+        Err(_) => return Err(UNREADABLE.to_string()),
     }
     match chat_store::adopt_owned_handoff(root, chat_id, host_device, markdown, epoch, on_write) {
         Ok(_) => Ok(None),
         Err(ChatStoreError::Io(_)) => Err("the chat note could not be written".to_string()),
-        Err(_) => Ok(Some(refusal(root, chat_id, epoch))),
+        Err(_) => refusal(root, chat_id, epoch).map(Some),
     }
 }
 
+/// What a host answers when it cannot read its own copy: an error, so the giver keeps the chat
+/// waiting and asks again. `NotTaken` would let it take back a chat that may have gone on here.
+const UNREADABLE: &str = "the chat note could not be read";
+
 /// What a refusal of a give at `epoch` says, from the copy that is here now.
-fn refusal(root: &Path, chat_id: &str, epoch: u32) -> GiveRefusal {
-    let here = chat_store::load(root, chat_id)
-        .ok()
-        .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten());
-    match here {
-        Some(m) if m.owner.is_some() && m.owner_epoch.is_some_and(|e| e >= epoch) => {
-            GiveRefusal::MovedOn
-        }
-        _ => GiveRefusal::NotTaken,
+fn refusal(root: &Path, chat_id: &str, epoch: u32) -> Result<GiveRefusal, String> {
+    let unreadable = |_| UNREADABLE.to_string();
+    if chat_store::find_readable(root, chat_id)
+        .map_err(unreadable)?
+        .is_none()
+    {
+        return Ok(GiveRefusal::NotTaken);
     }
+    let (_, text) = chat_store::load(root, chat_id).map_err(unreadable)?;
+    let here = chat_store::meta_from_text(&text)
+        .map_err(unreadable)?
+        .ok_or_else(|| UNREADABLE.to_string())?;
+    let ahead = here.owner.is_some() && here.owner_epoch.is_some_and(|e| e >= epoch);
+    Ok(if ahead {
+        GiveRefusal::MovedOn
+    } else {
+        GiveRefusal::NotTaken
+    })
 }
 
 #[cfg(test)]
@@ -769,6 +783,59 @@ mod tests {
         assert_eq!(
             offer(&root, "desk-1", &edited, 4),
             Some(GiveRefusal::MovedOn)
+        );
+    }
+
+    /// A copy that is here but cannot be read may have gone on: the giver is never told that the
+    /// chat was not taken, or it would take it back.
+    #[test]
+    fn a_give_over_a_copy_that_cannot_be_read_is_no_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, root, chat_id) = fixture_owned_by("desk-1");
+        let given = desktop_handoff(
+            Err(Fallback::NoProgram),
+            &root,
+            &chat_id,
+            "desk-1",
+            None,
+            "host-1",
+            2_000,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        let path = chat_store::find(&root, &chat_id).unwrap().unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let offer = || {
+            chat_store::forget_location(&root, &chat_id);
+            let writes = chat_store::Quiet;
+            let caller = Caller::new("desk-1", &[]);
+            host_adopt_give(
+                &root,
+                &chat_id,
+                caller,
+                "host-1",
+                &given.markdown,
+                given.epoch,
+                &writes,
+            )
+        };
+        mode(0o000);
+        if std::fs::read(&path).is_ok() {
+            return; // root reads everything
+        }
+        let answer = offer();
+        let direct = refusal(&root, &chat_id, given.epoch);
+        mode(0o644);
+        assert_eq!(answer, Err(UNREADABLE.to_string()));
+        assert_eq!(direct, Err(UNREADABLE.to_string()));
+        let kept = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(kept, 1, "no second copy is written beside it");
+        assert_eq!(
+            offer(),
+            Ok(None),
+            "the same note again, once it can be read"
         );
     }
 

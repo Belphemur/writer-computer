@@ -63,6 +63,7 @@ import {
   flushAgentChats,
   notifyChatSaveErrorForTests,
   refreshOwnership,
+  syncChatFromNote,
   regenerateChatTitle,
   resetAgentStoreForTests,
   useAgentStore,
@@ -2139,7 +2140,7 @@ describe("openSavedChat", () => {
       }
     });
 
-    it("a steer the user stopped before it went out does not come back later", async () => {
+    it("a steer the user stopped before it went out is in the composer, not lost", async () => {
       const { id } = await savedChat(landed, 15);
       void get().sendMessage("go on");
       await vi.waitFor(() => expect(get().chats[id]!.state).toBe("running"));
@@ -2150,7 +2151,9 @@ describe("openSavedChat", () => {
       await flushAgentChats();
       notifyChatMovedToServer(id);
       await settle(20);
-      expect(draft(id)).not.toContain("no, wait");
+      expect(draft(id)).toBe("no, wait");
+      // its card went with it: the text is in one place
+      expect(JSON.stringify(get().chats[id]!.turns)).not.toContain("no, wait");
     });
 
     /** Text the user wrote ends in the note or in the composer, once: every place it can be in, for
@@ -2199,6 +2202,7 @@ describe("openSavedChat", () => {
           /** Sends, and saves, are answered by `release`. */
           hold: false,
           holdSaves: false,
+          holdLoad: undefined as Promise<void> | undefined,
           /** The CLI has already taken every line it was given. */
           keepsLines: false,
           release: () => {},
@@ -2249,11 +2253,14 @@ describe("openSavedChat", () => {
               readOnly: at.refused !== null,
             };
           },
-          load: async () => ({
-            summary: { ...SUMMARY, chatId: at.id },
-            markdown: at.note,
-            readOnly: at.refused !== null,
-          }),
+          load: async () => {
+            await at.holdLoad;
+            return {
+              summary: { ...SUMMARY, chatId: at.id },
+              markdown: at.note,
+              readOnly: at.refused !== null,
+            };
+          },
         });
         configureChatPersistenceForTests({
           history: client,
@@ -2314,7 +2321,13 @@ describe("openSavedChat", () => {
       const places: Record<
         string,
         // `taken`: the backend took it before anything happened to the chat
-        { taken?: boolean; ready?: (s: Scene) => unknown; write: (s: Scene) => unknown }
+        // `stopped`: the user stopped it, so only its card has it while the transcript stays
+        {
+          taken?: boolean;
+          stopped?: boolean;
+          ready?: (s: Scene) => unknown;
+          write: (s: Scene) => unknown;
+        }
       > = {
         "typed, not sent": {
           write: (s) => {
@@ -2406,6 +2419,17 @@ describe("openSavedChat", () => {
           },
           write: (s) => get().retry(undelivered(s)),
         },
+        "steered, stopped before it went out": {
+          stopped: true,
+          ready: async (s) => {
+            await s.run();
+            const sent = s.write(TEXT, { steer: true });
+            await get().stop();
+            await sent;
+            s.emit(finished("interrupted"));
+          },
+          write: () => {},
+        },
         "sent again to a new session": {
           ready: (s) => {
             s.emit(ended);
@@ -2456,7 +2480,8 @@ describe("openSavedChat", () => {
       /** What happens to the chat: `before` the text is written, and after. */
       const happenings: Record<
         string,
-        { before?: (s: Scene) => void; run: (s: Scene) => unknown }
+        // `stays`: the pane goes on with the transcript it has
+        { stays?: boolean; before?: (s: Scene) => void; run: (s: Scene) => unknown }
       > = {
         "a Matrix take": {
           run: (s) => {
@@ -2516,6 +2541,7 @@ describe("openSavedChat", () => {
           },
         },
         "a missing note, saved as a new one": {
+          stays: true,
           run: async (s) => {
             s.missing = true;
             notifyChatSaveErrorForTests(s.id, new Error(CHAT_NOT_FOUND));
@@ -2527,6 +2553,7 @@ describe("openSavedChat", () => {
           },
         },
         "its session closed": {
+          stays: true,
           run: async (s) => {
             s.session = false;
             s.emit(ended);
@@ -2554,8 +2581,8 @@ describe("openSavedChat", () => {
 
       const times = (text: string, part: string) => text.split(part).length - 1;
 
-      for (const [place, { taken, ready, write }] of Object.entries(places))
-        for (const [happening, { before, run }] of Object.entries(happenings))
+      for (const [place, { taken, stopped, ready, write }] of Object.entries(places))
+        for (const [happening, { stays, before, run }] of Object.entries(happenings))
           it(`${place}; ${happening}`, async () => {
             const s = await scene();
             await ready?.(s);
@@ -2572,7 +2599,13 @@ describe("openSavedChat", () => {
             // nor on a card with its own Retry, for the handoff may still fail
             if (before && !taken && draft?.text.includes(TEXT))
               expect(JSON.stringify(get().chats[s.id]!.turns)).not.toContain(TEXT);
-            for (const part of place.includes("more text") ? [TEXT, MORE] : [TEXT])
+            if (stopped)
+              expect({
+                note: times(note.join("\n"), TEXT),
+                composer: times(draft?.text ?? "", TEXT),
+                card: times(JSON.stringify(get().chats[s.id]!.turns), TEXT),
+              }).toEqual({ note: 0, composer: stays ? 0 : 1, card: stays ? 1 : 0 });
+            for (const part of stopped ? [] : place.includes("more text") ? [TEXT, MORE] : [TEXT])
               expect({
                 part,
                 note: times(note.join("\n"), part),
@@ -2587,6 +2620,180 @@ describe("openSavedChat", () => {
             expect(get().queued[s.id]).toBeUndefined();
             expect(Object.values(get().written).filter((l) => l.chatId === s.id)).toEqual([]);
           });
+
+      it("a stopped steer comes back whatever a save did with it before the Stop", async () => {
+        for (const save of ["none", "landed", "under way"]) {
+          const s = await scene();
+          await s.run();
+          let resolveRefs = () => {};
+          const held = new Promise<void>((r) => (resolveRefs = r));
+          configureRefIoForTests({
+            exists: async () => (await held, false),
+            findByName: async () => [],
+          } as never);
+          try {
+            const sent = s.write(`${TEXT} @docs/x.md`, { steer: true });
+            s.holdSaves = save === "under way";
+            const saving = save === "none" ? undefined : flushAgentChats();
+            if (save === "landed") {
+              await saving;
+              expect(times(s.note, TEXT)).toBe(1);
+            } else await settle(5);
+            await get().stop();
+            resolveRefs();
+            await sent;
+            s.holdSaves = false;
+            s.release();
+            await saving;
+            s.emit(finished("interrupted"));
+            await flushAgentChats();
+            expect(times(s.note, TEXT)).toBe(0);
+            get().closeChat(s.id);
+            await settle(5);
+            await get().openSavedChat(s.id);
+            expect(times(get().drafts[s.id]?.text ?? "", TEXT)).toBe(1);
+          } finally {
+            configureRefIoForTests(null);
+          }
+        }
+      });
+
+      it("a stopped steer does not keep the pane from what another program wrote in the note", async () => {
+        const s = await scene();
+        await places["steered, stopped before it went out"]!.ready!(s);
+        await flushAgentChats();
+        s.note = s.note.replace("go on", "go on, renamed");
+        expect(await syncChatFromNote(s.id)).toBe(true);
+        get().closeChat(s.id);
+        await settle(5);
+        await get().openSavedChat(s.id);
+        expect(times(s.note, "go on, renamed")).toBe(1);
+        expect(get().drafts[s.id]!.text).toBe(TEXT);
+      });
+
+      it("a stopped steer the note on disk still has is not in the composer too", async () => {
+        const s = await scene();
+        await s.run();
+        let resolveRefs = () => {};
+        const held = new Promise<void>((r) => (resolveRefs = r));
+        configureRefIoForTests({
+          exists: async () => (await held, false),
+          findByName: async () => [],
+        } as never);
+        try {
+          const sent = s.write(`${TEXT} @docs/x.md`, { steer: true });
+          await flushAgentChats();
+          // the save that takes it out of the note again fails
+          s.refused = "disk full";
+          await get().stop();
+          resolveRefs();
+          await sent;
+          s.emit(finished("interrupted"));
+          await flushAgentChats();
+          s.refused = null;
+          expect(await syncChatFromNote(s.id)).toBe(true);
+          await happenings["a Matrix take"]!.run(s);
+          expect(times(s.note, TEXT)).toBe(1);
+          expect(times(get().drafts[s.id]?.text ?? "", TEXT)).toBe(0);
+        } finally {
+          configureRefIoForTests(null);
+        }
+      });
+
+      it("a message taken into a turn whose session was lost is in the composer", async () => {
+        for (const saved of [false, true]) {
+          const s = await scene();
+          s.emit(ended);
+          await get().sendMessage("go on");
+          useAgentStore.setState((st) => ({
+            chats: { [s.id]: { ...st.chats[s.id]!, state: "running" } },
+          }));
+          await s.write(TEXT);
+          s.emit(event({ type: "message-received", messageId: get().queued[s.id]!.id! }));
+          if (saved) await flushAgentChats();
+          s.emit(
+            event({
+              type: "error",
+              kind: "api",
+              message: "No conversation found with session ID: s-1",
+              retryable: false,
+            }),
+            finished("error"),
+          );
+          await settle(5);
+          await flushAgentChats();
+          expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
+          expect(times(s.note, TEXT)).toBe(0);
+          expect(times(s.note, "go on")).toBe(1);
+        }
+      });
+
+      it("a stopped steer is in the composer when a Matrix take is followed, its tab loading or not", async () => {
+        for (const loading of [false, true]) {
+          const s = await scene();
+          await places["steered, stopped before it went out"]!.ready!(s);
+          await flushAgentChats();
+          let loaded = () => {};
+          let opening: Promise<unknown> | undefined;
+          if (loading) {
+            get().closeChat(s.id);
+            await settle(5);
+            s.holdLoad = new Promise<void>((r) => (loaded = r));
+            opening = get().openSavedChat(s.id);
+            await settle(5);
+          }
+          const remove = agentRemoteChatContributions.add("test.follow", {
+            id: "test.follow",
+            owner: "test",
+            remoteChat: () =>
+              ({
+                ownerDeviceId: "host-1",
+                state: "remote-online",
+                read: async () => ({
+                  markdown: serializeChatNote(NOTE_DOC({ owner: "host-1", ownerEpoch: 2 })),
+                }),
+                follow: async (_: unknown, h: { onSnapshot: (s: object) => void }) => {
+                  h.onSnapshot({
+                    chatId: s.id,
+                    stream: "1",
+                    afterSeq: 0,
+                    state: "idle",
+                    events: [],
+                  });
+                  return () => {};
+                },
+              }) as never,
+          });
+          try {
+            await happenings["a Matrix take"]!.run(s);
+            await vi.waitFor(() => expect(get().chats[s.id]!.remoteFollowing).toBe(true));
+            expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
+            loaded();
+            await opening;
+            expect(times(get().drafts[s.id]!.text, TEXT)).toBe(1);
+          } finally {
+            remove();
+            get().closeChat(s.id);
+          }
+        }
+      });
+
+      it("a tab still loading when its move ends has what the closed one left", async () => {
+        const s = await scene();
+        get().setDraft(s.id, { text: TEXT });
+        get().closeChat(s.id);
+        await settle(5);
+        let loaded = () => {};
+        s.holdLoad = new Promise<void>((r) => (loaded = r));
+        const opening = get().openSavedChat(s.id);
+        await settle(5);
+        expect(get().chats[s.id]!.opening).toBe(true);
+        await happenings["Move to server"]!.run(s);
+        expect(get().chats[s.id]!.opening).toBeUndefined();
+        loaded();
+        await opening;
+        expect(get().drafts[s.id]?.text).toBe(TEXT);
+      });
 
       it("a send that Retry replaced while a save holds it comes back only if that save fails", async () => {
         for (const fails of [true, false]) {

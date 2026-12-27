@@ -783,6 +783,8 @@ export type HostSummary = {
 	 *  disk).
 	 */
 	waitingAway: AwayChats[],
+	/**  The address the server had when it was paired, while the record names another one. */
+	addressWas?: string | null,
 } & HostRecord;
 
 /**  One entry of `secrets.list`: a name and its state, never a value. */

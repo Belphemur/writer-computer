@@ -307,7 +307,8 @@ pub enum OwnershipRequestResult {
 }
 
 /// How long the owner has to answer a `/take`: it writes a summary of the chat first.
-pub const OWNERSHIP_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(200);
+pub const OWNERSHIP_ASK_TIMEOUT: std::time::Duration =
+    crate::control::commands::OWNERSHIP_TAKE_TIMEOUT;
 
 /// One `/model` waiting for a backend's model list: where to answer, and what for.
 #[derive(Debug, Clone, PartialEq, Eq)]

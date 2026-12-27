@@ -7528,3 +7528,136 @@ fn a_removed_users_device_is_forgotten_however_often_it_takes() {
     assert!(h.transport.forgotten().is_empty());
     assert!(h.engine.state().forget_devices.is_empty());
 }
+
+// ---- a vault that is away -----------------------------------------------------------------
+
+/// The vault goes away in every way it can and comes back: nothing is posted, left or dropped, and
+/// a question about chats says why there is no answer.
+#[test]
+fn a_vault_that_is_away_deletes_no_chat() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let before = sent_in(&h, &room);
+    let away = h.root.with_extension("unplugged");
+    let root = h.root.clone();
+    let mode = |mode: u32| {
+        let chats = root.join(chat_store::VAULT_CHATS_DIR);
+        std::fs::set_permissions(&chats, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::read_dir(&chats).is_err()
+    };
+    let mut now = T + 1_000;
+    for case in ["missing", "empty mount point", "unreadable chats folder"] {
+        match case {
+            "missing" => std::fs::rename(&root, &away).unwrap(),
+            "empty mount point" => {
+                std::fs::rename(&root, &away).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            }
+            _ => {
+                if !mode(0o000) {
+                    mode(0o755);
+                    continue; // root reads everything
+                }
+            }
+        }
+        chat_store::forget_location(&root, &chat);
+        // two reconciles and the retries between them
+        now = h.run_for(now, 70);
+        let said = sent_in(&h, &room);
+        let left = h.transport.left();
+        let bound = h.engine.state().active_room_of(&chat).map(str::to_string);
+        for command in ["/chats", &format!("/open {}", &chat[..8])] {
+            h.push(Harness::bound_message("!ctrl", ALICE, command), now + 1);
+        }
+        let answers = sent_in(&h, "!ctrl");
+        match case {
+            "missing" => std::fs::rename(&away, &root).unwrap(),
+            "empty mount point" => {
+                std::fs::remove_dir_all(&root).unwrap();
+                std::fs::rename(&away, &root).unwrap();
+            }
+            _ => {
+                mode(0o755);
+            }
+        }
+        assert_eq!(said, before, "{case}");
+        assert!(left.is_empty(), "{case}: {left:?}");
+        assert_eq!(bound.as_deref(), Some(room.as_str()), "{case}");
+        assert_eq!(
+            answers[answers.len() - 2..],
+            [
+                "The vault could not be read.",
+                "The vault could not be read."
+            ],
+            "{case}"
+        );
+        // back: the next reconcile finds the chat as it was
+        now = h.run_for(now, 70);
+        assert_eq!(sent_in(&h, &room), before, "{case}");
+        assert_eq!(
+            h.engine.state().active_room_of(&chat),
+            Some(room.as_str()),
+            "{case}"
+        );
+    }
+    // and a deletion is still one
+    std::fs::remove_file(chat_store::find(&root, &chat).unwrap().unwrap()).unwrap();
+    h.run_for(now, 70);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "Deleted.");
+    assert!(h.engine.state().active_room_of(&chat).is_none());
+}
+
+/// A message that waits for its reader's device keeps its place: the leave queued behind it would
+/// take the bot out before its last line. Other rooms, and the trust it waits for, go on.
+#[test]
+fn a_message_that_waits_for_trust_holds_its_room() {
+    use super::engine::{DeliverHook, EngineAction, LeaveHook, Reader};
+    use super::outbox::Outbox;
+    let leave = |room: &str| EngineAction::LeaveRoom {
+        room: room.into(),
+        attempts: 0,
+        hook: LeaveHook::Plain,
+    };
+    let mut outbox = Outbox::default();
+    outbox.push(EngineAction::Deliver {
+        room: "!chat".into(),
+        to: Reader::User(ALICE.into()),
+        parts: ["Archived.".to_string()].into(),
+        txn: "t1".into(),
+        attempts: 0,
+        hook: DeliverHook::Plain,
+    });
+    outbox.push(leave("!chat"));
+    outbox.push(leave("!other"));
+    outbox.push(EngineAction::TrustPairingDevice {
+        user: ALICE.into(),
+        device: "PHONE".into(),
+        key: "key".into(),
+        room: "!chat".into(),
+        attempts: 0,
+    });
+    let order: Vec<_> = std::iter::from_fn(|| outbox.pop())
+        .map(|action| match action {
+            EngineAction::LeaveRoom { room, .. } => format!("leave {room}"),
+            EngineAction::Deliver { .. } => "deliver".into(),
+            EngineAction::TrustPairingDevice { .. } => "trust".into(),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(order, ["leave !other", "trust", "deliver", "leave !chat"]);
+}
+
+/// The deadline of a change of owner is one number for the host, its question and the desktop.
+#[test]
+fn a_take_and_its_question_have_the_same_deadline() {
+    let one = crate::control::commands::OWNERSHIP_TAKE_TIMEOUT;
+    assert_eq!(super::agent::OWNERSHIP_ASK_TIMEOUT, one);
+    let source = [
+        include_str!("agent.rs"),
+        include_str!("../../../server/rust/connections.rs"),
+        include_str!("../../../server/rust/commands.rs"),
+    ];
+    let secs = format!("from_secs({})", one.as_secs());
+    assert!(source.iter().all(|text| !text.contains(&secs)));
+}

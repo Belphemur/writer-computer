@@ -5,7 +5,7 @@
 //! ([`Outbox::set_paused`]), so an outage never uses up the attempts.
 
 use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook, Reader};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Attempts of one round of a message, made without a pause between them.
 const SEND_BURST: u32 = 3;
@@ -114,24 +114,36 @@ impl Outbox {
         self.paused = paused;
     }
 
-    fn ready(&self, action: &EngineAction) -> bool {
-        room_of(action).is_none_or(|room| !self.paused && !self.holds.contains_key(room))
-            && !self.waits_for_trust(action)
-    }
-
-    /// Is `action` for a user whose device is still to be trusted? It could not be read there, in
-    /// any of their rooms.
-    fn waits_for_trust(&self, action: &EngineAction) -> bool {
-        let Some(reader) = reader_of(action) else {
-            return false;
-        };
-        self.queue
+    /// The first action that may run now. A message for a user whose device is still to be trusted
+    /// could not be read there, so it waits, and so does everything queued behind it in its room
+    /// (a leave would take the bot out before its last line); only the trust itself goes ahead.
+    fn first_ready(&self) -> Option<usize> {
+        let untrusted: HashSet<&str> = self
+            .queue
             .iter()
-            .any(|a| matches!(a, EngineAction::TrustPairingDevice { user, .. } if user == reader))
+            .filter_map(|a| match a {
+                EngineAction::TrustPairingDevice { user, .. } => Some(user.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut waiting_rooms: HashSet<&str> = HashSet::new();
+        self.queue.iter().position(|action| {
+            let room = room_of(action);
+            if reader_of(action).is_some_and(|user| untrusted.contains(user)) {
+                waiting_rooms.extend(room);
+                return false;
+            }
+            let trusts = matches!(action, EngineAction::TrustPairingDevice { .. });
+            room.is_none_or(|room| {
+                !self.paused
+                    && !self.holds.contains_key(room)
+                    && (trusts || !waiting_rooms.contains(room))
+            })
+        })
     }
 
     pub fn has_ready(&self) -> bool {
-        self.queue.iter().any(|a| self.ready(a))
+        self.first_ready().is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -140,7 +152,7 @@ impl Outbox {
 
     /// The next action that may run now, in order inside each room.
     pub fn pop(&mut self) -> Option<EngineAction> {
-        let at = self.queue.iter().position(|a| self.ready(a))?;
+        let at = self.first_ready()?;
         self.queue.remove(at)
     }
 

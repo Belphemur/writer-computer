@@ -9,6 +9,7 @@ import {
   type SecretEntry,
   type SecretsClient,
 } from "@/lib/secrets-client";
+import { newestQuestion } from "@/lib/newest";
 import { emitSecretsChanged, emitSecretsReady } from "@/lib/features/workspace-events";
 
 const messageOf = (e: unknown): string =>
@@ -51,7 +52,7 @@ export function setSecretsClient(next: SecretsClient): void {
 export const onSecretEntryDone = (cb: () => void) => client.onEntryDone(cb);
 
 export const useSecretsStore = create<SecretsState>((set, get) => {
-  let seq = 0;
+  const askEntries = newestQuestion();
   // After a write the plugin host reads what it may see from Rust again (`emitSecretsChanged`):
   // this store never decides who can read a secret, so it names no consumer.
   async function write(run: () => Promise<void>): Promise<boolean> {
@@ -79,16 +80,16 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
     busy: false,
 
     refresh: async () => {
-      const mine = ++seq;
+      const isNewest = askEntries();
       if (get().status !== "ready") set({ status: "loading", error: null });
       try {
         const { entries, consumers } = await client.listEntries();
         const ids = entries.map((e) => e.id);
-        if (mine === seq) set({ ids, entries, consumers, status: "ready", error: null });
+        if (isNewest()) set({ ids, entries, consumers, status: "ready", error: null });
         // The Rust side has the document now, so a host that hydrated empty can fill its cache.
         await emitSecretsReady();
       } catch (e) {
-        if (mine === seq) set({ status: "error", error: messageOf(e) });
+        if (isNewest()) set({ status: "error", error: messageOf(e) });
       }
     },
     enter: async (id) => {

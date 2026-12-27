@@ -55,6 +55,9 @@ pub struct HostSummary {
     /// Those of them that cannot be taken back now, because their vault is not there (an unplugged
     /// disk).
     pub waiting_away: Vec<AwayChats>,
+    /// The address the server had when it was paired, while the record names another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_was: Option<String>,
 }
 
 /// Chats of a vault that is not there: without it only the vault can be named.
@@ -93,6 +96,14 @@ pub struct PendingGive {
     pub epoch: u32,
 }
 
+impl PendingGive {
+    /// Whether nothing can be said about the note now, because its vault is not there: it can be
+    /// neither given nor taken back, and must stay recorded.
+    pub fn is_away(&self) -> bool {
+        crate::agent::chat_store::is_gone(&self.vault, &self.chat_id).is_err()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostsFile {
@@ -105,6 +116,25 @@ pub struct HostsFile {
     /// Chats given to a host that has not confirmed them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_gives: Vec<PendingGive>,
+    /// `record id -> the address it was paired at`, for a record whose address was changed since.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paired_addresses: BTreeMap<String, String>,
+}
+
+impl HostsFile {
+    /// Remember where `id` was before its address became `now`; coming back to it forgets it.
+    fn address_changed(&mut self, id: &str, before: String, now: &str) {
+        if before == now {
+            return;
+        }
+        let was = self
+            .paired_addresses
+            .entry(id.to_string())
+            .or_insert(before);
+        if was == now {
+            self.paired_addresses.remove(id);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +203,10 @@ fn store_guard() -> std::sync::MutexGuard<'static, ()> {
 fn upsert_locked(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
     let mut file = read_file(data_dir)?;
     match file.hosts.iter_mut().find(|h| h.id == record.id) {
-        Some(existing) => *existing = record.clone(),
+        Some(existing) => {
+            let before = std::mem::replace(existing, record.clone()).address;
+            file.address_changed(&record.id, before, &record.address);
+        }
         None => {
             if file.hosts.len() >= MAX_HOSTS {
                 return Err(format!("at most {MAX_HOSTS} hosts are supported"));
@@ -183,6 +216,17 @@ fn upsert_locked(data_dir: &Path, record: HostRecord) -> Result<HostRecord, Stri
     }
     write_file(data_dir, &file)?;
     Ok(record)
+}
+
+/// A record for `id`, when a test hands a chat to a host it never added.
+#[cfg(test)]
+pub(crate) fn ensure_host_for_tests(data_dir: &Path, id: &str) {
+    if find(data_dir, id).unwrap().is_none() {
+        let record = serde_json::json!({
+            "id": id, "name": "Studio", "address": "127.0.0.1:9", "hostId": "h1", "deviceId": "host-device"
+        });
+        upsert(data_dir, serde_json::from_value(record).unwrap()).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +239,7 @@ fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
     let id = id.trim();
     let mut file = read_file(data_dir)?;
     file.hosts.retain(|h| h.id != id);
+    file.paired_addresses.remove(id);
     write_file(data_dir, &file)
 }
 
@@ -216,18 +261,31 @@ pub fn update_host(
     let Some(host) = file.hosts.iter_mut().find(|h| h.id == id) else {
         return Ok(None);
     };
+    let before = host.address.clone();
     update(host);
     let updated = host.clone();
+    file.address_changed(id, before, &updated.address);
     write_file(data_dir, &file)?;
     Ok(Some(updated))
+}
+
+/// `id` was paired at the address its record has now.
+pub fn address_paired(data_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    match file.paired_addresses.remove(id) {
+        Some(_) => write_file(data_dir, &file),
+        None => Ok(()),
+    }
 }
 
 /// Every host with the chats that wait for it.
 pub fn summaries(data_dir: &Path) -> Result<Vec<HostSummary>, String> {
     let file = read_file(data_dir)?;
-    let waiting = |id: &str| {
+    let waiting = |id: &str, only: fn(&PendingGive) -> bool| {
         let mut chats: BTreeMap<&Path, BTreeSet<&str>> = BTreeMap::new();
-        for give in file.pending_gives.iter().filter(|g| g.host == id) {
+        let gives = file.pending_gives.iter().filter(|g| g.host == id);
+        for give in gives.filter(|g| only(g)) {
             chats.entry(&give.vault).or_default().insert(&give.chat_id);
         }
         chats
@@ -242,24 +300,19 @@ pub fn summaries(data_dir: &Path) -> Result<Vec<HostSummary>, String> {
     };
     let hosts = file.hosts.iter().cloned();
     Ok(hosts
-        .map(|host| {
-            let waiting = waiting(&host.id);
-            HostSummary {
-                waiting_chats: waiting.values().map(BTreeSet::len).sum(),
-                waiting_away: waiting
-                    .iter()
-                    .filter(|(vault, _)| !vault_is_there(vault))
-                    .map(|(vault, chats)| away(vault, chats.len()))
-                    .collect(),
-                host,
-            }
+        .map(|host| HostSummary {
+            waiting_chats: waiting(&host.id, |_| true)
+                .values()
+                .map(BTreeSet::len)
+                .sum(),
+            waiting_away: waiting(&host.id, PendingGive::is_away)
+                .iter()
+                .map(|(vault, chats)| away(vault, chats.len()))
+                .collect(),
+            address_was: file.paired_addresses.get(&host.id).cloned(),
+            host,
         })
         .collect())
-}
-
-/// Whether the vault of a waiting chat can be written now.
-pub(crate) fn vault_is_there(vault: &Path) -> bool {
-    vault.is_dir()
 }
 
 /// The chats `host` has not confirmed yet, oldest first.
@@ -309,17 +362,66 @@ pub fn failed_logs(
         .map(|logs| logs.text))
 }
 
+/// Another server in the place of one this desktop knows: the record would name another host, or the
+/// host another certificate. Every secret, login and chat sent there afterwards goes to it, so only
+/// the user may allow it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IdentityChange {
+    /// The name the user knows the server by.
+    pub server: String,
+    /// The record's host id before and after.
+    host_id: Option<(String, String)>,
+    /// The certificate pin before and after.
+    pin: Option<(String, String)>,
+}
+
+/// What saving `record` with `pin` would replace; `None` for a server that is new or the same.
+pub fn identity_change(
+    data_dir: &Path,
+    secrets: &PluginSecrets,
+    record: &HostRecord,
+    pin: Option<&str>,
+) -> Result<Option<IdentityChange>, String> {
+    let hosts = load(data_dir)?;
+    let same_record = hosts.iter().find(|h| h.id == record.id);
+    let host_id = same_record
+        .filter(|h| h.host_id != record.host_id)
+        .map(|h| (h.host_id.clone(), record.host_id.clone()));
+    let pin = match pin {
+        Some(pin) => host_secret(secrets, &record.host_id)?
+            .filter(|known| known.pin != pin)
+            .map(|known| (known.pin, pin.to_string())),
+        None => None,
+    };
+    if host_id.is_none() && pin.is_none() {
+        return Ok(None);
+    }
+    let known = same_record.or_else(|| hosts.iter().find(|h| h.host_id == record.host_id));
+    Ok(Some(IdentityChange {
+        server: known.map_or(&record.name, |h| &h.name).clone(),
+        host_id,
+        pin,
+    }))
+}
+
 /// Save a host record and its device secret as one failure-atomic step: the record goes first
 /// (a failed save never touches the keychain); if the secret write fails, the previous record is
 /// restored (or the new record removed) and the old secret stays. On success, a record whose
 /// `host_id` changed drops the previous `host_id`'s secret, whether or not a new secret is given.
+/// A save that puts another server in place of a known one is refused unless it is exactly the
+/// change the user `agreed` to: what is stored can have changed while they were asked.
 pub fn save_host_and_secret(
     data_dir: &Path,
     secrets: &PluginSecrets,
     record: HostRecord,
     secret: Option<(&str, &str)>,
+    agreed: Option<&IdentityChange>,
 ) -> Result<HostRecord, String> {
     let _guard = store_guard();
+    let change = identity_change(data_dir, secrets, &record, secret.map(|(_, pin)| pin))?;
+    if change.is_some() && change.as_ref() != agreed {
+        return Err("this server changed meanwhile: try again".into());
+    }
     let previous = find(data_dir, &record.id)?;
     let saved = upsert_locked(data_dir, record)?;
     if let Some((token, pin)) = secret {
@@ -450,6 +552,17 @@ mod tests {
     use super::*;
     use crate::plugin_secrets::MemoryBackend;
 
+    /// The save of a user who agrees to whatever it replaces.
+    fn save_host_and_secret(
+        data_dir: &Path,
+        secrets: &PluginSecrets,
+        record: HostRecord,
+        secret: Option<(&str, &str)>,
+    ) -> Result<HostRecord, String> {
+        let agreed = identity_change(data_dir, secrets, &record, secret.map(|(_, pin)| pin))?;
+        super::save_host_and_secret(data_dir, secrets, record, secret, agreed.as_ref())
+    }
+
     fn record(id: &str) -> HostRecord {
         HostRecord {
             id: id.into(),
@@ -554,19 +667,19 @@ mod tests {
         let secrets = PluginSecrets::new(Box::new(flaky.clone()));
         let old = record("host-1");
         save_host_and_secret(dir.path(), &secrets, old.clone(), Some(("tok1", "pin1"))).unwrap();
-        *flaky.fail.lock() = Some("locked".into());
+        *flaky.fail_set.lock() = Some("locked".into());
         let mut replacement = old.clone();
         replacement.name = "Renamed".into();
         let err = save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok2", "pin2")))
             .unwrap_err();
         assert!(err.contains("keychain"), "{err}");
-        *flaky.fail.lock() = None;
+        *flaky.fail_set.lock() = None;
         assert_eq!(load(dir.path()).unwrap(), vec![old.clone()]);
         assert_eq!(host_secret(&secrets, "h1").unwrap().unwrap().token, "tok1");
 
         // a brand new host's record is removed again when its secret cannot be written
         let fresh_dir = tempfile::tempdir().unwrap();
-        *flaky.fail.lock() = Some("locked".into());
+        *flaky.fail_set.lock() = Some("locked".into());
         let err = save_host_and_secret(
             fresh_dir.path(),
             &secrets,
@@ -575,7 +688,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("keychain"), "{err}");
-        *flaky.fail.lock() = None;
+        *flaky.fail_set.lock() = None;
         assert!(load(fresh_dir.path()).unwrap().is_empty());
     }
 
@@ -701,13 +814,13 @@ mod tests {
         let mut old = record("host-1");
         old.host_id = "a".into();
         save_host_and_secret(dir.path(), &secrets, old.clone(), Some(("tok-a", "pin-a"))).unwrap();
-        *flaky.fail.lock() = Some("locked".into());
+        *flaky.fail_set.lock() = Some("locked".into());
         let mut replacement = record("host-1");
         replacement.host_id = "b".into();
         let err = save_host_and_secret(dir.path(), &secrets, replacement, Some(("tok-b", "pin-b")))
             .unwrap_err();
         assert!(err.contains("keychain"), "{err}");
-        *flaky.fail.lock() = None;
+        *flaky.fail_set.lock() = None;
         assert_eq!(load(dir.path()).unwrap(), vec![old]);
         assert_eq!(host_secret(&secrets, "a").unwrap().unwrap().token, "tok-a");
         assert_eq!(host_secret(&secrets, "b").unwrap(), None);

@@ -41,6 +41,8 @@ export function SecretEntry({ client }: { client: EntryClient }) {
 
   const held = !!info?.hasPrefill && useHeld;
 
+  // Never waits for a save under way: the window closes at once, and the window that opened it
+  // hears from Writer whether the value was stored.
   async function cancel() {
     setValue("");
     await client.cancel().catch(() => {});
@@ -154,7 +156,7 @@ export function SecretEntry({ client }: { client: EntryClient }) {
       </p>
       <p className="note" data-entry-where>
         {info.server
-          ? `Stored on ${info.server}, for its agent. Values are never shown.`
+          ? `Stored on ${info.server} (${info.serverAddress}), for its agent. Values are never shown.`
           : info.agent
             ? `Stored in your system keychain and granted to the agent ${
                 info.folder === null ? "in every project" : `in "${info.folder}" only`
@@ -169,11 +171,11 @@ export function SecretEntry({ client }: { client: EntryClient }) {
         </p>
       )}
       <div className="actions">
-        <button type="button" disabled={busy} onClick={() => void cancel()}>
+        <button type="button" onClick={() => void cancel()}>
           Cancel
         </button>
         <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
-          {info.replaces ? "Replace" : "Save"}
+          {busy ? "Saving…" : info.replaces ? "Replace" : "Save"}
         </button>
       </div>
     </main>

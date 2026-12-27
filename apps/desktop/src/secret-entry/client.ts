@@ -17,6 +17,8 @@ export interface EntryInfo {
   feature: string | null;
   /** The value goes to this server (its name) and is stored there, for the server's agent. */
   server: string | null;
+  /** Where that server is: the value goes to this address and nowhere else. */
+  serverAddress: string | null;
   /** A secret of this name is stored: saving replaces it. */
   replaces: boolean;
 }
