@@ -46,6 +46,7 @@ import {
   oncePerOwner,
   routeRemoteChatAction,
 } from "@features/agent/web/stores/remote-chat";
+import { onChatReturned } from "@/lib/features/remote-chats";
 import { formatRelativeTime } from "@/lib/relative-time";
 import {
   AiMagicIcon,
@@ -550,8 +551,22 @@ export function HistoryList({
     else void regenerate(chat);
   }
 
+  /** The chats whose move was asked for here: this list says why one came back, and nothing else
+   *  does (the answer and the event come in either order). */
+  const [asked] = useState(() => new Set<string>());
+  useEffect(
+    () =>
+      onChatReturned((chatId, message) => {
+        if (!asked.has(chatId)) return false;
+        if (message !== null) setError(message);
+        return true;
+      }),
+    [asked],
+  );
+
   async function moveToServer(chat: ChatSummary) {
     if (moving[chat.chatId]) return;
+    asked.add(chat.chatId);
     setError(null);
     const outcome = await moveRemoteChatToServer(chat.chatId);
     if (!outcome.ok) setError(outcome.error);

@@ -150,11 +150,12 @@ export const onRemoteHostsChanged = hostsChanged.on;
 export const notifyRemoteHostsChanged = hostsChanged.notify;
 
 /** A chat given to a host is this desktop's again: the host did not take it. A listener answers
- *  whether it shows `message` where the chat is open. */
-const chatReturned = bus<[chatId: string, message: string], boolean>();
+ *  whether it shows `message`: where the chat is open, or where its move was asked for. Null: another
+ *  window says it. */
+const chatReturned = bus<[chatId: string, message: string | null], boolean>();
 export const onChatReturned = chatReturned.on;
-/** Whether an open chat shows the message; the caller tells the user otherwise. */
-export const notifyChatReturned = (chatId: string, message: string): boolean =>
+/** Whether someone shows the message; the caller tells the user otherwise. */
+export const notifyChatReturned = (chatId: string, message: string | null): boolean =>
   chatReturned.ask(chatId, message).includes(true);
 
 /** The connection to the host with this device id (a chat note's owner) is lost. */

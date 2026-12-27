@@ -8,6 +8,7 @@ import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { openPath } from "@/lib/link-activation";
 import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
+import { secretErrorText } from "@/lib/secrets-client";
 import { onSecretEntryDone } from "@/stores/secrets-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import {
@@ -154,7 +155,7 @@ export function NewSkillForm({
         (e) => {
           if (!live) return;
           setFolderRows([]);
-          setFolderError(String(e));
+          setFolderError(secretErrorText(e));
         },
       );
     }, 200);
@@ -176,7 +177,7 @@ export function NewSkillForm({
     try {
       await skillsFormSecretEntry(secret);
     } catch (e) {
-      setEntryError(String(e));
+      setEntryError(secretErrorText(e));
     }
   }
 

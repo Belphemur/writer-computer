@@ -43,15 +43,19 @@ it("a returned chat is heard by the window it is sent to, until the feature is o
   expect(heard.global.has("server:chat-returned")).toBe(false);
   const returned = heard.here.get("server:chat-returned") as Handler;
   const seen: string[] = [];
-  const off = onChatReturned((chatId) => {
-    seen.push(chatId);
+  const off = onChatReturned((chatId, message) => {
+    seen.push(message === null ? `${chatId}, quietly` : chatId);
     return chatId === "open";
   });
+  // another window on the vault says why: this one only takes the note in
+  for (const chatId of ["open", "closed"])
+    returned({ payload: { chatId, message: "The chat stays here.", quiet: true } });
+  expect(useEditorNoticeStore.getState().message).toBeNull();
   returned({ payload: { chatId: "open", message: "The chat stays here." } });
   expect(useEditorNoticeStore.getState().message).toBeNull();
   returned({ payload: { chatId: "closed", message: "The chat stays here." } });
   expect(useEditorNoticeStore.getState().message).toBe("The chat stays here.");
-  expect(seen).toEqual(["open", "closed"]);
+  expect(seen).toEqual(["open, quietly", "closed, quietly", "open", "closed"]);
   off();
   await host.unregister("server");
   await settle();

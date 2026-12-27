@@ -70,7 +70,7 @@ Also decided on 2026-12-26:
 ### Verification
 
 - [x] A device with the recorded key is trusted again after a new login, another key is not (`features/gateway/rust/core/tests.rs`, with a fake transport).
-- [x] No other code reads a vault file by its plain path (`vault_ops::tests::no_other_code_reads_a_vault_file_by_its_plain_path`).
+- [x] No other code uses a vault file by its plain path (`path_inventory_tests.rs`: `every_use_of_a_file_by_its_plain_path_is_listed_with_its_reason`, `every_look_at_a_plain_path_is_listed_with_its_reason`, and `the_inventory_sees_every_kind_of_use`).
 - [x] The Secrets page, Sign out, Remove and the server's line (`features/server/tests/server-feature.test.tsx`, with a fake IPC).
 - [ ] A real phone pairs, reads the answer and verifies. No test carries a really decrypted message to the trust step: check before a release.
 
@@ -101,3 +101,35 @@ Also decided on 2026-12-26:
 - Not decided here: updating a server from the desktop (`server_update_host` is not built).
 - Open, for the maintainer: which projects a secret name added on the server's Secrets page is granted to. The desktop's own Settings grants every project; on the host a grant follows the project that asked and is never widened (spec §6.8). Until it is answered the host refuses such a name.
 - Revisit when Matrix clients let a bot verify a device in another way, or when an arm64 Linux binary of Writer is released.
+
+### Decided in auto mode, review (2026-12-27)
+
+Decided while the maintainer was away. None of these is the maintainer's word yet; each has a "Review:" line in [`TODOS.md`](../../TODOS.md), Up Next.
+
+1. **The user's settings files.** On the desktop a link of `.writer/*`, `.obsidian/app.json` and `types.json`, Iconize's `data.json`, `.gitignore`, `.gitattributes` or the LFS store may lead out of the vault: it is read and written there and stays a link. On a host it is refused. A settings file that is there and cannot be read is an error, never the defaults: the last known settings stay, nothing is written over it, and it never turns note stamps on.
+   - Why: on a desktop there is one user, who may keep settings in a dotfiles folder; on a host the agent can have made the link. Defaults in place of an unreadable file would overwrite what the user chose.
+   - Cost: a vault with outside links behaves differently on a host, and one damaged file stops the settings that need it until it is repaired.
+2. **What a host deletes goes to `.writer/trash`.** The entry is renamed to `.writer/trash/<time>-<id>/<name>` in the vault, ignored by Git. A vault with no `.writer` folder gets an error and keeps the file.
+   - Why: the system's trash takes a path, which the agent can swap for a link; a rename inside opened folders cannot be led away.
+   - Cost: Writer never empties it, so it grows until the user does. A chat deleted on the host does not go there: it is removed for good.
+3. **On a host a repository's own config is not trusted, a linked `.git` is refused, and Writer writes to no repository.**
+   - Why: the agent can write `.git`, and Git's config names programs to run, which would then run as the host's user.
+   - Cost: the Git commit per turn that [the ADR of 2026-12-22](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md) expects on a host is deferred. A host's work is in the notes and has no history of its own until the `git` feature can run there, for example with Git run as the agent's user.
+4. **A feature without `"host": true` serves no CLI command and no MCP tool on a host.**
+   - Why: a command of a feature that never started there runs without its settings, its containment and its state.
+   - Cost: agents on a host have no `run_python`, skills, charts, Bases, tasks, lint or Git tools until each feature is made ready for a host.
+5. **A chat's note is "gone" only when the vault was read.** While the vault is missing, empty or unreadable nothing is announced, left or dropped. A vault with nothing but hidden folders is told from an unmounted disk by its folder's identity (inode and creation time), kept in `vaults-seen.json` in Writer's data folder.
+   - Why: an unplugged disk looked like every chat being deleted, and the bot left their rooms.
+   - Cost: where the file system keeps no creation time, the identity holds until Writer restarts; after that a deletion in a vault with nothing visible in it is not announced.
+6. **A steered message the user stopped keeps its text.** It stays on its card with Retry, and is back in the composer when the tab closes or the chat moves. A message that was not sent for any other reason (its tab closed, its note went missing) stays in the chat note, marked not sent.
+   - Why: it is text the user typed.
+   - Cost: a stopped one is in memory only, like a draft, so quitting Writer loses it.
+7. **The secret-entry window that is cancelled during a save closes at once, and the window that opened it is told what really happened.**
+   - Why: a value cannot be called back once it is on its way, so "cancelled" would be a guess.
+   - Cost: a notice can come after a Cancel, and a server that did not answer in time is told as "may have been saved".
+8. **Stop ends a start in every phase,** and is no error ("Stopped by you."). A stopped setup removes its container. Remove and Forget stay refused until the start is over.
+   - Why: a start can take 15 minutes, and nothing else could end it.
+   - Cost: a setup that was stopped has to be started from the beginning.
+9. **The secret-entry window for a server is bound to the host id, the address and the certificate pin it was opened for.** A value goes there or nowhere. Replacing a known server's pin or host id asks in a native dialog first.
+   - Why: a value typed for one server must not reach another that took its place.
+   - Cost: a server that was set up again needs one confirmation, and an open window has to be opened again.

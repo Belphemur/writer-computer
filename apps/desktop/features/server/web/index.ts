@@ -25,9 +25,10 @@ const lazyRemoteChats: AgentRemoteChatContribution = {
   canMoveChat: async (args) => (await remoteChats()).serverRemoteChats.canMoveChat(args),
 };
 
-const windowEvents = featureEvents<{ "chat-returned": { chatId: string; message: string } }>(
-  manifest.id,
-);
+const windowEvents = featureEvents<{
+  /** `quiet`: another window on this vault says why; this one only takes the note in. */
+  "chat-returned": { chatId: string; message: string; quiet?: boolean };
+}>(manifest.id);
 
 export default defineFeature({
   id: manifest.id,
@@ -39,7 +40,8 @@ export default defineFeature({
     // show a notice about one it does not know (`ctx.listen` hears what is sent to any window).
     const returned = (async () =>
       windowEvents.listen("chat-returned", (p) => {
-        if (!notifyChatReturned(p.chatId, p.message)) showEditorNotice(p.message);
+        const shown = notifyChatReturned(p.chatId, p.quiet ? null : p.message);
+        if (!shown && !p.quiet) showEditorNotice(p.message);
       }))();
     returned.catch((e) => logger.error("server", `chat-returned is not heard: ${String(e)}`));
     ctx.onDispose(() => void returned.then((off) => off()).catch(() => {}));

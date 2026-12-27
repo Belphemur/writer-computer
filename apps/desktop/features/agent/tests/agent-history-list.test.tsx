@@ -42,6 +42,7 @@ import type { ChatSummary } from "@features/agent/web/lib/events";
 import {
   agentRemoteChatContributions,
   notifyRemoteHostsChanged,
+  notifyChatReturned,
 } from "@/lib/features/remote-chats";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -757,6 +758,36 @@ describe("HistoryList", () => {
         await flush();
       } finally {
         remove();
+      }
+    });
+
+    it("a declined move says why once, in this list, whichever of its two answers lands first", async () => {
+      const why = "The chat stays here.";
+      for (const eventFirst of [true, false]) {
+        const told: boolean[] = [];
+        const tell = () => told.push(notifyChatReturned("alpha", why));
+        const { remove } = registerHost(
+          () => true,
+          vi.fn(async () => {
+            if (eventFirst) tell();
+            throw new Error(why);
+          }),
+        );
+        try {
+          await mount();
+          // not a move of this list: said elsewhere
+          expect(notifyChatReturned("alpha", why)).toBe(false);
+          expect(container.textContent).not.toContain(why);
+          await pick(rows()[0], "Move to server");
+          await flush();
+          if (!eventFirst) await act(async () => void tell());
+          expect(told).toEqual([true]);
+          expect(container.textContent!.split(why)).toHaveLength(2);
+        } finally {
+          remove();
+          await act(async () => root.render(<></>));
+        }
+        expect(notifyChatReturned("alpha", why)).toBe(false);
       }
     });
 

@@ -40,8 +40,12 @@ import {
   noteStateFromDoc,
   recordEvents,
   markDelivered,
+  markUndelivered,
+  type NoteState,
   recordSend,
   recordSteer,
+  unrecordSend,
+  writtenIn,
 } from "@features/agent/web/lib/chat-persist";
 import { createChatSaver } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary, ContextRef, HandOff } from "@features/agent/web/lib/events";
@@ -2697,6 +2701,189 @@ describe("openSavedChat", () => {
           expect(times(get().drafts[s.id]?.text ?? "", TEXT)).toBe(0);
         } finally {
           configureRefIoForTests(null);
+        }
+      });
+
+      /** Steers whose references are being looked up until `find` is called with their path. */
+      const heldRefs = () => {
+        const waits = new Map<string, () => void>();
+        const found = new Set<string>();
+        configureRefIoForTests({
+          exists: async (path: string) => {
+            const name = path.split("/").pop()!;
+            if (!found.has(name)) await new Promise<void>((r) => waits.set(name, r));
+            return false;
+          },
+          findByName: async () => [],
+        } as never);
+        return async (name: string) => {
+          found.add(name);
+          waits.get(name)?.();
+          await settle(5);
+        };
+      };
+      const reopen = async (s: Scene) => {
+        get().closeChat(s.id);
+        await settle(5);
+        await get().openSavedChat(s.id);
+        await settle(5);
+      };
+      const saveMissing = async (s: Scene) => {
+        s.missing = true;
+        notifyChatSaveErrorForTests(s.id, new Error(CHAT_NOT_FOUND));
+        await settle(5);
+        get().saveMissingChatAsNewNote(s.id);
+        await settle(5);
+      };
+      const HELD = `${TEXT} @docs/x.md`;
+
+      /** What happens while a steer is prepared, and who has its text then. `find` ends the
+       *  preparation. */
+      const whilePrepared: Record<
+        string,
+        { has: "note" | "composer"; run: (s: Scene, find: () => Promise<void>) => Promise<void> }
+      > = {
+        "its tab closed and opened again": {
+          has: "note",
+          run: async (s, find) => {
+            await reopen(s);
+            await find();
+          },
+        },
+        "its tab closed, and still being opened when it is ready": {
+          has: "note",
+          run: async (s, find) => {
+            let loaded = () => {};
+            s.holdLoad = new Promise<void>((r) => (loaded = r));
+            get().closeChat(s.id);
+            await settle(5);
+            const opening = get().openSavedChat(s.id);
+            await find();
+            loaded();
+            await opening;
+          },
+        },
+        "a missing note saved as a new one": {
+          has: "note",
+          run: async (s, find) => {
+            await saveMissing(s);
+            await find();
+          },
+        },
+        "a Stop, then its tab closed and opened again": {
+          has: "note",
+          run: async (s, find) => {
+            await get().stop();
+            await reopen(s);
+            await find();
+          },
+        },
+        "a Stop, then a missing note saved as a new one": {
+          has: "note",
+          run: async (s, find) => {
+            await get().stop();
+            await saveMissing(s);
+            await find();
+          },
+        },
+        "a Stop, then a late turn that answers it": {
+          has: "composer",
+          run: async (s, find) => {
+            await get().stop();
+            s.emit(finished("interrupted"));
+            s.emit(working, finished("completed"));
+            await find();
+          },
+        },
+        "a Stop, then a declined move": {
+          has: "note",
+          run: async (s, find) => {
+            await get().stop();
+            await happenings["a move the server declined"]!.run(s);
+            await find();
+          },
+        },
+        "a Stop, then a Matrix take": {
+          has: "note",
+          run: async (s, find) => {
+            await get().stop();
+            await happenings["a Matrix take"]!.run(s);
+            await find();
+          },
+        },
+      };
+      for (const [what, { has, run }] of Object.entries(whilePrepared))
+        it(`a steer being prepared; ${what}`, async () => {
+          const s = await scene();
+          await s.run();
+          const find = heldRefs();
+          try {
+            const sent = s.write(HELD, { steer: true });
+            await flushAgentChats();
+            await run(s, () => find("x.md"));
+            await sent;
+            await flushAgentChats();
+            const where = () => ({
+              unsent: parseChatNote(s.note).messages.filter((m) => m.unsent && m.text === HELD)
+                .length,
+              note: times(s.note, TEXT),
+              composer: times(get().drafts[s.id]?.text ?? "", TEXT),
+            });
+            const inNote = { unsent: 1, note: 1, composer: 0 };
+            if (has === "note") expect(where()).toEqual(inNote);
+            // and whoever opens it later finds it there
+            await reopen(s);
+            expect(where()).toEqual(has === "note" ? inNote : { unsent: 0, note: 0, composer: 1 });
+          } finally {
+            configureRefIoForTests(null);
+          }
+        });
+
+      it("two stopped steers come back in the order they were typed", async () => {
+        const s = await scene();
+        await s.run();
+        const find = heldRefs();
+        try {
+          const one = get().sendMessage("one @docs/a.md", { steer: true });
+          const two = get().sendMessage("two @docs/b.md", { steer: true });
+          // a save has both, so neither has an entry of its own when it is stopped
+          await flushAgentChats();
+          await get().stop();
+          await find("b.md");
+          await two;
+          await find("a.md");
+          await one;
+          s.emit(finished("interrupted"));
+          await flushAgentChats();
+          await reopen(s);
+          expect(get().drafts[s.id]!.text).toBe("one @docs/a.md\n\ntwo @docs/b.md");
+        } finally {
+          configureRefIoForTests(null);
+        }
+      });
+
+      it("a message is in the note by its own id, however it got there", () => {
+        const sent = { messageId: "S", text: TEXT, context: [], ts: 1 };
+        const empty = newNoteState("c-1", null, 1);
+        const steered = recordSteer(recordSend(empty, { ...sent, messageId: "F" }), sent);
+        const end = [working, finished("completed")];
+        const answered = recordEvents(recordSend(empty, sent), end, 2).note;
+        const cases: [string, NoteState, boolean][] = [
+          ["sent", recordSend(empty, sent), true],
+          ["sent and taken", markDelivered(recordSend(empty, sent), "S"), true],
+          ["steered", steered, true],
+          ["steered and dropped", markUndelivered(markDelivered(steered, "S"), "S"), true],
+          ["steered, its turn over", recordEvents(steered, end, 2).note, true],
+          ["answered", answered, true],
+          ["taken out, its answer still there", unrecordSend(answered, "S"), false],
+        ];
+        for (const [how, note, held] of cases) {
+          const chat = { chatId: "c-1", title: "T", projectPath: null } as never;
+          const { markdown } = buildNote(chat, note, 3);
+          expect([how, writtenIn(markdown, [{ messageId: "S" }, { messageId: null }])]).toEqual([
+            how,
+            held ? [{ messageId: "S" }] : [],
+          ]);
         }
       });
 

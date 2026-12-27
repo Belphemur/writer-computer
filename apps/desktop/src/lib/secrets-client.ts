@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import rules from "@shared/secret-rules.json";
+import { errorMessage } from "@/lib/error-message";
 
 /** The event the secret-entry window's opener hears when a value was stored (`secret_entry.rs`
  *  `DONE_EVENT`): a name and a flag. */
@@ -17,12 +18,25 @@ export interface SecretEntryFailed {
   message: string;
 }
 
-/** What to show of a secret command's rejection: its words, without the error class or the code Rust
- *  puts in front ("EPERM: not confirmed in the dialog; …"). Every surface that shows one uses it. */
-export const secretErrorText = (e: unknown): string =>
-  (e instanceof Error ? e.message : String(e))
-    .replace(/^IO error:\s*/i, "")
-    .replace(/^E[A-Z]+:\s*/, "");
+/** The code Rust puts in front when a server did not answer a value it was sent: it may have stored
+ *  it. Only a put ends so. */
+const MAYBE_SAVED = /^ETIMEDOUT:/;
+const withoutClass = (e: unknown): string => errorMessage(e).replace(/^IO error:\s*/i, "");
+
+/** What to show of a secret or folder command's rejection: its words, without the error class or the
+ *  code Rust puts in front ("EPERM: not confirmed in the dialog; …"). Every surface that shows one
+ *  uses it. */
+export function secretErrorText(e: unknown): string {
+  const text = withoutClass(e);
+  if (MAYBE_SAVED.test(text)) return "It may have been saved: check the server.";
+  return text.replace(/^E[A-Z]+:\s*/, "");
+}
+
+/** The same for a save that is over and whose window is gone: it names the secret. */
+export const secretSaveFailedText = (name: string, e: unknown): string =>
+  MAYBE_SAVED.test(withoutClass(e))
+    ? `"${name}" may have been saved: check the server.`
+    : `"${name}" was not saved: ${secretErrorText(e)}`;
 
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */

@@ -18,6 +18,10 @@ interface Later {
     /** The host runs another Writer version than this app's own image. */
     updateAvailable?: boolean | null;
   };
+  HostSummary: {
+    /** What the app is doing with this server now, whichever window or page asked for it. */
+    operation?: "starting" | "stopping" | "removing" | null;
+  };
 }
 /** A command the bindings already have keeps their signature, so a call that does not fit it is a
  *  type error. */
@@ -30,7 +34,7 @@ const later: LaterCommands = commands as LaterCommands;
 export const updateHost = later.serverUpdateHost ?? null;
 
 export type HostRecord = wire.HostRecord;
-export type HostSummary = wire.HostSummary;
+export type HostSummary = wire.HostSummary & Later["HostSummary"];
 export type HostPatch = wire.HostPatch;
 export type HostCheck = wire.HostCheck & Later["HostCheck"];
 export type HostInfo = wire.HostInfo;
@@ -56,7 +60,7 @@ export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
 export type ListedSecret = wire.ListedSecret;
 
-export const hostsList = () => commands.serverHostsList();
+export const hostsList = (): Promise<HostSummary[]> => commands.serverHostsList();
 export const hostAdd = (
   host: wire.HostRecord,
   token: string | null = null,
@@ -107,6 +111,7 @@ const setupEvents = featureEvents<{
   "login-output": wire.LoginOutput;
   "login-finished": wire.LoginFinished;
   "start-progress": wire.StartProgress;
+  "hosts-changed": null;
 }>(manifest.id);
 export const listenLoginOutput = (fn: (p: wire.LoginOutput) => void) =>
   setupEvents.listen("login-output", fn);
@@ -114,6 +119,8 @@ export const listenLoginFinished = (fn: (p: wire.LoginFinished) => void) =>
   setupEvents.listen("login-finished", fn);
 export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
   setupEvents.listen("start-progress", fn);
+/** The stored servers changed, or an operation on one began or ended (`HostSummary.operation`). */
+export const listenHostsChanged = (fn: () => void) => setupEvents.listen("hosts-changed", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
 /** Null: the user stopped it (`stopSetup`). */
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);

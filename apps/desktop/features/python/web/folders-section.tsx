@@ -6,6 +6,7 @@ import {
   type FolderChoice,
   type FolderChoices,
 } from "@/lib/folder-choices-client";
+import { secretErrorText } from "@/lib/secrets-client";
 
 /** One list of real folders (`~/a/b`): Remove on each, never asking. Writer's own list has none. */
 function FolderList({
@@ -44,7 +45,7 @@ export function Folders() {
       setChoices(await folderChoices());
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(secretErrorText(e));
     }
   }, []);
   useEffect(() => {
@@ -55,7 +56,7 @@ export function Folders() {
     try {
       await folderChoiceForget(choice, folder);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(secretErrorText(e));
     }
     await load();
   }

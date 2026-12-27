@@ -35,6 +35,7 @@ const ipc = vi.hoisted(() => ({
   listenLoginOutput: vi.fn(),
   listenLoginFinished: vi.fn(),
   listenStartProgress: vi.fn(),
+  listenHostsChanged: vi.fn(),
   updateHost: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
@@ -106,6 +107,8 @@ let emitLoginFinished: (p: {
   error: string | null;
 }) => void = () => {};
 let emitStartProgress: (p: { phase: string }) => void = () => {};
+/** The stored servers changed, or an operation on one began or ended. */
+let hostsChanged: () => void = () => {};
 /** The secret-entry window stored a value. */
 let entryDone: () => void = () => {};
 beforeEach(() => {
@@ -161,6 +164,10 @@ beforeEach(() => {
   ipc.gatewayVerificationReject.mockResolvedValue({ ok: true });
   ipc.listenStartProgress.mockImplementation(async (fn: typeof emitStartProgress) => {
     emitStartProgress = fn;
+    return () => {};
+  });
+  ipc.listenHostsChanged.mockImplementation(async (fn: () => void) => {
+    hostsChanged = fn;
     return () => {};
   });
   ipc.listenLoginOutput.mockImplementation(async (fn: typeof emitLoginOutput) => {
@@ -1944,6 +1951,101 @@ describe("server feature", () => {
     expect(at("[data-server-settings] > [role=alert]")).toBeNull();
   });
 
+  it("a server the app is starting shows Stop on a page opened meanwhile, in every phase", async () => {
+    const operation = (o: string | null) =>
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: o }]);
+    await showHost({ status: "offline" });
+    ipc.startHost.mockImplementation(() => new Promise(() => {}));
+    await click("[data-server-start=h1]");
+    act(() => root.render(<></>));
+    // how it is has not answered yet either
+    for (const check of [new Promise(() => {}), Promise.resolve({ status: "offline" })]) {
+      operation("starting");
+      ipc.testConnection.mockReturnValue(check);
+      render(<ServerSection />);
+      await flush();
+      const start = at("[data-server-start=h1]") as HTMLButtonElement;
+      expect([start.textContent, start.disabled]).toEqual(["Starting…", true]);
+      expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+      act(() => root.render(<></>));
+    }
+    render(<ServerSection />);
+    await flush();
+    ipc.stopHost.mockResolvedValue(null);
+    operation(null);
+    await click("[data-server-stop=h1]");
+    expect(ipc.stopHost.mock.calls).toEqual([["h1"]]);
+    expect(at("[data-server-start=h1]")!.textContent).toBe("Start");
+  });
+
+  it("an operation asked for elsewhere shows on the row while it runs, and the server is looked at when it ends", async () => {
+    await showHost();
+    for (const [operation, selector, text] of [
+      ["stopping", "[data-server-stop=h1]", "Stopping…"],
+      ["removing", "[data-server-remove-menu=h1]", "Removing…"],
+    ] as const) {
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation }]);
+      ipc.testConnection.mockClear();
+      await act(async () => hostsChanged());
+      const button = at(selector) as HTMLButtonElement;
+      expect([button.textContent, button.disabled]).toEqual([text, true]);
+      expect(ipc.testConnection).not.toHaveBeenCalled();
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: null }]);
+      await act(async () => hostsChanged());
+      await flush();
+      expect(ipc.testConnection).toHaveBeenCalledTimes(1);
+      expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
+
+  it("a start of one server holds no other server, and Cancel in Remove always works", async () => {
+    await showHost({ status: "offline" });
+    act(() => root.render(<></>));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    ipc.testConnection.mockImplementation(async (id: string) => ({
+      status: id === "h1" ? "offline" : "connected",
+    }));
+    render(<ServerSection />);
+    await flush();
+    ipc.startHost.mockImplementation(() => new Promise(() => {}));
+    ipc.stopHost.mockResolvedValue(null);
+    await click("[data-server-remove-menu=h1]");
+    await click("[data-server-start=h1]");
+    const cancel = [...at("[data-server-remove-panel=h1]")!.querySelectorAll("button")].at(-1)!;
+    act(() => cancel.click());
+    expect(at("[data-server-remove-panel=h1]")).toBeNull();
+    await click("[data-server-stop=h2]");
+    expect(ipc.stopHost.mock.calls).toEqual([["h2"]]);
+    // and the start goes on as it was
+    expect(at("[data-server-start=h1]")!.textContent).toBe("Starting…");
+  });
+
+  it("a Stop in setup that failed says why while the start goes on", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [{ name: "desk", current: true, endpoint: "unix:///x", local: true }],
+    });
+    let started: (v: unknown) => void = () => {};
+    ipc.startAndPair.mockImplementation(() => new Promise((r) => (started = r)));
+    ipc.stopSetup.mockRejectedValueOnce(new Error("Docker did not answer in time"));
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await click("[data-test=server-next]");
+    await click("[data-test=server-start]");
+    await click("[data-test=server-start-stop]");
+    expect(at("[role=alert]")!.textContent).toBe("Docker did not answer in time");
+    expect(at("[data-test=server-starting]")).not.toBeNull();
+    // another try takes it away, and so does the end of the start
+    let stopped: (v: unknown) => void = () => {};
+    ipc.stopSetup.mockImplementation(() => new Promise((r) => (stopped = r)));
+    await click("[data-test=server-start-stop]");
+    expect(at("[role=alert]")).toBeNull();
+    await act(async () => (stopped(null), started(null)));
+    await flush();
+    expect(at("[role=alert]")).toBeNull();
+    expect(at("[data-test=server-start-stopped]")).not.toBeNull();
+  });
+
   it("Stop in setup ends the start, says so without an error, and another start can follow", async () => {
     ipc.dockerInfo.mockResolvedValue({
       found: true,
@@ -1969,7 +2071,7 @@ describe("server feature", () => {
     expect(at("[data-test=server-start-stopped]")).toBeNull();
   });
 
-  it("with the feature off Settings shows no server,sign-out, token field, secrets or trouble", async () => {
+  it("with the feature off Settings shows no server, sign-out, token field, secrets or trouble", async () => {
     // the pages of the features that are on, as Settings mounts them
     const Pages = () =>
       useFeatureSections()
@@ -2170,7 +2272,8 @@ describe("server feature", () => {
         { name: "JIRA_TOKEN", set: true, waiting: false },
       ]);
       expect(ipc.secretsList).toHaveBeenCalledWith("h1");
-      expect(row("ASKED").textContent).toBe("ASKEDA chat is waitingSet…");
+      // no chat on a server asks for a secret: nothing there runs the tool that would
+      expect(row("ASKED").textContent).toBe("ASKEDNot setSet…");
       expect(row("JIRA_TOKEN").textContent).toBe("JIRA_TOKENSetReplace…Remove");
       await click("[data-server-secrets=h1]");
       expect(at("[data-server-secrets-panel=h1]")).toBeNull();
@@ -2201,6 +2304,25 @@ describe("server feature", () => {
       await press("Set ASKED");
       expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
       expect(at('[aria-label="Set ASKED"]')!.textContent).toBe("Set…");
+    });
+
+    it("says an error in words, also of a login that was sent", async () => {
+      ipc.secretEnter.mockRejectedValue(new Error("EINVAL: not a name"));
+      await openSecrets([{ name: "ASKED", set: false, waiting: false }]);
+      await press("Set ASKED");
+      expect(at("[data-server-secrets-error]")!.textContent).toBe("not a name");
+      act(() => root.render(<></>));
+      await showHost();
+      ipc.hostInfo.mockResolvedValue({ ...INFO, features: ["opencode"], agents: BOTH });
+      ipc.credentialsStatus.mockResolvedValue(false);
+      await click("[data-server-configure=h1]");
+      await click("[data-test=server-agents-next]");
+      ipc.credentialsPut.mockRejectedValueOnce("ETIMEDOUT: the host did not answer in time");
+      setInput(at("[data-test=server-login-token]") as HTMLInputElement, "SECRET-TOKEN");
+      await click("[data-test=server-login-token-save]");
+      expect(at("[data-test=server-step-logins] [role=alert]")!.textContent).toBe(
+        "It may have been saved: check the server.",
+      );
     });
 
     it("Remove asks once and says when it failed", async () => {

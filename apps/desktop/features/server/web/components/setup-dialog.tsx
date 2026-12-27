@@ -8,6 +8,7 @@ import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdow
 import { logger } from "@/lib/logger";
 import { confirmAction } from "@/lib/tauri";
 import { newestQuestion } from "@/lib/newest";
+import { secretErrorText } from "@/lib/secrets-client";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
 import {
@@ -83,6 +84,8 @@ export function ServerSetupDialog({
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
   const [stopBusy, setStopBusy] = useState(false);
+  /** Why the last Stop did not end the start. */
+  const [stopError, setStopError] = useState<string | null>(null);
   /** The last start ended because the user stopped it. */
   const [stopped, setStopped] = useState(false);
   const [phase, setPhase] = useState<StartPhase | null>(null);
@@ -245,6 +248,7 @@ export function ServerSetupDialog({
       onHostsChanged?.();
     } finally {
       setStartBusy(false);
+      setStopError(null);
     }
   };
 
@@ -252,11 +256,12 @@ export function ServerSetupDialog({
   const stopStart = async () => {
     if (stopBusy) return;
     setStopBusy(true);
+    setStopError(null);
     try {
       await ipc.stopSetup(context.trim() || "default");
     } catch (e) {
       logger.warn("server", "stopping the setup failed");
-      setStartError(message(e));
+      setStopError(message(e));
     } finally {
       setStopBusy(false);
     }
@@ -322,7 +327,7 @@ export function ServerSetupDialog({
       await refreshInfo(host.id);
     } catch (e) {
       logger.warn("server", "changing an agent login failed");
-      setLoginError(message(e));
+      setLoginError(secretErrorText(e));
     } finally {
       loginBusyRef.current = false;
       setLoginBusy(null);
@@ -676,6 +681,11 @@ export function ServerSetupDialog({
                 </button>
               </p>
             )
+          )}
+          {stopError && startBusy && (
+            <p role="alert" className="text-[13px]" data-test="server-stop-error">
+              {stopError}
+            </p>
           )}
           {stopped && !startBusy && (
             <p role="status" className={MUTED} data-test="server-start-stopped">

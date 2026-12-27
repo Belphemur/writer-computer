@@ -75,6 +75,7 @@ import {
   markDelivered,
   markUndelivered,
   holdsMessage,
+  writtenIn,
   savedMessages,
   unrecordSend,
   recordSteer,
@@ -129,6 +130,7 @@ import {
 import { keyedQueue } from "@/lib/keyed-queue";
 import { logger } from "@/lib/logger";
 import { relativeInVault } from "@/lib/paths";
+import { secretErrorText } from "@/lib/secrets-client";
 import { loadAgentChats, saveAgentChats, type AgentChatsSession } from "@/lib/session";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -425,7 +427,7 @@ async function onActiveChat(
   } catch (e) {
     const message = classifyStartError(e).message;
     if (isOwnershipRefusal(message)) applyOwnershipRefusal(chatId);
-    return message;
+    return secretErrorText(message);
   }
 }
 
@@ -715,8 +717,6 @@ function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
 
 /** The saved chats being opened, by id: one read per chat however often its row is clicked. */
 const openingChats = new Map<ChatId, Promise<void>>();
-/** A chat's Stops so far: a send that began before one never goes out after it (`deliver`). */
-const stopEpoch = new Map<ChatId, number>();
 /** A chat's in-flight live model change (`setChatModel`): a send waits for the chosen model to be
  *  resolved and applied before it prompts, so it can never run on the model it replaced. */
 const modelChanges = new Map<ChatId, Promise<void>>();
@@ -739,10 +739,20 @@ type Sending = {
   taken: boolean;
   /** A Stop pressed while it was in flight found nothing: repeated once it is known taken. */
   stopMissed: boolean;
+  /** Why it never goes out from here on (`endSends`). Only what the user stopped leaves the note:
+   *  a message whose chat was closed, moved or lost its note stays in it, as not sent. */
+  ended: null | "stopped" | "left";
 };
 /** The sends in flight, by message id (a Cmd+Enter can start a second steer while the first still
  *  resolves its references). What the note holds as `unsent` is the note's own fact. */
 const sending = new Map<MessageId, Sending>();
+
+/** The one way the chat's sends under way are void: each stops at its next await (`deliver`), before
+ *  it starts, sends or steers. A chat that was left stays left, whatever the user stopped before. */
+function endSends(chatId: ChatId, why: "stopped" | "left") {
+  for (const flight of sending.values())
+    if (flight.chatId === chatId && flight.ended !== "left") flight.ended = why;
+}
 
 /** A closed tab whose send or close has not answered: what its note still needs to be saved
  *  with the answer. */
@@ -894,7 +904,13 @@ function giveBack(chatId: ChatId, wanted: (t: UnsavedText) => boolean = () => tr
 
 /** The pane shows the note `markdown`: the texts it holds are kept there. */
 function dropWritten(chatId: ChatId, markdown: string) {
-  unsaved.take(chatId, (t) => !t.inSave && t.messageId !== null && markdown.includes(t.messageId));
+  unsaved.remove(
+    chatId,
+    writtenIn(
+      markdown,
+      unsaved.of(chatId).filter((t) => !t.inSave),
+    ),
+  );
 }
 
 /** A note filled the pane in (`opening` ended, or the chat came another way first): the texts it
@@ -907,10 +923,10 @@ export function takeUpTexts(chatId: ChatId, markdown: string) {
 /** The note forgets a message that never went out and that the pane still shows: from here on its
  *  text is `unsaved`, whatever a save wrote before. Saved now, not after the debounce: once another
  *  device has the chat no save of ours lands, and the text would be there and here. */
-function unsend(chatId: ChatId, messageId: MessageId, draft: SentDraft) {
+function unsend(chatId: ChatId, messageId: MessageId, draft: SentDraft, at: number) {
   // (not in this note: the chat was read again since, and the composer has the text)
   if (!holdsMessage(useAgentStore.getState().notes[chatId], messageId)) return;
-  unsaved.restore(chatId, messageId, draft);
+  unsaved.restore(chatId, messageId, draft, at);
   unrecord(chatId, messageId);
 }
 
@@ -948,9 +964,7 @@ const persistence = {
     this.instance ??= createChatSaver({
       delayMs: this.delayMs,
       save: async (chatId, req) => {
-        const held = unsaved
-          .of(chatId)
-          .filter((t) => t.messageId !== null && req.markdown.includes(t.messageId));
+        const held = writtenIn(req.markdown, unsaved.of(chatId));
         for (const text of held) text.inSave = true;
         // settled here and not in `onSaved` / `onError`: a chat that goes read-only cancels its
         // saver, and a cancelled save tells neither
@@ -1036,8 +1050,7 @@ export function readOnlyChat(chat: Chat, notice?: string): Chat {
  *  turn with it. */
 function stopHere(chatId: ChatId) {
   persistence.saver().cancel(chatId);
-  // an in-flight deliver stops at its next await, before start/send/steer
-  stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+  endSends(chatId, "left");
   void ensureRuntime()
     .then((r) => r.client.close({ chatId }))
     .catch(() => {});
@@ -1220,8 +1233,8 @@ export function applyMovedToServer(chatId: ChatId): void {
 onChatMovedToServer(applyMovedToServer);
 
 /** The server did not take the chat: the note names this device again, at a newer epoch, which
- *  the open pane must know before it saves. */
-export async function applyChatReturned(chatId: ChatId, message: string): Promise<void> {
+ *  the open pane must know before it saves. `message` null: another window says why. */
+export async function applyChatReturned(chatId: ChatId, message: string | null): Promise<void> {
   try {
     const { markdown } = await persistence.history.load(chatId);
     void import("./remote-chat").then((m) => m.stopFollow(chatId));
@@ -1231,6 +1244,7 @@ export async function applyChatReturned(chatId: ChatId, message: string): Promis
   } catch (e) {
     logger.warn("agent", `could not read a returned chat: ${classifyStartError(e).kind}`);
   }
+  if (message === null) return;
   useAgentStore.setState((s) => {
     const chat = s.chats[chatId];
     if (!chat) return s;
@@ -1818,35 +1832,39 @@ export const useAgentStore = create<AgentState>((set, get) => {
           resuming: { ...s.resuming, [chatId]: !live && resumeSessionId !== null },
         };
       });
-    const flight: Sending = { chatId, dropped: false, taken: false, stopMissed: false };
+    const flight: Sending = {
+      chatId,
+      dropped: false,
+      taken: false,
+      stopMissed: false,
+      ended: null,
+    };
     sending.set(messageId, flight);
     const replaced = opts.replaces && unsaved.resend(chatId, opts.replaces, messageId);
     const draft = (replaced && replaced.draft) || opts.draft || draftOf({ text, context });
     // (a queued line is the chip's, and a replaced message without an entry is in the saved note)
-    if (!opts.queue && !opts.replaces) unsaved.add(chatId, messageId, draft);
+    const entry =
+      replaced ||
+      (!opts.queue && !opts.replaces ? unsaved.add(chatId, messageId, draft) : undefined);
+    // where the text stands among the others, for a save may take its entry before a Stop
+    const at = entry?.at ?? unsaved.place();
     // the note has it at once, marked `unsent` until the backend takes it
     if (!opts.queue) scheduleSave(chatId);
     // one line per await: a send that never reaches the backend is told from the log alone
     const began = performance.now();
-    const epoch = stopEpoch.get(chatId) ?? 0;
-    // Stop came while this send waited: the user stopped it, so it is not sent (the pane was
-    // settled by `stop`)
-    // (a closed chat bumps the epoch too: one owner of "this chat's sends are void")
-    const stopped = () => (stopEpoch.get(chatId) ?? 0) !== epoch || !get().chats[chatId];
+    // Stop came while this send waited, or its chat was left: it is not sent (the pane was settled
+    // by whoever ended it)
+    const stopped = () => flight.ended !== null || !get().chats[chatId];
     // a stopped or closed send ends here; a queued line goes back to waiting in Writer
     const bail = () => {
       lap("stopped, not sent");
-      const now = get().chats[chatId];
-      if (!now) return;
+      if (!get().chats[chatId]) return;
       if (opts.queue) revertLine(chatId, messageId);
       // the steer card was shown as sent: it says it was not, as when the backend refuses it
       if (opts.steer) {
-        get().ingest(chatId, [{ type: "steer-undelivered", messageId } as AgentEvent], now.lastSeq);
-        // nobody stopped it: its note went missing ("Save as new note" writes it, as not sent), or
-        // its chat went to another device, which gave its text back
-        if (now.noteMissing || now.ownershipRefused) return;
-        // the user did: the card and its Retry have it until the chat is closed or moves
-        unsend(chatId, messageId, draft);
+        dropped(chatId, [messageId]);
+        // the user stopped it: the card and its Retry have it until the chat is closed or moves
+        if (flight.ended === "stopped") unsend(chatId, messageId, draft, at);
       }
     };
     const lap = (what: string) =>
@@ -2398,7 +2416,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chat) return;
       void import("./remote-chat").then((m) => m.stopFollow(chatId));
       releaseBranchLoad(chatId);
-      stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+      endSends(chatId, "left");
       // the answers of a send in flight and of the close still have this note to write to
       const note = get().notes[chatId];
       // (a tab still loading holds a placeholder: the entry of the tab closed before it stands)
@@ -2475,7 +2493,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chat) return;
       void import("./remote-chat").then((m) => m.stopFollow(chatId));
       releaseBranchLoad(chatId);
-      stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+      endSends(chatId, "left");
       if (hasChatStarted(chat) || chat.opening) {
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
@@ -2728,7 +2746,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (!chatId || !chat || !canStop(chat) || chat.state === "cancelling") return;
       // an idle chat whose run goes on has no turn to mark as cancelling: the cancel alone stops
       // the run, and the session's count says when it is gone
-      stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
+      endSends(chatId, "stopped");
       // the sends in flight now: one the backend turns out to have taken after finding nothing to
       // stop is stopped again
       const inFlight = [...sending].filter(([, flight]) => flight.chatId === chatId);
@@ -2754,7 +2772,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         await client.openSecretEntryWithValue({ projectPath, suggestedName, value });
         return null;
       } catch (e) {
-        return classifyStartError(e).message;
+        return secretErrorText(classifyStartError(e).message);
       }
     },
     answerSecretRun: async (requestId, answer, readOnly = []) =>

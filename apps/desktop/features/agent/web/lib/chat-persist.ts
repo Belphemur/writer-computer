@@ -17,6 +17,7 @@ import {
   type ChatNoteMessage,
   type ChatNoteMeta,
   type HandoffComment,
+  parseChatNote,
   applySubagentEvent,
   callsOfRun,
   contextLine,
@@ -191,6 +192,19 @@ export function savedMessages(note: NoteState): ChatNoteMessage[] {
 /** Will the next save write `messageId`? */
 export function holdsMessage(note: NoteState | undefined, messageId: string | null): boolean {
   return !!note && savedMessages(note).some((m) => m.id === messageId);
+}
+
+/** Which of `texts` the note `markdown` holds, each known by its exact id: an assistant message is
+ *  named after the message it answers (`closeAssistant`), so looking for the id in the text finds
+ *  one that is not there. */
+export function writtenIn<T extends { messageId: string | null }>(
+  markdown: string,
+  texts: readonly T[],
+): T[] {
+  const messages = texts.filter((t) => t.messageId !== null);
+  if (messages.length === 0) return [];
+  const note = noteStateFromDoc(parseChatNote(markdown));
+  return messages.filter((t) => holdsMessage(note, t.messageId));
 }
 
 /** The message taken back out of the note: it never went out and the pane no longer shows it

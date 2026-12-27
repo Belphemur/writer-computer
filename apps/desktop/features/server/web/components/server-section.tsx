@@ -36,6 +36,14 @@ type OpenDialog =
   | { kind: "connect" }
   | null;
 
+type Action = "start" | "stop" | "update" | "remove" | "forget";
+/** The action behind an operation the app says is running. */
+const ACTION_OF: Record<NonNullable<ipc.HostSummary["operation"]>, Action> = {
+  starting: "start",
+  stopping: "stop",
+  removing: "remove",
+};
+
 export function ServerSection() {
   const [hosts, setHosts] = useState<ipc.HostSummary[] | null>(null);
   const [checks, setChecks] = useState<Record<string, ipc.HostCheck>>({});
@@ -49,12 +57,37 @@ export function ServerSection() {
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  /** What this page is doing, by server: one action on a server never holds another server. */
+  const [busy, setBusy] = useState<Readonly<Record<string, Action>>>({});
   const [phase, setPhase] = useState<StartPhase | null>(null);
   /** `busy` as it is now, for a click that comes before the render. */
-  const busyRef = useRef<string | null>(null);
+  const busyRef = useRef(busy);
+  const setAction = (id: string, action: Action | null) => {
+    const { [id]: _was, ...others } = busyRef.current;
+    busyRef.current = action ? { ...others, [id]: action } : others;
+    setBusy(busyRef.current);
+  };
+  /** What is being done with a server: what this page asked for, else what the app says runs (it was
+   *  asked for before this page was opened, or in another window). */
+  const actionOn = (h: ipc.HostSummary): Action | null =>
+    busy[h.id] ?? (h.operation ? ACTION_OF[h.operation] : null);
 
   const [newestLoad] = useState(() => newestQuestion());
+  const [newestRows] = useState(() => newestQuestion());
+  /** The servers an operation ran on when the rows were last read. */
+  const running = useRef<ReadonlySet<string>>(new Set());
+
+  /** Reads the rows alone. True: an operation ended since, so how the servers are has changed. */
+  const readRows = async () => {
+    const isNewest = newestRows();
+    const listed = await ipc.hostsList();
+    if (!isNewest()) return { listed, ended: false };
+    setHosts(listed);
+    const now = new Set(listed.filter((h) => h.operation).map((h) => h.id));
+    const ended = [...running.current].some((id) => !now.has(id));
+    running.current = now;
+    return { listed, ended };
+  };
 
   /** Reads the servers and asks each how it is. A load that a newer one overtook changes nothing. */
   const load = async () => {
@@ -63,9 +96,8 @@ export function ServerSection() {
       if (isNewest()) setChecks((prev) => ({ ...prev, [id]: check }));
     };
     try {
-      const listed = await ipc.hostsList();
+      const { listed } = await readRows();
       if (!isNewest()) return;
-      setHosts(listed);
       setError(null);
       for (const h of listed) {
         void ipc
@@ -90,8 +122,20 @@ export function ServerSection() {
     }
   };
 
+  /** An operation that this page did not ask for began or ended. */
+  const follow = async () => {
+    const { ended } = await readRows();
+    if (ended) await load();
+  };
+
   useEffect(() => {
     void load();
+    const listening = ipc.listenHostsChanged(() => void follow().catch(() => {}));
+    return () => {
+      newestLoad();
+      newestRows();
+      void listening.then((off) => off()).catch(() => {});
+    };
   }, []);
 
   const showLogs = async (host: ipc.HostRecord) => {
@@ -129,27 +173,25 @@ export function ServerSection() {
     }
   };
 
-  /** One action on a host at a time (a repeated click does nothing), then the rows are read again.
+  /** One action on a server at a time (a repeated click does nothing), then the rows are read again.
    *  False: another one is under way, and nothing was done. */
-  const act = async (name: string, host: ipc.HostRecord, work: () => Promise<unknown>) => {
-    const mine = `${name}:${host.id}`;
+  const act = async (name: Action, host: ipc.HostRecord, work: () => Promise<unknown>) => {
+    const { id } = host;
+    const now = busyRef.current[id];
     // Stop never waits for a start: it takes its place, and the start under way ends by itself
-    const endsStart = name === "stop" && busyRef.current === `start:${host.id}`;
-    if (busyRef.current !== null && !endsStart) return false;
-    busyRef.current = mine;
-    setBusy(mine);
-    setStuck(null);
+    if (now !== undefined && !(name === "stop" && now === "start")) return false;
+    setAction(id, name);
+    setStuck((was) => (was === id ? null : was));
     try {
       await work();
       await load();
     } catch (e) {
       setError(message(e));
-      if (name === "remove") setStuck(host.id);
+      if (name === "remove") setStuck(id);
+      // (the rows may have been read while it ran)
+      await readRows().catch(() => {});
     } finally {
-      if (busyRef.current === mine) {
-        busyRef.current = null;
-        setBusy(null);
-      }
+      if (busyRef.current[id] === name) setAction(id, null);
     }
     return true;
   };
@@ -168,7 +210,7 @@ export function ServerSection() {
   };
 
   const remove = async (row: ipc.HostSummary, deleteVolumes: boolean) => {
-    if (busy) return;
+    if (busyRef.current[row.id]) return;
     const host = await reread(row);
     const kept = host.container
       ? "Its volumes are kept, including the agent logins."
@@ -189,7 +231,7 @@ export function ServerSection() {
 
   /** Drops the row of a host whose Remove failed. Asks only when chats still wait for it. */
   const forget = async (row: ipc.HostSummary) => {
-    if (busy) return;
+    if (busyRef.current[row.id]) return;
     const host = await reread(row);
     if (host.waitingChats > 0) {
       const yes = await confirmAction(
@@ -207,6 +249,8 @@ export function ServerSection() {
     void load();
   };
   const { updateHost } = ipc;
+  // a phase does not say which server it is about
+  const starts = (hosts ?? []).filter((h) => actionOn(h) === "start").length;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -229,8 +273,9 @@ export function ServerSection() {
             const startable = check?.status === "offline" && h.container;
             const trouble = connected ? hostTrouble(check) : null;
             const moved = changedAddressText(h);
-            const starting = busy === `start:${h.id}`;
-            const stopping = busy === `stop:${h.id}`;
+            const action = actionOn(h);
+            const starting = action === "start";
+            const stopping = action === "stop";
             return (
               <div key={h.id} data-server-row={h.id}>
                 <div className={`${ROW} ${i === 0 ? "" : "border-t border-[var(--line-subtler)]"}`}>
@@ -308,11 +353,11 @@ export function ServerSection() {
                       <button
                         type="button"
                         className={LINK}
-                        disabled={busy !== null}
+                        disabled={action !== null}
                         data-server-update={h.id}
                         onClick={() => void act("update", h, () => updateHost(h.id))}
                       >
-                        {busy === `update:${h.id}` ? "Updating…" : "Update"}
+                        {action === "update" ? "Updating…" : "Update"}
                       </button>
                     )}
                     <button
@@ -328,11 +373,11 @@ export function ServerSection() {
                           ? "Hide logs"
                           : "Show logs"}
                     </button>
-                    {startable && !stopping && (
+                    {(startable || starting) && !stopping && (
                       <button
                         type="button"
                         className={LINK}
-                        disabled={busy !== null}
+                        disabled={action !== null}
                         data-server-start={h.id}
                         onClick={() =>
                           void act("start", h, () =>
@@ -340,7 +385,7 @@ export function ServerSection() {
                           )
                         }
                       >
-                        {starting ? phaseLabel(phase) : "Start"}
+                        {starting ? phaseLabel(starts === 1 ? phase : null) : "Start"}
                       </button>
                     )}
                     {/* Stop, Start, Update and the volumes are Docker's: a server that was only
@@ -349,7 +394,7 @@ export function ServerSection() {
                       <button
                         type="button"
                         className={LINK}
-                        disabled={busy !== null && !starting}
+                        disabled={action !== null && !starting}
                         data-server-stop={h.id}
                         onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
                       >
@@ -358,8 +403,8 @@ export function ServerSection() {
                     )}
                     <RemoveHost
                       host={h}
-                      busy={busy !== null}
-                      removing={busy === `remove:${h.id}`}
+                      busy={action !== null}
+                      removing={action === "remove"}
                       onRemove={(deleteVolumes) => void remove(h, deleteVolumes)}
                     />
                   </div>
@@ -373,7 +418,7 @@ export function ServerSection() {
                     <button
                       type="button"
                       className={LINK}
-                      disabled={busy !== null}
+                      disabled={action !== null}
                       data-server-forget={h.id}
                       onClick={() => void forget(h)}
                     >
@@ -493,7 +538,7 @@ function RemoveHost({
         data-server-remove-menu={host.id}
         onClick={() => setOpen(true)}
       >
-        Remove
+        {removing ? "Removing…" : "Remove"}
       </button>
     );
   }
@@ -518,7 +563,7 @@ function RemoveHost({
       >
         {removing ? "Removing…" : "Remove"}
       </button>
-      <button type="button" className={LINK} disabled={busy} onClick={() => setOpen(false)}>
+      <button type="button" className={LINK} onClick={() => setOpen(false)}>
         Cancel
       </button>
     </span>
