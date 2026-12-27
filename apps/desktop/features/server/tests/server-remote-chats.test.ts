@@ -23,9 +23,14 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../web/ipc", () => ipc);
 
 import type { RemoteFollowSnapshot } from "@/lib/features/remote-chats";
-import { agentRemoteChatContributions } from "@/lib/features/remote-chats";
-import { canMoveToServer } from "@features/agent/web/stores/remote-chat";
-import { serverRemoteChats } from "../web/remote-chats";
+import {
+  agentRemoteChatContributions,
+  onRemoteHostDisconnected,
+} from "@/lib/features/remote-chats";
+import { hasMoveHost } from "@features/agent/web/stores/remote-chat";
+import { relative } from "node:path";
+import { DESKTOP, staticGraph } from "@tests/helpers/import-graph";
+import { relayDisconnect, serverRemoteChats } from "../web/remote-chats";
 
 const HOST = {
   id: "h1",
@@ -42,6 +47,7 @@ const RAW_SNAPSHOT = {
   ownerEpoch: 2,
   state: "running" as const,
   afterSeq: 1,
+  stream: "run-1",
   events: [
     {
       chatId: "c1",
@@ -101,6 +107,12 @@ beforeEach(() => {
   });
 });
 
+const ownerTarget = async () => {
+  const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
+  if (!target || "unavailable" in target) throw new Error("no target");
+  return target;
+};
+
 describe("server agentRemoteChats contribution", () => {
   it("returns null when no configured host owns the chat and offline state otherwise", async () => {
     expect(
@@ -114,14 +126,13 @@ describe("server agentRemoteChats contribution", () => {
       vault: null,
       error: null,
     });
-    const offline = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
-    expect(offline?.state).toBe("remote-offline");
-    expect(offline?.ownerDeviceId).toBe(OWNER);
+    const offline = await ownerTarget();
+    expect(offline.state).toBe("remote-offline");
+    expect(offline.ownerDeviceId).toBe(OWNER);
   });
 
-  it("moveTarget is null when the host has no live gateway or agent", async () => {
-    const live = await serverRemoteChats.moveTarget!();
-    expect(live?.ownerDeviceId).toBe(OWNER);
+  it("moveTarget says why a configured host cannot take a chat", async () => {
+    expect(await serverRemoteChats.moveTarget()).toMatchObject({ ownerDeviceId: OWNER });
     ipc.hostInfo.mockResolvedValue({
       version: "0.16.0",
       hostId: "host-1",
@@ -130,16 +141,13 @@ describe("server agentRemoteChats contribution", () => {
       vault: "vault",
       features: ["code-files"],
     });
-    expect(await serverRemoteChats.moveTarget!()).toBeNull();
-    ipc.hostInfo.mockResolvedValue({
-      version: "0.16.0",
-      hostId: "host-1",
-      hostName: "Studio Host",
-      deviceId: OWNER,
-      vault: "vault",
-      features: ["code-files"],
+    expect(await serverRemoteChats.moveTarget()).toEqual({
+      unavailable: "Turn on the Matrix gateway on Studio Host to move chats there.",
     });
-    expect(await serverRemoteChats.moveTarget!()).toBeNull();
+    ipc.hostInfo.mockRejectedValue(new Error("unreachable"));
+    expect(await serverRemoteChats.moveTarget()).toEqual({
+      unavailable: "Studio Host is offline.",
+    });
   });
 
   it("moveTarget skips a dead first host and picks the live one", async () => {
@@ -178,21 +186,22 @@ describe("server agentRemoteChats contribution", () => {
       vault: "vault",
       error: null,
     }));
-    const target = await serverRemoteChats.moveTarget!();
-    expect(target?.ownerDeviceId).toBe("live-device");
-    expect(target?.hostName).toBe("Live Host");
-    expect(target?.state).toBe("remote-online");
+    expect(await serverRemoteChats.moveTarget()).toMatchObject({
+      ownerDeviceId: "live-device",
+      hostName: "Live Host",
+      state: "remote-online",
+    });
   });
 
   it("follow delivers snapshot, pushed events, resync and unsubscribes on dispose", async () => {
-    const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
-    expect(target?.state).toBe("remote-online");
-    expect(target?.hostName).toBe("Studio Host");
-    expect(target?.ownerName).toBe("Writer host");
+    const target = await ownerTarget();
+    expect(target.state).toBe("remote-online");
+    expect(target.hostName).toBe("Studio Host");
+    expect(target.ownerName).toBe("Writer host");
     const snapshots: RemoteFollowSnapshot[] = [];
     const events: { seq: number; event: unknown }[] = [];
     const resyncs: RemoteFollowSnapshot[] = [];
-    const stop = await target!.follow(
+    const stop = await target.follow(
       { chatId: "c1" },
       {
         onSnapshot: (s) => snapshots.push(s),
@@ -200,8 +209,8 @@ describe("server agentRemoteChats contribution", () => {
         onResync: (s) => resyncs.push(s),
       },
     );
-    expect(ipc.followSubscribe).toHaveBeenCalledWith("h1", "c1", null);
-    expect(snapshots[0]?.afterSeq).toBe(1);
+    expect(ipc.followSubscribe).toHaveBeenCalledWith("h1", "c1", null, null);
+    expect(snapshots[0]).toMatchObject({ afterSeq: 1, stream: "run-1" });
     expect(snapshots[0]?.events[0]?.seq).toBe(1);
     emitEvent({
       hostId: "h1",
@@ -227,22 +236,38 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.followUnsubscribe).toHaveBeenCalledWith("h1", 9);
   });
 
+  it("follow asks for what came after an event of the stream it was in", async () => {
+    const target = await ownerTarget();
+    const handlers = { onSnapshot: () => {}, onEvent: () => {}, onResync: () => {} };
+    await target.follow({ chatId: "c1", afterSeq: 4, stream: "run-1" }, handlers);
+    expect(ipc.followSubscribe).toHaveBeenCalledWith("h1", "c1", 4, "run-1");
+  });
+
+  it("a server list that cannot be read is told apart from no server", async () => {
+    ipc.hostsList.mockRejectedValue(new Error("disk"));
+    const unavailable = { unavailable: "The server list could not be read." };
+    expect(await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER })).toEqual(
+      unavailable,
+    );
+    expect(await serverRemoteChats.moveTarget()).toEqual(unavailable);
+    expect(await serverRemoteChats.hasHost()).toBe(false);
+  });
+
   it("routes read, action, take over and move to server calls", async () => {
-    const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
-    expect(await target!.read("c1")).toEqual({ markdown: "# note", summary: {} });
-    expect(await target!.action("c1", "rename", "Renamed")).toEqual({
+    const target = await ownerTarget();
+    expect(await target.read("c1")).toEqual({ markdown: "# note", summary: {} });
+    expect(await target.action("c1", "rename", "Renamed")).toEqual({
       summary: { title: "Renamed" },
     });
-    expect(await target!.takeOver("c1", "req-1")).toEqual({ markdown: "# taken", epoch: 3 });
-    expect(await target!.cancelTakeOver("c1", "req-1")).toBe(true);
-    expect(await target!.moveToServer("c1")).toEqual({ markdown: "# moved", epoch: 1 });
+    expect(await target.takeOver("c1", "req-1")).toEqual({ markdown: "# taken", epoch: 3 });
+    expect(await target.cancelTakeOver("c1", "req-1")).toBe(true);
+    expect(await target.moveToServer("c1")).toEqual({ markdown: "# moved", epoch: 1 });
     expect(ipc.chatRead).toHaveBeenCalledWith("h1", "c1");
     expect(ipc.chatAction).toHaveBeenCalledWith("h1", "c1", "rename", "Renamed");
     expect(ipc.ownershipTake).toHaveBeenCalledWith("h1", "c1", "req-1");
     expect(ipc.ownershipTakeCancel).toHaveBeenCalledWith("h1", "c1", "req-1");
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
-    const move = await serverRemoteChats.moveTarget?.();
-    expect(move?.ownerDeviceId).toBe(OWNER);
+    expect(await serverRemoteChats.moveTarget()).toMatchObject({ ownerDeviceId: OWNER });
   });
 
   it("canMoveChat delegates chat ownership eligibility to the local device identity", async () => {
@@ -264,12 +289,38 @@ describe("server agentRemoteChats contribution", () => {
       ipc.hostsList.mockResolvedValue([]);
       expect(await serverRemoteChats.hasHost!()).toBe(false);
       expect(await serverRemoteChats.moveTarget!()).toBeNull();
-      expect(await canMoveToServer()).toBe(false);
+      expect(await hasMoveHost()).toBe(false);
       ipc.hostsList.mockResolvedValue([HOST]);
       expect(await serverRemoteChats.hasHost!()).toBe(true);
-      expect(await canMoveToServer()).toBe(true);
+      expect(await hasMoveHost()).toBe(true);
     } finally {
       remove();
     }
   });
+
+  it("a lost connection is told with the device id chats name their owner by", async () => {
+    const lost: string[] = [];
+    const off = onRemoteHostDisconnected((id) => lost.push(id));
+    try {
+      ipc.connectionStatus.mockResolvedValue(false);
+      await relayDisconnect("h1");
+      expect(lost).toEqual([OWNER]);
+      await relayDisconnect("forgotten");
+      // the host is back by the time the list was read
+      ipc.connectionStatus.mockResolvedValue(true);
+      await relayDisconnect("h1");
+      expect(lost).toEqual([OWNER]);
+    } finally {
+      off();
+    }
+  });
+});
+
+// `web/index.ts` is loaded at startup by everyone, also without a server.
+it("the startup graph of the server feature holds no IPC layer", () => {
+  const reached = [...staticGraph(`${DESKTOP}/features/server/web/index.ts`)].map((f) =>
+    relative(DESKTOP, f),
+  );
+  expect(reached).toContain("features/server/web/index.ts");
+  expect(reached.filter((f) => /features\/server\/web\/(?!index\.ts$)/.test(f))).toEqual([]);
 });

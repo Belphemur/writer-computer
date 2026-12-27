@@ -362,14 +362,25 @@ pub fn settings_schema_with(host_kind: crate::features::HostKind) -> Vec<Setting
 /// every registered feature fragment): what a host reader uses for a feature setting while the
 /// feature is not host-runnable, from the one settings schema rather than a second parser.
 pub fn schema_default(key: &str) -> Option<ConfigValue> {
-    static DEFAULTS: std::sync::LazyLock<HashMap<String, ConfigValue>> =
+    schema_def(key).map(|d| d.default.clone())
+}
+
+/// The options an enum setting declares in the same schema (empty for any other setting).
+pub fn schema_options(key: &str) -> &'static [String] {
+    schema_def(key)
+        .and_then(|d| d.options.as_deref())
+        .unwrap_or_default()
+}
+
+fn schema_def(key: &str) -> Option<&'static SettingDef> {
+    static DEFS: std::sync::LazyLock<HashMap<String, SettingDef>> =
         std::sync::LazyLock::new(|| {
             settings_schema_with(crate::features::HostKind::Desktop)
                 .into_iter()
-                .map(|d| (d.key, d.default))
+                .map(|d| (d.key.clone(), d))
                 .collect()
         });
-    DEFAULTS.get(key).cloned()
+    DEFS.get(key)
 }
 
 /// One boolean of the global `config` file in `global_config_dir`, read without a [`Settings`]
@@ -390,17 +401,41 @@ pub fn read_global_string(global_config_dir: &Path, key: &str) -> Option<String>
 /// The vault's own config file, the workspace layer: `<root>/.writer/config`. The one spelling of
 /// the path, for the settings loader and for the code that reads a switch without it.
 pub fn workspace_config_path(root: &Path) -> PathBuf {
-    root.join(".writer").join("config")
+    root.join(WORKSPACE_CONFIG)
+}
+
+const WORKSPACE_CONFIG: &str = ".writer/config";
+
+/// The vault's own config is there and cannot be read: no answer, which is not the defaults.
+#[derive(Debug)]
+pub struct UnreadableConfig;
+
+impl std::fmt::Display for UnreadableConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The vault's settings file ({WORKSPACE_CONFIG}) cannot be read, so its settings were not changed"
+        )
+    }
+}
+
+impl std::error::Error for UnreadableConfig {}
+
+/// The text of [`workspace_config_path`], `None` when there is none.
+fn read_workspace_config(root: &Path) -> Result<Option<String>, UnreadableConfig> {
+    crate::vault_ops::read_settings(root, WORKSPACE_CONFIG, u64::MAX).map_err(|_| UnreadableConfig)
 }
 
 /// One boolean of the vault's own `config` (`<root>/.writer/config`, the workspace layer), read
 /// without a [`Settings`]: what the code that writes a note (the app and the `writer` CLI alike)
 /// asks. `None` when the file or the key is absent, or the value is not a boolean.
-pub fn read_workspace_bool(root: &Path, key: &str) -> Option<bool> {
-    let raw = std::fs::read_to_string(workspace_config_path(root)).ok()?;
-    parse_config_with_defaults(&raw, None)
-        .remove(key)?
-        .as_bool()
+pub fn read_workspace_bool(root: &Path, key: &str) -> Result<Option<bool>, UnreadableConfig> {
+    let Some(raw) = read_workspace_config(root)? else {
+        return Ok(None);
+    };
+    Ok(parse_config_with_defaults(&raw, None)
+        .remove(key)
+        .and_then(|v| v.as_bool()))
 }
 
 /// One value of the global `config` file in `global_config_dir`, whatever its type: what the
@@ -483,13 +518,16 @@ pub struct Settings {
     global_raw: String,
     workspace_raw: String,
     global_path: PathBuf,
-    workspace_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    /// The vault's config was there and could not be read when it was last loaded: `workspace` is
+    /// what it said before (nothing, for a vault just opened) and must not be written over it.
+    workspace_unreadable: bool,
 }
 
 pub(crate) struct WorkspaceSettingsLayer {
-    values: HashMap<String, ConfigValue>,
-    raw: String,
-    path: PathBuf,
+    /// The values and the text they come from; an error for a file that could not be read.
+    read: Result<(HashMap<String, ConfigValue>, String), UnreadableConfig>,
+    root: PathBuf,
 }
 
 pub(crate) struct WorkspaceSettingsLoader {
@@ -498,15 +536,14 @@ pub(crate) struct WorkspaceSettingsLoader {
 
 impl WorkspaceSettingsLoader {
     pub(crate) fn read(&self, workspace_root: &Path) -> WorkspaceSettingsLayer {
-        let path = workspace_config_path(workspace_root);
-        let (raw, values) = if path.exists() {
-            let raw = std::fs::read_to_string(&path).unwrap_or_default();
-            let values = parse_config_with_defaults(&raw, Some(&self.defaults));
-            (raw, values)
-        } else {
-            (String::new(), HashMap::new())
-        };
-        WorkspaceSettingsLayer { values, raw, path }
+        let read = read_workspace_config(workspace_root).map(|raw| match raw {
+            Some(raw) => (parse_config_with_defaults(&raw, Some(&self.defaults)), raw),
+            None => (HashMap::new(), String::new()),
+        });
+        WorkspaceSettingsLayer {
+            read,
+            root: workspace_root.to_path_buf(),
+        }
     }
 }
 
@@ -550,7 +587,8 @@ impl Settings {
             global_raw,
             workspace_raw: String::new(),
             global_path,
-            workspace_path: None,
+            workspace_root: None,
+            workspace_unreadable: false,
         };
 
         // Migrate from old preferences.json if it exists and config doesn't
@@ -844,17 +882,33 @@ impl Settings {
         }
     }
 
+    /// Takes in what the vault's config says. One that could not be read changes nothing for the
+    /// vault that is open: its last known settings stay in force, and no setting is written until
+    /// the file is readable again ([`Self::open_workspace`]).
     pub(crate) fn install_workspace_layer(&mut self, layer: WorkspaceSettingsLayer) {
-        self.workspace = layer.values;
-        self.workspace_raw = layer.raw;
-        self.workspace_path = Some(layer.path);
+        let same = self.workspace_root.as_ref() == Some(&layer.root);
+        if !same {
+            self.clear_workspace();
+            self.workspace_root = Some(layer.root);
+        }
+        self.workspace_unreadable = layer.read.is_err();
+        match layer.read {
+            Ok((values, raw)) => {
+                self.workspace = values;
+                self.workspace_raw = raw;
+            }
+            Err(_) => log::warn!(
+                "config: the vault's own config cannot be read; its last known settings are kept"
+            ),
+        }
     }
 
     /// Clear workspace-level settings.
     pub fn clear_workspace(&mut self) {
         self.workspace.clear();
         self.workspace_raw.clear();
-        self.workspace_path = None;
+        self.workspace_root = None;
+        self.workspace_unreadable = false;
     }
 
     /// Get the merged value for a key: workspace → global → default.
@@ -931,23 +985,33 @@ impl Settings {
             ));
         }
         let value = self.normalize_value(key, value);
-        let ws_path = match &self.workspace_path {
-            Some(p) => p.clone(),
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "no workspace config path",
-                ))
-            }
-        };
+        let root = self.open_workspace()?;
         self.workspace.insert(key.to_string(), value.clone());
         let mut current = parse_config_with_defaults(&self.workspace_raw, Some(&self.defaults));
         current.insert(key.to_string(), value);
         self.workspace_raw = serialize_config(&current, &self.workspace_raw);
-        if let Some(parent) = ws_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        self.write_workspace(&root)
+    }
+
+    /// The open vault, for a write of its config. A file that could not be read is read again first:
+    /// writing what is known here would replace what it says.
+    fn open_workspace(&mut self) -> std::io::Result<PathBuf> {
+        let root = self.workspace_root.clone().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no workspace is open")
+        })?;
+        if self.workspace_unreadable {
+            let layer = self.workspace_loader().read(&root);
+            self.install_workspace_layer(layer);
         }
-        std::fs::write(&ws_path, &self.workspace_raw)
+        if self.workspace_unreadable {
+            return Err(std::io::Error::other(UnreadableConfig));
+        }
+        Ok(root)
+    }
+
+    fn write_workspace(&self, root: &Path) -> std::io::Result<()> {
+        crate::vault_ops::write_settings(root, WORKSPACE_CONFIG, self.workspace_raw.as_bytes())
+            .map_err(std::io::Error::other)
     }
 
     fn normalize_value(&self, key: &str, value: ConfigValue) -> ConfigValue {
@@ -973,18 +1037,10 @@ impl Settings {
 
     /// Remove a key override from the workspace scope.
     pub fn reset_workspace(&mut self, key: &str) -> std::io::Result<()> {
-        let ws_path = match &self.workspace_path {
-            Some(p) => p.clone(),
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "no workspace config path",
-                ))
-            }
-        };
+        let root = self.open_workspace()?;
         self.workspace.remove(key);
         self.workspace_raw = remove_key_from_config(key, &self.workspace_raw);
-        std::fs::write(&ws_path, &self.workspace_raw)
+        self.write_workspace(&root)
     }
 
     /// Reload global config from disk.
@@ -998,11 +1054,6 @@ impl Settings {
     /// Path to the global config file.
     pub fn global_path(&self) -> &Path {
         &self.global_path
-    }
-
-    /// Path to the workspace config file, if any.
-    pub fn workspace_path(&self) -> Option<&Path> {
-        self.workspace_path.as_deref()
     }
 }
 
@@ -1629,6 +1680,149 @@ mod tests {
             again.get("code-files.word-wrap"),
             Some(&ConfigValue::Bool(false))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_config_that_links_out_of_the_vault_is_neither_read_nor_written_on_a_host() {
+        use std::os::unix::fs::symlink;
+        let _host = crate::features::HostGuard::host();
+        let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = out.path().join("config");
+        std::fs::write(&theirs, "editor.font-size = 33\n").unwrap();
+        // the folder, then the file alone
+        for whole_folder in [true, false] {
+            let ws = tempfile::tempdir().unwrap();
+            if whole_folder {
+                symlink(out.path(), ws.path().join(".writer")).unwrap();
+            } else {
+                std::fs::create_dir(ws.path().join(".writer")).unwrap();
+                symlink(&theirs, workspace_config_path(ws.path())).unwrap();
+            }
+            let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+            settings.load_workspace(ws.path());
+            assert_ne!(
+                settings.get("editor.font-size"),
+                Some(&ConfigValue::Number(33.0))
+            );
+            assert!(settings
+                .set_workspace("editor.font-size", ConfigValue::Number(20.0))
+                .is_err());
+            assert!(settings.reset_workspace("editor.font-size").is_err());
+            assert_eq!(
+                std::fs::read_to_string(&theirs).unwrap(),
+                "editor.font-size = 33\n"
+            );
+        }
+        // a link that stays in the vault is one way to keep the file elsewhere in it
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws.path().join(".writer")).unwrap();
+        std::fs::write(ws.path().join("shared"), "editor.font-size = 21\n").unwrap();
+        symlink("../shared", workspace_config_path(ws.path())).unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        settings.load_workspace(ws.path());
+        assert_eq!(
+            settings.get("editor.font-size"),
+            Some(&ConfigValue::Number(21.0))
+        );
+        settings
+            .set_workspace("editor.font-size", ConfigValue::Number(22.0))
+            .unwrap();
+        let shared = std::fs::read_to_string(ws.path().join("shared")).unwrap();
+        assert!(shared.contains("22"), "{shared}");
+        assert!(workspace_config_path(ws.path()).is_symlink());
+    }
+
+    /// Security review R5: on the desktop a config (or the whole `.writer` folder) the user keeps
+    /// elsewhere through a link is read and written there, as before, and stays a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_config_kept_elsewhere_through_a_link_is_used_on_the_desktop() {
+        use std::os::unix::fs::symlink;
+        for whole_folder in [true, false] {
+            let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let ws = tempfile::tempdir().unwrap();
+            let theirs = out.path().join("config");
+            std::fs::write(
+                &theirs,
+                "editor.font-size = 33\nworkspace.note-timestamps = false\n",
+            )
+            .unwrap();
+            let link = if whole_folder {
+                symlink(out.path(), ws.path().join(".writer")).unwrap();
+                ws.path().join(".writer")
+            } else {
+                std::fs::create_dir(ws.path().join(".writer")).unwrap();
+                symlink(&theirs, workspace_config_path(ws.path())).unwrap();
+                workspace_config_path(ws.path())
+            };
+            assert!(!crate::note_stamp::keeps(ws.path()), "what the file says");
+            let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+            settings.load_workspace(ws.path());
+            assert_eq!(
+                settings.get("editor.font-size"),
+                Some(&ConfigValue::Number(33.0))
+            );
+            settings
+                .set_workspace("editor.font-size", ConfigValue::Number(20.0))
+                .unwrap();
+            let text = std::fs::read_to_string(&theirs).unwrap();
+            assert!(text.contains("editor.font-size = 20"), "{text}");
+            assert!(text.contains("workspace.note-timestamps = false"), "{text}");
+            assert!(link.is_symlink());
+        }
+    }
+
+    /// Security review R5: a config that is there and cannot be read is not the defaults. What was
+    /// known stays, nothing is written over it, the stamps are not turned on, and all of it is over
+    /// once the file reads again.
+    #[test]
+    fn a_vault_config_that_cannot_be_read_keeps_what_was_known_and_is_not_written() {
+        let (dir, ws) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let config = workspace_config_path(ws.path());
+        std::fs::create_dir(ws.path().join(".writer")).unwrap();
+        let good = "editor.font-size = 33\nworkspace.note-timestamps = false\n";
+        std::fs::write(&config, good).unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        settings.load_workspace(ws.path());
+        let broken: &[u8] = b"editor.font-size = 1\n\xff\xfe";
+        std::fs::write(&config, broken).unwrap();
+        settings.load_workspace(ws.path());
+        assert_eq!(
+            settings.get("editor.font-size"),
+            Some(&ConfigValue::Number(33.0)),
+            "the last known value"
+        );
+        let refused = settings
+            .set_workspace("editor.font-size", ConfigValue::Number(20.0))
+            .unwrap_err();
+        assert!(refused.to_string().contains(".writer/config"), "{refused}");
+        assert!(settings.reset_workspace("editor.font-size").is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), broken);
+        assert_eq!(
+            settings.get("editor.font-size"),
+            Some(&ConfigValue::Number(33.0)),
+            "a refused write changes nothing here either"
+        );
+        assert!(!crate::note_stamp::keeps(ws.path()));
+        assert_eq!(crate::note_stamp::index_kept(ws.path()), None);
+        // another vault never takes on the settings of the one before
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join(".writer")).unwrap();
+        std::fs::write(workspace_config_path(other.path()), broken).unwrap();
+        settings.load_workspace(other.path());
+        assert_ne!(
+            settings.get("editor.font-size"),
+            Some(&ConfigValue::Number(33.0))
+        );
+        // and once it reads again it is read and written
+        std::fs::write(&config, "workspace.note-timestamps = true\n").unwrap();
+        assert!(crate::note_stamp::keeps(ws.path()));
+        settings.load_workspace(ws.path());
+        settings
+            .set_workspace("editor.font-size", ConfigValue::Number(20.0))
+            .unwrap();
+        assert!(std::fs::read_to_string(&config).unwrap().contains("20"));
     }
 
     #[test]

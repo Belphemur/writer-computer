@@ -44,7 +44,8 @@ mod skill;
 mod stage;
 pub use layer::RootChanges;
 pub use stage::{inputs_digest, sandbox_visible};
-mod nofollow;
+pub(crate) use tree_walk::read_names;
+pub(crate) mod nofollow;
 mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;

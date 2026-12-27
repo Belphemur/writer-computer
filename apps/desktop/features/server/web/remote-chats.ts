@@ -1,12 +1,15 @@
 // The `server` feature's `agentRemoteChats` entry (SPECs/server-mode-spec.md §3.6): a chat owned
-// by a configured host resolves to a remote chat target whose follow/read/ction/handoff methods
+// by a configured host resolves to a remote chat target whose follow/read/action/handoff methods
 // run over the persistent control connection. Off or with no matching host configured it returns
 // null (the pane stays local-only).
+import { logger } from "@/lib/logger";
+import { notifyRemoteHostDisconnected } from "@/lib/features/remote-chats";
 import type {
   AgentRemoteChat,
   AgentRemoteChatContribution,
   RemoteActionReply,
   RemoteEventEnvelope,
+  RemoteFollowCursor,
   RemoteFollowEvent,
   RemoteFollowHandlers,
   RemoteFollowSnapshot,
@@ -25,6 +28,7 @@ const snapshotOf = (raw: ipc.FollowSnapshot): RemoteFollowSnapshot => ({
   state: raw.state,
   ...(raw.sessionId ? { sessionId: raw.sessionId } : {}),
   afterSeq: raw.afterSeq,
+  ...(raw.stream ? { stream: raw.stream } : {}),
   events: raw.events.map((e) => ({
     chatId: e.chatId,
     seq: e.seq,
@@ -43,7 +47,7 @@ const targetFor = (
   hostName: host.name,
   state,
   async follow(
-    opts: { chatId: string; afterSeq?: number },
+    opts: { chatId: string } & Partial<RemoteFollowCursor>,
     handlers: RemoteFollowHandlers<RemoteFollowEvent>,
   ): Promise<() => void> {
     let subscriptionId: number | null = null;
@@ -76,7 +80,12 @@ const targetFor = (
     const offResync = await ipc.listenFollowResync(deliverResync);
     let reply: ipc.FollowSubscribeReply;
     try {
-      reply = await ipc.followSubscribe(host.id, opts.chatId, opts.afterSeq ?? null);
+      reply = await ipc.followSubscribe(
+        host.id,
+        opts.chatId,
+        opts.afterSeq ?? null,
+        opts.stream ?? null,
+      );
     } catch (e) {
       offEvent();
       offResync();
@@ -127,11 +136,20 @@ const onlineState = async (host: ipc.HostRecord): Promise<"remote-online" | "rem
   }
 };
 
-export const serverRemoteChats: AgentRemoteChatContribution = {
+/** The configured hosts, or null when the list cannot be read: that is not "no server". */
+const storedHosts = (): Promise<ipc.HostRecord[] | null> =>
+  ipc.hostsList().catch((e: unknown) => {
+    logger.warn("server", `the stored servers could not be read: ${String(e)}`);
+    return null;
+  });
+const LIST_UNREADABLE = { unavailable: "The server list could not be read." };
+
+export const serverRemoteChats = {
   id: "server.remote-chats",
   async remoteChat({ ownerDeviceId }) {
     if (!ownerDeviceId) return null;
-    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
+    const hosts = await storedHosts();
+    if (!hosts) return LIST_UNREADABLE;
     const host = hosts.find((h) => h.deviceId === ownerDeviceId);
     if (!host) return null;
     const check = await ipc.testConnection(host.id).catch(() => null);
@@ -143,26 +161,45 @@ export const serverRemoteChats: AgentRemoteChatContribution = {
     );
   },
   async moveTarget() {
-    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
-    let fallback: ServerRemoteChat | null = null;
+    const hosts = await storedHosts();
+    if (!hosts) return LIST_UNREADABLE;
+    let fallback: ServerRemoteChat | { unavailable: string } | null = null;
     for (const host of hosts) {
       const info = await ipc.hostInfo(host.id).catch(() => null);
+      if (!info) {
+        fallback ??= { unavailable: `${host.name} is offline.` };
+        continue;
+      }
       // the host can only drive a moved chat when a host feature owning agent sessions is live
-      const live = (info?.features ?? []).some((f) => f === "gateway" || f === "agent");
-      if (!info || !live) continue;
+      const live = (info.features ?? []).some((f) => f === "gateway" || f === "agent");
+      if (!live) {
+        fallback ??= {
+          unavailable: `Turn on the Matrix gateway on ${host.name} to move chats there.`,
+        };
+        continue;
+      }
       const state = await onlineState(host);
       const target = targetFor(host, state, host.name);
       if (state === "remote-online") return target;
-      fallback ??= target;
+      if (!fallback || "unavailable" in fallback) fallback = target;
     }
     return fallback;
   },
   async hasHost() {
-    const hosts = await ipc.hostsList().catch(() => [] as ipc.HostRecord[]);
-    return hosts.length > 0;
+    const hosts = await storedHosts();
+    return hosts !== null && hosts.length > 0;
   },
   async canMoveChat({ owner }) {
     if (!owner) return true;
     return ipc.canMoveChat(owner).catch(() => false);
   },
-};
+} satisfies AgentRemoteChatContribution;
+
+/** The connection to a stored host is lost: its chats are named by the host's device id. */
+export async function relayDisconnect(hostId: string): Promise<void> {
+  const hosts = await ipc.hostsList();
+  const host = hosts.find((h) => h.id === hostId);
+  // back again while the list was read: the later "connected" must stay the last word
+  if (!host || (await ipc.connectionStatus(hostId))) return;
+  notifyRemoteHostDisconnected(host.deviceId);
+}

@@ -3,11 +3,42 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import codes from "@shared/secret-errors.json";
 import rules from "@shared/secret-rules.json";
+import { errorMessage } from "@/lib/error-message";
 
 /** The event the secret-entry window's opener hears when a value was stored (`secret_entry.rs`
  *  `DONE_EVENT`): a name and a flag. */
 export const SECRET_ENTRY_DONE = "secret-entry:done";
+
+/** The event the opener hears when a save the user had cancelled meanwhile failed: the window that
+ *  would have shown it is closed. Never the value. */
+export const SECRET_ENTRY_FAILED = "secret-entry:failed";
+export interface SecretEntryFailed {
+  name: string;
+  message: string;
+}
+
+const withoutClass = (e: unknown): string => errorMessage(e).replace(/^IO error:\s*/i, "");
+
+/** Whether a server did not answer a value it was sent: it may have stored it. Rust puts the code in
+ *  front (`shared/secret-errors.json`, read by both); only a put ends so. */
+const maybeSaved = (e: unknown): boolean => withoutClass(e).startsWith(`${codes.maybeStored}:`);
+
+/** What to show of a secret or folder command's rejection: its words, without the error class or the
+ *  code Rust puts in front ("EPERM: not confirmed in the dialog; …"). Every surface that shows one
+ *  uses it, or `sentSecretErrorText` where a value went to a server. */
+export const secretErrorText = (e: unknown): string => withoutClass(e).replace(/^E[A-Z]+:\s*/, "");
+
+/** The same where a value was sent to a server. */
+export const sentSecretErrorText = (e: unknown): string =>
+  maybeSaved(e) ? "It may have been saved: check the server." : secretErrorText(e);
+
+/** The same for a save that is over and whose window is gone: it names the secret. */
+export const secretSaveFailedText = (name: string, e: unknown): string =>
+  maybeSaved(e)
+    ? `"${name}" may have been saved: check the server.`
+    : `"${name}" was not saved: ${secretErrorText(e)}`;
 
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */

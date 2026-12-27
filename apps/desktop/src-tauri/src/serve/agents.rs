@@ -9,6 +9,7 @@ use crate::agent::backend::VersionPolicy;
 use crate::agent::binary::{self, AgentBinaryInfo, Program, CLAUDE};
 use crate::agent::env;
 use crate::agent::ports::CredentialsPort;
+use crate::agent::program_file::{self, ProgramFile};
 use crate::control::commands::{CREDENTIAL_CLAUDE_KEY, CREDENTIAL_OPENCODE_KEY};
 use crate::features::scope::Spawner;
 use crate::plugin_secrets::PluginSecrets;
@@ -25,12 +26,18 @@ pub const AUTH_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// (`AUTH_IMPORT_TIMEOUT`) plus the secret store write and its margin.
 pub const CREDENTIALS_PUT_TIMEOUT: Duration = Duration::from_secs(40);
 /// The `host.info` control deadline: `statuses` runs Claude's sign-in and version probes plus
-/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), plus
-/// process-start and identity-read margin.
-pub const STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(25);
+/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), after
+/// two looks per program as the agent (4 x `program_file::LOOK_WAIT` = 12 s), plus process-start
+/// and identity-read margin.
+pub const STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(40);
+const _: () = assert!(
+    3 * binary::PROBE_TIMEOUT.as_secs() + 4 * program_file::LOOK_WAIT.as_secs() + 10
+        <= STATUS_CALL_TIMEOUT.as_secs()
+);
 /// The `agents.install`/`agents.update` control deadline: the 10-minute installer
-/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s) and a
-/// possible OpenCode auth import (`AUTH_IMPORT_TIMEOUT` = 30 s), plus margin.
+/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s), the looks for
+/// the program (`program_file::LOOK_WAIT` each) and a possible OpenCode auth import
+/// (`AUTH_IMPORT_TIMEOUT` = 30 s), plus margin.
 pub const INSTALL_CALL_TIMEOUT: Duration = Duration::from_secs(700);
 
 /// The agent backend ids the host supports.
@@ -360,30 +367,6 @@ fn link_into_bin_dir(
     Ok(target)
 }
 
-/// What the post-install check compares to reject a no-op update: size, mtime and inode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BinaryStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    inode: u64,
-}
-
-fn binary_stamp(path: &Path) -> Option<BinaryStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let inode = {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
-    };
-    #[cfg(not(unix))]
-    let inode = 0;
-    Some(BinaryStamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        inode,
-    })
-}
-
 /// The install/update command of a backend as `writer-agent` (or as the caller on a bare host).
 pub fn install_command(
     identity: Option<&SpawnIdentity>,
@@ -468,6 +451,24 @@ pub fn try_begin_install(backend: &str) -> Option<InstallGuard> {
     })
 }
 
+/// A program that works on the agents' own folders (the vendor installer, `opencode auth import`,
+/// `rm`): the environment an agent gets here, never with a stored login (the probes after an
+/// install and the auth import read `secrets` themselves).
+fn agent_command(
+    identity: Option<&SpawnIdentity>,
+    program: impl AsRef<std::ffi::OsStr>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    crate::host_env::apply(&mut cmd);
+    cmd.env_clear().envs(env::child_env_with(
+        identity,
+        &[],
+        &crate::plugin_env::login_path(),
+        None,
+    ));
+    cmd
+}
+
 pub fn install_or_update(
     identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
@@ -480,20 +481,10 @@ pub fn install_or_update(
     let spec = install_command(identity, backend, update)?;
     let before_stamp = installed_binary(identity, backend)
         .as_deref()
-        .and_then(binary_stamp);
+        .and_then(|p| ProgramFile::of(identity, p));
     let spawner = host_spawner(identity);
-    let mut cmd = std::process::Command::new(&spec.program);
-    crate::host_env::apply(&mut cmd);
-    // the vendor installer needs no login credential: never hand it the stored token (the
-    // post-install probes and auth import read `secrets` themselves)
+    let mut cmd = agent_command(identity, &spec.program);
     cmd.args(&spec.args)
-        .env_clear()
-        .envs(env::child_env_with(
-            identity,
-            &[],
-            &crate::plugin_env::login_path(),
-            None,
-        ))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -524,7 +515,7 @@ pub fn install_or_update(
         None => found,
     };
     if let Some(before) = before_stamp {
-        if binary_stamp(&installed) == Some(before) {
+        if ProgramFile::of(identity, &installed) == Some(before) {
             // The vendor updater exits 0 without touching the binary when it is already current:
             // success with the current version (the login import below still runs).
             log::info!(target: "serve", "agent update found {backend} already current");
@@ -575,16 +566,8 @@ pub fn import_opencode_auth(
         return Ok(false);
     };
     let spawner = host_spawner(identity);
-    let mut cmd = std::process::Command::new(&program);
-    crate::host_env::apply(&mut cmd);
+    let mut cmd = agent_command(identity, &program);
     cmd.args(["auth", "import"])
-        .env_clear()
-        .envs(env::child_env_with(
-            identity,
-            &[],
-            &crate::plugin_env::login_path(),
-            None,
-        ))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -618,6 +601,65 @@ pub fn import_opencode_auth(
         .map_err(|_| "the OpenCode login import state could not be stored".to_string())?;
     Ok(true)
 }
+
+/// Take a backend's login off this host: the stored value, and for OpenCode everything it keeps
+/// in its own data folder too, because the import left its own copy there. That folder also holds
+/// OpenCode's sessions; the chats are in the vault and continue from their notes. The folder above
+/// it is `XDG_DATA_HOME` of every program an agent runs, and is not OpenCode's to clear. The files
+/// belong to the agents' user, so a child of that user removes them. No login stored is not an
+/// error.
+///
+/// Answers what is left for the user to do, if anything: on a server without agent folders
+/// OpenCode's data is the user's own and is never removed, so its copy of a login that was
+/// imported there needs OpenCode's own sign-out. Said once; the login is off this host's store.
+pub fn forget_login(
+    identity: Option<&SpawnIdentity>,
+    secrets: &PluginSecrets,
+    backend: &str,
+) -> Result<Option<&'static str>, String> {
+    let (key, _) = crate::control::commands::backend_credential(backend)
+        .ok_or_else(|| "unknown backend".to_string())?;
+    let store = |_| "the stored login could not be removed".to_string();
+    secrets.feature_delete(key).map_err(store)?;
+    if backend != BACKEND_OPENCODE {
+        return Ok(None);
+    }
+    let imported = secrets
+        .feature_get(CREDENTIAL_OPENCODE_IMPORTED_KEY)
+        .map_err(store)?
+        .is_some();
+    let forget_import = || {
+        secrets
+            .feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY)
+            .map_err(store)
+    };
+    let Some(identity) = identity else {
+        forget_import()?;
+        return Ok(imported.then_some(OPENCODE_KEEPS_A_COPY));
+    };
+    let mut cmd = agent_command(Some(identity), "rm");
+    cmd.args(["-rf", "--"])
+        .arg(identity.agents_data_home().join("opencode"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let removed = crate::process_run::run_to_end(
+        &host_spawner(Some(identity)),
+        cmd,
+        &crate::process_run::RunOptions::new(AUTH_IMPORT_TIMEOUT),
+        crate::process_run::Keep::Ends,
+    )
+    .is_ok_and(|out| !out.timed_out && out.output.ok());
+    if !removed {
+        log::warn!(target: "serve", "the OpenCode login could not be removed");
+        return Err("OpenCode's copy of the login could not be removed".into());
+    }
+    forget_import()?;
+    Ok(None)
+}
+
+const OPENCODE_KEEPS_A_COPY: &str =
+    "OpenCode keeps its own copy: run `opencode auth logout` on the server";
 
 fn clear_opencode_imported(secrets: &PluginSecrets) {
     let _ = secrets.feature_delete(CREDENTIAL_OPENCODE_IMPORTED_KEY);
@@ -793,6 +835,44 @@ mod tests {
             "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}"
         );
     }
+
+    #[test]
+    fn a_login_is_taken_back_on_a_server_without_agent_folders_too() {
+        let store = PluginSecrets::new(Box::new(crate::plugin_secrets::MemoryBackend::default()));
+        store
+            .feature_set(CREDENTIAL_OPENCODE_KEY, "{\"provider\":{}}")
+            .unwrap();
+        store
+            .feature_set(CREDENTIAL_OPENCODE_IMPORTED_KEY, "digest")
+            .unwrap();
+        assert_eq!(
+            forget_login(None, &store, BACKEND_OPENCODE).unwrap(),
+            Some(OPENCODE_KEEPS_A_COPY)
+        );
+        for key in [CREDENTIAL_OPENCODE_KEY, CREDENTIAL_OPENCODE_IMPORTED_KEY] {
+            assert_eq!(store.feature_get(key).unwrap(), None, "{key}");
+        }
+        assert_eq!(forget_login(None, &store, BACKEND_OPENCODE).unwrap(), None);
+    }
+
+    #[test]
+    fn signing_out_of_opencode_leaves_the_data_of_other_programs() {
+        let tmp = host_test_tempdir();
+        let id = current_identity_in(tmp.path());
+        let data = id.agents_data_home();
+        for file in ["opencode/auth.json", "opencode/storage/s", "gh/state"] {
+            std::fs::create_dir_all(data.join(file).parent().unwrap()).unwrap();
+            std::fs::write(data.join(file), "x").unwrap();
+        }
+        let store = PluginSecrets::new(Box::new(crate::plugin_secrets::MemoryBackend::default()));
+        assert_eq!(
+            forget_login(Some(&id), &store, BACKEND_OPENCODE).unwrap(),
+            None
+        );
+        assert!(!data.join("opencode").exists());
+        assert!(data.join("gh/state").exists());
+    }
+
     #[test]
     fn fresh_install_lands_in_the_host_bin_dir_from_the_vendor_home_target() {
         for (backend, vendor, home_dir, version) in [
@@ -834,6 +914,38 @@ mod tests {
                 "{backend}: the invented install-dir overrides are not passed"
             );
         }
+    }
+
+    /// P5-N1: the vendor installer leaves the agent's home closed to every other account (0700 on
+    /// the image, where the host is another uid). The host here cannot look inside it at all (0000);
+    /// only a helper that took the agent's identity can, which the fake shell stands for.
+    #[test]
+    fn an_install_below_a_home_the_host_cannot_read_is_found_and_linked() {
+        let tmp = host_test_tempdir();
+        let mut id = current_identity_in(tmp.path());
+        let home = id.home.display().to_string();
+        id.helper_shell = tmp.path().join("agent-sh");
+        std::fs::write(
+            &id.helper_shell,
+            format!("#!/bin/sh\nchmod 0700 '{home}'\n/bin/sh \"$@\"\nrc=$?\nchmod 0000 '{home}'\nexit $rc\n"),
+        )
+        .unwrap();
+        let fake_curl = id.bin_dir.join("curl");
+        std::fs::write(
+            &fake_curl,
+            "#!/bin/sh\ncat <<'INSTALL'\n#!/bin/bash\nchmod 0700 \"$HOME\"\nmkdir -p \"$HOME/.local/bin\"\nprintf '#!/bin/sh\\necho 2.1.325\\n' > \"$HOME/.local/bin/claude\"\nchmod 0755 \"$HOME/.local/bin/claude\"\nchmod 0000 \"$HOME\"\nINSTALL\n",
+        )
+        .unwrap();
+        for f in [&id.helper_shell, &fake_curl] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let installed = install_or_update(Some(&id), None, "claude", false);
+        let found = find_program(Some(&id), "claude");
+        let link = std::fs::read_link(id.bin_dir.join("claude"));
+        std::fs::set_permissions(&id.home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        installed.unwrap();
+        assert_eq!(found, Some(id.bin_dir.join("claude")));
+        assert_eq!(link.unwrap(), id.home.join(".local/bin/claude"));
     }
 
     #[test]

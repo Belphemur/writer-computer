@@ -41,7 +41,10 @@ pub mod managed_skills;
 pub mod markdown_mask;
 pub mod md_table;
 pub mod note_stamp;
+mod open_folder;
 pub mod open_target;
+#[cfg(test)]
+mod path_inventory_tests;
 pub mod platform;
 mod plugin_consent;
 mod plugin_env;
@@ -75,6 +78,7 @@ mod telemetry;
 pub mod terminals;
 pub mod text_diff;
 mod tls;
+mod told_once;
 pub mod tool_kind;
 #[cfg(desktop)]
 mod updater;
@@ -708,6 +712,7 @@ pub fn run() {
             // Writer's skill bundle lives in the app data folder; `install` writes it once the
             // features have their state, and every later switch rewrites it
             if let Ok(dir) = app.path().app_data_dir() {
+                agent::vault_identity::use_data_dir(&dir);
                 // the key files an earlier version kept for its chats go (no listing, link-safe)
                 if let Err(e) = agent::mcp_wiring::remove_run_dir(&dir) {
                     log::warn!("agent: the old run folder could not be removed: {e}");

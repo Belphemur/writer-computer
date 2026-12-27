@@ -397,7 +397,8 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
     out
 }
 
-/// Does any path segment of `word` name Writer's vault configuration (`.obsidian` or `.git`)?
+/// Does any path segment of the shell `word` name Writer's vault configuration (`.obsidian` or
+/// `.git`)? For shell words only: a file tool's path is one path, split on its separators alone.
 /// Tokens break on anything outside `[A-Za-z0-9._-]` (path separators, shell quotes and
 /// escapes, program punctuation like `,`, `+`, `:`), so a quoted or concatenated spelling inside
 /// a program argument (`open('.git/hooks/x')`, `'.ob'+'sidian/app.json'`) still reads as the
@@ -405,7 +406,7 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
 pub fn names_vault_config_path(word: &str) -> bool {
     fn token_hit(text: &str) -> bool {
         text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-            .any(|part| part == ".obsidian" || part == ".git")
+            .any(crate::vault_ops::is_protected_name)
     }
     let decoded = decode_guard_escapes(word);
     let word = decoded.as_str();
@@ -527,41 +528,125 @@ fn joined_guard_view(word: &str) -> String {
 /// Does `command` name Writer's vault configuration folders (`.obsidian`, `.git`)? Used only by
 /// the gateway policy: an unattended shell call must not change them. Judged on the scanner's
 /// resolved words and redirect targets too, so literal variable concatenations and ANSI-C
-/// quoting (`${a}${b}/app.json`, `$'\x2eobsidian/app.json'`) cannot hide the folder.
-fn names_vault_config(command: &str) -> bool {
-    if names_vault_config_path(&unquote_shell_words(command)) {
-        return true;
-    }
-    let Some(segments) = scan_gate(command) else {
-        return false;
+/// quoting (`${a}${b}/app.json`, `$'\x2eobsidian/app.json'`) cannot hide the folder. A word that is
+/// only text ([`text_words`]: what `echo` prints, a commit message) names no folder.
+fn names_vault_config(command: &str, ctx: &GateCtx) -> bool {
+    let named = |line: &str| {
+        let line = unquote_shell_words(line);
+        names_vault_config_path(&line) || builds_vault_config_name(&line)
     };
-    let (_, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
-    inspected.iter().any(|seg| {
-        seg.words
-            .iter()
-            .chain(&seg.redirects)
-            .any(|word| names_vault_config_path(word))
-    })
+    let Some(segments) = scan_gate(command) else {
+        return named(command);
+    };
+    let (segments, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
+    let text = text_words(&segments, ctx);
+    // the line itself (a here-document's body, a comment), without the words that are only text
+    let mut rest = command.as_bytes().to_vec();
+    for &(s, i) in &text {
+        if let Some(span) = segments[s]
+            .spans
+            .get(i)
+            .and_then(|&(a, b)| rest.get_mut(a..b))
+        {
+            span.fill(b' ');
+        }
+    }
+    named(&String::from_utf8_lossy(&rest))
+        || inspected.iter().enumerate().any(|(s, seg)| {
+            seg.redirects.iter().any(|w| names_vault_config_path(w))
+                || seg
+                    .words
+                    .iter()
+                    .enumerate()
+                    .any(|(i, w)| !text.contains(&(s, i)) && names_vault_config_path(w))
+        })
 }
 
-/// The shell expansions that survive the scanner in a single path segment. A segment with one
-/// can expand to `.obsidian` or `.git` only if its pattern can spell one of those names
-/// (`temp[1].txt` cannot; `.obsidi?n`, `.*` and `.{obsidian}` can).
-fn segment_may_spell_vault_config(segment: &str) -> bool {
-    if segment.is_empty() {
-        return false;
+/// Does a line with an expansion spell the start of one of the names, for the rest to be added
+/// when it runs (`$(printf .ob)$(printf sidian)`)?
+fn builds_vault_config_name(line: &str) -> bool {
+    line.contains(['$', '`'])
+        && line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .map(str::to_ascii_lowercase)
+            .any(|part| {
+                part.len() > 2
+                    && crate::vault_ops::PROTECTED
+                        .iter()
+                        .any(|name| name.starts_with(&part))
+            })
+}
+
+/// The words of a line (segment, index) that no program takes for a path to write: the arguments
+/// of a read-only program (`echo`, `grep`), and the message of a `git commit` or `git tag`. Not
+/// when a pipe follows: `echo .obsidian | xargs rm -rf`.
+fn text_words(segments: &[Segment], ctx: &GateCtx) -> Vec<(usize, usize)> {
+    let mut text = Vec::new();
+    for (s, seg) in segments.iter().enumerate() {
+        if segments[s..].iter().any(|s| s.next == Joint::Pipe) {
+            continue;
+        }
+        let p = program_index(seg);
+        if segment_is_read_only_program(seg, ctx) {
+            text.extend((p + 1..seg.words.len()).map(|i| (s, i)));
+            continue;
+        }
+        let word = |i: usize| seg.words.get(i).map(String::as_str).unwrap_or("");
+        if basename(word(p)) == "git" && matches!(word(p + 1), "commit" | "tag") {
+            text.extend(
+                (p + 3..seg.words.len())
+                    .filter(|&i| matches!(word(i - 1), "-m" | "-am" | "--message"))
+                    .map(|i| (s, i)),
+            );
+        }
     }
+    text
+}
+
+/// Can the pattern of a single path segment match `.obsidian` or `.git` (`.obsidi?n`, `.*`;
+/// `temp[1].txt` cannot)? A pattern that starts with `*`, `?` or `[` never matches a dot name,
+/// unless the line asks the shell for it (`dot_globs`). What a `$` or a backtick puts in a
+/// segment is not known, so such a segment says nothing here.
+fn segment_may_spell_vault_config(segment: &str, dot_globs: bool) -> bool {
     if names_vault_config_path(segment) {
         return true;
     }
-    if segment.contains("$(") || segment.contains('`') || segment.contains("${") {
-        return true;
-    }
-    if segment.contains(['{', '}']) {
-        return true;
-    }
-    let glob = segment.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'));
-    glob && (glob_segment_matches(segment, ".obsidian") || glob_segment_matches(segment, ".git"))
+    let glob = segment.contains(['*', '?', '[', ']']) && !segment.contains(['$', '`']);
+    // the pattern as written and lowercased: a class may name the letters in either case
+    let lower = segment.to_ascii_lowercase();
+    glob && (dot_globs || !segment.starts_with(['*', '?', '[']))
+        && crate::vault_ops::PROTECTED
+            .iter()
+            .any(|name| glob_segment_matches(segment, name) || glob_segment_matches(&lower, name))
+}
+
+/// Does the line touch what makes a leading `*` match dot names (bash's `dotglob`, `GLOBIGNORE`
+/// and `BASHOPTS`, zsh's `globdots`)?
+fn sets_dot_globs(command: &str) -> bool {
+    let flat = fold(&unquote_shell_words(command)).replace('_', "");
+    ["dotglob", "globdots", "globignore", "bashopts"]
+        .iter()
+        .any(|w| flat.contains(w))
+}
+
+/// Can the shell read a path segment as the parent folder: `..`, or a pattern that matches it
+/// (`.?`, `.[.]`, `.*`)?
+fn may_be_parent(segment: &str) -> bool {
+    segment == ".."
+        || (segment.starts_with('.')
+            && !segment.contains(['$', '`'])
+            && glob_segment_matches(segment, ".."))
+}
+
+/// Can a word hold a segment that is [`may_be_parent`] once its braces are expanded? For a list too
+/// long to expand: a dot at the start of a part or an alternative, with no name after it.
+fn may_build_parent(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    (0..chars.len()).filter(|&i| chars[i] == '.').any(|i| {
+        let starts = i == 0 || matches!(chars[i - 1], '/' | '{' | '}' | ',' | '=' | '.');
+        let after = chars.get(i + 1);
+        starts && after.is_none_or(|c| "./{},*?[".contains(*c))
+    })
 }
 
 /// Does the shell glob `pattern` match `name` (`*`, `?`, `[...]` character classes)?
@@ -583,6 +668,31 @@ fn glob_segment_matches(pattern: &str, name: &str) -> bool {
         }
         false
     }
+    /// Where the set that opens `p` closes, and whether it holds a named class (`[:alpha:]`), an
+    /// equivalence class or a collating symbol: those depend on the locale, so such a set is taken
+    /// to match any character.
+    fn set_end(p: &[char]) -> Option<(usize, bool)> {
+        let (mut i, mut named) = (1, false);
+        i += usize::from(matches!(p.get(i), Some('!' | '^')));
+        // a `]` that comes first is one of the characters
+        i += usize::from(p.get(i) == Some(&']'));
+        while i < p.len() {
+            let kind = p.get(i + 1).filter(|c| matches!(c, ':' | '=' | '.'));
+            let inner = kind.filter(|_| p[i] == '[').and_then(|kind| {
+                let rest = &p[i + 2..];
+                rest.windows(2).position(|w| w[0] == *kind && w[1] == ']')
+            });
+            if let Some(len) = inner {
+                named = true;
+                i += len + 4;
+            } else if p[i] == ']' {
+                return Some((i, named));
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
     fn rec(p: &[char], n: &[char]) -> bool {
         if p.is_empty() {
             return n.is_empty();
@@ -591,11 +701,14 @@ fn glob_segment_matches(pattern: &str, name: &str) -> bool {
             '*' => (0..=n.len()).any(|i| rec(&p[1..], &n[i..])),
             '?' => !n.is_empty() && rec(&p[1..], &n[1..]),
             '[' => {
-                let Some(close) = p[1..].iter().position(|&c| c == ']').map(|i| i + 1) else {
+                let Some((close, named)) = set_end(p) else {
                     return !n.is_empty() && n[0] == '[' && rec(&p[1..], &n[1..]);
                 };
                 if n.is_empty() {
                     return false;
+                }
+                if named {
+                    return rec(&p[close + 1..], &n[1..]);
                 }
                 let set = &p[1..close];
                 let (negated, set) = match set.first() {
@@ -712,27 +825,17 @@ fn resolve_home_expansions(word: &str, home: Option<&Path>) -> String {
     out
 }
 
-/// Could a word the shell expands (glob, brace, parameter, variable read or command
-/// substitution) spell `.obsidian` or `.git` in one of its path segments?
-fn word_may_spell_vault_config(word: &str, home: Option<&Path>) -> bool {
+/// Can a word the shell expands (glob, brace) be seen to spell `.obsidian` or `.git` in one of its
+/// path segments? A variable or a command substitution could spell anything: that is not seen
+/// here, and the card, which shows the line as written, asks the user.
+fn word_may_spell_vault_config(word: &str, home: Option<&Path>, dot_globs: bool) -> bool {
     let resolved = resolve_home_expansions(word, home);
-    // an unresolved variable read or command substitution may spell anything
-    if resolved.contains('$') {
-        return true;
-    }
-    let marked = resolved
-        .chars()
-        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '`'));
-    if !marked {
-        return names_vault_config_path(&resolved);
-    }
     let mut budget = 64;
-    let Some(alternatives) = brace_expansions(&resolved, &mut budget) else {
-        return true;
-    };
-    alternatives
+    brace_expansions(&resolved, &mut budget)
+        .unwrap_or_else(|| vec![resolved])
         .iter()
-        .any(|alt| alt.split(['/', '\\']).any(segment_may_spell_vault_config))
+        .flat_map(|alt| alt.split(['/', '\\']))
+        .any(|segment| segment_may_spell_vault_config(segment, dot_globs))
 }
 
 /// Are this segment's own arguments a read-only command's (so only its redirections can write)?
@@ -913,16 +1016,17 @@ fn unreadable_write_candidates(command: &str) -> Vec<String> {
     out
 }
 
-/// A write command with an unresolved shell expansion in a write target (an output redirection
-/// target, or an argument of a file-writing command) could spell `.obsidian`/`.git`; fail closed
-/// so it never becomes an approvable card. Expansions in plain arguments (`printf '2 * 3' > a`)
-/// are text the writing program never turns into a path.
-fn has_unresolved_expansion(command: &str, ctx: &GateCtx) -> bool {
+/// A write command whose write target (an output redirection target, or an argument of a
+/// file-writing command) carries a glob or brace that matches `.obsidian`/`.git`: it never becomes
+/// an approvable card. Expansions in plain arguments (`printf '2 * 3' > a`) are text the writing
+/// program never turns into a path.
+fn expands_to_vault_config(command: &str, ctx: &GateCtx) -> bool {
     let home = ctx.home.as_deref();
+    let dots = sets_dot_globs(command);
     let Some(segments) = scan_gate(command) else {
         return unreadable_write_candidates(command)
             .iter()
-            .any(|word| word_may_spell_vault_config(word, home));
+            .any(|word| word_may_spell_vault_config(word, home, dots));
     };
     let (segments, inspected) = super::shell_vars::resolve_literals_and_inspect(segments, command);
     for (seg, view) in segments.iter().zip(&inspected) {
@@ -931,7 +1035,7 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx) -> bool {
             if redirect.heredoc.is_none()
                 && op.contains('>')
                 && redirect.live
-                && word_may_spell_vault_config(target, home)
+                && word_may_spell_vault_config(target, home, dots)
             {
                 return true;
             }
@@ -943,7 +1047,7 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx) -> bool {
         for (i, word) in view.words.iter().enumerate().skip(p + 1) {
             if seg.word_live.get(i).copied().unwrap_or(false)
                 && !seg.words[i].starts_with('-')
-                && word_may_spell_vault_config(word, home)
+                && word_may_spell_vault_config(word, home, dots)
             {
                 return true;
             }
@@ -952,11 +1056,13 @@ fn has_unresolved_expansion(command: &str, ctx: &GateCtx) -> bool {
     false
 }
 
-/// The gateway's vault-config guard: a command that writes and touches `.obsidian`/`.git`, or a
-/// write whose target carries an expansion that could expand to it.
+/// The gateway's vault-config guard: a command that writes and names `.obsidian`/`.git` (or the
+/// start of one beside an expansion), or a write
+/// whose target is a pattern that matches one. What the gate cannot tell (a variable, a command
+/// substitution) is a card like any other line.
 fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
     !shell_readonly::is_read_only_with_home(command, Some(&ctx.root), ctx.home.as_deref())
-        && (names_vault_config(command) || has_unresolved_expansion(command, ctx))
+        && (names_vault_config(command, ctx) || expands_to_vault_config(command, ctx))
 }
 
 const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
@@ -1119,6 +1225,22 @@ impl std::fmt::Debug for ShellGate {
 const MAX_HEADER_BYTES: u64 = 256 * 1024;
 
 impl ShellGate {
+    /// The decision on an edit tool's call in an unattended chat, whatever its permission mode: a
+    /// file in the vault's configuration folders is refused. `paths` are the files the call names;
+    /// one that names none cannot be checked and is refused as well.
+    pub fn decide_edit(&self, paths: &[&str]) -> Decision {
+        let protected =
+            |path: &&str| crate::vault_ops::writes_protected(&self.root, &self.cwd, path);
+        if paths.is_empty() {
+            Decision::deny("Writer could not read which file this call changes", None)
+        } else if paths.iter().any(protected) {
+            log::info!(target: "agent", "shell gate: deny by rule vault-config (an edit tool)");
+            Decision::deny(VAULT_CONFIG_DENY, None)
+        } else {
+            Decision::Allow
+        }
+    }
+
     pub fn new(
         source: std::sync::Arc<dyn GateSource>,
         root: PathBuf,
@@ -2238,7 +2360,12 @@ enum DataWord {
 /// A word or redirection target the shell expands that names the app data folder
 /// (`.../computer.writer.app/ip?/...`): it cannot be told from the token's folder. The Writer
 /// launcher by its exact path, as the program, is the one such word that is no secret.
-fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWord> {
+fn live_word_in_data_dir(
+    seg: &Segment,
+    whole: &str,
+    cwd: Option<&Path>,
+    ctx: &Cx,
+) -> Option<DataWord> {
     let leaf = fold(data_dir_leaf(ctx)?);
     let launcher = program_index(seg);
     let words = seg
@@ -2255,6 +2382,14 @@ fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWor
         .chain(targets)
         .filter(|(_, live)| *live)
         .find_map(|(w, _)| {
+            if ctx.protected_data_dir {
+                if glob_reaches_data_dir(w, cwd, ctx) {
+                    return Some(DataWord::Other);
+                }
+                if starts_inside_vault(w, cwd, ctx) {
+                    return None;
+                }
+            }
             let w = fold(w);
             let end = data_leaf_end(&w, &leaf, ctx.protected_data_dir)?;
             let rest = &w[end..];
@@ -2264,6 +2399,55 @@ fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWor
                 DataWord::Other
             })
         })
+}
+
+/// Host mode: can a glob or brace of the word match the protected data dir or something in it
+/// (`/data/wri*/x`, `/da*/writer`, `/data/{writer,x}/y`)? A part with a `$` or a backtick is not
+/// known and matches nothing here: that word asks.
+fn glob_reaches_data_dir(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
+    let Some(data) = ctx.data_dir.as_ref().and_then(|d| d.to_str()) else {
+        return false;
+    };
+    let data = fold(data);
+    let value = word.split_once('=').map_or(word, |(_, v)| v);
+    [word, value].iter().any(|w| {
+        let mut budget = 64;
+        // more alternatives than are worth reading: refused where one could lead out of the vault
+        let Some(alternatives) = brace_expansions(w, &mut budget) else {
+            return w.starts_with('/') || may_build_parent(w);
+        };
+        let parents = |alt: &str| -> String {
+            let parts = alt.split('/');
+            let read = parts.map(|part| if may_be_parent(part) { ".." } else { part });
+            read.collect::<Vec<_>>().join("/")
+        };
+        alternatives
+            .iter()
+            .flat_map(|alt| [alt.clone(), parents(alt)])
+            .filter_map(|alt| resolve(&alt, cwd, ctx))
+            .any(|path| {
+                let path = fold(&path.to_string_lossy());
+                let mut parts = path.split('/');
+                data.split('/').all(|name| {
+                    parts.next().is_some_and(|p| {
+                        p == name || (!p.contains(['$', '`']) && glob_segment_matches(p, name))
+                    })
+                })
+            })
+    })
+}
+
+/// Host mode: is the word relative, with a part before its first expansion that lies inside the
+/// vault and no literal `..`? Then a folder of the vault that happens to be called like the data
+/// dir (`notes/writer/$x.md`) is not the data dir, and the normal rules judge the word: the
+/// variable itself could still hold `..`, so they ask, never allow.
+fn starts_inside_vault(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
+    let fixed = word.find(['$', '`', '*', '?', '[', '{']).unwrap_or(0);
+    let fixed = &word[..fixed];
+    !fixed.is_empty()
+        && !fixed.starts_with(['/', '~'])
+        && !word.split('/').any(may_be_parent)
+        && resolve(fixed, cwd, ctx).is_some_and(|p| p.starts_with(&ctx.root))
 }
 
 /// Does a word, resolved from `cwd`, lead into Writer's IPC folder (`../ipc`, a relative form)?
@@ -3551,7 +3735,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
         {
             return Verdict::new(secrets(), "secrets", name);
         }
-        match live_word_in_data_dir(seg, command, ctx) {
+        match live_word_in_data_dir(seg, command, at.as_deref(), ctx) {
             Some(DataWord::Ipc) => return Verdict::new(secrets(), "secrets", name),
             Some(DataWord::Other) => {
                 return Verdict::new(Decision::deny(DATA_FOLDER_LIVE, None), "secrets", name)
@@ -4285,6 +4469,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unattended_edit_is_refused_in_every_spelling_of_the_configuration_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        // the vault itself lies below a folder of that name: only what is in the vault counts
+        let root = dir.path().canonicalize().unwrap().join(".git/vault");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../.git", root.join("notes/linked")).unwrap();
+        let gate = ShellGate::new(
+            std::sync::Arc::new(NoGateData),
+            root.clone(),
+            root.join("notes"),
+            false,
+            Vec::new(),
+        );
+        let denied = |path: &str| matches!(gate.decide_edit(&[path]), Decision::Deny { .. });
+        let absolute = root.join(".obsidian/app.json");
+        for path in [
+            "../.git/config",
+            "../.GIT/config",
+            "sub/.git",
+            "../.obsidian/app.json",
+            "../.obsidian./app.json",
+            "../.obsidian\u{200c}/app.json",
+            "../git~1/config",
+            "missing/../linked/config",
+            #[cfg(unix)]
+            "linked/config",
+            absolute.to_str().unwrap(),
+        ] {
+            assert!(denied(path), "{path}");
+        }
+        for path in ["a.md", "How .git works.md", "../.gitignore", "../new/a.md"] {
+            assert!(!denied(path), "{path}");
+        }
+        assert!(matches!(gate.decide_edit(&[]), Decision::Deny { .. }));
+        assert!(matches!(
+            gate.decide_edit(&["a.md", "../.git/x"]),
+            Decision::Deny { .. }
+        ));
+    }
+
     fn policy_gate(origin: crate::agent::session::SessionOrigin, approvals: bool) -> ShellGate {
         let source = std::sync::Arc::new(OriginGateSource {
             inner: std::sync::Arc::new(PolicySource {
@@ -4404,6 +4631,10 @@ mod tests {
             "a=.obs; b=idian; printf x > ${a}${b}/app.json",
             "a=.obs; b=idian; mkdir -p ${a}${b}",
             "printf x > $'\\x2eobsidian/app.json'",
+            // the same folders on a case-insensitive volume
+            "printf x > .Obsidian/app.json",
+            "printf x > .GIT/config",
+            "printf x > .OBSIDI?N/app.json",
         ] {
             assert!(
                 matches!(gate.decide(command), Decision::Deny { .. }),
@@ -4446,6 +4677,18 @@ mod tests {
             "rm notes/temp[1].txt",
             "git commit -m \"fix [1]\"",
             "echo $(date) > notes/a.md",
+            // a leading `*` matches no dot name
+            "git add *",
+            "rm drafts/*",
+            "for f in *.md; do sed -i 's/a/b/' \"$f\"; done",
+            "sed -i \"s/foo$/bar/\" notes/a.md",
+            // text that is only printed, or a message
+            "echo \"see .obsidian for config\" > notes/a.md",
+            "git commit -m \"ignore the .git folder in docs\"",
+            // what the gate cannot tell is the user's to answer
+            "echo hi > \"notes/$(date +%F).md\"",
+            "node build.js --out \"$OUT\"",
+            "git commit -m \"fix $BUG\"",
         ] {
             assert_eq!(
                 run(&v, &case(line)),
@@ -4457,7 +4700,24 @@ mod tests {
             "printf x > .obsidi?n/app.json",
             "printf x > .{obsidian}/app.json",
             "printf x > $(printf .obsidian)/app.json",
+            // the start of the name is there to see, the rest is added when it runs
+            "D=$(printf .ob)$(printf sidian); printf x > $D/app.json",
+            "D=$(printf .OB)$(printf SIDIAN); printf x > $D/app.json",
+            "rm .OBS*/app.json",
             "rm .obsidi?n/app.json",
+            "shopt -s dotglob; rm -rf *",
+            "GLOBIGNORE=x; rm -rf *",
+            "rm .*",
+            "rm -rf .[a-z]*",
+            "rm .obs*/app.json",
+            "rm \"$D\"/.obs*/app.json",
+            "rm -rf {notes,.git}",
+            "for f in .ob*; do rm -rf \"$f\"; done",
+            // printed text another command reads is no longer only text
+            "echo .obsidian | xargs rm -rf",
+            "{ echo .obsidian; } | xargs rm -rf",
+            "echo x > .obsidian/app.json",
+            "git commit -m x .git/hooks",
         ] {
             assert!(
                 matches!(run(&v, &case(line)), Decision::Deny { .. }),

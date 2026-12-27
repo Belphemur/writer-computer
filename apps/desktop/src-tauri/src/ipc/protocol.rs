@@ -30,8 +30,10 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes of the little-endian `u32` frame length before the payload.
 pub const FRAME_HEADER_BYTES: usize = 4;
 
-/// A machine-readable refusal. The string form is the wire `code`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A machine-readable refusal. The string form is the wire `code`: this socket's `code` field is
+/// a plain string ([`Self::as_str`]); the control channel serializes the enum (the same strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// Not a MessagePack frame of the expected shape.
     BadRequest,

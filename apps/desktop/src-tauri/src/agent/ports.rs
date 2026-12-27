@@ -257,16 +257,20 @@ fn warn_session_write() {
 }
 
 impl DesktopChats {
-    /// The role/epoch-matching handoff comment of the note, when this device owns it.
+    /// The handoff comment that gave the note to this device, when it owns it: the comment names
+    /// the owner at the note's epoch, or one of the ids this device replaced at an earlier epoch
+    /// (it re-claimed the note under its new id since; the comment keeps the old one).
     fn matching_handoff(&self, root: &Path, chat_id: &str) -> Option<chat_store::HandoffComment> {
         let device = (self.device_id)()?;
         let (_, markdown) = chat_store::load(root, chat_id).ok()?;
         let meta = chat_store::meta_from_text(&markdown).ok()??;
-        let body_start = chat_store::chat_frontmatter(&markdown)?.body_start;
-        let comment = chat_store::parse_body(&markdown[body_start..]).handoff?;
+        let comment = chat_store::handoff_comment(&markdown)?;
         let owner = meta.owner.as_deref()?;
-        let mine = owner == device || crate::device::is_own_replaced_id(&device, owner);
-        (mine && comment.to == owner && Some(comment.epoch) == meta.owner_epoch).then_some(comment)
+        let mine = |id: &str| crate::device::is_own_replaced_id(&device, id);
+        let given = comment.to == owner && Some(comment.epoch) == meta.owner_epoch;
+        let reclaimed =
+            comment.to != owner && mine(&comment.to) && Some(comment.epoch) < meta.owner_epoch;
+        (mine(owner) && (given || reclaimed)).then_some(comment)
     }
 }
 
@@ -693,6 +697,10 @@ mod tests {
     }
 
     fn owned_handoff_note(root: &Path, from_name: Option<String>, summary: &str) -> String {
+        handoff_note_to(root, "dev-b", from_name, summary)
+    }
+
+    fn handoff_note_to(root: &Path, to: &str, from_name: Option<String>, summary: &str) -> String {
         let note = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../tests/fixtures/agent-chat-notes/basic.md"),
@@ -706,11 +714,11 @@ mod tests {
             root,
             OWNER_ID,
             &chat_store::ExpectedWriter::from_meta(&meta),
-            "dev-b",
+            to,
             HandoffComment {
                 from: "dev-a".into(),
                 from_name,
-                to: "dev-b".into(),
+                to: to.into(),
                 epoch: 0,
                 at: 0,
                 source: chat_store::HandoffSource::Agent,
@@ -722,6 +730,34 @@ mod tests {
         )
         .unwrap()
         .0
+    }
+
+    #[test]
+    fn a_reclaimed_note_keeps_its_handoff_seed() {
+        let _g = crate::device::GlobalsGuard::new();
+        let (_d, root) = owner_vault();
+        let app = tempfile::tempdir().unwrap();
+        let other_host = format!(
+            "other-host-{}",
+            crate::device::hostname().unwrap_or_default()
+        );
+        let old = crate::device::identity_on(app.path(), &other_host).unwrap();
+        handoff_note_to(&root, &old.id, None, "Goal: carry on.");
+        let chats = DesktopChats::for_app_data(Arc::new(|_| None), Some(app.path().to_path_buf()));
+        let before = chats.replay_seed(&root, OWNER_ID, FreshStart::NoSession);
+        assert!(before.is_some(), "the seed is there after the id rotated");
+        let new_id = crate::device::desktop_id(app.path()).unwrap();
+        chat_store::reclaim_replaced_owner(&root, OWNER_ID, &new_id, 6000, &chat_store::Quiet)
+            .unwrap()
+            .expect("the note was re-claimed");
+        assert_eq!(
+            chats.replay_seed(&root, OWNER_ID, FreshStart::NoSession),
+            before
+        );
+        // a comment that gave the chat to somebody else is no seed of this device
+        assert!(desktop_for("dev-b")
+            .replay_seed(&root, OWNER_ID, FreshStart::NoSession)
+            .is_none());
     }
 
     fn desktop_for(device: &'static str) -> DesktopChats {

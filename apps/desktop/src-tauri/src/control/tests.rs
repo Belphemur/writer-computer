@@ -262,6 +262,51 @@ fn control_frame_vectors_pin_the_shared_contract() {
             .unwrap();
         serde_json::from_value(case["frame"].clone()).unwrap()
     };
+    // every frame kind is there (`tag` and `from_value` name the same ones), with real content
+    let tags: std::collections::BTreeSet<&str> = frames
+        .iter()
+        .map(|case| case["frame"]["frame"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tags,
+        [
+            "ask",
+            "call",
+            "event",
+            "hello",
+            "pair_issued",
+            "ping",
+            "pong",
+            "reply",
+            "subscribe",
+            "subscribed",
+            "unsubscribe",
+            "welcome"
+        ]
+        .into()
+    );
+    use crate::ipc::protocol::from_wire;
+    match (find("ask"), find("subscribe")) {
+        (ControlFrame::Ask(ask), ControlFrame::Subscribe(sub)) => {
+            assert_eq!(ask.cmd, "ownership.request");
+            from_wire::<super::protocol::OwnershipRequestArgs>(ask.args).unwrap();
+            assert_eq!(sub.topic, "follow");
+            from_wire::<super::protocol::FollowSubscribeArgs>(sub.args).unwrap();
+        }
+        _ => panic!("expected an Ask and a Subscribe"),
+    }
+    match (find("subscribed"), find("event")) {
+        (ControlFrame::Subscribed(sub), ControlFrame::Event(event)) => {
+            from_wire::<super::protocol::FollowSnapshot>(sub.snapshot).unwrap();
+            from_wire::<crate::agent::events::AgentEvent>(event.event).unwrap();
+        }
+        _ => panic!("expected a Subscribed and an Event"),
+    }
+    let ControlFrame::Hello(persistent) = find("hello of the persistent connection") else {
+        panic!("expected a Hello");
+    };
+    assert!(persistent.persistent);
+    assert_eq!(persistent.replaced_ids, ["desk-1"]);
     // Call id 1 and Ask id 1 both in flight: `Reply { id, to }` routes each to its own waiter.
     match (
         find("reply discriminator collision: call id 1"),
@@ -1089,7 +1134,17 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
             "target": "control",
             "fields": {"message": "hello from the host"}
         });
-        std::fs::write(logs.join("writer.2026-01-01.log"), format!("{line}\n")).unwrap();
+        let untagged = serde_json::json!({
+            "timestamp": "2026-01-01T00:00:01Z",
+            "level": "ERROR",
+            "target": "desktop_lib::workspace",
+            "fields": {"message": "the watcher failed"}
+        });
+        std::fs::write(
+            logs.join("writer.2026-01-01.log"),
+            format!("{line}\n{untagged}\n"),
+        )
+        .unwrap();
         let tailed = to_json(
             client
                 .call(
@@ -1106,6 +1161,10 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["message"], "hello from the host");
         assert_eq!(lines[0]["target"], "control");
+        // without a target: every line of the host's log
+        let all = to_json(client.call_empty("logs.tail").await.unwrap());
+        assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+        assert_eq!(all[1]["message"], "the watcher failed");
         let error = client
             .call(
                 "logs.tail",
@@ -2082,7 +2141,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert_eq!(to_json(put), serde_json::json!({}));
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["features.test.token"])
+            serde_json::json!([{"name": "features.test.token", "set": true, "waiting": false}])
         );
         let raw = std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
             .unwrap();
@@ -2245,6 +2304,36 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             Some("{\"provider\":\"x\"}")
         );
 
+        // a login is taken back, twice without an error; OpenCode's own copy goes with it
+        let opencode_data = setup
+            .test_host
+            .spawn_identity()
+            .unwrap()
+            .agents_data_home()
+            .join("opencode");
+        std::fs::create_dir_all(&opencode_data).unwrap();
+        std::fs::write(opencode_data.join("auth.json"), "imported").unwrap();
+        for backend in ["claude", "opencode", "claude", "opencode"] {
+            let backend = || map_args(vec![("backend", rmpv::Value::String(backend.into()))]);
+            client.call("credentials.delete", backend()).await.unwrap();
+            assert_eq!(
+                to_json(client.call("credentials.status", backend()).await.unwrap()),
+                serde_json::json!({"configured": false})
+            );
+        }
+        assert!(!opencode_data.exists());
+        let raw = std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
+            .unwrap();
+        assert!(!raw.contains(token_sentinel) && !raw.contains("provider"));
+        let error = client
+            .call(
+                "credentials.delete",
+                map_args(vec![("backend", rmpv::Value::String("other".into()))]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ControlErrorCode::InvalidArgs);
+
         // an agent-asked secret name (a pending SecretRequest) is listed, accepted and stored,
         // validated like the desktop path, scoped to its chat's project, and answered
         setup
@@ -2252,7 +2341,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             .set_pending_secret("github-token", "/vault/A");
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["github-token"])
+            serde_json::json!([{"name": "github-token", "set": false, "waiting": true}])
         );
         // a non-env name is refused as invalid_args with nothing stored or answered
         let err = client
@@ -2350,11 +2439,23 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 .map(String::as_str),
             Some(sentinel)
         );
-        // the resolved agent secret stays listed and replaceable without widening its project
-        assert_eq!(
-            to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["GITHUB_TOKEN"])
-        );
+        // the resolved agent secret stays listed and replaceable without widening its project; a
+        // chat of another project that asks for it again waits although it has a value
+        for waiting in [true, false] {
+            if waiting {
+                setup
+                    .test_host
+                    .set_pending_secret("GITHUB_TOKEN", "/vault/B");
+            } else {
+                setup.test_host.clear_pending_secret("GITHUB_TOKEN");
+            }
+            let listed = to_json(client.call_empty("secrets.list").await.unwrap());
+            assert_eq!(
+                listed,
+                serde_json::json!([{"name": "GITHUB_TOKEN", "set": true, "waiting": waiting}])
+            );
+            assert!(!listed.to_string().contains(sentinel));
+        }
         let second = "sentinel-second-Zq93-value";
         client
             .call(
@@ -2617,18 +2718,14 @@ fn an_invalid_pair_device_id_is_unauthorized_and_leaves_the_code_active() {
     rt().block_on(async {
         let setup = setup().await;
         let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
-        let error = ControlClient::connect(
-            setup.addr,
-            &setup.identity.pin,
-            &setup.identity.host_id,
-            Hello::with_pair_code("bad id!", "Desk", &issued.code),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unauthorized);
-        assert_eq!(error.message, "unauthorized");
-        assert!(pairing::pairing_path(&setup.data_dir).exists());
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        for id in ["bad id!", host_device.as_str()] {
+            let hello = Hello::with_pair_code(id, "Desk", &issued.code);
+            let error = connect_hello(&setup, hello).await.unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::Unauthorized);
+            assert_eq!(error.message, "unauthorized");
+            assert!(pairing::pairing_path(&setup.data_dir).exists());
+        }
         let Connected::PairIssued { .. } = ControlClient::connect(
             setup.addr,
             &setup.identity.pin,
@@ -2640,28 +2737,6 @@ fn an_invalid_pair_device_id_is_unauthorized_and_leaves_the_code_active() {
         .unwrap() else {
             panic!("expected PairIssued");
         };
-        setup.shutdown().await;
-    });
-}
-
-#[test]
-fn a_device_store_read_failure_during_auth_is_unauthorized() {
-    rt().block_on(async {
-        let setup = setup().await;
-        let control = setup.data_dir.join("control");
-        std::fs::create_dir_all(&control).unwrap();
-        std::fs::write(control.join(devices::DEVICES_FILE), b"{not json").unwrap();
-        let error = ControlClient::connect(
-            setup.addr,
-            &setup.identity.pin,
-            &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", devices::new_token()),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unauthorized);
-        assert_eq!(error.message, "unauthorized");
         setup.shutdown().await;
     });
 }
@@ -3362,29 +3437,27 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         )
         .unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // each command has the time it has on a server: a scanned Mac takes a second and more for
+        // every program one of them starts, and they start several
+        let call = |cmd: &'static str, args: Vec<(&'static str, rmpv::Value)>| {
+            let command = commands::find(cmd).unwrap();
+            let limit = command.descriptor().timeout;
+            dispatch_endpoint(command, &setup.host, "desk-42", map_args(args), limit)
+        };
+        let backend = || ("backend", rmpv::Value::String("opencode".into()));
         let put = || {
-            dispatch_endpoint(
-                commands::find("credentials.put").unwrap(),
-                &setup.host,
-                "desk-42",
-                map_args(vec![
-                    ("backend", rmpv::Value::String("opencode".into())),
+            call(
+                "credentials.put",
+                vec![
+                    backend(),
                     ("kind", rmpv::Value::String("auth-export".into())),
                     ("value", rmpv::Value::String("{\"providers\":{}}".into())),
-                ]),
-                Duration::from_secs(5),
+                ],
             )
         };
+        let update = || call("agents.update", vec![backend()]);
         let status = || async {
-            let reply = dispatch_endpoint(
-                commands::find("credentials.status").unwrap(),
-                &setup.host,
-                "desk-42",
-                map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
+            let reply = call("credentials.status", vec![backend()]).await.unwrap();
             to_json(reply)["configured"].as_bool().unwrap()
         };
         let err = put().await.unwrap_err();
@@ -3397,29 +3470,13 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         assert!(status().await, "a successful import is configured");
 
         std::fs::write(&flag, b"fail").unwrap();
-        let err = dispatch_endpoint(
-            commands::find("agents.update").unwrap(),
-            &setup.host,
-            "desk-42",
-            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+        let err = update().await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
         assert!(err.message.contains("could not be imported"), "{}", err.message);
         assert!(!status().await, "a failed re-import clears configured");
 
         std::fs::remove_file(&flag).unwrap();
-        let reply = dispatch_endpoint(
-            commands::find("agents.update").unwrap(),
-            &setup.host,
-            "desk-42",
-            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
+        let reply = update().await.unwrap();
         assert_eq!(to_json(reply)["version"], OPENCODE_MIN);
         assert!(status().await);
         setup.shutdown().await;
@@ -3651,6 +3708,7 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
             wire(&super::protocol::FollowSubscribeArgs {
                 chat_id: chat_id.clone(),
                 after_seq: None,
+                stream: None,
             }),
         )
         .await
@@ -3673,6 +3731,7 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
             wire(&super::protocol::FollowSubscribeArgs {
                 chat_id: chat_id.clone(),
                 after_seq: Some(50),
+                stream: None,
             }),
         )
         .await
@@ -3712,6 +3771,7 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
                 wire(&super::protocol::FollowSubscribeArgs {
                     chat_id: other_chat.clone(),
                     after_seq: None,
+                    stream: None,
                 })
             };
             let err = call_cmd(&setup, cmd, "desk-1", args).await.unwrap_err();
@@ -3748,6 +3808,38 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
         .await
         .unwrap_err();
         assert_eq!(missing.code, crate::ipc::protocol::ErrorCode::NotFound);
+
+        // a vault that is away is no deleted chat, and the answer names no path
+        let away = setup._vault.with_extension("unplugged");
+        std::fs::rename(&setup._vault, &away).unwrap();
+        std::fs::create_dir(&setup._vault).unwrap();
+        let read = wire(&super::protocol::ChatReadArgs {
+            chat_id: chat_id.clone(),
+        });
+        let action = wire(&super::protocol::ChatActionArgs {
+            chat_id: chat_id.clone(),
+            action: "archive".into(),
+            title: None,
+        });
+        let mut answers = Vec::new();
+        for (cmd, args) in [("chat.read", read), ("chat.action", action)] {
+            answers.push((
+                cmd,
+                call_cmd(&setup, cmd, "desk-1", args).await.unwrap_err(),
+            ));
+        }
+        std::fs::remove_dir_all(&setup._vault).unwrap();
+        std::fs::rename(&away, &setup._vault).unwrap();
+        for (cmd, err) in answers {
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (
+                    crate::ipc::protocol::ErrorCode::Internal,
+                    crate::agent::chat_store::VAULT_UNREADABLE
+                ),
+                "{cmd}"
+            );
+        }
         setup.shutdown().await;
     });
 }
@@ -3792,6 +3884,7 @@ fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
             wire(&super::protocol::FollowSubscribeArgs {
                 chat_id: chat_id.clone(),
                 after_seq: None,
+                stream: None,
             }),
         )
         .await
@@ -3808,6 +3901,7 @@ fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
             wire(&super::protocol::FollowSubscribeArgs {
                 chat_id,
                 after_seq: Some(0),
+                stream: None,
             }),
         )
         .await
@@ -3821,8 +3915,10 @@ fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
 
 #[test]
 fn chat_read_and_actions_on_a_host_owned_chat() {
+    let _host = crate::features::HostGuard::host();
     rt().block_on(async {
         let setup = setup().await;
+        std::fs::create_dir(setup._vault.join(".writer")).unwrap();
         let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
         let chat_id = host_owned_note(&setup, &host_device);
 
@@ -3873,6 +3969,10 @@ fn chat_read_and_actions_on_a_host_owned_chat() {
                 assert_eq!(json["summary"]["archived"], false);
             }
         }
+        let note = crate::agent::chat_store::find(&setup._vault, &chat_id)
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read(&note).unwrap();
         let deleted = call_cmd(
             &setup,
             "chat.action",
@@ -3887,6 +3987,16 @@ fn chat_read_and_actions_on_a_host_owned_chat() {
         .unwrap();
         assert!(to_json(deleted).get("summary").is_none());
         assert!(crate::agent::chat_store::load(&setup._vault, &chat_id).is_err());
+        // it is in the vault's trash, like every other delete on a host, and no chat any more there
+        let trash = setup._vault.join(crate::open_folder::OWN_TRASH);
+        let kept: Vec<_> = std::fs::read_dir(trash)
+            .unwrap()
+            .map(|run| run.unwrap().path().join(note.file_name().unwrap()))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), text);
+        crate::agent::chat_store::forget_location(&setup._vault, &chat_id);
+        assert!(crate::agent::chat_store::is_gone(&setup._vault, &chat_id).unwrap());
         let unknown = call_cmd(
             &setup,
             "chat.action",
@@ -3991,7 +4101,10 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(foreign)["accepted"], false);
+        assert_eq!(
+            to_json(foreign),
+            serde_json::json!({ "accepted": false, "reason": "not-taken" })
+        );
         assert_eq!(
             crate::agent::chat_store::load(&setup._vault, &chat_id)
                 .unwrap()
@@ -4011,7 +4124,7 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(given)["accepted"], true);
+        assert_eq!(to_json(given), serde_json::json!({ "accepted": true }));
         let (after, after_disk) = crate::agent::chat_store::load(&setup._vault, &chat_id).unwrap();
         assert_eq!(after.owner.as_deref(), Some(host_device.as_str()));
         assert_eq!(after.owner_epoch, Some(3));
@@ -4043,7 +4156,10 @@ fn ownership_take_writes_the_requesting_owner_and_give_adopts_idempotently() {
         )
         .await
         .unwrap();
-        assert_eq!(to_json(bad)["accepted"], false);
+        assert_eq!(
+            to_json(bad),
+            serde_json::json!({ "accepted": false, "reason": "moved-on" })
+        );
         // the host refuses to take a chat it does not own
         // host owns it again after the give, and desk-2 can take it
         let taken2 = call_cmd(
@@ -4140,6 +4256,7 @@ fn a_slow_follower_that_fills_its_queue_is_sent_a_resync_snapshot() {
                 wire(&super::protocol::FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq: None,
+                    stream: None,
                 }),
             )
             .await
@@ -4531,6 +4648,7 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
                 wire(&super::protocol::FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq: None,
+                    stream: None,
                 }),
             )
             .await
@@ -4593,15 +4711,14 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         }
         assert!(gone, "the server removed the hub subscriber");
 
-        // a slow follower is marked lagged; a from-now subscribe still keeps the pinned shape
-        // (events [], afterSeq head, resync false) and consumes the lagged mark
-        hub.mark_lagged(&chat_id);
+        // a from-now subscribe: events [], afterSeq head, resync false
         let (_id2, snapshot2) = client
             .subscribe(
                 "follow",
                 wire(&super::protocol::FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq: None,
+                    stream: None,
                 }),
             )
             .await
@@ -4610,31 +4727,6 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         assert_eq!(snapshot2["resync"], false, "{snapshot2}");
         assert_eq!(snapshot2["events"].as_array().unwrap().len(), 0);
         assert_eq!(snapshot2["afterSeq"], 0);
-        // the lagged mark was consumed: a following explicit subscribe is not a resync
-        let (_id3, snapshot3) = client
-            .subscribe(
-                "follow",
-                wire(&super::protocol::FollowSubscribeArgs {
-                    chat_id: chat_id.clone(),
-                    after_seq: Some(0),
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(to_json(snapshot3)["resync"], false);
-        // an explicit subscriber behind a fresh lagged mark asks for a resync
-        hub.mark_lagged(&chat_id);
-        let (_id4, snapshot4) = client
-            .subscribe(
-                "follow",
-                wire(&super::protocol::FollowSubscribeArgs {
-                    chat_id,
-                    after_seq: Some(0),
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(to_json(snapshot4)["resync"], true);
         setup.shutdown().await;
     });
 }
@@ -4712,6 +4804,7 @@ fn a_long_call_does_not_block_follow_events_on_the_session() {
                 args: wire(&super::protocol::FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq: None,
+                    stream: None,
                 }),
             }),
         )
@@ -4894,6 +4987,7 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
             wire(&super::protocol::FollowSubscribeArgs {
                 chat_id: chat_id.clone(),
                 after_seq: Some(0),
+                stream: None,
             }),
         )
         .await
@@ -4965,6 +5059,7 @@ fn a_lagged_followers_failed_resync_snapshot_still_sends_a_resync_subscribed() {
                 wire(&super::protocol::FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq: None,
+                    stream: None,
                 }),
             )
             .await
@@ -5066,6 +5161,927 @@ fn a_wrong_pairing_code_does_not_take_a_session_permit_before_verification() {
             .unwrap();
         let error = wrong.unwrap_err();
         assert_eq!(error.code, ControlErrorCode::Unauthorized, "{error:?}");
+        setup.shutdown().await;
+    });
+}
+
+// ----- round 3 fix lane: helpers -----
+
+/// Pair `device` with a fresh token (straight into the store) and return the token.
+fn paired_token(setup: &Setup, device: &str) -> String {
+    let token = devices::new_token();
+    devices::add(&setup.data_dir, device, "Desk", &token, 1).unwrap();
+    token
+}
+
+async fn connect_hello(setup: &Setup, hello: Hello) -> Result<Connected, protocol::ControlError> {
+    ControlClient::connect(
+        setup.addr,
+        &setup.identity.pin,
+        &setup.identity.host_id,
+        hello,
+        Duration::from_secs(3),
+    )
+    .await
+}
+
+async fn welcomed(setup: &Setup, hello: Hello) -> ControlClient {
+    match connect_hello(setup, hello).await {
+        Ok(Connected::Welcome { client, .. }) => client,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// An empty session registry set on the test host.
+fn empty_sessions(setup: &Setup) -> Arc<crate::agent::session::AgentSessions> {
+    let sessions = Arc::new(crate::agent::session::AgentSessions::with_timing(
+        crate::agent::session::Timing::default(),
+    ));
+    setup.test_host.set_chat_sessions(Arc::clone(&sessions));
+    sessions
+}
+
+fn notice(text: &str) -> crate::agent::events::AgentEvent {
+    crate::agent::events::AgentEvent::Notice {
+        text: text.into(),
+        lasting: false,
+    }
+}
+
+fn notice_env(chat_id: &str, seq: u64) -> crate::agent::events::AgentEventEnvelope {
+    crate::agent::events::AgentEventEnvelope {
+        chat_id: chat_id.into(),
+        seq,
+        event: notice(&format!("event {seq}")),
+    }
+}
+
+fn follow_args(chat_id: &str, after_seq: Option<u64>) -> rmpv::Value {
+    wire(&super::protocol::FollowSubscribeArgs {
+        chat_id: chat_id.into(),
+        after_seq,
+        stream: None,
+    })
+}
+
+/// The next frame that is not a pushed follow event, within `wait`.
+async fn next_reply_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    wait: Duration,
+) -> Option<ControlFrame> {
+    tokio::time::timeout(wait, async {
+        loop {
+            match protocol::read_frame(reader, super::MAX_CONTROL_FRAME_BYTES).await {
+                Ok(Some(ControlFrame::Event(_))) => {}
+                Ok(frame) => return frame,
+                Err(e) => panic!("the host's frames stay in step: {e}"),
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+// ----- P8R-N1: a frame that arrives in pieces survives the session's other work -----
+
+#[test]
+fn a_give_that_arrives_in_two_halves_survives_a_follow_event_in_between() {
+    use tokio::io::AsyncWriteExt as _;
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = empty_sessions(&setup);
+        let token = paired_token(&setup, "desk-1");
+        let mut client = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        client
+            .subscribe("follow", follow_args(&chat_id, None))
+            .await
+            .unwrap();
+        let io = client.into_io();
+        let (mut reader, mut writer) = (io.reader, io.writer);
+        let bytes = protocol::encode_frame(&ControlFrame::Call(super::protocol::Call {
+            id: 7,
+            cmd: "ownership.give".into(),
+            args: wire(&super::protocol::OwnershipGiveArgs {
+                chat_id: chat_id.clone(),
+                markdown: "x".repeat(300_000),
+                epoch: 9,
+            }),
+        }))
+        .unwrap();
+        let half = bytes.len() / 2;
+        writer.write_all(&bytes[..half]).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sessions.follow_hub().publish(&notice_env(&chat_id, 1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer.write_all(&bytes[half..]).await.unwrap();
+        writer.flush().await.unwrap();
+        match next_reply_frame(&mut reader, Duration::from_secs(5)).await {
+            Some(ControlFrame::Reply(reply)) => assert_eq!(reply.id, 7, "{reply:?}"),
+            other => panic!("expected the give's own reply, got {other:?}"),
+        }
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_silent_session_ends_at_the_idle_limit_while_events_keep_going_out() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            idle_timeout: Duration::from_millis(600),
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = empty_sessions(&setup);
+        let token = paired_token(&setup, "desk-1");
+        let mut client = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        client
+            .subscribe("follow", follow_args(&chat_id, None))
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut closed = false;
+        for seq in 1..=30u64 {
+            sessions.follow_hub().publish(&notice_env(&chat_id, seq));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if sessions.follow_hub().subscriber_count(&chat_id) == 0 {
+                closed = true;
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "outgoing events kept a silent session open for {:?}",
+            started.elapsed()
+        );
+        setup.shutdown().await;
+    });
+}
+
+// ----- P8R-N2: a take can be asked again, and a timed-out take never commits -----
+
+#[test]
+// the sessions guard is intentionally held across awaits to keep the take waiting
+#[allow(clippy::await_holding_lock)]
+fn a_take_that_answered_timeout_does_not_move_ownership_later() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let endpoint = commands::find("ownership.take").unwrap();
+        // the command's blocking closure waits here, as it would on a slow summary
+        let held = setup.test_host.chat_sessions.lock().unwrap();
+        let err = dispatch_endpoint(
+            endpoint,
+            &setup.host,
+            "desk-1",
+            wire(&super::protocol::OwnershipTakeArgs {
+                chat_id: chat_id.clone(),
+                request_id: Some("late".into()),
+            }),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (summary, _) = crate::agent::chat_store::load(&setup._vault, &chat_id).unwrap();
+        assert_eq!(summary.owner.as_deref(), Some(host_device.as_str()));
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_repeated_take_answers_the_same_bytes_and_leaves_the_note_alone() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let take = |device: &'static str| {
+            call_cmd(
+                &setup,
+                "ownership.take",
+                device,
+                wire(&super::protocol::OwnershipTakeArgs {
+                    chat_id: chat_id.clone(),
+                    request_id: None,
+                }),
+            )
+        };
+        let first = to_json(take("desk-1").await.unwrap());
+        let on_disk = crate::agent::chat_store::load(&setup._vault, &chat_id)
+            .unwrap()
+            .1;
+        let again = to_json(take("desk-1").await.expect("the same answer again"));
+        assert_eq!(again, first);
+        assert_eq!(
+            crate::agent::chat_store::load(&setup._vault, &chat_id)
+                .unwrap()
+                .1,
+            on_disk
+        );
+        let other = take("desk-2").await.unwrap_err();
+        assert_eq!(other.code, ErrorCode::BadRequest, "{other:?}");
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N2: a desktop whose host name changed keeps its pairing -----
+
+/// The note `owner` hands to the host, made on the desktop's own copy: the host's copy still
+/// names `owner`.
+fn handed_to_the_host(
+    setup: &Setup,
+    chat_id: &str,
+    owner: &str,
+) -> crate::agent::handoff::HandoffOutcome {
+    let copy = tempfile::tempdir().unwrap();
+    let root = copy.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    let vault = setup._vault.canonicalize().unwrap();
+    let path = crate::agent::chat_store::find(&vault, chat_id)
+        .unwrap()
+        .unwrap();
+    let there = root.join(path.strip_prefix(&vault).unwrap());
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    std::fs::copy(&path, there).unwrap();
+    crate::agent::handoff::desktop_handoff(
+        Err(crate::agent::branch::Fallback::Unavailable),
+        &root,
+        chat_id,
+        owner,
+        None,
+        &crate::device::existing_id(&setup.data_dir).unwrap(),
+        5_000,
+        &crate::agent::chat_store::Quiet,
+    )
+    .unwrap()
+}
+
+/// Every way in that takes a device id, tried by a second paired desktop with each id the first
+/// one has or had. Over real connections: a call has no other id than its session's.
+#[test]
+fn a_paired_desktop_never_stands_for_another_ones_current_or_earlier_id() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token_a = paired_token(&setup, "desk-a");
+        let token_b = paired_token(&setup, "desk-b");
+        // A's computer is renamed twice
+        for (new, old) in [("desk-a2", "desk-a"), ("desk-a3", "desk-a2")] {
+            let hello = Hello::with_token(new, "Desk", &token_a).replacing(vec![old.into()]);
+            welcomed(&setup, hello).await;
+        }
+        let ids_of_a = ["desk-a3", "desk-a2", "desk-a"];
+        let before = devices::list(&setup.data_dir).unwrap();
+        for id in ids_of_a {
+            // the id alone, a re-key from B's own id, and a claim on A's
+            for claimed in [vec![], vec!["desk-b"], vec!["desk-b", "desk-a3", "desk-a"]] {
+                let claimed: Vec<String> = claimed.into_iter().map(str::to_string).collect();
+                let hello = Hello::with_token(id, "Desk", &token_b).replacing(claimed.clone());
+                match connect_hello(&setup, hello).await {
+                    Err(e) => assert_eq!(e.code, ControlErrorCode::Unauthorized, "{e:?}"),
+                    Ok(_) => panic!("desk-b came in as {id}, claiming {claimed:?}"),
+                }
+            }
+            assert_eq!(devices::list(&setup.data_dir).unwrap(), before, "{id}");
+            // whom the host asks about a chat of that id
+            assert_eq!(devices::current_id(&setup.data_dir, id).unwrap(), "desk-a3");
+        }
+
+        let mut a = welcomed(&setup, Hello::with_token("desk-a3", "Desk", &token_a)).await;
+        let mut b = welcomed(&setup, Hello::with_token("desk-b", "Desk", &token_b)).await;
+        for id in ids_of_a {
+            let chat_id = host_owned_note(&setup, id);
+            let take = || {
+                wire(&super::protocol::OwnershipTakeArgs {
+                    chat_id: chat_id.clone(),
+                    request_id: None,
+                })
+            };
+            let handed = handed_to_the_host(&setup, &chat_id, id);
+            let give = || {
+                wire(&super::protocol::OwnershipGiveArgs {
+                    chat_id: chat_id.clone(),
+                    markdown: handed.markdown.clone(),
+                    epoch: handed.epoch,
+                })
+            };
+            let on_disk = || {
+                crate::agent::chat_store::load(&setup._vault, &chat_id)
+                    .unwrap()
+                    .1
+            };
+            let untouched = on_disk();
+            let refused = b.call("ownership.take", take()).await.unwrap_err();
+            assert_eq!(refused.code, ControlErrorCode::BadRequest, "{id}");
+            let given = b.call("ownership.give", give()).await.unwrap();
+            assert_eq!(to_json(given)["accepted"], false, "{id}");
+            // a chat of A's is not the host's to follow, for anyone
+            assert!(b
+                .call("follow.subscribe", follow_args(&chat_id, None))
+                .await
+                .is_err());
+            assert_eq!(on_disk(), untouched, "{id}");
+
+            // A moves the same chat to the host and back, whichever of its ids the note names
+            let given = a.call("ownership.give", give()).await.unwrap();
+            assert_eq!(to_json(given)["accepted"], true, "{id}");
+            a.call("ownership.take", take()).await.unwrap();
+            assert!(b.call("ownership.take", take()).await.is_err());
+            a.call("ownership.take", take())
+                .await
+                .expect("a repeated take of A's own");
+            let path = crate::agent::chat_store::find(&setup._vault, &chat_id)
+                .unwrap()
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // A going back to an id it had: refused without a claim on its record, else re-keyed
+        let bare = Hello::with_token("desk-a", "Desk", &token_a);
+        assert!(connect_hello(&setup, bare.clone()).await.is_err());
+        welcomed(&setup, bare.replacing(vec!["desk-a3".into()])).await;
+        for id in ids_of_a {
+            assert_eq!(devices::current_id(&setup.data_dir, id).unwrap(), "desk-a");
+        }
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_rotated_desktop_id_is_re_keyed_by_its_token_and_keeps_its_chats() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let token = paired_token(&setup, "desk-old");
+        let other = paired_token(&setup, "desk-other");
+        let before = devices::list(&setup.data_dir).unwrap();
+        let claims = |id: &str, old: &str| {
+            Hello::with_token(id, "Desk", &token).replacing(vec!["desk-older".into(), old.into()])
+        };
+        for refused in [
+            Hello::with_token("desk-new", "Desk", &token),
+            claims("desk-new", "desk-unrelated"),
+            claims(&host_device, "desk-old"),
+            claims("desk-other", "desk-old"),
+            claims("not a device id", "desk-old"),
+            Hello::with_token("desk-new", "Desk", "wrong").replacing(vec!["desk-old".into()]),
+        ] {
+            let error = connect_hello(&setup, refused).await.unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::Unauthorized, "{error:?}");
+        }
+        assert_eq!(devices::list(&setup.data_dir).unwrap(), before);
+
+        // a chat whose host copy still names the old id
+        let chat_id = host_owned_note(&setup, "desk-old");
+        welcomed(&setup, claims("desk-new", "desk-old")).await;
+        let ids: Vec<String> = devices::list(&setup.data_dir)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect();
+        assert_eq!(ids, ["desk-new", "desk-other"]);
+        assert_eq!(
+            devices::replaced_ids(&setup.data_dir, "desk-new").unwrap(),
+            ["desk-old"],
+            "only the id the token proved, never the rest of the list"
+        );
+        for (asked, answers) in [
+            ("desk-old", "desk-new"),
+            ("desk-new", "desk-new"),
+            ("desk-older", "desk-older"),
+        ] {
+            assert_eq!(
+                devices::current_id(&setup.data_dir, asked).unwrap(),
+                answers
+            );
+        }
+        // the new id connects without the list from now on
+        welcomed(&setup, Hello::with_token("desk-new", "Desk", &token)).await;
+        welcomed(&setup, Hello::with_token("desk-other", "Desk", &other)).await;
+
+        // the chat moves to the server although the host's copy names the old id
+        let markdown = handed_to_the_host(&setup, &chat_id, "desk-old");
+        let give = |device: &'static str| {
+            call_cmd(
+                &setup,
+                "ownership.give",
+                device,
+                wire(&super::protocol::OwnershipGiveArgs {
+                    chat_id: chat_id.clone(),
+                    markdown: markdown.markdown.clone(),
+                    epoch: markdown.epoch,
+                }),
+            )
+        };
+        assert_eq!(
+            to_json(give("desk-other").await.unwrap())["accepted"],
+            false
+        );
+        assert_eq!(to_json(give("desk-new").await.unwrap())["accepted"], true);
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N3: silent connections make room -----
+
+#[test]
+fn silent_connections_do_not_lock_out_a_paired_desktop() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = paired_token(&setup, "desk-1");
+        let mut idle = Vec::new();
+        for _ in 0..64 {
+            idle.push(tokio::net::TcpStream::connect(setup.addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let res = connect_hello(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        assert!(
+            res.is_ok(),
+            "64 silent connections lock out a paired desktop"
+        );
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn an_authenticated_session_leaves_the_pre_auth_pool() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            max_connections: 1,
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let token = paired_token(&setup, "desk-1");
+        let mut client = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        // more than the pool holds: it is the oldest of these that goes, never the session
+        let mut idle = Vec::new();
+        for _ in 0..8 {
+            idle.push(tokio::net::TcpStream::connect(setup.addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.ping().await.expect("the session is still there");
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N10 / P34-8: pairing at the session limit -----
+
+#[test]
+fn pairing_at_the_session_limit_keeps_the_code_and_the_device_list() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            max_connections: 1,
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let token = paired_token(&setup, "desk-1");
+        let kept = paired_token(&setup, "desk-3");
+        let live = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        let issued = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        for device in ["desk-2", "desk-3"] {
+            let error = connect_hello(
+                &setup,
+                Hello::with_pair_code(device, "Second", &issued.code),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::Unavailable, "{error:?}");
+        }
+        assert_eq!(
+            devices::list(&setup.data_dir).unwrap().len(),
+            2,
+            "no device is stored"
+        );
+        assert!(
+            pairing::pairing_path(&setup.data_dir).exists(),
+            "the code is restored"
+        );
+        drop(live);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(welcomed(&setup, Hello::with_token("desk-3", "Desk", &kept)).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let retry = connect_hello(
+            &setup,
+            Hello::with_pair_code("desk-2", "Second", &issued.code),
+        )
+        .await;
+        assert!(
+            matches!(retry, Ok(Connected::PairIssued { .. })),
+            "{retry:?}"
+        );
+        setup.shutdown().await;
+    });
+}
+
+/// More silent connections than a pre-auth pool of `max_connections: 1` holds.
+async fn flood(setup: &Setup) -> Vec<tokio::net::TcpStream> {
+    let mut idle = Vec::new();
+    for _ in 0..8 {
+        idle.push(tokio::net::TcpStream::connect(setup.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    idle
+}
+
+/// `desk-1` pairs again with `code`, in a task of its own.
+fn pair_again(
+    setup: &Setup,
+    code: &str,
+) -> tokio::task::JoinHandle<Result<Connected, protocol::ControlError>> {
+    let (addr, pin) = (setup.addr, setup.identity.pin.clone());
+    let host_id = setup.identity.host_id.clone();
+    let hello = Hello::with_pair_code("desk-1", "Desk", code);
+    tokio::spawn(async move {
+        ControlClient::connect(addr, &pin, &host_id, hello, Duration::from_secs(10)).await
+    })
+}
+
+fn one_session() -> ServerLimits {
+    ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    }
+}
+
+#[test]
+// the pairing guard is intentionally held across awaits to keep the code unverified
+#[allow(clippy::await_holding_lock)]
+fn a_pairing_cut_before_its_code_is_verified_keeps_the_code_and_the_old_token() {
+    rt().block_on(async {
+        let setup = setup_with(one_session(), "9.9.9").await;
+        let token = paired_token(&setup, "desk-1");
+        let before = devices::list(&setup.data_dir).unwrap();
+        let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+        let guard = pairing::lock_pairing_for_test();
+        let attempt = pair_again(&setup, &code);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _idle = flood(&setup).await;
+        drop(guard);
+        assert!(attempt.await.unwrap().is_err(), "the pool cut it");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(devices::list(&setup.data_dir).unwrap(), before);
+        assert!(devices::authenticate(&setup.data_dir, &token)
+            .unwrap()
+            .is_some());
+        pairing::verify_and_consume(&setup.data_dir, &code, setup.now())
+            .expect("the code is still good");
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+// the device store's guard is intentionally held across awaits to keep the device unstored
+#[allow(clippy::await_holding_lock)]
+fn a_pairing_whose_code_is_verified_is_never_cut_by_other_connections() {
+    rt().block_on(async {
+        let setup = setup_with(one_session(), "9.9.9").await;
+        let old = paired_token(&setup, "desk-1");
+        let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+        let guard = devices::lock_devices_for_test();
+        let attempt = pair_again(&setup, &code);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !pairing::pairing_path(&setup.data_dir).exists(),
+            "the code is claimed"
+        );
+        let _idle = flood(&setup).await;
+        drop(guard);
+        let issued = match attempt.await.unwrap() {
+            Ok(Connected::PairIssued { issued, .. }) => issued,
+            other => panic!("the desktop never got its token: {other:?}"),
+        };
+        let opens = |token: &str| {
+            devices::authenticate(&setup.data_dir, token)
+                .unwrap()
+                .is_some()
+        };
+        assert!(opens(&issued.token) && opens(&old));
+        drop(welcomed(&setup, Hello::with_token("desk-1", "Desk", &issued.token)).await);
+        assert!(opens(&issued.token) && !opens(&old));
+        setup.shutdown().await;
+    });
+}
+
+/// The answer with the new token is lost on its way: the desktop goes on with the one it has, and
+/// needs no third pairing. One that did get the answer uses it, and the old token is over.
+#[test]
+fn a_desktop_whose_new_token_was_lost_goes_on_with_the_old_one() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let old = paired_token(&setup, "desk-1");
+        let hello = |token: &str| Hello::with_token("desk-1", "Desk", token);
+        let mut open = welcomed(&setup, hello(&old)).await;
+        let pair = async || {
+            let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+            match pair_again(&setup, &code).await.unwrap().unwrap() {
+                Connected::PairIssued { issued, .. } => issued.token,
+                other => panic!("expected PairIssued: {other:?}"),
+            }
+        };
+        let _lost = pair().await;
+        open.call_empty("devices.list").await.unwrap();
+        drop(welcomed(&setup, hello(&old)).await);
+        let arrived = pair().await;
+        let mut again = welcomed(&setup, hello(&arrived)).await;
+        assert!(open.call_empty("devices.list").await.is_err());
+        let refused = connect_hello(&setup, hello(&old)).await.unwrap_err();
+        assert_eq!(refused.code, ControlErrorCode::Unauthorized);
+        again.call_empty("devices.list").await.unwrap();
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N11: using a new token ends the sessions of the old one -----
+
+#[test]
+fn using_a_new_token_ends_a_silent_session_of_the_replaced_one() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = empty_sessions(&setup);
+        let token = paired_token(&setup, "desk-1");
+        let mut client = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        client
+            .subscribe("follow", follow_args(&chat_id, None))
+            .await
+            .unwrap();
+        let mut reader = client.into_io().reader;
+        let fresh = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &fresh, 2).unwrap();
+        drop(welcomed(&setup, Hello::with_token("desk-1", "Desk", &fresh)).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for seq in 1..=3u64 {
+            sessions.follow_hub().publish(&notice_env(&chat_id, seq));
+        }
+        let mut received = 0;
+        while let Ok(Ok(Some(frame))) = tokio::time::timeout(
+            Duration::from_secs(1),
+            protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        {
+            received += usize::from(matches!(frame, ControlFrame::Event(_)));
+        }
+        assert_eq!(received, 0);
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N13: an answer over the frame cap fails its call only -----
+
+#[test]
+fn an_answer_that_is_too_large_fails_its_call_and_keeps_the_session() {
+    rt().block_on(async {
+        let setup = setup_with(ServerLimits::default(), &"v".repeat(5_000_000)).await;
+        let code = pairing::issue(&setup.data_dir, setup.now()).unwrap();
+        let Connected::PairIssued { client, .. } =
+            connect_hello(&setup, Hello::with_pair_code("desk-2", "Desk", &code.code))
+                .await
+                .unwrap()
+        else {
+            panic!("expected PairIssued");
+        };
+        let io = client.into_io();
+        let (mut reader, mut writer) = (io.reader, io.writer);
+        for frame in [
+            ControlFrame::Call(super::protocol::Call {
+                id: 7,
+                cmd: "host.info".into(),
+                args: empty_args(),
+            }),
+            ControlFrame::Ping(Ping { nonce: 9 }),
+        ] {
+            protocol::write_frame(&mut writer, &frame).await.unwrap();
+        }
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            answers.push(next_reply_frame(&mut reader, Duration::from_secs(10)).await);
+        }
+        assert!(
+            answers
+                .iter()
+                .flatten()
+                .any(|f| matches!(f, ControlFrame::Reply(r)
+                if r.id == 7
+                    && matches!(&r.outcome, Err(e) if e.code == ControlErrorCode::TooLarge))),
+            "{answers:?}"
+        );
+        assert!(answers.contains(&Some(ControlFrame::Pong(Pong { nonce: 9 }))));
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N12: a session's calls are bounded -----
+
+#[test]
+// the sessions guard is intentionally held across awaits to keep the calls waiting
+#[allow(clippy::await_holding_lock)]
+fn a_session_runs_a_bounded_number_of_calls_at_once() {
+    rt().block_on(async {
+        let limits = ServerLimits {
+            max_calls: 2,
+            ..ServerLimits::default()
+        };
+        let setup = setup_with(limits, "9.9.9").await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let token = paired_token(&setup, "desk-1");
+        let io = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token))
+            .await
+            .into_io();
+        let (mut reader, mut writer) = (io.reader, io.writer);
+        let call = |id: u64| {
+            ControlFrame::Call(super::protocol::Call {
+                id,
+                cmd: "follow.subscribe".into(),
+                args: follow_args(&chat_id, None),
+            })
+        };
+        // each call waits for the chat sessions
+        let held = setup.test_host.chat_sessions.lock().unwrap();
+        for id in 1..=3 {
+            protocol::write_frame(&mut writer, &call(id)).await.unwrap();
+        }
+        match next_reply_frame(&mut reader, Duration::from_secs(5)).await {
+            Some(ControlFrame::Reply(r)) => {
+                assert_eq!(r.id, 3);
+                assert_eq!(r.outcome.unwrap_err().code, ControlErrorCode::Unavailable);
+            }
+            other => panic!("expected the third call's refusal, got {other:?}"),
+        }
+        drop(held);
+        let mut done = Vec::new();
+        for _ in 0..2 {
+            if let Some(ControlFrame::Reply(r)) =
+                next_reply_frame(&mut reader, Duration::from_secs(5)).await
+            {
+                assert!(r.outcome.is_ok(), "{r:?}");
+                done.push(r.id);
+            }
+        }
+        done.sort_unstable();
+        assert_eq!(done, [1, 2]);
+        protocol::write_frame(&mut writer, &call(4)).await.unwrap();
+        assert!(matches!(
+            next_reply_frame(&mut reader, Duration::from_secs(5)).await,
+            Some(ControlFrame::Reply(r)) if r.id == 4 && r.outcome.is_ok()
+        ));
+        setup.shutdown().await;
+    });
+}
+
+// ----- P8R-N9: a follower hears of a new stream -----
+
+fn followed_session(
+    setup: &Setup,
+    sessions: &Arc<crate::agent::session::AgentSessions>,
+    chat_id: &str,
+) -> Arc<crate::agent::runner::Session> {
+    let hub = sessions.follow_hub();
+    crate::agent::transport_tests::open_test_session(
+        sessions,
+        crate::serve::SERVE_LABEL,
+        chat_id,
+        &setup._vault,
+        Arc::new(move |env| hub.publish(&env)),
+    )
+}
+
+async fn push_notices(session: &crate::agent::runner::Session, count: u64) {
+    let goal = session.log.head() + count;
+    for i in 0..count {
+        session.log.push(notice(&format!("notice {i}")));
+    }
+    while session.log.head() < goal {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[test]
+fn a_follower_is_resynced_when_its_chat_gets_a_new_session() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = empty_sessions(&setup);
+        let token = paired_token(&setup, "desk-1");
+        let first = followed_session(&setup, &sessions, &chat_id);
+        push_notices(&first, 5).await;
+        let mut client = welcomed(&setup, Hello::with_token("desk-1", "Desk", &token)).await;
+        client
+            .subscribe("follow", follow_args(&chat_id, Some(5)))
+            .await
+            .unwrap();
+        let mut reader = client.into_io().reader;
+        let _ = sessions.close(crate::serve::SERVE_LABEL, &chat_id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = followed_session(&setup, &sessions, &chat_id);
+        push_notices(&second, 3).await;
+        let mut resyncs = Vec::new();
+        while let Ok(Ok(Some(frame))) = tokio::time::timeout(
+            Duration::from_secs(1),
+            protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await
+        {
+            if let ControlFrame::Subscribed(s) = frame {
+                resyncs.push(to_json(s.snapshot));
+            }
+        }
+        assert_eq!(resyncs.len(), 1, "told once: {resyncs:?}");
+        assert_eq!(resyncs[0]["resync"], true);
+        assert_eq!(resyncs[0]["stream"], second.log.stream());
+        // the pane then follows from now on (`startFollow` in remote-chat.ts) and is not told again
+        let from_now = wire(&super::protocol::FollowSubscribeArgs {
+            chat_id: chat_id.clone(),
+            after_seq: None,
+            stream: None,
+        });
+        // or goes on from the snapshot: it gets what came since, and no second resync
+        let from_there = wire(&super::protocol::FollowSubscribeArgs {
+            chat_id: chat_id.clone(),
+            after_seq: resyncs[0]["afterSeq"].as_u64(),
+            stream: resyncs[0]["stream"].as_str().map(str::to_string),
+        });
+        let on = call_cmd(&setup, "follow.subscribe", "desk-1", from_there).await;
+        let on = to_json(on.unwrap());
+        assert_eq!(on["resync"], false, "{on}");
+        let since = resyncs[0]["afterSeq"].as_u64().unwrap() + 1..=3;
+        let got: Vec<u64> = on["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, since.collect::<Vec<_>>());
+        let again = call_cmd(&setup, "follow.subscribe", "desk-1", from_now).await;
+        let again = to_json(again.unwrap());
+        assert_eq!(again["resync"], false);
+        assert_eq!(again["afterSeq"], 3);
+        setup.shutdown().await;
+    });
+}
+
+/// A desktop that is told `unauthorized` stops connecting and asks to be paired again: that is not
+/// the answer to a device store that cannot be read for a moment.
+#[test]
+fn an_unreadable_device_store_is_no_refusal_of_the_device() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = paired_token(&setup, "desk-1");
+        let hello = || Hello::with_token("desk-1", "Desk", &token);
+        let path = devices::devices_path(&setup.data_dir);
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let error = connect_hello(&setup, hello()).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            protocol::ControlErrorCode::Unavailable,
+            "{error:?}"
+        );
+        std::fs::write(&path, good).unwrap();
+        welcomed(&setup, hello()).await;
+        setup.shutdown().await;
+    });
+}
+
+#[test]
+fn a_seq_of_another_stream_asks_for_a_resync_however_long_the_new_one_is() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = empty_sessions(&setup);
+        let session = followed_session(&setup, &sessions, &chat_id);
+        push_notices(&session, 8).await;
+        let ask = |stream: Option<String>| {
+            call_cmd(
+                &setup,
+                "follow.subscribe",
+                "desk-1",
+                wire(&super::protocol::FollowSubscribeArgs {
+                    chat_id: chat_id.clone(),
+                    after_seq: Some(5),
+                    stream,
+                }),
+            )
+        };
+        // the host restarted: the desktop was at 5 of the stream before
+        let other = to_json(ask(Some("before-the-restart".into())).await.unwrap());
+        assert_eq!(other["resync"], true);
+        assert_eq!(other["events"], serde_json::json!([]));
+        assert_eq!(other["afterSeq"], 8);
+        let same = to_json(ask(Some(session.log.stream().into())).await.unwrap());
+        assert_eq!(same["resync"], false);
+        assert_eq!(same["events"].as_array().unwrap().len(), 3);
         setup.shutdown().await;
     });
 }

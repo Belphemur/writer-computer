@@ -117,8 +117,37 @@ struct LogInner {
     closed: bool,
 }
 
+impl FollowTail {
+    /// The tail of a chat with no session.
+    pub fn none(after_seq: u64) -> Self {
+        Self {
+            state: AgentSessionState::Ended,
+            events: Vec::new(),
+            gap: after_seq > 0,
+            head: 0,
+            stream: None,
+        }
+    }
+}
+
+/// What a follower gets at once: see [`AgentSessions::follow_snapshot`].
+#[derive(Debug)]
+pub struct FollowTail {
+    pub state: AgentSessionState,
+    /// The events after the asked seq.
+    pub events: Vec<AgentEventEnvelope>,
+    /// They do not continue what the follower has: it reads the note.
+    pub gap: bool,
+    /// The highest published seq (0 with no session).
+    pub head: u64,
+    /// The stream the seqs belong to (`None` with no session).
+    pub stream: Option<String>,
+}
+
 pub struct EventLog {
     chat_id: String,
+    /// Names this log's `seq` numbering: another log of the same chat counts from 1 again.
+    stream: String,
     sink: Sink,
     inner: Mutex<LogInner>,
     wake: Condvar,
@@ -129,6 +158,7 @@ impl EventLog {
     pub fn new(chat_id: String, sink: Sink, spawner: &Spawner) -> std::io::Result<Arc<EventLog>> {
         let log = Arc::new(EventLog {
             chat_id,
+            stream: uuid::Uuid::new_v4().to_string(),
             sink,
             inner: Mutex::new(LogInner {
                 next_seq: 1,
@@ -142,6 +172,10 @@ impl EventLog {
         let pump = Arc::clone(&log);
         spawner.spawn("agent-events", move |_| pump.pump())?;
         Ok(log)
+    }
+
+    pub fn stream(&self) -> &str {
+        &self.stream
     }
 
     pub fn push(&self, event: AgentEvent) {
@@ -198,6 +232,12 @@ impl EventLog {
     /// skips an event its note read has not seen.
     pub fn head(&self) -> u64 {
         self.inner.lock().published
+    }
+
+    /// Has every pushed event left through the sink?
+    fn delivered(&self) -> bool {
+        let g = self.inner.lock();
+        g.published + 1 == g.next_seq
     }
 
     /// `(events after after_seq, resync)`: `resync` is true when the requested seq can no longer
@@ -473,6 +513,11 @@ pub struct StartedIds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected(pub String);
 
+/// The rejections a caller tells apart (the Matrix gateway words them for a chat room), beside
+/// `chat_store::handoff_in_progress_message`.
+pub const AGENT_UNAVAILABLE: &str = "agent is not available";
+pub const OTHER_PROJECT: &str = "this chat belongs to another project";
+
 /// Chats of a project that run a turn or wait on a permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectBusy {
@@ -552,6 +597,43 @@ impl AgentSessions {
     /// The one-at-a-time gate of the model-list probe (`agent_list_models`).
     pub fn model_probes(&self) -> &Probes {
         &self.shared.model_probes
+    }
+
+    /// Asks the backend's program for its models and keeps the answer (`model_cache`): the one
+    /// path of the desktop command and the headless host. Blocking: it runs the program. A failure
+    /// is a few words for the user; its class is logged.
+    pub fn list_models(
+        &self,
+        backend: &Backend,
+        override_path: Option<&str>,
+        data_dir: Option<&Path>,
+    ) -> Result<Vec<backend::AgentModel>, String> {
+        let kept = || data_dir.and_then(|dir| super::model_cache::read(dir, backend.id));
+        // two callers that meet share one probe of the same program (`Probes`)
+        let listed = self
+            .model_probes()
+            .run(override_path.unwrap_or(""), kept, || {
+                let spawner = self.spawner();
+                let program = backend
+                    .ops()
+                    .find(&spawner, override_path)
+                    .ok_or_else(|| "the program was not found".to_string())?;
+                let injected = self.ports().credentials().injected_env_for(backend.id);
+                super::model_cache::ask_and_keep(
+                    backend.ops(),
+                    &spawner,
+                    &program,
+                    data_dir,
+                    backend.id,
+                    &injected,
+                )
+                .map_err(|failure| failure.describe().to_string())
+            });
+        match &listed {
+            Ok(models) => log::debug!(target: "agent", "agent: {} models listed", models.len()),
+            Err(why) => log::warn!(target: "agent", "agent: model list failed: {why}"),
+        }
+        listed
     }
 
     /// The registry the agent emits its points through (`api.rs`).
@@ -790,6 +872,7 @@ impl AgentSessions {
         // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
         if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {
             info.version = route_memory::known_version(
+                self.shared.spawn.identity().as_deref(),
                 app_data,
                 backend.id,
                 info.path.as_deref().map(Path::new),
@@ -797,13 +880,11 @@ impl AgentSessions {
             );
         }
         let project = self.shared.ports.project();
-        if settings.permission_mode == AgentPermissionMode::Manual {
-            if let Some(mode) =
-                project.project_permission_mode(&p.root, req.project_path.as_deref())
-            {
-                settings.permission_mode = mode;
-            }
-        }
+        settings.permission_mode = self.permission_mode_for(
+            &p.root,
+            req.project_path.as_deref(),
+            settings.permission_mode,
+        );
         // The chat's backend: its adapter names the tools, takes the MCP server and renders the
         // roles.
         let add_dirs = if cwd != p.root {
@@ -1122,7 +1203,7 @@ impl AgentSessions {
                 .ask(&BACKENDS, &id.to_string())
                 .ok_or_else(|| {
                     Rejected(format!(
-                        "the {id} agent is not available: turn it on in Settings > Features"
+                        "the {id} {AGENT_UNAVAILABLE}: turn it on in Settings > Features"
                     ))
                 }),
         }
@@ -1144,10 +1225,11 @@ impl AgentSessions {
         label: &str,
         chat_id: &str,
         after_seq: u64,
-    ) -> (AgentSessionState, Vec<AgentEventEnvelope>, bool, u64) {
+        stream: Option<&str>,
+    ) -> FollowTail {
         match self.get(label, chat_id) {
-            Ok(s) => s.follow_snapshot(after_seq),
-            Err(_) => (AgentSessionState::Ended, Vec::new(), after_seq > 0, 0),
+            Ok(s) => s.follow_snapshot(after_seq, stream),
+            Err(_) => FollowTail::none(after_seq),
         }
     }
 
@@ -1170,7 +1252,9 @@ impl AgentSessions {
 
     pub fn start(&self, mut p: StartParams) -> Result<StartedIds, Rejected> {
         if self.handoff_held(&p.request.chat_id) {
-            return Err(Rejected("a handoff is in progress for this chat".into()));
+            return Err(Rejected(
+                super::chat_store::handoff_in_progress_message().into(),
+            ));
         }
         // The one follow hook: every envelope leaves the pump through the existing sink, so the
         // hub sees the merged, seq-numbered stream in order.
@@ -1218,7 +1302,7 @@ impl AgentSessions {
                 return Err(Rejected("this chat belongs to another window".into()));
             }
             if s.project_path != req.project_path {
-                return Err(Rejected("this chat belongs to another project".into()));
+                return Err(Rejected(OTHER_PROJECT.into()));
             }
         }
         let existing = existing.filter(|s| !s.is_terminal());
@@ -1404,7 +1488,9 @@ impl AgentSessions {
         context: &[ContextRef],
     ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
         if self.handoff_held(chat_id) {
-            return Err(Rejected("a handoff is in progress for this chat".into()));
+            return Err(Rejected(
+                super::chat_store::handoff_in_progress_message().into(),
+            ));
         }
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;
@@ -1555,6 +1641,24 @@ impl AgentSessions {
             .unwrap_or_default())
     }
 
+    /// Stop the chat's turn and wait until it has ended and its last event has left through the
+    /// sink (the note's writer has the partial answer), for at most the time after which an
+    /// interrupt with no answer kills the process. The one quiesce of a handoff, on both sides.
+    /// The messages that waited for the turn are told undelivered on the same stream, so the note
+    /// keeps them as not sent. `true`: a turn was stopped.
+    pub fn quiesce(&self, label: &str, chat_id: &str) -> bool {
+        let Ok(Some(session)) = self.find(label, chat_id) else {
+            return false;
+        };
+        let answer = session.cancel();
+        session.report_dropped(answer.dropped);
+        let until = Instant::now() + self.shared.timing.cancel_grace + Duration::from_secs(1);
+        while (session.is_working() || !session.log.delivered()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        answer.stopped
+    }
+
     #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments, one line each
     pub fn permission(
         &self,
@@ -1581,6 +1685,24 @@ impl AgentSessions {
         self.get(label, chat_id)?
             .answer_question(request_id, answers)
             .map_err(Rejected)
+    }
+
+    /// The mode a chat of `project_path` runs with when the setting says `mode`: a project's own
+    /// mode applies while the setting is `Manual`.
+    pub fn permission_mode_for(
+        &self,
+        root: &std::path::Path,
+        project_path: Option<&str>,
+        mode: AgentPermissionMode,
+    ) -> AgentPermissionMode {
+        if mode != AgentPermissionMode::Manual {
+            return mode;
+        }
+        self.shared
+            .ports
+            .project()
+            .project_permission_mode(root, project_path)
+            .unwrap_or(mode)
     }
 
     pub fn set_permission_mode(
@@ -1793,6 +1915,48 @@ pub fn validate_context(root: &Path, refs: &[ContextRef]) -> Result<(), String> 
     Ok(())
 }
 
+/// A log whose pump is inside the sink with the first event: what is pushed from then on stays in
+/// the outbox until [`Self::release`], however the threads are scheduled.
+#[cfg(test)]
+pub(crate) struct HeldLog {
+    pub log: Arc<EventLog>,
+    pub sent: std::sync::mpsc::Receiver<AgentEventEnvelope>,
+    go: Sender<()>,
+}
+
+#[cfg(test)]
+impl HeldLog {
+    pub fn new(chat_id: &str, first: AgentEvent) -> Self {
+        let (entered_tx, entered) = channel();
+        let (go, wait) = channel();
+        let (out, sent) = channel();
+        let held = Mutex::new(Some(wait));
+        let sink: Sink = Arc::new(move |e| {
+            if let Some(wait) = held.lock().take() {
+                let _ = entered_tx.send(());
+                let _ = wait.recv();
+            }
+            let _ = out.send(e);
+        });
+        let log = EventLog::new(chat_id.into(), sink, &Spawner::detached()).unwrap();
+        log.push(first);
+        entered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the pump took the first event");
+        Self { log, sent, go }
+    }
+
+    pub fn release(&self) {
+        let _ = self.go.send(());
+    }
+
+    pub fn next(&self) -> AgentEventEnvelope {
+        self.sent
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a published event")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1846,22 +2010,8 @@ mod tests {
 
     #[test]
     fn pending_text_deltas_of_one_block_merge() {
-        // hold the pump off by taking the inner lock while pushing is not possible, so use a
-        // sink that blocks the pump on the first event
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let (out_tx, out_rx) = mpsc::channel();
-        let gate_rx = Mutex::new(gate_rx);
-        let out_tx = Mutex::new(out_tx);
-        let first = std::sync::atomic::AtomicBool::new(true);
-        let sink: Sink = Arc::new(move |e| {
-            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                let _ = gate_rx.lock().recv();
-            }
-            let _ = out_tx.lock().send(e);
-        });
-        let log = EventLog::new("c".into(), sink, &Spawner::detached()).unwrap();
-        log.push(delta("m", 0, "x")); // taken by the pump, blocked in the sink
-        std::thread::sleep(Duration::from_millis(100));
+        let held = HeldLog::new("c", delta("m", 0, "x")); // with the pump: not merged into
+        let log = &held.log;
         log.push(delta("m", 0, "a"));
         log.push(delta("m", 0, "b"));
         log.push(delta("m", 1, "c")); // other block: no merge
@@ -1871,9 +2021,9 @@ mod tests {
             text: "ab".into(),
         });
         log.push(delta("m", 0, "d")); // after a non-delta: no merge across it
-        gate_tx.send(()).unwrap();
+        held.release();
         log.close();
-        let got = collect(&out_rx);
+        let got: Vec<_> = (0..5).map(|_| held.next()).collect();
         let texts: Vec<String> = got
             .iter()
             .map(|e| match &e.event {

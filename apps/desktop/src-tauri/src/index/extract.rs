@@ -56,7 +56,7 @@ pub(crate) fn run(
         return Err(e);
     }
     // an unreadable file is a file the extractor cannot read: named only
-    let Ok(bytes) = std::fs::read(abs) else {
+    let Ok(bytes) = crate::open_folder::read(abs) else {
         log_named_only::<()>(kind, &Err(ExtractError::Malformed));
         return Err(ExtractError::Malformed);
     };

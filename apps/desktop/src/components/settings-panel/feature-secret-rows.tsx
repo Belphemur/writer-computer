@@ -1,8 +1,8 @@
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { confirmAction } from "@/lib/tauri";
 import type { FeatureSecretDecl } from "@/lib/features/types";
 import { useFeatureSecretsStore } from "@/stores/feature-secrets-store";
-import { onSecretEntryDone } from "@/stores/secrets-store";
+import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
 import { BUTTON, ROW } from "./secret-form";
 
 /** The "Secrets" group of a feature in Settings > Features: one row per declared secret with a
@@ -25,18 +25,9 @@ export function FeatureSecretRows({
 
   useEffect(() => {
     void refresh(featureId);
-    // the entry window stored a value: read which keys are set again
-    let off: (() => void) | null = null;
-    let gone = false;
-    onSecretEntryDone(() => void refresh(featureId)).then(
-      (un) => (gone ? un() : (off = un)),
-      () => {},
-    );
-    return () => {
-      gone = true;
-      off?.();
-    };
   }, [refresh, featureId]);
+  // the entry window stored a value: read which keys are set again
+  useSecretEntryDone(useCallback(() => void refresh(featureId), [refresh, featureId]));
 
   async function clear(secret: FeatureSecretDecl) {
     const ok = await confirmAction(

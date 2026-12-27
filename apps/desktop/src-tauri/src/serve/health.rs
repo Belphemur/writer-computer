@@ -1,12 +1,14 @@
 //! The headless host's health record (`SPECs/server-mode-spec.md` 2.1): the serving process
 //! writes `<data-dir>/control/health.json` (0600, atomic) every 5 s while the vault is open with
-//! `{ pid, vault, vaultOpen, lastTickMs, addr, startedAt }` (no note content), and
-//! `writer serve health` checks it.
+//! `{ pid, vault, vaultOpen, vaultError?, lastTickMs, addr, startedAt }` (no note content), and
+//! `writer serve health` checks it. `vaultOpen: false` without a `vaultError` is a vault that is
+//! still opening.
 //!
 //! The health check probes the control listener's TCP `addr` (a wildcard bind through loopback:
 //! `0.0.0.0` → `127.0.0.1`, `::` → `::1`) as a liveness check only, never TLS or a token.
 
 use crate::features::recovery::now_ms;
+use crate::features::runtime::Recovery;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,24 @@ pub const TICK: Duration = Duration::from_secs(5);
 /// How old `lastTickMs` may be for [`check_data_dir`] to accept the record.
 pub const FRESH_MS: u64 = 15_000;
 pub const FILE: &str = "health.json";
+/// What the check answers while the host is up and its vault still opens (the first index scan of
+/// a large vault takes minutes). The desktop's setup tells it from a host that is not up yet.
+pub const VAULT_OPENING: &str = "the vault is not open yet: it is still being read";
+/// What the check answers, before the reason, while the host is up and its vault failed to open.
+pub const VAULT_FAILED: &str = "the vault is not open: ";
+
+/// The vault folder is not there (an unmounted disk, a network mount that dropped): the one
+/// failure the host ends by itself, by opening the vault again once the folder is back.
+pub const VAULT_MISSING: &str = "the vault folder is missing";
+
+/// What the host knows of its vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vault {
+    Opening,
+    Open,
+    /// One of the fixed reasons of `workspace::bootstrap`, or [`VAULT_MISSING`]: never a path.
+    Failed(String),
+}
 
 /// `<data-dir>/control/health.json`.
 pub fn health_path(data_dir: &Path) -> PathBuf {
@@ -33,10 +53,32 @@ pub struct HealthRecord {
     /// The vault root (documented field only; no note content).
     pub vault: String,
     pub vault_open: bool,
+    /// Why the vault is not open; absent while it is open or still opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_error: Option<String>,
     pub last_tick_ms: u64,
     /// The bound control listener address (`server.local_addr()`), used by `probe_listener`.
     pub addr: String,
     pub started_at: u64,
+    /// What this start turned off by itself, under the names of `host.info`. The host is up
+    /// either way, so the check does not fail for it.
+    #[serde(default)]
+    pub safe_mode: bool,
+    #[serde(default)]
+    pub crash_disabled: Vec<String>,
+}
+
+impl HealthRecord {
+    fn set_vault(&mut self, vault: Vault) {
+        self.vault_open = vault == Vault::Open;
+        self.vault_error = match vault {
+            Vault::Failed(why) => Some(why),
+            Vault::Opening | Vault::Open => None,
+        };
+        if self.vault_open {
+            self.last_tick_ms = now_ms();
+        }
+    }
 }
 
 fn ensure_control_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
@@ -93,11 +135,14 @@ pub fn check_record(
     now_ms: u64,
     alive: impl FnOnce(u32) -> bool,
 ) -> Result<(), String> {
-    if !record.vault_open {
-        return Err("the vault is not open".into());
-    }
     if record.pid == 0 || !alive(record.pid) {
         return Err("the host process is not running".into());
+    }
+    if let Some(why) = &record.vault_error {
+        return Err(format!("{VAULT_FAILED}{why}"));
+    }
+    if !record.vault_open {
+        return Err(VAULT_OPENING.into());
     }
     if now_ms.abs_diff(record.last_tick_ms) > FRESH_MS {
         return Err("the health record is stale".into());
@@ -137,13 +182,17 @@ pub fn probe_listener(addr: &str) -> Result<(), String> {
 /// alive, the vault is open and the control listener accepts a TCP connection on `addr`.
 pub fn check_data_dir(data_dir: &Path) -> Result<(), String> {
     let record = read_record(data_dir)?;
-    check_record(&record, now_ms(), crate::logging::pid_alive)?;
-    probe_listener(&record.addr)
+    let checked = check_record(&record, now_ms(), crate::logging::pid_alive);
+    // a closed record can be the one of an earlier run: only a host that is up says "not open"
+    if checked.is_ok() || !record.vault_open {
+        probe_listener(&record.addr)?;
+    }
+    checked
 }
 
-/// The serving process's health writer: writes the record immediately when the vault opens,
-/// refreshes `lastTickMs` every [`TICK`] while it is open, and on [`HealthReporter::close`]
-/// writes `vaultOpen: false` and stops advancing `lastTickMs`.
+/// The serving process's health writer: refreshes `lastTickMs` every [`TICK`] while the vault is
+/// open ([`HealthHandle::set_vault`] says so), and on [`HealthReporter::close`] writes
+/// `vaultOpen: false` and stops advancing `lastTickMs`.
 pub struct HealthReporter {
     data_dir: PathBuf,
     record: Arc<Mutex<HealthRecord>>,
@@ -162,29 +211,37 @@ pub struct HealthHandle {
 }
 
 impl HealthHandle {
-    /// Mark the vault open (written now, and the ticker keeps `lastTickMs` fresh) or closed. A
-    /// late report after [`HealthReporter::close`] never reopens the record.
-    pub fn set_vault_open(&self, open: bool) {
-        if open && self.stopped.load(Ordering::SeqCst) {
+    /// Report the vault's state (written now; while it is open the ticker keeps `lastTickMs`
+    /// fresh). A late report after [`HealthReporter::close`] never changes the record.
+    pub fn set_vault(&self, vault: Vault) {
+        if self.stopped.load(Ordering::SeqCst) {
             return;
         }
         let snapshot = {
             let mut r = self.record.lock();
-            r.vault_open = open;
-            if open {
-                r.last_tick_ms = now_ms();
-            }
+            r.set_vault(vault);
             r.clone()
         };
         if let Err(e) = write_record(&self.data_dir, &snapshot) {
             log::warn!(target: "serve", "health record could not be written: {e}");
         }
     }
+
+    /// Is the vault closed because its folder went away?
+    pub fn vault_missing(&self) -> bool {
+        self.record.lock().vault_error.as_deref() == Some(VAULT_MISSING)
+    }
 }
 
 impl HealthReporter {
-    pub fn new(data_dir: PathBuf, vault: String, addr: String) -> Self {
-        Self::with_tick(data_dir, vault, addr, TICK)
+    pub fn new(data_dir: PathBuf, vault: String, addr: String, recovery: Recovery) -> Self {
+        let reporter = Self::with_tick(data_dir, vault, addr, TICK);
+        {
+            let mut record = reporter.record.lock();
+            record.safe_mode = recovery.safe_mode;
+            record.crash_disabled = recovery.crash_disabled;
+        }
+        reporter
     }
 
     pub fn with_tick(data_dir: PathBuf, vault: String, addr: String, tick: Duration) -> Self {
@@ -195,9 +252,12 @@ impl HealthReporter {
                 pid: std::process::id(),
                 vault,
                 vault_open: false,
+                vault_error: None,
                 last_tick_ms: now,
                 addr,
                 started_at: now,
+                safe_mode: false,
+                crash_disabled: Vec::new(),
             })),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -246,12 +306,11 @@ impl HealthReporter {
                             if r.vault_open {
                                 if Path::new(&r.vault).is_dir() {
                                     r.last_tick_ms = now_ms();
-                                    write = true;
                                 } else {
-                                    // the vault folder disappeared: report it closed
-                                    r.vault_open = false;
-                                    write = true;
+                                    log::error!(target: "serve", "{VAULT_MISSING}");
+                                    r.set_vault(Vault::Failed(VAULT_MISSING.into()));
                                 }
+                                write = true;
                             }
                             r.clone()
                         };
@@ -274,22 +333,8 @@ impl HealthReporter {
         }
     }
 
-    /// The vault is open: write the record now and tick every `tick` while it stays open.
-    pub fn open(&mut self) {
-        let snapshot = {
-            let mut r = self.record.lock();
-            r.vault_open = true;
-            r.last_tick_ms = now_ms();
-            r.clone()
-        };
-        if let Err(e) = write_record(&self.data_dir, &snapshot) {
-            log::warn!(target: "serve", "health record could not be written: {e}");
-        }
-        self.spawn_ticker();
-    }
-
     /// The vault closed: stop the ticker, write `vaultOpen: false` without advancing
-    /// `lastTickMs`.
+    /// `lastTickMs`. Why it was closed before (when it was) stays in the record.
     pub fn close(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
@@ -315,9 +360,12 @@ mod tests {
             pid: 42,
             vault: "/vault".into(),
             vault_open: true,
+            vault_error: None,
             last_tick_ms: now,
             addr: "127.0.0.1:8443".into(),
             started_at: now - 1000,
+            safe_mode: false,
+            crash_disabled: Vec::new(),
         }
     }
 
@@ -330,10 +378,19 @@ mod tests {
             .unwrap_err()
             .contains("stale"));
         let mut closed = record(now);
-        closed.vault_open = false;
+        closed.set_vault(Vault::Opening);
         assert!(check_record(&closed, now, |_| true)
             .unwrap_err()
-            .contains("not open"));
+            .contains("still being read"));
+        // a failed open says why, a stopped host that it is not running whatever its vault was
+        closed.set_vault(Vault::Failed("the file watcher could not start".into()));
+        assert_eq!(
+            check_record(&closed, now, |_| true).unwrap_err(),
+            "the vault is not open: the file watcher could not start"
+        );
+        assert!(check_record(&closed, now, |_| false)
+            .unwrap_err()
+            .contains("not running"));
         assert!(check_record(&record(now), now, |_| false)
             .unwrap_err()
             .contains("not running"));
@@ -376,7 +433,8 @@ mod tests {
             "127.0.0.1:8443".into(),
             Duration::from_millis(40),
         );
-        reporter.open();
+        reporter.start();
+        reporter.handle().set_vault(Vault::Open);
         let path = health_path(dir.path());
         let opened: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(opened.vault_open);
@@ -467,6 +525,30 @@ mod tests {
     }
 
     #[test]
+    fn a_start_in_safe_mode_says_so_in_the_record_and_is_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let recovery = Recovery {
+            safe_mode: true,
+            crash_disabled: vec!["gateway".into()],
+        };
+        let mut reporter = HealthReporter::new(
+            dir.path().into(),
+            dir.path().to_string_lossy().into_owned(),
+            listener.local_addr().unwrap().to_string(),
+            recovery,
+        );
+        reporter.start();
+        reporter.handle().set_vault(Vault::Open);
+        let raw = std::fs::read(health_path(dir.path())).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["safeMode"], true);
+        assert_eq!(json["crashDisabled"][0], "gateway");
+        assert!(check_data_dir(dir.path()).is_ok());
+        reporter.close();
+    }
+
+    #[test]
     fn check_data_dir_rejects_a_stale_record_and_accepts_a_fresh_one() {
         let dir = tempfile::tempdir().unwrap();
         let now = now_ms();
@@ -474,9 +556,12 @@ mod tests {
             pid: std::process::id(),
             vault: "/vault".into(),
             vault_open: true,
+            vault_error: None,
             last_tick_ms: now.saturating_sub(FRESH_MS + 1_000),
             addr: "127.0.0.1:8443".into(),
             started_at: now.saturating_sub(10_000),
+            safe_mode: false,
+            crash_disabled: Vec::new(),
         };
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).unwrap_err().contains("stale"));
@@ -485,20 +570,23 @@ mod tests {
         record.addr = listener.local_addr().unwrap().to_string();
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).is_ok());
-        // a closed listener fails health even when the record is fresh
-        let addr = record.addr.clone();
-        drop(listener);
-        let err = check_data_dir(dir.path()).unwrap_err();
-        assert!(err.contains("not accepting"), "{err}");
-        // a closed listener on a reserved ephemeral port fails health closed
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = free.local_addr().unwrap();
-        drop(free);
-        record.addr = closed_addr.to_string();
-        record.last_tick_ms = now;
+        // a closed listener fails health even when the record is fresh (port 1: a port released
+        // by this process could be taken again by another test)
+        record.addr = "127.0.0.1:1".into();
         write_record(dir.path(), &record).unwrap();
         let err = check_data_dir(dir.path()).unwrap_err();
         assert!(err.contains("not accepting"), "{err}");
+        drop(listener);
+        // the record an earlier run left is no host whose vault is opening
+        record.vault_open = false;
+        write_record(dir.path(), &record).unwrap();
+        let err = check_data_dir(dir.path()).unwrap_err();
+        assert!(err.contains("not accepting"), "{err}");
+        let up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        record.addr = up.local_addr().unwrap().to_string();
+        write_record(dir.path(), &record).unwrap();
+        assert_eq!(check_data_dir(dir.path()).unwrap_err(), VAULT_OPENING);
+        record.vault_open = true;
         // a wildcard bind is probed through loopback
         let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let wildcard_addr = wildcard.local_addr().unwrap();
@@ -510,7 +598,6 @@ mod tests {
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).is_ok());
         drop(wildcard);
-        let _ = addr;
     }
     #[test]
     fn start_reports_closed_until_the_bootstrap_opens_and_closes_when_the_root_disappears() {
@@ -531,7 +618,7 @@ mod tests {
             !record.vault_open,
             "start is closed until bootstrap succeeds"
         );
-        handle.set_vault_open(true);
+        handle.set_vault(Vault::Open);
         let record: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(record.vault_open);
         std::fs::remove_dir_all(&vault).unwrap();
@@ -540,6 +627,8 @@ mod tests {
             let record: HealthRecord =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             if !record.vault_open {
+                assert_eq!(record.vault_error.as_deref(), Some(VAULT_MISSING));
+                assert!(handle.vault_missing());
                 break;
             }
             assert!(
@@ -551,7 +640,7 @@ mod tests {
         // a late report after close never reopens it
         let late = reporter.handle();
         reporter.close();
-        late.set_vault_open(true);
+        late.set_vault(Vault::Open);
         let record: HealthRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(!record.vault_open);
     }

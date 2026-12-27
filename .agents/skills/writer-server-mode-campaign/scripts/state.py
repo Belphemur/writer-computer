@@ -39,7 +39,16 @@ import sys
 import tempfile
 from pathlib import Path
 
-DEFAULT_STATE = Path.home() / "workspace/writer-computer/.claude/worktrees/server-mode-state.md"
+
+def worktrees_dir() -> Path:
+    """`.claude/worktrees` (git-ignored) of the main checkout this script is in, or in a worktree of."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / ".git").is_dir():  # a worktree has a file there
+            return parent / ".claude" / "worktrees"
+    return Path.cwd()
+
+
+DEFAULT_STATE = worktrees_dir() / "server-mode-state.md"
 
 UPDATED_RE = re.compile(r"^Last updated: ", re.M)
 UPDATED_SUFFIX = " (check `date` — edit this line whenever you touch the file)."

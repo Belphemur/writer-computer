@@ -95,7 +95,9 @@ pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
-pub use host::{Host, HostKind, TauriHost};
+#[cfg(test)]
+pub(crate) use host::HostGuard;
+pub use host::{Host, HostKind, TauriHost, HOST_ENV};
 #[allow(unused_imports)]
 pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 #[allow(unused_imports)]
@@ -469,8 +471,15 @@ pub trait Feature: Send + Sync {
 
     /// Flush a host-owned chat's pending note write before the control channel reads the note
     /// (the gateway's host agent flushes its `ChatNoteWriter` slot past the debounce). The
-    /// neutral seam beside [`close_host_chat`], walked the same way.
-    fn flush_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
+    /// neutral seam beside [`close_host_chat`], walked the same way. `Err`: the chat could not be
+    /// saved, so the note on disk is older than the chat.
+    fn flush_host_chat(
+        &self,
+        _host: &dyn Host,
+        _chat_id: &str,
+    ) -> Result<(), crate::agent::chat_store::ChatStoreError> {
+        Ok(())
+    }
 
     /// A host-owned chat note changed through the control channel (archive/delete from a paired
     /// desktop), where the write is marked as Writer's own and the watcher observer ignores it.
@@ -676,6 +685,8 @@ pub enum Off {
     Itself,
     /// Its parent's switch (the parent's name, for "turned off with Agent").
     WithParent(String),
+    /// No switch: this host does not run the feature ([`HostKind::runs_feature`]).
+    NotHere(HostKind),
 }
 
 /// The manifests of `features` (the unreadable are skipped).
@@ -900,7 +911,8 @@ fn status_of(features: &Features) -> Status {
 }
 
 /// The first finished start on any host: this launch got far enough, the startup counter resets.
-/// Idempotent (it runs for every desktop page load and once the headless host's vault is open).
+/// Idempotent (it runs for every desktop page load, and once on the headless host when it has
+/// lived for a short while or is asked to stop: `serve::cli::READY_AFTER`).
 pub fn mark_ready_host(host: &dyn Host) {
     if let Some(features) = host.features() {
         features.containment.mark_ready();
@@ -1348,7 +1360,7 @@ pub fn default_agent_backend(
     }
 }
 
-/// [`agent_guidance`] for a headless host (`HostKind::Host`), over the live registry: what the
+/// [`agent_guidance`] for a headless host, over every feature it can run (`HostKind::Host`): what the
 /// host's agent sessions tell the agent about the features' tools.
 pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {
     let Some(features) = host.features() else {
@@ -1547,19 +1559,34 @@ pub fn fail_ipc_command_host(host: &dyn Host, id: &str) {
     }
 }
 
-/// Why feature `id` is off, for a process that has no settings layer (the `writer` CLI): reads
-/// the global `config` file in `data_dir`, like [`is_enabled`] over [`Settings`] (the setting,
-/// else the manifest default), through [`off_reason`]. `None` when it is on, and for an id that
-/// is not a registered feature (the CLI never gates what is not a feature).
-pub fn cli_off(data_dir: &Path, id: &str) -> Option<Off> {
+/// Why feature `id` serves nothing on a `host`, for code that has no settings layer (the `writer`
+/// CLI and every tool, in the app or not): the host does not run it
+/// ([`HostKind::runs_feature`]), or it is switched off in the global `config` file in `data_dir`
+/// ([`is_enabled`]'s rule over [`off_reason`]). `None` when it is on, and for an id that is not a
+/// registered feature (the CLI never gates what is not a feature). The one gate of a feature's
+/// commands and tools, whatever route asks (`cli::feature_off`). With no data folder there is no
+/// switch to read: the manifest's default.
+pub fn cli_off(data_dir: Option<&Path>, id: &str, host: HostKind) -> Option<Off> {
     let all = manifests_of(registry());
-    let own = |m: &Manifest| {
-        switch_bool(
-            crate::config::read_global_bool(data_dir, &m.enabled_key()),
-            m,
-        )
-    };
-    off_reason(all.iter().find(|m| m.id == id)?, &all, own)
+    let manifest = all.iter().find(|m| m.id == id)?;
+    if !host.runs_feature(manifest, &all) {
+        return Some(Off::NotHere(host));
+    }
+    off_reason(manifest, &all, |m| cli_switch(data_dir, m))
+}
+
+fn cli_switch(data_dir: Option<&Path>, manifest: &Manifest) -> bool {
+    switch_bool(
+        data_dir.and_then(|d| crate::config::read_global_bool(d, &manifest.enabled_key())),
+        manifest,
+    )
+}
+
+/// The features whose switch is off in the global `config` file, whatever this host runs: the
+/// file kinds a switch gates, which the app reads from its settings the same way, so the app and
+/// the `writer` commands beside it agree on the one index they share.
+pub fn cli_switched_off(data_dir: &Path) -> std::collections::HashSet<String> {
+    switched_off(|m| cli_switch(Some(data_dir), m))
 }
 
 /// The `writer` process has no feature lifecycle: each feature that keeps a piece of state the CLI
@@ -1571,9 +1598,9 @@ pub fn apply_for_cli(data_dir: &Path) {
     git::apply_for_cli(data_dir);
 }
 
-/// [`cli_off`] is `None`.
+/// [`cli_off`] is `None` on the host this process is ([`HostKind::running`]).
 pub fn cli_enabled(data_dir: &Path, id: &str) -> bool {
-    cli_off(data_dir, id).is_none()
+    cli_off(Some(data_dir), id, HostKind::running()).is_none()
 }
 
 /// The bundled skills whose feature is switched off, by name: the sync neither installs nor
@@ -1736,7 +1763,6 @@ pub fn busy<R: Runtime>(app: &AppHandle<R>) -> Vec<Busy> {
         .unwrap_or_default()
 }
 
-/// The started feature's scope (any host: the desktop's `TauriHost` or the headless host).
 /// The agent feature's session store on any host (the one lookup that names the `agent` id).
 pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::AgentSessions>> {
     lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")
@@ -1778,19 +1804,24 @@ pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
 }
 
 /// Flush a host-owned chat's pending note write through whichever live host feature owns its
-/// note writer (the gateway's host agent). No feature names are read here.
-pub fn flush_host_chat(host: &dyn Host, chat_id: &str) {
+/// note writer (the gateway's host agent). No feature names are read here. See
+/// [`Feature::flush_host_chat`].
+pub fn flush_host_chat(
+    host: &dyn Host,
+    chat_id: &str,
+) -> Result<(), crate::agent::chat_store::ChatStoreError> {
     let Some(features) = host.features() else {
-        return;
+        return Ok(());
     };
     for f in registry() {
         let Some(id) = f.manifest().ok().map(|m| m.id) else {
             continue;
         };
         if lifecycle::is_started(&features, &id) {
-            f.flush_host_chat(host, chat_id);
+            f.flush_host_chat(host, chat_id)?;
         }
     }
+    Ok(())
 }
 
 /// Notify whichever live host feature owns `chat_id` that a control-channel chat action changed

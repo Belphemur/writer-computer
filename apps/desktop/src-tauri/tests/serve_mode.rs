@@ -189,7 +189,7 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
             "127.0.0.1:0",
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(fx.root.path().join("stderr")).unwrap())
         .spawn()
         .unwrap();
     let health_path = fx.data.join("control").join("health.json");
@@ -219,6 +219,19 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
         .expect("the health record address parses");
     assert_eq!(bound.ip().to_string(), "127.0.0.1");
     assert_ne!(bound.port(), 0);
+    // stderr says where it listens, what to do next and that the vault opened, and names no path
+    let stderr_of = || std::fs::read_to_string(fx.root.path().join("stderr")).unwrap();
+    wait_for(Duration::from_secs(5), "the vault line", || {
+        stderr_of().contains("the vault is open")
+    });
+    let stderr = stderr_of();
+    assert!(
+        stderr.contains(&format!("listening on {bound} (pair a desktop:")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&canonical_vault_str), "{stderr}");
+    assert!(!stderr.contains(&data_str), "{stderr}");
+    assert!(!stderr.contains(&pairing_code), "{stderr}");
     assert!(record["lastTickMs"].as_u64().unwrap() > 0);
     assert!(record["startedAt"].as_u64().unwrap() > 0);
     let mode = std::fs::metadata(&health_path)
@@ -342,16 +355,17 @@ fn writer_serve_resets_the_startup_counter_so_restarts_never_hit_safe_mode() {
             .spawn()
             .unwrap();
         wait_health_open(&fx, &mut child);
-        let startup: Value =
-            serde_json::from_slice(&std::fs::read(&startup_path).unwrap()).unwrap();
-        assert_eq!(
-            startup["failed"], 0,
-            "round {round}: the ready host reset the startup counter"
-        );
         // SAFETY: `child.id()` is a live child process we spawned.
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         let status = wait_child(&mut child, Duration::from_secs(20));
         assert!(status.success(), "round {round}: {status:?}");
+        // a start that was asked to stop is a good one, however short it lived
+        let startup: Value =
+            serde_json::from_slice(&std::fs::read(&startup_path).unwrap()).unwrap();
+        assert_eq!(
+            startup["failed"], 0,
+            "round {round}: the requested stop reset the startup counter"
+        );
     }
     let logs = log_text(&fx.data);
     assert!(
@@ -359,6 +373,38 @@ fn writer_serve_resets_the_startup_counter_so_restarts_never_hit_safe_mode() {
         "three starts with a ready between never enter safe mode: {logs}"
     );
     assert!(fx.home_entries().is_empty());
+}
+
+/// P12-N4: a host that dies right after each start (native code in a feature's thread) reaches
+/// safe mode instead of restarting for ever.
+#[test]
+fn writer_serve_killed_right_after_two_starts_runs_the_third_in_safe_mode() {
+    let fx = fixture();
+    let data_str = fx.data.to_string_lossy().into_owned();
+    let vault_str = fx.vault.to_string_lossy().into_owned();
+    for round in 0..3 {
+        let mut child = fx
+            .command(&[
+                "serve",
+                "--vault",
+                &vault_str,
+                "--data-dir",
+                &data_str,
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_health_open(&fx, &mut child);
+        assert_eq!(log_text(&fx.data).contains("safe mode"), round == 2);
+        let record = std::fs::read(fx.data.join("control/health.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["safeMode"], round == 2);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }
 
 #[test]

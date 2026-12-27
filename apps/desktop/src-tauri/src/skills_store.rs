@@ -14,6 +14,7 @@
 
 use crate::agent::skills::TwinRelation;
 use crate::fs_entry;
+use crate::open_folder::{self, Folder};
 use crate::skills_spec::{self, Finding};
 use crate::vault_ops;
 use std::collections::BTreeMap;
@@ -330,7 +331,7 @@ fn read_current(dir: &Path, rel: &str) -> Current {
             }
         }
     }
-    match fs_entry::read_capped_nofollow(&path, PLAN_READ_BYTES) {
+    match open_folder::read_capped(&path, PLAN_READ_BYTES) {
         Ok(buf) => Current::of_bytes(&buf),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Current::Absent,
         Err(_) => Current::Opaque {
@@ -378,7 +379,8 @@ pub fn writable_dir(root: &Path, dir_rel: &str) -> bool {
 
 fn base_of(root: &Path, place: &Place) -> Result<(PathBuf, String), StoreError> {
     match place {
-        Place::Vault => Ok((root.to_path_buf(), String::new())),
+        // with its links resolved, as `confine` answers a project's
+        Place::Vault => Ok((vault_ops::settle(root, root)?, String::new())),
         Place::Project(p) => {
             let c = vault_ops::confine(root, p)?;
             let project = crate::agent::project::read(root, &c.rel)
@@ -627,8 +629,8 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     // read up to PLAN_READ_BYTES so that one over the limit can be shortened by this call. A
     // file over even that cannot be patched (its edits would act on a cut text): the call must
     // carry the new body.
-    let buf =
-        fs_entry::read_capped(&file, PLAN_READ_BYTES).map_err(|e| StoreError::Io(e.to_string()))?;
+    let buf = open_folder::read_capped(&file, PLAN_READ_BYTES)
+        .map_err(|e| StoreError::Io(e.to_string()))?;
     let cut = buf.len() as u64 > PLAN_READ_BYTES;
     // the one read of what the write replaces: SKILL.md from these bytes, the other files now
     let mut disk = BTreeMap::from([("SKILL.md".to_string(), Current::of_bytes(&buf))]);
@@ -837,37 +839,17 @@ fn decode_current(buf: Vec<u8>, cut: bool) -> Result<String, StoreError> {
     }
 }
 
-/// A plain folder (never a link) named `name` under `parent`, made when missing.
-fn plain_dir(parent: &Path, name: &str) -> Result<PathBuf, StoreError> {
-    let dir = parent.join(name);
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(dir),
-        Ok(_) => Err(StoreError::Invalid(format!(
-            "{name} is not a plain folder: Writer does not write through a link"
-        ))),
-        Err(_) => fs::create_dir(&dir)
-            .map(|()| dir)
-            .map_err(|e| StoreError::Io(format!("{name}: {e}"))),
-    }
-}
-
-fn write_text(dir: &Path, rel: &str, text: &str) -> Result<(), StoreError> {
-    let target = dir.join(rel);
-    let parent = target.parent().unwrap_or(dir);
-    // each folder of the path is made one by one: none is a link
-    let mut cur = dir.to_path_buf();
-    for c in parent
-        .strip_prefix(dir)
-        .unwrap_or(Path::new(""))
-        .components()
-    {
-        cur = plain_dir(&cur, &c.as_os_str().to_string_lossy())?;
-    }
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| StoreError::Invalid(format!("{rel} has no file name")))?;
-    crate::plugins::write_atomic(parent, &name, text.as_bytes()).map_err(StoreError::Io)
+/// The `.agents/skills` folder of the place `base` of the vault `root`, made when missing. Its links
+/// are resolved up to the place and none is on the way below it, so what is written there goes
+/// through none (`open_folder`), also when one is put there meanwhile.
+fn skills_dir(root: &Path, base: &Path) -> Result<PathBuf, StoreError> {
+    let dir = vault_ops::settle(root, base)?.join(AGENTS_DIR);
+    Folder::make(&dir).map_err(|_| {
+        StoreError::Invalid(format!(
+            "{AGENTS_DIR} is not a plain folder: Writer does not write through a link"
+        ))
+    })?;
+    Ok(dir)
 }
 
 /// Writes a plan: the files first, `SKILL.md` last (a folder without it is not a skill). A write
@@ -880,8 +862,7 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
             plan.name
         )));
     }
-    let skills = plain_dir(&plain_dir(&plan.base, ".agents")?, "skills")?;
-    let dir = skills.join(&plan.name);
+    let dir = skills_dir(&plan.root, &plan.base)?.join(&plan.name);
     if plan.update {
         match fs::symlink_metadata(&dir) {
             Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
@@ -911,16 +892,23 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
             )));
         }
     } else {
-        fs::create_dir(&dir).map_err(|e| StoreError::Io(format!("{}: {e}", plan.name)))?;
+        open_folder::create_dir(&dir).map_err(|e| StoreError::Io(format!("{}: {e}", plan.name)))?;
     }
     // what each file held before, so a failure puts it back (`None`: it did not exist)
     let mut before: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let mut write = |rel: &str, text: &str| -> Result<(), StoreError> {
         let path = dir.join(rel);
         if plan.update {
-            before.push((path, fs::read(dir.join(rel)).ok()));
+            let old = match open_folder::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                // what cannot be put back is not replaced
+                Err(e) => return Err(StoreError::Io(format!("{rel}: {e}"))),
+            };
+            before.push((path.clone(), old));
         }
-        write_text(&dir, rel, text)
+        vault_ops::write_bytes_creating(&path, text.as_bytes())
+            .map_err(|e| StoreError::Io(format!("{rel}: {e}")))
     };
     let result = (|| {
         for (rel, text) in &plan.files {
@@ -931,23 +919,13 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
     if let Err(e) = result {
         if plan.update {
             for (path, old) in before.into_iter().rev() {
-                match old {
-                    Some(bytes) => {
-                        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                            let _ = crate::plugins::write_atomic(
-                                parent,
-                                &name.to_string_lossy(),
-                                &bytes,
-                            );
-                        }
-                    }
-                    None => {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
+                let _ = match old {
+                    Some(bytes) => vault_ops::write_bytes(&path, &bytes),
+                    None => vault_ops::remove_file(&path),
+                };
             }
         } else {
-            let _ = fs::remove_dir_all(&dir);
+            let _ = open_folder::remove_tree(&dir);
         }
         return Err(e);
     }
@@ -1009,14 +987,13 @@ pub fn move_to_agents(root: &Path, dir_rel: &str) -> Result<String, StoreError> 
     } else {
         vault_ops::confine(root, prefix.trim_end_matches('/'))?.abs
     };
-    let skills = plain_dir(&plain_dir(&base, ".agents")?, "skills")?;
-    let to = skills.join(name);
+    let to = skills_dir(root, &base)?.join(name);
     if fs::symlink_metadata(&to).is_ok() {
         return Err(StoreError::Invalid(format!(
             "{name} already exists in .agents/skills"
         )));
     }
-    fs::rename(&from.abs, &to).map_err(|e| StoreError::Io(e.to_string()))?;
+    open_folder::rename(&from.abs, &to).map_err(|e| StoreError::Io(e.to_string()))?;
     // a rename Writer does itself is not seen as a move: its switch follows the folder here
     let moved_to = format!("{prefix}{AGENTS_DIR}/{name}");
     crate::skills_state::on_move(root, dir_rel, &moved_to).map_err(StoreError::Io)?;
@@ -1031,7 +1008,7 @@ pub struct Deleted {
 }
 
 /// Deletes a skill's folder as the listing gave it (the user's Delete, in Settings and in the
-/// card). `trash` is what moves a path to the trash (the app passes `trash::delete`).
+/// card). `trash` is what moves a path to the trash (the app passes `open_folder::trash`).
 ///
 /// - A plain folder, or a skill that is itself a link: the folder's own entry is trashed, so a
 ///   link costs the link only and what it points to stays.
@@ -1128,7 +1105,7 @@ fn remove_dangling_claude_link(root: &Path, deleted_rel: &str, trashed: &Path) -
         return false;
     };
     let resolved = normalize(&parent.abs.join(target));
-    resolved == trashed && fs::remove_file(&link).is_ok()
+    resolved == trashed && open_folder::remove(&link).is_ok()
 }
 
 /// The row's "Remove the .claude copy": trashes the `.claude/skills` entry of the skill whose
@@ -1678,6 +1655,55 @@ mod tests {
         std::os::unix::fs::symlink("../.agents", root.join("P/.claude")).unwrap();
         assert!(move_to_agents(&root, "P/.claude/skills/mine").is_err());
         assert!(d.join("SKILL.md").is_file());
+    }
+
+    /// Security review R9: the skill's folder became a link while its files were written: no file is
+    /// made or changed behind it, and undoing the write removes nothing there.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_folder_swapped_for_a_link_costs_nothing_behind_it() {
+        let (_t, root) = vault();
+        let out = tempfile::tempdir().unwrap();
+        let theirs = out.path().canonicalize().unwrap();
+        fs::write(theirs.join("SKILL.md"), "theirs").unwrap();
+        let swap = |name: &str| {
+            let (at, to) = (root.join(".agents/skills").join(name), theirs.clone());
+            crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+                if !at.is_symlink() {
+                    fs::rename(&at, at.with_extension("moved")).unwrap();
+                    std::os::unix::fs::symlink(&to, &at).unwrap();
+                }
+            })));
+        };
+        let created = plan_create(&root, &draft("made")).unwrap();
+        apply(&plan_create(&root, &draft("changed")).unwrap()).unwrap();
+        let updated = plan_update(
+            &root,
+            &Update {
+                place: Place::Vault,
+                name: "changed".into(),
+                description: None,
+                body: Some("New steps.".into()),
+                files: BTreeMap::from([("scripts/run.py".to_string(), "print(2)\n".to_string())]),
+                secrets: None,
+                paths: None,
+                network: None,
+                timeout: None,
+                skill_md: None,
+                carried: None,
+                based_on: Default::default(),
+            },
+        )
+        .unwrap();
+        for (name, plan) in [("made", created), ("changed", updated)] {
+            swap(name);
+            let done = apply(&plan);
+            crate::commands::fs::before_rename_hook(None);
+            assert!(done.is_err(), "{name}");
+            assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1, "{name}");
+            let kept = fs::read_to_string(theirs.join("SKILL.md")).unwrap();
+            assert_eq!(kept, "theirs", "{name}");
+        }
     }
 
     #[test]

@@ -1109,6 +1109,23 @@ mod tests {
         }
     }
 
+    /// The vault's configuration is never written unasked, in any mode: the request stays a card,
+    /// and the gateway answers that card with a refusal.
+    #[test]
+    fn no_mode_answers_an_edit_of_the_vault_configuration() {
+        let p = ModePolicy::new(table());
+        for mode in MODES {
+            for path in [
+                ".obsidian/app.json",
+                ".git/config",
+                "notes/.GIT/config",
+                "/vault/.obsidian./x",
+            ] {
+                assert!(!allows(&p, mode, "edit", path), "{mode:?} {path}");
+            }
+        }
+    }
+
     /// A real vault with a link out of it: what a worker may edit unasked, in every mode.
     #[cfg(unix)]
     #[test]

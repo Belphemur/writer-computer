@@ -45,6 +45,7 @@ pub mod pending_delete;
 pub mod permission_rules;
 pub mod permission_update;
 pub mod ports;
+pub mod program_file;
 pub mod project;
 pub mod project_context;
 pub mod read_only_role;
@@ -71,4 +72,5 @@ pub mod tool_table;
 pub mod transport;
 #[cfg(test)]
 pub(crate) mod transport_tests;
+pub mod vault_identity;
 pub mod writer_prompt;

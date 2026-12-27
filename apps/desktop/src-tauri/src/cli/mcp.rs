@@ -740,6 +740,7 @@ pub fn run(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::HostKind;
     use std::io::Cursor;
     use tempfile::TempDir;
 
@@ -1007,6 +1008,107 @@ mod tests {
         assert!(env.in_app());
         assert!(env.launcher.launch(None).is_err());
         assert!(!Env::system().in_app());
+    }
+
+    /// Spec 2.2: on a headless host a feature the host does not run serves nothing, by any route:
+    /// no tool in the list (in-band and stdio), the call and the shell command refused and never
+    /// run. Its switch is on throughout. On the desktop every one of them stays.
+    #[test]
+    fn a_host_serves_no_command_and_no_tool_of_a_feature_it_does_not_run() {
+        use crate::features::{registry, Feature};
+        let f = Fixture::new();
+        let vault = f.vault.path().canonicalize().unwrap();
+        let vault = vault.to_string_lossy();
+        let all: Vec<_> = registry().iter().map(|x| x.manifest().unwrap()).collect();
+        let runs = |id: &str| {
+            let m = all.iter().find(|m| m.id == id).unwrap();
+            HostKind::Host.runs_feature(m, &all)
+        };
+        let shell = |host| Env { host, ..f.env() };
+        let in_band = |host| Env {
+            host,
+            ..Env::for_chat(
+                f.data.path().to_path_buf(),
+                "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+                crate::features::scope::Spawner::detached(),
+                std::sync::Arc::new(crate::cli::SocketLink),
+            )
+        };
+        let listed = |env: &Env| -> Vec<String> {
+            let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+            let reply = handle(&list, f.vault.path(), env, &vault).unwrap();
+            let tools = reply["result"]["tools"].as_array().unwrap().clone();
+            tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let desktop = listed(&in_band(HostKind::Desktop));
+        let host = listed(&in_band(HostKind::Host));
+        assert_eq!(
+            host,
+            listed(&shell(HostKind::Host)),
+            "one gate, both routes"
+        );
+        // the tools the desktop lists and the host must not, by name
+        let gone: Vec<String> = registry()
+            .iter()
+            .flat_map(|x: &&'static dyn Feature| x.cli_commands())
+            .filter(|c| c.feature.is_some_and(|id| !runs(id)))
+            .map(tool_name)
+            .collect();
+        for name in [
+            "base_query",
+            "chart_create",
+            "git_log",
+            "run_python",
+            "temp_read",
+        ] {
+            assert!(gone.iter().any(|g| g == name), "{name} is in {gone:?}");
+        }
+        assert!(!host.iter().any(|n| gone.contains(n)), "{host:?}");
+        let kept: Vec<_> = desktop.iter().filter(|n| !gone.contains(n)).collect();
+        assert_eq!(
+            host.iter().collect::<Vec<_>>(),
+            kept,
+            "and nothing else went"
+        );
+        assert!(host.iter().any(|n| n == "read") && host.iter().any(|n| n == "search"));
+        for spec in registry().iter().flat_map(|x| x.cli_commands()) {
+            assert_eq!(
+                feature_off(spec, &shell(HostKind::Host)).is_some(),
+                spec.feature.is_some_and(|id| !runs(id)),
+                "{}",
+                spec.name
+            );
+        }
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"git_log","arguments":{}}});
+        let reply =
+            handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
+        let text = reply.to_string();
+        assert!(
+            text.contains("Writer server") || text.contains("error"),
+            "{text}"
+        );
+        let out = crate::cli::execute(
+            &[format!("vault={vault}"), "git:log".into()],
+            f.vault.path(),
+            &shell(HostKind::Host),
+        );
+        assert_eq!(out.code, crate::cli::EXIT_FAIL);
+        assert!(
+            out.stderr.contains("does not run on a Writer server"),
+            "{}",
+            out.stderr
+        );
+        // the process itself knows what it is: an environment built from nothing follows it
+        let _host = crate::features::HostGuard::host();
+        assert_eq!(Env::system().host, HostKind::Host);
+        assert_eq!(
+            listed(&Env::for_tests(Some(f.data.path().to_path_buf()))),
+            host
+        );
     }
 
     /// ADR 2026-12-15: the in-band transport is the same handler as the stdio one. For one chat's

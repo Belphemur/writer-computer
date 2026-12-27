@@ -44,7 +44,6 @@ const DEFAULT_LEVEL: LevelFilter = LevelFilter::INFO;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Buffered lines before the queue starts dropping instead of blocking.
 const QUEUE_LINES: usize = 8192;
-const MAX_VAULT_ROOTS: usize = 32;
 
 // ---------- Location ----------
 
@@ -166,14 +165,22 @@ pub fn level_setting(settings: &crate::config::Settings) -> Option<String> {
 
 static VAULT_ROOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Remembers an open vault root so its absolute path is logged as `<vault>`.
+/// Remembers an open vault root so its absolute path is logged as `<vault>`. None is ever dropped:
+/// a vault opened long ago can still be open, and there are only as many as the user opened in this
+/// run.
 pub fn register_vault_root(root: &Path) {
     let root = root.to_string_lossy().trim_end_matches('/').to_string();
     if root.len() < 2 {
         return;
     }
-    let mut roots = VAULT_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-    if !roots.contains(&root) && roots.len() < MAX_VAULT_ROOTS {
+    remember_root(
+        &mut VAULT_ROOTS.lock().unwrap_or_else(|e| e.into_inner()),
+        root,
+    );
+}
+
+fn remember_root(roots: &mut Vec<String>, root: String) {
+    if !roots.contains(&root) {
         roots.push(root);
     }
 }
@@ -829,6 +836,21 @@ pub fn recent_errors(dir: &Path, limit: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// However many vaults are opened before or after it, the path of an open one is not logged.
+    #[test]
+    fn every_vault_opened_in_this_run_is_redacted() {
+        let mut roots = Vec::new();
+        for i in 0..100 {
+            remember_root(&mut roots, format!("/v/n{i}/notes"));
+        }
+        remember_root(&mut roots, "/v/n0/notes".into());
+        assert_eq!(roots.len(), 100, "each once");
+        for i in [0, 50, 99] {
+            let path = format!("/v/n{i}/notes/a.md");
+            assert_eq!(redact_with(&path, None, &roots), "<vault>/a.md");
+        }
+    }
 
     /// Waits for the worker thread to have written `n` lines (it runs behind a queue).
     fn wait_lines(dir: &Path, n: usize) -> Vec<String> {

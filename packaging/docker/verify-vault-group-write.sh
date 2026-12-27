@@ -1,9 +1,10 @@
 #!/bin/sh
 # Verifies the /data/vault shared-write contract of SPECs/server-mode-spec.md §5.1 against the
 # built writer-server image: pre-existing 0644 files and 0755 folders in a bind-mounted vault
-# become group-writable after entrypoint.sh runs (group writer-agent, original owner kept,
-# never recursively re-owned to the container uid), so writer-agent (uid 1000) can edit existing
-# notes and create notes inside host-created folders.
+# become group-writable after entrypoint.sh runs (group writer-agent; owner and "other" bits kept,
+# on the vault folder itself too), so writer-agent (uid 1000) can edit existing notes and create
+# notes inside host-created folders. A new volume becomes writer-host's, and a vault the server
+# cannot write stops the start with one plain line.
 #
 # Usage: packaging/docker/verify-vault-group-write.sh [image]
 # Runs the image's real entrypoint with a temporary vault and data volume. Needs a Docker daemon;
@@ -33,10 +34,30 @@ chmod 0644 "$tmp/vault/existing.md"
 chmod 0755 "$tmp/vault/hostdir"
 mkdir -p "$tmp/data"
 chmod 0700 "$tmp/data"
-# Give the pre-existing vault entries a host uid distinct from both container identities (12345)
-# so a recursive chown to writer-host 1001 or writer-agent 1000 is always caught.
+# Give the vault folder and its entries a host uid distinct from both container identities (12345)
+# so a chown to writer-host 1001 or writer-agent 1000 is always caught.
 docker run --rm --entrypoint sh -v "$tmp/vault:/vault" "$image" \
-  -c 'chown 12345:12345 /vault/existing.md /vault/hostdir' >/dev/null
+  -c 'chown 12345:12345 /vault /vault/existing.md /vault/hostdir && chmod 0755 /vault' >/dev/null
+
+# A vault the server cannot write (a read-only mount, before anything changed its group): the start
+# stops and says what to change.
+if ro_out=$(docker run --rm -v "$tmp/vault:/data/vault:ro" "$image" 2>&1); then
+  echo "FAIL: the server started on a read-only vault" >&2
+  exit 1
+fi
+printf '%s\n' "$ro_out" | grep -q '^writer-server: the vault folder is not writable by the server' ||
+  { echo "FAIL: a read-only vault was not explained: $ro_out" >&2; exit 1; }
+
+# The same with an empty folder that root owns, which is taken for a new volume (a new network
+# mount with root squash): the change it refuses does not end the start without a word.
+mkdir "$tmp/empty"
+docker run --rm --entrypoint chown -v "$tmp/empty:/empty" "$image" 0:0 /empty >/dev/null
+if empty_out=$(docker run --rm -v "$tmp/empty:/data/vault:ro" "$image" 2>&1); then
+  echo "FAIL: the server started on an empty read-only vault" >&2
+  exit 1
+fi
+printf '%s\n' "$empty_out" | grep -q '^writer-server: the vault folder is not writable by the server' ||
+  { echo "FAIL: an empty read-only vault was not explained: $empty_out" >&2; exit 1; }
 
 # Start the real entrypoint; the health record may take a moment but the uid split and vault
 # modes are applied before `writer serve` starts.
@@ -60,10 +81,11 @@ until docker exec --user writer-host:writer-agent "$container" \
   sleep 1
 done
 
-# The vault directory itself is 1001:1000 0770; a pre-existing bind-mounted file keeps its host
-# owner while its group becomes writer-agent and it turns group-writable.
-[ "$(docker exec --user writer-host:writer-agent "$container" stat -c '%u %g %a' /data/vault)" = "1001 1000 770" ] ||
-  { echo "FAIL: /data/vault is $(docker exec --user writer-host:writer-agent "$container" stat -c '%u %g %a' /data/vault), expected 1001 1000 770" >&2; exit 1; }
+# The vault folder and what was in it keep their owner and "other" bits; the group becomes
+# writer-agent and may write.
+vault_attrs=$(docker exec --user writer-host:writer-agent "$container" stat -c '%u %g %a' /data/vault)
+[ "$vault_attrs" = "12345 1000 775" ] ||
+  { echo "FAIL: /data/vault is '$vault_attrs', expected 12345 1000 775 (owner and other bits kept)" >&2; exit 1; }
 existing_attrs=$(docker exec --user writer-host:writer-agent "$container" stat -c '%u %g %a' /data/vault/existing.md)
 [ "$existing_attrs" = "12345 1000 664" ] ||
   { echo "FAIL: existing.md attrs '$existing_attrs', expected 12345 1000 664 (owner kept)" >&2; exit 1; }
@@ -87,4 +109,17 @@ docker exec --user writer-host:writer-agent "$container" sh -c \
   'umask 0002; printf "host note\n" > /data/vault/from-host.md'
 docker exec --user writer-agent:writer-agent "$container" sh -c \
   'printf "agent append\n" >> /data/vault/from-host.md'
-echo "OK: /data/vault is group-writable, keeps host file ownership, and is editable by writer-agent"
+
+# A new volume has no owner to keep: it becomes writer-host's.
+docker rm -f "$container" >/dev/null
+container=$(docker run -d --name "writer-vault-new-$$" -p 127.0.0.1::8443 "$image")
+tries=0
+until [ "$(docker exec --user writer-host:writer-agent "$container" stat -c '%u %g %a' /data/vault 2>/dev/null)" = "1001 1000 770" ]; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 30 ]; then
+    echo "FAIL: a new vault volume is not 1001 1000 770" >&2
+    exit 1
+  fi
+  sleep 1
+done
+echo "OK: /data/vault is group-writable, keeps the owner and other bits of an existing folder, and is editable by writer-agent"

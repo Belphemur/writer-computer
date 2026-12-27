@@ -483,6 +483,8 @@ describe("server image container verification", () => {
     expect(workflow.on.push.tags).toEqual(["v*"]);
     const image = workflow.jobs.image;
     expect(image.needs).toEqual(["prepare", "build"]);
+    // no draft without the image a desktop of that version pulls
+    expect(workflow.jobs.draft.needs).toContain("image");
     expect(image.permissions).toEqual({ contents: "read", packages: "write" });
     const download = image.steps.find((step) => step.uses?.startsWith("actions/download-artifact"));
     expect(download?.with?.name).toBe("linux-binary");
@@ -534,10 +536,46 @@ describe("server image container verification", () => {
     expect(push?.run).toContain(":latest");
   });
 
+  test("latest never moves back when a patch of an older line is published", () => {
+    const workflow = parseYaml(read(".github/workflows/image-publish.yml")) as {
+      jobs: { publish: { steps: { name?: string; run?: string }[] } };
+    };
+    const step = workflow.jobs.publish.steps.find(
+      (s) => s.name === "Push latest for the published version",
+    );
+    const bin = mkdtempSync(join(tmpdir(), "writer-image-publish-"));
+    const fake = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    // the published stable releases as the API lists them, newest first; `-rc` is a stray tag
+    fake("gh", "printf 'v0.16.3\\nv0.17.0\\nv0.9.0\\nv0.17.0-rc.1\\n'");
+    fake("docker", 'echo "docker $*"');
+    const publish = (tag: string) =>
+      execFileSync("bash", ["-e", "-o", "pipefail", "-c", step?.run ?? "exit 1"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          TAG: tag,
+          GITHUB_REPOSITORY: "o/r",
+          GITHUB_STEP_SUMMARY: "/dev/null",
+        },
+      });
+    try {
+      const patch = publish("v0.16.3");
+      expect(patch).toContain("docker push ghcr.io/belphemur/writer-server:0.16.3");
+      expect(patch).toContain("stays on 0.17.0");
+      expect(patch).not.toContain("docker push ghcr.io/belphemur/writer-server:latest");
+      expect(publish("v0.17.0")).toContain("docker push ghcr.io/belphemur/writer-server:latest");
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // it starts many short programs, which is slow on a Mac
   test("the container script self-check passes (and fails on broken fixtures)", () => {
     const script = join(ROOT, "packaging/docker/verify-container.sh");
     expect(execFileSync("sh", [script, "--self-check"], { encoding: "utf8" })).toContain(
       "verify-container self-check",
     );
-  });
+  }, 180_000);
 });

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useIndexChanged } from "@/hooks/use-index-changed";
+import { newestQuestion } from "@/lib/newest";
 import { indexSearch, isIndexBuildingError, type ContentSearchHit } from "@/lib/content-search";
 
 export const CONTENT_SEARCH_DEBOUNCE_MS = 150;
@@ -33,8 +34,8 @@ export interface ContentSearchOptions {
 }
 
 /**
- * Debounced content search with stale-response protection: every request takes a ticket and
- * only the newest ticket may write state, so a slow answer for "ha" never overwrites the
+ * Debounced content search with stale-response protection: only the newest request may write
+ * state, so a slow answer for "ha" never overwrites the
  * answer for "harbour". `options` narrows or shapes the one `index_search` command. A cold
  * index reports `building`; the search re-runs when the backend
  * announces a full `index://changed` (the cold build finished).
@@ -49,7 +50,7 @@ export function useContentSearch(
   const kindsKey = options.kinds?.join("\0") ?? "";
   const [state, setState] = useState<ContentSearchState>(IDLE);
   const [retry, setRetry] = useState(0);
-  const ticket = useRef(0);
+  const [ask] = useState(() => newestQuestion());
   const trimmed = query.trim();
   const active = enabled && trimmed.length >= CONTENT_SEARCH_MIN_CHARS;
 
@@ -57,10 +58,10 @@ export function useContentSearch(
   // eslint-disable-next-line react-doctor/no-event-handler
   useEffect(() => {
     if (!active) {
-      ticket.current++; // drop any answer still in flight
+      ask(); // drop any answer still in flight
       return;
     }
-    const mine = ++ticket.current;
+    const isNewest = ask();
     const timer = setTimeout(() => {
       setState((s) => ({
         status: "loading",
@@ -78,12 +79,12 @@ export function useContentSearch(
         ...(folder ? { folder } : {}),
       }).then(
         (page) => {
-          if (mine === ticket.current) {
+          if (isNewest()) {
             setState({ status: "ready", hits: page.hits, total: page.total });
           }
         },
         (e: unknown) => {
-          if (mine !== ticket.current) return;
+          if (!isNewest()) return;
           setState(
             isIndexBuildingError(e)
               ? { status: "building" }
@@ -93,7 +94,7 @@ export function useContentSearch(
       );
     }, CONTENT_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [active, trimmed, retry, kindsKey, folder, maxSnippets, snippetLen, recency, fuzzy]);
+  }, [ask, active, trimmed, retry, kindsKey, folder, maxSnippets, snippetLen, recency, fuzzy]);
 
   useIndexChanged(
     (batch) => {

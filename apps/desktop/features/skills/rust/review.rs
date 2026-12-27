@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 /// How long a card waits for an answer, and how long an approval waits for the agent's retry.
 pub const PENDING_TTL: Duration = Duration::from_secs(30 * 60);
 pub const TICKET_TTL: Duration = Duration::from_secs(10 * 60);
+/// The most cards one chat has waiting.
 const MAX_PENDING: usize = 32;
 /// How a card the user can no longer answer settles, read by Rust and the web
 /// (`shared/skill-review-gone.json`, `web/lib/review-errors.ts`): the word of "this review is
@@ -532,17 +533,18 @@ impl Reviews {
             }
             return id.clone();
         }
-        // the oldest card goes when there are too many: a loop of calls must not grow this
-        while st.pending.len() >= MAX_PENDING {
-            let Some(oldest) = st
-                .pending
+        // the chat's oldest card goes when it has too many: a loop of calls must not grow this, nor
+        // take a card the user is still to answer in another chat
+        let own = || {
+            st.pending
                 .iter()
-                .min_by_key(|(_, p)| p.at)
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            st.pending.remove(&oldest);
+                .filter(|(_, p)| p.vault == vault && p.chat == chat)
+        };
+        if own().count() >= MAX_PENDING {
+            let oldest = own()
+                .min_by_key(|(id, p)| (p.at, sequence(id)))
+                .map(|(id, _)| id.clone());
+            st.pending.retain(|id, _| Some(id) != oldest.as_ref());
         }
         st.next += 1;
         let id = format!("review-{}-{}", st.next, &digest[..digest.len().min(8)]);
@@ -1109,5 +1111,31 @@ mod tests {
             r.submit(v, "chat-1", &format!("{i:08x}"), preview("n"), None, t0);
         }
         assert_eq!(r.counts().0, MAX_PENDING);
+    }
+
+    /// A loop of calls in one chat drops that chat's own oldest cards, never one the user is still
+    /// to answer in another chat, or in the same chat's name in another vault.
+    #[test]
+    fn a_chat_that_opens_many_cards_takes_none_of_anothers() {
+        let r = Reviews::default();
+        let (v, w) = (Path::new("/v"), Path::new("/w"));
+        let now = Instant::now();
+        let waiting = [(v, "chat-1"), (w, "chat-2")].map(|(vault, chat)| {
+            (
+                r.submit(vault, chat, "aaaa1111", preview("one"), None, now),
+                vault,
+                chat,
+            )
+        });
+        let own = r.submit(v, "chat-2", "aaaa1111", preview("own"), None, now);
+        for i in 0..MAX_PENDING {
+            let later = now + Duration::from_secs(1);
+            r.submit(v, "chat-2", &format!("{i:08x}"), preview("n"), None, later);
+        }
+        for (id, vault, chat) in &waiting {
+            assert!(r.get(id, vault, Some(chat), now).is_ok(), "{chat}");
+        }
+        assert_eq!(r.get(&own, v, Some("chat-2"), now), Err(ReviewError::Gone));
+        assert_eq!(r.counts().0, MAX_PENDING + waiting.len());
     }
 }

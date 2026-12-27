@@ -8,10 +8,13 @@
 //! writes of a sync or a merge) refuses device-local prefixes instead and never writes through a
 //! link.
 
+use crate::features::HostKind;
 use crate::index::patch::{self, PatchError, ValueType};
 use crate::note_stamp;
 use crate::note_stamp::Stamping;
+use crate::open_folder::{self, Folder};
 use serde_json::Value as Json;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,7 +43,7 @@ impl From<std::io::Error> for VaultOpError {
 }
 
 /// Directories nothing may be read or written through these helpers.
-const PROTECTED: [&str; 2] = [".obsidian", ".git"];
+pub(crate) const PROTECTED: [&str; 2] = [".obsidian", ".git"];
 
 /// Does one path component name the folder `name` (lowercase, like `.obsidian`) on some file
 /// system: any case (APFS, NTFS), with the code points HFS+ ignores, trailing dots or spaces
@@ -72,8 +75,23 @@ pub fn names_dot_git(component: &str) -> bool {
 
 /// Is a vault-relative path inside a folder nothing reads or writes (`.obsidian`, `.git`)?
 pub fn is_protected_rel(rel: &str) -> bool {
-    rel.split('/')
-        .any(|c| names_dot_git(c) || names_protected(c, ".obsidian"))
+    rel.split('/').any(is_protected_name)
+}
+
+/// Does one path component name such a folder, in any spelling a file system reads as it?
+pub fn is_protected_name(component: &str) -> bool {
+    names_dot_git(component) || names_protected(component, ".obsidian")
+}
+
+/// Would a write to `path` (relative to `cwd`, or absolute) land in such a folder: by its own words
+/// or through a link? One that cannot be resolved counts as if it did.
+pub fn writes_protected(root: &Path, cwd: &Path, path: &str) -> bool {
+    let target = cwd.join(path);
+    let below = |p: &Path| {
+        // the folders above the vault are not its configuration
+        is_protected_rel(&p.strip_prefix(root).unwrap_or(p).to_string_lossy())
+    };
+    below(&target) || resolve_lenient(&target).map_or(true, |resolved| below(&resolved))
 }
 
 /// A path accepted by [`confine`]: the resolved absolute path and the
@@ -417,10 +435,114 @@ pub fn confine_markdown(root: &Path, input: &str) -> Result<Confined, VaultOpErr
     Ok(c)
 }
 
+/// The text of the file at `abs`, a path whose links are resolved ([`Confined::abs`]): a link that
+/// appears on the way since is an error, never followed (`open_folder`).
 pub fn read_text(abs: &Path) -> Result<String, VaultOpError> {
-    let bytes = std::fs::read(abs)?;
-    String::from_utf8(bytes)
+    String::from_utf8(open_folder::read(abs)?)
         .map_err(|_| VaultOpError::Invalid(format!("{} is not valid UTF-8 text", abs.display())))
+}
+
+/// `path` of the vault `root` with its links resolved and still inside the vault: what a caller
+/// that did not confine it gives the file operations here, which follow no link.
+pub(crate) fn settle(root: &Path, path: &Path) -> Result<PathBuf, VaultOpError> {
+    let resolved = resolve_lenient(&crate::fs_entry::write_target(path)?)?;
+    if resolved.starts_with(root.canonicalize()?) {
+        return Ok(resolved);
+    }
+    Err(VaultOpError::Invalid(format!(
+        "{} is outside the vault",
+        path.display()
+    )))
+}
+
+/// [`read_text`] of a path in the vault `root` that was not confined.
+pub fn read_text_in(root: &Path, path: &Path) -> Result<String, VaultOpError> {
+    read_text(&settle(root, path)?)
+}
+
+/// The bytes of [`read_text_in`], for a file that need not be text.
+pub fn read_bytes_in(root: &Path, path: &Path) -> Result<Vec<u8>, VaultOpError> {
+    Ok(open_folder::read(&settle(root, path)?)?)
+}
+
+/// May a link in the vault that leads out of it be followed to one of the user's own files (a
+/// settings file, a rule file of git, the store of large files)? The one place that decides. On the
+/// desktop the user put it there (settings kept in a dotfiles folder) and it is followed, to read
+/// and to write. On a headless host the agent can have put it there to reach what only Writer may
+/// read, and it is refused.
+pub(crate) fn follows_own_links() -> bool {
+    HostKind::running() == HostKind::Desktop
+}
+
+/// The path of the user's own file `rel` of the vault `root` with its links resolved, by the rule of
+/// [`follows_own_links`]. A refusal names the file in the vault only: these errors reach the log.
+pub(crate) fn settle_own(root: &Path, rel: &str) -> Result<PathBuf, VaultOpError> {
+    let path = root.join(rel);
+    if follows_own_links() {
+        return resolve_lenient(&crate::fs_entry::write_target(&path)?);
+    }
+    settle(root, &path).map_err(|e| match e {
+        VaultOpError::Invalid(_) => {
+            VaultOpError::Invalid(format!("{rel} is a link that leads out of the vault"))
+        }
+        other => other,
+    })
+}
+
+/// The text of a settings file of the vault `root` (`rel`: Writer's own under `.writer`, or one of
+/// Obsidian's, read only), `None` when there is none. Links as [`settle_own`] says. A file that is
+/// there and cannot be read (refused, not a regular file, over `max` bytes, not text) is an error,
+/// never `None`: the caller must not take it for the defaults.
+pub fn read_settings(root: &Path, rel: &str, max: u64) -> Result<Option<String>, VaultOpError> {
+    let read = || -> Result<String, VaultOpError> {
+        let file = open_folder::open(&settle_own(root, rel)?)?;
+        let mut bytes = Vec::new();
+        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(VaultOpError::Invalid(format!(
+                "{rel} is larger than {} KB",
+                max / 1024
+            )));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| VaultOpError::Invalid(format!("{rel} is not valid UTF-8 text")))
+    };
+    match read() {
+        Ok(text) => Ok(Some(text)),
+        // a link to a file that is not there (a drive that is not mounted) is not "no settings"
+        Err(VaultOpError::NotFound(_)) if taken(&root.join(rel)) => Err(VaultOpError::Invalid(
+            format!("{rel} is a link to a file that is not there"),
+        )),
+        Err(VaultOpError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`read_settings`] of a JSON file. One that is not JSON, or not of the shape `T`, is as unknown as
+/// one that cannot be read: an error, never `None`. (The error says where, never what is there: it
+/// reaches the log.)
+pub fn read_json_settings<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    rel: &str,
+    max: u64,
+) -> Result<Option<T>, VaultOpError> {
+    read_settings(root, rel, max)?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|e| {
+                VaultOpError::Invalid(format!(
+                    "{rel} is not valid JSON (line {}, column {})",
+                    e.line(),
+                    e.column()
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Replaces the settings file `rel` of the vault `root` atomically, its folder made when missing.
+/// Links as in [`read_settings`]: a link that is followed stays, the file it leads to is written.
+pub fn write_settings(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), VaultOpError> {
+    write_bytes_creating(&settle_own(root, rel)?, bytes)
 }
 
 /// The app's one atomic write (temp file + rename, `commands::fs`).
@@ -433,11 +555,9 @@ fn abs_str(abs: &Path) -> Result<&str, VaultOpError> {
         .ok_or_else(|| VaultOpError::Invalid("path is not valid UTF-8".into()))
 }
 
-fn create_parent(abs: &Path) -> Result<(), VaultOpError> {
-    if let Some(dir) = abs.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(())
+/// Makes the folder `abs` goes into where it is missing, through no link.
+pub fn create_parent(abs: &Path) -> Result<(), VaultOpError> {
+    Ok(open_folder::make_parent(abs)?)
 }
 
 /// The folder `abs` goes into, which must be there.
@@ -452,10 +572,12 @@ fn existing_parent(abs: &Path) -> Result<&Path, VaultOpError> {
     Err(VaultOpError::NotFound(format!("the folder {name}")))
 }
 
-/// [`write_text`] for bytes (an exported image).
+/// [`write_text`] for bytes (an exported image). `abs` is a path whose links are resolved: a link
+/// that appears at the name since is replaced, never written through, and one in a folder above it
+/// is an error.
 pub fn write_bytes(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
     let s = abs_str(abs)?;
-    crate::commands::fs::write_bytes_impl(s, bytes)
+    crate::commands::fs::write_bytes_impl_no_follow(s, bytes)
         .map(|_| ())
         .map_err(from_app)
 }
@@ -469,16 +591,6 @@ fn from_app(e: crate::error::AppError) -> VaultOpError {
         AppError::NotFound(m) => VaultOpError::NotFound(m),
         other => VaultOpError::Io(other.to_string()),
     }
-}
-
-/// [`write_bytes`] for a caller that confined the path and found no link on the way (the
-/// sandbox's copy-back): a link appearing at the leaf at the last moment is replaced rather than
-/// written through.
-pub fn write_bytes_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
-    let s = abs_str(abs)?;
-    crate::commands::fs::write_bytes_impl_no_follow(s, bytes)
-        .map(|_| ())
-        .map_err(from_app)
 }
 
 /// What a file was when it was read: how a rewrite tells that another program wrote it since. Its
@@ -551,9 +663,23 @@ pub fn create_bytes_in_place(abs: &Path, bytes: &[u8]) -> Result<bool, VaultOpEr
     if taken(abs) {
         return Ok(false);
     }
-    let tmp = temp_beside(abs)?;
-    write_new(&tmp, &mut &*bytes)?;
-    Ok(commit_new(&tmp, abs)?)
+    create_from(abs, &mut &*bytes, None)
+}
+
+/// The commit of every create here: `from` goes into a temporary file of the folder of `abs`, which
+/// must be there, and that file is given the name.
+fn create_from(
+    abs: &Path,
+    from: &mut dyn std::io::Read,
+    permissions: Option<std::fs::Permissions>,
+) -> Result<bool, VaultOpError> {
+    existing_parent(abs)?;
+    let (folder, name) = Folder::of(abs)?;
+    let tmp = temp_name();
+    write_new(&folder, &tmp, from, permissions)?.sync_all().ok();
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(abs);
+    Ok(commit(&folder, &tmp, &folder, name)?)
 }
 
 /// [`create_bytes_in_place`] with the content of the file `from`, copied as a stream: a large file is
@@ -562,32 +688,42 @@ pub fn create_copy_in_place(abs: &Path, from: &Path) -> Result<bool, VaultOpErro
     if taken(abs) {
         return Ok(false);
     }
-    let tmp = temp_beside(abs)?;
-    if let Err(e) = std::fs::copy(from, &tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(commit_new(&tmp, abs)?)
+    let (folder, name) = Folder::of(from)?;
+    let mut from = folder.open_file(name)?;
+    let permissions = from.metadata()?.permissions();
+    create_from(abs, &mut from, Some(permissions))
 }
 
-/// A temporary path in the folder of `abs`, which must be there.
-fn temp_beside(abs: &Path) -> Result<PathBuf, VaultOpError> {
-    Ok(existing_parent(abs)?.join(format!(".~{}", uuid::Uuid::new_v4())))
+/// The name of a temporary file beside the one it becomes.
+pub(crate) fn temp_name() -> std::ffi::OsString {
+    format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()).into()
 }
 
-/// Writes a file that must not exist, removed again when it could not be written whole.
-fn write_new(path: &Path, from: &mut dyn std::io::Read) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    let written = std::io::copy(from, &mut f);
-    if written.is_err() {
-        let _ = std::fs::remove_file(path);
+const TEMP_PREFIX: &str = ".~";
+
+/// Is `name` one [`temp_name`] gives (left behind by a write that was cut short)?
+pub(crate) fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix(TEMP_PREFIX)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// Writes the file `name` of `folder`, which must not exist, removed again when it could not be
+/// written whole.
+pub(crate) fn write_new(
+    folder: &Folder,
+    name: &std::ffi::OsStr,
+    from: &mut dyn std::io::Read,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<std::fs::File> {
+    let mut f = folder.create_file(name)?;
+    if let Err(e) = std::io::copy(from, &mut f) {
+        let _ = folder.remove(name);
+        return Err(e);
     }
-    written?;
-    f.sync_all().ok();
-    Ok(())
+    if let Some(p) = permissions {
+        let _ = f.set_permissions(p);
+    }
+    Ok(f)
 }
 
 /// Commits the complete temporary file `tmp` as the new file `abs`, never over anything (`false`
@@ -595,17 +731,37 @@ fn write_new(path: &Path, from: &mut dyn std::io::Read) -> std::io::Result<()> {
 /// restored large file (`git::lfs`); attachments and the memory import, which copy a file from
 /// outside, keep their own exclusive create.
 pub(crate) fn commit_new(tmp: &Path, abs: &Path) -> std::io::Result<bool> {
-    use std::io::ErrorKind;
+    let (from, tmp) = Folder::of(tmp)?;
     #[cfg(test)]
     crate::commands::fs::run_before_rename(abs);
-    let made = match link(tmp, abs) {
-        // no hard links on this file system: an exclusive create
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
-            std::fs::File::open(tmp).and_then(|mut from| write_new(abs, &mut from))
+    match Folder::of(abs) {
+        Ok((folder, name)) => commit(&from, tmp, &folder, name),
+        Err(e) => {
+            let _ = from.remove(tmp);
+            Err(e)
         }
+    }
+}
+
+/// [`commit_new`] of the file `tmp` of the folder `from` as `name` of `folder`.
+fn commit(
+    from: &Folder,
+    tmp: &std::ffi::OsStr,
+    folder: &Folder,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let made = match link(from, tmp, folder, name) {
+        // no hard links on this file system: an exclusive create
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => from
+            .open_file(tmp)
+            .and_then(|mut data| write_new(folder, name, &mut data, None))
+            .map(|made| {
+                made.sync_all().ok();
+            }),
         other => other,
     };
-    let _ = std::fs::remove_file(tmp);
+    let _ = from.remove(tmp);
     match made {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -687,12 +843,17 @@ pub fn create_beside(
     create_numbered(root, folder, base, suffix, bytes)
 }
 
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+fn link(
+    from: &Folder,
+    tmp: &std::ffi::OsStr,
+    folder: &Folder,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
     #[cfg(test)]
     if NO_HARD_LINKS.get() {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
-    std::fs::hard_link(from, to)
+    from.link(tmp, folder, name)
 }
 
 #[cfg(test)]
@@ -707,25 +868,21 @@ pub fn write_bytes_creating(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError
     write_bytes(abs, bytes)
 }
 
-/// [`write_bytes_no_follow`] into a folder that is made first when missing.
-pub fn write_bytes_creating_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
-    create_parent(abs)?;
-    write_bytes_no_follow(abs, bytes)
-}
-
-/// Sets or clears the executable bits of a file (git's `100755` / `100644`); a no-op off Unix.
+/// Sets or clears the executable bits of a file (git's `100755` / `100644`); a no-op off Unix. The
+/// file is opened through no link and changed by that handle, so one swapped in meanwhile is not.
 pub fn set_executable(abs: &Path, executable: bool) -> Result<(), VaultOpError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(abs)?.permissions().mode();
+        let file = open_folder::open(abs)?;
+        let mode = file.metadata()?.permissions().mode();
         let bits = if executable {
             mode | ((mode & 0o444) >> 2)
         } else {
             mode & !0o111
         };
         if bits != mode {
-            std::fs::set_permissions(abs, std::fs::Permissions::from_mode(bits))?;
+            file.set_permissions(std::fs::Permissions::from_mode(bits))?;
         }
     }
     #[cfg(not(unix))]
@@ -733,9 +890,9 @@ pub fn set_executable(abs: &Path, executable: bool) -> Result<(), VaultOpError> 
     Ok(())
 }
 
-/// Removes a file; one that is already gone is fine.
+/// Removes the file at `abs`, a path whose links are resolved; one that is already gone is fine.
 pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
-    match std::fs::remove_file(abs) {
+    match open_folder::remove(abs) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
@@ -815,11 +972,28 @@ pub fn create_note(
     dest: &Path,
     text: &str,
 ) -> Result<Option<String>, VaultOpError> {
+    create_note_shaped(root, rel, dest, text, None)
+}
+
+/// [`create_note`] with a `shape` of the final text, as in [`write_note_over_with`]. It is not asked
+/// when the name is taken.
+pub fn create_note_shaped(
+    root: &Path,
+    rel: &str,
+    dest: &Path,
+    text: &str,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+) -> Result<Option<String>, VaultOpError> {
     let _held = hold_note_writes(root);
-    let text = stamping_for(root, rel)
+    let stamped = stamping_for(root, rel)
         .and_then(|s| stamped_text(root, rel, dest, text, &s))
         .unwrap_or_else(|| text.to_string());
-    Ok(create_bytes(dest, text.as_bytes())?.then_some(text))
+    // a link that holds the name is a name that is taken: nothing is made where it leads
+    if taken(dest) {
+        return Ok(None);
+    }
+    let (text, _) = shape_text(text, stamped, shape)?;
+    Ok(create_bytes(&settle(root, dest)?, text.as_bytes())?.then_some(text))
 }
 
 /// [`write_note`] with the clock and zone given (`None`: the vault does not keep the keys), so a
@@ -886,7 +1060,7 @@ fn write_note_at_with_shape(
         Some(rel) => write_note_over_with(root, &rel, abs, text, origin, stamping, shape),
         None => {
             let (final_text, written) = shape_text(text, text.to_string(), shape)?;
-            write_text(abs, &final_text)?;
+            write_text(&resolve_lenient(abs)?, &final_text)?;
             Ok(written)
         }
     }
@@ -964,6 +1138,8 @@ pub fn write_note_over_with(
     shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
 ) -> Result<Option<String>, VaultOpError> {
     let stamping = stamping.filter(|_| origin == Origin::Edit && note_stamp::eligible(rel));
+    // a link inside the vault is written through to the file it names, never replaced
+    let dest = &settle(root, dest)?;
     let _held = hold_note_writes(root);
     match stamping {
         Some(s) => {
@@ -1178,8 +1354,10 @@ fn rewritable_why(
         Ok(m) if !m.is_file() => Err(Unwritable::NotAFile),
         Ok(m) if m.permissions().readonly() => Err(Unwritable::ReadOnly),
         Ok(m) => {
-            let bytes = std::fs::read(abs).map_err(|_| Unwritable::Unreadable)?;
-            let text = String::from_utf8(bytes).map_err(|_| Unwritable::NotText)?;
+            let text = read_text_in(root, abs).map_err(|e| match e {
+                VaultOpError::Invalid(_) => Unwritable::NotText,
+                _ => Unwritable::Unreadable,
+            })?;
             Ok(OnDisk::Text {
                 text,
                 seen: Seen::in_metadata(&m).ok_or(Unwritable::Unreadable)?,
@@ -1613,6 +1791,56 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_file_is_read_and_written_whole_under_its_cap() {
+        let (_d, r) = root();
+        std::fs::remove_dir_all(r.join(".writer")).unwrap();
+        assert_eq!(read_settings(&r, ".writer/x.json", 4).unwrap(), None);
+        assert!(!r.join(".writer").exists(), "a read makes nothing");
+        write_settings(&r, ".writer/x.json", b"1234").unwrap();
+        assert_eq!(
+            read_settings(&r, ".writer/x.json", 4).unwrap().as_deref(),
+            Some("1234")
+        );
+        let over = read_settings(&r, ".writer/x.json", 3);
+        assert!(matches!(over, Err(VaultOpError::Invalid(_))), "{over:?}");
+        std::fs::create_dir(r.join(".writer/dir")).unwrap();
+        assert!(read_settings(&r, ".writer/dir", 4).is_err());
+        #[cfg(unix)]
+        {
+            let link = r.join(".writer/away.json");
+            std::os::unix::fs::symlink(r.join("not mounted"), link).unwrap();
+            let away = read_settings(&r, ".writer/away.json", 4);
+            assert!(matches!(away, Err(VaultOpError::Invalid(_))), "{away:?}");
+        }
+    }
+
+    /// The bits go to the file that was opened, never to what a link put at its name leads to.
+    #[cfg(unix)]
+    #[test]
+    fn the_executable_bits_are_set_through_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, r) = root();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let outside = tempfile::tempdir().unwrap();
+        let theirs = outside.path().join("secrets");
+        std::fs::write(&theirs, "x").unwrap();
+        std::fs::write(r.join("run.sh"), "x").unwrap();
+        for p in [&theirs, &r.join("run.sh")] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        set_executable(&r.join("run.sh"), true).unwrap();
+        assert_eq!(mode(&r.join("run.sh")), 0o755);
+        set_executable(&r.join("run.sh"), false).unwrap();
+        assert_eq!(mode(&r.join("run.sh")), 0o644);
+        std::os::unix::fs::symlink(&theirs, r.join("planted")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), r.join("dir")).unwrap();
+        for at in ["planted", "dir/secrets"] {
+            assert!(set_executable(&r.join(at), true).is_err(), "{at}");
+        }
+        assert_eq!(mode(&theirs), 0o644);
+    }
+
+    #[test]
     fn create_bytes_makes_the_folder_and_never_replaces_anything() {
         let dir = tempfile::TempDir::new().unwrap();
         let abs = dir.path().join("a/b/new.txt");
@@ -1863,7 +2091,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_bytes_no_follow_replaces_a_leaf_link_while_write_bytes_writes_through() {
+    fn a_write_replaces_a_leaf_link_and_never_writes_through_it() {
         let (_d, r) = root();
         let outside = TempDir::new().unwrap();
         let target = outside.path().join("target.md");
@@ -1871,15 +2099,8 @@ mod tests {
         let link = r.join("a/leaf.md");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        write_bytes(&link, b"through").unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "through");
-        assert!(std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-
-        write_bytes_no_follow(&link, b"replaced").unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "through");
+        write_bytes(&link, b"replaced").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "replaced");
         assert!(!std::fs::symlink_metadata(&link)
             .unwrap()
@@ -1888,13 +2109,104 @@ mod tests {
     }
 
     #[test]
-    fn write_bytes_creating_no_follow_makes_the_folders() {
+    fn write_bytes_creating_makes_the_folders() {
         let (_d, r) = root();
         let abs = r.join("new/nested/x.md");
         assert!(!r.join("new").exists());
-        write_bytes_creating_no_follow(&abs, b"x").unwrap();
+        write_bytes_creating(&abs, b"x").unwrap();
         assert!(r.join("new/nested").is_dir());
         assert_eq!(std::fs::read_to_string(&abs).unwrap(), "x");
+    }
+
+    /// A link the user made inside the vault still works for what does not confine its path; one
+    /// that leads out does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_vault_is_settled_before_the_strict_read_and_write() {
+        use std::os::unix::fs::symlink;
+        let (_d, r) = root();
+        std::fs::create_dir_all(r.join("store")).unwrap();
+        std::fs::write(r.join("store/project.md"), "text").unwrap();
+        std::fs::create_dir_all(r.join(".writer")).unwrap();
+        symlink(r.join("store"), r.join(".writer/git")).unwrap();
+        symlink(r.join("store/project.md"), r.join("project.md")).unwrap();
+        assert_eq!(read_text_in(&r, &r.join("project.md")).unwrap(), "text");
+        crate::git::write_local(&r, "state.json", "{}").unwrap();
+        assert!(r.join("store/state.json").is_file());
+
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("x"), "private").unwrap();
+        symlink(outside.path().join("x"), r.join("out.md")).unwrap();
+        assert!(read_text_in(&r, &r.join("out.md")).is_err());
+    }
+
+    /// P5-N3: between the check of a path and its use the agent can swap the file, or a folder
+    /// above it, for a link into what only Writer may read. No read and no write follows it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_after_confine_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("writer");
+        std::fs::create_dir_all(dir.path().join("vault/sub")).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let root = dir.path().join("vault").canonicalize().unwrap();
+        let secrets = private.join("secrets.json");
+        std::fs::write(&secrets, "host secret").unwrap();
+
+        std::fs::write(root.join("x.md"), "note").unwrap();
+        let leaf = confine(&root, "x.md").unwrap();
+        std::fs::remove_file(root.join("x.md")).unwrap();
+        symlink(&secrets, root.join("x.md")).unwrap();
+        assert!(read_text(&leaf.abs).is_err());
+        assert!(!create_bytes(&leaf.abs, b"planted").unwrap());
+        assert!(write_note(&root, &leaf.rel, "planted", Origin::Edit).is_err());
+        assert!(write_note(&root, &leaf.rel, "planted", Origin::Mechanical).is_err());
+
+        std::fs::write(root.join("sub/secrets.json"), "note").unwrap();
+        let below = confine(&root, "sub/secrets.json").unwrap();
+        let fresh = confine(&root, "sub/deep/new.json").unwrap();
+        std::fs::rename(root.join("sub"), root.join("old")).unwrap();
+        symlink(&private, root.join("sub")).unwrap();
+        assert!(read_text(&below.abs).is_err());
+        assert!(write_bytes(&below.abs, b"planted").is_err());
+        assert!(write_bytes_creating(&fresh.abs, b"planted").is_err());
+        assert!(create_bytes(&fresh.abs, b"planted").is_err());
+        assert!(create_copy_in_place(&root.join("copy"), &below.abs).is_err());
+        assert!(write_note(&root, &below.rel, "planted", Origin::Edit).is_err());
+
+        assert_eq!(std::fs::read_to_string(&secrets).unwrap(), "host secret");
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 1);
+    }
+
+    /// The swap in the middle of a write, after its folder was opened: the file is committed in
+    /// that folder, and nothing appears behind the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_during_a_write_does_not_move_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (sub, private) = (base.join("sub"), base.join("writer"));
+        std::fs::create_dir(&private).unwrap();
+        for create in [false, true] {
+            std::fs::create_dir(&sub).unwrap();
+            let (from, to, old) = (sub.clone(), private.clone(), base.join("old"));
+            crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+                std::fs::rename(&from, &old).unwrap();
+                std::os::unix::fs::symlink(&to, &from).unwrap();
+            })));
+            let written = if create {
+                create_bytes(&sub.join("f"), b"x").map(|_| ())
+            } else {
+                write_bytes(&sub.join("f"), b"x")
+            };
+            crate::commands::fs::before_rename_hook(None);
+            written.unwrap();
+            assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0);
+            assert_eq!(std::fs::read(base.join("old/f")).unwrap(), b"x");
+            std::fs::remove_file(&sub).unwrap();
+            std::fs::remove_dir_all(base.join("old")).unwrap();
+        }
     }
 
     #[test]
@@ -2071,7 +2383,7 @@ mod tests {
     #[test]
     fn a_conflicted_note_is_not_stamped_until_its_conflict_is_settled() {
         // the Git feature answers which notes are conflicted (installed here as its `start` does)
-        note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
         let (_d, r) = root();
         put(&r, "a/s.md", OLD);
         crate::git::conflicts::write(
@@ -2519,7 +2831,7 @@ mod tests {
         assert_eq!(get(&r, "a/o.md"), EDITED);
         keep(&r);
         // a conflicted note
-        note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
         crate::git::conflicts::write(
             &r,
             &crate::git::conflicts::Book {
@@ -2831,8 +3143,8 @@ mod tests {
     /// Every call of the `vault_ops` write helpers (`write_text`, `write_bytes*`, `create_bytes`) outside this file
     /// is listed here with its reason: a new one fails this test, so it is looked at, and a note
     /// goes through [`write_note`]. It cannot see a write that does not use them: `relocate`'s
-    /// staged rewrites (phase 4, `Mechanical`), the memory import (a copy, kept as it is), `dropped.rs` and the config
-    /// files, which are listed in the spec instead.
+    /// staged rewrites (phase 4, `Mechanical`), `dropped.rs` and the config files, which are listed in
+    /// the spec instead.
     #[test]
     fn no_other_code_writes_a_notes_bytes_through_vault_ops() {
         use std::collections::BTreeMap;
@@ -2842,12 +3154,11 @@ mod tests {
             ("telemetry.rs", (1, "app data: the consent record")),
             ("updater.rs", (1, "app data: the updater state")),
             ("logging.rs", (1, "app log folder: a pid file")),
-            ("config.rs", (2, "workspace settings files (`.writer/config`)")),
+            ("device_tabs.rs", (1, "this device's own list under `.writer/sessions`")),
             ("spellcheck/dictionaries.rs", (3, "app data: downloaded dictionaries")),
             ("commands/recents.rs", (1, "app data: the recents list")),
             ("commands/workspace.rs", (2, "app data: window and workspace state")),
             ("managed_skills/user_dir.rs", (1, "the session bundle's plugin manifest")),
-            ("git/ignore.rs", (4, "`.gitignore`, never a note")),
             (
                 "cli/mod.rs",
                 (1, "`write_back`: a chart or a drawing, not eligible"),
@@ -2861,8 +3172,11 @@ mod tests {
                 (1, "`create_new_file`: a new chart or drawing, not a note"),
             ),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
-            ("git/mod.rs", (1, "device-local git files under .writer/git")),
-            ("git/repo.rs", (1, "`.gitattributes`, never a note")),
+            ("agent/memory.rs", (1, "the memory import: a copy, kept as it is")),
+            ("managed_skills/mod.rs", (1, "a file of a managed skill, not eligible")),
+            ("managed_skills/claude_folder.rs", (1, "Writer's marker of the links it made")),
+            ("skills_store.rs", (2, "a skill's file and its rollback, not eligible")),
+            ("git/mod.rs", (1, "device-local git files under .writer/git, `.gitignore`, `.gitattributes`")),
             (
                 "git/sync.rs",
                 (1, "the conflict copy of a large file, never read whole"),
@@ -2870,8 +3184,8 @@ mod tests {
             (
                 "relocate/mod.rs",
                 (
-                    2,
-                    "a staged link rewrite and its rollback, its exemption recorded first (`exempt_note`)",
+                    1,
+                    "the rollback of a link rewrite, its exemption recorded first (`exempt_note`)",
                 ),
             ),
             (
@@ -2886,17 +3200,12 @@ mod tests {
             (
                 "commands/fs.rs",
                 (
-                    3,
+                    2,
                     "the plain file write itself (temp then rename) and its outside-the-vault fallback, and a new file outside a vault; a vault file goes through write_note or create_note first",
                 ),
             ),
         ]);
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
-        let mut found: BTreeMap<String, usize> = BTreeMap::new();
-        for (base, prefix) in [(src.clone(), ""), (features, "features/")] {
-            scan(&base, &base, prefix, &mut found);
-        }
+        let found = counted(&WRITES);
         let allowed_features: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
             (
                 "features/dataview/rust/commands.rs",
@@ -2913,10 +3222,6 @@ mod tests {
             (
                 "features/excalidraw/rust/cli.rs",
                 (2, "a drawing, not eligible"),
-            ),
-            (
-                "features/gateway/rust/core/test_support.rs",
-                (1, "test fakes writing inside a tempdir only"),
             ),
         ]);
         for (file, n) in &found {
@@ -2938,80 +3243,41 @@ mod tests {
         }
     }
 
-    fn scan(
-        dir: &Path,
-        base: &Path,
-        prefix: &str,
-        found: &mut std::collections::BTreeMap<String, usize>,
-    ) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|n| {
-                    n == "web" || n == "tests" || n == "node_modules" || n == "target"
-                }) {
-                    continue;
-                }
-                scan(&path, base, prefix, found);
-                continue;
-            }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs")
-                || name.ends_with("tests.rs")
-                || name.ends_with("_test.rs")
-                || name == "vault_ops.rs"
-                || name == "test_child.rs"
-                || name == "testkit.rs"
-            {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            // Live code is what comes before the file's inline test module (a column-0
-            // `#[cfg(test)]` or `#[cfg(all(test, ..))]` followed by `mod name {`).
-            let live = text.lines().collect::<Vec<_>>();
-            let end = (0..live.len())
-                .find(|&i| {
-                    (live[i].starts_with("#[cfg(test)]") || live[i].starts_with("#[cfg(all(test"))
-                        && live[i + 1..]
-                            .iter()
-                            .find(|l| !l.starts_with("#["))
-                            .is_some_and(|l| {
-                                let l = l.strip_prefix("pub(crate) ").unwrap_or(l);
-                                l.starts_with("mod ") && l.ends_with('{')
-                            })
-                })
-                .unwrap_or(live.len());
-            let live = &live[..end];
-            let n = live
-                .iter()
-                .map(|l| l.trim_start())
-                .filter(|l| !l.starts_with("//") && !l.starts_with("pub fn "))
-                // the sanctioned route of a write that is not an edit of a note (a sync, a merge
-                // result, a restore): it records the note's exemption first
-                .filter(|l| !l.contains("_bytes_mechanical("))
-                .filter(|l| {
-                    [
-                        "vault_ops::write_text(",
-                        "vault_ops::write_bytes",
-                        "vault_ops::create_bytes",
-                        "vault_ops::create_numbered(",
-                        "vault_ops::create_beside(",
-                        "vault_ops::create_copy_in_place(",
-                        "fs::write(",
-                        "write_file_impl(",
-                    ]
-                    .iter()
-                    .any(|p| l.contains(p))
-                })
-                .count();
-            if n > 0 {
-                let rel = path
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                found.insert(format!("{prefix}{rel}"), n);
-            }
-        }
+    /// The system's trash takes a path, so it is asked in one place, right after that path was checked.
+    #[test]
+    fn only_open_folder_asks_the_trash() {
+        let found = counted(&["trash::delete"]);
+        assert_eq!(found, [("open_folder.rs".to_string(), 1)].into());
+    }
+
+    const WRITES: [&str; 8] = [
+        "vault_ops::write_text(",
+        "vault_ops::write_bytes",
+        "vault_ops::create_bytes",
+        "vault_ops::create_numbered(",
+        "vault_ops::create_beside(",
+        "vault_ops::create_copy_in_place(",
+        "fs::write(",
+        "write_file_impl(",
+    ];
+
+    /// How many lines of each file's live code have one of `calls`, this file left out.
+    fn counted(calls: &[&str]) -> std::collections::BTreeMap<String, usize> {
+        crate::path_inventory_tests::live_code()
+            .into_iter()
+            .filter(|(file, _)| file != "vault_ops.rs")
+            .map(|(file, code)| {
+                let n = code
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("pub fn "))
+                    // the sanctioned route of a write that is not an edit of a note (a sync, a merge
+                    // result, a restore): it records the note's exemption first
+                    .filter(|l| !l.contains("_bytes_mechanical("))
+                    .filter(|l| calls.iter().any(|call| l.contains(call)))
+                    .count();
+                (file, n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 }

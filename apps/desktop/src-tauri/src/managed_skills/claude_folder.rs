@@ -22,6 +22,7 @@
 
 use super::bundle_dir::is_real_dir;
 use crate::agent::skills::{AGENTS_DIR, CLAUDE_DIR};
+use crate::open_folder;
 use crate::vault_ops;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -150,7 +151,7 @@ fn is_name(rel: &str) -> bool {
 
 /// The marker as written, read as untrusted: a name that could leave the folder is dropped.
 fn read_marker(skills: &Path) -> Option<Marker> {
-    let text = fs::read_to_string(skills.join(MARKER)).ok()?;
+    let text = vault_ops::read_text(&skills.join(MARKER)).ok()?;
     let mut marker: Marker = serde_json::from_str(&text).ok()?;
     marker.links.retain(|n| is_name(n));
     marker.links.sort();
@@ -160,7 +161,7 @@ fn read_marker(skills: &Path) -> Option<Marker> {
 
 fn write_marker(skills: &Path, marker: &Marker) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(marker).map_err(|e| e.to_string())?;
-    crate::plugins::write_atomic(skills, MARKER, &body)
+    vault_ops::write_bytes(&skills.join(MARKER), &body).map_err(|e| e.to_string())
 }
 
 /// The target every link has, relative to its own folder.
@@ -225,8 +226,8 @@ pub fn sync(
                 return Ok(out);
             }
             // the link entry itself goes (never a file behind it), then a plain folder is made
-            fs::remove_file(&skills).map_err(io)?;
-            fs::create_dir(&skills).map_err(io)?;
+            open_folder::remove(&skills).map_err(io)?;
+            open_folder::create_dir(&skills).map_err(io)?;
             marker.created_skills = true;
             out.changed = true;
         }
@@ -235,7 +236,7 @@ pub fn sync(
                 return Ok(out);
             }
             marker.created_claude = !exists(&claude);
-            fs::create_dir_all(&skills).map_err(io)?;
+            open_folder::Folder::make(&skills).map_err(io)?;
             marker.created_skills = true;
             out.changed = true;
         }
@@ -256,7 +257,7 @@ pub fn sync(
         if keep.iter().any(|w| **w == name) {
             still.push(name);
         } else if is_ours(&skills, &name) {
-            fs::remove_file(skills.join(&name)).map_err(io)?;
+            open_folder::remove(&skills.join(&name)).map_err(io)?;
             out.changed = true;
         }
     }
@@ -307,15 +308,15 @@ pub fn clear(root: &Path, base: &str) -> Result<Report, String> {
         return Ok(out);
     };
     for name in marker.links.iter().filter(|n| is_ours(&skills, n)) {
-        fs::remove_file(skills.join(name)).map_err(io)?;
+        open_folder::remove(&skills.join(name)).map_err(io)?;
     }
-    fs::remove_file(skills.join(MARKER)).map_err(io)?;
+    open_folder::remove(&skills.join(MARKER)).map_err(io)?;
     out.changed = true;
     let empty = |d: &Path| fs::read_dir(d).is_ok_and(|mut r| r.next().is_none());
     if marker.created_skills && empty(&skills) {
-        let _ = fs::remove_dir(&skills);
+        let _ = open_folder::remove_dir(&skills);
         if marker.created_claude && empty(claude) {
-            let _ = fs::remove_dir(claude);
+            let _ = open_folder::remove_dir(claude);
         }
     }
     Ok(out)

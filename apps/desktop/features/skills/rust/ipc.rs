@@ -1621,10 +1621,17 @@ pub(crate) mod tests {
             (dir, host, skill)
         }
 
+        /// The app asks once whether a python starts. Asked before the call, that first start, which
+        /// takes seconds while other tests start programs too, is no part of the call's time.
+        fn python_started(h: &ScriptHost) {
+            let _ = (0..3).any(|_| python_route(h) != write::PythonRoute::Edits);
+        }
+
         fn update_call(
             h: &Arc<ScriptHost>,
             extra: Value,
         ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
+            python_started(h);
             let mut args = json!({
                 "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_update",
                 "name": "tool",
@@ -1844,10 +1851,14 @@ pub(crate) mod tests {
         #[test]
         fn a_card_after_a_long_script_waits_within_the_command_and_a_late_approval_writes() {
             let (_d, h, skill) = script_host(true);
-            let limit = Duration::from_secs(8);
+            // the script gets 25 of the command's 32 s (5 stay for the answer, `Budget`): on a Mac
+            // a program takes half a second to start, and many seconds while the other tests of
+            // this module start theirs. `sleep` is the only one it starts; the edit is the shell's.
+            let limit = Duration::from_secs(32);
+            python_started(&h);
             let started = Instant::now();
-            let code = "sleep 1\nsed 's/Second line./Late line./' SKILL.md > t && mv t SKILL.md";
-            let call = update_call_within(&h, json!({ "code": code, "timeout": "2" }), limit);
+            let code = "sleep 1\nnew=$(while IFS= read -r l; do [ \"$l\" = 'Second line.' ] && l='Late line.'; echo \"$l\"; done < SKILL.md)\nprintf '%s\\n' \"$new\" > SKILL.md";
+            let call = update_call_within(&h, json!({ "code": code, "timeout": "25" }), limit);
             let v = call.join().unwrap().expect("answered before the deadline");
             assert!(started.elapsed() < limit, "{:?}", started.elapsed());
             let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
@@ -2152,21 +2163,8 @@ pub(crate) mod tests {
                     .unwrap()
                     .unwrap(),
             );
-            // the store is the process's, shared with tests running beside this one: a card their
-            // cards pushed out (past the store's own bound) is gone, and then one run again is
-            // right; the card itself is the repeat's, with no run
-            let runs = std::fs::read_to_string(&count).unwrap();
-            if again == id {
-                assert_eq!(runs, "run\n", "the same card, one run");
-            } else {
-                assert!(
-                    review::global()
-                        .get(&id, &h.wait.vault, Some("chat-w"), Instant::now())
-                        .is_err(),
-                    "a second card only for a card the store let go"
-                );
-                assert_eq!(runs, "run\nrun\n", "one run again");
-            }
+            assert_eq!(again, id, "the same card");
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n", "one run");
         }
 
         /// A script's card is its own: not the card of the same change given whole, nor of
@@ -2566,7 +2564,7 @@ pub(crate) mod tests {
             );
             struct Yes;
             impl crate::secret_confirm::Confirm for Yes {
-                fn confirm(&self, _: &str, _: &str) -> bool {
+                fn confirm(&self, _: &str, _: &str, _: &str) -> bool {
                     true
                 }
             }

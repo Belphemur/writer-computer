@@ -47,6 +47,28 @@ pub struct AgentModel {
     pub effort_levels: Vec<String>,
 }
 
+/// The model of `models` that `name` asks for: the listed id itself, else the alias the program
+/// says resolves to it (`claude-opus-5-5` is `opus`), a context-size mark (`[1m]`) aside. The
+/// `default` row is no alias. Twin of `modelOfId` in `features/agent/web/lib/live-models.ts`,
+/// pinned by `shared/agent-model-vectors.json`.
+pub fn model_named<'a>(models: &'a [AgentModel], name: &str) -> Option<&'a AgentModel> {
+    let bare = without_mark(name);
+    models.iter().find(|m| m.id == name).or_else(|| {
+        models
+            .iter()
+            .find(|m| m.id != "default" && m.resolves_to.as_deref() == Some(bare))
+    })
+}
+
+/// `id` without a trailing `[…]` mark.
+fn without_mark(id: &str) -> &str {
+    let mark = id.strip_suffix(']').and_then(|inner| {
+        let from = inner.rfind(']').map_or(0, |at| at + 1);
+        inner[from..].find('[').map(|at| from + at)
+    });
+    mark.map_or(id, |at| &id[..at])
+}
+
 /// Why a backend gave no model list: the class only, never the program's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelsFailure {
@@ -386,6 +408,33 @@ pub fn claude_shared() -> Arc<Backend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_finds_the_model_the_web_side_finds() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../shared/agent-model-vectors.json"
+        )))
+        .unwrap();
+        let models: Vec<AgentModel> = vectors["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| AgentModel {
+                id: m["id"].as_str().unwrap().into(),
+                resolves_to: m["resolvesTo"].as_str().map(str::to_string),
+                label: String::new(),
+                description: None,
+                supports_effort: false,
+                effort_levels: Vec::new(),
+            })
+            .collect();
+        for case in vectors["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let found = model_named(&models, name).map(|m| m.id.as_str());
+            assert_eq!(found, case["model"].as_str(), "{name}");
+        }
+    }
     use crate::agent::events::McpState;
 
     #[test]
@@ -469,22 +518,24 @@ mod tests {
     }
 
     /// A fake `claude` that answers the one `initialize` line it reads with a canned answer, and
-    /// logs its argv, its folder and what it read.
+    /// logs its argv, its folder and what it read. The shell does all of it itself: each program it
+    /// started would eat up to half a second of the call's fixed time limit.
     fn fake_models_program(dir: &Path, answer: &str, hang: bool) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::env::set_var("SHELL", "/bin/sh");
         std::fs::write(dir.join("answer.json"), answer).unwrap();
         let program = dir.join("claude");
         let tail = if hang {
-            "cat \"$d/answer.json\"\necho $$ > \"$d/pid\"\nexec sleep 30\n"
+            "echo $$ > \"$d/pid\"\nexec sleep 30\n"
         } else {
-            "cat \"$d/answer.json\"\n"
+            ""
         };
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" > \"$d/argv\"\n\
-                 pwd > \"$d/cwd\"\nread line\nprintf '%s\\n' \"$line\" > \"$d/stdin\"\n{tail}"
+                "#!/bin/sh\nd=\"${{0%/*}}\"\nprintf '%s\\n' \"$*\" > \"$d/argv\"\n\
+                 pwd > \"$d/cwd\"\nread line\nprintf '%s\\n' \"$line\" > \"$d/stdin\"\n\
+                 read -r answer < \"$d/answer.json\"\nprintf '%s\\n' \"$answer\"\n{tail}"
             ),
         )
         .unwrap();
@@ -587,6 +638,8 @@ mod tests {
     #[test]
     fn a_wrapper_that_leaves_a_background_process_still_gives_its_list() {
         use std::os::unix::fs::PermissionsExt;
+        // the first run of a process asks the login shell for its PATH: not the user's own shell
+        std::env::set_var("SHELL", "/bin/sh");
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         std::fs::write(dir.path().join("answer.json"), answer_line(rows)).unwrap();

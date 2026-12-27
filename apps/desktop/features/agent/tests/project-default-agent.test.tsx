@@ -251,6 +251,21 @@ describe("project default agent resolution", () => {
     );
   });
 
+  it("an untouched chat follows the project's agent when the project list loads later, a picked one does not", () => {
+    useBackendUsability.setState({ usable: { claude: true, opencode: true } });
+    useSettingsStore.setState({ settings: { "agent.default-backend": "claude" } });
+    const id = get().newChat("Projects/Acme");
+    const picked = get().newChat("Projects/Acme", "claude");
+    expect(get().chats[id]!.backendId).toBe("claude");
+    useProjectsStore.setState({
+      projects: [detail({ projectAgent: "opencode" })],
+      archived: [],
+      loadedRoot: "/vault",
+    });
+    expect(get().chats[id]!.backendId).toBe("opencode");
+    expect(get().chats[picked]!.backendId).toBe("claude");
+  });
+
   it("retargeting an untouched chat to a project applies that project's key", () => {
     useProjectsStore.setState({
       projects: [detail({ projectAgent: "opencode" })],

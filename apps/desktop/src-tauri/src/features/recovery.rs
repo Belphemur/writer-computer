@@ -13,7 +13,8 @@
 //!   monitor). Removed on a clean exit. Left behind by another process = the process died while
 //!   native code of that feature was installed.
 //! - `startup.json`: [`Startup`], the number of launches that did not reach "ready" (the first
-//!   window finished loading). [`SAFE_MODE_AFTER`] in a row start the next run in safe mode.
+//!   window finished loading; on the headless host, `serve::cli::READY_AFTER` alive or a stop that
+//!   was asked for). [`SAFE_MODE_AFTER`] in a row start the next run in safe mode.
 //!
 //! A corrupt or unreadable file is ignored with a warning (never a reason not to start). Nothing
 //! here is written per IPC call or per keystroke.

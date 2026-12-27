@@ -220,8 +220,10 @@ pub fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
 }
 
 /// The text of a `SKILL.md`, up to one byte over the cap (so the validator can say "too large").
+/// `path` has its links resolved ([`resolve`], which kept it inside its limit): one that appears
+/// since is not followed.
 fn read_capped(path: &Path) -> Option<String> {
-    let buf = crate::fs_entry::read_capped(path, MAX_SKILL_FILE_BYTES).ok()?;
+    let buf = crate::open_folder::read_capped(path, MAX_SKILL_FILE_BYTES).ok()?;
     // A cut can land inside a UTF-8 sequence; the frontmatter is at the top and unaffected.
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -801,9 +803,10 @@ pub fn same_tree(a: &Path, b: &Path, budget: &mut u64) -> bool {
         return false;
     }
     *budget -= total * 2;
-    la.iter()
-        .filter(|(_, (dir, _))| !dir)
-        .all(|(name, _)| matches!((fs::read(a.join(name)), fs::read(b.join(name))), (Ok(x), Ok(y)) if x == y))
+    la.iter().filter(|(_, (dir, _))| !dir).all(|(name, _)| {
+        let read = |dir: &Path| crate::open_folder::read(&dir.join(name));
+        matches!((read(a), read(b)), (Ok(x), Ok(y)) if x == y)
+    })
 }
 
 /// How the skill folder `agents` relates to the `.claude/skills` entry `claude` (canonical

@@ -2,9 +2,10 @@
 //! certificate, then a `Hello` (bounded by its own small pre-auth frame cap) within 5 s, then
 //! authentication (device token or one-time pairing code), then typed `Call` dispatch with a
 //! per-command deadline and panic containment, `Ping`, and idle close after 90 s without frames.
-//! At most 16 authenticated sessions at once (session permits are taken only after
-//! `Welcome`/`PairIssued`); unauthenticated connections use a separate pre-auth pool so idle TCP
-//! connections cannot hold session slots. Every frame write is bounded by the server's write
+//! At most 16 authenticated sessions at once (a session permit is taken only after the credential
+//! verified). A connection waits in a separate pool until then; when it is full, the oldest one in
+//! it makes room, so silent TCP connections neither hold a session slot nor keep a paired desktop
+//! out, and nothing cuts one whose credential verified. Every frame write is bounded by the write
 //! deadline, so a peer that stops reading cannot hold its slot past it.
 //!
 //! Every disk or lock operation a command does runs on the blocking pool; the server itself is
@@ -16,8 +17,8 @@ use super::identity::ControlIdentity;
 use super::pairing;
 use super::protocol::{
     write_frame_within, Ask as ControlAsk, Call, ControlError, ControlErrorCode, ControlFrame,
-    Event as ControlEvent, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, PairIssued,
-    Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
+    Event as ControlEvent, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, FrameReader,
+    PairIssued, Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::agent::follow::FollowQueue;
@@ -27,7 +28,7 @@ use crate::ipc::protocol::IpcError;
 use crate::ipc::registry::{Endpoint, Origin};
 use crate::ipc::ErrorCode;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
@@ -50,6 +51,8 @@ pub struct ServerLimits {
     pub idle_timeout: Duration,
     /// Bound on every server frame write: a peer that stops reading cannot hold its slot.
     pub write_timeout: Duration,
+    /// Calls one session may have running at once (32); one more is refused, by its id.
+    pub max_calls: usize,
 }
 
 impl Default for ServerLimits {
@@ -59,6 +62,7 @@ impl Default for ServerLimits {
             hello_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(90),
             write_timeout: Duration::from_secs(10),
+            max_calls: 32,
         }
     }
 }
@@ -170,6 +174,60 @@ struct SessionAuth {
     persistent: bool,
 }
 
+/// The connections whose credential has not been verified yet, oldest first. Being in here is
+/// what lets another connection cut one; [`PreAuthSlot::leave`] is the way out.
+#[derive(Default)]
+struct PreAuth {
+    waiting: Mutex<VecDeque<(u64, AbortHandle)>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+/// One connection's place in [`PreAuth`], until its credential is verified (or it ended).
+struct PreAuthSlot {
+    pool: Arc<PreAuth>,
+    id: u64,
+}
+
+impl PreAuth {
+    /// Start a connection's task (`start` spawns it). With `max` waiting already, the oldest is
+    /// closed first: a real desktop authenticates in a moment, so what is old here is idle.
+    fn admit(self: &Arc<Self>, max: usize, start: impl FnOnce(Arc<PreAuthSlot>) -> AbortHandle) {
+        // held over the spawn: the slot's drop waits for its own entry to be there
+        let mut waiting = self.waiting.lock();
+        while waiting.len() >= max {
+            let Some((_, oldest)) = waiting.pop_front() else {
+                break;
+            };
+            log::debug!(target: "control", "closed the oldest connection that had not authenticated: the pre-auth limit is reached");
+            oldest.abort();
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let task = start(Arc::new(PreAuthSlot {
+            pool: Arc::clone(self),
+            id,
+        }));
+        waiting.push_back((id, task));
+    }
+}
+
+impl PreAuthSlot {
+    /// Leave the pool, called when the credential is verified and before anything is changed for
+    /// it. `true`: no other connection can cut this one from now on. `false`: one already did,
+    /// and nobody will hear the outcome.
+    fn leave(&self) -> bool {
+        let mut waiting = self.pool.waiting.lock();
+        let before = waiting.len();
+        waiting.retain(|(id, _)| *id != self.id);
+        waiting.len() < before
+    }
+}
+
+impl Drop for PreAuthSlot {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
 /// The bound control listener: a standard listener plus its TLS config and host facts, ready to
 /// [`ControlServer::run`] on a tokio runtime.
 pub struct ControlServer {
@@ -230,13 +288,12 @@ impl ControlServer {
         let listener = TcpListener::from_std(self.listener)
             .map_err(|e| format!("the control listener could not start ({})", e.kind()))?;
         log::info!(target: "control", "control listener listening on {}", self.local_addr);
-        // Authenticated sessions get the 16 permits; unauthenticated connections have a
-        // separate, wider pre-auth pool that never consumes a session slot, so idle TCP
-        // connections cannot starve paired desktops.
+        // Authenticated sessions get the 16 permits; unauthenticated connections wait in a
+        // separate, wider pool that never consumes a session slot and never refuses a newcomer.
+        // What remains: a flood faster than a TLS handshake can still push a desktop out.
         let session_permits = Arc::new(Semaphore::new(self.limits.max_connections.max(1)));
-        let pre_auth_permits = Arc::new(Semaphore::new(
-            self.limits.max_connections.max(1).saturating_mul(4).max(4),
-        ));
+        let pre_auth = Arc::new(PreAuth::default());
+        let max_pre_auth = self.limits.max_connections.max(1).saturating_mul(4);
         let throttle = Arc::new(Mutex::new(Throttle::default()));
         let mut tasks: JoinSet<()> = JoinSet::new();
         tokio::pin!(shutdown);
@@ -254,23 +311,17 @@ impl ControlServer {
                     match accepted {
                         Ok((stream, peer)) => {
                             let peer_ip = peer.ip();
-                            match Arc::clone(&pre_auth_permits).try_acquire_owned() {
-                                Ok(pending) => {
-                                    let acceptor = self.acceptor.clone();
-                                    let host = Arc::clone(&self.host);
-                                    let public = self.public.clone();
-                                    let limits = self.limits.clone();
-                                    let throttle = Arc::clone(&throttle);
-                                    let session_permits = Arc::clone(&session_permits);
-                                    tasks.spawn(async move {
-                                        handle_connection(stream, acceptor, host, public, limits, peer_ip, throttle, pending, session_permits).await;
-                                    });
-                                }
-                                Err(_) => {
-                                    log::debug!(target: "control", "connection refused: the pre-auth connection limit is reached");
-                                    drop(stream);
-                                }
-                            }
+                            let acceptor = self.acceptor.clone();
+                            let host = Arc::clone(&self.host);
+                            let public = self.public.clone();
+                            let limits = self.limits.clone();
+                            let throttle = Arc::clone(&throttle);
+                            let session_permits = Arc::clone(&session_permits);
+                            pre_auth.admit(max_pre_auth, |slot| {
+                                tasks.spawn(async move {
+                                    handle_connection(stream, acceptor, host, public, limits, peer_ip, throttle, slot, session_permits).await;
+                                })
+                            });
                         }
                         Err(e) => {
                             log::warn!(target: "control", "control accept failed ({})", e.kind());
@@ -325,7 +376,7 @@ async fn handle_connection(
     limits: ServerLimits,
     peer_ip: IpAddr,
     throttle: Arc<Mutex<Throttle>>,
-    _pending_permit: OwnedSemaphorePermit,
+    pre_auth: Arc<PreAuthSlot>,
     session_permits: Arc<Semaphore>,
 ) {
     let write_timeout = limits.write_timeout;
@@ -385,7 +436,7 @@ async fn handle_connection(
         shutdown_bounded(&mut stream, write_timeout).await;
         return;
     }
-    let Some((auth, session_permit)) = authenticate(
+    let Some((auth, session_permit, watch)) = authenticate(
         &hello,
         &host,
         &mut stream,
@@ -395,6 +446,7 @@ async fn handle_connection(
             throttle: &throttle,
             write_timeout,
             session_permits: &session_permits,
+            pre_auth: &pre_auth,
         },
     )
     .await
@@ -402,8 +454,36 @@ async fn handle_connection(
         shutdown_bounded(&mut stream, write_timeout).await;
         return;
     };
-    let watch = devices::watch(host.data_dir_path(), &auth.device_id);
     session(stream, host, limits, auth, session_permit, watch).await;
+}
+
+/// The answer while the paired devices cannot be read: the desktop tries again, where
+/// `unauthorized` would have it ask the user to pair again.
+fn store_unread() -> ControlError {
+    log::warn!(target: "control", "the device store could not be read during authentication");
+    ControlError::unavailable("the device store is unavailable")
+}
+
+/// The session's revoke watch, or the refusal of a device that is not paired with this token any
+/// more.
+/// The watch is there before the check, so a revoke (or a newer token's first use) that came after the
+/// authentication is seen by one of the two. Asked before the desktop hears that it is in: from
+/// then on it can be asked something at once.
+async fn watch_paired(
+    data_dir: &std::path::Path,
+    auth: &SessionAuth,
+) -> Result<devices::DeviceWatch, ControlError> {
+    let watch = devices::watch(data_dir, &auth.device_id, &auth.token_hash);
+    let dir = data_dir.to_path_buf();
+    let (device, token_hash) = (auth.device_id.clone(), auth.token_hash.clone());
+    let paired =
+        tokio::task::spawn_blocking(move || devices::device_matches(&dir, &device, &token_hash))
+            .await;
+    match paired {
+        Ok(Ok(true)) => Ok(watch),
+        Ok(Ok(false)) => Err(ControlError::unauthorized()),
+        _ => Err(store_unread()),
+    }
 }
 
 /// Why a pairing attempt did not create a device: an auth failure (generic `unauthorized`, logged
@@ -411,14 +491,18 @@ async fn handle_connection(
 /// failure after the code verified (logged; the pairing code is restored so it stays usable).
 enum PairFailure {
     Auth(String),
+    /// Every session is in use: the code was right and stays usable.
+    Busy,
+    /// The pool closed the connection while its code was being checked: the code stays usable.
+    Cut,
     Cap,
     Store(String),
 }
 
 /// Run the `Hello` authentication: send `Welcome` (token) or `PairIssued` (pairing code) and
 /// return the authenticated session binding; on failure send the one generic `unauthorized`
-/// refusal (auth/pairing failures and store read failures during auth; the cap and device-store
-/// write failures after a valid code stay distinct) and return `None`. Only pairing-code
+/// refusal (auth/pairing failures; the cap and a device store that cannot be read or written stay
+/// distinct) and return `None`. Only pairing-code
 /// failures are counted by the per-peer throttle; a paired device with a valid token is never
 /// refused because its address made pairing mistakes.
 #[derive(Clone, Copy)]
@@ -428,6 +512,7 @@ struct AuthEnv<'a> {
     throttle: &'a Arc<Mutex<Throttle>>,
     write_timeout: Duration,
     session_permits: &'a Arc<Semaphore>,
+    pre_auth: &'a Arc<PreAuthSlot>,
 }
 
 async fn authenticate(
@@ -435,13 +520,14 @@ async fn authenticate(
     host: &Arc<ControlHost>,
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     env: AuthEnv<'_>,
-) -> Option<(SessionAuth, OwnedSemaphorePermit)> {
+) -> Option<(SessionAuth, OwnedSemaphorePermit, devices::DeviceWatch)> {
     let AuthEnv {
         public,
         peer_ip,
         throttle,
         write_timeout,
         session_permits,
+        pre_auth,
     } = env;
     let data_dir = host.data_dir_path().to_path_buf();
     match hello.auth() {
@@ -451,19 +537,23 @@ async fn authenticate(
         }
         Ok(super::protocol::HelloAuth::Token(token)) => {
             let token = token.to_string();
+            let token_hash = devices::token_hash(&token);
             let dir = data_dir.clone();
-            let found = tokio::task::spawn_blocking(move || devices::authenticate(&dir, &token))
-                .await
-                .map_err(|_| "the device store did not finish".to_string());
+            let device_id = hello.device_id.clone();
+            let claimed = hello.replaced_ids.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                devices::authenticate_as(&dir, &token, &device_id, &claimed)
+            })
+            .await
+            .map_err(|_| "the device store did not finish".to_string());
             let record = match found {
-                Ok(Ok(Some(record))) if record.device_id == hello.device_id => record,
-                Ok(Ok(Some(_))) | Ok(Ok(None)) => {
+                Ok(Ok(Some(record))) => record,
+                Ok(Ok(None)) => {
                     refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
                 _ => {
-                    log::warn!(target: "control", "the device store could not be read during authentication");
-                    refuse(stream, ControlError::unauthorized(), write_timeout).await;
+                    refuse(stream, store_unread(), write_timeout).await;
                     return None;
                 }
             };
@@ -480,6 +570,21 @@ async fn authenticate(
                 .await;
                 return None;
             };
+            if !pre_auth.leave() {
+                return None;
+            }
+            let auth = SessionAuth {
+                device_id: record.device_id,
+                token_hash,
+                persistent: hello.persistent,
+            };
+            let watch = match watch_paired(&data_dir, &auth).await {
+                Ok(watch) => watch,
+                Err(refusal) => {
+                    refuse(stream, refusal, write_timeout).await;
+                    return None;
+                }
+            };
             let welcome = ControlFrame::Welcome(Welcome {
                 v: PROTOCOL_VERSION,
                 host_id: public.host_id.clone(),
@@ -492,14 +597,7 @@ async fn authenticate(
                 return None;
             }
             throttle.lock().record_success(peer_ip);
-            Some((
-                SessionAuth {
-                    device_id: record.device_id,
-                    token_hash: record.token_hash,
-                    persistent: hello.persistent,
-                },
-                permit,
-            ))
+            Some((auth, permit, watch))
         }
         Ok(super::protocol::HelloAuth::PairCode(code)) => {
             if throttle.lock().is_blocked(peer_ip, Instant::now()) {
@@ -520,7 +618,6 @@ async fn authenticate(
                 return None;
             }
             let code = code.to_string();
-            let data_dir = data_dir.clone();
             let device_id = hello.device_id.clone();
             let name = {
                 let clean = crate::device::clean_name(&hello.device_name);
@@ -532,29 +629,53 @@ async fn authenticate(
             };
             let token = devices::new_token();
             let token_hash = devices::token_hash(&token);
-            let dir = data_dir;
+            let dir = data_dir.clone();
             let add_id = device_id.clone();
             let add_name = name;
             let add_token = token.clone();
-            let paired = tokio::task::spawn_blocking(move || -> Result<(), PairFailure> {
+            let permits = Arc::clone(session_permits);
+            let slot = Arc::clone(pre_auth);
+            let failures = Arc::clone(throttle);
+            let paired = tokio::task::spawn_blocking(move || {
                 let now = crate::features::recovery::now_ms();
+                // counted here: this runs to its end also when the connection is cut meanwhile
+                let refused = |why| {
+                    failures.lock().record_failure(peer_ip, Instant::now());
+                    Err(PairFailure::Auth(why))
+                };
                 let claim = match pairing::claim(&dir, &code, now) {
                     Ok(claim) => claim,
-                    Err(why) => return Err(PairFailure::Auth(why)),
+                    Err(why) => return refused(why),
                 };
+                // the permit comes between the verified code and the stored device: a wrong code
+                // never takes one, and with none free nothing has been used up
+                let Ok(permit) = permits.try_acquire_owned() else {
+                    let _ = claim.restore();
+                    return Err(PairFailure::Busy);
+                };
+                // from here to the delivered token (or its undo) the pairing is one piece: it is
+                // out of the pool, or it was cut and changes nothing
+                if !slot.leave() {
+                    let _ = claim.restore();
+                    return Err(PairFailure::Cut);
+                }
                 match devices::add(&dir, &add_id, &add_name, &add_token, now) {
-                    Ok(()) => {
+                    Ok(added) => {
                         if claim.commit().is_err() {
                             log::warn!(
                                 target: "control",
                                 "the consumed pairing file could not be removed"
                             );
                         }
-                        Ok(())
+                        Ok((permit, added))
                     }
                     Err(e) if e == devices::CAP_ERROR => {
                         let _ = claim.restore();
                         Err(PairFailure::Cap)
+                    }
+                    Err(e) if e == devices::HOST_ID_ERROR => {
+                        let _ = claim.restore();
+                        refused(e)
                     }
                     Err(why) => {
                         let _ = claim.restore();
@@ -563,11 +684,22 @@ async fn authenticate(
                 }
             })
             .await;
-            match paired {
-                Ok(Ok(())) => {}
+            let (permit, added) = match paired {
+                Ok(Ok(done)) => done,
+                Ok(Err(PairFailure::Cut)) => return None,
+                Ok(Err(PairFailure::Busy)) => {
+                    log::debug!(target: "control", "connection refused: the connection limit is reached");
+                    let _ = send_error(
+                        stream,
+                        0,
+                        ControlError::unavailable("too many connections"),
+                        write_timeout,
+                    )
+                    .await;
+                    return None;
+                }
                 Ok(Err(PairFailure::Auth(why))) => {
                     log::debug!(target: "control", "pairing refused: {why}");
-                    throttle.lock().record_failure(peer_ip, Instant::now());
                     refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
@@ -607,36 +739,39 @@ async fn authenticate(
                     .await;
                     return None;
                 }
-            }
-            // a session permit is taken only after the credential is verified (the pairing
-            // code claimed and the device stored), before the session's PairIssued frame
-            let Ok(permit) = Arc::clone(session_permits).try_acquire_owned() else {
-                log::debug!(target: "control", "connection refused: the connection limit is reached");
-                let _ = send_error(
-                    stream,
-                    0,
-                    ControlError::unavailable("too many connections"),
-                    write_timeout,
-                )
-                .await;
+            };
+            let auth = SessionAuth {
+                device_id,
+                token_hash,
+                persistent: false,
+            };
+            let watch = watch_paired(&data_dir, &auth).await;
+            let watch = match watch {
+                Ok(watch) => {
+                    let issued = ControlFrame::PairIssued(PairIssued {
+                        token,
+                        device_id: public.device_id.clone(),
+                    });
+                    let delivered = write_frame_within(stream, &issued, write_timeout).await;
+                    delivered.then_some(watch)
+                }
+                Err(refusal) => {
+                    refuse(stream, refusal, write_timeout).await;
+                    None
+                }
+            };
+            let Some(watch) = watch else {
+                // the token never arrived: no device that nobody can use, and a desktop that was
+                // paired already keeps the token it has
+                let undone =
+                    tokio::task::spawn_blocking(move || devices::undo_add(&data_dir, added)).await;
+                if !matches!(undone, Ok(Ok(()))) {
+                    log::error!(target: "control", "a pairing that was not delivered could not be undone");
+                }
                 return None;
             };
-            let issued = ControlFrame::PairIssued(PairIssued {
-                token,
-                device_id: public.device_id.clone(),
-            });
-            if !write_frame_within(stream, &issued, write_timeout).await {
-                return None;
-            }
             throttle.lock().record_success(peer_ip);
-            Some((
-                SessionAuth {
-                    device_id,
-                    token_hash,
-                    persistent: false,
-                },
-                permit,
-            ))
+            Some((auth, permit, watch))
         }
     }
 }
@@ -864,7 +999,6 @@ enum Outbound {
     },
     Lagged {
         server_id: u64,
-        hub: Arc<crate::agent::follow::FollowHub>,
         hub_id: u64,
         chat_id: String,
     },
@@ -888,6 +1022,9 @@ struct CallDone {
 struct FollowGate {
     after: Option<u64>,
     buffered: Vec<crate::agent::events::AgentEventEnvelope>,
+    /// The stream was replaced while the snapshot was under way, so the snapshot may be the old
+    /// one's and its `afterSeq` says nothing about what is buffered.
+    restarted: bool,
 }
 
 impl FollowGate {
@@ -903,31 +1040,51 @@ impl FollowGate {
                 None
             }
             Some(after) if env.seq <= after => None,
-            Some(_) => Some(env),
+            Some(_) => {
+                self.after = Some(env.seq);
+                Some(env)
+            }
         }
     }
 
+    /// The chat's next events belong to another stream. `true`: the follower has events of the
+    /// old one, so it must read the note and subscribe again; `false`: it has none yet, or
+    /// [`Self::activate`] will say so.
+    fn restart(&mut self) -> bool {
+        self.buffered.clear();
+        self.restarted = self.after.is_none();
+        self.after.is_some_and(|after| after > 0)
+    }
+
     /// The snapshot's `afterSeq` is known: keep only the buffered events after it, in order.
-    fn activate(&mut self, after: u64) -> Vec<crate::agent::events::AgentEventEnvelope> {
+    /// `None`: the follower got events of a stream that was replaced meanwhile, as when
+    /// [`Self::restart`] answers `true`.
+    fn activate(&mut self, after: u64) -> Option<Vec<crate::agent::events::AgentEventEnvelope>> {
+        let buffered = std::mem::take(&mut self.buffered);
         self.after = Some(after);
-        std::mem::take(&mut self.buffered)
-            .into_iter()
-            .filter(|env| env.seq > after)
-            .collect()
+        if std::mem::take(&mut self.restarted) && after > 0 {
+            return None;
+        }
+        let kept: Vec<_> = buffered.into_iter().filter(|env| env.seq > after).collect();
+        self.after = Some(kept.last().map_or(after, |env| env.seq));
+        Some(kept)
     }
 }
 
 /// Activate the gate and flush its buffered events while holding the gate lock, so a live event
 /// admitted by the hub sink can never overtake the buffered ones (a newer event waits on the
-/// lock until the flush finishes, then flows in order).
+/// lock until the flush finishes, then flows in order). When the stream was replaced before the
+/// snapshot came, nothing is flushed and `restarted` is called instead, under the same lock.
 fn flush_follow_gate(
     gate: &Mutex<FollowGate>,
     after: u64,
+    restarted: impl FnOnce(),
     mut emit: impl FnMut(crate::agent::events::AgentEventEnvelope),
 ) {
     let mut guard = gate.lock();
-    for env in guard.activate(after) {
-        emit(env);
+    match guard.activate(after) {
+        Some(kept) => kept.into_iter().for_each(&mut emit),
+        None => restarted(),
     }
 }
 
@@ -945,6 +1102,7 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
         after_seq: 0,
         events: Vec::new(),
         resync: true,
+        stream: None,
     };
     crate::ipc::protocol::to_wire(&snapshot)
         .ok()
@@ -956,13 +1114,30 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
         })
 }
 
+/// This follower's stream does not go on (it lagged, or the chat has a new stream): nothing more
+/// is sent on it, and the session loop answers it with a resync, once.
+fn drop_follower(
+    out_tx: &mpsc::UnboundedSender<Outbound>,
+    server_id: u64,
+    dropped: &AtomicBool,
+    hub_id: u64,
+    chat_id: &str,
+) {
+    if !dropped.swap(true, Ordering::AcqRel) {
+        let _ = out_tx.send(Outbound::Lagged {
+            server_id,
+            hub_id,
+            chat_id: chat_id.to_string(),
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_follow_event(
     out_tx: &mpsc::UnboundedSender<Outbound>,
     server_id: u64,
     queue: &Arc<FollowQueue>,
     dropped: &AtomicBool,
-    hub: &Arc<crate::agent::follow::FollowHub>,
     hub_id: u64,
     chat_id: &str,
     env: crate::agent::events::AgentEventEnvelope,
@@ -971,14 +1146,7 @@ fn emit_follow_event(
         return;
     }
     if !queue.try_push() {
-        if !dropped.swap(true, Ordering::AcqRel) {
-            let _ = out_tx.send(Outbound::Lagged {
-                server_id,
-                hub: Arc::clone(hub),
-                hub_id,
-                chat_id: chat_id.to_string(),
-            });
-        }
+        drop_follower(out_tx, server_id, dropped, hub_id, chat_id);
         return;
     }
     let event = match crate::ipc::protocol::to_wire(&env.event) {
@@ -1010,14 +1178,47 @@ fn remove_subscription(subs: &mut HashMap<u64, Subscription>, id: u64) {
     }
 }
 
+/// Write one frame of a session; `false`: the peer is gone and the session ends. A frame that
+/// cannot be encoded (it is over the cap) is the trouble of one call or one follow, not of the
+/// connection: that id gets the error ([`too_large_answer`]) and everything else goes on.
 async fn write_split_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &ControlFrame,
     timeout: Duration,
 ) -> bool {
-    crate::control::protocol::with_deadline(timeout, super::protocol::write_frame(writer, frame))
-        .await
-        .is_ok()
+    let encoded = super::protocol::encode_frame(frame).or_else(|error| {
+        log::warn!(target: "control", "a {} frame could not be sent ({})", frame.tag(), error.code.as_str());
+        match too_large_answer(frame, error) {
+            Some(answer) => super::protocol::encode_frame(&answer),
+            None => Ok(Vec::new()),
+        }
+    });
+    let Ok(bytes) = encoded else {
+        return false;
+    };
+    bytes.is_empty()
+        || super::protocol::with_deadline(timeout, super::protocol::write_bytes(writer, &bytes))
+            .await
+            .is_ok()
+}
+
+/// What the id of a frame that cannot be sent is told instead: its call or its subscription
+/// failed, or its follow has to read the note. `None`: nobody waits for it.
+fn too_large_answer(frame: &ControlFrame, error: ControlError) -> Option<ControlFrame> {
+    match frame {
+        ControlFrame::Reply(Reply { id, to, .. }) => Some(ControlFrame::Reply(Reply {
+            id: *id,
+            to: *to,
+            outcome: Err(error),
+        })),
+        ControlFrame::Subscribed(Subscribed { id, .. }) => Some(ControlFrame::Reply(Reply {
+            id: *id,
+            to: ReplyTo::Call,
+            outcome: Err(error),
+        })),
+        ControlFrame::Event(ControlEvent { id, .. }) => resync_fallback_frame(*id, ""),
+        _ => None,
+    }
 }
 
 async fn send_split_error<W: AsyncWrite + Unpin>(
@@ -1043,7 +1244,8 @@ async fn session(
     mut watch: devices::DeviceWatch,
 ) {
     let write_timeout = limits.write_timeout;
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader, MAX_CONTROL_FRAME_BYTES);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
     let (call_done_tx, mut call_done_rx) = mpsc::unbounded_channel::<CallDone>();
     let mut call_tasks: JoinSet<()> = JoinSet::new();
@@ -1079,7 +1281,7 @@ async fn session(
                             break 'session;
                         }
                     }
-                    Some(Outbound::Lagged { server_id, hub, hub_id, chat_id }) => {
+                    Some(Outbound::Lagged { server_id, hub_id, chat_id }) => {
                         if subs.get(&server_id).is_some_and(|s| s.hub_id == hub_id) {
                             // Tell the client its follower lagged: a fresh resync snapshot with
                             // the host's head (forced by an unreachable after_seq) so it reads
@@ -1087,6 +1289,7 @@ async fn session(
                             let args = crate::ipc::protocol::to_wire(&FollowSubscribeArgs {
                                 chat_id: chat_id.clone(),
                                 after_seq: Some(u64::MAX),
+                                stream: None,
                             });
                             let snapshot = match args {
                                 Ok(args) => {
@@ -1106,12 +1309,12 @@ async fn session(
                                     snapshot,
                                 }))
                                 .or_else(|| resync_fallback_frame(server_id, &chat_id));
-                            if let Some(frame) = frame {
-                                if !write_split_frame(&mut writer, &frame, write_timeout).await {
-                                    break 'session;
-                                }
+                            // the follower is told, or the session ends: the desktop connects
+                            // again and asks from the seq it had
+                            let Some(frame) = frame else { break 'session };
+                            if !write_split_frame(&mut writer, &frame, write_timeout).await {
+                                break 'session;
                             }
-                            hub.mark_lagged(&chat_id);
                         }
                     }
                     None => break 'session,
@@ -1143,10 +1346,7 @@ async fn session(
                 }
                 continue;
             }
-            r = tokio::time::timeout(
-                limits.idle_timeout,
-                super::protocol::read_frame(&mut reader, MAX_CONTROL_FRAME_BYTES),
-            ) => r,
+            r = reader.next_within(limits.idle_timeout) => r,
         };
         let frame = match read {
             Err(_) => {
@@ -1200,6 +1400,12 @@ async fn session(
                 )
                 .await
                 {
+                    break;
+                }
+            }
+            ControlFrame::Call(Call { id, .. }) if in_flight_calls >= limits.max_calls => {
+                let busy = ControlError::unavailable("too many calls in progress");
+                if !send_split_error(&mut writer, id, busy, write_timeout).await {
                     break;
                 }
             }
@@ -1269,7 +1475,6 @@ async fn session(
                     let hub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let gate = Arc::new(Mutex::new(FollowGate::default()));
                     let out_tx_sink = out_tx.clone();
-                    let hub_sink = Arc::clone(&hub);
                     let queue_sink = Arc::clone(&queue);
                     let dropped_sink = Arc::clone(&dropped);
                     let hub_id_sink = Arc::clone(&hub_id_cell);
@@ -1284,7 +1489,6 @@ async fn session(
                             id,
                             &queue_sink,
                             &dropped_sink,
-                            &hub_sink,
                             hub_id_sink.load(Ordering::Acquire),
                             &chat_id_sink,
                             env,
@@ -1292,7 +1496,18 @@ async fn session(
                     });
                     // register first, then take the snapshot: events published in between are
                     // buffered and dropped if the snapshot already carries them, or delivered
-                    let hub_id = hub.subscribe(&chat_id, sink);
+                    let restarted: Arc<dyn Fn() + Send + Sync> = {
+                        let (out_tx, dropped) = (out_tx.clone(), Arc::clone(&dropped));
+                        let (hub_id, gate) = (Arc::clone(&hub_id_cell), Arc::clone(&gate));
+                        let chat_id = chat_id.clone();
+                        Arc::new(move || {
+                            if gate.lock().restart() {
+                                let hub_id = hub_id.load(Ordering::Acquire);
+                                drop_follower(&out_tx, id, &dropped, hub_id, &chat_id);
+                            }
+                        })
+                    };
+                    let hub_id = hub.subscribe(&chat_id, sink, restarted);
                     hub_id_cell.store(hub_id, Ordering::Release);
                     let snapshot =
                         dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await;
@@ -1305,11 +1520,16 @@ async fn session(
                             .unwrap_or(0);
                             // hold the gate lock across the buffered flush so a newer event
                             // admitted by the hub sink cannot overtake the buffered ones
-                            flush_follow_gate(&gate, after, |env| {
-                                emit_follow_event(
-                                    &out_tx, id, &queue, &dropped, &hub, hub_id, &chat_id, env,
-                                );
-                            });
+                            flush_follow_gate(
+                                &gate,
+                                after,
+                                || drop_follower(&out_tx, id, &dropped, hub_id, &chat_id),
+                                |env| {
+                                    emit_follow_event(
+                                        &out_tx, id, &queue, &dropped, hub_id, &chat_id, env,
+                                    );
+                                },
+                            );
                             subs.insert(
                                 id,
                                 Subscription {
@@ -1479,6 +1699,35 @@ pub(crate) async fn dispatch_endpoint(
 }
 
 #[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_device_revoked_before_its_watch_exists_gets_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = |token: &str| SessionAuth {
+            device_id: "desk-1".into(),
+            token_hash: devices::token_hash(token),
+            persistent: false,
+        };
+        devices::add(dir.path(), "desk-1", "Desk", "tok", 1).unwrap();
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_ok());
+        // between the authentication and the watch: paired again and the new token used, then
+        // revoked
+        devices::add(dir.path(), "desk-1", "Desk", "fresh", 2).unwrap();
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_ok());
+        devices::authenticate_as(dir.path(), "fresh", "desk-1", &[])
+            .unwrap()
+            .unwrap();
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_err());
+        let live = watch_paired(dir.path(), &auth("fresh")).await.unwrap();
+        devices::revoke(dir.path(), "desk-1").unwrap();
+        assert!(live.is_revoked());
+        assert!(watch_paired(dir.path(), &auth("fresh")).await.is_err());
+    }
+}
+
+#[cfg(test)]
 mod subscribe_gate_tests {
     use super::FollowGate;
     use crate::agent::events::{AgentEvent, AgentEventEnvelope};
@@ -1506,19 +1755,24 @@ mod subscribe_gate_tests {
         let gate_thread = Arc::clone(&gate);
         let out_thread = out_tx.clone();
         let mut live_thread = None;
-        flush_follow_gate(&gate, 0, |e| {
-            let _ = out_tx.send(e.seq);
-            if e.seq == 1 {
-                let gate_thread = Arc::clone(&gate_thread);
-                let out_thread = out_thread.clone();
-                live_thread = Some(std::thread::spawn(move || {
-                    let admitted = gate_thread.lock().admit(env(3));
-                    if let Some(env) = admitted {
-                        let _ = out_thread.send(env.seq);
-                    }
-                }));
-            }
-        });
+        flush_follow_gate(
+            &gate,
+            0,
+            || panic!("nothing restarted"),
+            |e| {
+                let _ = out_tx.send(e.seq);
+                if e.seq == 1 {
+                    let gate_thread = Arc::clone(&gate_thread);
+                    let out_thread = out_thread.clone();
+                    live_thread = Some(std::thread::spawn(move || {
+                        let admitted = gate_thread.lock().admit(env(3));
+                        if let Some(env) = admitted {
+                            let _ = out_thread.send(env.seq);
+                        }
+                    }));
+                }
+            },
+        );
         live_thread
             .expect("the live publish thread")
             .join()
@@ -1528,13 +1782,39 @@ mod subscribe_gate_tests {
     }
 
     #[test]
+    fn a_restart_before_activation_never_splices_the_new_stream_onto_the_old_one() {
+        use super::flush_follow_gate;
+        use parking_lot::Mutex;
+        // the snapshot carried seq 5 of the old stream; the new one is already past that number
+        let flushed = |after: u64| {
+            let gate = Mutex::new(FollowGate::default());
+            assert!(gate.lock().admit(env(6)).is_none());
+            assert!(!gate.lock().restart(), "not known before the snapshot");
+            for seq in 1..=8 {
+                assert!(gate.lock().admit(env(seq)).is_none());
+            }
+            let (mut told, mut sent) = (false, Vec::new());
+            flush_follow_gate(&gate, after, || told = true, |e| sent.push(e.seq));
+            (told, sent)
+        };
+        assert_eq!(flushed(5), (true, vec![]));
+        // a snapshot with nothing in it: the new stream is followed from its start
+        assert_eq!(flushed(0), (false, (1..=8).collect()));
+    }
+
+    #[test]
     fn events_before_the_snapshot_are_kept_if_newer_and_dropped_if_already_in_it() {
         let mut gate = FollowGate::default();
         assert!(gate.admit(env(1)).is_none());
         assert!(gate.admit(env(2)).is_none());
         // the snapshot carried seq 1; seq 2 arrived between snapshot and subscribe and must
         // still be delivered in order, while seq 1 is dropped as a duplicate
-        let flushed: Vec<u64> = gate.activate(1).into_iter().map(|e| e.seq).collect();
+        let flushed: Vec<u64> = gate
+            .activate(1)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
         assert_eq!(flushed, vec![2]);
         // after activation, events flow directly and duplicates are dropped
         assert!(gate.admit(env(1)).is_none());
@@ -1691,7 +1971,7 @@ mod ask_hub_tests {
         let _ = token_a;
     }
 
-    /// Closing the session an ask was sent to fails the pending ask at once (no 200 s wait).
+    /// Closing the session an ask was sent to fails the pending ask at once (no wait for its deadline).
     #[test]
     fn unregistering_the_ask_session_fails_pending_asks_at_once() {
         let hub = std::sync::Arc::new(AskHub::default());
@@ -1705,7 +1985,7 @@ mod ask_hub_tests {
                 "dev",
                 "ownership.request",
                 serde_json::json!({"chatId": "c"}),
-                Duration::from_secs(200),
+                crate::control::commands::OWNERSHIP_TAKE_TIMEOUT,
                 &|| false,
             );
             let _ = done_tx.send((result, start.elapsed()));
@@ -1765,57 +2045,40 @@ mod ask_hub_tests {
 #[cfg(test)]
 mod published_head_tests {
     use super::*;
-    use crate::agent::events::{AgentEvent, AgentEventEnvelope};
-    use crate::agent::session::{EventLog, Sink};
+    use crate::agent::events::AgentEvent;
+    use crate::agent::session::HeldLog;
 
     /// A resync snapshot's `afterSeq` is the highest published seq: events queued in the outbox
     /// or held inside a blocked sink are not dropped by the new subscription's gate.
     #[test]
     fn resync_after_seq_excludes_unpublished_events_and_the_follower_keeps_them() {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = parking_lot::Mutex::new(release_rx);
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let first = std::sync::atomic::AtomicBool::new(true);
-        let sink: Sink = Arc::new(move |e: AgentEventEnvelope| {
-            if first.swap(false, Ordering::SeqCst) {
-                let _ = entered_tx.send(());
-                let _ = release_rx.lock().recv();
-            }
-            let _ = out_tx.send(e);
-        });
-        let log = EventLog::new(
-            "chat-1".into(),
-            sink,
-            &crate::features::scope::Spawner::detached(),
-        )
-        .unwrap();
-        for i in 1..=3 {
-            log.push(AgentEvent::Notice {
-                text: format!("e{i}"),
-                lasting: false,
-            });
-        }
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the pump entered the sink");
+        let event = |i: u32| AgentEvent::Notice {
+            text: format!("e{i}"),
+            lasting: false,
+        };
+        let held = HeldLog::new("chat-1", event(1));
+        let log = &held.log;
+        log.push(event(2));
+        log.push(event(3));
         let (_, gap) = log.snapshot_with_gap(u64::MAX);
         assert!(gap, "a follower driven from beyond the log resyncs");
         let after = log.head();
         assert_eq!(after, 0, "unpublished events are not the head");
         let mut gate = FollowGate::default();
-        assert!(gate.activate(after).is_empty());
-        release_tx.send(()).unwrap();
+        assert!(gate.activate(after).unwrap().is_empty());
+        held.release();
         let mut delivered = Vec::new();
         while delivered.len() < 3 {
-            let env = out_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("a published event");
-            if let Some(env) = gate.admit(env) {
+            if let Some(env) = gate.admit(held.next()) {
                 delivered.push(env.seq);
             }
         }
         assert_eq!(delivered, vec![1, 2, 3]);
+        // an event counts as published once the sink has returned, a moment after it is received
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while log.head() < 3 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert_eq!(log.head(), 3, "the published head catches up");
         log.close();
     }

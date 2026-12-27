@@ -785,7 +785,7 @@ impl RowContext for TaskRow {
         let env = &self.file.env;
         let kind = || {
             env.statuses
-                .get_or_init(|| crate::tasks::settings::load_statuses(env.index.root()))
+                .get_or_init(|| crate::tasks::settings::shown_statuses(env.index.root()))
                 .kind_of(t.symbol)
         };
         Some(match name {

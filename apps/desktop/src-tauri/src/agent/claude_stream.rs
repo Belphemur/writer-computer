@@ -48,6 +48,9 @@ pub const SHELL_GATE_CALLBACK: &str = "writer-shell-gate";
 /// decision on review F2): it allows a read tool Writer listed to this process and decides nothing
 /// for any other, so no allow rule of its tools is on the argv (`fixtures/k-k03f-hook-allows.json`).
 pub const TOOL_GATE_CALLBACK: &str = "writer-tool-gate";
+/// The callback id of the hook on the edit tools of an unattended chat (`ShellGate::decide_edit`):
+/// no permission mode lets such a chat change the vault's configuration.
+pub const EDIT_GATE_CALLBACK: &str = "writer-edit-gate";
 
 /// A `hook_callback` the CLI sent (shape pinned by `fixtures/claude-hook-pretooluse.json`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1211,17 +1214,17 @@ pub fn encode_permission_deny(request_id: &str, message: &str) -> String {
     .to_string()
 }
 
-/// The `initialize` control request: the shell gate's `PreToolUse` hook on the shell tool (named by
-/// the tool table), answered over this channel (ADR 2026-12-02, decision 2), when `shell_hook` is
-/// given; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
+/// The `initialize` control request: Writer's own `PreToolUse` hooks (`gates`: which tools, named by
+/// the tool table, and the callback they are answered as over this channel, ADR 2026-12-02,
+/// decision 2): the shell gate, and in an unattended chat the edit gate; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
 /// 2026-12-15: the CLI then sends their messages as `mcp_message` requests, the server's
 /// `initialize` before it answers this one), each with the hook on its tools that approves them
 /// ([`TOOL_GATE_CALLBACK`]): a server is never named without it.
-pub fn encode_initialize(request_id: &str, shell_hook: Option<&str>, servers: &[&str]) -> String {
+pub fn encode_initialize(request_id: &str, gates: &[(&str, &str)], servers: &[&str]) -> String {
     let mut request = json!({ "subtype": "initialize" });
-    let mut hooks: Vec<Value> = shell_hook
-        .map(|tool| json!({"matcher":tool,"hookCallbackIds":[SHELL_GATE_CALLBACK]}))
-        .into_iter()
+    let mut hooks: Vec<Value> = gates
+        .iter()
+        .map(|(tools, callback)| json!({"matcher":tools,"hookCallbackIds":[callback]}))
         .collect();
     hooks.extend(servers.iter().map(|server| {
         let prefix = ClaudeAdapter.server_prefix(server);
@@ -1448,7 +1451,7 @@ pub fn build_models_args() -> Vec<String> {
 
 /// The one stdin line of the model list: a plain `initialize`.
 pub fn encode_models_request() -> String {
-    encode_initialize(MODELS_REQUEST_ID, None, &[])
+    encode_initialize(MODELS_REQUEST_ID, &[], &[])
 }
 
 /// The models of the `initialize` answer found in `stdout` (stream-json lines): `response.response
@@ -4143,8 +4146,12 @@ mod tests {
     #[test]
     fn the_shell_gate_hook_is_registered_and_its_callback_read_as_the_real_cli_sends_it() {
         let fx = hook_fixture();
-        let sent: Value =
-            serde_json::from_str(&encode_initialize("init1", Some("Bash"), &[])).unwrap();
+        let sent: Value = serde_json::from_str(&encode_initialize(
+            "init1",
+            &[("Bash", SHELL_GATE_CALLBACK)],
+            &[],
+        ))
+        .unwrap();
         assert_eq!(sent, fx["initializeRequest"]);
         let mut m = ClaudeStreamMapper::new();
         let out = m.map_line(&fx["hookCallback"].to_string());
@@ -4455,23 +4462,24 @@ mod tests {
     /// beside the shell gate's hook when the gate runs; neither: a plain request.
     #[test]
     fn the_initialize_names_the_server_only_when_it_is_served() {
-        let req = |hook, servers: &[&str]| -> Value {
+        let shell = [("Bash", SHELL_GATE_CALLBACK)];
+        let req = |hook: &[(&str, &str)], servers: &[&str]| -> Value {
             serde_json::from_str::<Value>(&encode_initialize("r0", hook, servers)).unwrap()
                 ["request"]
                 .clone()
         };
-        assert_eq!(req(None, &[]), json!({"subtype": "initialize"}));
+        assert_eq!(req(&[], &[]), json!({"subtype": "initialize"}));
         assert_eq!(
-            req(None, &["writer"]),
+            req(&[], &["writer"]),
             json!({"subtype": "initialize", "sdkMcpServers": ["writer"],
                    "hooks": {"PreToolUse": [{"matcher": "mcp__writer__.*",
                                              "hookCallbackIds": [TOOL_GATE_CALLBACK]}]}})
         );
-        let both = req(Some("Bash"), &["writer"]);
+        let both = req(&shell, &["writer"]);
         assert_eq!(both["sdkMcpServers"], json!(["writer"]));
         assert_eq!(both["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         assert_eq!(both["hooks"]["PreToolUse"][1]["matcher"], "mcp__writer__.*");
-        assert!(req(Some("Bash"), &[]).get("sdkMcpServers").is_none());
+        assert!(req(&shell, &[]).get("sdkMcpServers").is_none());
         // an mcp_message for another server is still a message (the transport refuses it), and
         // one with no message is an unsupported request
         let mut m = ClaudeStreamMapper::new();

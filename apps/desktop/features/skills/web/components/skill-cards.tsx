@@ -19,6 +19,7 @@ import { TextDiffView } from "@/components/diff/text-diff-view";
 import { SecretRow } from "@/components/secret-row";
 import { SplitButton } from "@/components/split-button";
 import { FolderGrants, useFolderModes } from "@/components/folder-grants";
+import { secretErrorText } from "@/lib/secrets-client";
 import { onSecretEntryDone } from "@/stores/secrets-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
@@ -447,7 +448,7 @@ function PendingReview({
       await skillsOpenSecretEntry(reviewId, name, chatId);
     } catch (e) {
       // the chat's limit, a muted chat or a name the card does not show: said, nothing opened
-      setError(String(e));
+      setError(secretErrorText(e));
     }
   }
 

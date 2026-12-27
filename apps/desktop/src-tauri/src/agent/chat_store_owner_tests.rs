@@ -241,6 +241,73 @@ fn two_concurrent_handoffs_bump_the_epoch_once() {
     assert_eq!(owner_of(&after).1, Some(2));
 }
 
+/// The note comes back as it was, session id included, owned one epoch above the handoff; one that
+/// changed after the handoff is left as it is.
+#[test]
+fn undo_handoff_restores_the_note_at_a_newer_epoch_and_spares_a_changed_one() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let give = || {
+        let before = load(&root, ID).unwrap().1;
+        let expected = ExpectedWriter::from_meta(&meta_from_text(&before).unwrap().unwrap());
+        let given = handoff(
+            &root,
+            ID,
+            &expected,
+            "dev-b",
+            comment("dev-b", "summary"),
+            5000,
+            &Quiet,
+        )
+        .unwrap()
+        .0;
+        (before, given)
+    };
+    let (before, given) = give();
+    undo_handoff(&root, ID, &given, &before, "dev-a", 6000, &Quiet).unwrap();
+    let back = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&back), (Some("dev-a".into()), Some(3), Some(6000)));
+    // but for the epoch and the time of the change, byte for byte
+    assert_eq!(
+        back,
+        before
+            .replace("writer-chat-owner-epoch: 1", "writer-chat-owner-epoch: 3")
+            .replace("writer-chat-owner-at: 1000", "writer-chat-owner-at: 6000")
+    );
+
+    let (before, given) = give();
+    let path = find(&root, ID).unwrap().unwrap();
+    let edited = format!("{given}\nadded by hand\n");
+    std::fs::write(&path, &edited).unwrap();
+    let err = undo_handoff(&root, ID, &given, &before, "dev-a", 6000, &Quiet).unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
+/// A chat its holder never had comes back with what the agent must know of it; one that went on
+/// is not touched.
+#[test]
+fn take_back_keeps_the_summary_and_refuses_a_chat_that_moved_on() {
+    let (_d, root) = vault();
+    legacy(&root);
+    claim_if_unowned(&root, ID, "dev-a", 1000, &Quiet).unwrap();
+    let expected = ExpectedWriter::at(Some("dev-a".into()), Some(1));
+    let note = comment("dev-b", "the summary");
+    handoff(&root, ID, &expected, "dev-b", note, 5000, &Quiet).unwrap();
+    take_back(&root, ID, "dev-b", 2, "dev-a", 6000, &Quiet).unwrap();
+    let back = load(&root, ID).unwrap().1;
+    assert_eq!(owner_of(&back), (Some("dev-a".into()), Some(3), Some(6000)));
+    let kept = parse_body(&back).handoff.unwrap();
+    assert_eq!(
+        (kept.to.as_str(), kept.epoch, kept.summary.as_str()),
+        ("dev-a", 3, "the summary")
+    );
+    let err = take_back(&root, ID, "dev-b", 2, "dev-a", 7000, &Quiet).unwrap_err();
+    assert!(matches!(err, ChatStoreError::OwnershipChanged { .. }));
+    assert_eq!(load(&root, ID).unwrap().1, back);
+}
+
 #[test]
 fn a_failing_handoff_write_leaves_the_note_intact() {
     let (_d, root) = vault();
@@ -1325,6 +1392,48 @@ fn a_symlinked_vault_chats_folder_is_refused_and_escapes_nothing() {
     ));
     assert!(adopt_owned_handoff(&root, ID, "dev-a", &planted, 1, &Quiet).is_err());
     assert_eq!(std::fs::read_to_string(&outside_path).unwrap(), planted);
+}
+
+/// The three ways a chat gets its first note: a folder on the way that became a link after the path
+/// was checked costs nothing behind it, not even an empty chats folder.
+#[cfg(unix)]
+#[test]
+fn a_new_chats_folder_is_never_made_behind_a_link_swapped_in_after_the_check() {
+    let owned = patch::set_property(
+        &patch::set_property(&vault_chat_note(), K_OWNER, &json!("dev-a"), None).unwrap(),
+        K_OWNER_EPOCH,
+        &json!(1),
+        None,
+    )
+    .unwrap();
+    let swapped = |what: &str, first_note: &dyn Fn(&Path) -> bool| {
+        let (_d, root) = vault();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().canonicalize().unwrap();
+        let (writer, to) = (root.join(".writer"), outside.clone());
+        std::fs::create_dir_all(&writer).unwrap();
+        crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+            if !writer.is_symlink() {
+                std::fs::rename(&writer, writer.with_file_name("moved")).unwrap();
+                std::os::unix::fs::symlink(&to, &writer).unwrap();
+            }
+        })));
+        let refused = first_note(&root);
+        crate::commands::fs::before_rename_hook(None);
+        assert!(refused, "{what}");
+        assert!(root.join(".writer").is_symlink(), "{what}: swapped");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{what}");
+    };
+    swapped("save", &|root| {
+        let none = ExpectedWriter::none();
+        save_with(root, ID, &vault_chat_note(), None, &none, &Quiet).is_err()
+    });
+    swapped("create", &|root| {
+        create_owned(root, ID, None, None, None, None, "dev-a", 1000, &Quiet).is_err()
+    });
+    swapped("adopt", &|root| {
+        adopt_owned_handoff(root, ID, "dev-a", &owned, 1, &Quiet).is_err()
+    });
 }
 
 #[cfg(unix)]
@@ -2690,4 +2799,42 @@ fn viewing_an_unowned_note_writes_nothing_and_claiming_keeps_updated_at() {
         meta_after.updated_at, meta_before.updated_at,
         "a claim never advances updated_at"
     );
+}
+
+#[test]
+fn a_save_with_the_owner_an_action_answered_is_accepted() {
+    let (_d, root) = vault();
+    legacy(&root);
+    let app = TempDir::new().unwrap();
+    let old = crate::device::identity_on(app.path(), "host-a").unwrap().id;
+    claim_if_unowned(&root, ID, &old, 1000, &Quiet).unwrap();
+    // the host name changed: the action reclaims the chat for the device's new id
+    let new = crate::device::identity_on(app.path(), "host-b").unwrap().id;
+    let pinned = action_with(
+        &root,
+        ID,
+        ChatAction::Pin,
+        None,
+        true,
+        &ExpectedWriter::at(Some(old), Some(1)),
+        Some(&new),
+        &Quiet,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (pinned.owner.as_deref(), pinned.owner_epoch),
+        (Some(new.as_str()), Some(2))
+    );
+    let text = load(&root, ID).unwrap().1;
+    let saved = save_with(
+        &root,
+        ID,
+        &text,
+        None,
+        &ExpectedWriter::at(pinned.owner, pinned.owner_epoch),
+        &Quiet,
+    )
+    .unwrap();
+    assert_eq!(saved.owner, Some(new));
 }

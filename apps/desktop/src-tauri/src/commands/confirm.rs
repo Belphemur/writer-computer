@@ -19,14 +19,14 @@ struct Native<R: Runtime>(AppHandle<R>);
 
 impl<R: Runtime> Confirm for Native<R> {
     /// Blocks until the person answers: call it from blocking code, never from the main thread.
-    fn confirm(&self, title: &str, message: &str) -> bool {
+    fn confirm(&self, title: &str, message: &str, yes: &str) -> bool {
         self.0
             .dialog()
             .message(message)
             .title(title)
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(
-                "Allow".to_string(),
+                yes.to_string(),
                 "Cancel".to_string(),
             ))
             .blocking_show()

@@ -10,7 +10,7 @@ use crate::control::pairing as control_pairing;
 use crate::control::server::{ControlServer, ServerLimits};
 use crate::features::{Features, HostKind};
 use crate::plugin_secrets::PluginSecrets;
-use crate::serve::health::{self, HealthReporter};
+use crate::serve::health::{self, HealthHandle, HealthReporter, Vault, VAULT_MISSING};
 use crate::serve::secrets::FileBackend;
 use crate::serve::{ServeHost, SERVE_LABEL};
 use std::ffi::OsString;
@@ -18,12 +18,18 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const EXIT_SUCCESS: u8 = 0;
 const EXIT_FAIL: u8 = 1;
 const EXIT_USAGE: u8 = 2;
+
+/// How long the host lives before its start counts as good (`features::mark_ready_host`): a native
+/// crash in a feature's thread a few seconds after each start is then a failed start, and safe mode
+/// ends the restart loop. Not "once the vault is indexed": a slow first scan is no failed start.
+pub(crate) const READY_AFTER: Duration = Duration::from_secs(15);
 
 /// The bare-machine default listener; the container entrypoint passes
 /// `--listen 0.0.0.0:8443`.
@@ -232,18 +238,7 @@ pub(crate) fn declared_host_secrets(host: &dyn crate::features::host::Host) -> V
 /// `<hostId> <fingerprint> <XXXXXXXX-XXXXXXXX>`. Nothing is logged and nothing is printed by the
 /// caller unless this returns `Ok`.
 pub(crate) fn pair_line(data_dir: &Path) -> Result<String, String> {
-    match std::fs::symlink_metadata(data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err("the data directory is not a plain directory".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(data_dir)
-                .map_err(|e| format!("the data directory could not be created ({})", e.kind()))?;
-        }
-        Err(e) => return Err(format!("the data directory is unreadable ({})", e.kind())),
-    }
-    let canonical = data_dir
-        .canonicalize()
-        .map_err(|e| format!("the data directory is unreadable ({})", e.kind()))?;
+    let canonical = resolve_data_dir(data_dir)?;
     crate::plugins::make_private_dir(&canonical).map_err(|e| {
         format!(
             "the data directory could not be restricted to its owner ({})",
@@ -286,6 +281,25 @@ fn resolve_without_creating(path: &Path, vault: &Path) -> (PathBuf, bool) {
     (cur, through_vault)
 }
 
+/// The data dir as every `writer serve` command uses it: created when missing, a link to a folder
+/// followed (a bigger disk), and refused when its private child folders are not plain directories:
+/// those are never followed through a symlink or chmodded/written outside it.
+fn resolve_data_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("cannot create the data directory ({})", e.kind()))?;
+    let canonical = data_dir
+        .canonicalize()
+        .map_err(|e| format!("the data directory could not be resolved ({})", e.kind()))?;
+    if !canonical.is_dir() {
+        return Err("the data directory must be a directory".into());
+    }
+    for child in ["control", "logs"] {
+        crate::plugins::require_plain_dir(&canonical.join(child))
+            .map_err(|e| format!("the data directory's {child}: {e}"))?;
+    }
+    Ok(canonical)
+}
+
 /// Create the host's data dir and confine it against the vault (both paths canonical): neither
 /// may contain the other and the path may not pass through the vault, so a synced symlink in
 /// the vault cannot redirect the host's private state (SPECs/server-mode-spec.md 2.1). Returns
@@ -295,22 +309,9 @@ pub(crate) fn prepare_data_dir(vault: &Path, data_dir: &Path) -> Result<PathBuf,
     if through_vault || resolved.starts_with(vault) || vault.starts_with(&resolved) {
         return Err("the data directory must be outside the vault".into());
     }
-    std::fs::create_dir_all(&resolved)
-        .map_err(|e| format!("cannot create the data directory ({})", e.kind()))?;
-    let canonical = resolved
-        .canonicalize()
-        .map_err(|e| format!("the data directory could not be resolved ({})", e.kind()))?;
-    if !canonical.is_dir() {
-        return Err("the data directory must be a directory".into());
-    }
+    let canonical = resolve_data_dir(&resolved)?;
     if canonical.starts_with(vault) || vault.starts_with(&canonical) {
         return Err("the data directory must be outside the vault".into());
-    }
-    // The host's private child folders must be plain directories when a prepared data dir
-    // already carries them: never followed through a symlink or chmodded/written outside it.
-    for child in ["control", "logs"] {
-        crate::plugins::require_plain_dir(&canonical.join(child))
-            .map_err(|e| format!("the data directory's {child}: {e}"))?;
     }
     Ok(canonical)
 }
@@ -397,6 +398,9 @@ fn serve(mut options: ServeOptions) -> ExitCode {
             e.kind()
         );
     }
+    if let Some(warning) = crate::local_time::zone_warning() {
+        log::warn!(target: "serve", "{warning}");
+    }
     signals::install();
     log::info!(
         target: "serve",
@@ -410,13 +414,95 @@ fn serve(mut options: ServeOptions) -> ExitCode {
     code
 }
 
-/// Tear down a host whose start failed after the vault opened: close it within the shared close
-/// budget and exit 1 (the one failure path for bind, runtime and thread start failures).
-fn fail_started_host(host: &crate::serve::ServeHost, vault: &Path) -> ExitCode {
-    let until = Instant::now() + crate::close::CLOSE_TOTAL;
-    crate::workspace::close_host(host, SERVE_LABEL, vault, crate::close::Limit::until(until));
-    crate::features::lifecycle::exit_until(host, until);
+/// The line of a good start, on stderr (`docker logs`, a terminal) and in the log. The data dir is
+/// the word `<dir>`: no path and no pairing code is printed here.
+fn listening_line(addr: SocketAddr) -> String {
+    format!(
+        "writer serve {} listening on {addr} (pair a desktop: writer serve pair --data-dir <dir>)",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The one way a start is refused with a message: a refusal is not a crash, so the startup counter
+/// `features::boot` raised goes back to 0 (else two of them put the next good start in safe mode);
+/// then the reason is logged and printed, and what already started is closed within the shared
+/// close budget. Exit 1.
+fn refuse(options: &ServeOptions, host: Option<&ServeHost>, why: &str) -> ExitCode {
+    crate::features::recovery::Files::new(&options.data_dir).write_failed_startups(0);
+    log::error!(target: "serve", "{why}");
+    eprintln!("writer serve: {why}");
+    if let Some(host) = host {
+        begin_shutdown(host);
+        let until = Instant::now() + crate::close::CLOSE_TOTAL;
+        let limit = crate::close::Limit::until(until);
+        crate::workspace::close_host(host, SERVE_LABEL, &options.vault, limit);
+        crate::features::lifecycle::exit_until(host, until);
+    }
     ExitCode::from(EXIT_FAIL)
+}
+
+/// The host is stopping on purpose: a kill from here on blames no feature.
+fn begin_shutdown(host: &dyn crate::features::host::Host) {
+    if let Some(features) = host.features() {
+        features.containment.begin_shutdown();
+    }
+}
+
+/// Tells how each open of the vault ended, in the health record, the log and on stderr, and opens
+/// it again when its folder went away and is back ([`VAULT_MISSING`]). Vault open means the whole
+/// workspace bootstrap succeeded (watcher, index open/scan and the name mirror), never merely "the
+/// open was started" (B14). Runs on its own thread: a look at a network mount that dropped may
+/// hang. Ends when `stop` answers true.
+fn keep_vault_open(
+    mut opening: Receiver<Result<(), String>>,
+    root: &Path,
+    health: &HealthHandle,
+    poll: Duration,
+    stop: impl Fn() -> bool,
+    reopen: impl Fn() -> Option<Receiver<Result<(), String>>>,
+) {
+    loop {
+        let outcome = loop {
+            match opening.recv_timeout(poll) {
+                Ok(outcome) => break outcome,
+                Err(RecvTimeoutError::Timeout) if !stop() => {}
+                Err(RecvTimeoutError::Timeout) => return,
+                Err(RecvTimeoutError::Disconnected) => break Err("the open was cut short".into()),
+            }
+        };
+        if stop() {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                health.set_vault(Vault::Open);
+                log::info!(target: "serve", "the vault is open");
+                eprintln!("writer serve: the vault is open");
+            }
+            Err(why) => {
+                let why = if root.is_dir() {
+                    why
+                } else {
+                    VAULT_MISSING.into()
+                };
+                log::error!(target: "serve", "the vault could not be opened: {why}");
+                eprintln!("writer serve: the vault could not be opened: {why}");
+                health.set_vault(Vault::Failed(why));
+            }
+        }
+        while !(health.vault_missing() && root.is_dir()) {
+            if stop() {
+                return;
+            }
+            std::thread::sleep(poll);
+        }
+        log::info!(target: "serve", "the vault folder is back; opening it again");
+        health.set_vault(Vault::Opening);
+        match reopen() {
+            Some(next) => opening = next,
+            None => return,
+        }
+    }
 }
 
 fn run_host(options: &ServeOptions) -> ExitCode {
@@ -440,17 +526,18 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     let host =
         match ServeHost::with_secrets(options.data_dir.clone(), vault.clone(), settings, secrets) {
             Ok(host) => host,
-            Err(e) => {
-                log::error!(target: "serve", "the host could not be started: {e}");
-                eprintln!("writer serve: {e}");
-                return ExitCode::from(EXIT_FAIL);
-            }
+            Err(e) => return refuse(options, None, &e.to_string()),
         };
+    // before a vault opens; a start that was refused above changes nothing in this process
+    crate::agent::vault_identity::use_data_dir(&options.data_dir);
     let features = Arc::new(Features::new(
         boot,
         crate::features::registry().to_vec(),
         HostKind::Host,
     ));
+    if let Some(line) = features.containment.recovery().notice() {
+        eprintln!("writer serve: {line}");
+    }
     host.set_features(Arc::clone(&features));
     host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
 
@@ -459,27 +546,16 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     let control_identity = match control_identity::load_or_create(&options.data_dir) {
         Ok(identity) => identity,
         Err(why) => {
-            log::error!(target: "serve", "the control identity could not be prepared: {why}");
-            eprintln!("writer serve: the control identity could not be prepared: {why}");
-            let until = Instant::now() + crate::close::CLOSE_TOTAL;
-            crate::features::lifecycle::exit_until(&host, until);
-            return ExitCode::from(EXIT_FAIL);
+            let why = format!("the control identity could not be prepared: {why}");
+            return refuse(options, Some(&host), &why);
         }
     };
 
-    let bootstrap_result = match crate::workspace::open_host_tracked(&host, SERVE_LABEL, vault) {
+    let opening = match crate::workspace::open_host_tracked(&host, SERVE_LABEL, vault) {
         Ok((_, rx)) => rx,
-        Err(_) => {
-            log::error!(target: "serve", "the vault could not be opened");
-            eprintln!("writer serve: the vault could not be opened");
-            let until = Instant::now() + crate::close::CLOSE_TOTAL;
-            crate::features::lifecycle::exit_until(&host, until);
-            return ExitCode::from(EXIT_FAIL);
-        }
+        Err(_) => return refuse(options, Some(&host), "the vault could not be opened"),
     };
-    // The host got far enough: reset the startup counter (`features::recovery`), as the
-    // desktop's first finished page load does.
-    crate::features::mark_ready_host(&host);
+    let ready_at = Instant::now() + READY_AFTER;
 
     // The control listener starts after the features and the workspace, before health reports it.
     let declared_secrets = declared_host_secrets(&host);
@@ -497,11 +573,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         &control_identity,
     ) {
         Ok(server) => server,
-        Err(why) => {
-            log::error!(target: "serve", "{why}");
-            eprintln!("writer serve: {why}");
-            return fail_started_host(&host, vault);
-        }
+        Err(why) => return refuse(options, Some(&host), &why),
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -509,13 +581,8 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            log::error!(
-                target: "control",
-                "the control runtime did not start ({})",
-                e.kind()
-            );
-            eprintln!("writer serve: the control listener could not start");
-            return fail_started_host(&host, vault);
+            let why = format!("the control listener could not start ({})", e.kind());
+            return refuse(options, Some(&host), &why);
         }
     };
     let listen_addr = server.local_addr();
@@ -538,9 +605,8 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         }) {
         Ok(handle) => handle,
         Err(e) => {
-            log::error!(target: "serve", "the control thread did not start ({})", e.kind());
-            eprintln!("writer serve: the control listener could not start");
-            return fail_started_host(&host, vault);
+            let why = format!("the control listener could not start ({})", e.kind());
+            return refuse(options, Some(&host), &why);
         }
     };
     let mut control_thread = Some(control_thread);
@@ -549,27 +615,55 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         options.data_dir.clone(),
         vault.to_string_lossy().into_owned(),
         listen_addr.to_string(),
+        features.containment.recovery(),
     );
-    // vaultOpen means the workspace bootstrap succeeded (watcher, index open/scan and the name
-    // mirror), never merely "the open was started" (B14); a slow first scan keeps it false
-    // until the result arrives. Start the ticker closed now.
     reporter.start();
+    let line = listening_line(listen_addr);
+    log::info!(target: "serve", "{line}");
+    eprintln!("{line}");
+    // held while the vault is opened again, so the close below never runs in the middle of it
+    let reopening = Arc::new(parking_lot::Mutex::new(()));
     {
         let health = reporter.handle();
-        let _ = std::thread::Builder::new()
-            .name("serve-health-open".into())
+        let host = host.clone();
+        let root = vault.clone();
+        let reopening = Arc::clone(&reopening);
+        let spawned = std::thread::Builder::new()
+            .name("serve-vault".into())
             .spawn(move || {
-                if let Ok(Ok(())) = bootstrap_result.recv() {
-                    health.set_vault_open(true);
-                }
+                let reopen = || {
+                    let _held = reopening.lock();
+                    if signals::requested() {
+                        return None;
+                    }
+                    crate::workspace::reopen_host_tracked(&host, SERVE_LABEL, &root)
+                        .map_err(
+                            |e| log::error!(target: "serve", "the vault was not reopened: {e}"),
+                        )
+                        .ok()
+                };
+                let poll = Duration::from_millis(500);
+                keep_vault_open(opening, &root, &health, poll, signals::requested, reopen);
             });
+        if let Err(e) = spawned {
+            let why = format!("the vault could not be watched ({})", e.kind());
+            log::error!(target: "serve", "{why}");
+            reporter.handle().set_vault(Vault::Failed(why));
+        }
     }
     while !signals::requested() {
+        if Instant::now() >= ready_at {
+            crate::features::mark_ready_host(&host);
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 
     let until = Instant::now() + crate::close::CLOSE_TOTAL;
     log::info!(target: "serve", "shutdown requested");
+    // a host that was asked to stop started well, however short it lived
+    crate::features::mark_ready_host(&host);
+    begin_shutdown(&host);
+    let _reopen_done = reopening.try_lock_for(Duration::from_secs(1));
     // Stop accepting control connections and close the open ones, then the ordered close within
     // the existing close.rs budget: feature close hooks, workspace state cleared, index closed.
     stop_control.store(true, Ordering::SeqCst);
@@ -616,5 +710,108 @@ mod signals {
     pub fn install() {}
     pub fn requested() -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P12-N3: a refusal with a message is not a crash. Two of them used to start the next good
+    /// run in safe mode.
+    #[test]
+    fn refused_starts_do_not_count_as_crashes() {
+        let _g = crate::device::GlobalsGuard::new();
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        let data = root.path().join("data");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(data.join("device-id")).unwrap(); // cannot be read as a file
+        for _ in 0..2 {
+            let _ = run_host(&ServeOptions {
+                vault: vault.canonicalize().unwrap(),
+                data_dir: data.canonicalize().unwrap(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+            });
+        }
+        std::fs::remove_dir(data.join("device-id")).unwrap();
+        let mut settings = configure_host_identity(&data).unwrap();
+        assert!(!crate::features::boot(&data, &mut settings).safe_mode);
+    }
+
+    #[test]
+    fn the_start_line_names_the_address_and_the_next_step() {
+        let line = listening_line("0.0.0.0:8443".parse().unwrap());
+        assert!(line.contains("listening on 0.0.0.0:8443"), "{line}");
+        assert!(
+            line.contains("writer serve pair --data-dir <dir>"),
+            "{line}"
+        );
+        assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    /// P12-N7: a failed open keeps its reason in the record, and a vault whose folder went away is
+    /// opened again (not only called open again) once the folder is back.
+    #[test]
+    fn a_failed_open_says_why_and_a_vault_that_comes_back_is_opened_again() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let tick = Duration::from_millis(30);
+        let record = |field: &str| -> serde_json::Value {
+            let raw = std::fs::read(health::health_path(dir.path())).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap()[field].clone()
+        };
+        let wait = |what: &str, cond: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(Instant::now() < end, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for (first, reopened) in [
+            (Err("the vault index scan failed".to_string()), 0),
+            (Ok(()), 1),
+        ] {
+            let mut reporter = HealthReporter::with_tick(
+                dir.path().to_path_buf(),
+                vault.to_string_lossy().into_owned(),
+                "127.0.0.1:8443".into(),
+                tick,
+            );
+            reporter.start();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(first.clone()).unwrap();
+            let stop = AtomicBool::new(false);
+            let opens = AtomicUsize::new(0);
+            let health = reporter.handle();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let reopen = || {
+                        opens.fetch_add(1, Ordering::SeqCst);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        tx.send(Ok(())).unwrap();
+                        Some(rx)
+                    };
+                    let stopped = || stop.load(Ordering::SeqCst);
+                    keep_vault_open(rx, &vault, &health, tick, stopped, reopen);
+                });
+                if let Err(why) = &first {
+                    wait("the reason", &|| record("vaultError") == why.as_str());
+                    assert_eq!(record("vaultOpen"), false);
+                } else {
+                    wait("open", &|| record("vaultOpen") == true);
+                    std::fs::remove_dir(&vault).unwrap();
+                    wait("missing", &|| record("vaultError") == VAULT_MISSING);
+                    std::fs::create_dir(&vault).unwrap();
+                    wait("open again", &|| record("vaultOpen") == true);
+                    assert_eq!(record("vaultError"), serde_json::Value::Null);
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(opens.load(Ordering::SeqCst), reopened);
+            reporter.close();
+        }
     }
 }

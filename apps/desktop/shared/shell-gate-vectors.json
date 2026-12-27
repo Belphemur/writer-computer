@@ -4066,6 +4066,30 @@
       }
     },
     {
+      "name": "gateway: a named class in .git is denied",
+      "input": "printf x > .gi[[:lower:]]/config",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a named class in .obsidian is denied",
+      "input": "printf x > .obsidia[[:alpha:]]/app.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
       "name": "gateway: brace spelling of vault config is denied",
       "input": "printf x > .{obsidian}/app.json",
       "policy": {
@@ -4672,6 +4696,154 @@
     {
       "name": "host: writer delete is a writing command",
       "input": "writer delete path=Home.md permanent",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a variable below a vault folder named writer asks",
+      "input": "rm notes/writer/$x.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a glob below a vault folder named writer asks",
+      "input": "cat Projects/writer/*.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a glob before a vault folder named writer asks",
+      "input": "ls Projects/*/writer",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "host: a glob in front of the data folder's name stays denied",
+      "input": "cat /data/*writer/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a relative glob out of the vault stays denied",
+      "input": "cat ../writer*/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a glob inside the data folder's name is denied",
+      "input": "cat /data/wri*/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a question mark inside the data folder's name is denied",
+      "input": "cat /data/w?iter/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a class inside the data folder's name is denied",
+      "input": "cat /data/[w]riter/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a glob in the parent of the data folder is denied",
+      "input": "cat /da*/writer/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a brace that names the data folder is denied",
+      "input": "cat /data/{writer,x}/y",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a relative glob that matches the data folder is denied",
+      "input": "cat ../wri*/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a glob over the data folder's siblings is denied",
+      "input": "cat /data/*/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a named class in the folder's name is denied",
+      "input": "cat /data/wri[[:alpha:]]er/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a negated set beside a named class is denied",
+      "input": "cat /data/w[^0-9[:space:]]iter/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: an equivalence class in the folder's name is denied",
+      "input": "cat /data/wri[[=t=]]er/secrets.json",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a pattern that matches the parent folder is denied",
+      "input": "cat .?/wri*/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a set that matches the parent folder is denied",
+      "input": "cat notes/../.[.]/wri*/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a brace list too long to read that can leave the vault is denied",
+      "input": "cat ../{a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35,a36,a37,a38,a39,a40,a41,a42,a43,a44,a45,a46,a47,a48,a49,a50,a51,a52,a53,a54,a55,a56,a57,a58,a59,a60,a61,a62,a63,a64,a65,a66,a67,a68,a69}/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a long brace list of notes asks",
+      "input": "rm notes/{a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35,a36,a37,a38,a39,a40,a41,a42,a43,a44,a45,a46,a47,a48,a49,a50,a51,a52,a53,a54,a55,a56,a57,a58,a59,a60,a61,a62,a63,a64,a65,a66,a67,a68,a69}.md",
       "expect": {
         "kind": "ask"
       }

@@ -5,7 +5,7 @@
 //! of its own beyond the injected clock; never logs note contents.
 
 use super::chat_fold::{self, BuildChat, NoteState, SentMessage};
-use super::chat_store::{self, ChatStoreError, ExpectedWriter, Writes};
+use super::chat_store::{self, ChatStoreError, ExpectedWriter, Whereabouts, Writes};
 use super::events::AgentEvent;
 use super::ports::ChatSessionInfo;
 use crate::features::scope::Spawner;
@@ -18,6 +18,42 @@ use std::time::{Duration, Instant};
 pub type WritesFor = Arc<dyn Fn(&str) -> Arc<dyn Writes + Send + Sync> + Send + Sync>;
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Told when a chat stops being saved (the error) and when it is saved again (`None`): once per
+/// change, never once per retry. Called with no lock of the writer held.
+pub type SaveReport = Arc<dyn Fn(&str, Option<&ChatStoreError>) + Send + Sync>;
+
+/// Failed writes in a row before a chat counts as not being saved (under a second of retries: a
+/// file a sync holds for a moment is no news).
+const REPORT_AFTER: u32 = 5;
+/// Failed writes in a row before a note that is gone counts as deleted while its chat is open (a
+/// checkout or a sync can remove a file for a moment).
+const GONE_AFTER: u32 = 8;
+
+/// Can no retry change this refusal? The note belongs to another device, or a note that existed
+/// (its slot expects an owner) is gone: it was deleted (`chat_store::confirm_gone`: a vault that is
+/// away is an `Io` error, retried), and the writer never re-creates it. A chat being closed does
+/// not wait for the file to come back.
+fn is_final(err: &ChatStoreError, expects_owner: bool, failures: u32, closing: bool) -> bool {
+    match err {
+        ChatStoreError::OwnershipChanged { .. } => true,
+        ChatStoreError::NotFound(_) => expects_owner && (closing || failures >= GONE_AFTER),
+        ChatStoreError::Invalid(_) | ChatStoreError::Io(_) => false,
+    }
+}
+
+/// How long a write that failed `failures` times in a row waits. A vault that cannot be read can be
+/// away for hours, and each try looks through all of it.
+fn retry_after(err: &ChatStoreError, failures: u32) -> Duration {
+    let longest = if err.save_reason() == chat_store::VAULT_UNREADABLE {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(2)
+    };
+    Duration::from_millis(50)
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(10))
+        .min(longest)
+}
 
 /// One slot's lifecycle under the writer mutex: `Replacing` and `Closing` refuse new updates
 /// while a flush runs, so no accepted change can land between a flush and the slot's
@@ -43,6 +79,8 @@ struct Slot {
     last_error: Option<ChatStoreError>,
     /// Consecutive failed writes (bounded retry back-off); reset on success.
     failures: u32,
+    /// Writes that ended, failed or not: what a flush waits on.
+    ended: u64,
 }
 
 struct Inner {
@@ -50,6 +88,9 @@ struct Inner {
     /// `OwnershipChanged` refusals of slots dropped for a foreign device: readable through
     /// [`ChatNoteWriter::last_error`] after the slot is gone.
     errors: HashMap<String, ChatStoreError>,
+    /// The chats reported as not being saved ([`SaveReport`]) with the error; outlives a slot, so a
+    /// chat opened again is reported as saved again.
+    unsaved: HashMap<String, ChatStoreError>,
     stop: bool,
     worker_done: bool,
 }
@@ -61,6 +102,7 @@ struct Shared {
     writes_for: WritesFor,
     /// This process's device id (spec 3.1): a write to a note owned by another device refuses.
     device: Option<String>,
+    report: Mutex<Option<SaveReport>>,
     inner: Mutex<Inner>,
     cv: Condvar,
 }
@@ -68,6 +110,28 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tell the change of a chat between saved and not saved, once (`failed`: the error).
+    fn report(&self, chat_id: &str, failed: Option<&ChatStoreError>) {
+        let changed = {
+            let mut g = self.lock();
+            match failed {
+                Some(e) => g.unsaved.insert(chat_id.to_string(), e.clone()).is_none(),
+                None => g.unsaved.remove(chat_id).is_some(),
+            }
+        };
+        if !changed {
+            return;
+        }
+        let report = self
+            .report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(report) = report {
+            report(chat_id, failed);
+        }
     }
 }
 
@@ -121,9 +185,11 @@ impl ChatNoteWriter {
             clock,
             writes_for,
             device,
+            report: Mutex::new(None),
             inner: Mutex::new(Inner {
                 slots: HashMap::new(),
                 errors: HashMap::new(),
+                unsaved: HashMap::new(),
                 stop: false,
                 worker_done: false,
             }),
@@ -135,6 +201,18 @@ impl ChatNoteWriter {
             shared.lock().worker_done = true;
         }
         Self { shared }
+    }
+
+    /// Who is told that a chat is not being saved, and that it is again.
+    pub fn set_report(&self, report: SaveReport) {
+        *self.shared.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+
+    /// The caller has text of `chat_id` this writer cannot take (its note could not be opened):
+    /// reported like a write that keeps failing, and cleared by the chat's next good write.
+    pub fn cannot_save(&self, chat_id: &str, err: &ChatStoreError) {
+        log::warn!(target: "agent", "agent: chat note not saved ({})", err.save_reason());
+        self.shared.report(chat_id, Some(err));
     }
 
     /// Register (or replace) a chat's in-memory state. The first write comes after a send, a
@@ -187,6 +265,7 @@ impl ChatNoteWriter {
                 due: None,
                 last_error: None,
                 failures: 0,
+                ended: 0,
             },
         );
         self.shared.cv.notify_all();
@@ -210,8 +289,12 @@ impl ChatNoteWriter {
         }
         let err = self.flush(chat_id);
         let mut g = self.shared.lock();
-        let ownership_changed = matches!(&err, Some(ChatStoreError::OwnershipChanged { .. }));
-        if err.is_none() || ownership_changed {
+        let expects_owner = g.slots.get(chat_id).is_some_and(|s| s.owner.is_some());
+        if err
+            .as_ref()
+            .is_none_or(|e| is_final(e, expects_owner, 0, true))
+        {
+            g.unsaved.remove(chat_id);
             if g.slots
                 .get(chat_id)
                 .is_some_and(|s| s.state == SlotState::Closing)
@@ -395,30 +478,43 @@ impl ChatNoteWriter {
         true
     }
 
-    /// Write now (ignoring the debounce) and wait until the chat has no pending write. Returns
-    /// the last failed write, if the final attempt failed (also kept in `errors`); once when the
-    /// worker never started (a failed spawn cannot write anything).
+    /// Write now (ignoring the debounce) and wait until everything the chat held when this was
+    /// called is on disk. `Some`: it is not, with the error of the write this call forced (never
+    /// an older one; also kept in `errors`), or because the worker is gone. A chat with nothing in
+    /// memory has nothing to lose: `None`, unless it was reported as not being saved
+    /// ([`Self::cannot_save`]), which is its error until a write succeeds.
     pub fn flush(&self, chat_id: &str) -> Option<ChatStoreError> {
         let mut g = self.shared.lock();
-        let mut attempted = false;
+        // the write that carries what is held now: the next one to end, or the one after it when
+        // one is already on its way with an older text
+        let goal = {
+            let Some(slot) = g.slots.get(chat_id) else {
+                return g.unsaved.get(chat_id).cloned();
+            };
+            slot.ended + 1 + u64::from(slot.writing && slot.dirty)
+        };
         loop {
-            if g.stop || g.worker_done {
-                return g.errors.get(chat_id).cloned();
-            }
+            let gone = g.stop || g.worker_done;
             let Some(slot) = g.slots.get_mut(chat_id) else {
+                // the write was refused for good and took the slot with it
                 return g.errors.get(chat_id).cloned();
             };
             if !slot.dirty && !slot.writing {
                 return slot.last_error.clone();
             }
-            if slot.dirty && !slot.writing {
-                // a forced write that failed returns its error now; the slot stays dirty with
-                // its backoff and a later flush retries (never spin on a persistent failure)
-                if attempted && slot.last_error.is_some() {
-                    return slot.last_error.clone();
-                }
-                attempted = true;
-                slot.due = Some(Instant::now());
+            if slot.ended >= goal {
+                // done, or a forced write that failed: the slot stays dirty with its backoff and
+                // a later flush retries (never spin on a persistent failure)
+                return slot.last_error.clone();
+            }
+            if gone {
+                return Some(slot.last_error.clone().unwrap_or_else(|| {
+                    ChatStoreError::Io("the chat note writer has stopped".into())
+                }));
+            }
+            let now = Instant::now();
+            if !slot.writing && slot.due.is_none_or(|due| due > now) {
+                slot.due = Some(now);
                 self.shared.cv.notify_all();
             }
             g = self.shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -493,6 +589,41 @@ impl Drop for WorkerGuard {
     }
 }
 
+fn write_note(shared: &Shared, job: &SaveJob) -> Result<(), ChatStoreError> {
+    let writes = (shared.writes_for)(&job.label);
+    let marks: &dyn Writes = writes.as_ref();
+    let existed = job.expected.owner.is_some();
+    if existed {
+        // one look through the vault says it all, also why there is no note to write to
+        match chat_store::whereabouts(&shared.root, &[&job.chat_id]).remove(0) {
+            Whereabouts::At(_) => {}
+            Whereabouts::Gone => {
+                return Err(ChatStoreError::NotFound(
+                    "the chat note was deleted".to_string(),
+                ))
+            }
+            Whereabouts::Unknown(e) => return Err(e),
+        }
+    }
+    chat_store::check_device_owner(&shared.root, &job.chat_id, shared.device.as_deref())
+        .and_then(|()| {
+            chat_store::save_with(
+                &shared.root,
+                &job.chat_id,
+                &job.markdown,
+                Some(job.title_hint.as_str()),
+                &job.expected,
+                marks,
+            )
+        })
+        .map(drop)
+        .map_err(|e| match existed {
+            // it went away since the look
+            true => chat_store::confirm_gone(&shared.root, &job.chat_id, e),
+            false => e,
+        })
+}
+
 fn worker(shared: Arc<Shared>) {
     let _guard = WorkerGuard(Arc::clone(&shared));
     loop {
@@ -548,34 +679,27 @@ fn worker(shared: Arc<Shared>) {
         if let Some(job) = job {
             // a panicking write becomes a failed write, not a dead worker leaving `writing` true
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let writes = (shared.writes_for)(&job.label);
-                let marks: &dyn Writes = writes.as_ref();
-                match chat_store::check_device_owner(
-                    &shared.root,
-                    &job.chat_id,
-                    shared.device.as_deref(),
-                ) {
-                    Ok(()) => chat_store::save_with(
-                        &shared.root,
-                        &job.chat_id,
-                        &job.markdown,
-                        Some(job.title_hint.as_str()),
-                        &job.expected,
-                        marks,
-                    ),
-                    Err(e) => Err(e),
-                }
+                write_note(&shared, &job)
             }))
             .unwrap_or_else(|_| {
                 log::error!(target: "agent", "agent: chat note write panicked");
                 Err(ChatStoreError::Io("the chat note write panicked".into()))
             });
-            if result.is_err() {
-                log::warn!(target: "agent", "agent: chat note write failed");
-            }
+            // what the change of state is, told once the lock is released
+            let mut told: Option<Option<ChatStoreError>> = None;
             let mut g = shared.lock();
             let refused = matches!(&result, Err(ChatStoreError::OwnershipChanged { .. }));
             let err = result.err();
+            if let Some(reason) = err.as_ref().map(ChatStoreError::save_reason) {
+                let before = g
+                    .slots
+                    .get(&job.chat_id)
+                    .and_then(|s| s.last_error.as_ref());
+                // the retries of one failure are one line
+                if before.map(ChatStoreError::save_reason) != Some(reason) {
+                    log::warn!(target: "agent", "agent: chat note write failed ({reason})");
+                }
+            }
             if refused {
                 // the note belongs to another device: drop the slot so nothing more lands in it
                 if let Some(slot) = g.slots.get_mut(&job.chat_id) {
@@ -583,6 +707,7 @@ fn worker(shared: Arc<Shared>) {
                     slot.last_error = err.clone();
                 }
                 g.slots.remove(&job.chat_id);
+                g.unsaved.remove(&job.chat_id);
                 if let Some(e) = err {
                     g.errors.insert(job.chat_id.clone(), e);
                 }
@@ -590,18 +715,20 @@ fn worker(shared: Arc<Shared>) {
                 let mut delay = None;
                 if let Some(slot) = g.slots.get_mut(&job.chat_id) {
                     slot.writing = false;
+                    slot.ended += 1;
                     slot.last_error = err.clone();
-                    if err.is_some() {
+                    if let Some(e) = &err {
                         slot.failures = slot.failures.saturating_add(1);
                         slot.dirty = true;
-                        let exp = slot.failures.saturating_sub(1).min(6);
-                        delay = Some(
-                            Duration::from_millis(50)
-                                .saturating_mul(1u32 << exp)
-                                .min(Duration::from_secs(2)),
-                        );
+                        if slot.failures >= REPORT_AFTER {
+                            told = Some(Some(e.clone()));
+                        }
+                        // a write no retry can change waits for the chat's next change
+                        delay = (!is_final(e, slot.owner.is_some(), slot.failures, false))
+                            .then(|| retry_after(e, slot.failures));
                     } else {
                         slot.failures = 0;
+                        told = Some(None);
                     }
                 }
                 if let Some(e) = &err {
@@ -616,6 +743,10 @@ fn worker(shared: Arc<Shared>) {
                 }
             }
             shared.cv.notify_all();
+            drop(g);
+            if let Some(failed) = told {
+                shared.report(&job.chat_id, failed.as_ref());
+            }
         }
     }
 }

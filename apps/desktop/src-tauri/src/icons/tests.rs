@@ -82,7 +82,9 @@ fn bad_entries_are_dropped_and_bad_json_is_an_error() {
 
 #[test]
 fn iconize_parsing_maps_emoji_and_hugeicons_and_counts_packs() {
-    let parsed = parse_iconize(
+    let (_d, root) = vault();
+    iconize(
+        &root,
         r##"{
             "settings": {"rules": [], "migrated": 2},
             "Notes": "📁",
@@ -93,6 +95,7 @@ fn iconize_parsing_maps_emoji_and_hugeicons_and_counts_packs() {
             "Plain.md": "not an icon"
         }"##,
     );
+    let parsed = load_iconize(&root).unwrap();
     assert_eq!(parsed.icons["Notes"].icon, "emoji:📁");
     assert_eq!(parsed.icons["Notes/Idea.md"].icon, "icon:Rocket01Icon");
     assert_eq!(
@@ -103,7 +106,31 @@ fn iconize_parsing_maps_emoji_and_hugeicons_and_counts_packs() {
     assert_eq!(parsed.icons.len(), 2);
     // two pack icons and one unknown string; a non-string entry is not an icon at all
     assert_eq!(parsed.unsupported, 3);
-    assert_eq!(parse_iconize("not json"), Iconize::default());
+}
+
+/// Which icons are Iconize's is not known: a removal that would let one come back is refused, a
+/// move takes Writer's own entry along and leaves nothing at the old path.
+#[test]
+fn iconize_data_that_cannot_be_read_is_not_taken_for_none() {
+    let (_d, root) = vault();
+    iconize(&root, r#"{"A.md":"🚀"}"#);
+    set(&root, &paths(&["A.md", "B.md"]), "emoji:✅", None).unwrap();
+    iconize(&root, "{not json");
+    assert_eq!(
+        icon_of_path(&root, "A.md"),
+        Some(("emoji:✅".into(), Source::Writer)),
+        "Writer's own are shown"
+    );
+    let e = remove(&root, &paths(&["A.md"])).unwrap_err();
+    assert!(e.to_string().contains(ICONIZE_FILE), "{e}");
+    assert!(load(&root).unwrap().get("A.md").is_some());
+    rekey(&root, "A.md", "C.md").unwrap();
+    iconize(&root, r#"{"A.md":"🚀"}"#);
+    assert_eq!(
+        icon_of_path(&root, "C.md"),
+        Some(("emoji:✅".into(), Source::Writer))
+    );
+    assert_eq!(icon_of_path(&root, "A.md"), None);
 }
 
 #[test]
@@ -324,6 +351,32 @@ fn with_the_feature_off_a_move_and_a_delete_write_nothing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_store_that_links_out_of_the_vault_is_the_users_on_the_desktop_and_refused_on_a_host() {
+    let (_d, root) = vault();
+    let outside = TempDir::new().unwrap();
+    let theirs = outside.path().join("icons.json");
+    let text = r#"{"icons":{},"A.md":"🚀"}"#;
+    fs::write(&theirs, text).unwrap();
+    for rel in [STORE_FILE, ICONIZE_FILE] {
+        fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&theirs, root.join(rel)).unwrap();
+    }
+    {
+        let _host = crate::features::HostGuard::host();
+        assert!(matches!(load(&root), Err(IconError::Invalid(_))));
+        assert_eq!(shown_iconize(&root), Iconize::default());
+        assert!(save(&root, &Store::default()).is_err());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), text);
+    }
+    assert!(load(&root).is_ok());
+    assert!(shown_iconize(&root).icons.contains_key("A.md"));
+    save(&root, &Store::default()).unwrap();
+    assert_ne!(fs::read_to_string(&theirs).unwrap(), text);
+    assert!(root.join(STORE_FILE).is_symlink(), "the link stays");
+}
+
 #[test]
 fn a_symlinked_writer_dir_is_refused() {
     #[cfg(unix)]
@@ -335,6 +388,6 @@ fn a_symlinked_writer_dir_is_refused() {
             set(&root, &paths(&["a.md"]), "emoji:✅", None),
             Err(IconError::Invalid(_))
         ));
-        assert!(!outside.path().join(FILE).exists());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

@@ -10,6 +10,7 @@
 
 use super::events::{NewProjectRequest, ProjectInfo, ProjectSource};
 use crate::index::patch::{self, PatchError};
+use crate::open_folder;
 use crate::vault_ops::{self, VaultOpError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -629,7 +630,7 @@ fn is_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn read_project_md(abs_folder: &Path) -> Res<Option<String>> {
+fn read_project_md(root: &Path, abs_folder: &Path) -> Res<Option<String>> {
     let file = abs_folder.join(PROJECT_FILE);
     match std::fs::metadata(&file) {
         Ok(m) if m.is_file() => {
@@ -639,7 +640,7 @@ fn read_project_md(abs_folder: &Path) -> Res<Option<String>> {
                     MAX_PROJECT_MD_BYTES / 1024
                 )));
             }
-            Ok(Some(vault_ops::read_text(&file)?))
+            Ok(Some(vault_ops::read_text_in(root, &file)?))
         }
         Ok(_) => Err(ProjectError::Invalid(format!(
             "{PROJECT_FILE} exists but is not a file"
@@ -656,7 +657,7 @@ pub fn read(root: &Path, rel: &str) -> Res<ProjectDetail> {
     if !c.abs.is_dir() {
         return Err(ProjectError::NotFound(format!("{} is not a folder", c.rel)));
     }
-    let text = read_project_md(&c.abs)?
+    let text = read_project_md(&root, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     parse_project_md(&text, &c.rel, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} is not a project (no {KEY_ID})", c.rel)))
@@ -753,7 +754,7 @@ fn list_within(
         if has_project_md && !rel.is_empty() {
             // A broken or foreign project.md is skipped, not fatal: one bad file must not hide
             // every other project.
-            match read_project_md(&dir).and_then(|t| match t {
+            match read_project_md(&root, &dir).and_then(|t| match t {
                 Some(t) => parse_project_md(&t, &rel, &dir),
                 None => Ok(None),
             }) {
@@ -925,14 +926,9 @@ pub fn create(root: &Path, req: &NewProjectRequest, now_ms: i64) -> Res<WriteRep
             c.rel
         )));
     }
-    let parent_abs = c
-        .abs
-        .parent()
-        .ok_or_else(|| ProjectError::Invalid("no parent folder".into()))?;
-    std::fs::create_dir_all(parent_abs)?;
-    // Re-confine after creating the parents: a symlink in the chain is now resolvable.
-    let c = confine_dir(&root, &rel)?;
-    std::fs::create_dir(&c.abs).map_err(|e| {
+    // `c.abs` has its links resolved: one put on the way since is an error in each step below
+    vault_ops::create_parent(&c.abs)?;
+    open_folder::create_dir(&c.abs).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             ProjectError::Exists(format!("{} already exists", c.rel))
         } else {
@@ -952,9 +948,9 @@ pub fn create(root: &Path, req: &NewProjectRequest, now_ms: i64) -> Res<WriteRep
         Ok(())
     })();
     if let Err(e) = result {
-        let _ = std::fs::remove_file(c.abs.join(PROJECT_FILE));
-        let _ = std::fs::remove_file(c.abs.join(AGENTS_FILE));
-        let _ = std::fs::remove_dir(&c.abs);
+        let _ = vault_ops::remove_file(&c.abs.join(PROJECT_FILE));
+        let _ = vault_ops::remove_file(&c.abs.join(AGENTS_FILE));
+        let _ = open_folder::remove_dir(&c.abs);
         return Err(e);
     }
     Ok(WriteReport {
@@ -1010,7 +1006,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
     let mut created_project_md = false;
     let mut filled_keys = Vec::new();
     let project_file = c.abs.join(PROJECT_FILE);
-    match read_project_md(&c.abs)? {
+    match read_project_md(&root, &c.abs)? {
         None => {
             let text =
                 render_project_md(&new_id(), &folder_name, &description, &inclusions, now_ms)?;
@@ -1073,7 +1069,7 @@ pub fn make_with(root: &Path, rel: &str, opts: &MakeOptions, now_ms: i64) -> Res
 pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
     let c = confine_dir(&root, rel)?;
-    let text = read_project_md(&c.abs)?
+    let text = read_project_md(&root, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     if parse_project_md(&text, &c.rel, &c.abs)?.is_none() {
         return Err(ProjectError::NotFound(format!(
@@ -1227,9 +1223,9 @@ fn move_project(
     let project_md = from.abs.join(PROJECT_FILE);
     vault_ops::write_note_at(root, &project_md, next, vault_ops::Origin::Edit)?;
     // the one move of a vault folder (`relocate`): links to the notes in it follow
-    let moved = std::fs::create_dir_all(&parent_abs)
+    let moved = open_folder::Folder::make(&parent_abs)
         .map_err(ProjectError::from)
-        .and_then(|()| {
+        .and_then(|_| {
             // the first of `name`, `name 2`, `name 3`… that nothing holds
             vault_ops::first_free(name, vault_ops::Numbering::FromTwo, |name| {
                 let to = parent_abs.join(name);
@@ -1283,7 +1279,7 @@ pub fn archive(
 ) -> Res<ProjectDetail> {
     let root = root.canonicalize()?;
     let c = confine_dir_no_link(&root, rel)?;
-    let text = read_project_md(&c.abs)?
+    let text = read_project_md(&root, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     let detail = parse_project_md(&text, &c.rel, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} is not a project", c.rel)))?;
@@ -1471,6 +1467,32 @@ mod tests {
         assert!(make(&root, "Link", true, NOW).is_err());
         assert!(resolve_cwd(&root, Some("Link")).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// Security review R9: the new project's folder became a link while its files were written: no
+    /// file is made behind it, and cleaning up removes none of what is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_folder_swapped_for_a_link_costs_nothing_behind_it() {
+        let (_d, root) = vault();
+        let _o = TempDir::new().unwrap();
+        let outside = _o.path().canonicalize().unwrap();
+        for name in [PROJECT_FILE, "keep"] {
+            std::fs::write(outside.join(name), "theirs").unwrap();
+        }
+        let (at, to) = (root.join("Projects/Swap"), outside.clone());
+        crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+            if !at.is_symlink() {
+                std::fs::rename(&at, at.with_file_name("Moved")).unwrap();
+                std::os::unix::fs::symlink(&to, &at).unwrap();
+            }
+        })));
+        let made = create(&root, &req("Swap"), NOW);
+        crate::commands::fs::before_rename_hook(None);
+        assert!(made.is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 2);
+        let kept = std::fs::read_to_string(outside.join(PROJECT_FILE)).unwrap();
+        assert_eq!(kept, "theirs");
     }
 
     #[test]

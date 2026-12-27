@@ -234,7 +234,7 @@ fn account() -> Option<Account> {
 }
 
 #[cfg(unix)]
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     p.metadata()
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -242,7 +242,7 @@ fn is_executable(p: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
@@ -289,10 +289,9 @@ pub fn search_dirs(login: &str, app: &str, home: Option<&Path>) -> Vec<PathBuf> 
     dirs
 }
 
-/// First executable regular file called `name` in `dirs`. A name with a
-/// separator or `..` is refused, except an absolute path, which is only
-/// checked for the executable bit.
-pub fn which_in(name: &str, dirs: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+/// The paths `name` may be found at, in order. A name with a separator or
+/// `..` is refused, except an absolute path, which is its only candidate.
+pub fn candidates(name: &str, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     if name.is_empty() || name.contains('\0') {
         return Err("EINVAL: bad executable name".into());
     }
@@ -303,12 +302,19 @@ pub fn which_in(name: &str, dirs: &[PathBuf]) -> Result<Option<PathBuf>, String>
         {
             return Err("EINVAL: bad executable name".into());
         }
-        return Ok(is_executable(p).then(|| p.to_path_buf()));
+        return Ok(vec![p.to_path_buf()]);
     }
     if name.contains(['/', '\\']) || name.contains("..") {
         return Err("EINVAL: name must be a bare executable name".into());
     }
-    Ok(dirs.iter().map(|d| d.join(name)).find(|c| is_executable(c)))
+    Ok(dirs.iter().map(|d| d.join(name)).collect())
+}
+
+/// First of the [`candidates`] that is an executable regular file.
+pub fn which_in(name: &str, dirs: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    Ok(candidates(name, dirs)?
+        .into_iter()
+        .find(|c| is_executable(c)))
 }
 
 pub fn which(name: &str) -> Result<Option<PathBuf>, String> {

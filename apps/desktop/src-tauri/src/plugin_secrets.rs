@@ -92,6 +92,8 @@ pub(crate) struct Flaky {
     pub inner: MemoryBackend,
     /// Fails get/set with this message while set.
     pub fail: std::sync::Arc<Mutex<Option<String>>>,
+    /// Fails set alone with this message while set: what is stored can still be read.
+    pub fail_set: std::sync::Arc<Mutex<Option<String>>>,
     pub gets: std::sync::Arc<Mutex<usize>>,
 }
 
@@ -105,7 +107,8 @@ impl SecretBackend for Flaky {
         }
     }
     fn set(&self, a: &str, v: &str) -> Result<(), String> {
-        match self.fail.lock().clone() {
+        let refused = self.fail.lock().clone();
+        match refused.or_else(|| self.fail_set.lock().clone()) {
             Some(m) => Err(m),
             None => self.inner.set(a, v),
         }

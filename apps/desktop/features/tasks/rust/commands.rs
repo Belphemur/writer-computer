@@ -17,7 +17,7 @@ use crate::tasks::edit::{self, parse_field, FieldValue, StatusChange};
 use crate::tasks::grammar::{parse_task, Field};
 use crate::tasks::ops::{self, Change};
 use crate::tasks::page::{Section, SECTIONS};
-use crate::tasks::settings::{Overrides, TaskSettings};
+use crate::tasks::settings::{shown_statuses, Overrides, TaskSettings};
 use crate::vault_ops::{self, Confined, VaultOpError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -47,8 +47,9 @@ fn overrides(state: &WorkspaceState) -> Overrides {
     )
 }
 
-fn load(root: &Path, o: &Overrides) -> TaskSettings {
-    TaskSettings::load(root, o)
+/// The settings an editor line is changed with.
+fn load(root: &Path, o: &Overrides) -> Result<TaskSettings, AppError> {
+    TaskSettings::load(root, o).map_err(|e| invalid(e.to_string()))
 }
 
 /// A task on a field edit: `value` null clears the field.
@@ -75,7 +76,7 @@ pub async fn task_toggle<R: Runtime>(
     let (state, _) = window_index(&app, &webview)?;
     let o = overrides(&state);
     edit_vault_file(path, true, webview, app, move |root, c| {
-        let s = load(root, &o);
+        let s = TaskSettings::load(root, &o)?;
         let change = ops::change_status(
             root,
             &c.rel,
@@ -105,7 +106,7 @@ pub async fn task_set_field<R: Runtime>(
     let (state, _) = window_index(&app, &webview)?;
     let o = overrides(&state);
     edit_vault_file(path, true, webview, app, move |root, c| {
-        let s = load(root, &o);
+        let s = TaskSettings::load(root, &o)?;
         let change = ops::set_field(
             root,
             &c.rel,
@@ -139,7 +140,7 @@ pub async fn task_add<R: Runtime>(
     let o = overrides(&state);
     let target = path.unwrap_or_else(|| o.inbox.clone());
     edit_vault_file(target, true, webview, app, move |root, c| {
-        let s = load(root, &o);
+        let s = TaskSettings::load(root, &o)?;
         let change = ops::add(root, &c.rel, &text, &parsed, &s)?;
         Ok((true, change))
     })
@@ -169,18 +170,17 @@ pub async fn task_line_info<R: Runtime>(
     app: tauri::AppHandle<R>,
     line: String,
 ) -> Result<Option<LineInfo>, AppError> {
-    let (state, index) = window_index(&app, &webview)?;
-    let o = overrides(&state);
+    let (_, index) = window_index(&app, &webview)?;
     let root = index.root().to_path_buf();
     blocking(move || {
         let Some(p) = parse_task(&line) else {
             return Ok(None);
         };
-        let s = load(&root, &o);
+        let statuses = shown_statuses(&root);
         let day = |d: Option<Day>| d.map(|d| d.to_string());
         Ok(Some(LineInfo {
             symbol: p.status.to_string(),
-            kind: s.statuses.kind_of(p.status).as_str().to_string(),
+            kind: statuses.kind_of(p.status).as_str().to_string(),
             description: p.fields.description.clone(),
             due: day(p.fields.due),
             scheduled: day(p.fields.scheduled),
@@ -206,7 +206,7 @@ pub async fn task_line_toggle<R: Runtime>(
     let o = overrides(&state);
     let root = index.root().to_path_buf();
     blocking(move || {
-        edit::toggle_line(&line, 1, &load(&root, &o), today).map_err(|e| invalid(e.to_string()))
+        edit::toggle_line(&line, 1, &load(&root, &o)?, today).map_err(|e| invalid(e.to_string()))
     })
     .await
 }
@@ -225,7 +225,7 @@ pub async fn task_line_set<R: Runtime>(
     let o = overrides(&state);
     let root = index.root().to_path_buf();
     blocking(move || {
-        edit::set_field_line(&line, 1, field, &value, &load(&root, &o))
+        edit::set_field_line(&line, 1, field, &value, &load(&root, &o)?)
             .map_err(|e| invalid(e.to_string()))
     })
     .await

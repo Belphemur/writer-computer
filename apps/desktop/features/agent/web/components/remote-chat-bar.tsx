@@ -6,10 +6,11 @@ import type { Chat } from "../lib/transcript";
 
 export function RemoteChatBar({ chat }: { chat: Chat }) {
   const info = remoteChipInfo(chat);
-  if (!info) return null;
-  const online = info.state === "remote-online";
-  const name = info.ownerName ?? info.hostName ?? info.ownerDeviceId;
-  const hostName = info.hostName ?? name;
+  // a chat on its way to a server has no owner to name yet
+  if (!info && !chat.remotePending) return null;
+  const online = info?.state === "remote-online";
+  const name = info?.ownerName ?? info?.hostName ?? info?.ownerDeviceId;
+  const hostName = info?.hostName ?? name;
   const takingOver =
     chat.remotePending === "taking-over" || chat.remotePending === "cancelling-take-over";
   const cancelling = chat.remotePending === "cancelling-take-over";

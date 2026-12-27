@@ -17,6 +17,10 @@ pub trait Host: Send + Sync + 'static {
     fn open_vaults(&self) -> Vec<PathBuf>;
     /// Is the built-in feature `id` usable right now (on, not failed, not in safe mode)?
     fn feature_live(&self, id: &str) -> bool;
+    /// What this launch turned off by itself (safe mode, a crash). Nothing where it does not apply.
+    fn feature_recovery(&self) -> crate::features::runtime::Recovery {
+        Default::default()
+    }
     /// A command's task panicked: mark the feature that contributed it (if any) as failed, like
     /// any other feature boundary (`features::guard`).
     fn command_panicked(&self, feature: Option<&'static str>);

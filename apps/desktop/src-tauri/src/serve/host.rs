@@ -437,9 +437,15 @@ impl Host for ServeHost {
         timeout: std::time::Duration,
         cancel: &crate::features::scope::CancelToken,
     ) -> Result<serde_json::Value, String> {
+        // a note may still name the id the desktop had before its host name changed
+        let device_id = match self.app_data_dir() {
+            Some(dir) => crate::control::devices::current_id(&dir, device_id)
+                .map_err(|_| "failed:the device store is unavailable".to_string())?,
+            None => device_id.to_string(),
+        };
         self.inner
             .ask_hub
-            .ask_cancellable(device_id, cmd, args, timeout, &|| cancel.is_cancelled())
+            .ask_cancellable(&device_id, cmd, args, timeout, &|| cancel.is_cancelled())
             .map_err(|e| e.to_host_error())
     }
 
@@ -452,23 +458,49 @@ impl Host for ServeHost {
     }
 
     fn write_global_settings(&self, entries: &[(String, ConfigValue)]) -> Result<(), String> {
-        if entries.is_empty() {
-            return Ok(());
-        }
+        self.change_globals(|_| entries.to_vec())
+    }
+
+    fn update_global_setting(
+        &self,
+        key: &str,
+        change: &mut dyn FnMut(Option<&ConfigValue>) -> Option<ConfigValue>,
+    ) -> Result<(), String> {
+        self.change_globals(|settings| {
+            change(settings.get_global_or_default(key))
+                .map(|value| (key.to_string(), value))
+                .into_iter()
+                .collect()
+        })
+    }
+}
+
+impl ServeHost {
+    /// The one write of the host's settings: `entries` are decided and written under one lock, then
+    /// applied once.
+    fn change_globals(
+        &self,
+        entries: impl FnOnce(&Settings) -> Vec<(String, ConfigValue)>,
+    ) -> Result<(), String> {
         let window = self
             .inner
             .state
             .get(crate::serve::SERVE_LABEL)
             .ok_or_else(|| "the host workspace is not open".to_string())?;
-        {
+        let entries = {
             let mut guard = window.settings.write();
             let settings = guard
                 .as_mut()
                 .ok_or_else(|| "the host settings are not loaded".to_string())?;
+            let entries = entries(settings);
+            if entries.is_empty() {
+                return Ok(());
+            }
             settings
-                .set_globals(entries)
+                .set_globals(&entries)
                 .map_err(|e| format!("the setting could not be written ({})", e.kind()))?;
-        }
+            entries
+        };
         // apply and reconcile outside the settings lock
         if let Ok(fresh) =
             Settings::new_with_schema(self.inner.data_dir.clone(), crate::features::HostKind::Host)
@@ -476,7 +508,7 @@ impl Host for ServeHost {
             crate::features::apply_settings_host(&fresh);
         }
         if let Some(features) = self.features_arc() {
-            for (key, _) in entries {
+            for (key, _) in &entries {
                 crate::features::lifecycle::settings_written(&features, self, key);
             }
         }
@@ -499,6 +531,12 @@ impl IpcHost for ServeHost {
 
     fn feature_live(&self, id: &str) -> bool {
         crate::features::is_live_host(self, id)
+    }
+
+    fn feature_recovery(&self) -> crate::features::runtime::Recovery {
+        self.features_arc()
+            .map(|f| f.containment.recovery())
+            .unwrap_or_default()
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {

@@ -86,6 +86,7 @@ Everything in the vault except device-local state. Writer keeps a managed block 
 .writer/index/
 .writer/cache/
 .writer/git/
+.writer/trash/
 .trash/
 node_modules/
 .DS_Store
@@ -221,6 +222,8 @@ Per file, base / mine / theirs, in `git/merge.rs`:
 - **Binary**: no merge. The remote version stays at the path; mine is kept beside it as `name (conflict <device> <YYYY-MM-DD HHmm>).ext` (this device's name; a counter, `… HHmm 2).ext`, when that name is taken) and listed in the panel.
 - **Delete vs edit**: the edit wins and the file is restored; the panel says so.
 - **Rename**: within one commit, Writer's move trailers, then the same blob, then text of one extension sharing at least 3 distinctive lines (not blank, not front matter, not repeated in the file) and half of them, as a unique pair. Over the other device's range of commits only its recorded moves (chained) and exact blobs count: two notes made from one template are never one file. Edits follow the renamed file; an edit that follows a rename the other side also edited is a conflict (both paths recorded), never a silent merge.
+
+The owner keys and the updated time of a chat note are settled by their own rule (`SPECs/server-mode-spec.md` 3.1).
 
 A true overlap pauses the sync for that file only. Other files complete; the file is marked conflicted.
 

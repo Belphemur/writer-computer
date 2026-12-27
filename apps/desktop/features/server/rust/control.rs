@@ -108,9 +108,15 @@ async fn until_deadline<T, E>(
     }
 }
 
+/// Turns a host address into socket addresses, blocking: [`parse_addrs`], or a stalled stand-in
+/// in a test.
+pub(crate) type Resolver = fn(&str) -> Result<Vec<SocketAddr>, String>;
+
 /// Resolve `address` inside the call's one deadline (issue #121 S12): a stuck resolver never
-/// outlives the control budget.
-async fn resolve_addrs_within(
+/// outlives the control budget. Run it under [`block_on`], which does not wait for the resolver
+/// thread either.
+pub(crate) async fn resolve_addrs_within(
+    resolver: Resolver,
     address: &str,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<SocketAddr>, ControlError> {
@@ -118,7 +124,7 @@ async fn resolve_addrs_within(
     until_deadline(
         deadline,
         async move {
-            tokio::task::spawn_blocking(move || parse_addrs(&text))
+            tokio::task::spawn_blocking(move || resolver(&text))
                 .await
                 .map_err(|_| ControlError::unavailable("the host address could not be resolved"))?
                 .map_err(ControlError::invalid_args)
@@ -126,6 +132,20 @@ async fn resolve_addrs_within(
         crate::control::client::timed_out(),
     )
     .await
+}
+
+/// The certificate at the address is not the pinned one: maybe another service on that address,
+/// so it says nothing about the pairing.
+fn is_certificate_mismatch(error: &ControlError) -> bool {
+    error.code == crate::control::protocol::ControlErrorCode::Unauthorized
+        && error.message.contains("certificate")
+}
+
+/// The host itself (its certificate matched) refused the device token: this desktop was revoked
+/// or its pairing replaced, and only pairing again helps.
+pub(crate) fn token_refused(error: &ControlError) -> bool {
+    error.code == crate::control::protocol::ControlErrorCode::Unauthorized
+        && !is_certificate_mismatch(error)
 }
 
 /// Connect to an address from `addrs` with the pinned TLS connection and Hello (issue #121
@@ -155,9 +175,7 @@ pub(crate) async fn connect_any(
                 match ControlClient::connect(addr, pin, "writer-host", hello.clone(), share).await {
                     Ok(connected) => return Ok(connected),
                     Err(e) => {
-                        let cert_error = e.code == ControlErrorCode::Unauthorized
-                            && e.message.contains("certificate");
-                        if cert_error {
+                        if is_certificate_mismatch(&e) {
                             if cert_mismatch.is_none() {
                                 cert_mismatch = Some(e);
                             }
@@ -188,11 +206,16 @@ pub(crate) async fn connect_any(
     .await
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
+/// Runs `fut` on a runtime of its own and returns as soon as it is done: a name lookup still
+/// stuck in the system resolver is left behind, never waited for.
+pub(crate) fn block_on<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "the control client runtime did not start".to_string())
+        .map_err(|_| "the control client runtime did not start".to_string())?;
+    let out = rt.block_on(fut);
+    rt.shutdown_background();
+    Ok(out)
 }
 
 fn error_text(error: ControlError) -> String {
@@ -228,6 +251,14 @@ where
     .map_err(error_text)
 }
 
+/// The `Hello` of a paired desktop: the id it goes by now, with the ids it had before, so a host
+/// that knows it under an old one finds its record. Read again for every connection: a client
+/// started before the host name changed keeps the id it was given.
+pub(crate) fn token_hello(device_id: &str, device_name: &str, token: &str) -> Hello {
+    let identity = crate::device::identity_of(device_id);
+    Hello::with_token(identity.id, device_name, token).replacing(identity.previous)
+}
+
 /// [`call`] keeping the typed [`ControlError`] (code and message) so callers classify
 /// `Unauthorized` by code, never by matching message text.
 #[allow(clippy::too_many_arguments)]
@@ -246,21 +277,13 @@ where
     A: Serialize,
 {
     let address = address.to_string();
-    let rt = runtime().map_err(ControlError::unavailable)?;
-    rt.block_on(async move {
+    block_on(async move {
         let deadline = deadline_in(timeout);
         until_deadline(
             deadline,
             async {
-                let addrs = resolve_addrs_within(&address, deadline).await?;
-                let hello = Hello {
-                    v: crate::control::PROTOCOL_VERSION,
-                    device_id: device_id.to_string(),
-                    device_name: device_name.to_string(),
-                    token: Some(token.to_string()),
-                    pair_code: None,
-                    persistent: false,
-                };
+                let addrs = resolve_addrs_within(parse_addrs, &address, deadline).await?;
+                let hello = token_hello(device_id, device_name, token);
                 let connected = connect_any(&addrs, pin, hello, deadline).await?;
                 let Connected::Welcome { mut client, .. } = connected else {
                     return Err(ControlError::new(
@@ -272,7 +295,7 @@ where
                     Some(args) => {
                         let value = to_wire(args).map_err(|e| {
                             ControlError::new(
-                                e.code.into(),
+                                e.code,
                                 format!("the request could not be encoded: {}", e.message),
                             )
                         })?;
@@ -291,6 +314,7 @@ where
         )
         .await
     })
+    .map_err(ControlError::unavailable)?
 }
 
 /// Decode one control reply: named maps through the IPC decoder, arrays (`logs.tail`,
@@ -324,34 +348,24 @@ pub fn pair(
     expected_host_id: &str,
     code: &str,
     timeout: Duration,
-) -> Result<Paired, String> {
+) -> Result<Paired, ControlError> {
     let address = address.to_string();
-    let rt = runtime()?;
-    rt.block_on(async move {
+    block_on(async move {
         let deadline = deadline_in(timeout);
         until_deadline(
             deadline,
             async {
-                let addrs = resolve_addrs_within(&address, deadline)
-                    .await
-                    .map_err(error_text)?;
-                let hello = Hello {
-                    v: crate::control::PROTOCOL_VERSION,
-                    device_id: device_id.to_string(),
-                    device_name: device_name.to_string(),
-                    token: None,
-                    pair_code: Some(code.to_string()),
-                    persistent: false,
-                };
-                let connected = connect_any(&addrs, pin, hello, deadline)
-                    .await
-                    .map_err(error_text)?;
+                let addrs = resolve_addrs_within(parse_addrs, &address, deadline).await?;
+                let hello = Hello::with_pair_code(device_id, device_name, code);
+                let connected = connect_any(&addrs, pin, hello, deadline).await?;
                 let Connected::PairIssued {
                     client: _client,
                     issued,
                 } = connected
                 else {
-                    return Err("the host did not answer the pairing code".to_string());
+                    return Err(ControlError::internal(
+                        "the host did not answer the pairing code",
+                    ));
                 };
                 Ok(Paired {
                     token: issued.token,
@@ -360,8 +374,9 @@ pub fn pair(
                     host_version: None,
                 })
             },
-            error_text(crate::control::client::timed_out()),
+            crate::control::client::timed_out(),
         )
         .await
     })
+    .map_err(ControlError::unavailable)?
 }

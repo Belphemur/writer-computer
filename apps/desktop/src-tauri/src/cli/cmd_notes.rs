@@ -87,9 +87,7 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         };
         return Ok(format!("Created {made}\n"));
     }
-    if let Some(parent) = c.abs.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    vault_ops::create_parent(&c.abs)?;
     vault_ops::write_note(ctx.root()?, &c.rel, &text, vault_ops::Origin::Edit)?;
     Ok(format!(
         "{} {}\n",
@@ -496,11 +494,11 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
 pub fn delete(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let t = ctx.target(args)?;
     if args.flag("permanent") {
-        std::fs::remove_file(&t.abs)?;
+        crate::open_folder::remove(&t.abs)?;
         crate::vault_events::deleted_abs(ctx.root()?, &t.abs);
         return Ok(format!("Deleted {}\n", t.rel));
     }
-    trash::delete(&t.abs).map_err(|e| {
+    crate::open_folder::trash(&t.abs).map_err(|e| {
         CliError::fail(format!(
             "could not move {} to the trash ({e}); nothing was deleted (use the permanent flag to delete for good)",
             t.rel

@@ -8,6 +8,7 @@
 // Failures are explicit, never swallowed: they are recorded in the plugin error log and warned
 // on the console, and the in-memory value stays so the plugin keeps working for the app run.
 import { logger } from "@/lib/logger";
+import { secretErrorText } from "@/lib/secrets-client";
 import { recordPluginError } from "../error-log";
 
 /** `unavailable`: the credential store could not be read (denied prompt, locked keychain, backend
@@ -16,9 +17,6 @@ export type SecretStatus =
   | { state: "idle" }
   | { state: "ready" }
   | { state: "unavailable"; reason: string };
-
-const reasonOf = (e: unknown): string =>
-  (e instanceof Error ? e.message : String(e)).replace(/^IO error:\s*/i, "");
 
 export interface SecretBackend {
   secretsLoad(): Promise<Record<string, string>>;
@@ -143,7 +141,7 @@ export class SecretStorage {
       }
       this.current = { state: "ready" };
     } catch (e) {
-      const reason = reasonOf(e);
+      const reason = secretErrorText(e);
       this.current = { state: "unavailable", reason };
       this.report("hydrate", e);
       if (!this.warned) {

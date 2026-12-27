@@ -4,7 +4,7 @@
 //!
 //! Rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list` /
 //! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
-//! `credentials.status` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
+//! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
 //! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
 //! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
@@ -112,6 +112,10 @@ impl IpcHost for ControlHost {
 
     fn feature_live(&self, id: &str) -> bool {
         self.inner.feature_live(id)
+    }
+
+    fn feature_recovery(&self) -> crate::features::runtime::Recovery {
+        self.inner.feature_recovery()
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {
@@ -238,6 +242,8 @@ fn vault_name(root: &Path) -> String {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
+    #[cfg(test)]
+    let f = crate::features::host::HostGuard::carried(f);
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| IpcError::new(ErrorCode::Internal, "the command did not finish"))?
@@ -253,7 +259,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 26] = [
+static TABLE: [&'static dyn Endpoint; 27] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -264,6 +270,7 @@ static TABLE: [&'static dyn Endpoint; 26] = [
     &SECRETS_DELETE,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
+    &CREDENTIALS_DELETE,
     &AGENTS_INSTALL,
     &AGENTS_UPDATE,
     &GATEWAY_CONFIG_GET,
@@ -306,6 +313,12 @@ pub struct HostInfo {
     /// The enabled host features (ids of live features with `host: true`).
     #[serde(default)]
     pub features: Vec<String>,
+    /// The last starts did not finish, so every feature is off for this run.
+    #[serde(default)]
+    pub safe_mode: bool,
+    /// The features this start turned off because the last run died in them.
+    #[serde(default)]
+    pub crash_disabled: Vec<String>,
     /// Agent install/version/login status with the host directories and stored credentials.
     #[serde(default)]
     pub agents: Vec<super::super::serve::agents::HostAgent>,
@@ -313,6 +326,9 @@ pub struct HostInfo {
     pub gateway: GatewayStatus,
     #[serde(default)]
     pub paired_devices: usize,
+    /// Something the user should know about this host, in words to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// The one `gateway.status` reply shape: the neutral `GatewayStatusData` (never a hand-kept copy).
@@ -342,6 +358,7 @@ impl Rpc for HostInfoCmd {
                     }
                 }
             }
+            let recovery = ctx.host.feature_recovery();
             blocking(move || {
                 let identity = identity::load(&data_dir).map_err(|e| {
                     IpcError::new(
@@ -382,9 +399,12 @@ impl Rpc for HostInfoCmd {
                     device_id,
                     vault: vault_name(&root),
                     features,
+                    safe_mode: recovery.safe_mode,
+                    crash_disabled: recovery.crash_disabled,
                     agents: agent_status,
                     gateway,
                     paired_devices: paired.len(),
+                    warning: crate::local_time::zone_warning(),
                 })
             })
             .await
@@ -467,7 +487,9 @@ static VAULT_INFO: Adapted<VaultInfoCmd> = Adapted::new(VaultInfoCmd, DEFAULT_DE
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogsTailArgs {
-    pub target: String,
+    /// One of `logging::tail::WATCHABLE_TARGETS`; absent, every line of this host's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -488,21 +510,19 @@ impl Rpc for LogsTailCmd {
         args: LogsTailArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
-            if !crate::logging::tail::watchable(&args.target) {
+            use crate::logging::tail;
+            if args.target.as_deref().is_some_and(|t| !tail::watchable(t)) {
                 return Err(IpcError::invalid_args("unknown log target"));
             }
             let data_dir = call_data_dir(&ctx)?;
             let target = args.target;
-            let limit = args
-                .limit
-                .unwrap_or(200)
-                .min(crate::logging::tail::TAIL_MAX_LINES);
+            let limit = args.limit.unwrap_or(200);
             blocking(move || {
-                Ok(crate::logging::tail::tail(
-                    &data_dir.join("logs"),
-                    &target,
-                    limit,
-                ))
+                let dir = data_dir.join("logs");
+                Ok(match target {
+                    Some(target) => tail::tail(&dir, &target, limit),
+                    None => tail::tail_all(&dir, limit),
+                })
             })
             .await
         })
@@ -658,11 +678,22 @@ fn secret_write_error(error: String) -> IpcError {
     }
 }
 
+/// One entry of `secrets.list`: a name and its state, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedSecret {
+    pub name: String,
+    /// The host has a value for it.
+    pub set: bool,
+    /// A chat on the host asked for it and waits.
+    pub waiting: bool,
+}
+
 pub struct SecretsListCmd;
 
 impl Rpc for SecretsListCmd {
     type Args = NoArgs;
-    type Reply = Vec<String>;
+    type Reply = Vec<ListedSecret>;
 
     fn name(&self) -> &'static str {
         "secrets.list"
@@ -675,18 +706,27 @@ impl Rpc for SecretsListCmd {
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                let mut keys = secrets
+                let mut names = secrets
                     .feature_keys_set(&declared)
                     .map_err(|_| secret_store_error())?;
-                keys.extend(pending);
-                keys.extend(
+                names.extend(
                     secrets
                         .agent_granted_keys()
                         .map_err(|_| secret_store_error())?,
                 );
-                keys.sort();
-                keys.dedup();
-                Ok(keys)
+                // an asked name can hold a value that no project of the agent has yet
+                let stored = secrets.list_ids().map_err(|_| secret_store_error())?;
+                names.extend(pending.iter().filter(|n| stored.contains(n)).cloned());
+                let set: std::collections::BTreeSet<String> = names.into_iter().collect();
+                let waiting: std::collections::BTreeSet<String> = pending.into_iter().collect();
+                Ok(set
+                    .union(&waiting)
+                    .map(|name| ListedSecret {
+                        name: name.clone(),
+                        set: set.contains(name),
+                        waiting: waiting.contains(name),
+                    })
+                    .collect())
             })
             .await
         })
@@ -820,7 +860,7 @@ impl Rpc for SecretsDeleteCmd {
 static SECRETS_DELETE: Adapted<SecretsDeleteCmd> =
     Adapted::new(SecretsDeleteCmd, DEFAULT_DESCRIPTOR);
 
-// ----- credentials.put / credentials.status -----
+// ----- credentials.put / credentials.status / credentials.delete -----
 
 /// The host secret-store account of the Claude Code login (the OAuth token forwarded by the
 /// desktop, `CLAUDE_CODE_OAUTH_TOKEN`).
@@ -926,9 +966,10 @@ static CREDENTIALS_PUT: Adapted<CredentialsPutCmd> = Adapted::new(
     },
 );
 
+/// The argument of `credentials.status` and `credentials.delete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CredentialsStatusArgs {
+pub struct CredentialsBackendArgs {
     pub backend: String,
 }
 
@@ -942,7 +983,7 @@ pub struct CredentialsStatusReply {
 pub struct CredentialsStatusCmd;
 
 impl Rpc for CredentialsStatusCmd {
-    type Args = CredentialsStatusArgs;
+    type Args = CredentialsBackendArgs;
     type Reply = CredentialsStatusReply;
 
     fn name(&self) -> &'static str {
@@ -952,7 +993,7 @@ impl Rpc for CredentialsStatusCmd {
     fn call(
         &self,
         ctx: Call,
-        args: CredentialsStatusArgs,
+        args: CredentialsBackendArgs,
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             let Some(key) = backend_key(&args.backend) else {
@@ -979,6 +1020,62 @@ impl Rpc for CredentialsStatusCmd {
 
 static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
     Adapted::new(CredentialsStatusCmd, DEFAULT_DESCRIPTOR);
+
+/// The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
+/// to do on the server itself.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsDeleteReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+pub struct CredentialsDeleteCmd;
+
+impl Rpc for CredentialsDeleteCmd {
+    type Args = CredentialsBackendArgs;
+    type Reply = CredentialsDeleteReply;
+
+    fn name(&self) -> &'static str {
+        "credentials.delete"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: CredentialsBackendArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            if backend_key(&args.backend).is_none() {
+                return Err(IpcError::invalid_args("unknown backend"));
+            }
+            let host = ctx.host.clone();
+            blocking(move || {
+                let secrets = host.secrets().ok_or_else(store_unavailable)?;
+                let note = crate::serve::agents::forget_login(
+                    host.spawn_identity().as_ref(),
+                    secrets,
+                    &args.backend,
+                )
+                .map_err(|why| IpcError::new(ErrorCode::Internal, why))?;
+                Ok(CredentialsDeleteReply {
+                    note: note.map(str::to_string),
+                })
+            })
+            .await
+        })
+    }
+}
+
+static CREDENTIALS_DELETE: Adapted<CredentialsDeleteCmd> = Adapted::new(
+    CredentialsDeleteCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
+        timeout: crate::serve::agents::CREDENTIALS_PUT_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
 
 // ----- agents.install / agents.update -----
 
@@ -1177,6 +1274,9 @@ pub struct GatewayLoginReply {
     pub user_id: String,
     #[serde(default)]
     pub device_id: String,
+    /// The login replaced the device the user had verified: the bot must be verified again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_again: bool,
 }
 
 pub struct GatewayLoginCmd;
@@ -1374,18 +1474,25 @@ fn host_device_id(data_dir: &Path) -> Result<String, IpcError> {
 
 fn map_chat_error(error: crate::agent::chat_store::ChatStoreError) -> IpcError {
     use crate::agent::chat_store::ChatStoreError;
-    match error {
+    match &error {
         ChatStoreError::NotFound(_) => {
             IpcError::new(ErrorCode::NotFound, "the chat note was not found")
         }
         ChatStoreError::OwnershipChanged { .. } => {
             IpcError::new(ErrorCode::BadRequest, "the chat is not owned by this host")
         }
-        ChatStoreError::Invalid(message) => IpcError::invalid_args(message),
-        ChatStoreError::Io(_) => {
-            IpcError::new(ErrorCode::Internal, "the chat note could not be written")
-        }
+        ChatStoreError::Invalid(message) => IpcError::invalid_args(message.clone()),
+        ChatStoreError::Io(_) => IpcError::new(ErrorCode::Internal, error.save_reason()),
     }
+}
+
+/// [`map_chat_error`] for a chat that exists: `not_found` only when its note is gone, so a client
+/// never takes a vault that is away for a deleted chat.
+fn map_existing_chat<'a>(
+    root: &'a Path,
+    chat_id: &'a str,
+) -> impl Fn(crate::agent::chat_store::ChatStoreError) -> IpcError + 'a {
+    move |e| map_chat_error(crate::agent::chat_store::confirm_gone(root, chat_id, e))
 }
 
 /// Load a chat note the host must own: a missing note is `not_found`, a note whose owner is
@@ -1396,7 +1503,7 @@ fn load_host_owned_chat(
     host_device: &str,
 ) -> Result<(crate::agent::events::ChatSummary, String), IpcError> {
     let (summary, markdown) =
-        crate::agent::chat_store::load(root, chat_id).map_err(map_chat_error)?;
+        crate::agent::chat_store::load(root, chat_id).map_err(map_existing_chat(root, chat_id))?;
     if summary.owner.as_deref() != Some(host_device) {
         return Err(IpcError::new(
             ErrorCode::BadRequest,
@@ -1489,6 +1596,7 @@ impl Rpc for FollowSubscribeCmd {
             let from_head = args.after_seq.is_none();
             let after = args.after_seq.unwrap_or(0);
             let chat_id = args.chat_id;
+            let asked_stream = args.stream;
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
                 let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
@@ -1499,23 +1607,23 @@ impl Rpc for FollowSubscribeCmd {
                         IpcError::new(ErrorCode::Internal, "the chat note could not be read")
                     })?;
                 let sessions = host.control_chat_sessions();
-                let (state, events, gap, head) = match &sessions {
-                    Some(sessions) => {
-                        sessions.follow_snapshot(crate::serve::SERVE_LABEL, &chat_id, after)
-                    }
-                    None => (
-                        crate::agent::events::AgentSessionState::Ended,
-                        Vec::new(),
-                        after > 0,
-                        0,
+                let crate::agent::session::FollowTail {
+                    state,
+                    events,
+                    gap,
+                    head,
+                    stream,
+                } = match &sessions {
+                    Some(sessions) => sessions.follow_snapshot(
+                        crate::serve::SERVE_LABEL,
+                        &chat_id,
+                        after,
+                        asked_stream.as_deref(),
                     ),
+                    None => crate::agent::session::FollowTail::none(after),
                 };
-                let lagged = sessions
-                    .as_ref()
-                    .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
-                // a from-now subscribe pins the shape events [], afterSeq head, resync false:
-                // the lagged mark is still consumed so it cannot leak into a later subscribe
-                let resync = !from_head && (gap || lagged);
+                // a from-now subscribe pins the shape events [], afterSeq head, resync false
+                let resync = !from_head && gap;
                 // a resync reports the host's head (0 on a fresh/absent log), never the
                 // client's stale `after`, so a follower restarts at the host's sequence. An
                 // absent `after_seq` means "subscribe from now on": the note on disk is the
@@ -1538,6 +1646,7 @@ impl Rpc for FollowSubscribeCmd {
                     after_seq,
                     events,
                     resync,
+                    stream,
                 })
             })
             .await
@@ -1586,6 +1695,14 @@ static FOLLOW_UNSUBSCRIBE: Adapted<FollowUnsubscribeCmd> = Adapted::new(
     },
 );
 
+/// The host holds text of the chat it cannot write: its note is older than the chat.
+fn chat_not_saved() -> IpcError {
+    IpcError::new(
+        ErrorCode::Internal,
+        "the chat could not be saved on the server",
+    )
+}
+
 pub struct ChatReadCmd;
 
 impl Rpc for ChatReadCmd {
@@ -1609,7 +1726,8 @@ impl Rpc for ChatReadCmd {
             blocking(move || {
                 // a resync read must observe the host's note writer even inside its debounce
                 if let Some(feature_host) = host.feature_host() {
-                    crate::features::flush_host_chat(feature_host.as_ref(), &chat_id);
+                    crate::features::flush_host_chat(feature_host.as_ref(), &chat_id)
+                        .map_err(|_| chat_not_saved())?;
                 }
                 let host_device = host_device_id(&data_dir)?;
                 let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
@@ -1666,7 +1784,8 @@ impl Rpc for ChatActionCmd {
                 // archive/delete take the note as the final record: flush the host writer first
                 if matches!(action, ChatAction::Archive | ChatAction::Delete) {
                     if let Some(feature_host) = feature_host.as_deref() {
-                        crate::features::flush_host_chat(feature_host, &chat_id);
+                        // a save that fails does not hold them back: the note goes away
+                        let _ = crate::features::flush_host_chat(feature_host, &chat_id);
                     }
                 }
                 let host_device = host_device_id(&data_dir)?;
@@ -1683,12 +1802,13 @@ impl Rpc for ChatActionCmd {
                     &chat_id,
                     action,
                     title.as_deref(),
-                    true,
+                    // to the trash of the vault, like every delete on a host
+                    false,
                     &expected,
                     Some(&host_device),
                     &writes,
                 )
-                .map_err(map_chat_error)?;
+                .map_err(map_existing_chat(&root, &chat_id))?;
                 // archive/delete marks its own write, so the watcher observer skips it; tell the
                 // owning feature directly so the Matrix mirror and leave do not wait for the tick
                 if matches!(action, ChatAction::Archive | ChatAction::Delete) {
@@ -1713,7 +1833,10 @@ static CHAT_ACTION: Adapted<ChatActionCmd> = Adapted::new(
     },
 );
 
-/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3).
+/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3). The one
+/// number of every side: the host's own take, its question to a desktop
+/// (`gateway::core::agent::OWNERSHIP_ASK_TIMEOUT`) and a desktop's whole Take over, which adds its
+/// margin.
 pub const OWNERSHIP_TAKE_TIMEOUT: Duration = Duration::from_secs(200);
 
 pub struct OwnershipTakeCmd;
@@ -1749,8 +1872,11 @@ impl Rpc for OwnershipTakeCmd {
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let take = crate::agent::handoff::begin_take(&root, &chat_id, &request_id);
             let cancel = take.cancel_token();
+            let _on_deadline = cancel.on_drop();
             blocking(move || {
                 let _take = take;
+                let replaced = devices::replaced_ids(&data_dir, &requester)
+                    .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 let host_device = host_device_id(&data_dir)?;
                 let host_name = identity::load(&data_dir).ok().map(|i| i.name);
                 let feature_host = host.feature_host();
@@ -1762,7 +1888,7 @@ impl Rpc for OwnershipTakeCmd {
                     &chat_id,
                     &host_device,
                     host_name.as_deref(),
-                    &requester,
+                    crate::agent::handoff::Caller::new(&requester, &replaced),
                     &cancel,
                     crate::features::recovery::now_ms() as i64,
                     &writes,
@@ -1773,16 +1899,19 @@ impl Rpc for OwnershipTakeCmd {
                     }
                     crate::agent::handoff::TakeOverError::Conflict => IpcError::new(
                         crate::ipc::protocol::ErrorCode::Conflict,
-                        "a handoff is already in progress for this chat",
+                        super::protocol::OwnershipRefusal::Busy.text(),
                     ),
                     crate::agent::handoff::TakeOverError::Cancelled => IpcError::new(
                         crate::ipc::protocol::ErrorCode::Conflict,
                         "the take over was cancelled",
                     ),
+                    crate::agent::handoff::TakeOverError::NotSaved(_) => chat_not_saved(),
                     crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
                         IpcError::new(ErrorCode::Internal, "the handoff summary failed")
                     }
-                    crate::agent::handoff::TakeOverError::Store(e) => map_chat_error(e),
+                    crate::agent::handoff::TakeOverError::Store(e) => {
+                        map_existing_chat(&root, &chat_id)(e)
+                    }
                 })?;
                 Ok(OwnershipTakeReply {
                     markdown: outcome.markdown,
@@ -1867,17 +1996,22 @@ impl Rpc for OwnershipGiveCmd {
             let epoch = args.epoch;
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
-                let accepted = crate::agent::handoff::host_adopt_give(
+                let replaced = devices::replaced_ids(&data_dir, &caller)
+                    .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
+                let reason = crate::agent::handoff::host_adopt_give(
                     &root,
                     &chat_id,
-                    &caller,
+                    crate::agent::handoff::Caller::new(&caller, &replaced),
                     &host_device,
                     &markdown,
                     epoch,
                     &writes,
                 )
                 .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
-                Ok(OwnershipGiveReply { accepted })
+                Ok(OwnershipGiveReply {
+                    accepted: reason.is_none(),
+                    reason,
+                })
             })
             .await
         })
