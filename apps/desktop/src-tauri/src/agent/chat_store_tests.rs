@@ -1737,6 +1737,32 @@ fn a_folder_or_a_note_that_cannot_be_read_hides_no_deletion() {
 /// is one, whoever made it; the mount point of an unplugged disk is another folder.
 #[test]
 fn a_deleted_chat_is_gone_in_a_vault_with_nothing_else() {
+    a_fresh_vault_tells_a_deletion_from_an_unplugged_disk();
+}
+
+/// The same on a file system that keeps no creation time (a container's bind mount can be on one).
+#[test]
+fn a_deleted_chat_is_gone_where_no_creation_time_is_kept() {
+    let _none = vault_identity::NoCreationTime::new();
+    a_fresh_vault_tells_a_deletion_from_an_unplugged_disk();
+}
+
+/// A link that took the place of the vault shows what it leads to, not the vault.
+#[test]
+fn a_link_in_the_place_of_the_vault_proves_no_deletion() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, None, "Plan", 1), None).unwrap();
+    std::fs::write(root.join("Welcome.md"), "hello").unwrap();
+    vault_is_readable(&root).unwrap();
+    let moved = root.with_extension("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &root).unwrap();
+    unreadable(vault_is_readable(&root));
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+}
+
+fn a_fresh_vault_tells_a_deletion_from_an_unplugged_disk() {
     let d = TempDir::new().unwrap();
     let root = d.path().canonicalize().unwrap().join("vault");
     std::fs::create_dir(&root).unwrap();

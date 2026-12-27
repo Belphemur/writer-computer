@@ -2362,7 +2362,9 @@ mod fake {
                 approved_sockets: None,
                 allowed: Default::default(),
                 grants: Vec::new(),
-                timeout: Duration::from_secs(1),
+                // over the start of the script and of its child (half a second each on a Mac that
+                // scans them)
+                timeout: Duration::from_secs(5),
                 ..request(&code)
             },
         )
@@ -2370,7 +2372,7 @@ mod fake {
         assert!(r.timed_out && !r.succeeded());
         assert!(r
             .render()
-            .starts_with("timed out after 1 s and was stopped"));
+            .starts_with("timed out after 5 s and was stopped"));
         assert!(r.render().contains("timeout="), "{}", r.render());
         // no vault grant was asked for: no "vault writes" line, however the run ended
         assert!(r.writes.is_none() && !r.render().contains("vault writes"));

@@ -333,6 +333,19 @@ fn test_timing() -> Timing {
     }
 }
 
+/// For a test in which the fake does answer: how long it takes is not what is tested. It starts a
+/// program for nearly every step (`sleep`, `rm`, `sed`, `cat`; up to ten between a steer and its
+/// echo), and each start can cost half a second on a Mac that scans them. The echo's bound stays
+/// under the 20 s of [`Harness::next`], so an answer that never comes still says so there.
+fn answers_come_late() -> Timing {
+    Timing {
+        cancel_grace: Duration::from_secs(15),
+        steer_ack: Duration::from_secs(15),
+        unqueue_ack: Duration::from_secs(15),
+        ..test_timing()
+    }
+}
+
 impl Harness {
     fn new(turns: &[&str], mode: &str) -> Self {
         Self::with_timing(turns, mode, test_timing())
@@ -811,7 +824,7 @@ fn a_steer_is_written_into_the_running_turn_not_queued() {
 
 #[test]
 fn a_steer_the_cli_runs_as_the_next_turn_keeps_the_session_working_until_that_ends() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", answers_come_late());
     use_steer_turns(&h, "steer-deferred", "fake_pause", Some("fake_pause"));
     h.start(CHAT);
     h.send(CHAT, "first");
@@ -873,7 +886,13 @@ fn a_steer_the_cli_never_acknowledges_is_reported_and_frees_the_session() {
 /// `Timing::steer_ack`. `fake_pause` sits right after the acceptance to hold the echo back.
 #[test]
 fn a_steer_the_cli_accepted_is_not_reported_while_sub_agent_tools_keep_running() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    // the acceptance comes three program starts after the steer; the wait below outlasts this
+    let steer_ack = Duration::from_secs(6);
+    let timing = Timing {
+        steer_ack,
+        ..test_timing()
+    };
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", timing);
     use_steer_turns(&h, "steer-now-subagents", "fake_pause", None);
     let first = h.fdir.join("steer-turn-0.jsonl");
     let mut lines: Vec<String> = std::fs::read_to_string(&first)
@@ -898,8 +917,8 @@ fn a_steer_the_cli_accepted_is_not_reported_while_sub_agent_tools_keep_running()
         .unwrap();
     // the fake reads the line after this turn; the acceptance line is what the CLI emits at once
     h.go();
-    // well past the watchdog (600 ms in tests): accepted, not echoed, still working
-    std::thread::sleep(Duration::from_millis(1500));
+    // past the watchdog, which began before this: accepted, not echoed, still working
+    std::thread::sleep(steer_ack + Duration::from_secs(1));
     h.drain();
     assert!(
         !h.seen
@@ -1040,7 +1059,7 @@ fn a_plain_line_waits_as_long_as_the_tool_runs_without_being_reported_late() {
 
 #[test]
 fn a_plain_line_with_no_tool_boundary_left_runs_as_the_next_turn_after_the_result() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", answers_come_late());
     use_steer_turns(&h, "steer-deferred", "fake_pause", Some("fake_pause"));
     h.start(CHAT);
     h.send(CHAT, "first");
@@ -1108,7 +1127,7 @@ fn a_plain_line_with_no_running_turn_is_an_ordinary_send_that_keeps_its_receipt_
 
 #[test]
 fn a_waiting_plain_line_can_be_taken_back_and_is_never_run() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", answers_come_late());
     use_steer_turns(
         &h,
         "steer-injected",
@@ -1136,7 +1155,7 @@ fn a_waiting_plain_line_can_be_taken_back_and_is_never_run() {
 
 #[test]
 fn a_restart_asked_during_a_turn_still_happens_when_taking_a_line_back_ends_the_hold() {
-    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "normal", answers_come_late());
     use_steer_turns(
         &h,
         "steer-injected",
@@ -1175,7 +1194,7 @@ fn a_restart_asked_during_a_turn_still_happens_when_taking_a_line_back_ends_the_
 
 #[test]
 fn taking_back_a_line_the_cli_already_took_says_so_and_keeps_waiting_for_its_echo() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", answers_come_late());
     std::fs::write(h.fdir.join("cancel-answer"), "false").unwrap();
     use_steer_turns(
         &h,
@@ -1204,7 +1223,7 @@ fn taking_back_a_line_that_is_not_waiting_is_a_no_op() {
 
 #[test]
 fn stopping_takes_waiting_lines_out_of_the_cli_and_tells_the_chip() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", answers_come_late());
     paused_first_turn(&h, 1);
     h.start(CHAT);
     h.send(CHAT, "first");

@@ -1394,6 +1394,48 @@ fn a_symlinked_vault_chats_folder_is_refused_and_escapes_nothing() {
     assert_eq!(std::fs::read_to_string(&outside_path).unwrap(), planted);
 }
 
+/// The three ways a chat gets its first note: a folder on the way that became a link after the path
+/// was checked costs nothing behind it, not even an empty chats folder.
+#[cfg(unix)]
+#[test]
+fn a_new_chats_folder_is_never_made_behind_a_link_swapped_in_after_the_check() {
+    let owned = patch::set_property(
+        &patch::set_property(&vault_chat_note(), K_OWNER, &json!("dev-a"), None).unwrap(),
+        K_OWNER_EPOCH,
+        &json!(1),
+        None,
+    )
+    .unwrap();
+    let swapped = |what: &str, first_note: &dyn Fn(&Path) -> bool| {
+        let (_d, root) = vault();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().canonicalize().unwrap();
+        let (writer, to) = (root.join(".writer"), outside.clone());
+        std::fs::create_dir_all(&writer).unwrap();
+        crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+            if !writer.is_symlink() {
+                std::fs::rename(&writer, writer.with_file_name("moved")).unwrap();
+                std::os::unix::fs::symlink(&to, &writer).unwrap();
+            }
+        })));
+        let refused = first_note(&root);
+        crate::commands::fs::before_rename_hook(None);
+        assert!(refused, "{what}");
+        assert!(root.join(".writer").is_symlink(), "{what}: swapped");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{what}");
+    };
+    swapped("save", &|root| {
+        let none = ExpectedWriter::none();
+        save_with(root, ID, &vault_chat_note(), None, &none, &Quiet).is_err()
+    });
+    swapped("create", &|root| {
+        create_owned(root, ID, None, None, None, None, "dev-a", 1000, &Quiet).is_err()
+    });
+    swapped("adopt", &|root| {
+        adopt_owned_handoff(root, ID, "dev-a", &owned, 1, &Quiet).is_err()
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlinked_project_chats_folder_is_refused_and_escapes_nothing() {

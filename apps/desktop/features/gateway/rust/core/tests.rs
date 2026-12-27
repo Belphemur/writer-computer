@@ -7608,6 +7608,29 @@ fn a_vault_that_is_away_deletes_no_chat() {
     assert!(h.engine.state().active_room_of(&chat).is_none());
 }
 
+/// With no chat to ask about, the vault's folder itself is: one that is missing, or a link that took
+/// its place, is not the vault, and "No chats." would be an answer about something else.
+#[test]
+fn no_chats_is_only_said_of_the_vault_itself() {
+    let mut h = pair_and_ready();
+    let root = h.root.clone();
+    let away = root.with_extension("moved");
+    let mut now = T;
+    let mut asked = |h: &mut Harness| {
+        now += 1_000;
+        h.push(Harness::bound_message("!ctrl", ALICE, "/chats"), now);
+        sent_in(h, "!ctrl").last().unwrap().clone()
+    };
+    assert_eq!(asked(&mut h), "No chats.");
+    std::fs::rename(&root, &away).unwrap();
+    assert_eq!(asked(&mut h), "The vault could not be read.");
+    std::os::unix::fs::symlink(&away, &root).unwrap();
+    assert_eq!(asked(&mut h), "The vault could not be read.");
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    assert_eq!(asked(&mut h), "No chats.");
+}
+
 /// A message that waits for its reader's device keeps its place: the leave queued behind it would
 /// take the bot out before its last line. Other rooms, and the trust it waits for, go on.
 #[test]

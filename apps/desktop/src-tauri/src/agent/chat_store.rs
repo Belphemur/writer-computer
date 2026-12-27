@@ -56,6 +56,7 @@ use super::events::{
 };
 use super::vault_identity;
 use crate::index::patch::{self, NoteProperty, PatchError};
+use crate::open_folder::Folder;
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1735,16 +1736,15 @@ pub fn find_readable(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
 
 /// Whether the vault's folder shows at least one entry that is not hidden. Writer's own folders
 /// (`.writer`, `.agents`) prove nothing, because a running host makes them again in the empty
-/// folder an unmounted disk leaves behind.
+/// folder an unmounted disk leaves behind. A link in the vault's place is not read through.
 fn shows_entries(root: &Path) -> Result<bool> {
-    for entry in std::fs::read_dir(root).map_err(cannot_tell)? {
-        let name = entry.map_err(cannot_tell)?.file_name();
+    let names = Folder::open(root)
+        .and_then(|folder| folder.names())
+        .map_err(cannot_tell)?;
+    Ok(names.iter().any(|name| {
         let name = name.to_string_lossy();
-        if !crate::vault_ops::is_hidden_name(&name) && name != LOST_AND_FOUND {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        !crate::vault_ops::is_hidden_name(&name) && name != LOST_AND_FOUND
+    }))
 }
 
 /// Whether the vault can be told from an empty mount point: its folder is listed, and shows an
@@ -2279,11 +2279,7 @@ pub fn adopt_owned_handoff(
         }
         None => {
             let props = chat_properties(markdown)?;
-            let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-            if let Some(dir) = abs.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            abs
+            new_note_path(root, &props, meta.created_at, &meta.title, chat_id)?
         }
     };
     let abs = confine_chat_abs(root, &abs)?;
@@ -2634,7 +2630,9 @@ fn cut_body_front(text: &str, body_start: usize, head: &str, max: usize) -> Stri
     format!("{}{}{TRUNCATED_TAIL}", head, &text[start..])
 }
 
-fn target_path(
+/// Where a chat with no note yet gets one, its chats folder made when missing. The path is confined
+/// with its links resolved; one that appears on the way since is an error, never followed.
+fn new_note_path(
     root: &Path,
     props: &[NoteProperty],
     meta_created: i64,
@@ -2643,7 +2641,11 @@ fn target_path(
 ) -> Result<PathBuf> {
     let project = prop_str(props, K_PROJECT_PATH);
     let dir = chats_dir(root, project.as_deref())?;
-    Ok(dir.join(file_name(meta_created, title, id)))
+    let abs = dir.join(file_name(meta_created, title, id));
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(&abs);
+    vault_ops::create_parent(&abs)?;
+    Ok(abs)
 }
 
 /// Write the pane's note. `markdown` is a full note (frontmatter and body) produced by
@@ -2939,11 +2941,7 @@ pub fn save_with_device(
         Some(a) => a,
         None => {
             let props = chat_properties(&text)?;
-            let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-            if let Some(dir) = abs.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            abs
+            new_note_path(root, &props, meta.created_at, &meta.title, chat_id)?
         }
     };
     let abs = confine_chat_abs(root, &abs)?;
@@ -3046,10 +3044,7 @@ pub fn create_owned(
         ));
     }
     let props = chat_properties(&text)?;
-    let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-    if let Some(dir) = abs.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    let abs = new_note_path(root, &props, meta.created_at, &meta.title, chat_id)?;
     let abs = confine_chat_abs(root, &abs)?;
     let window = on_write.window();
     let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {

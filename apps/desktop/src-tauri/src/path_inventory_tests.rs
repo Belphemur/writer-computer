@@ -26,6 +26,7 @@ const CONTENT: Table = &[
             ("agent/model_cache.rs", 3),
             ("agent/pending_delete.rs", 4),
             ("agent/route_memory.rs", 3),
+            ("agent/vault_identity.rs", 2),
             ("cli/vault.rs", 1),
             ("commands/logs.rs", 1),
             ("commands/recents.rs", 4),
@@ -148,12 +149,6 @@ const CONTENT: Table = &[
         ],
     ),
     (
-        "makes the chats folder, checked right before; what goes in it is written through `vault_ops`",
-        &[
-            ("agent/chat_store.rs", 3),
-        ],
-    ),
-    (
         "makes a link of the user's skills folder (a desktop setting) in a folder checked right before; the system has no call here that would replace anything",
         &[
             ("managed_skills/claude_folder.rs", 1),
@@ -184,7 +179,6 @@ const LOOKS: Table = &[
             ("features/opencode/rust/plugin_tools.rs", 14),
             ("features/opencode/rust/server.rs", 1),
             ("features/server/rust/commands.rs", 1),
-            ("features/server/rust/store.rs", 1),
             ("features/skills/rust/manifests.rs", 2),
             ("hotkeys.rs", 3),
             ("index/exempt.rs", 5),
@@ -249,11 +243,11 @@ const LOOKS: Table = &[
         ],
     ),
     (
-        "the check itself: where a path really is, before `open_folder` opens it with no link followed",
+        "the check itself: where a path really is, before `open_folder` opens it with no link followed, or what the folder it opened is",
         &[
             ("code_files.rs", 1),
             ("fs_entry.rs", 14),
-            ("open_folder.rs", 8),
+            ("open_folder.rs", 10),
             ("skills_run.rs", 17),
             ("vault_ops.rs", 15),
         ],

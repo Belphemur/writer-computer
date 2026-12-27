@@ -172,10 +172,19 @@ pub fn register_vault_root(root: &Path) {
     if root.len() < 2 {
         return;
     }
-    let mut roots = VAULT_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-    if !roots.contains(&root) && roots.len() < MAX_VAULT_ROOTS {
-        roots.push(root);
+    remember_root(
+        &mut VAULT_ROOTS.lock().unwrap_or_else(|e| e.into_inner()),
+        root,
+    );
+}
+
+/// The last [`MAX_VAULT_ROOTS`] opened are kept: the vault just opened is always one of them.
+fn remember_root(roots: &mut Vec<String>, root: String) {
+    roots.retain(|known| *known != root);
+    if roots.len() == MAX_VAULT_ROOTS {
+        roots.remove(0);
     }
+    roots.push(root);
 }
 
 fn secret_patterns() -> &'static [(regex_lite::Regex, &'static str)] {
@@ -829,6 +838,20 @@ pub fn recent_errors(dir: &Path, limit: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// However many vaults were opened before it, the path of the one just opened is not logged.
+    #[test]
+    fn the_vault_opened_last_is_always_redacted() {
+        let mut roots = Vec::new();
+        for i in 0..MAX_VAULT_ROOTS {
+            remember_root(&mut roots, format!("/v/{i}"));
+        }
+        remember_root(&mut roots, "/v/0".into()); // opened again: not the oldest any more
+        remember_root(&mut roots, "/v/new".into());
+        assert_eq!(roots.len(), MAX_VAULT_ROOTS);
+        assert_eq!(redact_with("/v/new/a.md", None, &roots), "<vault>/a.md");
+        assert!(roots.contains(&"/v/0".to_string()) && !roots.contains(&"/v/1".to_string()));
+    }
 
     /// Waits for the worker thread to have written `n` lines (it runs behind a queue).
     fn wait_lines(dir: &Path, n: usize) -> Vec<String> {

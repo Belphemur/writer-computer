@@ -12,7 +12,7 @@
 
 use crate::features::HostKind;
 use std::ffi::OsStr;
-use std::fs::{File, Permissions};
+use std::fs::{File, Metadata, Permissions};
 use std::io::{Error, ErrorKind, Read, Result};
 use std::path::Path;
 
@@ -238,6 +238,11 @@ mod imp {
             self.0.as_raw_fd()
         }
 
+        /// What the system says of this very folder.
+        pub fn stat(&self) -> Result<Metadata> {
+            File::from(self.0.try_clone()?).metadata()
+        }
+
         /// The regular file `name`, for reading (`O_NONBLOCK`: a pipe is refused, not waited on).
         pub fn open_file(&self, name: &OsStr) -> Result<File> {
             let flags = libc::O_RDONLY | libc::O_NONBLOCK;
@@ -378,6 +383,10 @@ mod imp {
         pub fn make(dir: &Path) -> Result<Folder> {
             std::fs::create_dir_all(dir)?;
             Folder::open(dir)
+        }
+
+        pub fn stat(&self) -> Result<Metadata> {
+            std::fs::metadata(&self.0)
         }
 
         pub fn open_file(&self, name: &OsStr) -> Result<File> {

@@ -4229,7 +4229,7 @@ impl Engine {
     fn vault_unreadable(&self) -> bool {
         match self.state.chats.keys().next() {
             Some(chat) => chat_store::is_gone(&self.root, chat).is_err(),
-            None => !self.root.is_dir(),
+            None => crate::open_folder::Folder::open(&self.root).is_err(),
         }
     }
 
