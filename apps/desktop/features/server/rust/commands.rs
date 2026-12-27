@@ -9,7 +9,7 @@ use super::control::{
     CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
 };
 use super::store::{self, HostRecord};
-use super::update::begin_operation;
+use super::update::{begin_operation, begin_setup, start_container};
 use crate::commands::blocking;
 use crate::control::protocol::{ControlError, ControlErrorCode};
 use crate::error::AppError;
@@ -337,7 +337,12 @@ pub async fn server_host_add<R: Runtime>(
         // how the container was made is the setup's to say, never the caller's
         host.run_shape = store::find(&data, &host.id)
             .map_err(io_err)?
-            .filter(|known| known.host_id == host.host_id && known.container == host.container)
+            .filter(|known| {
+                known.host_id == host.host_id
+                    && known.context == host.context
+                    && known.container == host.container
+                    && known.data_volume == host.data_volume
+            })
             .and_then(|known| known.run_shape);
         let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let pin = pin.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -558,6 +563,7 @@ pub(crate) fn store_paired<R: Runtime>(
     container: Option<String>,
     data_volume: Option<String>,
     vault_volume: Option<String>,
+    run_shape: Option<store::RunShape>,
 ) -> Result<HostRecord, String> {
     let mut record = HostRecord {
         id: paired.host_id.clone(),
@@ -571,7 +577,7 @@ pub(crate) fn store_paired<R: Runtime>(
         container,
         data_volume,
         vault_volume,
-        run_shape: None,
+        run_shape,
     };
     // The paired host supplies these fields: apply the same trim + validation as every other
     // record write before saving, so a malformed version/device id never lands in servers.json.
@@ -596,6 +602,7 @@ fn pair_and_store<R: Runtime>(
     container: Option<String>,
     data_volume: Option<String>,
     vault_volume: Option<String>,
+    run_shape: Option<store::RunShape>,
 ) -> Result<HostRecord, ControlError> {
     let (device_id, device_name) =
         device_identity(app).map_err(|e| ControlError::internal(e.to_string()))?;
@@ -642,6 +649,7 @@ fn pair_and_store<R: Runtime>(
         container,
         data_volume,
         vault_volume,
+        run_shape,
     ) {
         Ok(saved) => saved,
         Err(e) => {
@@ -696,6 +704,7 @@ pub async fn server_pair<R: Runtime>(
             pin.trim().to_string(),
             host_id.trim().to_string(),
             code.trim().to_string(),
+            None,
             None,
             None,
             None,
@@ -1458,7 +1467,7 @@ pub(super) fn docker_failure(what: &str, out: &crate::process_run::Output) -> Ap
     })
 }
 
-pub(super) fn container_exists(context: Option<&str>, container: &str) -> Result<bool, AppError> {
+fn container_exists(context: Option<&str>, container: &str) -> Result<bool, AppError> {
     let out = docker_run(
         context,
         &docker_probe_args(container),
@@ -1474,7 +1483,7 @@ pub(super) fn container_exists(context: Option<&str>, container: &str) -> Result
 /// "already gone" message for the object kind (`No such container`/`No such volume`). A missing
 /// container or volume is success so a retried Remove reaches `remove_host_and_secret`; any real
 /// error still surfaces.
-fn docker_step_ok(out: &crate::process_run::Output, missing_markers: &[&str]) -> bool {
+pub(super) fn docker_step_ok(out: &crate::process_run::Output, missing_markers: &[&str]) -> bool {
     if out.ok() {
         return true;
     }
@@ -1548,7 +1557,14 @@ pub(super) fn build_version() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-/// Why the published server image cannot run on a Docker machine, from `docker info`'s
+/// The argv whose output [`image_unsupported_on`] reads.
+pub(super) fn docker_info_args() -> Vec<String> {
+    ["info", "--format", "{{.OperatingSystem}}|{{.Architecture}}"]
+        .map(String::from)
+        .to_vec()
+}
+
+/// Why the published server image cannot run on a Docker machine, from [`docker_info_args`]'
 /// `<operating system>|<architecture>`: the image is built for x86_64 only, and a plain ARM Linux
 /// host restarts it for ever ("exec format error"). Docker Desktop and OrbStack emulate x86_64.
 pub(crate) fn image_unsupported_on(info: &str) -> Option<String> {
@@ -1601,6 +1617,14 @@ pub(crate) fn is_local_endpoint(endpoint: Option<&str>) -> bool {
     matches!(endpoint, Some(e) if e.starts_with("unix://") || e.starts_with("npipe://"))
 }
 
+/// The argv that prints the endpoint of the context `name`.
+pub(super) fn context_endpoint_args(name: &str) -> Vec<String> {
+    let format = "{{.Endpoints.docker.Host}}";
+    ["context", "inspect", name, "--format", format]
+        .map(String::from)
+        .to_vec()
+}
+
 /// Resolve whether the pinned Docker context `context` is local, from its endpoint (Rust owns the
 /// one rule so the dialog's `local` flag and the start command agree).
 pub(crate) fn context_is_local(context: &str) -> bool {
@@ -1615,15 +1639,7 @@ pub(crate) fn context_is_local(context: &str) -> bool {
     {
         return false;
     }
-    let args = [
-        "context",
-        "inspect",
-        &name,
-        "--format",
-        "{{.Endpoints.docker.Host}}",
-    ]
-    .map(String::from);
-    match docker_run_raw(&args, Duration::from_secs(10)) {
+    match docker_run_raw(&context_endpoint_args(&name), Duration::from_secs(10)) {
         Ok(out) if out.ok() => {
             let endpoint = out.stdout.lines().next().unwrap_or("").trim();
             is_local_endpoint((!endpoint.is_empty()).then_some(endpoint))
@@ -1925,7 +1941,7 @@ pub(crate) fn vault_target(
             let volume = vault_volume
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "writer-vault".into());
+                .unwrap_or_else(|| VAULT_VOLUME.into());
             validate_volume_name(&volume)?;
             Ok((volume.clone(), Some(volume)))
         }
@@ -2022,6 +2038,8 @@ pub struct StartProgress {
 
 /// The data volume of a server set up here, unless its input names another.
 pub(crate) const DATA_VOLUME: &str = "writer-data";
+/// The vault volume of a server set up here without a vault folder, unless its input names another.
+pub(crate) const VAULT_VOLUME: &str = "writer-vault";
 
 /// The time zone a new container gets: this computer's.
 pub(super) fn this_zone() -> Option<String> {
@@ -2062,15 +2080,7 @@ pub(super) fn image_ready(
     // An ARM Linux machine cannot run the published image: said before the pull. An image already
     // there (pulled or built by hand) is the user's own choice and is not asked.
     if image == server_image_for(build_version()) {
-        let info = docker_run(
-            context,
-            &[
-                "info".into(),
-                "--format".into(),
-                "{{.OperatingSystem}}|{{.Architecture}}".into(),
-            ],
-            Duration::from_secs(15),
-        );
+        let info = docker_run(context, &docker_info_args(), Duration::from_secs(15));
         if let Some(message) = info
             .ok()
             .filter(|out| out.ok())
@@ -2305,6 +2315,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_image(&image).map_err(AppError::Refused)?;
         let _ = docker_program()?;
         let container = "writer-server".to_string();
+        // an update of the server that has this name may be between its two containers
+        let _operation = begin_setup(&app, context.as_deref(), &container)?;
         // A failure before `docker run` leaves nothing to clean up; its reason is kept for
         // "Show logs".
         if let Err(e) = ready_to_run(context.as_deref(), &container, &image, &at) {
@@ -2349,6 +2361,13 @@ pub async fn server_start_and_pair<R: Runtime>(
         // The whole post-run sequence has one exit: any Err captures the container's bounded logs
         // (so "Show logs" still has the diagnosis after the container is gone) and removes it.
         at(StartPhase::OpenVault);
+        // in the same write as the record: a server without it is the user's to update
+        let shape = store::RunShape {
+            vault_source,
+            bind,
+            port,
+            image,
+        };
         let pair = |pin, host_id, code| {
             pair_and_store(
                 &app,
@@ -2361,6 +2380,7 @@ pub async fn server_start_and_pair<R: Runtime>(
                 Some(container.clone()),
                 Some(data_volume.clone()),
                 vault_volume.clone(),
+                Some(shape.clone()),
             )
         };
         let outcome = when_up(&app, context.as_deref(), &container, 0, || {
@@ -2369,19 +2389,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         });
         match outcome {
             Ok(record) => {
-                let shape = store::RunShape {
-                    vault_source,
-                    bind,
-                    port,
-                    image,
-                };
-                let kept = store::update_host(&data, &record.id, |h| h.run_shape = Some(shape))
-                    .unwrap_or_else(|e| {
-                        log::warn!(target: "server", "this server cannot be updated from here: {e}");
-                        None
-                    });
                 hosts_changed(&app);
-                Ok(kept.unwrap_or(record))
+                Ok(record)
             }
             Err(e) => {
                 let captured = cleanup_failed_start(&data, context.as_deref(), &container);
@@ -2428,8 +2437,8 @@ pub async fn server_stop_host<R: Runtime>(
     .await
 }
 
-/// Start the stored host's stopped container and wait until its server answers. A failed start
-/// leaves the container: it is the user's, with its logs.
+/// Start the stored host's container ([`start_container`]) and wait until its server answers. A
+/// failed start leaves the container: it is the user's, with its logs.
 #[tauri::command]
 pub async fn server_start_host<R: Runtime>(
     id: String,
@@ -2450,15 +2459,7 @@ pub async fn server_start_host<R: Runtime>(
                 )
             })?;
         let context = host.context.as_deref();
-        let started = docker_run(
-            context,
-            &["start".into(), container.to_string()],
-            Duration::from_secs(60),
-        )?;
-        if !started.ok() {
-            return Err(docker_failure("the server could not be started", &started));
-        }
-        let restarts = inspect_state(context, container).map_or(0, |out| restart_count(&out));
+        let restarts = start_container(&host, container)?;
         when_up(&app, context, container, restarts, || {
             let (host, token, pin, device_id, device_name) =
                 stored_connection(&app, &id).map_err(AskFailed::Refused)?;
@@ -2583,7 +2584,7 @@ use crate::control::protocol::{
     OwnershipTakeReply,
 };
 
-fn connections_of<R: Runtime>(
+pub(super) fn connections_of<R: Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<Arc<ConnectionRegistry>, AppError> {
     crate::features::state_of::<R, ConnectionRegistry>(app, "server")

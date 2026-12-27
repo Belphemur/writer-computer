@@ -8,8 +8,11 @@ import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
 import { agentSummary, gatewaySummary } from "../lib/host-summary";
 import { BUTTON, LINK, message } from "../lib/ui";
+import { useAnyServerUpdating, useUnusedContexts } from "../hooks/use-server-work";
+import { contextSettled, forgetUpdateFailure } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
+import { UnusedContext } from "./target-facts";
 import { UpdateRow } from "./update-row";
 
 const CARD =
@@ -40,8 +43,12 @@ export function ServerSection() {
   const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [acting, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
+  /** Also one that an earlier visit of this page started. */
+  const updating = useAnyServerUpdating();
+  const busy = acting ?? (updating ? "update" : null);
+  const unusedContexts = useUnusedContexts();
 
   const [newestLoad] = useState(() => newestQuestion());
 
@@ -78,15 +85,18 @@ export function ServerSection() {
   };
 
   useEffect(() => {
-    void load();
-  }, []);
+    // `act` reads the servers itself; an update of an earlier visit ends here
+    if (!busyRef.current) void load();
+  }, [updating]);
 
-  const showLogs = async (host: ipc.HostRecord) => {
+  const toggleLogs = (host: ipc.HostRecord) => {
+    if (logsBusyFor === null && logsFor === host.id) setLogsFor(null);
+    else void openLogs(host);
+  };
+
+  /** Shows a server's logs as they are now, open already or not. */
+  const openLogs = async (host: ipc.HostRecord) => {
     if (logsBusyFor !== null) return;
-    if (logsFor === host.id) {
-      setLogsFor(null);
-      return;
-    }
     setLogsFor(host.id);
     setLogsBusyFor(host.id);
     setLogs([]);
@@ -120,6 +130,7 @@ export function ServerSection() {
   const act = async (name: string, host: ipc.HostRecord, work: () => Promise<unknown>) => {
     if (busyRef.current) return;
     busyRef.current = true;
+    if (name !== "update") forgetUpdateFailure(host.id);
     setBusy(`${name}:${host.id}`);
     setStuck(null);
     try {
@@ -223,7 +234,7 @@ export function ServerSection() {
                       className={LINK}
                       disabled={logsBusyFor !== null}
                       data-server-logs={h.id}
-                      onClick={() => void showLogs(h)}
+                      onClick={() => toggleLogs(h)}
                     >
                       {logsBusyFor === h.id
                         ? "Loading…"
@@ -269,7 +280,7 @@ export function ServerSection() {
                   version={check?.version}
                   busy={busy !== null}
                   run={(work) => void act("update", h, work)}
-                  onShowLogs={() => void showLogs(h)}
+                  onShowLogs={() => void openLogs(h)}
                 />
                 {stuck === h.id && (
                   <div
@@ -352,6 +363,10 @@ export function ServerSection() {
           Set up server
         </button>
       </div>
+      {dialog === null &&
+        unusedContexts.map((name) => (
+          <UnusedContext key={name} name={name} onDismiss={() => contextSettled(name)} />
+        ))}
       {dialog?.kind === "setup" && (
         <ServerSetupDialog
           key={dialog.host?.id ?? "new"}

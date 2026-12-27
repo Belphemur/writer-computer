@@ -598,6 +598,10 @@ impl IpcHost for ServeHost {
         crate::features::control_chat_sessions(self)
     }
 
+    fn existing_chat_sessions(&self) -> Option<Arc<crate::agent::session::AgentSessions>> {
+        crate::ipc::chat::agent_sessions_with_host(self.features_arc().as_deref(), self)
+    }
+
     fn host_workspace_state(&self, label: &str) -> Option<Arc<crate::state::WorkspaceState>> {
         self.inner.state.get(label)
     }

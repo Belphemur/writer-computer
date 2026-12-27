@@ -12,6 +12,8 @@ import * as ipc from "../ipc";
 import { agentSummary, backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
 import { PHASES } from "../lib/progress";
 import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
+import { useUnusedContexts } from "../hooks/use-server-work";
+import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
 import { RemoteTarget } from "./remote-target";
 import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
@@ -69,7 +71,7 @@ export function ServerSetupDialog({
   const [name, setName] = useState("Writer server");
   const [context, setContext] = useState("");
   const [vaultPath, setVaultPath] = useState("");
-  const [vaultVolume, setVaultVolume] = useState("writer-vault");
+  const [vaultVolume, setVaultVolume] = useState<string>(ipc.vaultVolume);
   const [port, setPort] = useState("8443");
   const [bind, setBind] = useState(LOCAL_BIND);
   const [bindEdited, setBindEdited] = useState(false);
@@ -82,8 +84,7 @@ export function ServerSetupDialog({
   const [adding, setAdding] = useState(false);
   /** The machines reached from here, by the context that was made for each. */
   const [machines, setMachines] = useState<Record<string, string>>({});
-  /** The contexts Writer made since the dialog opened. */
-  const [created, setCreated] = useState<string[]>([]);
+  const unusedContexts = useUnusedContexts();
   const [machineWarning, setMachineWarning] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string | null>(null);
@@ -227,6 +228,7 @@ export function ServerSetupDialog({
         address,
         image: image.trim() || null,
       });
+      contextSettled(trimmedContext);
       setHost(record);
       setStep(AGENTS_STEP);
       onHostsChanged?.();
@@ -504,7 +506,7 @@ export function ServerSetupDialog({
                 contexts={docker.contexts.filter((c) => !c.local)}
                 onPick={changeContext}
                 onReady={machineReady}
-                onCreated={(name) => setCreated((c) => (c.includes(name) ? c : [...c, name]))}
+                onCreated={contextMade}
               />
               <button type="button" className={BUTTON} onClick={onClose}>
                 Cancel
@@ -550,7 +552,12 @@ export function ServerSetupDialog({
                   onChange={(e) => setVaultPath(e.target.value)}
                   data-test="server-vault-path"
                 />
-                <VaultPlace context={context} local={contextLocal(context)} />
+                <VaultPlace
+                  folder={vaultPath}
+                  volume={vaultVolume}
+                  context={context}
+                  local={contextLocal(context)}
+                />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
                     Writer sets this folder's group to writer-agent and makes it group-writable. You
@@ -926,11 +933,9 @@ export function ServerSetupDialog({
           </div>
         </div>
       )}
-      {created
-        .filter((name) => !host || name !== context)
-        .map((name) => (
-          <UnusedContext key={name} name={name} />
-        ))}
+      {unusedContexts.map((name) => (
+        <UnusedContext key={name} name={name} onDismiss={() => contextSettled(name)} />
+      ))}
     </ModalShell>
   );
 }

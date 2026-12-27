@@ -18,7 +18,7 @@ mod update;
 
 use crate::features::scope::FeatureScope;
 use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 pub struct Server;
 
@@ -48,7 +48,9 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
         }
     });
     scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
-    scope.manage(update::HostOperations::default());
+    // the app's, not the scope's: an operation goes on when the feature is switched off, and must
+    // still be the only one when it is on again (a second `manage` keeps the first)
+    app.manage(std::sync::Arc::new(update::HostOperations::default()));
     // off the main thread: the host list and the keychain are read there
     let app = app.clone();
     let spawned = scope.spawn("server-connect", move |token| {

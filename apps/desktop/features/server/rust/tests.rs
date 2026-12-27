@@ -287,7 +287,7 @@ fn host_address_defaults_locally_and_is_required_for_a_remote_context() {
 
 /// Long enough for the first start of a script just written, on a loaded machine; the fakes that
 /// must run into it sleep far longer.
-const TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(4);
+pub(super) const TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(4);
 
 pub(super) struct DockerOverrideGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -1299,6 +1299,7 @@ fn paired_record_validates_host_supplied_fields_before_storing() {
             Some("writer-server".into()),
             Some("writer-data".into()),
             Some("writer-vault".into()),
+            None,
         )
     };
     let id = "0123456789abcdef0123456789abcdef";
@@ -2910,7 +2911,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         },
         paired_devices: 2,
         warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
-        turn_running: true,
+        turn_running: Some(true),
     };
     let bytes = rmp_serde::to_vec_named(&reply).unwrap();
     let parsed: control::HostInfo = rmp_serde::from_slice(&bytes).unwrap();
@@ -4732,6 +4733,7 @@ fn repairing_or_updating_a_host_invalidates_the_persistent_client() {
         "Studio".into(),
         stub.addr.to_string(),
         identity.pin.clone(),
+        None,
         None,
         None,
         None,

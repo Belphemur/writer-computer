@@ -5,7 +5,7 @@ use super::tests::{
     app_lock, call, fake_docker_in, record_with, server_app, server_registry, stub_identity,
     ControlStub, DockerOverrideGuard,
 };
-use super::update::{begin_operation, update_info, UpdateInfo};
+use super::update::{begin_operation, begin_setup, update_info, UpdateInfo};
 use serde_json::json;
 use std::path::PathBuf;
 use tauri::test::MockRuntime;
@@ -19,6 +19,21 @@ fn image(version: &str) -> String {
 
 fn ours() -> String {
     commands::build_version().trim_start_matches('v').into()
+}
+
+/// What `host.info` answers; `turn_running: None` is a server that does not send the field.
+fn info(host_id: &str, version: &str, turn_running: Option<bool>) -> serde_json::Value {
+    let mut info = json!({
+        "version": version,
+        "hostId": host_id,
+        "hostName": "Stub",
+        "deviceId": "host-device",
+        "vault": "notes",
+    });
+    if let Some(running) = turn_running {
+        info["turnRunning"] = running.into();
+    }
+    info
 }
 
 fn made_here(id: &str, image: &str) -> HostRecord {
@@ -104,14 +119,30 @@ exit 0
     }
 
     fn server_says(&self, host_id: &str, turn_running: bool) {
-        *self.stub.info.lock().unwrap() = Some(json!({
-            "version": ours(),
-            "hostId": host_id,
-            "hostName": "Stub",
-            "deviceId": "host-device",
-            "vault": "notes",
-            "turnRunning": turn_running,
-        }));
+        *self.stub.info.lock().unwrap() = Some(info(host_id, &ours(), Some(turn_running)));
+    }
+
+    /// Runs `then` as the update begins `phase`, before it does anything of it.
+    fn on_phase(&self, phase: &'static str, then: impl Fn() + Send + 'static) {
+        let window = self.app.get_webview_window("main").unwrap();
+        window.listen("server:start-progress", move |e| {
+            let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+            if v["phase"] == phase {
+                then();
+            }
+        });
+    }
+
+    /// The container is gone, as when the app ended in the middle of an update.
+    fn lose_container(&self) {
+        std::fs::remove_file(self.dir.path().join("image")).unwrap();
+        std::fs::remove_file(self.dir.path().join("up")).unwrap();
+    }
+
+    fn assert_untouched(&self) {
+        for never in ["stop -t", "rm -f", "run -d"] {
+            assert!(!self.log().contains(never), "{never}: {}", self.log());
+        }
     }
 
     fn data(&self) -> PathBuf {
@@ -221,9 +252,8 @@ fn a_failed_download_touches_nothing() {
     assert!(err.contains("manifest unknown"), "{err}");
     s.assert_rolled_back(&before);
     let log = s.log();
-    for never in ["stop -t", "rm -f", "run -d", "start writer-server"] {
-        assert!(!log.contains(never), "{never}: {log}");
-    }
+    s.assert_untouched();
+    assert!(!log.contains("start writer-server"), "{log}");
 }
 
 /// Whatever fails once the old container is stopped, the old version runs again.
@@ -299,6 +329,10 @@ fn an_update_is_refused_while_a_turn_runs_or_nobody_can_tell() {
     s.server_says(&before.host_id, true);
     let err = s.update().unwrap_err();
     assert!(err.contains("An agent is working"), "{err}");
+    // a server that does not say is not one without a turn
+    *s.stub.info.lock().unwrap() = Some(info(&before.host_id, OLD, None));
+    let err = s.update().unwrap_err();
+    assert!(err.contains("too old to say"), "{err}");
     *s.stub.info.lock().unwrap() = None;
     let err = s.update().unwrap_err();
     assert!(err.contains("did not say whether"), "{err}");
@@ -316,10 +350,145 @@ fn an_update_is_refused_while_a_turn_runs_or_nobody_can_tell() {
 #[test]
 fn an_update_without_a_container_makes_it() {
     let s = Setup::new("");
-    std::fs::remove_file(s.dir.path().join("image")).unwrap();
-    std::fs::remove_file(s.dir.path().join("up")).unwrap();
+    s.lose_container();
     s.update().unwrap();
     assert_eq!(s.container(), (image(&ours()), true));
+}
+
+/// So does Start, with the version that ran; a server the user set up has no such record.
+#[test]
+fn a_start_without_a_container_makes_it_again() {
+    let s = Setup::new("");
+    s.lose_container();
+    let before = s.host();
+    call(&s.app, "server_start_host", json!({"id": "host-1"})).unwrap();
+    assert_eq!(s.container(), (image(OLD), true));
+    assert_eq!(s.host(), before);
+    let log = s.log();
+    let run = log.lines().find(|l| l.contains(" run -d ")).unwrap();
+    for part in ["-v writer-data:/data", "source=/srv/notes,", "9443:8443"] {
+        assert!(run.contains(part), "{part}: {run}");
+    }
+
+    // one that is there is only started
+    call(&s.app, "server_stop_host", json!({"id": "host-1"})).unwrap();
+    call(&s.app, "server_start_host", json!({"id": "host-1"})).unwrap();
+    assert_eq!(s.log().matches(" run -d ").count(), 1, "{}", s.log());
+
+    s.lose_container();
+    store::update_host(&s.data(), "host-1", |h| h.run_shape = None).unwrap();
+    let err = call(&s.app, "server_start_host", json!({"id": "host-1"})).unwrap_err();
+    assert!(err.contains("No such container"), "{err}");
+    assert_eq!(s.log().matches(" run -d ").count(), 1);
+}
+
+#[test]
+fn a_turn_that_starts_during_the_download_is_not_cut_short() {
+    let s = Setup::new("");
+    let before = s.host();
+    let answers = s.stub.info.clone();
+    let working = info(&before.host_id, OLD, Some(true));
+    s.on_phase("pull", move || {
+        *answers.lock().unwrap() = Some(working.clone());
+    });
+    let err = s.update().unwrap_err();
+    assert!(err.contains("An agent is working"), "{err}");
+    assert!(s.log().contains("pull "), "{}", s.log());
+    s.assert_untouched();
+    s.assert_rolled_back(&before);
+}
+
+/// The new container must be the server this desktop paired with, by its certificate too.
+#[test]
+fn a_new_container_with_another_certificate_is_not_kept() {
+    let s = Setup::new("");
+    let before = s.host();
+    let host_id = before.host_id.clone();
+    let pin = move |app: &tauri::AppHandle<MockRuntime>, pin: &str| {
+        let secrets = app.state::<crate::plugin_secrets::PluginSecrets>();
+        store::store_host_secret(&secrets, &host_id, "tok", pin).unwrap();
+    };
+    let secrets = s.app.state::<crate::plugin_secrets::PluginSecrets>();
+    let paired = store::host_secret(&secrets, &before.host_id)
+        .unwrap()
+        .unwrap()
+        .pin;
+    for (phase, stored) in [
+        ("open-vault", "0".repeat(paired.len())),
+        ("restore", paired),
+    ] {
+        let (app, pin) = (s.app.handle().clone(), pin.clone());
+        s.on_phase(phase, move || pin(&app, &stored));
+    }
+    let err = s.update().unwrap_err();
+    assert!(err.contains("old version runs again"), "{err}");
+    s.assert_rolled_back(&before);
+}
+
+/// Both reasons are told, the record stays, and the update can be tried again.
+#[test]
+fn a_rollback_that_fails_says_both_reasons() {
+    let s = Setup::new(
+        "if [ \"$1\" = run ] && [ -e full ]; then echo 'no space left' >&2; exit 125; fi",
+    );
+    let full = s.dir.path().join("full");
+    std::fs::write(&full, "").unwrap();
+    let before = s.host();
+    let err = s.update().unwrap_err();
+    assert!(err.contains("The update failed: "), "{err}");
+    assert!(err.contains("did not come back: "), "{err}");
+    assert_eq!(err.matches("no space left").count(), 2, "{err}");
+    assert_eq!(s.host(), before);
+    std::fs::remove_file(&full).unwrap();
+    s.update().unwrap();
+    assert_eq!(s.container(), (image(&ours()), true));
+}
+
+/// A container replaced by hand with a later release than this app's is never downgraded.
+#[test]
+fn a_server_that_is_ahead_of_this_app_is_left_alone() {
+    let s = Setup::new("");
+    let before = s.host();
+    *s.stub.info.lock().unwrap() = Some(info(&before.host_id, "999.0.0", Some(false)));
+    let err = s.update().unwrap_err();
+    assert!(err.contains("newer Writer than this app"), "{err}");
+    assert!(!s.log().contains("pull"), "{}", s.log());
+    s.assert_untouched();
+    // once it was asked, the record knows
+    call(&s.app, "server_test_connection", json!({"id": "host-1"})).unwrap();
+    let info = call(&s.app, "server_update_info", json!({"id": "host-1"})).unwrap();
+    assert_eq!(info, json!({"managed": true, "available": null}));
+}
+
+/// Switched off during the download: the server is not touched after that.
+#[test]
+fn an_update_ends_before_the_stop_when_the_feature_is_switched_off() {
+    let s = Setup::new("");
+    let app = s.app.handle().clone();
+    s.on_phase("pull", move || {
+        crate::features::stop_feature(&app, "server", true);
+    });
+    let err = s.update().unwrap_err();
+    assert!(err.contains("not running"), "{err}");
+    assert!(s.log().contains("pull "), "{}", s.log());
+    s.assert_untouched();
+}
+
+/// Nothing of the guided setup or of the update answers while the feature is off.
+#[test]
+fn the_setup_checks_and_the_update_are_off_with_the_feature() {
+    let s = Setup::new("");
+    crate::features::stop_feature(s.app.handle(), "server", true);
+    let address = json!({"host": "homeserver", "user": "me", "port": 22, "name": "home"});
+    for (cmd, args) in [
+        ("server_remote_check", json!({"run": "a", "input": address})),
+        ("server_remote_cancel", json!({"run": "a"})),
+        ("server_update_info", json!({"id": "host-1"})),
+        ("server_update_host", json!({"id": "host-1"})),
+    ] {
+        assert!(call(&s.app, cmd, args).is_err(), "{cmd}");
+    }
+    assert_eq!(s.log(), "");
 }
 
 #[test]
@@ -341,8 +510,30 @@ fn one_operation_at_a_time_for_each_server() {
     }
     assert_eq!(s.log(), "", "Docker was asked nothing");
     assert!(begin_operation(s.app.handle(), "host-2").is_ok());
+
+    // a new server cannot take the name of one that is between its two containers
+    let setup = json!({"input": {
+        "name": "Second", "context": "home", "vaultPath": null, "vaultVolume": null,
+        "dataVolume": null, "port": 9444, "bind": "0.0.0.0", "address": "127.0.0.1:9444",
+        "image": null,
+    }});
+    s.lose_container();
+    let err = call(&s.app, "server_start_and_pair", setup).unwrap_err();
+    assert!(err.contains("already being"), "{err}");
+    assert!(!s.log().contains("run -d"), "{}", s.log());
+    let elsewhere = begin_setup(s.app.handle(), Some("other"), "writer-server");
+    assert!(elsewhere.is_ok());
+
+    // the work goes on when the feature is switched off, so it still counts once it is on again
+    crate::features::stop_feature(s.app.handle(), "server", true);
+    crate::features::start_feature(s.app.handle(), &super::Server).unwrap();
+    assert!(begin_operation(s.app.handle(), "host-1").is_err());
     drop(held);
     assert!(begin_operation(s.app.handle(), "host-1").is_ok());
+
+    let setting_up = begin_setup(s.app.handle(), Some("home"), "writer-server").unwrap();
+    assert!(s.update().unwrap_err().contains("already being"));
+    drop(setting_up);
 }
 
 #[test]
@@ -416,9 +607,52 @@ fn adding_a_host_keeps_the_run_shape_the_setup_wrote() {
     assert_eq!(added["name"], "Renamed");
     assert_eq!(s.host().run_shape, known.run_shape);
 
+    // the same container is one in the same place, with the same data
+    type Change = fn(&mut HostRecord);
+    let elsewhere: [Change; 3] = [
+        |h| h.context = Some("other".into()),
+        |h| h.container = Some("other".into()),
+        |h| h.data_volume = Some("other".into()),
+    ];
+    for (n, change) in elsewhere.iter().enumerate() {
+        let mut moved = known.clone();
+        change(&mut moved);
+        let moved = call(&s.app, "server_host_add", json!({"host": moved})).unwrap();
+        assert!(moved.get("runShape").is_none(), "change {n}: {moved}");
+        store::upsert(&s.data(), known.clone()).unwrap();
+    }
+
     let mut new = given.clone();
     new.id = "host-2".into();
     call(&s.app, "server_host_add", json!({"host": new})).unwrap();
     let new = store::find(&s.data(), "host-2").unwrap().unwrap();
     assert_eq!(new.run_shape, None);
+}
+
+/// The record of a new server says how it was made from its first write on: one without it is the
+/// user's to update.
+#[test]
+fn a_paired_server_is_stored_with_its_run_shape() {
+    let s = Setup::new("");
+    let known = s.host();
+    let saved = commands::store_paired(
+        s.app.handle(),
+        &super::control::Paired {
+            token: "tok".into(),
+            host_device_id: "host-device".into(),
+            host_id: known.host_id.clone(),
+            host_version: Some(OLD.into()),
+        },
+        "Studio".into(),
+        s.stub.addr.to_string(),
+        "pin".into(),
+        known.context.clone(),
+        known.container.clone(),
+        known.data_volume.clone(),
+        None,
+        known.run_shape.clone(),
+    )
+    .unwrap();
+    let stored = store::find(&s.data(), &saved.id).unwrap().unwrap();
+    assert_eq!(stored.run_shape, known.run_shape);
 }

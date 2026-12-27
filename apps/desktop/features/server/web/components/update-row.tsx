@@ -3,8 +3,10 @@
 import { useEffect, useState } from "react";
 import { logger } from "@/lib/logger";
 import * as ipc from "../ipc";
+import { useServerUpdate } from "../hooks/use-server-work";
 import { PHASES } from "../lib/progress";
-import { DANGER, LINK, MUTED, message } from "../lib/ui";
+import { DANGER, LINK, MUTED } from "../lib/ui";
+import { runUpdate } from "../stores/server-work-store";
 
 export function UpdateRow({
   host,
@@ -20,14 +22,18 @@ export function UpdateRow({
   busy: boolean;
   /** Runs one action on this server, with the page's own guard. */
   run: (work: () => Promise<void>) => void;
+  /** Opens the server's logs, read now. */
   onShowLogs: () => void;
 }) {
   const [info, setInfo] = useState<ipc.UpdateInfo | null>(null);
-  const [updating, setUpdating] = useState(false);
-  const [phase, setPhase] = useState<ipc.StartPhase | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const work = useServerUpdate(host.id);
+  const updating = work?.running ?? false;
+  const phase = work?.phase ?? null;
+  const error = work?.error ?? null;
 
   useEffect(() => {
+    // the record is about to change: read once it has
+    if (updating) return;
     let live = true;
     void ipc
       .updateInfo(host.id)
@@ -39,25 +45,7 @@ export function UpdateRow({
     return () => {
       live = false;
     };
-  }, [host, version]);
-
-  const update = () =>
-    run(async () => {
-      setError(null);
-      setUpdating(true);
-      const stopListening = await ipc
-        .listenStartProgress((p) => p.host === host.id && setPhase(p.phase))
-        .catch(() => () => {});
-      try {
-        await ipc.updateHost(host.id);
-      } catch (e) {
-        setError(message(e));
-      } finally {
-        stopListening();
-        setPhase(null);
-        setUpdating(false);
-      }
-    });
+  }, [host, version, updating]);
 
   if (!info?.available && !error && !updating) return null;
   return (
@@ -79,7 +67,7 @@ export function UpdateRow({
             className={LINK}
             disabled={busy}
             data-server-update={host.id}
-            onClick={update}
+            onClick={() => run(() => runUpdate(host.id))}
           >
             {updating ? "Updating…" : "Update"}
           </button>

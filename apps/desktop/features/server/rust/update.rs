@@ -5,10 +5,10 @@
 //! Whatever fails after the old container was stopped, the old image is started again.
 
 use super::commands::{
-    self, app_data, container_exists, container_step, container_stopped, docker_failure,
-    docker_remove_args, docker_run, docker_run_args, docker_stop_args, has_context, hosts_changed,
-    image_ready, inspect_state, io_err, output_is_name_conflict, restart_host_connection,
-    stored_connection, when_up, AskFailed, StartPhase, StartProgress,
+    self, app_data, connections_of, container_step, container_stopped, docker_failure,
+    docker_remove_args, docker_run, docker_run_args, docker_step_ok, docker_stop_args, has_context,
+    hosts_changed, image_ready, inspect_state, io_err, normalized_context, output_is_name_conflict,
+    restart_host_connection, stored_connection, when_up, AskFailed, StartPhase, StartProgress,
 };
 use super::control::{self, HostInfo, HOST_INFO};
 use super::store::{self, HostRecord, RunShape};
@@ -21,38 +21,89 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Emitter, Runtime};
+use tauri::{Emitter, Manager, Runtime};
 
-/// The servers that are being started, stopped, updated or removed now: one of these at a time
-/// for each.
+/// What is being set up, started, stopped, updated or removed now: one of these at a time for each
+/// server and for each container, which a server that is only being set up has already.
 #[derive(Default)]
-pub(crate) struct HostOperations(Mutex<HashSet<String>>);
+pub(crate) struct HostOperations(Mutex<HashSet<Subject>>);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Subject {
+    Host(String),
+    Container {
+        context: Option<String>,
+        name: String,
+    },
+}
+
+impl Subject {
+    fn container(context: Option<&str>, name: &str) -> Self {
+        Subject::Container {
+            context: normalized_context(context).map(str::to_string),
+            name: name.trim().to_string(),
+        }
+    }
+}
 
 /// Held for the length of one operation.
 pub(crate) struct Operation {
     operations: Arc<HostOperations>,
-    id: String,
+    subjects: Vec<Subject>,
 }
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        self.operations.0.lock().remove(&self.id);
+        let mut running = self.operations.0.lock();
+        for subject in &self.subjects {
+            running.remove(subject);
+        }
     }
+}
+
+fn begin<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    subjects: Vec<Subject>,
+) -> Result<Operation, AppError> {
+    connections_of(app)?;
+    let operations = Arc::clone(&app.state::<Arc<HostOperations>>());
+    {
+        let mut running = operations.0.lock();
+        if subjects.iter().any(|s| running.contains(s)) {
+            return Err(AppError::Refused(
+                "This server is already being started, stopped, updated or removed".into(),
+            ));
+        }
+        running.extend(subjects.iter().cloned());
+    }
+    Ok(Operation {
+        operations,
+        subjects,
+    })
 }
 
 pub(crate) fn begin_operation<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
 ) -> Result<Operation, AppError> {
-    let operations = crate::features::state_of::<R, HostOperations>(app, "server")
-        .ok_or_else(|| AppError::Refused("the server feature is not running".into()))?;
     let id = id.trim().to_string();
-    if !operations.0.lock().insert(id.clone()) {
-        return Err(AppError::Refused(
-            "This server is already being started, stopped, updated or removed".into(),
-        ));
+    let host = store::find(&app_data(app)?, &id).map_err(io_err)?;
+    let mut subjects = vec![Subject::Host(id)];
+    if let Some(host) = &host {
+        if let Some(name) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+            subjects.push(Subject::container(host.context.as_deref(), name));
+        }
     }
-    Ok(Operation { operations, id })
+    begin(app, subjects)
+}
+
+/// [`begin_operation`] for a server that has no record yet, only its container's name.
+pub(crate) fn begin_setup<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    context: Option<&str>,
+    container: &str,
+) -> Result<Operation, AppError> {
+    begin(app, vec![Subject::container(context, container)])
 }
 
 /// What the row of a server says about updates.
@@ -93,9 +144,16 @@ fn release_of(image: &str) -> Option<&str> {
     image.strip_prefix(&commands::server_image_for(""))
 }
 
+/// The server's container was replaced by hand with a release this app does not know: putting this
+/// app's own in its place would be a downgrade.
+fn is_ahead(version: &str) -> bool {
+    crate::version::is_later_release(version, this_version())
+}
+
 /// From the record alone, so a stopped server has its answer too.
 pub(crate) fn update_info(host: &HostRecord) -> UpdateInfo {
     let made = managed(host);
+    let ahead = host.version.as_deref().is_some_and(is_ahead);
     let runs = match &made {
         Some(made) => release_of(&made.shape.image),
         None => host.version.as_deref(),
@@ -103,7 +161,7 @@ pub(crate) fn update_info(host: &HostRecord) -> UpdateInfo {
     UpdateInfo {
         managed: made.is_some(),
         available: runs
-            .filter(|v| crate::version::is_older(v, this_version()))
+            .filter(|v| !ahead && crate::version::is_older(v, this_version()))
             .map(|_| this_version().to_string()),
     }
 }
@@ -159,6 +217,37 @@ impl Made<'_> {
             Err(docker_failure(what, &out))
         }
     }
+
+    /// The container again, of the recorded image.
+    fn run_again(&self) -> Result<(), AppError> {
+        if self.run(&self.shape.image)? {
+            return Ok(());
+        }
+        let taken = commands::docker_name_conflict(self.container);
+        Err(AppError::Refused(taken))
+    }
+}
+
+/// Starts the server's container and answers how often Docker restarted it before. One that is gone
+/// (the app ended between the two containers of an update) is made again, for a server this desktop
+/// set up.
+pub(super) fn start_container(host: &HostRecord, container: &str) -> Result<u32, AppError> {
+    let context = host.context.as_deref();
+    let start = ["start".to_string(), container.to_string()];
+    let out = docker_run(context, &start, Duration::from_secs(60))?;
+    if out.ok() {
+        let state = inspect_state(context, container);
+        return Ok(state.map_or(0, |out| commands::restart_count(&out)));
+    }
+    let gone = docker_step_ok(&out, &["no such container"]);
+    let Some(made) = managed(host).filter(|_| gone) else {
+        return Err(docker_failure("the server could not be started", &out));
+    };
+    made.check().map_err(AppError::Refused)?;
+    // an image no container uses may have been cleaned up
+    image_ready(context, &made.shape.image, &|_| {})?;
+    made.run_again()?;
+    Ok(0)
 }
 
 /// Ask the server at its stored address, with its stored pin and token.
@@ -182,8 +271,9 @@ fn ask_host<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<HostInfo,
     Ok(info)
 }
 
-/// A stopped server has no turn to lose. One that runs must say that it has none.
-fn refuse_while_working<R: Runtime>(
+/// Refuses to replace a server that works, or that is ahead of this app. A stopped one has no turn
+/// to lose; one that runs must say that it has none.
+fn may_replace<R: Runtime>(
     app: &tauri::AppHandle<R>,
     host: &HostRecord,
     made: &Made<'_>,
@@ -193,10 +283,17 @@ fn refuse_while_working<R: Runtime>(
         return Ok(());
     }
     let why = match ask_host(app, &host.id) {
-        Ok(info) if !info.turn_running => return Ok(()),
-        Ok(_) => {
-            "An agent is working on this server: wait for it or stop it, then update".to_string()
+        Ok(info) if is_ahead(&info.version) => {
+            "This server runs a newer Writer than this app: update this app".to_string()
         }
+        Ok(info) => match info.turn_running {
+            Some(false) => return Ok(()),
+            Some(true) => "An agent is working on this server: wait for it or stop it, then update",
+            None => {
+                "This server is too old to say whether an agent is working: stop it, then update"
+            }
+        }
+        .to_string(),
         Err(AskFailed::Refused(e)) => cannot_tell(&e.to_string()),
         Err(AskFailed::Again(why)) => cannot_tell(&why),
     };
@@ -254,7 +351,7 @@ fn replace<R: Runtime>(
     })
 }
 
-/// The old server again, from the same run shape; the container is there when this fails only if
+/// The old server again, from the same run shape; there is a container when this fails only if
 /// Docker could make it.
 fn restore<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -262,22 +359,13 @@ fn restore<R: Runtime>(
     made: &Made<'_>,
     there: There,
 ) -> Result<(), AppError> {
-    let failed = "the old container could not be started";
-    let old_is_there = there == There::Old && container_exists(made.context, made.container)?;
-    let mut restarts = 0;
-    if old_is_there {
-        let start = ["start".to_string(), made.container.to_string()];
-        let out = docker_run(made.context, &start, Duration::from_secs(60))?;
-        if !out.ok() {
-            return Err(docker_failure(failed, &out));
-        }
-        restarts = inspect_state(made.context, made.container)
-            .map_or(0, |out| commands::restart_count(&out));
-    } else if !made.run(&made.shape.image)? {
-        return Err(AppError::Refused(commands::docker_name_conflict(
-            made.container,
-        )));
-    }
+    let restarts = if there == There::Old {
+        start_container(host, made.container)?
+    } else {
+        // never a start: a new container that could not be removed still has the name
+        made.run_again()?;
+        0
+    };
     when_up(app, made.context, made.container, restarts, || {
         ask_host(app, &host.id)
     })
@@ -342,10 +430,11 @@ pub async fn server_update_host<R: Runtime>(
             return Err(AppError::Refused("There is no newer version".into()));
         }
         let image = commands::server_image_for(this_version());
-        refuse_while_working(&app, &host, &made)?;
+        may_replace(&app, &host, &made)?;
         image_ready(made.context, &image, &at)?;
-        // the download can take minutes: a turn may have started
-        refuse_while_working(&app, &host, &made)?;
+        // the download can take minutes: a turn may have started, or the feature was switched off
+        may_replace(&app, &host, &made)?;
+        connections_of(&app)?;
 
         let _ = store::set_failed_logs(&data, None);
         let mut there = There::Old;

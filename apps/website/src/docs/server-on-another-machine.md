@@ -83,7 +83,7 @@ Writer does not encrypt this data. It is as protected as that machine's disk, so
 
 ## Update the server
 
-When this computer has a newer Writer, a server that Writer set up shows **Update** in Settings > Server. Writer replaces the container and keeps the volumes and the pairing. If the new version does not start, Writer starts the old one again.
+When this computer has a newer Writer, a server that Writer set up shows **Update** in Settings > Server. Writer replaces the container and keeps the volumes and the pairing. If the new version does not start, Writer starts the old one again. If Writer was closed in the middle and the container is gone, **Start** makes it again.
 
 Writer does not update a server you started yourself. It only tells you that a newer version exists.
 
@@ -92,9 +92,11 @@ Writer does not update a server you started yourself. It only tells you that a n
 - **Docker not found**: install Docker on this computer. If Writer names the other machine, install it there.
 - **The context is not in the list**: run `docker context ls`. If it is there, close the setup and open it again.
 - **"may not use Docker"**: on the other machine, run `sudo usermod -aG docker me`, then log out and in again.
+- **"Docker is not running"**, but it is: rootless Docker needs `DOCKER_HOST` set for SSH commands too, not only when you log in.
+- **"did not answer through SSH"**: the connection ended while Docker used it. Check again, and if it stays, connect with `ssh me@homeserver` to see why.
 - **"did not accept a key"**: run `ssh-add` here, and make sure your public key is allowed for that user on the other machine.
 - **"does not know homeserver yet"**: run `ssh me@homeserver` once and accept the host key.
-- **"is not the one this computer knows"**: the machine's host key changed. Find out why before you connect again.
+- **"is not the one this computer knows"**: the machine's host key changed, for example because it was installed again. First make sure it is the right machine. Then remove the old key with `ssh-keygen -R homeserver`, or with `ssh-keygen -R "[homeserver]:2222"` if SSH uses another port, and connect once with `ssh me@homeserver`. If your SSH config gives the machine another address or port, use the ones in SSH's own message.
 - **The image is for x86_64**: the other machine has an ARM processor. Use an x86_64 machine.
 
 ## Remove it

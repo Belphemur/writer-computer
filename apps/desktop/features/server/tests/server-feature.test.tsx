@@ -57,7 +57,7 @@ const ipc = vi.hoisted(() => ({
   gatewayVerificationAccept: vi.fn(),
   gatewayVerificationReject: vi.fn(),
 }));
-vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data" }));
+vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
 const confirmAction = vi.hoisted(() => vi.fn(async () => true));
@@ -77,6 +77,7 @@ import server from "../web";
 import { ServerSection } from "../web/components/server-section";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { gatewaySummary } from "../web/lib/host-summary";
+import { useServerWork } from "../web/stores/server-work-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const host = createFeatureHost({ onError: () => {} });
@@ -98,6 +99,7 @@ let emitLoginFinished: (p: {
 let emitStartProgress: (p: { phase: string }) => void = () => {};
 beforeEach(() => {
   useFeatureHealth.setState({ sessionOff: {}, safeMode: false });
+  useServerWork.setState({ updates: {}, unusedContexts: [] });
   Object.values(ipc).forEach((f) => f.mockReset());
   ipc.hostsList.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });

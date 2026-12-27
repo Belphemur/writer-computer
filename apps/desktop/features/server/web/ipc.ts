@@ -6,8 +6,8 @@ import manifest from "../feature.json";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
-/** The data volume of a server that is set up here. */
-export { dataVolume } from "./bindings";
+/** The volumes of a server that is set up here: its data, and its vault when no folder is given. */
+export { dataVolume, vaultVolume } from "./bindings";
 export type HostRecord = wire.HostRecord;
 export type HostPatch = wire.HostPatch;
 export type HostCheck = wire.HostCheck;

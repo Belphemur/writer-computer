@@ -53,8 +53,8 @@ export const commands = {
 	serverRemoteCancel: (run: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remote_cancel", { run }, options),
 	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_start_and_pair", { input }, options),
 	/**
-	 * Start the stored host's stopped container and wait until its server answers. A failed start
-	 * leaves the container: it is the user's, with its logs.
+	 * Start the stored host's container ([`start_container`]) and wait until its server answers. A
+	 * failed start leaves the container: it is the user's, with its logs.
 	 */
 	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_start_host", { id }, options),
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
@@ -131,6 +131,8 @@ export const tauriEvents = {
 
 /* Constants */
 export const dataVolume = "writer-data" as const;
+
+export const vaultVolume = "writer-vault" as const;
 
 /* Types */
 export type AgentErrorKind = "binary-not-found" | "spawn-denied" | "spawn-failed" | "auth" | "rate-limit" | "api" | "protocol" | "process-exited" | "timeout" | "unknown";
@@ -694,8 +696,11 @@ export type HostInfo = {
 	pairedDevices?: number,
 	/**  Something the user should know about this host, in words to show. */
 	warning?: string | null,
-	/**  A chat here is in the middle of a turn, which stopping this host would cut short. */
-	turnRunning?: boolean,
+	/**
+	 *  A chat here is in the middle of a turn, which stopping this host would cut short. `None`:
+	 *  the host is too old to say, which is not a no.
+	 */
+	turnRunning?: boolean | null,
 };
 
 export type HostPatch = {

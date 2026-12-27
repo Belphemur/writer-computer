@@ -142,6 +142,13 @@ pub trait Host: Send + Sync + 'static {
     ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
         None
     }
+    /// The host's chat session store when there is one; asking never builds it (`None`: no chat ran
+    /// here yet). For a question about what runs now.
+    fn existing_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
     /// The workspace state of window `label`, for the host control channel's own-write marks.
     fn host_workspace_state(
         &self,

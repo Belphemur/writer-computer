@@ -18,10 +18,11 @@ const ipc = vi.hoisted(() => ({
   updateHost: vi.fn(),
   listenStartProgress: vi.fn(),
 }));
-vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data" }));
+vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 
 import { ServerSection } from "../web/components/server-section";
 import type { StartProgress } from "../web/ipc";
+import { useServerWork } from "../web/stores/server-work-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -52,6 +53,7 @@ const show = async (info: object, hosts: object[] = [STUDIO]) => {
 
 beforeEach(() => {
   Object.values(ipc).forEach((f) => f.mockReset());
+  useServerWork.setState({ updates: {}, unusedContexts: [] });
   ipc.testConnection.mockResolvedValue({ status: "connected", version: "0.16.0", error: null });
   ipc.listenStartProgress.mockImplementation(async (fn: typeof emit) => {
     emit = fn;
@@ -124,6 +126,51 @@ describe("a server's update", () => {
     await flush();
     expect(ipc.updateHost).toHaveBeenCalledTimes(2);
     expect(at("[data-server-update-row=h1] [role=alert]")).toBeNull();
+  });
+
+  it("reads the logs again when they are open already", async () => {
+    ipc.logsTail.mockResolvedValue([]);
+    ipc.containerLogs.mockResolvedValue("before the update");
+    await show({ managed: true, available: "0.17.0" });
+    act(() => at("[data-server-logs=h1]")!.click());
+    await flush();
+    act(() => at("[data-server-update=h1]")!.click());
+    await flush();
+    await finish(new Error("The update failed"));
+    await flush();
+    ipc.containerLogs.mockResolvedValue("no space left");
+    act(() => at("[data-server-update-logs=h1]")!.click());
+    await flush();
+    expect(at("[data-server-container-log=h1]")!.textContent).toBe("no space left");
+    // the row's own button still closes them
+    act(() => at("[data-server-logs=h1]")!.click());
+    expect(at("[data-server-log-panel=h1]")).toBeNull();
+  });
+
+  it("goes on when the page is left, and says how it ended", async () => {
+    await show({ managed: true, available: "0.17.0" });
+    act(() => at("[data-server-update=h1]")!.click());
+    await flush();
+    act(() => root.render(<></>));
+    act(() => emit({ phase: "stop", host: "h1" }));
+    await show({ managed: true, available: "0.17.0" });
+    expect(line()).toBe("Stopping…");
+    // still the one thing done to a server
+    expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(true);
+    ipc.hostsList.mockResolvedValue([{ ...STUDIO, name: "Read again" }]);
+    await finish(new Error("no space left"));
+    await flush();
+    expect(container.textContent).toContain("Read again");
+    expect(line()).toBe("Version 0.17.0 available");
+    act(() => root.render(<></>));
+    await show({ managed: true, available: "0.17.0" });
+    const failure = () => at("[data-server-update-row=h1] [role=alert]");
+    expect(failure()!.textContent).toContain("no space left");
+    // whatever is done to the server next makes it history
+    ipc.stopHost.mockResolvedValue(null);
+    act(() => at("[data-server-stop=h1]")!.click());
+    await flush();
+    expect(failure()).toBeNull();
   });
 
   it("is only a line for a server the user set up", async () => {

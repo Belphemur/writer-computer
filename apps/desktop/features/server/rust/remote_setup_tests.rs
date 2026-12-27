@@ -1,8 +1,11 @@
 //! The five checks of a remote machine, over fake `ssh` and `docker` programs.
 use super::remote_setup::{
-    check, failure_of, Remote, RemoteCheck, RemoteInput, RemoteStep, SSH_PROGRAM_OVERRIDE,
+    check, failure_of, Remote, RemoteCheck, RemoteChecks, RemoteInput, RemoteStep,
+    SSH_PROGRAM_OVERRIDE,
 };
-use super::tests::{app, app_lock, call, fake_docker_in, wait_for, DockerOverrideGuard};
+use super::tests::{
+    app, app_lock, call, fake_docker_in, wait_for, DockerOverrideGuard, TIMEOUT_CAP,
+};
 use crate::features::scope::{CancelToken, Spawner};
 use crate::process_run::Output;
 use serde_json::json;
@@ -188,7 +191,20 @@ fn each_failure_has_its_reason_and_what_to_do() {
         (
             "@@@@@@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.",
             "not the one this computer knows",
-            "right machine",
+            "make sure it is the right machine. Then remove its old key with this command, and connect once with ssh -p 2222 me@homeserver",
+            Some("ssh-keygen -R \"[homeserver]:2222\""),
+        ),
+        (
+            "@ WARNING: REVOKED HOST KEY DETECTED! @\nHost key verification failed.",
+            "marked as revoked",
+            "Do not connect",
+            None,
+        ),
+        // what `BatchMode` leaves of the question about a new key
+        (
+            "Host key verification failed.",
+            "does not know homeserver yet",
+            "accept its host key",
             connect,
         ),
         (
@@ -214,6 +230,13 @@ fn each_failure_has_its_reason_and_what_to_do() {
             "Docker is not running on homeserver",
             "Start Docker",
             None,
+        ),
+        // through the context: the connection ended, whatever Docker says about its daemon
+        (
+            "Cannot connect to the Docker daemon at http://docker.example.com. Is the docker daemon running?",
+            "did not answer through SSH",
+            "Check again",
+            connect,
         ),
         (
             "bash: line 1: docker: command not found",
@@ -290,8 +313,105 @@ fn each_failure_has_its_reason_and_what_to_do() {
         assert_eq!(failure.command.as_deref(), command, "{stderr}");
         assert!(!failure.said.is_empty() && failure.said.len() <= 512);
         let all = format!("{failure:?}");
-        assert!(!all.contains('{') || !all.contains("{host}"), "{all}");
+        for slot in ["{host}", "{user}", "{port}", "{name}", "{connect}", "{known}"] {
+            assert!(!all.contains(slot), "{all}");
+        }
     }
+}
+
+/// On SSH's own port the known hosts have the bare name.
+#[test]
+fn a_changed_host_key_is_removed_under_the_name_ssh_keeps_it() {
+    let changed = said("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!");
+    let failure = failure_of(&homeserver(22), RemoteStep::Ssh, &changed);
+    assert_eq!(failure.command.as_deref(), Some("ssh-keygen -R homeserver"));
+    assert!(failure.fix.ends_with("ssh me@homeserver"), "{failure:?}");
+}
+
+/// A step that does not leave this computer never blames the other machine.
+#[test]
+fn a_local_failure_names_this_computer() {
+    let unknown = failure_of(&homeserver(22), RemoteStep::Context, &said("disk full"));
+    assert_eq!(unknown.said, "disk full");
+    assert_eq!(
+        unknown.command.as_deref(),
+        Some("docker context create home --docker host=ssh://me@homeserver")
+    );
+
+    let _fakes = Fakes::new("", "if [ \"$1\" = context ]; then sleep 60; fi");
+    super::commands::set_docker_timeout_cap_for_tests(Some(TIMEOUT_CAP));
+    let (done, _) = run(&homeserver(22));
+    let failure = done.failure.unwrap();
+    assert_eq!(failure.step, RemoteStep::Context);
+    assert!(
+        failure
+            .reason
+            .contains("Docker did not answer in time on this computer"),
+        "{failure:?}"
+    );
+    assert_eq!(done.created, None);
+}
+
+#[test]
+fn a_program_that_cannot_start_is_named() {
+    let fakes = Fakes::new("", NO_CONTEXT);
+    std::fs::remove_file(fakes.path("ssh")).unwrap();
+    let (done, _) = run(&homeserver(22));
+    let failure = done.failure.unwrap();
+    assert_eq!(failure.step, RemoteStep::Ssh);
+    assert!(
+        failure
+            .reason
+            .contains("SSH could not start on this computer"),
+        "{failure:?}"
+    );
+}
+
+/// Docker may have made the context when the stop reached it: the user is told its name.
+#[test]
+fn a_stop_while_the_context_is_made_still_names_it() {
+    let fakes = Fakes::new(
+        "",
+        r#"cd "$(dirname "$0")"
+if [ "$1 $2" = "context inspect" ]; then
+  if [ -e made ]; then echo ssh://me@homeserver; exit 0; fi
+  exit 1
+fi
+if [ "$1 $2" = "context create" ]; then touch made; sleep 60; fi"#,
+    );
+    let token = CancelToken::default();
+    let spawner = Spawner::detached().with_token(token.clone());
+    let remote = homeserver(22);
+    let done = std::thread::scope(|s| {
+        let running = s.spawn(|| check(&remote, &spawner, &|_, _| {}));
+        assert!(wait_for(Duration::from_secs(20), || fakes
+            .path("made")
+            .exists()));
+        token.cancel();
+        running.join().unwrap()
+    });
+    assert_eq!(done.created.as_deref(), Some("home"));
+    assert!(done.context.is_none() && done.failure.is_none());
+}
+
+/// Stops whose check never comes are forgotten after a while; one that is waited for is not.
+#[test]
+fn stops_of_no_run_do_not_pile_up() {
+    let checks = RemoteChecks::new(Spawner::detached());
+    for n in 0..100 {
+        checks.stop(&format!("never-{n}"));
+    }
+    assert!(checks.held() <= 16, "{}", checks.held());
+    checks.stop("early");
+    assert!(checks.begin("early").is_cancelled());
+    let going = checks.begin("going");
+    assert!(!going.is_cancelled());
+    checks.stop("going");
+    assert!(going.is_cancelled());
+    let held = checks.held();
+    checks.end("early");
+    checks.end("going");
+    assert_eq!(checks.held(), held - 2);
 }
 
 #[test]

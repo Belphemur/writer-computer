@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 const ipc = vi.hoisted(() => ({
+  hostsList: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
   hostInfo: vi.fn(),
@@ -20,14 +21,17 @@ const ipc = vi.hoisted(() => ({
   remoteCheck: vi.fn(),
   remoteCancel: vi.fn(),
 }));
-vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data" }));
+vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
 const copyText = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("@/lib/copy-text", () => ({ copyText }));
 
+import { ServerSection } from "../web/components/server-section";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
+import { vaultPlace } from "../web/components/target-facts";
 import type { RemoteCheck, RemoteProgress } from "../web/ipc";
+import { useServerWork } from "../web/stores/server-work-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,6 +85,7 @@ const check = () => click("[data-test=server-remote-check]");
 
 beforeEach(() => {
   Object.values(ipc).forEach((f) => f.mockReset());
+  useServerWork.setState({ updates: {}, unusedContexts: [] });
   stopListening.mockReset();
   onClose.mockReset();
   copyText.mockClear();
@@ -109,11 +114,28 @@ afterEach(() => {
 });
 
 describe("where the server runs", () => {
+  it("names the volume, or the folder that was typed, on the right machine", () => {
+    for (const [folder, volume, local, text] of [
+      ["", "writer-vault", true, "The Docker volume writer-vault on this computer."],
+      [" ", " ", true, "The Docker volume writer-vault on this computer."],
+      ["", "notes", false, "The Docker volume notes on homeserver, not on this computer."],
+      ["/srv/notes", "notes", true, "A folder on this computer."],
+      ["/srv/notes", "notes", false, "A folder on homeserver, not on this computer."],
+    ] as const) {
+      expect(vaultPlace(folder, volume, "homeserver", local)).toBe(text);
+    }
+  });
+
   it("says which machine the vault folder and the data are on, and what protects them", async () => {
     ipc.dockerInfo.mockResolvedValue({ found: true, contexts: [LOCAL, REMOTE] });
     act(() => root.render(<ServerSetupDialog onClose={onClose} onDone={() => {}} />));
     await flush();
-    expect(at("[data-test=server-vault-place]")!.textContent).toBe("A folder on this computer.");
+    const place = () => at("[data-test=server-vault-place]")!.textContent;
+    expect(place()).toBe("The Docker volume writer-vault on this computer.");
+    type("[data-test=server-vault-volume]", "notes");
+    expect(place()).toBe("The Docker volume notes on this computer.");
+    type("[data-test=server-vault-path]", "/srv/notes");
+    expect(place()).toBe("A folder on this computer.");
     const data = () => at("[data-test=server-data-place]")!.textContent!;
     expect(data()).toContain("writer-data on this computer.");
     expect(data()).toContain("Writer does not encrypt the server's data");
@@ -127,9 +149,7 @@ describe("where the server runs", () => {
     await flush();
     act(() => document.querySelector<HTMLElement>('[data-dropdown-option="homeserver"]')!.click());
     await flush();
-    expect(at("[data-test=server-vault-place]")!.textContent).toBe(
-      "A folder on homeserver, not on this computer.",
-    );
+    expect(place()).toBe("A folder on homeserver, not on this computer.");
     expect(data()).toContain("writer-data on homeserver.");
     expect(at("[data-test=server-target-remote]")!.getAttribute("aria-checked")).toBe("true");
     expect(ipc.remoteCheck).not.toHaveBeenCalled();
@@ -270,6 +290,28 @@ describe("a machine that is checked", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     act(() => root.render(<></>));
     expect(ipc.remoteCancel).toHaveBeenCalledWith(pending);
+  });
+
+  it("names a context that was made while the dialog closed", async () => {
+    ipc.hostsList.mockResolvedValue([]);
+    ipc.dockerInfo.mockResolvedValue({ found: true, contexts: [LOCAL] });
+    act(() => root.render(<ServerSection />));
+    await flush();
+    await click("[data-server-setup]");
+    await click("[data-test=server-target-remote]");
+    type("[data-test=server-remote-host]", "homeserver");
+    type("[data-test=server-remote-user]", "me");
+    await check();
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await flush();
+    expect(at("[data-test=server-step-docker]")).toBeNull();
+    expect(at("[data-test=server-unused-context]")).toBeNull();
+    await answer({ context: null, failure: null, created: "homeserver", warning: null });
+    expect(at("[data-test=server-unused-context]")!.textContent).toContain(
+      "docker context rm homeserver",
+    );
+    await click("[data-test=server-unused-context-dismiss]");
+    expect(at("[data-test=server-unused-context]")).toBeNull();
   });
 
   it("runs without its progress", async () => {

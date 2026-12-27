@@ -48,6 +48,12 @@ pub fn is_older(found: &str, other: &str) -> bool {
     }
 }
 
+/// Whether `found` is of a later release than `other`, whatever pre-release either is: a server
+/// says its release without the `-rc.1` its image is tagged with.
+pub fn is_later_release(found: &str, other: &str) -> bool {
+    matches!((parse(found), parse(other)), (Some((a, _)), Some((b, _))) if a > b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +75,14 @@ mod tests {
             assert!(!is_older(same, &format!("v{same}+build.1")), "{same}");
         }
         assert!(!is_older("latest", "0.16.0") && !is_older("0.16.0", "dev"));
+    }
+
+    #[test]
+    fn a_later_release_is_told_without_its_pre_release() {
+        assert!(is_later_release("0.18.0", "0.17.0-rc.2"));
+        assert!(is_later_release("0.18.0-rc.1", "0.17.9"));
+        for same in ["0.17.0", "v0.17.0-rc.3", "0.16.9", "latest"] {
+            assert!(!is_later_release(same, "0.17.0-rc.2"), "{same}");
+        }
     }
 }

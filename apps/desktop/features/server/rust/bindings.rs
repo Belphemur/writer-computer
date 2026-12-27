@@ -11,6 +11,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<commands::StartProgress>()
         .typ::<remote_setup::RemoteProgress>()
         .constant("dataVolume", commands::DATA_VOLUME)
+        .constant("vaultVolume", commands::VAULT_VOLUME)
         .commands(collect_commands![
             commands::server_hosts_list::<Wry>,
             commands::server_host_add::<Wry>,
