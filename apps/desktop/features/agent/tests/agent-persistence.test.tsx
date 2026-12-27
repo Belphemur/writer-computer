@@ -2165,6 +2165,10 @@ describe("openSavedChat", () => {
     describe("text the user wrote", () => {
       const TEXT = "KEEP THIS TEXT";
       const MORE = "AND THIS TOO";
+      const ROOT = "/vault";
+      const { root } = useWorkspaceStore.getState();
+      beforeEach(() => useWorkspaceStore.setState({ root: ROOT }));
+      afterEach(() => useWorkspaceStore.setState({ root }));
       const IMAGE: ContextRef = { kind: "image", path: ".chats/images/a.png" };
       const event = (e: object) => e as AgentEvent;
       const started = event({
@@ -2259,6 +2263,7 @@ describe("openSavedChat", () => {
           },
           load: async () => {
             await at.holdLoad;
+            if (at.missing) throw new Error(CHAT_NOT_FOUND);
             return {
               summary: { ...SUMMARY, chatId: at.id },
               markdown: at.note,
@@ -2270,6 +2275,13 @@ describe("openSavedChat", () => {
           history: client,
           delayMs: 60_000,
           reload: async () => false,
+          chatsIo: {
+            load: async () => ({
+              chats: [{ chatId: at.id, sessionId: null }],
+              activeChatId: at.id,
+            }),
+            save: async () => {},
+          },
         });
         configureAgentRuntimeForTests({
           ...createMockAgentClient({ goldens: g }),
@@ -2581,6 +2593,27 @@ describe("openSavedChat", () => {
             await get().openSavedChat(s.id);
           },
         },
+        "the agent turned off and on again": {
+          run: async (s) => {
+            resetAgentStoreForTests();
+            s.session = false;
+            expect(get().order).toEqual([]);
+            await get().restoreChats(ROOT);
+          },
+        },
+        "the agent turned off and on again, and opened from History": {
+          run: async (s) => {
+            resetAgentStoreForTests();
+            s.session = false;
+            await get().openSavedChat(s.id);
+          },
+        },
+        "the agent turned off and on again while saves fail": {
+          run: async (s) => {
+            s.refused = "disk full";
+            await happenings["the agent turned off and on again"]!.run(s);
+          },
+        },
       };
 
       const times = (text: string, part: string) => text.split(part).length - 1;
@@ -2624,6 +2657,90 @@ describe("openSavedChat", () => {
             expect(get().queued[s.id]).toBeUndefined();
             expect(Object.values(get().written).filter((l) => l.chatId === s.id)).toEqual([]);
           });
+
+      it("a draft of a chat that was never sent is there when the agent is on again, in its vault only", async () => {
+        const s = await scene();
+        get().newChat();
+        const empty = get().activeChatId!;
+        const child = get().newChat("Projects/Demo", "opencode");
+        useAgentStore.setState((st) => ({
+          notes: {
+            ...st.notes,
+            [child]: { ...st.notes[child]!, meta: { ...st.notes[child]!.meta, parentId: s.id } },
+          },
+        }));
+        get().addDraftImages(child, [IMAGE]);
+        get().setDraft(child, { text: TEXT, activeNote: false });
+        resetAgentStoreForTests();
+        useWorkspaceStore.setState({ root: "/other" });
+        await get().restoreChats("/other");
+        expect(get().chats[child]).toBeUndefined();
+        resetAgentStoreForTests();
+        useWorkspaceStore.setState({ root: ROOT });
+        await get().restoreChats(ROOT);
+        expect(get().order).toEqual([s.id, child]);
+        expect(get().chats[empty]).toBeUndefined();
+        expect(get().chats[child]).toMatchObject({
+          projectPath: "Projects/Demo",
+          backendId: "opencode",
+        });
+        expect(get().notes[child]!.meta.parentId).toBe(s.id);
+        expect(get().drafts[child]).toMatchObject({
+          text: TEXT,
+          mentions: [IMAGE],
+          activeNote: false,
+        });
+      });
+
+      it("a chat whose note is gone keeps its transcript and its draft when the agent is turned off and on", async () => {
+        const s = await scene();
+        s.missing = true;
+        notifyChatSaveErrorForTests(s.id, new Error(CHAT_NOT_FOUND));
+        get().setDraft(s.id, { text: TEXT });
+        resetAgentStoreForTests();
+        await get().restoreChats(ROOT);
+        expect(get().drafts[s.id]!.text).toBe(TEXT);
+        expect(get().chats[s.id]!.turns[0]!.user?.text).toBe("first");
+        expect(get().chats[s.id]!.noteMissing).toBe(true);
+      });
+
+      it("a chat that comes back waits for the save that turning the agent off began", async () => {
+        for (const how of ["restored", "opened"]) {
+          const s = await scene();
+          s.holdSaves = true;
+          await s.write(TEXT);
+          resetAgentStoreForTests();
+          const back = how === "restored" ? get().restoreChats(ROOT) : get().openSavedChat(s.id);
+          await settle(5);
+          s.holdSaves = false;
+          s.release();
+          await back;
+          expect(times(JSON.stringify(get().chats[s.id]!.turns), TEXT)).toBe(1);
+          expect(get().drafts[s.id]).toBeUndefined();
+        }
+      });
+
+      it("a send under way when the agent is turned off never goes out", async () => {
+        const s = await scene();
+        const find = heldRefs();
+        try {
+          const sent = s.write(`${TEXT} @docs/x.md`);
+          await settle(5);
+          resetAgentStoreForTests();
+          await get().restoreChats(ROOT);
+          await find("x.md");
+          await sent;
+          const { messages } = parseChatNote(s.note);
+          expect(messages.filter((m) => m.unsent).map((m) => m.text)).toEqual([
+            `${TEXT} @docs/x.md`,
+          ]);
+          await flushAgentChats();
+          expect(parseChatNote(s.note).messages.at(-1)!.unsent).toBe(true);
+          expect(get().drafts[s.id]).toBeUndefined();
+        } finally {
+          configureRefIoForTests(null);
+        }
+      });
 
       it("a stopped steer comes back whatever a save did with it before the Stop", async () => {
         for (const save of ["none", "landed", "under way"]) {

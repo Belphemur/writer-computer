@@ -3915,8 +3915,10 @@ fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
 
 #[test]
 fn chat_read_and_actions_on_a_host_owned_chat() {
+    let _host = crate::features::HostGuard::host();
     rt().block_on(async {
         let setup = setup().await;
+        std::fs::create_dir(setup._vault.join(".writer")).unwrap();
         let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
         let chat_id = host_owned_note(&setup, &host_device);
 
@@ -3967,6 +3969,10 @@ fn chat_read_and_actions_on_a_host_owned_chat() {
                 assert_eq!(json["summary"]["archived"], false);
             }
         }
+        let note = crate::agent::chat_store::find(&setup._vault, &chat_id)
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read(&note).unwrap();
         let deleted = call_cmd(
             &setup,
             "chat.action",
@@ -3981,6 +3987,16 @@ fn chat_read_and_actions_on_a_host_owned_chat() {
         .unwrap();
         assert!(to_json(deleted).get("summary").is_none());
         assert!(crate::agent::chat_store::load(&setup._vault, &chat_id).is_err());
+        // it is in the vault's trash, like every other delete on a host, and no chat any more there
+        let trash = setup._vault.join(crate::open_folder::OWN_TRASH);
+        let kept: Vec<_> = std::fs::read_dir(trash)
+            .unwrap()
+            .map(|run| run.unwrap().path().join(note.file_name().unwrap()))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), text);
+        crate::agent::chat_store::forget_location(&setup._vault, &chat_id);
+        assert!(crate::agent::chat_store::is_gone(&setup._vault, &chat_id).unwrap());
         let unknown = call_cmd(
             &setup,
             "chat.action",

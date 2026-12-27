@@ -102,16 +102,23 @@ Also decided on 2026-12-26:
 - Open, for the maintainer: which projects a secret name added on the server's Secrets page is granted to. The desktop's own Settings grants every project; on the host a grant follows the project that asked and is never widened (spec §6.8). Until it is answered the host refuses such a name.
 - Revisit when Matrix clients let a bot verify a device in another way, or when an arm64 Linux binary of Writer is released.
 
+### Answered by the maintainer (2026-12-27)
+
+- **A chat deleted on a host from the desktop goes to `.writer/trash`,** like every other delete there (entry 2 below). A host removes nothing for good.
+- **A stopped steer held only in memory is accepted** (entry 6 below): quitting Writer loses it, as it loses a draft.
+- **Turning the agent feature off keeps unsent texts, stopped steers and composer drafts.** They wait in memory and are in the composer when the feature is on again and the chat is back in a tab. A new chat that has only a draft comes back as a tab. Quitting Writer while the feature is off loses them.
+
 ### Decided in auto mode, review (2026-12-27)
 
-Decided while the maintainer was away. None of these is the maintainer's word yet; each has a "Review:" line in [`TODOS.md`](../../TODOS.md), Up Next.
+Decided while the maintainer was away. Except for what is answered above, none of these is the maintainer's word yet; each has a "Review:" line in [`TODOS.md`](../../TODOS.md), Up Next.
 
 1. **The user's settings files.** On the desktop a link of `.writer/*`, `.obsidian/app.json` and `types.json`, Iconize's `data.json`, `.gitignore`, `.gitattributes` or the LFS store may lead out of the vault: it is read and written there and stays a link. On a host it is refused. A settings file that is there and cannot be read is an error, never the defaults: the last known settings stay, nothing is written over it, and it never turns note stamps on.
    - Why: on a desktop there is one user, who may keep settings in a dotfiles folder; on a host the agent can have made the link. Defaults in place of an unreadable file would overwrite what the user chose.
    - Cost: a vault with outside links behaves differently on a host, and one damaged file stops the settings that need it until it is repaired.
 2. **What a host deletes goes to `.writer/trash`.** The entry is renamed to `.writer/trash/<time>-<id>/<name>` in the vault, ignored by Git. A vault with no `.writer` folder gets an error and keeps the file.
    - Why: the system's trash takes a path, which the agent can swap for a link; a rename inside opened folders cannot be led away.
-   - Cost: Writer never empties it, so it grows until the user does. A chat deleted on the host does not go there: it is removed for good.
+   - Cost: Writer never empties it, so it grows until the user does.
+   - A chat deleted on the host was the exception, removed for good, until the maintainer's answer above.
 3. **On a host a repository's own config is not trusted, a linked `.git` is refused, and Writer writes to no repository.**
    - Why: the agent can write `.git`, and Git's config names programs to run, which would then run as the host's user.
    - Cost: the Git commit per turn that [the ADR of 2026-12-22](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md) expects on a host is deferred. A host's work is in the notes and has no history of its own until the `git` feature can run there, for example with Git run as the agent's user.

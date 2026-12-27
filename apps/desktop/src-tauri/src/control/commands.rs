@@ -242,6 +242,8 @@ fn vault_name(root: &Path) -> String {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
+    #[cfg(test)]
+    let f = crate::features::host::HostGuard::carried(f);
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| IpcError::new(ErrorCode::Internal, "the command did not finish"))?
@@ -1800,7 +1802,8 @@ impl Rpc for ChatActionCmd {
                     &chat_id,
                     action,
                     title.as_deref(),
-                    true,
+                    // to the trash of the vault, like every delete on a host
+                    false,
                     &expected,
                     Some(&host_device),
                     &writes,

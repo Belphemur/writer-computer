@@ -126,8 +126,8 @@ export const stopHost = (id: string) => commands.serverStopHost(id);
 /** The app asks first, then says how it ended: `removed`, `kept` (the user said no) or `failed` (it
  *  began, and what it names may be half gone). Null: the user is being asked about it already. A
  *  rejection is a refusal: nothing was removed. The question says what happens to the chats that wait
- *  to be delivered to it: they are this computer's again, except those of a vault that is not there
- *  (`waitingAway`), which stay as they are. */
+ *  to be delivered to it: they are this computer's again, except those of a vault that cannot be read
+ *  in full, which stay as they are. */
 export const removeHost = (id: string, deleteVolumes: boolean) =>
   commands.serverRemoveHost(id, deleteVolumes);
 

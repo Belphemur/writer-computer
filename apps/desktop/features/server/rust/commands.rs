@@ -503,7 +503,7 @@ pub async fn server_host_remove<R: Runtime>(
             what: Operation::Forget,
             // Docker is not asked: this is the way out when it does not answer
             behind: &|_| Ok(Behind::NoContainer),
-            question: &|host, _| questions::forget(host),
+            question: &|host, chats, _| questions::forget(host, chats),
             window: &window,
         };
         remove_on_yes(&app, &id, removal, |data, secrets, host, _| {
@@ -3149,7 +3149,7 @@ pub async fn server_remove_host<R: Runtime>(
         let removal = Removal {
             what: Operation::Remove,
             behind: &behind,
-            question: &|host, behind| questions::remove(host, delete_volumes, behind),
+            question: &|host, chats, behind| questions::remove(host, chats, delete_volumes, behind),
             window: &window,
         };
         remove_on_yes(&app, &id, removal, |data, secrets, host, behind| {
@@ -3193,7 +3193,7 @@ struct Removal<'a> {
     what: Operation,
     /// Looks at what the removal would act on.
     behind: &'a dyn Fn(&HostRecord) -> Result<Behind, AppError>,
-    question: &'a dyn Fn(&HostSummary, Behind) -> Question,
+    question: &'a dyn Fn(&HostRecord, &store::WaitingChats, Behind) -> Question,
     /// The window that asked for it.
     window: &'a str,
 }
@@ -3213,43 +3213,39 @@ fn remove_on_yes<R: Runtime>(
 ) -> Result<Option<RemovalEnd>, AppError> {
     let (data, registry) = (app_data(app)?, connections_of(app)?);
     let id = id.trim();
-    let stored = || -> Result<Option<HostSummary>, AppError> {
-        let mut hosts = store::summaries(&data, |_| None).map_err(io_err)?;
-        hosts.retain(|h| h.host.id == id);
-        Ok(hosts.pop())
-    };
+    let stored = || store::find_with_waiting(&data, id).map_err(io_err);
     // what the user is asked about, and what the removal then works on
-    let subject = |host: &HostSummary, behind: Behind| {
+    let subject = |host: &HostRecord, chats: &store::WaitingChats, behind: Behind| {
         (
-            (removal.question)(host, behind),
-            host.host.host_id.clone(),
-            operation_keys(&host.host),
+            (removal.question)(host, chats, behind),
+            host.host_id.clone(),
+            operation_keys(host),
             behind,
         )
     };
     // gone already: there is nothing to ask about
-    let Some(host) = stored()? else {
+    let Some((host, chats)) = stored()? else {
         return Ok(Some(RemovalEnd::Removed));
     };
-    let keys = operation_keys(&host.host);
+    let keys = operation_keys(&host);
     // nothing a yes could not act on is asked
     registry.check_free(&keys)?;
-    let Some(held) = question_about(app, &host.host)? else {
+    let Some(held) = question_about(app, &host)? else {
         return Ok(None);
     };
     // Docker did not answer: the most the removal can do is what the user is asked about, and the
     // removal itself then says why it failed
-    let told = (removal.behind)(&host.host).unwrap_or(Behind::Own);
-    let asked = subject(&host, told);
+    let told = (removal.behind)(&host).unwrap_or(Behind::Own);
+    let asked = subject(&host, &chats, told);
     if !ask_user(app, &held, asked.0.clone(), &StopSignal::default())? {
         return Ok(Some(RemovalEnd::Kept));
     }
     let _only = registry.operate(removal.what, keys)?;
-    let Some(now) = stored()? else {
+    let Some((now, chats)) = stored()? else {
         return Ok(Some(RemovalEnd::Removed));
     };
-    let behind = (removal.behind)(&now.host);
-    if subject(&now, *behind.as_ref().unwrap_or(&told)) != asked {
+    let behind = (removal.behind)(&now);
+    if subject(&now, &chats, *behind.as_ref().unwrap_or(&told)) != asked {
         return Err(AppError::Refused(
             "This server changed meanwhile. Nothing was removed: try again.".into(),
         ));
@@ -3258,7 +3254,7 @@ fn remove_on_yes<R: Runtime>(
     let left = registry.leave_none_waiting(app, &data, id, removal.window);
     let done = left.map(|()| {
         let secrets = secrets_of(app)?;
-        remove(&data, &secrets, &now.host, behind?)
+        remove(&data, &secrets, &now, behind?)
     });
     if let Ok(Ok(())) = done {
         // stopping the container can take a minute: a call meanwhile connected again

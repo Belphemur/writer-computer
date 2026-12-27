@@ -972,14 +972,27 @@ pub fn create_note(
     dest: &Path,
     text: &str,
 ) -> Result<Option<String>, VaultOpError> {
+    create_note_shaped(root, rel, dest, text, None)
+}
+
+/// [`create_note`] with a `shape` of the final text, as in [`write_note_over_with`]. It is not asked
+/// when the name is taken.
+pub fn create_note_shaped(
+    root: &Path,
+    rel: &str,
+    dest: &Path,
+    text: &str,
+    shape: Option<&mut dyn FnMut(String) -> Result<String, VaultOpError>>,
+) -> Result<Option<String>, VaultOpError> {
     let _held = hold_note_writes(root);
-    let text = stamping_for(root, rel)
+    let stamped = stamping_for(root, rel)
         .and_then(|s| stamped_text(root, rel, dest, text, &s))
         .unwrap_or_else(|| text.to_string());
     // a link that holds the name is a name that is taken: nothing is made where it leads
     if taken(dest) {
         return Ok(None);
     }
+    let (text, _) = shape_text(text, stamped, shape)?;
     Ok(create_bytes(&settle(root, dest)?, text.as_bytes())?.then_some(text))
 }
 

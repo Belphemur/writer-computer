@@ -393,13 +393,6 @@ export type AgentsInstallReply = {
 	version: string,
 };
 
-/**  Chats of a vault that is not there: without it only the vault can be named. */
-export type AwayChats = {
-	/**  The vault's folder name. */
-	vault: string,
-	chats: number,
-};
-
 /**  How a changed file got on the card, i.e. how far its "before" can be trusted. */
 export type ChangeOrigin = 
 /**  An `Edit`/`MultiEdit`/`Write`/`NotebookEdit` call: a trusted pre-image, a diff, Undo. */
@@ -800,15 +793,8 @@ export type HostRecord = {
 	setup?: string | null,
 };
 
-/**  A configured host and what this desktop still owes it. */
+/**  A configured host as its row shows it. */
 export type HostSummary = {
-	/**  How many chats were given to the host and are not confirmed by it. */
-	waitingChats: number,
-	/**
-	 *  Those of them that cannot be taken back now, because their vault is not there (an unplugged
-	 *  disk).
-	 */
-	waitingAway: AwayChats[],
 	/**  The address the server had when it was paired, while the record names another one. */
 	addressWas?: string | null,
 	/**  What is being done to the server now, whichever window asked for it. */

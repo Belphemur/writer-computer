@@ -5787,6 +5787,11 @@ impl Moving {
         store::pending_gives(&self.data(), "host-1").unwrap().len()
     }
 
+    fn waiting(&self) -> store::WaitingChats {
+        let found = store::find_with_waiting(&self.data(), "host-1").unwrap();
+        found.unwrap().1
+    }
+
     fn move_to_host(&self) -> Result<serde_json::Value, String> {
         call(
             &self.app,
@@ -6467,8 +6472,9 @@ fn a_removed_host_leaves_no_chat_behind() {
     m.host_answers(GiveReply::Hangup);
     m.move_to_host().unwrap_err();
     let hosts = call(&m.app, "server_hosts_list", json!({})).unwrap();
-    assert_eq!(hosts[0]["waitingChats"], 1, "{hosts}");
     assert_eq!(hosts[0]["id"], "host-1");
+    // the question tells it, the page does not
+    assert!(!hosts.to_string().contains("waiting"), "{hosts}");
     let asked = ask_in(&m.app, false, || {});
     let remove = || {
         call(
@@ -6505,7 +6511,7 @@ fn a_removed_host_leaves_no_chat_behind() {
     assert!(m.within(2, || m.returned.lock().unwrap().len() == 1));
 }
 
-/// Forget with a chat whose vault is not there: the list names the vault, the host goes on the
+/// Forget with a chat whose vault is not there: the question names the vault, the host goes on the
 /// user's yes, and the chat stays as it is: on its disk, and recorded for the same server.
 #[test]
 fn a_host_is_forgotten_while_a_chats_vault_is_away() {
@@ -6514,16 +6520,12 @@ fn a_host_is_forgotten_while_a_chats_vault_is_away() {
     let m = Moving::new(true);
     m.host_answers(GiveReply::Hangup);
     m.move_to_host().unwrap_err();
-    let hosts = || call(&m.app, "server_hosts_list", json!({})).unwrap();
-    assert_eq!(hosts()[0]["waitingAway"], json!([]));
+    assert_eq!(m.waiting().away, []);
     let unplugged = m.root.with_extension("unplugged");
     std::fs::rename(&m.root, &unplugged).unwrap();
-    let name = m.root.file_name().unwrap().to_string_lossy();
-    assert_eq!(hosts()[0]["waitingChats"], 1);
-    assert_eq!(
-        hosts()[0]["waitingAway"],
-        json!([{"vault": name, "chats": 1}])
-    );
+    let vault = m.root.file_name().unwrap().to_string_lossy().into_owned();
+    let away = vec![store::AwayChats { vault, chats: 1 }];
+    assert_eq!(m.waiting(), store::WaitingChats { count: 1, away });
     let asked = ask_in(&m.app, true, || {});
     call(&m.app, "server_host_remove", json!({"id": "host-1"})).unwrap();
     let messages = asked.messages.lock().unwrap().clone();
@@ -7375,7 +7377,7 @@ fn a_give_waits_for_a_vault_that_is_away() {
         m.registry().deliver_pending(m.app.handle(), "host-1");
         std::thread::sleep(std::time::Duration::from_millis(700));
         let pending = m.pending();
-        let hosts = call(&m.app, "server_hosts_list", json!({})).unwrap();
+        let waiting = m.waiting();
         if empty {
             std::fs::remove_dir(&m.root).unwrap();
             std::fs::rename(&away, &m.root).unwrap();
@@ -7383,7 +7385,7 @@ fn a_give_waits_for_a_vault_that_is_away() {
             mode(0o755);
         }
         assert_eq!(pending, 1, "{case}");
-        assert_eq!(hosts[0]["waitingAway"][0]["chats"], 1, "{case}");
+        assert_eq!(waiting.away[0].chats, 1, "{case}");
         m.registry().deliver_pending(m.app.handle(), "host-1");
         assert!(m.within(10, || m.pending() == 0), "{case}");
         assert_eq!(m.meta().owner.as_deref(), Some("host-device"), "{case}");

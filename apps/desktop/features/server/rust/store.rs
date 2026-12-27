@@ -101,17 +101,12 @@ pub fn normalized_context(context: Option<&str>) -> Option<&str> {
         .filter(|c| !c.is_empty() && *c != "default")
 }
 
-/// A configured host and what this desktop still owes it.
+/// A configured host as its row shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSummary {
     #[serde(flatten)]
     pub host: HostRecord,
-    /// How many chats were given to the host and are not confirmed by it.
-    pub waiting_chats: usize,
-    /// Those of them that cannot be taken back now, because their vault is not there (an unplugged
-    /// disk).
-    pub waiting_away: Vec<AwayChats>,
     /// The address the server had when it was paired, while the record names another one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address_was: Option<String>,
@@ -129,9 +124,17 @@ pub enum HostOperation {
     Removing,
 }
 
-/// Chats of a vault that is not there: without it only the vault can be named.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+/// The chats this desktop gave to a host that did not confirm them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaitingChats {
+    pub count: usize,
+    /// Those of them that cannot be taken back now, because their vault cannot be read in full (an
+    /// unplugged disk, a folder or note that cannot be read).
+    pub away: Vec<AwayChats>,
+}
+
+/// Chats of a vault that cannot be read in full: without it only the vault can be named.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwayChats {
     /// The vault's folder name.
     pub vault: String,
@@ -383,38 +386,48 @@ pub fn address_paired(data_dir: &Path, id: &str) -> Result<(), String> {
     }
 }
 
-/// Every host with the chats that wait for it, and what `operation` says is done to it now.
-pub fn summaries(
+/// The host `id` with the chats that wait for it.
+pub fn find_with_waiting(
     data_dir: &Path,
-    operation: impl Fn(&str) -> Option<HostOperation>,
-) -> Result<Vec<HostSummary>, String> {
+    id: &str,
+) -> Result<Option<(HostRecord, WaitingChats)>, String> {
     let file = read_file(data_dir)?;
-    let all: Vec<&PendingGive> = file.pending_gives.iter().collect();
-    let gone_away = away(&all);
-    let waiting = |id: &str, gives: &[&PendingGive]| {
+    let Some(host) = file.hosts.into_iter().find(|h| h.id == id) else {
+        return Ok(None);
+    };
+    let gives: Vec<&PendingGive> = file.pending_gives.iter().filter(|g| g.host == id).collect();
+    let by_vault = |gives: &[&PendingGive]| {
         let mut chats: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-        for give in gives.iter().filter(|g| g.host == id) {
+        for give in gives {
             let vault = chats.entry(give.vault.clone()).or_default();
             vault.insert(give.chat_id.clone());
         }
         chats
     };
-    let named = |vault: &Path, chats: usize| AwayChats {
+    let named = |(vault, chats): (&PathBuf, &BTreeSet<String>)| AwayChats {
         vault: vault
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into(),
-        chats,
+        chats: chats.len(),
     };
+    let waiting = WaitingChats {
+        count: by_vault(&gives).values().map(BTreeSet::len).sum(),
+        away: by_vault(&away(&gives)).iter().map(named).collect(),
+    };
+    Ok(Some((host, waiting)))
+}
+
+/// Every host, with what `operation` says is done to it now.
+pub fn summaries(
+    data_dir: &Path,
+    operation: impl Fn(&str) -> Option<HostOperation>,
+) -> Result<Vec<HostSummary>, String> {
+    let file = read_file(data_dir)?;
     let hosts = file.hosts.iter().cloned();
     Ok(hosts
         .map(|host| HostSummary {
-            waiting_chats: waiting(&host.id, &all).values().map(BTreeSet::len).sum(),
-            waiting_away: waiting(&host.id, &gone_away)
-                .iter()
-                .map(|(vault, chats)| named(vault, chats.len()))
-                .collect(),
             address_was: file.paired_addresses.get(&host.id).cloned(),
             operation: operation(&host.id),
             host,

@@ -1440,8 +1440,6 @@ describe("server feature", () => {
     deviceId: "dev-1",
     version: "0.16.0",
     container: "writer-server",
-    waitingChats: 0,
-    waitingAway: [],
   };
   const CONFIG = {
     enabled: true,

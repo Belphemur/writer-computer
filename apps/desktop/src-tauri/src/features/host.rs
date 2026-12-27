@@ -47,6 +47,15 @@ impl HostGuard {
     pub(crate) fn host() -> Self {
         Self(RUNNING.replace(HostKind::Host))
     }
+
+    /// `f` for another thread, run there as the kind this thread has now.
+    pub(crate) fn carried<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let kind = RUNNING.get();
+        move || {
+            let _kind = Self(RUNNING.replace(kind));
+            f()
+        }
+    }
 }
 
 #[cfg(test)]
