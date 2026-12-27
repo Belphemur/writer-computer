@@ -325,7 +325,7 @@ fn repository_refusals(
             "a sync was interrupted: finish it first (writer git:sync)",
         ));
     }
-    let conflicted = git::conflicts::paths(root);
+    let conflicted = git::conflicts::paths(root).map_err(|e| CliError::fail(e.to_string()))?;
     if !conflicted.is_empty() {
         out.push(Refusal {
             reason: format!(

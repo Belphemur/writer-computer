@@ -217,19 +217,18 @@ pub fn scan(bytes: &[u8]) -> Option<String> {
 const PREFS: &str = "plugin-scan.json";
 
 /// The "Sync anyway" decisions: plugin id to the fingerprint it was allowed with.
-fn allowed(root: &Path) -> BTreeMap<String, String> {
-    super::read_local(root, PREFS)
-        .and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(&t).ok())
-        .unwrap_or_default()
+fn allowed(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    Ok(super::read_local(root, PREFS)?.unwrap_or_default())
 }
 
-/// Is this file held back: it holds a token-like value the user has not allowed?
+/// Is this file held back: it holds a token-like value the user has not allowed (none is, while
+/// the decisions cannot be read)?
 pub fn flagged(root: &Path, rel: &str, bytes: &[u8]) -> bool {
     let Some(id) = plugin_of(rel) else {
         return false;
     };
     match scan(bytes) {
-        Some(fp) => allowed(root).get(id) != Some(&fp),
+        Some(fp) => allowed(root).unwrap_or_default().get(id) != Some(&fp),
         None => false,
     }
 }
@@ -242,7 +241,7 @@ pub fn allow(root: &Path, id: &str) -> std::io::Result<()> {
     let Some(fp) = scan(&bytes) else {
         return Ok(());
     };
-    let mut map = allowed(root);
+    let mut map = allowed(root)?;
     map.insert(id.to_string(), fp);
     super::write_local(
         root,

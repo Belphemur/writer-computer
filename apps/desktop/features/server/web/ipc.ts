@@ -18,10 +18,6 @@ interface Later {
     /** The host runs another Writer version than this app's own image. */
     updateAvailable?: boolean | null;
   };
-  HostSummary: {
-    /** What the app is doing with this server now, whichever window or page asked for it. */
-    operation?: "starting" | "stopping" | "removing" | null;
-  };
 }
 /** A command the bindings already have keeps their signature, so a call that does not fit it is a
  *  type error. */
@@ -34,7 +30,7 @@ const later: LaterCommands = commands as LaterCommands;
 export const updateHost = later.serverUpdateHost ?? null;
 
 export type HostRecord = wire.HostRecord;
-export type HostSummary = wire.HostSummary & Later["HostSummary"];
+export type HostSummary = wire.HostSummary;
 export type HostPatch = wire.HostPatch;
 export type HostCheck = wire.HostCheck & Later["HostCheck"];
 export type HostInfo = wire.HostInfo;
@@ -60,17 +56,13 @@ export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
 export type ListedSecret = wire.ListedSecret;
 
-export const hostsList = (): Promise<HostSummary[]> => commands.serverHostsList();
-export const hostAdd = (
-  host: wire.HostRecord,
-  token: string | null = null,
-  pin: string | null = null,
-) => commands.serverHostAdd(host, token, pin);
+export const hostsList = () => commands.serverHostsList();
+/** The Docker contexts a new server is being set up in, which has no row in `hostsList` yet. */
+export const setups = () => commands.serverSetups();
 export const hostUpdate = (id: string, patch: wire.HostPatch) =>
   commands.serverHostUpdate(id, patch);
-/** Forgets the host here and leaves the server alone; `takeBack` as for `removeHost`. */
-export const hostRemove = (id: string, takeBack: boolean) =>
-  commands.serverHostRemove(id, takeBack);
+/** Forgets the host here and leaves the server alone; the app asks, as for `removeHost`. */
+export const hostRemove = (id: string) => commands.serverHostRemove(id);
 export const testConnection = (id: string) => commands.serverTestConnection(id);
 export const hostInfo = (id: string) => commands.serverInfo(id);
 export const pair = (name: string, address: string, pin: string, hostId: string, code: string) =>
@@ -107,6 +99,7 @@ export const loginStop = (loginId: string) => commands.serverLoginStop(loginId);
 export type LoginOutput = wire.LoginOutput;
 export type LoginFinished = wire.LoginFinished;
 export type StartPhase = wire.StartPhase;
+export type StartOf = wire.StartOf;
 const setupEvents = featureEvents<{
   "login-output": wire.LoginOutput;
   "login-finished": wire.LoginFinished;
@@ -130,11 +123,11 @@ export const stopSetup = (context: string | null) => commands.serverStopSetup(co
 export const startHost = (id: string) => commands.serverStartHost(id);
 /** Also ends a start of it that runs. */
 export const stopHost = (id: string) => commands.serverStopHost(id);
-/** `takeBack`: the chats that wait to be delivered to it are this computer's again, except those of
- *  a vault that is not there (`waitingAway`), which stay as they are. Without it the command refuses
- *  while some wait. */
-export const removeHost = (id: string, deleteVolumes: boolean, takeBack: boolean) =>
-  commands.serverRemoveHost(id, deleteVolumes, takeBack);
+/** The app asks first; false: the user said no. The question says what happens to the chats that wait
+ *  to be delivered to it: they are this computer's again, except those of a vault that is not there
+ *  (`waitingAway`), which stay as they are. */
+export const removeHost = (id: string, deleteVolumes: boolean) =>
+  commands.serverRemoveHost(id, deleteVolumes);
 
 export const followSubscribe = (
   hostId: string,

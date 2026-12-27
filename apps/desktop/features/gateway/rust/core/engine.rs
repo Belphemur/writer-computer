@@ -24,7 +24,8 @@ use super::transport::{
 };
 use crate::agent::backend::{self, AgentModel};
 use crate::agent::chat_store::{
-    self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, WindowWrites,
+    self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, Whereabouts,
+    WindowWrites,
 };
 use crate::agent::events::{
     PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnFinishReason,
@@ -845,6 +846,7 @@ impl Engine {
         let gateway_dir = data_dir.join("gateway");
         store::ensure_gateway_dir(&gateway_dir)?;
         let state = GatewayState::load(&gateway_dir)?;
+        chat_store::expect_chats(&root, state.chats.keys().map(String::as_str));
         transport.set_allowlist(&config.allowlist);
         // everything queued here waits for a session: with none, the outbox holds room actions
         // back without using up an attempt
@@ -5151,9 +5153,9 @@ impl Engine {
     // ---- archive/delete reconciliation -------------------------------------------------
 
     /// Reconcile every bound chat with its note: an archived note makes the room post
-    /// "Archived.", leave and move to `archived_rooms`; a deleted note (`chat_store::is_gone`)
-    /// posts "Deleted.", leaves and removes the binding. A vault that cannot be read changes
-    /// nothing: the next call looks again.
+    /// "Archived.", leave and move to `archived_rooms`; a deleted note
+    /// (`chat_store::whereabouts`, asked once for all of them) posts "Deleted.", leaves and removes
+    /// the binding. A vault that cannot be read changes nothing: the next call looks again.
     pub fn reconcile_chats(&mut self, now: u64) {
         let _ = now;
         #[cfg(test)]
@@ -5169,22 +5171,22 @@ impl Engine {
             .iter()
             .filter_map(|(chat, b)| b.active_room.clone().map(|r| (chat.clone(), r)))
             .collect();
-        for (chat_id, room_id) in bindings {
-            let path = match chat_store::find(&self.root, &chat_id) {
-                Ok(Some(p)) => p,
-                Ok(None) => {
-                    if chat_store::is_gone(&self.root, &chat_id).is_ok_and(|gone| gone) {
-                        self.deleted_chat(&chat_id, &room_id);
-                    }
+        let ids: Vec<&str> = bindings.iter().map(|(chat, _)| chat.as_str()).collect();
+        let places = chat_store::whereabouts(&self.root, &ids);
+        for ((chat_id, room_id), place) in bindings.iter().zip(places) {
+            let path = match place {
+                Whereabouts::At(path) => path,
+                Whereabouts::Gone => {
+                    self.deleted_chat(chat_id, room_id);
                     continue;
                 }
-                Err(_) => continue,
+                Whereabouts::Unknown(_) => continue,
             };
             let Ok(Some(meta)) = chat_store::meta_at(&path) else {
                 continue;
             };
             if meta.archived_at.is_some() {
-                self.archive_chat(&chat_id, &room_id);
+                self.archive_chat(chat_id, room_id);
             }
         }
         self.log_counter_deltas();

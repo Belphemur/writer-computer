@@ -11,14 +11,18 @@ const PHASES: Record<StartPhase, string> = {
 };
 export const phaseLabel = (phase: StartPhase | null) => PHASES[phase ?? "start"];
 
-/** Runs `start` and tells its phases, null once it is over. It listens before the start is asked for,
- *  or the first phase is missed; a start that cannot be followed still runs. */
+const isAbout = (told: ipc.StartOf, of: ipc.StartOf) =>
+  told.hostId === of.hostId && told.context === of.context;
+
+/** Runs the `start` of `of` and tells its phases, null once it is over. It listens before the start
+ *  is asked for, or the first phase is missed; a start that cannot be followed still runs. */
 export async function withStartProgress<T>(
+  of: ipc.StartOf,
   onPhase: (phase: StartPhase | null) => void,
   start: () => Promise<T>,
 ): Promise<T> {
   const stopListening = await ipc
-    .listenStartProgress((p) => onPhase(p.phase))
+    .listenStartProgress((p) => isAbout(p, of) && onPhase(p.phase))
     .catch(() => () => {});
   try {
     return await start();

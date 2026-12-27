@@ -6,15 +6,6 @@ import { describeFeatureIpc } from "@tests/helpers/feature-ipc";
 import manifest from "../feature.json";
 import * as ipc from "../web/ipc";
 
-const host = {
-  id: "h1",
-  name: "Studio",
-  address: "127.0.0.1:8443",
-  hostId: "host-1",
-  deviceId: "dev-1",
-  version: "0.16.0",
-  lastSeen: 1,
-};
 const patch = { name: "Renamed" };
 const input = {
   name: "Studio",
@@ -33,15 +24,9 @@ describeFeatureIpc({
   commands: manifest.rust.commands,
   calls: {
     server_hosts_list: { call: () => ipc.hostsList(), args: {} },
-    server_host_add: {
-      call: () => ipc.hostAdd(host, "tok1", "pin1"),
-      args: { host, token: "tok1", pin: "pin1" },
-    },
+    server_setups: { call: () => ipc.setups(), args: {} },
     server_host_update: { call: () => ipc.hostUpdate("h1", patch), args: { id: "h1", patch } },
-    server_host_remove: {
-      call: () => ipc.hostRemove("h1", true),
-      args: { id: "h1", takeBack: true },
-    },
+    server_host_remove: { call: () => ipc.hostRemove("h1"), args: { id: "h1" } },
     server_test_connection: { call: () => ipc.testConnection("h1"), args: { id: "h1" } },
     server_info: { call: () => ipc.hostInfo("h1"), args: { id: "h1" } },
     server_pair: {
@@ -114,8 +99,8 @@ describeFeatureIpc({
     server_start_host: { call: () => ipc.startHost("h1"), args: { id: "h1" } },
     server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },
     server_remove_host: {
-      call: () => ipc.removeHost("h1", true, true),
-      args: { id: "h1", deleteVolumes: true, takeBack: true },
+      call: () => ipc.removeHost("h1", true),
+      args: { id: "h1", deleteVolumes: true },
     },
     server_follow_subscribe: {
       call: () => ipc.followSubscribe("h1", "c1", 5, "s1"),

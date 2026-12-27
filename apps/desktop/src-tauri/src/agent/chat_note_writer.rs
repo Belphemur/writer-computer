@@ -5,7 +5,7 @@
 //! of its own beyond the injected clock; never logs note contents.
 
 use super::chat_fold::{self, BuildChat, NoteState, SentMessage};
-use super::chat_store::{self, ChatStoreError, ExpectedWriter, Writes};
+use super::chat_store::{self, ChatStoreError, ExpectedWriter, Whereabouts, Writes};
 use super::events::AgentEvent;
 use super::ports::ChatSessionInfo;
 use crate::features::scope::Spawner;
@@ -40,6 +40,19 @@ fn is_final(err: &ChatStoreError, expects_owner: bool, failures: u32, closing: b
         ChatStoreError::NotFound(_) => expects_owner && (closing || failures >= GONE_AFTER),
         ChatStoreError::Invalid(_) | ChatStoreError::Io(_) => false,
     }
+}
+
+/// How long a write that failed `failures` times in a row waits. A vault that cannot be read can be
+/// away for hours, and each try looks through all of it.
+fn retry_after(err: &ChatStoreError, failures: u32) -> Duration {
+    let longest = if err.save_reason() == chat_store::VAULT_UNREADABLE {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(2)
+    };
+    Duration::from_millis(50)
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(10))
+        .min(longest)
 }
 
 /// One slot's lifecycle under the writer mutex: `Replacing` and `Closing` refuse new updates
@@ -576,6 +589,41 @@ impl Drop for WorkerGuard {
     }
 }
 
+fn write_note(shared: &Shared, job: &SaveJob) -> Result<(), ChatStoreError> {
+    let writes = (shared.writes_for)(&job.label);
+    let marks: &dyn Writes = writes.as_ref();
+    let existed = job.expected.owner.is_some();
+    if existed {
+        // one look through the vault says it all, also why there is no note to write to
+        match chat_store::whereabouts(&shared.root, &[&job.chat_id]).remove(0) {
+            Whereabouts::At(_) => {}
+            Whereabouts::Gone => {
+                return Err(ChatStoreError::NotFound(
+                    "the chat note was deleted".to_string(),
+                ))
+            }
+            Whereabouts::Unknown(e) => return Err(e),
+        }
+    }
+    chat_store::check_device_owner(&shared.root, &job.chat_id, shared.device.as_deref())
+        .and_then(|()| {
+            chat_store::save_with(
+                &shared.root,
+                &job.chat_id,
+                &job.markdown,
+                Some(job.title_hint.as_str()),
+                &job.expected,
+                marks,
+            )
+        })
+        .map(drop)
+        .map_err(|e| match existed {
+            // it went away since the look
+            true => chat_store::confirm_gone(&shared.root, &job.chat_id, e),
+            false => e,
+        })
+}
+
 fn worker(shared: Arc<Shared>) {
     let _guard = WorkerGuard(Arc::clone(&shared));
     loop {
@@ -631,43 +679,27 @@ fn worker(shared: Arc<Shared>) {
         if let Some(job) = job {
             // a panicking write becomes a failed write, not a dead worker leaving `writing` true
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let writes = (shared.writes_for)(&job.label);
-                let marks: &dyn Writes = writes.as_ref();
-                match chat_store::check_device_owner(
-                    &shared.root,
-                    &job.chat_id,
-                    shared.device.as_deref(),
-                ) {
-                    Ok(()) => chat_store::save_with(
-                        &shared.root,
-                        &job.chat_id,
-                        &job.markdown,
-                        Some(job.title_hint.as_str()),
-                        &job.expected,
-                        marks,
-                    ),
-                    Err(e) => Err(e),
-                }
-                .map_err(|e| {
-                    if job.expected.owner.is_some() {
-                        chat_store::confirm_gone(&shared.root, &job.chat_id, e)
-                    } else {
-                        e
-                    }
-                })
+                write_note(&shared, &job)
             }))
             .unwrap_or_else(|_| {
                 log::error!(target: "agent", "agent: chat note write panicked");
                 Err(ChatStoreError::Io("the chat note write panicked".into()))
             });
-            if let Err(e) = &result {
-                log::warn!(target: "agent", "agent: chat note write failed ({})", e.save_reason());
-            }
             // what the change of state is, told once the lock is released
             let mut told: Option<Option<ChatStoreError>> = None;
             let mut g = shared.lock();
             let refused = matches!(&result, Err(ChatStoreError::OwnershipChanged { .. }));
             let err = result.err();
+            if let Some(reason) = err.as_ref().map(ChatStoreError::save_reason) {
+                let before = g
+                    .slots
+                    .get(&job.chat_id)
+                    .and_then(|s| s.last_error.as_ref());
+                // the retries of one failure are one line
+                if before.map(ChatStoreError::save_reason) != Some(reason) {
+                    log::warn!(target: "agent", "agent: chat note write failed ({reason})");
+                }
+            }
             if refused {
                 // the note belongs to another device: drop the slot so nothing more lands in it
                 if let Some(slot) = g.slots.get_mut(&job.chat_id) {
@@ -691,14 +723,9 @@ fn worker(shared: Arc<Shared>) {
                         if slot.failures >= REPORT_AFTER {
                             told = Some(Some(e.clone()));
                         }
-                        let exp = slot.failures.saturating_sub(1).min(6);
                         // a write no retry can change waits for the chat's next change
-                        delay =
-                            (!is_final(e, slot.owner.is_some(), slot.failures, false)).then(|| {
-                                Duration::from_millis(50)
-                                    .saturating_mul(1u32 << exp)
-                                    .min(Duration::from_secs(2))
-                            });
+                        delay = (!is_final(e, slot.owner.is_some(), slot.failures, false))
+                            .then(|| retry_after(e, slot.failures));
                     } else {
                         slot.failures = 0;
                         told = Some(None);

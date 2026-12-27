@@ -1187,6 +1187,22 @@ fn a_save_reason_names_the_kind_and_never_the_path() {
     }
 }
 
+/// A vault can be away for hours, and each try looks through all of it.
+#[test]
+fn a_write_waits_longer_for_a_vault_that_is_away_than_for_a_busy_file() {
+    let away = ChatStoreError::Io(chat_store::VAULT_UNREADABLE.into());
+    let busy = ChatStoreError::Io("busy".into());
+    for err in [&away, &busy] {
+        assert_eq!(retry_after(err, 1), Duration::from_millis(50));
+        assert_eq!(retry_after(err, 6), Duration::from_millis(1_600));
+    }
+    assert_eq!(retry_after(&busy, 7), Duration::from_secs(2));
+    assert_eq!(retry_after(&away, 8), Duration::from_millis(6_400));
+    for failures in [11, u32::MAX] {
+        assert_eq!(retry_after(&away, failures), Duration::from_secs(30));
+    }
+}
+
 /// A disk that was unplugged is no deleted note: what was said is kept, and written when it is
 /// back, also by a chat that is closed meanwhile.
 #[test]

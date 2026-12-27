@@ -7608,6 +7608,59 @@ fn a_vault_that_is_away_deletes_no_chat() {
     assert!(h.engine.state().active_room_of(&chat).is_none());
 }
 
+/// A reconcile runs every minute for as long as a vault cannot be read: one walk for all the chats
+/// that are missing, and one line in the log for a vault too large to walk.
+#[test]
+fn a_reconcile_walks_the_vault_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = pair_and_ready();
+    let root = h.root.clone();
+    let mut chats = Vec::new();
+    for i in 0..3 {
+        let (chat, room) = new_chat(&mut h, T + i, "");
+        std::fs::remove_file(chat_store::find(&root, &chat).unwrap().unwrap()).unwrap();
+        chats.push((chat, room));
+    }
+    let locked = root.join("Locked");
+    std::fs::create_dir(&locked).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let root_user = std::fs::read_dir(&locked).is_ok();
+    let stopped = || {
+        let lines = crate::logging::test_records();
+        let line = "directory walk stopped at 1 folders";
+        lines.iter().filter(|l| l.contains(line)).count()
+    };
+    chat_store::WALKS.set(0);
+    if !root_user {
+        h.engine.reconcile_chats(T + 1_000);
+        assert_eq!(chat_store::WALKS.get(), 1);
+    }
+    chat_store::WALK_LIMIT.set(Some(1));
+    let before = stopped();
+    for i in 0..10 {
+        h.engine.reconcile_chats(T + 2_000 + i);
+    }
+    let after = stopped();
+    chat_store::WALK_LIMIT.set(None);
+    assert_eq!(after - before, 1);
+    for (chat, room) in &chats {
+        assert_eq!(h.engine.state().active_room_of(chat), Some(room.as_str()));
+    }
+    // readable again: they are deleted, all found so in one walk
+    mode(0o755);
+    chat_store::WALKS.set(0);
+    h.engine.reconcile_chats(T + 3_000);
+    assert_eq!(chat_store::WALKS.get(), 1);
+    h.run_for(T + 3_001, 70);
+    for (chat, room) in &chats {
+        assert_eq!(sent_in(&h, room).last().unwrap(), "Deleted.");
+        assert!(h.engine.state().active_room_of(chat).is_none());
+    }
+}
+
 /// With no chat to ask about, the vault's folder itself is: one that is missing, or a link that took
 /// its place, is not the vault, and "No chats." would be an answer about something else.
 #[test]

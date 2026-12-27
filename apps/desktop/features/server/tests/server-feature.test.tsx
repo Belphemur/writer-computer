@@ -11,7 +11,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), e
 
 const ipc = vi.hoisted(() => ({
   hostsList: vi.fn(),
-  hostAdd: vi.fn(),
+  setups: vi.fn(),
   hostUpdate: vi.fn(),
   hostRemove: vi.fn(),
   secretsList: vi.fn(),
@@ -106,7 +106,7 @@ let emitLoginFinished: (p: {
   ok: boolean;
   error: string | null;
 }) => void = () => {};
-let emitStartProgress: (p: { phase: string }) => void = () => {};
+let emitStartProgress: (p: { phase: string; hostId?: string; context?: string }) => void = () => {};
 /** The stored servers changed, or an operation on one began or ended. */
 let hostsChanged: () => void = () => {};
 /** The secret-entry window stored a value. */
@@ -124,6 +124,7 @@ beforeEach(() => {
   confirmAction.mockReset().mockResolvedValue(true);
   gatewayQueue.clear();
   ipc.hostsList.mockResolvedValue([]);
+  ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
   ipc.loginStart.mockResolvedValue("login-1");
   ipc.loginInput.mockResolvedValue(null);
@@ -1675,10 +1676,14 @@ describe("server feature", () => {
     expect(pending()).toBe("Starting…");
     const seen: (string | null)[] = [];
     for (const phase of ["pull", "start", "open-vault", "pair"]) {
-      act(() => emitStartProgress({ phase }));
+      act(() => emitStartProgress({ phase, context: "default" }));
       seen.push(pending());
     }
     expect(seen).toEqual(["Downloading image…", "Starting…", "Opening vault…", "Pairing…"]);
+    // another server that starts, or is set up elsewhere, says nothing about this one
+    act(() => emitStartProgress({ phase: "pull", hostId: "h1" }));
+    act(() => emitStartProgress({ phase: "pull", context: "remote" }));
+    expect(pending()).toBe("Pairing…");
   });
 
   it("opens the sign-in page a login printed", async () => {
@@ -1709,7 +1714,7 @@ describe("server feature", () => {
     });
     expect(start.textContent).toBe("Starting…");
     await flush();
-    act(() => emitStartProgress({ phase: "open-vault" }));
+    act(() => emitStartProgress({ phase: "open-vault", hostId: "h1" }));
     const phase = start.textContent;
     ipc.testConnection.mockResolvedValue({ status: "connected" });
     await act(async () => started(null));
@@ -1822,59 +1827,56 @@ describe("server feature", () => {
     await click("[data-server-remove-menu=h1]");
     expect(at("[data-server-remove-panel=h1]")!.textContent).toContain("Delete volumes");
     act(() => root.render(<></>));
-    ipc.removeHost.mockResolvedValue(null);
     await showHost({}, { ...STUDIO, container: null });
     expect(at("[data-server-stop=h1]")).toBeNull();
     await click("[data-server-remove-menu=h1]");
     expect(at("[data-server-remove-panel=h1]")!.textContent).not.toContain("Delete volumes");
-    confirmAction.mockClear();
-    await click("[data-server-remove=h1]");
-    expect(confirmAction).toHaveBeenCalledWith(
-      "Remove Studio? The server itself keeps running.",
-      "Remove host",
-      "remove-server-host:h1",
-    );
-    expect(ipc.removeHost).toHaveBeenCalledWith("h1", false, false);
   });
 
-  describe("a server chats wait for", () => {
-    const openRemove = async (waitingChats: number) => {
-      ipc.removeHost.mockResolvedValue(null);
-      await showHost({ status: "offline" }, STUDIO);
-      // one was moved since the rows were read
-      ipc.hostsList.mockResolvedValue([{ ...STUDIO, waitingChats }]);
-      await click("[data-server-remove-menu=h1]");
-    };
+  it("the app asks about a removal: the page asks once, and a no changes nothing", async () => {
+    let answer: (yes: boolean) => void = () => {};
+    ipc.removeHost.mockImplementation(() => new Promise((r) => (answer = r)));
+    await showHost();
+    await click("[data-server-remove-menu=h1]");
+    const remove = "[data-server-remove=h1]";
+    await click(remove);
+    await click(remove);
+    expect(ipc.removeHost.mock.calls).toEqual([["h1", false]]);
+    // nothing is under way while the question is open
+    expect(at(remove)!.textContent).toBe("Remove");
+    expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => answer(false));
+    expect(at("[data-server-row=h1]")).not.toBeNull();
+    expect(at("[data-server-stuck=h1]")).toBeNull();
+    expect(at("[data-server-settings] > [role=alert]")).toBeNull();
+    // it can be asked again, and after a yes the row says what runs, then goes
+    await click(remove);
+    ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: "removing" }]);
+    await act(async () => hostsChanged());
+    expect(at(remove)!.textContent).toBe("Removing…");
+    ipc.hostsList.mockResolvedValue([]);
+    await act(async () => answer(true));
+    await flush();
+    expect(at("[data-server-row=h1]")).toBeNull();
+    expect(confirmAction).not.toHaveBeenCalled();
+  });
 
-    it("Remove says how many come back, and takes them back on the one confirmation", async () => {
-      for (const [count, line] of [
-        [1, " 1 chat it has not received comes back to this computer."],
-        [2, " 2 chats it has not received come back to this computer."],
-      ] as const) {
-        confirmAction.mockClear();
-        await openRemove(count);
-        await click("[data-server-remove=h1]");
-        expect(confirmAction.mock.calls).toEqual([
-          [
-            `Remove Studio? Its volumes are kept, including the agent logins.${line}`,
-            "Remove host",
-            "remove-server-host:h1",
-          ],
-        ]);
-        expect(ipc.removeHost).toHaveBeenLastCalledWith("h1", false, true);
-        act(() => root.render(<></>));
-      }
-    });
-
-    it("nothing is removed or taken back without a yes", async () => {
-      for (const answer of [false, null]) {
-        confirmAction.mockResolvedValue(answer);
-        await openRemove(2);
-        await click("[data-server-remove=h1]");
-        expect(ipc.removeHost).not.toHaveBeenCalled();
-        act(() => root.render(<></>));
-      }
-    });
+  it("a setup whose dialog is closed is shown, can be stopped, and its server is listed", async () => {
+    ipc.setups.mockResolvedValue(["remote"]);
+    render(<ServerSection />);
+    await flush();
+    const row = "[data-server-setting-up=remote]";
+    expect(at(row)!.textContent).toBe("Setting up a server in remote…Stop");
+    await click(`${row} button`);
+    expect(ipc.stopSetup.mock.calls).toEqual([["remote"]]);
+    // it ended by itself: the new server is read and checked
+    ipc.setups.mockResolvedValue([]);
+    ipc.hostsList.mockResolvedValue([STUDIO]);
+    ipc.testConnection.mockResolvedValue({ status: "connected" });
+    await act(async () => hostsChanged());
+    await flush();
+    expect(at(row)).toBeNull();
+    expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
   });
 
   it("the row and Done say what keeps a server from working, the gravest first", async () => {
@@ -2235,28 +2237,6 @@ describe("server feature", () => {
     });
   });
 
-  it("a yes to Remove or Forget that another action overtook is not applied, and says so", async () => {
-    ipc.stopHost.mockImplementation(() => new Promise(() => {}));
-    ipc.removeHost.mockRejectedValue(new Error("Docker did not answer in time"));
-    for (const what of ["remove", "forget"]) {
-      await showHost({}, { ...STUDIO, waitingChats: 1 });
-      await click("[data-server-remove-menu=h1]");
-      if (what === "forget") await click("[data-server-remove=h1]");
-      ipc.removeHost.mockClear();
-      let answer: (yes: boolean) => void = () => {};
-      confirmAction.mockImplementationOnce(() => new Promise((r) => (answer = r)));
-      await click(`[data-server-${what}=h1]`);
-      await click("[data-server-stop=h1]");
-      await act(async () => answer(true));
-      expect(ipc.removeHost).not.toHaveBeenCalled();
-      expect(ipc.hostRemove).not.toHaveBeenCalled();
-      expect(at("[data-server-settings] > [role=alert]")!.textContent).toBe(
-        "Another action is running. Try again when it ends.",
-      );
-      act(() => root.render(<></>));
-    }
-  });
-
   describe("Secrets of a server", () => {
     const openSecrets = async (list: object[]) => {
       ipc.secretsList.mockResolvedValue(list);
@@ -2528,7 +2508,7 @@ describe("server feature", () => {
   it("the first phase of a start is not missed, and a start needs no progress to run", async () => {
     setLoginsMocks();
     ipc.startAndPair.mockImplementation(() => {
-      emitStartProgress({ phase: "pull" });
+      emitStartProgress({ phase: "pull", context: "default" });
       return new Promise(() => {});
     });
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -2547,7 +2527,7 @@ describe("server feature", () => {
 
   it("a host whose Remove fails can be forgotten", async () => {
     ipc.removeHost.mockRejectedValue(new Error("Docker did not answer in time"));
-    ipc.hostRemove.mockResolvedValue(null);
+    ipc.hostRemove.mockResolvedValue(true);
     await showHost();
     expect(at("[data-server-forget=h1]")).toBeNull();
     await click("[data-server-remove-menu=h1]");
@@ -2556,42 +2536,8 @@ describe("server feature", () => {
     expect(at("[data-server-stuck=h1]")!.textContent).toContain("may still be running");
     ipc.hostsList.mockResolvedValue([]);
     await click("[data-server-forget=h1]");
-    expect(ipc.hostRemove).toHaveBeenCalledWith("h1", false);
+    expect(ipc.hostRemove.mock.calls).toEqual([["h1"]]);
     expect(at("[data-server-row=h1]")).toBeNull();
     expect(container.textContent).not.toContain("Docker did not answer in time");
-  });
-
-  it("a host chats of a missing vault wait for is forgotten on one yes that names the vault", async () => {
-    ipc.removeHost.mockRejectedValue(new Error("Docker did not answer in time"));
-    ipc.hostRemove.mockResolvedValue(null);
-    const waiting = {
-      ...STUDIO,
-      waitingChats: 4,
-      waitingAway: [
-        { vault: "Work", chats: 2 },
-        { vault: "Home", chats: 1 },
-      ],
-    };
-    await showHost({}, waiting);
-    await click("[data-server-remove-menu=h1]");
-    await click("[data-server-remove=h1]");
-    const text =
-      '1 chat it has not received comes back to this computer. 2 chats in "Work" cannot come back: that vault is not here. 1 chat in "Home" cannot come back: that vault is not here.';
-    expect(confirmAction).toHaveBeenLastCalledWith(
-      `Remove Studio? Its volumes are kept, including the agent logins. ${text}`,
-      "Remove host",
-      "remove-server-host:h1",
-    );
-    confirmAction.mockClear().mockResolvedValueOnce(false);
-    await click("[data-server-forget=h1]");
-    expect(ipc.hostRemove).not.toHaveBeenCalled();
-    await click("[data-server-forget=h1]");
-    expect(confirmAction).toHaveBeenCalledTimes(2);
-    expect(confirmAction).toHaveBeenLastCalledWith(
-      `Forget Studio? ${text}`,
-      "Forget server",
-      "forget-server-host:h1",
-    );
-    expect(ipc.hostRemove.mock.calls).toEqual([["h1", true]]);
   });
 });

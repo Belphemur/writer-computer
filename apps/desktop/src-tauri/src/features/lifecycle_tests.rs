@@ -1193,10 +1193,11 @@ fn a_failing_feature_on_a_test_host_runs_its_cleanup() {
     assert!(is_live_host(&host, "failing"));
     assert!(features.points.extended_by(POINT.id, "failing"));
     super::fail_with(&features, &host, "failing", "test", false);
-    wait_for("the failed feature is released", || {
+    // (released first, retracted after it, on the failure's own thread)
+    wait_for("the failed feature is released and retracted", || {
         !lifecycle::is_started(&features, "failing")
+            && !features.points.extended_by(POINT.id, "failing")
     });
-    assert!(!features.points.extended_by(POINT.id, "failing"));
 }
 
 /// A host whose `Host::features()` reports `None` or a different runtime never has the failing

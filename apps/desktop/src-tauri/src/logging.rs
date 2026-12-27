@@ -44,7 +44,6 @@ const DEFAULT_LEVEL: LevelFilter = LevelFilter::INFO;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Buffered lines before the queue starts dropping instead of blocking.
 const QUEUE_LINES: usize = 8192;
-const MAX_VAULT_ROOTS: usize = 32;
 
 // ---------- Location ----------
 
@@ -166,7 +165,9 @@ pub fn level_setting(settings: &crate::config::Settings) -> Option<String> {
 
 static VAULT_ROOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Remembers an open vault root so its absolute path is logged as `<vault>`.
+/// Remembers an open vault root so its absolute path is logged as `<vault>`. None is ever dropped:
+/// a vault opened long ago can still be open, and there are only as many as the user opened in this
+/// run.
 pub fn register_vault_root(root: &Path) {
     let root = root.to_string_lossy().trim_end_matches('/').to_string();
     if root.len() < 2 {
@@ -178,13 +179,10 @@ pub fn register_vault_root(root: &Path) {
     );
 }
 
-/// The last [`MAX_VAULT_ROOTS`] opened are kept: the vault just opened is always one of them.
 fn remember_root(roots: &mut Vec<String>, root: String) {
-    roots.retain(|known| *known != root);
-    if roots.len() == MAX_VAULT_ROOTS {
-        roots.remove(0);
+    if !roots.contains(&root) {
+        roots.push(root);
     }
-    roots.push(root);
 }
 
 fn secret_patterns() -> &'static [(regex_lite::Regex, &'static str)] {
@@ -839,18 +837,19 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// However many vaults were opened before it, the path of the one just opened is not logged.
+    /// However many vaults are opened before or after it, the path of an open one is not logged.
     #[test]
-    fn the_vault_opened_last_is_always_redacted() {
+    fn every_vault_opened_in_this_run_is_redacted() {
         let mut roots = Vec::new();
-        for i in 0..MAX_VAULT_ROOTS {
-            remember_root(&mut roots, format!("/v/{i}"));
+        for i in 0..100 {
+            remember_root(&mut roots, format!("/v/n{i}/notes"));
         }
-        remember_root(&mut roots, "/v/0".into()); // opened again: not the oldest any more
-        remember_root(&mut roots, "/v/new".into());
-        assert_eq!(roots.len(), MAX_VAULT_ROOTS);
-        assert_eq!(redact_with("/v/new/a.md", None, &roots), "<vault>/a.md");
-        assert!(roots.contains(&"/v/0".to_string()) && !roots.contains(&"/v/1".to_string()));
+        remember_root(&mut roots, "/v/n0/notes".into());
+        assert_eq!(roots.len(), 100, "each once");
+        for i in [0, 50, 99] {
+            let path = format!("/v/n{i}/notes/a.md");
+            assert_eq!(redact_with(&path, None, &roots), "<vault>/a.md");
+        }
     }
 
     /// Waits for the worker thread to have written `n` lines (it runs behind a queue).

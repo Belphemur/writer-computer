@@ -47,10 +47,10 @@ pub struct Book {
 
 const FILE: &str = "conflicts.json";
 
-pub fn read(root: &Path) -> Book {
-    super::read_local(root, FILE)
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+/// The book, empty when there is none; an error when it is there and cannot be read (the vault is
+/// then paused, `state::paused`).
+pub fn read(root: &Path) -> io::Result<Book> {
+    Ok(super::read_local(root, FILE)?.unwrap_or_default())
 }
 
 /// Writes the book atomically (removes the file when it holds nothing). Callers hold the
@@ -84,7 +84,7 @@ pub fn open_among(book: &Book, pending: &[super::Change]) -> Vec<Record> {
 /// Forgets the conflicts the user settled outside the merge view. Run under the write lock, by
 /// the commits and the sync, never by a status read.
 pub fn forget_settled(root: &Path, pending: &[super::Change]) -> io::Result<()> {
-    let mut book = read(root);
+    let mut book = read(root)?;
     let open = open_among(&book, pending);
     if open.len() != book.files.len() {
         book.files = open;
@@ -94,13 +94,18 @@ pub fn forget_settled(root: &Path, pending: &[super::Change]) -> io::Result<()> 
 }
 
 /// The conflicted paths (never committed).
-pub fn paths(root: &Path) -> Vec<String> {
-    read(root).files.into_iter().map(|r| r.path).collect()
+pub fn paths(root: &Path) -> io::Result<Vec<String>> {
+    Ok(read(root)?.files.into_iter().map(|r| r.path).collect())
+}
+
+/// Is `path` in conflict? Every file is while the book cannot be read: nobody can tell which.
+pub fn is_conflicted(root: &Path, path: &str) -> bool {
+    paths(root).map_or(true, |all| all.iter().any(|p| p == path))
 }
 
 /// The user resolved `path` (or it is gone): forget its conflict.
 pub fn clear(root: &Path, path: &str) -> io::Result<()> {
-    let mut book = read(root);
+    let mut book = read(root)?;
     let before = book.files.len();
     book.files.retain(|r| r.path != path);
     if book.files.len() != before {
@@ -110,13 +115,13 @@ pub fn clear(root: &Path, path: &str) -> io::Result<()> {
 }
 
 /// The record of one conflicted file.
-pub fn find(root: &Path, path: &str) -> Option<Record> {
-    read(root).files.into_iter().find(|r| r.path == path)
+pub fn find(root: &Path, path: &str) -> io::Result<Option<Record>> {
+    Ok(read(root)?.files.into_iter().find(|r| r.path == path))
 }
 
 /// Forget one binary's copy notice (the user chose what to keep).
 pub fn clear_copy(root: &Path, path: &str) -> io::Result<()> {
-    let mut book = read(root);
+    let mut book = read(root)?;
     let before = book.copies.len();
     book.copies.retain(|(p, _)| p != path);
     if book.copies.len() != before {
@@ -127,7 +132,7 @@ pub fn clear_copy(root: &Path, path: &str) -> io::Result<()> {
 
 /// Forget the copies and restored notices ("Dismiss" in the panel).
 pub fn dismiss_notices(root: &Path) -> io::Result<()> {
-    let mut book = read(root);
+    let mut book = read(root)?;
     book.copies.clear();
     book.restored.clear();
     book.refused.clear();

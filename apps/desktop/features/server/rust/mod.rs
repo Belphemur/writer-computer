@@ -11,6 +11,7 @@ pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
 mod login;
+mod questions;
 pub(crate) mod store;
 mod terminal;
 
@@ -44,6 +45,13 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
         if let Some(registry) = weak_connections.upgrade() {
             registry.stop_all();
         }
+    });
+    let told = app.clone();
+    connections.on_operation(move || commands::hosts_changed(&told));
+    let weak_connections = std::sync::Arc::downgrade(&connections);
+    scope.busy_probe(move || {
+        let starting = weak_connections.upgrade()?.is_starting();
+        starting.then(|| "a server that is starting".to_string())
     });
     // off the main thread: the host list and the keychain are read there
     let app = app.clone();

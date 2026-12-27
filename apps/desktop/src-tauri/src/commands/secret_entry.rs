@@ -5,8 +5,10 @@
 //! grants them, to windows labelled `secret-entry-*`; no main window's capability lists them. Each
 //! one also checks the calling window's label against the request it was opened for. The page the
 //! window loads (`secret-entry.html`) imports no plugin host (a test pins its import graph). The
-//! value moves from that page to the keyring in `submit` and goes nowhere else; the window that
-//! asked hears `secret-entry:done` with a name and a flag.
+//! value moves from that page to where the request sends it (the keyring, or the server it is for) in
+//! `submit` and goes nowhere else; the window that asked hears `secret-entry:done` with a name and a
+//! flag, or `secret-entry:failed` with a name and a reason when the save fails after its window was
+//! cancelled.
 
 use super::blocking;
 use super::confirm::ConfirmPort;

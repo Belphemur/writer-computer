@@ -12,7 +12,7 @@
   "rust": {
     "commands": [
       "server_hosts_list",
-      "server_host_add",
+      "server_setups",
       "server_host_update",
       "server_host_remove",
       "server_test_connection",

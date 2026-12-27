@@ -74,18 +74,26 @@ pub struct Switches {
     pub global: Off,
 }
 
-fn parse(text: &str) -> Off {
-    match serde_json::from_str::<File>(text) {
-        Ok(f) if f.version == VERSION => Off {
-            entries: f.off.into_iter().collect(),
-            unknown: false,
-        },
-        // an unreadable file never switches anything off by guess; the next write replaces it
-        _ => {
-            log::warn!("skills: a switch file is not valid and is ignored");
-            Off::default()
-        }
+/// The entries of the file `name`. One of another version is as unknown as one that does not read.
+fn entries(name: &str, file: File) -> Result<Off, String> {
+    if file.version != VERSION {
+        return Err(format!("{name} is of another version of Writer"));
     }
+    Ok(Off {
+        entries: file.off.into_iter().collect(),
+        unknown: false,
+    })
+}
+
+/// What a chat is handed of a switch file: every skill off when it cannot be read.
+fn or_all_off(read: Result<Off, String>) -> Off {
+    read.unwrap_or_else(|e| {
+        log::warn!("skills: a switch file cannot be read, its skills are off: {e}");
+        Off {
+            entries: BTreeSet::new(),
+            unknown: true,
+        }
+    })
 }
 
 fn render(off: &Off) -> Result<String, String> {
@@ -116,21 +124,17 @@ fn ensure_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn read_vault(root: &Path) -> Off {
-    load_vault(root).unwrap_or_else(|_| {
-        log::warn!("skills: the vault's switch file cannot be read: its skills are off");
-        Off {
-            entries: BTreeSet::new(),
-            unknown: true,
-        }
-    })
+    or_all_off(load_vault(root))
 }
 
-/// The vault's switches for a write of them: an error for a file that cannot be read, which is
-/// never replaced.
+/// The vault's switches for a write of them: an error for a file that cannot be read or is not one,
+/// which is never replaced.
 fn load_vault(root: &Path) -> Result<Off, String> {
-    vault_ops::read_settings(root, VAULT_FILE, u64::MAX)
-        .map(|text| text.map(|t| parse(&t)).unwrap_or_default())
-        .map_err(|e| e.to_string())
+    match vault_ops::read_json_settings(root, VAULT_FILE, u64::MAX) {
+        Ok(Some(file)) => entries(VAULT_FILE, file),
+        Ok(None) => Ok(Off::default()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Switches the skill whose folder is `rel_dir` (vault-relative, forward slashes) on or off.
@@ -144,15 +148,24 @@ pub fn set_vault(root: &Path, rel_dir: &str, on: bool) -> Result<(), String> {
 }
 
 pub fn read_global(data_dir: &Path) -> Off {
-    fs::read_to_string(data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE))
-        .map(|t| parse(&t))
-        .unwrap_or_default()
+    or_all_off(load_global(data_dir))
+}
+
+/// [`load_vault`] of the global switches.
+fn load_global(data_dir: &Path) -> Result<Off, String> {
+    match fs::read_to_string(data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE)) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|_| format!("{GLOBAL_FILE} is not valid JSON"))
+            .and_then(|file| entries(GLOBAL_FILE, file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Off::default()),
+        Err(e) => Err(format!("{GLOBAL_FILE}: {e}")),
+    }
 }
 
 /// Switches the global skill `name` on or off.
 pub fn set_global(data_dir: &Path, name: &str, on: bool) -> Result<(), String> {
     let _guard = locked();
-    let mut off = read_global(data_dir);
+    let mut off = load_global(data_dir)?;
     if !off.set(name, on) {
         return Ok(());
     }
@@ -247,13 +260,24 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_file_switches_nothing_off_and_the_next_write_replaces_it() {
-        let t = tempfile::tempdir().unwrap();
+    fn a_bad_file_keeps_every_skill_off_and_is_not_replaced() {
+        let (t, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         fs::create_dir(t.path().join(".writer")).unwrap();
-        fs::write(t.path().join(VAULT_FILE), "not json").unwrap();
-        assert!(read_vault(t.path()).is_empty());
-        set_vault(t.path(), "x", false).unwrap();
-        assert!(read_vault(t.path()).contains("x"));
+        fs::create_dir(data.path().join(GLOBAL_DIR)).unwrap();
+        let vault = t.path().join(VAULT_FILE);
+        let global = data.path().join(GLOBAL_DIR).join(GLOBAL_FILE);
+        for bad in ["not json", r#"{"off":["a"]}"#, r#"{"version":2,"off":[]}"#] {
+            fs::write(&vault, bad).unwrap();
+            fs::write(&global, bad).unwrap();
+            assert!(read_vault(t.path()).contains("x"), "{bad}");
+            assert!(read_global(data.path()).contains("x"), "{bad}");
+            let e = set_vault(t.path(), "x", true).unwrap_err();
+            assert!(e.contains(VAULT_FILE), "{e}");
+            let e = set_global(data.path(), "x", true).unwrap_err();
+            assert!(e.contains(GLOBAL_FILE), "{e}");
+            assert_eq!(fs::read_to_string(&vault).unwrap(), bad);
+            assert_eq!(fs::read_to_string(&global).unwrap(), bad);
+        }
     }
 
     #[test]

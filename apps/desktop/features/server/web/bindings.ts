@@ -11,13 +11,14 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	serverHostsList: (options?: InvokeOptions) => __TAURI_INVOKE<HostSummary[]>("plugin:server|server_hosts_list", undefined, options),
-	serverHostAdd: (host: HostRecord, token: string | null, pin: string | null, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_add", { host, token, pin }, options),
-	serverHostUpdate: (id: string, patch: HostPatch, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_update", { id, patch }, options),
 	/**
-	 * Drops the host from this computer and leaves the server itself alone. `take_back` as for
-	 * [`server_remove_host`].
+	 * The Docker contexts a new server is being set up in now, whichever window asked for it: it has
+	 * no row in the list yet.
 	 */
-	serverHostRemove: (id: string, takeBack: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_host_remove", { id, takeBack }, options),
+	serverSetups: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:server|server_setups", undefined, options),
+	serverHostUpdate: (id: string, patch: HostPatch, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_update", { id, patch }, options),
+	/** Drops the host from this computer and leaves the server itself alone. False: the user said no. */
+	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_host_remove", { id }, options),
 	serverTestConnection: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostCheck>("plugin:server|server_test_connection", { id }, options),
 	serverInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostInfo>("plugin:server|server_info", { id }, options),
 	serverPair: (name: string, address: string, pin: string, hostId: string, code: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_pair", { name, address, pin, hostId, code }, options),
@@ -77,7 +78,11 @@ export const commands = {
 	 * answers `None`), so this never waits for a server to come up.
 	 */
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
-	serverRemoveHost: (id: string, deleteVolumes: boolean, takeBack: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes, takeBack }, options),
+	/**
+	 * Removes the server: its container, its volumes when `delete_volumes`, and its record here. False:
+	 * the user said no.
+	 */
+	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
 	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, stream: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq, stream }, options),
 	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
 	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
@@ -752,6 +757,9 @@ export type HostInfo = {
 	warning?: string | null,
 };
 
+/**  An operation on a server as its row shows it. */
+export type HostOperation = "starting" | "stopping" | "removing";
+
 export type HostPatch = {
 	name?: string | null,
 	address?: string | null,
@@ -795,6 +803,8 @@ export type HostSummary = {
 	waitingAway: AwayChats[],
 	/**  The address the server had when it was paired, while the record names another one. */
 	addressWas?: string | null,
+	/**  What is being done to the server now, whichever window asked for it. */
+	operation?: HostOperation | null,
 } & HostRecord;
 
 /**  One entry of `secrets.list`: a name and its state, never a value. */
@@ -978,12 +988,18 @@ export type SessionChangesSummary = {
 
 export type SessionEndReason = "exit" | "killed" | "closed" | "vault-switched";
 
+/**
+ *  The server a start is about: one with a record, or a new one, by the Docker context it is set up
+ *  in.
+ */
+export type StartOf = ({ hostId: string }) & { context?: never } | ({ context: string }) & { hostId?: never };
+
 export type StartPhase = "pull" | "start" | "open-vault" | "pair";
 
 /**  The payload of [`START_PROGRESS`]. */
 export type StartProgress = {
 	phase: StartPhase,
-};
+} & StartOf;
 
 export type StartServerInput = {
 	name: string,

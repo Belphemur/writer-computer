@@ -4,7 +4,6 @@
 // Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
 import { newestQuestion } from "@/lib/newest";
-import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
 import {
   agentSummary,
@@ -12,10 +11,9 @@ import {
   gatewaySummary,
   hostTrouble,
   TONE_CLASS,
-  waitingChatsText,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
-import { ANOTHER_ACTION, BUTTON, LINK, message } from "../lib/ui";
+import { BUTTON, LINK, message } from "../lib/ui";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
 import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
@@ -36,7 +34,7 @@ type OpenDialog =
   | { kind: "connect" }
   | null;
 
-type Action = "start" | "stop" | "update" | "remove" | "forget";
+type Action = "start" | "stop" | "update" | "remove";
 /** The action behind an operation the app says is running. */
 const ACTION_OF: Record<NonNullable<ipc.HostSummary["operation"]>, Action> = {
   starting: "start",
@@ -59,7 +57,13 @@ export function ServerSection() {
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
   /** What this page is doing, by server: one action on a server never holds another server. */
   const [busy, setBusy] = useState<Readonly<Record<string, Action>>>({});
-  const [phase, setPhase] = useState<StartPhase | null>(null);
+  const [phases, setPhases] = useState<Readonly<Record<string, StartPhase | null>>>({});
+  /** The Docker contexts a new server is being set up in: it has no row yet, and its dialog may be
+   *  closed or in another window. */
+  const [setups, setSetups] = useState<string[]>([]);
+  const [stoppingSetup, setStoppingSetup] = useState<string | null>(null);
+  /** The servers a removal was asked for that has not ended: the question may still be open. */
+  const asked = useRef(new Set<string>());
   /** `busy` as it is now, for a click that comes before the render. */
   const busyRef = useRef(busy);
   const setAction = (id: string, action: Action | null) => {
@@ -74,16 +78,20 @@ export function ServerSection() {
 
   const [newestLoad] = useState(() => newestQuestion());
   const [newestRows] = useState(() => newestQuestion());
-  /** The servers an operation ran on when the rows were last read. */
+  /** The servers an operation ran on, and the setups that ran, when the rows were last read. */
   const running = useRef<ReadonlySet<string>>(new Set());
 
   /** Reads the rows alone. True: an operation ended since, so how the servers are has changed. */
   const readRows = async () => {
     const isNewest = newestRows();
-    const listed = await ipc.hostsList();
+    const [listed, inSetup] = await Promise.all([ipc.hostsList(), ipc.setups()]);
     if (!isNewest()) return { listed, ended: false };
     setHosts(listed);
-    const now = new Set(listed.filter((h) => h.operation).map((h) => h.id));
+    setSetups(inSetup);
+    const now = new Set([
+      ...listed.filter((h) => h.operation).map((h) => h.id),
+      ...inSetup.map((context) => `setup:${context}`),
+    ]);
     const ended = [...running.current].some((id) => !now.has(id));
     running.current = now;
     return { listed, ended };
@@ -173,13 +181,12 @@ export function ServerSection() {
     }
   };
 
-  /** One action on a server at a time (a repeated click does nothing), then the rows are read again.
-   *  False: another one is under way, and nothing was done. */
-  const act = async (name: Action, host: ipc.HostRecord, work: () => Promise<unknown>) => {
-    const { id } = host;
+  /** One action on a server at a time (a repeated click does nothing), then the rows are read
+   *  again. */
+  const act = async (name: Action, { id }: ipc.HostRecord, work: () => Promise<unknown>) => {
     const now = busyRef.current[id];
     // Stop never waits for a start: it takes its place, and the start under way ends by itself
-    if (now !== undefined && !(name === "stop" && now === "start")) return false;
+    if (now !== undefined && !(name === "stop" && now === "start")) return;
     setAction(id, name);
     setStuck((was) => (was === id ? null : was));
     try {
@@ -187,61 +194,41 @@ export function ServerSection() {
       await load();
     } catch (e) {
       setError(message(e));
-      if (name === "remove") setStuck(id);
       // (the rows may have been read while it ran)
       await readRows().catch(() => {});
     } finally {
       if (busyRef.current[id] === name) setAction(id, null);
     }
-    return true;
   };
 
-  /** `act` for what the user said yes to: a yes that cannot be applied any more is told. */
-  const actOnYes: typeof act = async (name, host, work) => {
-    const ran = await act(name, host, work);
-    if (!ran) setError(ANOTHER_ACTION);
-    return ran;
-  };
-
-  /** The host as it is now: a chat may have been moved, or delivered, since the rows were read. */
-  const reread = async (host: ipc.HostSummary) => {
-    const now = await ipc.hostsList().catch(() => []);
-    return now.find((h) => h.id === host.id) ?? host;
-  };
-
-  const remove = async (row: ipc.HostSummary, deleteVolumes: boolean) => {
-    if (busyRef.current[row.id]) return;
-    const host = await reread(row);
-    const kept = host.container
-      ? "Its volumes are kept, including the agent logins."
-      : "The server itself keeps running.";
-    const yes = await confirmAction(
-      [
-        deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`,
-        ...waitingChatsText(host),
-      ].join(" "),
-      "Remove host",
-      `remove-server-host:${host.id}`,
-    );
-    if (yes !== true) return;
-    await actOnYes("remove", host, () =>
-      ipc.removeHost(host.id, deleteVolumes, host.waitingChats > 0),
-    );
-  };
-
-  /** Drops the row of a host whose Remove failed. Asks only when chats still wait for it. */
-  const forget = async (row: ipc.HostSummary) => {
-    if (busyRef.current[row.id]) return;
-    const host = await reread(row);
-    if (host.waitingChats > 0) {
-      const yes = await confirmAction(
-        [`Forget ${host.name}?`, ...waitingChatsText(host)].join(" "),
-        "Forget server",
-        `forget-server-host:${host.id}`,
-      );
-      if (yes !== true) return;
+  /** A removal, which the app asks about itself: `work` is false after a no. Nothing is under way
+   *  while the question is open, so the row is not busy; the app says when it began. */
+  const remove = async ({ id }: ipc.HostRecord, work: () => Promise<boolean>) => {
+    if (asked.current.has(id)) return;
+    asked.current.add(id);
+    try {
+      if (await work()) await load();
+    } catch (e) {
+      setError(message(e));
+      setStuck(id);
+      await readRows().catch(() => {});
+    } finally {
+      asked.current.delete(id);
     }
-    await actOnYes("forget", host, () => ipc.hostRemove(host.id, host.waitingChats > 0));
+  };
+
+  /** Ends a setup that this page, or another one, left running. */
+  const stopSetup = async (context: string) => {
+    if (stoppingSetup !== null) return;
+    setStoppingSetup(context);
+    try {
+      await ipc.stopSetup(context);
+      await load();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setStoppingSetup(null);
+    }
   };
 
   const closeDialog = () => {
@@ -249,8 +236,6 @@ export function ServerSection() {
     void load();
   };
   const { updateHost } = ipc;
-  // a phase does not say which server it is about
-  const starts = (hosts ?? []).filter((h) => actionOn(h) === "start").length;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -381,11 +366,15 @@ export function ServerSection() {
                         data-server-start={h.id}
                         onClick={() =>
                           void act("start", h, () =>
-                            withStartProgress(setPhase, () => ipc.startHost(h.id)),
+                            withStartProgress(
+                              { hostId: h.id },
+                              (phase) => setPhases((was) => ({ ...was, [h.id]: phase })),
+                              () => ipc.startHost(h.id),
+                            ),
                           )
                         }
                       >
-                        {starting ? phaseLabel(starts === 1 ? phase : null) : "Start"}
+                        {starting ? phaseLabel(phases[h.id] ?? null) : "Start"}
                       </button>
                     )}
                     {/* Stop, Start, Update and the volumes are Docker's: a server that was only
@@ -405,7 +394,9 @@ export function ServerSection() {
                       host={h}
                       busy={action !== null}
                       removing={action === "remove"}
-                      onRemove={(deleteVolumes) => void remove(h, deleteVolumes)}
+                      onRemove={(deleteVolumes) =>
+                        void remove(h, () => ipc.removeHost(h.id, deleteVolumes))
+                      }
                     />
                   </div>
                 </div>
@@ -420,7 +411,7 @@ export function ServerSection() {
                       className={LINK}
                       disabled={action !== null}
                       data-server-forget={h.id}
-                      onClick={() => void forget(h)}
+                      onClick={() => void remove(h, () => ipc.hostRemove(h.id))}
                     >
                       Forget this server
                     </button>
@@ -473,6 +464,19 @@ export function ServerSection() {
           })}
         </div>
       )}
+      {setups.map((context) => (
+        <div key={context} className={`${ROW} ${CARD}`} data-server-setting-up={context}>
+          <span className={MUTED}>Setting up a server in {context}…</span>
+          <button
+            type="button"
+            className={LINK}
+            disabled={stoppingSetup !== null}
+            onClick={() => void stopSetup(context)}
+          >
+            {stoppingSetup === context ? "Stopping…" : "Stop"}
+          </button>
+        </div>
+      ))}
       <div className="flex items-center justify-end gap-2 px-1">
         <button
           type="button"

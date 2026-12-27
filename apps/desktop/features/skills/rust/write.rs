@@ -3791,8 +3791,9 @@ mod tests {
             &crate::skills_run::covered_files(&dir).unwrap(),
         ));
         let key = run_allow::key(&f.root, ".agents/skills/tool");
+        // a valid switch file too (`off`), so the skill is on and only its trust is in question
         let forged = format!(
-            r#"{{"version":1,"allow":[{{"key":"{key}","hash":"{content}"}}],"trusted":["{key}"],"skill_trust_seeded":true}}"#
+            r#"{{"version":1,"off":[],"allow":[{{"key":"{key}","hash":"{content}"}}],"trusted":["{key}"],"skill_trust_seeded":true}}"#
         );
         for rel in [
             ".writer/skills.json",

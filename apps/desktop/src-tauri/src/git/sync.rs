@@ -186,8 +186,8 @@ struct Progress {
 
 const PROGRESS: &str = "sync-state.json";
 
-fn read_progress(root: &Path) -> Option<Progress> {
-    serde_json::from_str(&super::read_local(root, PROGRESS)?).ok()
+fn read_progress(root: &Path) -> io::Result<Option<Progress>> {
+    super::read_local(root, PROGRESS)
 }
 
 fn write_progress(root: &Path, p: &Progress) -> io::Result<()> {
@@ -203,9 +203,9 @@ fn clear_progress(root: &Path) -> io::Result<()> {
 }
 
 /// A sync moved (or was about to move) the branch and did not finish: nothing may be committed
-/// until [`recover`] runs (`Repo::commit` refuses).
+/// until [`recover`] runs (`Repo::commit` refuses). A record that cannot be read is one.
 pub fn interrupted(root: &Path) -> bool {
-    super::local_path(root, PROGRESS).exists()
+    !matches!(read_progress(root), Ok(None))
 }
 
 /// Finishes or drops a sync that was interrupted (a crash, a quit). The branch still at the old
@@ -228,7 +228,7 @@ fn recover_with(
     device: &str,
     stamping: &Stamping,
 ) -> Result<Option<Report>, Error> {
-    let Some(p) = read_progress(root) else {
+    let Some(p) = read_progress(root)? else {
         return Ok(None);
     };
     let root = &root.canonicalize()?;
@@ -330,7 +330,7 @@ fn follow_worktree(
     report: &mut Report,
 ) -> Result<(), Error> {
     // a file already in conflict keeps the user's version until the merge view settles it
-    let open = conflicts::paths(root);
+    let open = conflicts::paths(root)?;
     for ch in changes {
         if skip.contains(&ch.path) || open.contains(&ch.path) {
             continue;
@@ -876,7 +876,7 @@ fn record_conflicts(root: &Path, report: &Report, since: Seen) -> io::Result<()>
     {
         return Ok(());
     }
-    let mut book = conflicts::read(root);
+    let mut book = conflicts::read(root)?;
     for r in &report.conflicts[since.conflicts..] {
         book.files.retain(|f| f.path != r.path);
         book.files.push(r.clone());
@@ -1169,6 +1169,8 @@ pub struct Outcome {
 }
 
 fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error> {
+    // first: a fetch writes in `.git` too, through the git that is installed
+    repo::writable()?;
     if let Some(op) = super::operation(root) {
         return Err(Error::Operation(op.label().into()));
     }

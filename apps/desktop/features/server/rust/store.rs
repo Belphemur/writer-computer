@@ -58,6 +58,18 @@ pub struct HostSummary {
     /// The address the server had when it was paired, while the record names another one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address_was: Option<String>,
+    /// What is being done to the server now, whichever window asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<HostOperation>,
+}
+
+/// An operation on a server as its row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum HostOperation {
+    Starting,
+    Stopping,
+    Removing,
 }
 
 /// Chats of a vault that is not there: without it only the vault can be named.
@@ -96,12 +108,27 @@ pub struct PendingGive {
     pub epoch: u32,
 }
 
-impl PendingGive {
-    /// Whether nothing can be said about the note now, because its vault is not there: it can be
-    /// neither given nor taken back, and must stay recorded.
-    pub fn is_away(&self) -> bool {
-        crate::agent::chat_store::is_gone(&self.vault, &self.chat_id).is_err()
+/// Those of `gives` about whose note nothing can be said now, because its vault is not there: it can
+/// be neither given nor taken back, and must stay recorded. Each vault is looked through once.
+pub fn away<'a>(gives: &[&'a PendingGive]) -> Vec<&'a PendingGive> {
+    use crate::agent::chat_store::{whereabouts, Whereabouts};
+    let mut vaults: BTreeMap<&Path, Vec<&'a PendingGive>> = BTreeMap::new();
+    for give in gives {
+        vaults.entry(&give.vault).or_default().push(give);
     }
+    let mut out = Vec::new();
+    for (vault, gives) in vaults {
+        let ids: Vec<&str> = gives.iter().map(|g| g.chat_id.as_str()).collect();
+        let places = whereabouts(vault, &ids);
+        out.extend(
+            gives
+                .into_iter()
+                .zip(places)
+                .filter(|(_, place)| matches!(place, Whereabouts::Unknown(_)))
+                .map(|(give, _)| give),
+        );
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,6 +146,10 @@ pub struct HostsFile {
     /// `record id -> the address it was paired at`, for a record whose address was changed since.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paired_addresses: BTreeMap<String, String>,
+    /// The setups that began and did not end, by the id their container is labelled with: one that
+    /// a quit cut off left a container no record names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setups: Vec<String>,
 }
 
 impl HostsFile {
@@ -261,10 +292,13 @@ pub fn update_host(
     let Some(host) = file.hosts.iter_mut().find(|h| h.id == id) else {
         return Ok(None);
     };
-    let before = host.address.clone();
+    let before = host.clone();
     update(host);
     let updated = host.clone();
-    file.address_changed(id, before, &updated.address);
+    if updated.name != before.name {
+        name_is_free(&file.hosts, &updated)?;
+    }
+    file.address_changed(id, before.address, &updated.address);
     write_file(data_dir, &file)?;
     Ok(Some(updated))
 }
@@ -279,18 +313,23 @@ pub fn address_paired(data_dir: &Path, id: &str) -> Result<(), String> {
     }
 }
 
-/// Every host with the chats that wait for it.
-pub fn summaries(data_dir: &Path) -> Result<Vec<HostSummary>, String> {
+/// Every host with the chats that wait for it, and what `operation` says is done to it now.
+pub fn summaries(
+    data_dir: &Path,
+    operation: impl Fn(&str) -> Option<HostOperation>,
+) -> Result<Vec<HostSummary>, String> {
     let file = read_file(data_dir)?;
-    let waiting = |id: &str, only: fn(&PendingGive) -> bool| {
-        let mut chats: BTreeMap<&Path, BTreeSet<&str>> = BTreeMap::new();
-        let gives = file.pending_gives.iter().filter(|g| g.host == id);
-        for give in gives.filter(|g| only(g)) {
-            chats.entry(&give.vault).or_default().insert(&give.chat_id);
+    let all: Vec<&PendingGive> = file.pending_gives.iter().collect();
+    let gone_away = away(&all);
+    let waiting = |id: &str, gives: &[&PendingGive]| {
+        let mut chats: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        for give in gives.iter().filter(|g| g.host == id) {
+            let vault = chats.entry(give.vault.clone()).or_default();
+            vault.insert(give.chat_id.clone());
         }
         chats
     };
-    let away = |vault: &Path, chats: usize| AwayChats {
+    let named = |vault: &Path, chats: usize| AwayChats {
         vault: vault
             .file_name()
             .unwrap_or_default()
@@ -301,18 +340,37 @@ pub fn summaries(data_dir: &Path) -> Result<Vec<HostSummary>, String> {
     let hosts = file.hosts.iter().cloned();
     Ok(hosts
         .map(|host| HostSummary {
-            waiting_chats: waiting(&host.id, |_| true)
-                .values()
-                .map(BTreeSet::len)
-                .sum(),
-            waiting_away: waiting(&host.id, PendingGive::is_away)
+            waiting_chats: waiting(&host.id, &all).values().map(BTreeSet::len).sum(),
+            waiting_away: waiting(&host.id, &gone_away)
                 .iter()
-                .map(|(vault, chats)| away(vault, chats.len()))
+                .map(|(vault, chats)| named(vault, chats.len()))
                 .collect(),
             address_was: file.paired_addresses.get(&host.id).cloned(),
+            operation: operation(&host.id),
             host,
         })
         .collect())
+}
+
+/// The setup `id` is about to make its container.
+pub fn setup_began(data_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    file.setups.push(id.to_string());
+    write_file(data_dir, &file)
+}
+
+/// The container of the setup `id` has a record now, or is gone.
+pub fn setup_ended(data_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    file.setups.retain(|s| s != id);
+    write_file(data_dir, &file)
+}
+
+/// Whether a container labelled `id` is what a setup that never ended left.
+pub fn is_unfinished_setup(data_dir: &Path, id: &str) -> Result<bool, String> {
+    Ok(read_file(data_dir)?.setups.iter().any(|s| s == id))
 }
 
 /// The chats `host` has not confirmed yet, oldest first.
@@ -362,6 +420,20 @@ pub fn failed_logs(
         .map(|logs| logs.text))
 }
 
+/// Refused when one of `hosts` besides `record` has its name. Two servers with one name would look
+/// like one: the user knows a server, and is asked about it, by its name.
+pub fn name_is_free(hosts: &[HostRecord], record: &HostRecord) -> Result<(), String> {
+    let name = |host: &HostRecord| host.name.trim().to_lowercase();
+    let mut others = hosts.iter().filter(|h| h.id != record.id);
+    match others.find(|h| name(h) == name(record)) {
+        Some(other) => Err(format!(
+            "Another server is already called \u{201c}{}\u{201d}. Choose another name, or remove that one first.",
+            other.name
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Another server in the place of one this desktop knows: the record would name another host, or the
 /// host another certificate. Every secret, login and chat sent there afterwards goes to it, so only
 /// the user may allow it.
@@ -404,6 +476,17 @@ pub fn identity_change(
     }))
 }
 
+/// The stored record that `record` would replace. Refused when a second server would get a known
+/// one's name; two that already share a name can still be paired again.
+pub fn replaced_by(data_dir: &Path, record: &HostRecord) -> Result<Option<HostRecord>, String> {
+    let hosts = load(data_dir)?;
+    let previous = hosts.iter().find(|h| h.id == record.id).cloned();
+    if previous.as_ref().is_none_or(|h| h.name != record.name) {
+        name_is_free(&hosts, record)?;
+    }
+    Ok(previous)
+}
+
 /// Save a host record and its device secret as one failure-atomic step: the record goes first
 /// (a failed save never touches the keychain); if the secret write fails, the previous record is
 /// restored (or the new record removed) and the old secret stays. On success, a record whose
@@ -422,7 +505,7 @@ pub fn save_host_and_secret(
     if change.is_some() && change.as_ref() != agreed {
         return Err("this server changed meanwhile: try again".into());
     }
-    let previous = find(data_dir, &record.id)?;
+    let previous = replaced_by(data_dir, &record)?;
     let saved = upsert_locked(data_dir, record)?;
     if let Some((token, pin)) = secret {
         if let Err(e) = store_host_secret(secrets, &saved.host_id, token, pin) {
@@ -703,6 +786,7 @@ mod tests {
         }
         let mut extra = record("host-extra");
         extra.host_id = "h-extra".into();
+        extra.name = "One more".into();
         let err =
             save_host_and_secret(dir.path(), &secrets, extra, Some(("tok", "pin"))).unwrap_err();
         assert!(err.contains("at most 10 hosts"), "{err}");

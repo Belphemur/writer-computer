@@ -235,14 +235,11 @@ fn iconize_entry(value: &Value) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// Parse the text of Iconize's `data.json`: path entries are strings or `{iconName, iconColor}`;
-/// the `settings` key holds its settings (rules and packs, not used).
-pub fn parse_iconize(text: &str) -> Iconize {
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(text) else {
-        return Iconize::default();
-    };
+/// What Iconize's `data.json` holds: path entries are strings or `{iconName, iconColor}`; the
+/// `settings` key holds its settings (rules and packs, not used).
+fn parse_iconize(doc: &Map<String, Value>) -> Iconize {
     let mut out = Iconize::default();
-    for (path, value) in &doc {
+    for (path, value) in doc {
         if path == "settings" {
             continue;
         }
@@ -260,16 +257,21 @@ pub fn parse_iconize(text: &str) -> Iconize {
     out
 }
 
-/// Iconize's data for a vault; empty when the plugin is not there. Read-only: nothing under
-/// `.obsidian` is ever written. One that cannot be read is logged: only its icons are missing.
-pub fn load_iconize(root: &Path) -> Iconize {
-    vault_ops::read_settings(root, ICONIZE_FILE, MAX_BYTES)
-        .unwrap_or_else(|_| {
-            log::warn!("icons: the data of Iconize cannot be read, its icons are not shown");
-            None
-        })
-        .map(|t| parse_iconize(&t))
-        .unwrap_or_default()
+/// Iconize's data for a vault; empty when the plugin is not there, an error when it is there and
+/// cannot be read. Read-only: nothing under `.obsidian` is ever written.
+fn load_iconize(root: &Path) -> Result<Iconize, IconError> {
+    let doc: Option<Map<String, Value>> =
+        vault_ops::read_json_settings(root, ICONIZE_FILE, MAX_BYTES)
+            .map_err(PropertyTypeError::from)?;
+    Ok(doc.map(|d| parse_iconize(&d)).unwrap_or_default())
+}
+
+/// [`load_iconize`] to show icons with: data that cannot be read only misses its icons.
+fn shown_iconize(root: &Path) -> Iconize {
+    load_iconize(root).unwrap_or_else(|e| {
+        log::warn!("icons: the icons of Iconize are not shown: {e}");
+        Iconize::default()
+    })
 }
 
 // ---------- Resolution ----------
@@ -320,7 +322,7 @@ pub fn resolve_with(store: &Store, iconize: Iconize) -> Resolved {
 
 /// [`resolve_with`] over the vault's files.
 pub fn resolve(root: &Path) -> Result<Resolved, IconError> {
-    Ok(resolve_with(&load(root)?, load_iconize(root)))
+    Ok(resolve_with(&load(root)?, shown_iconize(root)))
 }
 
 /// The icon of one path, or `None`.
@@ -357,9 +359,9 @@ pub fn set(
 }
 
 /// Remove the icon of every path. An icon that comes from Iconize is hidden, because deleting
-/// Writer's entry alone would show it again.
+/// Writer's entry alone would show it again: refused while Iconize's data cannot be read.
 pub fn remove(root: &Path, paths: &[String]) -> Result<(), IconError> {
-    let iconize = load_iconize(root);
+    let iconize = load_iconize(root)?;
     modify(root, |store| {
         let mut changed = false;
         for p in paths {
@@ -389,12 +391,20 @@ fn rekey(root: &Path, from: &str, to: &str) -> Result<(), IconError> {
     if from == to {
         return Ok(());
     }
-    let iconize = load_iconize(root);
+    // the file has moved already, so Writer's own entries follow whatever is known of Iconize's
+    let iconize = load_iconize(root)
+        .inspect_err(|e| log::warn!("icons: the icons of Iconize did not follow a move: {e}"))
+        .ok();
+    let maybe_iconize = |key: &str| {
+        iconize
+            .as_ref()
+            .is_none_or(|known| known.icons.contains_key(key))
+    };
     modify(root, |store| {
         // Iconize icons that only Iconize holds: decided before Writer's entries move.
         let copies: Vec<(String, String, Entry)> = iconize
-            .icons
             .iter()
+            .flat_map(|known| &known.icons)
             .filter(|(key, _)| !store.icons.contains_key(*key))
             .filter_map(|(key, e)| Some((key.clone(), moved_key(key, from, to)?, e.clone())))
             .collect();
@@ -408,7 +418,7 @@ fn rekey(root: &Path, from: &str, to: &str) -> Result<(), IconError> {
             if let Some(entry) = store.icons.remove(&old) {
                 store.icons.insert(new, entry);
                 // Iconize's icon at the old path must not come back for a new file there.
-                if iconize.icons.contains_key(&old) {
+                if maybe_iconize(&old) {
                     store.icons.insert(old, Entry::hidden());
                 }
             }

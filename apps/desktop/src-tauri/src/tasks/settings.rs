@@ -6,6 +6,7 @@
 
 use super::grammar::Format;
 use super::status::{Status, StatusTable, StatusType};
+use crate::vault_ops::{self, VaultOpError};
 use serde_json::Value as Json;
 use std::path::Path;
 
@@ -17,7 +18,7 @@ pub const SETTING_INBOX: &str = "tasks.inbox";
 pub const DEFAULT_INBOX: &str = "Tasks.md";
 const OBSIDIAN_DATA: &str = ".obsidian/plugins/obsidian-tasks-plugin/data.json";
 const WRITER_STATUSES: &str = ".writer/task-statuses.json";
-/// Larger than any real settings file; a bigger one is ignored, not read.
+/// Larger than any real settings file; a bigger one is not read.
 const MAX_FILE_BYTES: u64 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,18 +91,8 @@ impl Default for TaskSettings {
     }
 }
 
-fn read_json(root: &Path, rel: &str) -> Option<Json> {
-    let text = crate::vault_ops::read_settings(root, rel, MAX_FILE_BYTES).unwrap_or_else(|_| {
-        log::warn!("a task settings file cannot be read and is ignored");
-        None
-    })?;
-    match serde_json::from_str(&text) {
-        Ok(j) => Some(j),
-        Err(_) => {
-            log::warn!("a task settings file is not valid JSON and is ignored");
-            None
-        }
-    }
+fn read_json(root: &Path, rel: &str) -> Result<Option<Json>, VaultOpError> {
+    vault_ops::read_json_settings(root, rel, MAX_FILE_BYTES)
 }
 
 fn symbol(v: &Json, key: &str) -> Option<char> {
@@ -132,12 +123,13 @@ fn statuses_in(list: Option<&Json>, next_key: &str) -> Vec<Status> {
         .unwrap_or_default()
 }
 
-/// The status table of a vault: Writer's file, then the Tasks plugin's settings, then defaults.
-pub fn load_statuses(root: &Path) -> StatusTable {
-    let writer = read_json(root, WRITER_STATUSES)
+/// The status table of a vault: Writer's file, then the Tasks plugin's settings, then defaults. A
+/// file that is there and cannot be read is an error: what the vault's marks mean is then not known.
+fn load_statuses(root: &Path) -> Result<StatusTable, VaultOpError> {
+    let writer = read_json(root, WRITER_STATUSES)?
         .map(|j| statuses_in(j.get("statuses"), "next"))
         .unwrap_or_default();
-    let plugin = read_json(root, OBSIDIAN_DATA)
+    let plugin = read_json(root, OBSIDIAN_DATA)?
         .map(|j| {
             let s = j.get("statusSettings");
             let mut all = statuses_in(s.and_then(|s| s.get("coreStatuses")), "nextStatusSymbol");
@@ -148,29 +140,40 @@ pub fn load_statuses(root: &Path) -> StatusTable {
             all
         })
         .unwrap_or_default();
-    StatusTable::default().with_first(writer.into_iter().chain(plugin).collect())
+    Ok(StatusTable::default().with_first(writer.into_iter().chain(plugin).collect()))
+}
+
+/// The status table to show tasks with, where nothing is written: the defaults while a file of it
+/// cannot be read.
+pub fn shown_statuses(root: &Path) -> StatusTable {
+    load_statuses(root).unwrap_or_else(|e| {
+        log::warn!("tasks: shown with the default statuses: {e}");
+        StatusTable::default()
+    })
 }
 
 /// The format the Tasks plugin is set to write, if the vault has its settings.
-fn vault_format(root: &Path) -> Option<Format> {
+fn vault_format(root: &Path) -> Result<Option<Format>, VaultOpError> {
     let j = read_json(root, OBSIDIAN_DATA)?;
-    Format::parse(j.get("taskFormat")?.as_str()?)
+    Ok(j.and_then(|j| Format::parse(j.get("taskFormat")?.as_str()?)))
 }
 
 impl TaskSettings {
-    pub fn load(root: &Path, o: &Overrides) -> TaskSettings {
+    /// What an edit of a task needs. An error refuses the edit: with the defaults in place of a
+    /// file that cannot be read it would write another format, or another mark, than the vault's.
+    pub fn load(root: &Path, o: &Overrides) -> Result<TaskSettings, VaultOpError> {
         let format = match o.format.as_str() {
-            "vault" => vault_format(root),
+            "vault" => vault_format(root)?,
             other => Format::parse(other),
         }
         .unwrap_or(Format::Emoji);
-        TaskSettings {
+        Ok(TaskSettings {
             format,
-            statuses: load_statuses(root),
+            statuses: load_statuses(root)?,
             set_done_date: o.set_done_date,
             recurrence_below: o.recurrence_below,
             inbox: o.inbox.clone(),
-        }
+        })
     }
 }
 
@@ -197,7 +200,7 @@ mod tests {
     #[test]
     fn the_vault_format_and_statuses_come_from_the_plugin_settings() {
         let v = vault(&[(OBSIDIAN_DATA, PLUGIN)]);
-        let s = TaskSettings::load(v.path(), &Overrides::default());
+        let s = TaskSettings::load(v.path(), &Overrides::default()).unwrap();
         assert_eq!(s.format, Format::Dataview);
         assert_eq!(s.statuses.kind_of('h'), StatusType::OnHold);
         assert_eq!(s.statuses.next_symbol('h'), ' ');
@@ -217,7 +220,7 @@ mod tests {
             format: "emoji".into(),
             ..Overrides::default()
         };
-        let s = TaskSettings::load(v.path(), &o);
+        let s = TaskSettings::load(v.path(), &o).unwrap();
         assert_eq!(s.format, Format::Emoji);
         assert_eq!(s.statuses.kind_of('h'), StatusType::InProgress);
         assert_eq!(s.statuses.kind_of('!'), StatusType::Todo);
@@ -226,15 +229,23 @@ mod tests {
     #[test]
     fn no_settings_means_emoji_and_the_defaults() {
         let v = vault(&[]);
-        let s = TaskSettings::load(v.path(), &Overrides::default());
+        let s = TaskSettings::load(v.path(), &Overrides::default()).unwrap();
         assert_eq!(s.format, Format::Emoji);
         assert_eq!(s.statuses, StatusTable::default());
-        // a broken file is ignored, not fatal
-        let v = vault(&[(OBSIDIAN_DATA, "{not json")]);
-        assert_eq!(
-            TaskSettings::load(v.path(), &Overrides::default()).format,
-            Format::Emoji
-        );
+    }
+
+    /// The vault may write its tasks in another format, with its own marks: an edit with the
+    /// defaults would write the wrong ones. A list is still shown.
+    #[test]
+    fn a_settings_file_that_cannot_be_read_refuses_an_edit_and_still_shows_the_tasks() {
+        for rel in [OBSIDIAN_DATA, WRITER_STATUSES] {
+            let v = vault(&[(rel, "{not json")]);
+            let e = TaskSettings::load(v.path(), &Overrides::default()).unwrap_err();
+            assert!(e.to_string().contains(rel), "{e}");
+            assert_eq!(shown_statuses(v.path()), StatusTable::default());
+            std::fs::write(v.path().join(rel), b"\xff\xfe").unwrap();
+            assert!(TaskSettings::load(v.path(), &Overrides::default()).is_err());
+        }
     }
 
     #[test]

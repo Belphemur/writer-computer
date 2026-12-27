@@ -5241,7 +5241,7 @@ fn a_manual_reload_with_messages_queued_is_refused_and_loses_nothing() {
 #[test]
 fn a_steer_written_but_never_acknowledged_is_sent_again_once_to_the_replacing_process() {
     const OTHER_SESSION: &str = "44444444-4444-4444-8444-444444444444";
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", answers_come_late());
     paused_first_turn(&h, 1);
     h.start(CHAT);
     h.send(CHAT, "first");

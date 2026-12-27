@@ -66,7 +66,7 @@ pub struct Git;
 /// the same conflicts provider `start` does, so a CLI write never stamps a conflicted note.
 pub(crate) fn apply_for_cli(data_dir: &std::path::Path) {
     if crate::features::cli_enabled(data_dir, runtime::ID) {
-        crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
         crate::cli::versions::provide(Some(cli::versions_live));
     }
 }
@@ -136,7 +136,7 @@ fn start_in<R: Runtime>(
 ) -> Result<(), String> {
     // the Git feature answers which notes a sync could not settle, for the stamp keys' owner
     // (`note_stamp::provide_conflicts`); retracted when the feature stops
-    crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+    crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
     scope.on_stop(|| crate::note_stamp::provide_conflicts(None));
     // and where a core command may save its work as a version (`cli::versions`)
     crate::cli::versions::provide(Some(cli::versions_live));

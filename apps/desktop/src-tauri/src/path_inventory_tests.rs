@@ -264,7 +264,7 @@ const LOOKS: Table = &[
             ("git/repo.rs", 19),
             ("git/resolve.rs", 3),
             ("git/signing.rs", 2),
-            ("git/sync.rs", 10),
+            ("git/sync.rs", 9),
         ],
     ),
     (

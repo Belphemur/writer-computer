@@ -9,7 +9,7 @@
 use crate::open_folder::Folder;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "vaults-seen.json";
@@ -128,6 +128,54 @@ struct Seen {
     /// This run of Writer, for [`Identity::Mounted`].
     run: String,
     roots: BTreeMap<PathBuf, Identity>,
+    /// The chats a vault must hold ([`expect`]).
+    expected: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+/// What is known of a vault, taken out of the lock: the file system is asked without it.
+struct Known {
+    run: String,
+    identity: Option<Identity>,
+    /// The vault must hold chats, and none of those seen now is one of them.
+    awaited: bool,
+}
+
+impl Known {
+    fn now(&self, root: &Path) -> Option<Identity> {
+        Facts::of(root).map(|facts| Identity::new(facts, &self.run))
+    }
+
+    fn is(&self, root: &Path) -> bool {
+        self.identity.is_some() && self.now(root) == self.identity
+    }
+
+    /// Another folder is at `root` for certain. Not when nobody can tell: nothing is known, or what
+    /// is known held for another run only.
+    fn is_stranger(&self, root: &Path) -> bool {
+        let (Some(known), Some(now)) = (&self.identity, self.now(root)) else {
+            return false;
+        };
+        match (known, &now) {
+            (Identity::Mounted { run, .. }, _) if *run != self.run => false,
+            // the creation time was known and is not any more: the inode is what is left
+            (Identity::Born { inode, .. }, Identity::Mounted { inode: other, .. }) => {
+                inode != other
+            }
+            _ => *known != now,
+        }
+    }
+
+    /// The identity to keep now that a chat was seen. The first folder seen at `root` is the vault,
+    /// unless other chats must be in it. Any other takes its place only when it shows something of
+    /// the user's: a mount point with a chat written into it stays a stranger.
+    fn news(&self, root: &Path, shows_entries: impl FnOnce() -> bool) -> Option<Identity> {
+        let now = self.now(root)?;
+        if self.identity.as_ref() == Some(&now) {
+            return None;
+        }
+        let first = self.identity.is_none() && !self.awaited;
+        (first || shows_entries()).then_some(now)
+    }
 }
 
 impl Seen {
@@ -136,6 +184,7 @@ impl Seen {
             data_dir: None,
             run: String::new(),
             roots: BTreeMap::new(),
+            expected: BTreeMap::new(),
         }
     }
 
@@ -156,23 +205,26 @@ impl Seen {
             data_dir: Some(data_dir.to_path_buf()),
             run: uuid::Uuid::new_v4().to_string(),
             roots,
+            expected: BTreeMap::new(),
         }
     }
 
-    fn now(&self, root: &Path) -> Option<Identity> {
-        Facts::of(root).map(|facts| Identity::new(facts, &self.run))
+    fn known(&self, root: &Path, chats: &[&str]) -> Known {
+        Known {
+            run: self.run.clone(),
+            identity: self.roots.get(root).cloned(),
+            awaited: self.expected.get(root).is_some_and(|ids| {
+                !chats
+                    .iter()
+                    .any(|id| ids.contains(&id.to_ascii_lowercase()))
+            }),
+        }
     }
 
-    /// The first folder seen at `root` is the vault. Another one takes its place only when it
-    /// shows something of the user's: a mount point with a chat written into it stays a stranger.
-    fn saw(&mut self, root: &Path, shows_entries: impl FnOnce() -> bool) {
-        let Some(now) = self.now(root) else {
+    /// Keeps `now`, unless another thread decided since `known` was taken.
+    fn record(&mut self, root: &Path, known: &Known, now: Identity) {
+        if self.roots.get(root) != known.identity.as_ref() {
             return;
-        };
-        match self.roots.get(root) {
-            Some(known) if *known == now => return,
-            Some(_) if !shows_entries() => return,
-            _ => {}
         }
         self.roots.insert(root.to_path_buf(), now);
         if let Err(kind) = self.write() {
@@ -184,16 +236,16 @@ impl Seen {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec_pretty(&self.roots).map_err(|_| "not encoded")?;
+        // a path that is not UTF-8 has no JSON form: it is known for this run, and the others are kept
+        let roots: BTreeMap<&str, &Identity> = self
+            .roots
+            .iter()
+            .filter_map(|(root, identity)| Some((root.to_str()?, identity)))
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&roots).map_err(|_| "not encoded")?;
         // the error text may name the folder
         crate::plugins::write_atomic_private(dir, FILE, &bytes, 0o600)
             .map_err(|_| "the data folder was not writable".to_string())
-    }
-
-    fn is_known(&self, root: &Path) -> bool {
-        self.roots
-            .get(root)
-            .is_some_and(|known| self.now(root).as_ref() == Some(known))
     }
 }
 
@@ -204,20 +256,123 @@ pub fn use_data_dir(data_dir: &Path) {
     *SEEN.lock() = Seen::open(data_dir);
 }
 
-/// A chat note was seen in `root`. `shows_entries`: whether the folder holds anything that is not
-/// hidden, asked only when another folder was known there.
-pub(super) fn saw(root: &Path, shows_entries: impl FnOnce() -> bool) {
-    SEEN.lock().saw(root, shows_entries);
+/// The chats the vault at `root` must hold: a server's bindings, told before any note is read.
+pub(super) fn expect<'a>(root: &Path, chats: impl Iterator<Item = &'a str>) {
+    let ids: BTreeSet<String> = chats.map(str::to_ascii_lowercase).collect();
+    if !ids.is_empty() {
+        SEEN.lock().expected.insert(root.to_path_buf(), ids);
+    }
+}
+
+/// The notes of `chats` were seen in `root`. `shows_entries`: whether the folder holds anything
+/// that is not hidden, asked only when that decides.
+pub(super) fn saw(root: &Path, chats: &[&str], shows_entries: impl FnOnce() -> bool) {
+    let known = SEEN.lock().known(root, chats);
+    if let Some(now) = known.news(root, shows_entries) {
+        SEEN.lock().record(root, &known, now);
+    }
+}
+
+fn known(root: &Path) -> Known {
+    SEEN.lock().known(root, &[])
 }
 
 /// Whether the folder at `root` now is the one chats were seen in.
 pub(super) fn is_known(root: &Path) -> bool {
-    SEEN.lock().is_known(root)
+    known(root).is(root)
+}
+
+/// Whether the folder at `root` now is certainly another than the one chats were seen in. Not the
+/// opposite of [`is_known`]: with nothing to compare with, both are false.
+pub(super) fn is_stranger(root: &Path) -> bool {
+    known(root).is_stranger(root)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    impl Seen {
+        fn saw(&mut self, root: &Path, shows_entries: impl FnOnce() -> bool) {
+            self.saw_chats(root, &[], shows_entries);
+        }
+
+        fn saw_chats(&mut self, root: &Path, ids: &[&str], shows_entries: impl FnOnce() -> bool) {
+            let known = self.known(root, ids);
+            if let Some(now) = known.news(root, shows_entries) {
+                self.record(root, &known, now);
+            }
+        }
+
+        fn is_known(&self, root: &Path) -> bool {
+            self.known(root, &[]).is(root)
+        }
+
+        fn is_stranger(&self, root: &Path) -> bool {
+            self.known(root, &[]).is_stranger(root)
+        }
+    }
+
+    /// A server that starts with its vault's disk unplugged, and no record of the vault yet: a chat
+    /// written into the mount point is not one of those the vault must hold, so it proves nothing.
+    #[test]
+    fn a_folder_without_the_chats_it_must_hold_is_not_taken_for_the_vault() {
+        let (data, (_dir, root)) = (tempfile::tempdir().unwrap(), base());
+        let mut seen = Seen::open(data.path());
+        seen.expected
+            .insert(root.clone(), BTreeSet::from(["bound".to_string()]));
+        seen.saw_chats(&root, &["new"], || false);
+        assert!(!seen.is_known(&root));
+        seen.saw_chats(&root, &["new", "BOUND"], || false);
+        assert!(seen.is_known(&root));
+        // nor does what the user has in the folder need a bound chat beside it
+        let mut other = Seen::new();
+        other
+            .expected
+            .insert(root.clone(), BTreeSet::from(["bound".to_string()]));
+        other.saw_chats(&root, &["new"], || true);
+        assert!(other.is_known(&root));
+    }
+
+    /// Only a certain answer keeps a new chat from being written.
+    #[test]
+    fn another_folder_is_a_stranger_only_when_that_is_certain() {
+        let (data, (_dir, base)) = (tempfile::tempdir().unwrap(), base());
+        let (root, away) = (base.join("vault"), base.join("unplugged"));
+        std::fs::create_dir(&root).unwrap();
+        let mut seen = Seen::open(data.path());
+        assert!(!seen.is_stranger(&root), "nothing is known");
+        seen.saw(&root, || false);
+        assert!(!seen.is_stranger(&root));
+        unplug(&root, &away);
+        assert!(seen.is_stranger(&root));
+        assert!(Seen::open(data.path()).is_stranger(&root));
+
+        // with no creation time what was known holds for one run
+        let _none = NoCreationTime::new();
+        let mut seen = Seen::open(data.path());
+        seen.roots.clear();
+        seen.saw(&root, || false);
+        assert!(!seen.is_stranger(&root));
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
+        assert!(seen.is_stranger(&root));
+        assert!(!Seen::open(data.path()).is_stranger(&root));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vault_whose_path_is_not_utf_8_does_not_keep_the_others_from_being_saved() {
+        use std::os::unix::ffi::OsStrExt;
+        let (data, (_dir, base)) = (tempfile::tempdir().unwrap(), base());
+        let odd = base.join(std::ffi::OsStr::from_bytes(b"va\xffult"));
+        std::fs::create_dir(&odd).unwrap();
+        let mut seen = Seen::open(data.path());
+        seen.saw(&odd, || false);
+        seen.saw(&base, || false);
+        assert!(seen.is_known(&odd));
+        assert!(Seen::open(data.path()).is_known(&base));
+    }
 
     /// A temporary folder with its links resolved, as a vault's path is.
     fn base() -> (tempfile::TempDir, PathBuf) {

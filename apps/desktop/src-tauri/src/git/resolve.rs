@@ -83,7 +83,7 @@ fn head_bytes(repo: &Repo, path: &str) -> Result<Option<Vec<u8>>> {
 }
 
 fn versions(root: &Path, repo: &Repo, path: &str) -> Result<Versions> {
-    let record = conflicts::find(root, path).ok_or(Error::NotConflicted)?;
+    let record = conflicts::find(root, path)?.ok_or(Error::NotConflicted)?;
     let theirs_at = record.theirs_path.as_deref().unwrap_or(path);
     let theirs = text(head_bytes(repo, theirs_at)?.ok_or(Error::Missing)?)?;
     let base = match &record.base {
@@ -325,7 +325,7 @@ pub fn take(
 ) -> Result<()> {
     let root = &root.canonicalize()?;
     let repo = Repo::open(root)?.ok_or(repo::Error::NotARepo)?;
-    if let Some(record) = conflicts::find(root, path) {
+    if let Some(record) = conflicts::find(root, path)? {
         let v = versions(root, &repo, path)?;
         return match side {
             Take::Mine => {
@@ -354,7 +354,7 @@ pub fn take(
             Take::Both => Err(Error::NotText),
         };
     }
-    let book = conflicts::read(root);
+    let book = conflicts::read(root)?;
     let Some((file, copy)) = book.copies.iter().find(|(p, _)| p == path).cloned() else {
         return Err(Error::NotConflicted);
     };

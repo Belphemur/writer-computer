@@ -359,23 +359,16 @@ fn installation_config() -> Option<InstallConfig> {
 /// there is one, as an explicit path (so gix never runs `git` to look for it); one option set for
 /// the identity, the config writes and the status reads.
 ///
-/// On a headless host the repository's own config is the agent's to write, and a config names
-/// programs (`filter.<name>.clean`, a signer, an external diff): there gix is told to trust no
-/// section that comes from the repository ([`of_the_machine`]) and to follow none of its includes.
+/// On a headless host no config names a program (`filter.<name>.clean`, a signer, an external diff):
+/// the repository's own is the agent's to write, so gix trusts no section of it
+/// ([`of_the_machine`]), and an attribute the agent writes would call up a filter the machine
+/// defines (`filter=lfs`), so the machine's (the system's, the user's, the environment's) is not
+/// read at all. What it holds is for commits, and a host makes none ([`writable`]).
 fn open_options() -> gix::open::Options {
-    let options = machine_options();
-    if !on_host() {
-        return options;
+    if on_host() {
+        return gix::open::Options::isolated().filter_config_section(of_the_machine);
     }
-    let mut permissions = gix::open::Permissions::default();
-    #[cfg(test)]
-    if ISOLATED.with(|i| i.get()) {
-        permissions = gix::open::Permissions::isolated();
-    }
-    permissions.config.includes = false;
-    options
-        .permissions(permissions)
-        .filter_config_section(of_the_machine)
+    machine_options()
 }
 
 /// Does a config section come from this machine (the system's, the user's, the environment's) and

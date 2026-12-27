@@ -17,7 +17,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<connections::ConnectionStatusPayload>()
         .commands(collect_commands![
             commands::server_hosts_list::<Wry>,
-            commands::server_host_add::<Wry>,
+            commands::server_setups::<Wry>,
             commands::server_host_update::<Wry>,
             commands::server_host_remove::<Wry>,
             commands::server_test_connection::<Wry>,

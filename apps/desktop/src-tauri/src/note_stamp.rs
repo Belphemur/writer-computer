@@ -178,11 +178,11 @@ pub fn forget_switch(root: &Path) {
     SWITCH_CACHE.lock().remove(root);
 }
 
-/// Which notes of a vault a sync could not settle (`.writer/git/conflicts.json`): a provider the
+/// Is a note of a vault one a sync could not settle (`.writer/git/conflicts.json`): a provider the
 /// Git feature answers, so the stamp keys' owner never reads its module. The feature installs it
 /// from its `start` and the `writer` CLI from its own setup (`features::git::apply_for_cli`); while
 /// none is installed no note is conflicted.
-pub type ConflictSource = fn(&Path) -> Vec<String>;
+pub type ConflictSource = fn(&Path, &str) -> bool;
 
 static CONFLICTS: parking_lot::RwLock<Option<ConflictSource>> = parking_lot::RwLock::new(None);
 
@@ -195,7 +195,7 @@ pub fn provide_conflicts(source: Option<ConflictSource>) {
 /// conflict is resolved)?
 pub fn is_conflicted(root: &Path, rel: &str) -> bool {
     let source = *CONFLICTS.read();
-    source.is_some_and(|paths| paths(root).iter().any(|p| p == rel))
+    source.is_some_and(|in_conflict| in_conflict(root, rel))
 }
 
 /// Folders that hold no notes of the vault's own, at the vault root or at any depth.

@@ -518,6 +518,27 @@ pub fn read_settings(root: &Path, rel: &str, max: u64) -> Result<Option<String>,
     }
 }
 
+/// [`read_settings`] of a JSON file. One that is not JSON, or not of the shape `T`, is as unknown as
+/// one that cannot be read: an error, never `None`. (The error says where, never what is there: it
+/// reaches the log.)
+pub fn read_json_settings<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    rel: &str,
+    max: u64,
+) -> Result<Option<T>, VaultOpError> {
+    read_settings(root, rel, max)?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|e| {
+                VaultOpError::Invalid(format!(
+                    "{rel} is not valid JSON (line {}, column {})",
+                    e.line(),
+                    e.column()
+                ))
+            })
+        })
+        .transpose()
+}
+
 /// Replaces the settings file `rel` of the vault `root` atomically, its folder made when missing.
 /// Links as in [`read_settings`]: a link that is followed stays, the file it leads to is written.
 pub fn write_settings(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), VaultOpError> {
@@ -2349,7 +2370,7 @@ mod tests {
     #[test]
     fn a_conflicted_note_is_not_stamped_until_its_conflict_is_settled() {
         // the Git feature answers which notes are conflicted (installed here as its `start` does)
-        note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
         let (_d, r) = root();
         put(&r, "a/s.md", OLD);
         crate::git::conflicts::write(
@@ -2797,7 +2818,7 @@ mod tests {
         assert_eq!(get(&r, "a/o.md"), EDITED);
         keep(&r);
         // a conflicted note
-        note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+        note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
         crate::git::conflicts::write(
             &r,
             &crate::git::conflicts::Book {

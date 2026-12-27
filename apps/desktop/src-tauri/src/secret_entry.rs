@@ -192,13 +192,20 @@ impl Entries {
     /// What the window `label` is asked to do. `Err` for any label that is not an open entry
     /// window (the main window, a stale window): nothing is told.
     pub fn info(&self, label: &str, store: &PluginSecrets) -> Result<Info, String> {
-        let open = self.open.lock();
-        let r = &open
-            .get(label)
-            .filter(|entry| !entry.cancelled)
-            .ok_or(GONE)?
-            .request;
-        let replaces = match (&r.name, &r.purpose) {
+        // the keychain can wait for the user, and closing the window takes the same lock on the
+        // main thread: the store is read with it let go
+        let (name, suggested, has_prefill, purpose) = {
+            let open = self.open.lock();
+            let entry = open.get(label).filter(|entry| !entry.cancelled);
+            let r = &entry.ok_or(GONE)?.request;
+            (
+                r.name.clone(),
+                r.suggested.clone(),
+                r.prefill.is_some(),
+                r.purpose.clone(),
+            )
+        };
+        let replaces = match (&name, &purpose) {
             (_, Purpose::Server { replaces, .. }) => *replaces,
             (Some(n), Purpose::Feature { .. }) => !store
                 .feature_keys_set(std::slice::from_ref(n))
@@ -207,31 +214,31 @@ impl Entries {
             (Some(n), _) => store.list_ids().map_err(|_| unreadable())?.contains(n),
             (None, _) => false,
         };
-        Ok(Info {
-            name: r.name.clone(),
-            suggested: r.suggested.clone(),
-            has_prefill: r.prefill.is_some(),
-            agent: matches!(r.purpose, Purpose::Agent { .. } | Purpose::Server { .. }),
-            folder: match &r.purpose {
-                Purpose::Agent {
-                    project: Some(project),
-                } => Some(secret_confirm::folder_of(project)),
-                _ => None,
-            },
-            feature: match &r.purpose {
-                Purpose::Feature { id } => Some(id.clone()),
-                _ => None,
-            },
-            server: match &r.purpose {
-                Purpose::Server { server, .. } => Some(server.clone()),
-                _ => None,
-            },
-            server_address: match &r.purpose {
-                Purpose::Server { address, .. } => Some(address.clone()),
-                _ => None,
-            },
+        let mut info = Info {
+            name,
+            suggested,
+            has_prefill,
+            agent: matches!(purpose, Purpose::Agent { .. } | Purpose::Server { .. }),
+            folder: None,
+            feature: None,
+            server: None,
+            server_address: None,
             replaces,
-        })
+        };
+        match purpose {
+            Purpose::Settings => {}
+            Purpose::Agent { project } => {
+                info.folder = project.as_deref().map(secret_confirm::folder_of);
+            }
+            Purpose::Feature { id } => info.feature = Some(id),
+            Purpose::Server {
+                server, address, ..
+            } => {
+                info.server = Some(server);
+                info.server_address = Some(address);
+            }
+        }
+        Ok(info)
     }
 
     /// Stores the value. `typed_name` counts only when the request fixed none; `typed_value`
@@ -502,6 +509,33 @@ mod tests {
         assert_eq!(info.suggested.as_deref(), Some("GITHUB_TOKEN"));
         let json = serde_json::to_string(&info).unwrap();
         assert!(!json.contains(SENTINEL), "{json}");
+    }
+
+    /// The keychain can ask the user for as long as they like: the window can be closed meanwhile.
+    #[test]
+    fn a_window_closes_while_the_keychain_still_answers_for_it() {
+        let slow = crate::plugin_secrets::Flaky::default();
+        let store = PluginSecrets::new(Box::new(slow.clone()));
+        let entries = Entries::default();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let label = "secret-entry-a";
+        entries.register(
+            label.into(),
+            request(Some("JIRA_TOKEN"), Purpose::Settings, &told),
+        );
+        let prompt = slow.gets.lock();
+        let (closed, is_closed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| entries.info(label, &store));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            scope.spawn(|| {
+                entries.cancel(label);
+                closed.send(()).unwrap();
+            });
+            let in_time = is_closed.recv_timeout(std::time::Duration::from_secs(5));
+            drop(prompt);
+            assert!(in_time.is_ok(), "the close waited for the keychain");
+        });
     }
 
     #[test]

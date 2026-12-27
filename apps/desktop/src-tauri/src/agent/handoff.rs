@@ -839,6 +839,54 @@ mod tests {
         );
     }
 
+    /// A host whose vault is on an unplugged disk takes no chat: it would be hidden when the disk is
+    /// back, and nobody would have it. The giver keeps it waiting and offers it again.
+    #[test]
+    fn a_give_to_a_vault_that_is_away_is_no_answer_until_it_is_back() {
+        // a chat of no project: one whose project folder is missing is refused anyway
+        let loose = include_str!("../../../tests/fixtures/agent-chat-notes/basic.md")
+            .replace("writer-chat-project-path: Projects/Demo\n", "");
+        let chat_id = chat_store::meta_from_text(&loose).unwrap().unwrap().chat_id;
+        let giver = tempfile::tempdir().unwrap();
+        let giver = giver.path().canonicalize().unwrap();
+        chat_store::save(&giver, &chat_id, &loose, None).unwrap();
+        chat_store::claim_if_unowned(&giver, &chat_id, "desk-1", 1_000, &chat_store::Quiet)
+            .unwrap();
+        let given = desktop_handoff(
+            Err(Fallback::NoProgram),
+            &giver,
+            &chat_id,
+            "desk-1",
+            None,
+            "host-1",
+            2_000,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let seen = "aaaaaaaa-0000-4000-8000-000000000003";
+        let text = format!(
+            "---\nwriter-chat-id: {seen}\nwriter-chat-created: 1\nwriter-chat-updated: 1\n---\n"
+        );
+        chat_store::save(&root, seen, &text, None).unwrap();
+        let offer = || {
+            let caller = Caller::new("desk-1", &[]);
+            let (note, epoch) = (&given.markdown, given.epoch);
+            let writes = chat_store::Quiet;
+            host_adopt_give(&root, &chat_id, caller, "host-1", note, epoch, &writes)
+        };
+        let away = root.with_extension("unplugged");
+        std::fs::rename(&root, &away).unwrap();
+        assert!(offer().is_err());
+        std::fs::create_dir(&root).unwrap();
+        assert!(offer().is_err());
+        std::fs::remove_dir(&root).expect("nothing was written in the mount point");
+        std::fs::rename(&away, &root).unwrap();
+        assert_eq!(offer(), Ok(None));
+    }
+
     #[test]
     fn a_repeated_take_by_the_same_device_returns_the_same_note() {
         let (_d, root, chat_id) = fixture_owned_by("host-1");

@@ -1409,6 +1409,113 @@ fn stopping_keeps_git_and_history_and_is_not_set_up_again_automatically() {
     assert!(state::paused(root) && state::stopped(root));
 }
 
+/// What makes a device-local file unreadable: not JSON, another shape, not text, a link to nothing.
+fn damage(root: &Path, name: &str, how: usize) {
+    let path = root.join(LOCAL_DIR).join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    match how {
+        0 => std::fs::write(&path, "{\"stopped\": tr").unwrap(),
+        1 => std::fs::write(&path, "[1]").unwrap(),
+        2 => std::fs::write(&path, b"\xff\xfe").unwrap(),
+        _ => {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join("gone"), &path).unwrap();
+        }
+    }
+}
+
+const DAMAGES: usize = if cfg!(unix) { 4 } else { 3 };
+
+/// The user stopped the vault's history and the file that says so does not read any more: it is
+/// not set up again, and nothing replaces what may be repaired.
+#[test]
+fn a_state_that_cannot_be_read_is_stopped_and_paused_and_not_replaced() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "# Plan\n");
+    setup(root, SetupMode::LocalOnly, "d").unwrap();
+    stop(root).unwrap();
+    let head = || Repo::open(root).unwrap().unwrap().head_id_string().unwrap();
+    let before = head();
+    for how in 0..DAMAGES {
+        damage(root, "state.json", how);
+        assert!(state::stopped(root) && state::paused(root) && state::sync_paused(root));
+        assert!(!is_set_up(root));
+        assert_eq!(auto_setup(root, "d").unwrap(), Auto::Stopped);
+        for refused in [
+            state::set_paused(root, false),
+            state::set_stopped(root, false),
+            state::set_sync_paused(root, false),
+            state::set_token_host(root, None),
+        ] {
+            let e = refused.unwrap_err().to_string();
+            assert!(e.contains(".writer/git/state.json"), "{e}");
+        }
+        assert!(state::stopped(root), "nothing replaced it");
+        assert_eq!(head(), before);
+    }
+    // the user removes it, as the error says, and starts again
+    std::fs::remove_file(root.join(".writer/git/state.json")).unwrap();
+    assert!(is_set_up(root));
+}
+
+/// Which files are in conflict is not known: a commit could take one along, so none is made.
+#[test]
+fn conflicts_that_cannot_be_read_pause_the_vault_and_refuse_a_commit() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "# Plan\n");
+    setup(root, SetupMode::LocalOnly, "d").unwrap();
+    write(root, "Plan.md", "# Plan two\n");
+    for how in 0..DAMAGES {
+        damage(root, "conflicts.json", how);
+        assert!(state::paused(root) && !state::stopped(root));
+        let shown = status(root, &IdentityCache::default(), true, Lfs::OFF).unwrap();
+        assert!(shown.paused && shown.set_up);
+        let e = commit_user(root, DEFAULT_TEMPLATE, &ctx(), "d", Lfs::OFF).unwrap_err();
+        assert!(e.to_string().contains("conflicts.json"), "{e}");
+        let e = state::set_paused(root, false).unwrap_err();
+        assert!(e.to_string().contains("conflicts.json"), "{e}");
+        assert!(conflicts::is_conflicted(root, "Plan.md"));
+        assert!(conflicts::clear(root, "Plan.md").is_err());
+        assert!(conflicts::dismiss_notices(root).is_err());
+        assert!(conflicts::read(root).is_err(), "nothing replaced it");
+    }
+    std::fs::remove_file(root.join(".writer/git/conflicts.json")).unwrap();
+    assert!(!state::paused(root));
+    assert!(commit_user(root, DEFAULT_TEMPLATE, &ctx(), "d", Lfs::OFF)
+        .unwrap()
+        .is_some());
+}
+
+/// The same for the two other files: an interrupted sync stays one, and a "Sync anyway" is not
+/// recorded over the decisions that may be repaired.
+#[test]
+fn a_sync_record_or_plugin_decisions_that_cannot_be_read_are_not_taken_for_none() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "# Plan\n");
+    setup(root, SetupMode::LocalOnly, "d").unwrap();
+    write(
+        root,
+        ".obsidian/plugins/p/data.json",
+        &format!("{{\"token\":\"ghp_{}\"}}", "aB3d".repeat(9)),
+    );
+    for how in 0..DAMAGES {
+        damage(root, "sync-state.json", how);
+        assert!(sync::interrupted(root));
+        assert!(sync::recover(root, None, "d").is_err());
+        damage(root, "plugin-scan.json", how);
+        let kept = std::fs::read(root.join(LOCAL_DIR).join("plugin-scan.json")).ok();
+        assert!(plugin_scan::allow(root, "p").is_err());
+        assert_eq!(
+            std::fs::read(root.join(LOCAL_DIR).join("plugin-scan.json")).ok(),
+            kept
+        );
+    }
+}
+
 // ---- history ------------------------------------------------------------------------------------
 
 fn save(root: &Path, changes: &[Change]) -> String {
@@ -2069,6 +2176,55 @@ fn a_host_runs_no_program_the_repository_names() {
         assert!(!mark.exists(), "a program of the repository ran");
     }
     let _ = asked();
+    assert!(mark.exists(), "the desktop runs the user's filter");
+}
+
+/// The child of [`a_host_runs_no_filter_the_machine_defines`]: one status, as a host or a desktop.
+#[cfg(unix)]
+#[test]
+fn machine_filter_child() {
+    let Some(arg) = test_child::arg() else { return };
+    let (kind, root) = arg.split_once(' ').unwrap();
+    let _host = (kind == "host").then(crate::features::HostGuard::host);
+    let s = status(
+        Path::new(root),
+        &IdentityCache::default(),
+        true,
+        crate::git::Lfs::OFF,
+    )
+    .unwrap();
+    let edited = s.changes.iter().any(|c| c.path() == "sub/a.md");
+    println!("edited={edited}");
+}
+
+/// A filter of the machine's own git config (`git lfs install` writes one) is not run on a host
+/// either: the agent chooses with an attributes file which note goes through it, and when.
+#[cfg(unix)]
+#[test]
+fn a_host_runs_no_filter_the_machine_defines() {
+    let dir = history_vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "sub/a.md", "plan one\n");
+    save(&root, &[add("sub/a.md")]);
+    write(&root, "sub/.gitattributes", "* filter=lfs\n");
+    write(&root, "sub/a.md", "plan two\n");
+    let machine = tempfile::tempdir().unwrap();
+    let mark = machine.path().join("ran");
+    let config = machine.path().join("config");
+    let run = format!("echo run >> '{}'; cat", mark.display());
+    std::fs::write(&config, format!("[filter \"lfs\"]\n\tclean = \"{run}\"\n")).unwrap();
+    let child = |kind: &str| {
+        in_child(
+            "git::tests::machine_filter_child",
+            &[("GIT_CONFIG_GLOBAL", config.display().to_string())],
+            &format!("{kind} {}", root.display()),
+        )
+    };
+    let out = child("host");
+    assert!(out.contains("edited=true"), "{out}");
+    assert!(!mark.exists(), "a filter ran on a host");
+    let out = child("desktop");
+    assert!(out.contains("edited=true"), "{out}");
     assert!(mark.exists(), "the desktop runs the user's filter");
 }
 

@@ -71,7 +71,7 @@ pub use signing::Signing;
 
 use crate::agent::api::{chat_note, ChatNote};
 use message::{Message, Scope, TemplateCtx};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use sync::RemoteInfo;
 
 /// The feature's device-local folder in a vault (`state.json`, `conflicts.json`,
@@ -79,21 +79,38 @@ use sync::RemoteInfo;
 /// and never written by a sync, whatever a remote tree holds.
 pub const LOCAL_DIR: &str = ".writer/git";
 
-/// `<root>/.writer/git/<name>`.
-pub fn local_path(root: &Path, name: &str) -> PathBuf {
-    root.join(LOCAL_DIR).join(name)
-}
-
 /// The one write of a device-local file: atomic (`vault_ops::write_bytes`), the folder made first.
 pub fn write_local(root: &Path, name: &str, text: &str) -> std::io::Result<()> {
     crate::vault_ops::write_settings(root, &format!("{LOCAL_DIR}/{name}"), text.as_bytes())
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
-/// The text of a device-local file, `None` when there is none to read.
-pub fn read_local(root: &Path, name: &str) -> Option<String> {
-    let abs = crate::vault_ops::settle_own(root, &format!("{LOCAL_DIR}/{name}")).ok()?;
-    crate::vault_ops::read_text(&abs).ok()
+/// Larger than any device-local file; a bigger one is not read.
+const MAX_LOCAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A device-local file, `None` when there is none. One that is there and does not read (a link, not
+/// text, not JSON) is an error and never "nothing": the user may have stopped the vault's history
+/// in it, or a file may be in conflict. Its readers go on as stopped or paused, and no write
+/// replaces it. Logged once until it reads again (the status is asked every few seconds).
+fn read_local<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    name: &str,
+) -> std::io::Result<Option<T>> {
+    static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
+    let rel = format!("{LOCAL_DIR}/{name}");
+    let path = root.join(&rel);
+    match crate::vault_ops::read_json_settings(root, &rel, MAX_LOCAL_BYTES) {
+        Ok(read) => {
+            TOLD.over(&path);
+            Ok(read)
+        }
+        Err(e) => {
+            if TOLD.first(&path) {
+                log::warn!(target: "git", "git: version history is paused: {e}");
+            }
+            Err(std::io::Error::other(e.to_string()))
+        }
+    }
 }
 
 /// The text of the rule file `rel` of the vault (`.gitignore`, `.gitattributes`), empty when there
@@ -337,15 +354,15 @@ fn sync_error(e: sync::Error) -> Error {
 }
 
 /// Splits `changes` into what a version may hold and the plugin settings the token scan holds back.
-/// Never in a version: a file the last sync could not settle (`conflicts.json`) and, while a remote
-/// is linked, a plugin's `data.json` that looks like it holds a token (spec "Plugin settings and
-/// secrets"). Both stay on disk as pending changes the status does not count.
+/// Never in a version: a file the last sync could not settle (`blocked`, of `conflicts.json`) and,
+/// while a remote is linked, a plugin's `data.json` that looks like it holds a token (spec "Plugin
+/// settings and secrets"). Both stay on disk as pending changes the status does not count.
 fn committable(
     root: &Path,
     repo: &Repo,
     changes: Vec<Change>,
+    blocked: &[String],
 ) -> (Vec<Change>, Vec<plugin_scan::Held>) {
-    let blocked = conflicts::paths(root);
     let scan = has_remote(repo);
     let held = if scan {
         plugin_scan::held_among(
@@ -365,6 +382,12 @@ fn committable(
         })
         .collect();
     (keep, held)
+}
+
+/// The pending changes a version made now may hold ([`committable`]).
+fn pending(root: &Path, repo: &Repo) -> Result<Vec<Change>> {
+    let blocked = conflicts::paths(root)?;
+    Ok(committable(root, repo, repo.changes()?, &blocked).0)
 }
 
 /// With LFS enabled, `git lfs install --local` in the vault's repository, once (it is skipped
@@ -437,7 +460,7 @@ pub fn commit_user_with(
     let Some(repo) = before_commit(root, device)?.map(|r| configured(r, lfs, exec)) else {
         return Ok(None);
     };
-    let (changes, _) = committable(root, &repo, repo.changes()?);
+    let changes = pending(root, &repo)?;
     if changes.is_empty() {
         return Ok(None);
     }
@@ -483,8 +506,10 @@ pub fn commit_picked(
     let Some(repo) = before_commit(root, device)?.map(|r| configured(r, lfs, exec)) else {
         return Ok(None);
     };
-    let (changes, _) = committable(root, &repo, repo.changes()?);
-    let picked: Vec<Change> = changes.into_iter().filter(|c| pick(c)).collect();
+    let picked: Vec<Change> = pending(root, &repo)?
+        .into_iter()
+        .filter(|c| pick(c))
+        .collect();
     if picked.is_empty() {
         return Ok(None);
     }
@@ -569,8 +594,7 @@ pub fn commit_agent_with(
         return Ok(None);
     };
     let touched: std::collections::BTreeSet<&str> = turn.files.iter().map(String::as_str).collect();
-    let (notes, rest): (Vec<Change>, Vec<Change>) = committable(root, &repo, repo.changes()?)
-        .0
+    let (notes, rest): (Vec<Change>, Vec<Change>) = pending(root, &repo)?
         .into_iter()
         .partition(message::is_chat_change);
     let mut changes: Vec<Change> = rest
@@ -713,9 +737,11 @@ pub fn status(root: &Path, identity: &IdentityCache, refresh: bool, lfs: Lfs) ->
     let (raw, too_large) = repo.changes_and_skipped()?;
     // read-only: a conflict the user settled is left out here and forgotten by the next commit or
     // sync, under the write lock (`conflicts::forget_settled`)
-    let book = conflicts::read(root);
+    // (one that cannot be read shows as paused)
+    let book = conflicts::read(root).unwrap_or_default();
     let open = conflicts::open_among(&book, &raw);
-    let (changes, held) = committable(root, &repo, raw);
+    let blocked: Vec<String> = book.files.iter().map(|r| r.path.clone()).collect();
+    let (changes, held) = committable(root, &repo, raw, &blocked);
     Ok(Status {
         has_repo: true,
         set_up: is_set_up(root),

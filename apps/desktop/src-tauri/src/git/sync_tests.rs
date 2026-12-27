@@ -304,6 +304,26 @@ fn a_commit_is_pushed_and_the_status_is_in_step() {
     assert_eq!((again.pushed, again.pulled), (0, 0));
 }
 
+/// A sync starts with a fetch, which the installed git writes in `.git`: a host refuses before it.
+#[test]
+fn a_host_does_not_sync() {
+    need_git!();
+    let w = World::new();
+    let (a, b) = pair(&w, &[("Shared.md", "shared\n")]);
+    a.write("FromA.md", "a\n");
+    a.commit();
+    a.ok();
+    let refs = b.git(&["for-each-ref"]);
+    let _host = crate::features::HostGuard::host();
+    let o = b.sync();
+    assert!(
+        matches!(&o.error, Some(Error::Repo(git::Error::Operation(m))) if m.contains("Writer server")),
+        "{:?}",
+        o.error
+    );
+    assert_eq!(b.git(&["for-each-ref"]), refs, "nothing was fetched");
+}
+
 #[test]
 fn unpushed_commits_are_replayed_in_order_with_their_authors_and_messages() {
     need_git!();
@@ -448,7 +468,10 @@ fn the_same_property_changed_differently_conflicts_on_that_property_only() {
     assert_eq!(remote_file(&w, "Fresh.md").as_deref(), Some("fresh on B\n"));
     assert!(remote_file(&w, "Note.md").unwrap().contains("status: done"));
     // recorded, and never committed over the other side until resolved
-    assert_eq!(conflicts::paths(&b.root), vec!["Note.md".to_string()]);
+    assert_eq!(
+        conflicts::paths(&b.root).unwrap(),
+        vec!["Note.md".to_string()]
+    );
     assert!(b.commit().is_none(), "the conflicted file is not committed");
     let status = git::status(
         &b.root,
@@ -1169,7 +1192,10 @@ fn renamed_to_different_names_is_a_conflict_that_lists_both_paths() {
     assert_eq!(b.read("FromB.md"), LINES);
     assert_eq!(b.read("FromA.md"), LINES);
     assert!(remote_file(&w, "FromB.md").is_none());
-    assert_eq!(conflicts::paths(&b.root), vec!["FromB.md".to_string()]);
+    assert_eq!(
+        conflicts::paths(&b.root).unwrap(),
+        vec!["FromB.md".to_string()]
+    );
     assert!(b.commit().is_none());
 }
 
@@ -1307,7 +1333,7 @@ fn a_remote_tree_never_writes_device_local_state_or_through_a_link() {
         ]
     );
     // listed for the user until dismissed
-    assert_eq!(conflicts::read(&b.root).refused.len(), 2);
+    assert_eq!(conflicts::read(&b.root).unwrap().refused.len(), 2);
     let status = git::status(
         &b.root,
         &git::IdentityCache::default(),
@@ -1447,7 +1473,7 @@ fn a_status_read_in_the_middle_of_a_sync_never_drops_its_conflicts() {
     }));
     let r = b.ok();
     assert_eq!(r.conflicts.len(), 1);
-    assert!(conflicts::find(&b.root, "Note.md").is_some());
+    assert!(conflicts::find(&b.root, "Note.md").unwrap().is_some());
 }
 
 #[test]
@@ -1462,7 +1488,7 @@ fn a_crash_right_after_the_move_still_finds_the_replays_conflicts() {
     }
     assert!(interrupted(&b.root));
     recover(&b.root, None, "B").unwrap();
-    assert!(conflicts::find(&b.root, "Note.md").is_some());
+    assert!(conflicts::find(&b.root, "Note.md").unwrap().is_some());
     assert_eq!(b.read("Note.md"), LINES.replace("two", "TWO from B"));
 }
 

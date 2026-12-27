@@ -209,7 +209,7 @@ export function ServerSetupDialog({
   const start = async () => {
     if (startBusy) return;
     const portNumber = Number(port) || 8443;
-    const trimmedContext = context.trim();
+    const target = context.trim() || "default";
     const local = contextLocal(context);
     const address = hostAddress.trim() || (local ? localAddress(port) : "");
     if (!address) {
@@ -221,10 +221,10 @@ export function ServerSetupDialog({
     setStartError(null);
     setLogs(null);
     try {
-      const record = await withStartProgress(setPhase, () =>
+      const record = await withStartProgress({ context: target }, setPhase, () =>
         ipc.startAndPair({
           name: name.trim() || "Writer server",
-          context: trimmedContext || "default",
+          context: target,
           vaultPath: vaultPath.trim() || null,
           vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
           dataVolume: null,

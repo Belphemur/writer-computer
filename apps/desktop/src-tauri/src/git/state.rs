@@ -2,7 +2,7 @@
 //! block keeps `.writer/git/` out of the repository, so it never syncs): the pause flag and
 //! "stopped", Writer's setup record seen from the other side. Stopping version history for a
 //! vault never touches `.git`; it only records that Writer must not set the vault up again by
-//! itself.
+//! itself. A file that is there and cannot be read says stopped and paused, and is never replaced.
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -28,43 +28,48 @@ struct State {
 
 const FILE: &str = "state.json";
 
-fn read(root: &Path) -> State {
-    super::read_local(root, FILE)
-        .and_then(|t| serde_json::from_str::<State>(&t).ok())
-        .unwrap_or_default()
+fn load(root: &Path) -> io::Result<State> {
+    let read = super::read_local(root, FILE)
+        .map_err(|e| io::Error::other(format!("{e}: fix it or delete it")))?;
+    Ok(read.unwrap_or_default())
 }
 
-fn write(root: &Path, state: &State) -> io::Result<()> {
-    let text = serde_json::to_string_pretty(state).map_err(io::Error::other)?;
+fn read(root: &Path) -> State {
+    load(root).unwrap_or_else(|_| State {
+        paused: true,
+        stopped: true,
+        sync_paused: true,
+        ..State::default()
+    })
+}
+
+/// The one write: what `change` leaves of the file as it reads now.
+fn update(root: &Path, change: impl FnOnce(&mut State)) -> io::Result<()> {
+    let mut state = load(root)?;
+    change(&mut state);
+    let text = serde_json::to_string_pretty(&state).map_err(io::Error::other)?;
     super::write_local(root, FILE, &text)
 }
 
+/// Also while the vault's conflicts cannot be read: a commit would take a file in conflict along.
 pub fn paused(root: &Path) -> bool {
-    read(root).paused
+    read(root).paused || super::conflicts::read(root).is_err()
 }
 
 pub fn stopped(root: &Path) -> bool {
     read(root).stopped
 }
 
+/// Resuming says what still holds the vault back.
 pub fn set_paused(root: &Path, paused: bool) -> io::Result<()> {
-    write(
-        root,
-        &State {
-            paused,
-            ..read(root)
-        },
-    )
+    if !paused {
+        super::conflicts::read(root)?;
+    }
+    update(root, |s| s.paused = paused)
 }
 
 pub fn set_stopped(root: &Path, stopped: bool) -> io::Result<()> {
-    write(
-        root,
-        &State {
-            stopped,
-            ..read(root)
-        },
-    )
+    update(root, |s| s.stopped = stopped)
 }
 
 pub fn sync_paused(root: &Path) -> bool {
@@ -72,13 +77,7 @@ pub fn sync_paused(root: &Path) -> bool {
 }
 
 pub fn set_sync_paused(root: &Path, sync_paused: bool) -> io::Result<()> {
-    write(
-        root,
-        &State {
-            sync_paused,
-            ..read(root)
-        },
-    )
+    update(root, |s| s.sync_paused = sync_paused)
 }
 
 /// The credential source the user chose for this vault's remote (the token by default).
@@ -91,13 +90,7 @@ pub fn credential_source(root: &Path) -> super::transport::Source {
 }
 
 pub fn set_credential_source(root: &Path, source: super::transport::Source) -> io::Result<()> {
-    write(
-        root,
-        &State {
-            credentials: Some(source.arg().to_string()),
-            ..read(root)
-        },
-    )
+    update(root, |s| s.credentials = Some(source.arg().to_string()))
 }
 
 /// The host the saved token belongs to.
@@ -106,11 +99,5 @@ pub fn token_host(root: &Path) -> Option<String> {
 }
 
 pub fn set_token_host(root: &Path, host: Option<String>) -> io::Result<()> {
-    write(
-        root,
-        &State {
-            token_host: host,
-            ..read(root)
-        },
-    )
+    update(root, |s| s.token_host = host)
 }

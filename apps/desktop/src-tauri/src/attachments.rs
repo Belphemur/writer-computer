@@ -172,13 +172,14 @@ pub fn effective_setting(writer: &str, obsidian: Option<&str>) -> String {
     }
 }
 
-/// The vault's Obsidian attachment setting, read-only. Missing file, bad JSON
-/// or a missing key mean "no opinion"; a file that is there and cannot be read
-/// is an error, so a file is not put in a folder the user did not choose.
+/// The vault's Obsidian attachment setting, read-only. Missing file or a
+/// missing key mean "no opinion"; a file that is there and cannot be read, or
+/// is not JSON, is an error, so a file is not put in a folder the user did not
+/// choose.
 pub fn read_obsidian_setting(root: &Path) -> Result<Option<String>, AttachmentError> {
-    let text = vault_ops::read_settings(root, ".obsidian/app.json", u64::MAX)
-        .map_err(|e| AttachmentError::Io(format!("The attachment folder is not known: {e}")))?;
-    let json = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let json: Option<serde_json::Value> =
+        vault_ops::read_json_settings(root, ".obsidian/app.json", u64::MAX)
+            .map_err(|e| AttachmentError::Io(format!("The attachment folder is not known: {e}")))?;
     Ok(json.and_then(|j| Some(j.get("attachmentFolderPath")?.as_str()?.to_owned())))
 }
 
@@ -765,14 +766,14 @@ mod tests {
         let app = root.join(".obsidian/app.json");
         fs::write(&app, r#"{"attachmentFolderPath":"./media"}"#).unwrap();
         assert_eq!(read().as_deref(), Some("./media"));
-        fs::write(&app, "{not json").unwrap();
-        assert_eq!(read(), None);
         fs::write(&app, r#"{"other":1}"#).unwrap();
         assert_eq!(read(), None);
         // there and unreadable: not the default folder, unless Writer's own setting answers
-        fs::write(&app, b"\xff\xfe").unwrap();
-        assert!(setting_in(&root, "").is_err());
-        assert_eq!(setting_in(&root, "pics").unwrap(), "pics");
+        for bad in [&b"\xff\xfe"[..], b"{not json"] {
+            fs::write(&app, bad).unwrap();
+            assert!(setting_in(&root, "").is_err());
+            assert_eq!(setting_in(&root, "pics").unwrap(), "pics");
+        }
         // A save never creates or changes anything inside .obsidian.
         fs::write(&app, r#"{"attachmentFolderPath":"/"}"#).unwrap();
         let before = fs::read(&app).unwrap();

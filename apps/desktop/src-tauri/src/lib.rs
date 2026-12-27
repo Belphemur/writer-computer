@@ -78,6 +78,7 @@ mod telemetry;
 pub mod terminals;
 pub mod text_diff;
 mod tls;
+mod told_once;
 pub mod tool_kind;
 #[cfg(desktop)]
 mod updater;

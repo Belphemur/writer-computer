@@ -1733,6 +1733,84 @@ fn a_folder_or_a_note_that_cannot_be_read_hides_no_deletion() {
     assert_eq!(find_readable(&root, ID2).unwrap(), None);
 }
 
+/// The walk that did not look everywhere is no proof that a note is nowhere.
+#[test]
+fn a_chat_below_what_the_walk_reaches_is_not_gone() {
+    let deep = |root: &Path, below: usize| {
+        let mut dir = root.to_path_buf();
+        for _ in 0..below {
+            dir.push("d");
+        }
+        dir.join(PROJECT_CHATS_DIR)
+    };
+    for (below, found) in [(MAX_WALK_DEPTH, true), (MAX_WALK_DEPTH + 1, false)] {
+        let (_d, root) = vault();
+        let chats = deep(&root, below);
+        std::fs::create_dir_all(&chats).unwrap();
+        let name = format!("2026-01-01-plan-{}.md", id8(ID));
+        std::fs::write(chats.join(name), note(ID, None, "Plan", 1)).unwrap();
+        if found {
+            assert!(!is_gone(&root, ID).unwrap());
+        } else {
+            unreadable(is_gone(&root, ID));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_whose_name_is_not_utf_8_hides_no_deletion() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_d, root) = vault();
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"pro\xffject"));
+    std::fs::create_dir(&odd).unwrap();
+    unreadable(is_gone(&root, ID));
+    // a hidden one is no place for a chat
+    let hidden = root.join(std::ffi::OsStr::from_bytes(b".pro\xffject"));
+    std::fs::rename(&odd, hidden).unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+}
+
+/// Many chats are looked for in one walk, each with its own answer.
+#[test]
+fn one_walk_answers_for_every_chat() {
+    let (_d, root) = vault();
+    let (gone, broken) = (
+        "aaaaaaaa-0000-4000-8000-000000000003",
+        "bbbbbbbb-0000-4000-8000-000000000004",
+    );
+    save(&root, ID, &note(ID, None, "Plan", 1), None).unwrap();
+    save(
+        &root,
+        ID2,
+        &note(ID2, Some("Projects/Demo"), "Plan", 1),
+        None,
+    )
+    .unwrap();
+    let chats = root.join("Projects/Demo").join(PROJECT_CHATS_DIR);
+    let name = format!("2026-01-01-plan-{}.md", id8(broken));
+    std::fs::write(chats.join(name), "no chat note").unwrap();
+    for id in [ID, ID2] {
+        forget_location(&root, id);
+    }
+    WALKS.set(0);
+    let places = whereabouts(&root, &[ID, gone, ID2, broken, "not an id"]);
+    assert_eq!(WALKS.get(), 1);
+    assert!(
+        matches!(
+            &places[..],
+            [
+                Whereabouts::At(_),
+                Whereabouts::Gone,
+                Whereabouts::At(_),
+                Whereabouts::Unknown(ChatStoreError::Io(_)),
+                Whereabouts::Unknown(ChatStoreError::Invalid(_)),
+            ]
+        ),
+        "{places:?}"
+    );
+}
+
 /// A fresh vault holds nothing but chats. It is still the folder they were seen in, so a deletion
 /// is one, whoever made it; the mount point of an unplugged disk is another folder.
 #[test]
@@ -1785,18 +1863,22 @@ fn a_fresh_vault_tells_a_deletion_from_an_unplugged_disk() {
     .unwrap();
     assert!(is_gone(&root, ID).unwrap());
 
-    // the disk goes away, and a chat is written into the folder it leaves behind
+    // the disk goes away: no chat is written into the folder it leaves behind, where it would be
+    // hidden when the disk comes back
     let away = root.with_extension("unplugged");
     std::fs::rename(&root, &away).unwrap();
     unreadable(is_gone(&root, ID2));
+    let other = "cccccccc-0000-4000-8000-000000000003";
+    let new_chat = || save(&root, other, &note(other, None, "Plan", 1), None);
+    unreadable(new_chat());
     std::fs::create_dir(&root).unwrap();
     unreadable(is_gone(&root, ID2));
-    let other = "aaaaaaaa-0000-4000-8000-000000000003";
-    save(&root, other, &note(other, None, "Plan", 1), None).unwrap();
+    unreadable(new_chat());
     unreadable(is_gone(&root, ID2));
-
-    std::fs::remove_dir_all(&root).unwrap();
+    // nothing at all was made in it
+    std::fs::remove_dir(&root).unwrap();
     std::fs::rename(&away, &root).unwrap();
+    new_chat().unwrap();
     assert!(!is_gone(&root, ID2).unwrap());
     std::fs::remove_file(find(&root, ID2).unwrap().unwrap()).unwrap();
     assert!(is_gone(&root, ID2).unwrap());
