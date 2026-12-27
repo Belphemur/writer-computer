@@ -50,7 +50,7 @@ pub fn matches_head(root: &Path, rel: &str) -> bool {
     let Some(head) = repo.head_id_string() else {
         return false;
     };
-    let Ok(disk) = std::fs::read(root.join(rel)) else {
+    let Ok(disk) = crate::vault_ops::read_bytes_in(root, &root.join(rel)) else {
         return false;
     };
     matches!(

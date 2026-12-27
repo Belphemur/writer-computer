@@ -108,6 +108,8 @@ describe("the window's entry point", () => {
         // the server setup's gateway login: a one-shot control credential sent straight to the
         // host and cleared, never stored on the desktop and never a vault/plugin secret
         "features/server/web/components/gateway-step.tsx",
+        // the Claude token of a server, pasted when no login can run here: sent once, cleared
+        "features/server/web/components/setup-dialog.tsx",
       ].sort((a, b) => a.localeCompare(b)),
     );
   });
@@ -192,6 +194,13 @@ describe("the window", () => {
     expect(container.querySelector("h1")?.textContent).toBe("Replace JIRA_TOKEN");
     expect(button("Replace")).toBeDefined();
     expect($("[data-entry-where]")?.textContent).not.toContain("agent");
+  });
+
+  it("names the server the value goes to, never this computer's keychain", async () => {
+    await mount({ ...INFO, folder: null, server: "Studio" });
+    const where = $("[data-entry-where]")?.textContent;
+    expect(where).toContain("Stored on Studio, for its agent");
+    expect(where).not.toContain("keychain");
   });
 
   it("says every project for the user's own skill form and names the feature for a feature's secret", async () => {

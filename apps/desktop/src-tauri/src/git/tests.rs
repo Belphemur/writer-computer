@@ -1971,6 +1971,22 @@ fn the_file_now_is_never_read_through_a_link_that_leaves_the_vault() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_rule_file_that_leads_out_of_the_vault_is_neither_read_nor_written() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let secret = outside.path().join("secret");
+    std::fs::write(&secret, "secret\n").unwrap();
+    for name in [ignore::FILE, lfs::ATTRIBUTES_FILE] {
+        std::os::unix::fs::symlink(&secret, dir.path().join(name)).unwrap();
+        assert!(read_rules(dir.path(), name).is_err());
+        assert!(write_rules(dir.path(), name, "x").is_err());
+    }
+    assert!(ignore::ensure(dir.path()).is_err());
+    assert!(ignore::add_line(dir.path(), "x").is_err());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret\n");
+}
+
 #[test]
 fn the_deleted_list_leaves_out_protected_and_device_local_paths() {
     let dir = history_vault();

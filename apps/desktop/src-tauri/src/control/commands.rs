@@ -1001,7 +1001,7 @@ static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
 
 /// The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
 /// to do on the server itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialsDeleteReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1593,12 +1593,8 @@ impl Rpc for FollowSubscribeCmd {
                     ),
                     None => crate::agent::session::FollowTail::none(after),
                 };
-                let lagged = sessions
-                    .as_ref()
-                    .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
-                // a from-now subscribe pins the shape events [], afterSeq head, resync false:
-                // the lagged mark is still consumed so it cannot leak into a later subscribe
-                let resync = !from_head && (gap || lagged);
+                // a from-now subscribe pins the shape events [], afterSeq head, resync false
+                let resync = !from_head && gap;
                 // a resync reports the host's head (0 on a fresh/absent log), never the
                 // client's stale `after`, so a follower restarts at the host's sequence. An
                 // absent `after_seq` means "subscribe from now on": the note on disk is the

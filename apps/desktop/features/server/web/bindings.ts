@@ -10,7 +10,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	serverHostsList: (options?: InvokeOptions) => __TAURI_INVOKE<HostRecord[]>("plugin:server|server_hosts_list", undefined, options),
+	serverHostsList: (options?: InvokeOptions) => __TAURI_INVOKE<HostSummary[]>("plugin:server|server_hosts_list", undefined, options),
 	serverHostAdd: (host: HostRecord, token: string | null, pin: string | null, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_add", { host, token, pin }, options),
 	serverHostUpdate: (id: string, patch: HostPatch, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_update", { id, patch }, options),
 	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_host_remove", { id }, options),
@@ -25,8 +25,11 @@ export const commands = {
 	serverAgentsInstall: (id: string, backend: string, update: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentsInstallReply>("plugin:server|server_agents_install", { id, backend, update }, options),
 	serverCredentialsStatus: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_credentials_status", { id, backend }, options),
 	serverCredentialsPut: (id: string, backend: string, kind: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_put", { id, backend, kind, value }, options),
-	/** Takes a login sent to the host back off it (`credentials.delete`). */
-	serverCredentialsDelete: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_delete", { id, backend }, options),
+	/**
+	 * Takes a login sent to the host back off it (`credentials.delete`); the answer says what is left
+	 * for the user to do on the server.
+	 */
+	serverCredentialsDelete: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<CredentialsDeleteReply>("plugin:server|server_credentials_delete", { id, backend }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -35,11 +38,11 @@ export const commands = {
 	 */
 	serverForwardLogin: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_forward_login", { id, backend }, options),
 	/**
-	 * Start the interactive Claude Code login (`claude setup-token` with piped stdin/stdout/stderr);
+	 * Start the interactive Claude Code login (`claude setup-token` in a pseudo-terminal);
 	 * output streams to the dialog and the token is forwarded on exit, redacted from every event.
 	 */
 	serverLoginStart: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:server|server_login_start", { id, backend }, options),
-	/** Write one line to the running login child's stdin (a pasted code or confirmation). */
+	/** Write one line to the running login's terminal (a pasted code or confirmation). */
 	serverLoginInput: (loginId: string, line: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_input", { loginId, line }, options),
 	/** Stop a running login at once (the dialog also calls this on close/unmount). */
 	serverLoginStop: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_stop", { loginId }, options),
@@ -51,8 +54,8 @@ export const commands = {
 	 */
 	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_start_host", { id }, options),
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
-	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
-	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq }, options),
+	serverRemoveHost: (id: string, deleteVolumes: boolean, takeBack: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes, takeBack }, options),
+	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, stream: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq, stream }, options),
 	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
 	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
@@ -475,6 +478,14 @@ export type ConfigView = {
 	permissionMode?: string | null,
 };
 
+/**
+ *  The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
+ *  to do on the server itself.
+ */
+export type CredentialsDeleteReply = {
+	note?: string | null,
+};
+
 export type DockerContext = {
 	name: string,
 	current: boolean,
@@ -656,6 +667,9 @@ export type HostCheck = {
 	error?: string | null,
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,
+	/**  As [`HostInfo`] has them. */
+	safeMode: boolean,
+	crashDisabled: string[],
 };
 
 /**
@@ -714,6 +728,12 @@ export type HostRecord = {
 	 */
 	vaultVolume?: string | null,
 };
+
+/**  A configured host and what this desktop still owes it. */
+export type HostSummary = {
+	/**  How many chats were given to the host and are not confirmed by it. */
+	waitingChats: number,
+} & HostRecord;
 
 /**
  *  One log entry as a view shows it. The one type the host `logs.tail` reply serializes and the
@@ -873,6 +893,13 @@ export type SessionChangesSummary = {
 };
 
 export type SessionEndReason = "exit" | "killed" | "closed" | "vault-switched";
+
+export type StartPhase = "pull" | "start" | "open-vault" | "pair";
+
+/**  The payload of [`START_PROGRESS`]. */
+export type StartProgress = {
+	phase: StartPhase,
+};
 
 export type StartServerInput = {
 	name: string,

@@ -38,6 +38,30 @@ fn split(path: &Path) -> Result<(&Path, &OsStr)> {
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no parent folder"))
 }
 
+/// The regular file at `path`, open for reading.
+pub fn open(path: &Path) -> Result<File> {
+    let (folder, name) = Folder::of(path)?;
+    folder.open_file(name)
+}
+
+/// The whole of the regular file at `path`.
+pub fn read(path: &Path) -> Result<Vec<u8>> {
+    let (folder, name) = Folder::of(path)?;
+    folder.read(name)
+}
+
+/// Removes the file at `path`; a link there goes itself, never what it leads to.
+pub fn remove(path: &Path) -> Result<()> {
+    let (folder, name) = Folder::of(path)?;
+    folder.remove(name)
+}
+
+/// Gives the file or folder at `from` the path `to`, whose folder must be there.
+pub fn rename(from: &Path, to: &Path) -> Result<()> {
+    let ((folder, name), (into, as_name)) = (Folder::of(from)?, Folder::of(to)?);
+    folder.rename(name, &into, as_name)
+}
+
 /// Makes the folder that holds `path`, and those above it, where they are missing.
 pub fn make_parent(path: &Path) -> Result<()> {
     Folder::make(split(path)?.0).map(|_| ())
@@ -168,11 +192,11 @@ mod imp {
                 .then(|| Permissions::from_mode(u32::from(st.st_mode) & 0o7777))
         }
 
-        /// Renames `from` over `to`, both in this folder: a link at `to` is replaced.
-        pub fn rename(&self, from: &OsStr, to: &OsStr) -> Result<()> {
-            let (from, to) = (c(from)?, c(to)?);
-            // SAFETY: names we own, relative to an open descriptor
-            done(unsafe { libc::renameat(self.fd(), from.as_ptr(), self.fd(), to.as_ptr()) })
+        /// Renames `name` of this folder over `to` in the folder `other`: a link at `to` is replaced.
+        pub fn rename(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+            let (name, to) = (c(name)?, c(to)?);
+            // SAFETY: names we own, relative to open descriptors
+            done(unsafe { libc::renameat(self.fd(), name.as_ptr(), other.fd(), to.as_ptr()) })
         }
 
         /// Gives the file `name` of this folder a second name, `to` in the folder `other`; an error
@@ -230,8 +254,8 @@ mod imp {
             meta.is_file().then(|| meta.permissions())
         }
 
-        pub fn rename(&self, from: &OsStr, to: &OsStr) -> Result<()> {
-            std::fs::rename(self.0.join(from), self.0.join(to))
+        pub fn rename(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+            std::fs::rename(self.0.join(name), other.0.join(to))
         }
 
         pub fn link(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
@@ -285,6 +309,29 @@ mod tests {
             .unwrap();
         assert!(!private.join("x").exists());
         assert_eq!(std::fs::read(dir.path().join("old/x")).unwrap(), b"x");
+    }
+
+    /// The operations on one path, after a folder of that path became a link: nothing behind the
+    /// link is read, removed, moved or replaced. A link at the name itself is a name like another.
+    #[test]
+    fn a_path_whose_folder_became_a_link_reaches_nothing_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("private")).unwrap();
+        std::fs::write(at("private/a"), "secret").unwrap();
+        std::fs::write(at("mine"), "mine").unwrap();
+        symlink(at("private"), at("sub")).unwrap();
+        assert!(read(&at("sub/a")).is_err());
+        assert!(open(&at("sub/a")).is_err());
+        assert!(remove(&at("sub/a")).is_err());
+        assert!(rename(&at("sub/a"), &at("taken")).is_err());
+        assert!(rename(&at("mine"), &at("sub/a")).is_err());
+        assert_eq!(std::fs::read(at("private/a")).unwrap(), b"secret");
+        assert_eq!(read(&at("mine")).unwrap(), b"mine");
+        rename(&at("mine"), &at("private/b")).unwrap();
+        assert_eq!(std::fs::read(at("private/b")).unwrap(), b"mine");
+        remove(&at("sub")).unwrap();
+        assert!(at("private/a").exists() && !at("sub").exists());
     }
 
     /// Passing through a folder needs no right to list it (`/home` of a shared machine).

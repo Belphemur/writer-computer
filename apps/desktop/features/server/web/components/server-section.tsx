@@ -1,14 +1,16 @@
 // Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
-// status Connected/Offline/Not paired, version), "Set up server" and "Connect to a server". Row
-// actions: Configure and Matrix (a connected host), Update, Show logs, Stop or Start, Remove
-// (volumes kept unless "Delete volumes" is ticked).
+// status Connected/Offline/Not paired, version, what is wrong with it), "Set up server" and "Connect
+// to a server". Row actions: Configure, Matrix and Secrets (a connected host), Update, Show logs,
+// Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
 import { newestQuestion } from "@/lib/newest";
 import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
-import { agentSummary, gatewaySummary } from "../lib/host-summary";
+import { agentSummary, gatewaySummary, hostTrouble, TONE_CLASS } from "../lib/host-summary";
+import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
 import { BUTTON, LINK, message } from "../lib/ui";
 import { ConnectServerDialog } from "./connect-dialog";
+import { HostSecrets } from "./host-secrets";
 import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
 
 const CARD =
@@ -28,7 +30,7 @@ type OpenDialog =
   | null;
 
 export function ServerSection() {
-  const [hosts, setHosts] = useState<ipc.HostRecord[] | null>(null);
+  const [hosts, setHosts] = useState<ipc.HostSummary[] | null>(null);
   const [checks, setChecks] = useState<Record<string, ipc.HostCheck>>({});
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<OpenDialog>(null);
@@ -39,7 +41,9 @@ export function ServerSection() {
   const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
+  const [secretsFor, setSecretsFor] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [phase, setPhase] = useState<StartPhase | null>(null);
   const busyRef = useRef(false);
 
   const [newestLoad] = useState(() => newestQuestion());
@@ -66,6 +70,8 @@ export function ServerSection() {
               hostName: null,
               vault: null,
               error: message(e),
+              safeMode: false,
+              crashDisabled: [],
             }),
           );
       }
@@ -133,25 +139,35 @@ export function ServerSection() {
     }
   };
 
-  const remove = async (host: ipc.HostRecord, deleteVolumes: boolean) => {
+  const remove = async (host: ipc.HostSummary, deleteVolumes: boolean) => {
     if (busy) return;
     const kept = host.container
       ? "Its volumes are kept, including the agent logins."
       : "The server itself keeps running.";
+    // as it is now: a chat may have been moved, or delivered, since the rows were read
+    const now = await ipc.hostsList().catch(() => []);
+    const waiting = (now.find((h) => h.id === host.id) ?? host).waitingChats;
+    const back =
+      waiting === 0
+        ? ""
+        : waiting === 1
+          ? " 1 chat it has not received comes back to this computer."
+          : ` ${waiting} chats it has not received come back to this computer.`;
     const yes = await confirmAction(
-      deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`,
+      (deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`) +
+        back,
       "Remove host",
       `remove-server-host:${host.id}`,
     );
     if (yes !== true) return;
-    await act("remove", host, () => ipc.removeHost(host.id, deleteVolumes));
+    await act("remove", host, () => ipc.removeHost(host.id, deleteVolumes, waiting > 0));
   };
 
   const closeDialog = () => {
     setDialog(null);
     void load();
   };
-  const { updateHost } = ipc;
+  const { updateHost, hostSecrets } = ipc;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -172,6 +188,7 @@ export function ServerSection() {
             const version = check?.version ?? h.version;
             const connected = check?.status === "connected";
             const startable = check?.status === "offline" && h.container;
+            const trouble = connected ? hostTrouble(check) : null;
             return (
               <div key={h.id} data-server-row={h.id}>
                 <div className={`${ROW} ${i === 0 ? "" : "border-t border-[var(--line-subtler)]"}`}>
@@ -187,7 +204,16 @@ export function ServerSection() {
                         {agentSummary(check.agents)} · {gatewaySummary(check.gateway)}
                       </div>
                     )}
-                    {check?.status === "connected" && check.error && (
+                    {trouble && (
+                      <div
+                        role="status"
+                        className={`text-[12px] ${TONE_CLASS[trouble.tone]}`}
+                        data-server-trouble={h.id}
+                      >
+                        {trouble.text}
+                      </div>
+                    )}
+                    {connected && check.error && (
                       <div className={MUTED} data-server-warning={h.id}>
                         {check.error}
                       </div>
@@ -216,6 +242,17 @@ export function ServerSection() {
                         >
                           Matrix
                         </button>
+                        {hostSecrets && (
+                          <button
+                            type="button"
+                            className={LINK}
+                            aria-expanded={secretsFor === h.id}
+                            data-server-secrets={h.id}
+                            onClick={() => setSecretsFor((was) => (was === h.id ? null : h.id))}
+                          >
+                            Secrets
+                          </button>
+                        )}
                       </>
                     )}
                     {check?.updateAvailable && h.container && updateHost && (
@@ -248,9 +285,13 @@ export function ServerSection() {
                         className={LINK}
                         disabled={busy !== null}
                         data-server-start={h.id}
-                        onClick={() => void act("start", h, () => ipc.startHost(h.id))}
+                        onClick={() =>
+                          void act("start", h, () =>
+                            withStartProgress(setPhase, () => ipc.startHost(h.id)),
+                          )
+                        }
                       >
-                        {busy === `start:${h.id}` ? "Starting…" : "Start"}
+                        {busy === `start:${h.id}` ? phaseLabel(phase) : "Start"}
                       </button>
                     ) : (
                       // Stop, Start, Update and the volumes are Docker's: a server that was only
@@ -291,6 +332,9 @@ export function ServerSection() {
                       Forget this server
                     </button>
                   </div>
+                )}
+                {hostSecrets && connected && secretsFor === h.id && (
+                  <HostSecrets host={h} commands={hostSecrets} />
                 )}
                 {logsFor === h.id && (
                   <div

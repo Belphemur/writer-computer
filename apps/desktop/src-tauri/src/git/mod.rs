@@ -91,9 +91,31 @@ pub fn write_local(root: &Path, name: &str, text: &str) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
+/// The text of a device-local file, `None` when there is none to read.
+pub fn read_local(root: &Path, name: &str) -> Option<String> {
+    crate::vault_ops::read_text_in(root, &local_path(root, name)).ok()
+}
+
+/// The text of the rule file `rel` of the vault (`.gitignore`, `.gitattributes`), empty when there
+/// is none. One that leads out of the vault is an error: what it holds would be committed.
+pub fn read_rules(root: &Path, rel: &str) -> std::io::Result<String> {
+    match crate::vault_ops::read_text_in(root, &root.join(rel)) {
+        Err(crate::vault_ops::VaultOpError::NotFound(_)) => Ok(String::new()),
+        read => read.map_err(|e| std::io::Error::other(e.to_string())),
+    }
+}
+
+/// Writes what [`read_rules`] reads, atomically.
+pub fn write_rules(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
+    crate::vault_ops::settle(root, &root.join(rel))
+        .and_then(|abs| crate::vault_ops::write_text(&abs, text))
+        .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
 /// Removes a device-local file; one already gone is fine.
 pub fn remove_local(root: &Path, name: &str) -> std::io::Result<()> {
-    crate::vault_ops::remove_file(&local_path(root, name))
+    crate::vault_ops::settle(root, &local_path(root, name))
+        .and_then(|abs| crate::vault_ops::remove_file(&abs))
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
@@ -161,7 +183,7 @@ pub fn operation(root: &Path) -> Option<Operation> {
 /// and the user has not chosen "Stop version history" for it.
 pub fn is_set_up(root: &Path) -> bool {
     root.join(".git").exists()
-        && std::fs::read_to_string(root.join(".gitignore")).is_ok_and(|t| ignore::has_block(&t))
+        && read_rules(root, ignore::FILE).is_ok_and(|t| ignore::has_block(&t))
         && !state::stopped(root)
 }
 
@@ -480,7 +502,8 @@ fn chat_note_of(root: &Path, repo: &Repo, change: &Change) -> Option<ChatNote> {
         other => {
             use std::io::Read;
             let mut b = Vec::new();
-            std::fs::File::open(root.join(other.path()))
+            let path = crate::vault_ops::settle(root, &root.join(other.path())).ok()?;
+            crate::open_folder::open(&path)
                 .ok()?
                 .take(HEAD as u64)
                 .read_to_end(&mut b)

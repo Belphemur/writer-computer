@@ -2,12 +2,12 @@
 //! from the session pump to control followers. The session sink stays the single ordered source
 //! (the [`super::session::EventLog`] pump merges consecutive text deltas and numbers `seq`); the
 //! hub only clones each envelope to the subscribers of that chat. A slow follower is bounded by
-//! [`FollowQueue`] and marked lagged so its next subscribe answers `resync: true`.
+//! [`FollowQueue`] and told once that it has to read the note again.
 
 use super::events::AgentEventEnvelope;
 use super::session::Sink;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ pub const FOLLOW_QUEUE_CAP: usize = 256;
 
 /// One follower's bounded in-flight count: the server sink pushes an event only while the
 /// connection has fewer than [`FOLLOW_QUEUE_CAP`] events waiting to be written. A full queue
-/// drops the subscription and marks the chat lagged, so the pump thread never blocks.
+/// drops the subscription and tells the connection, so the pump thread never blocks.
 #[derive(Debug, Default)]
 pub struct FollowQueue {
     pending: AtomicU64,
@@ -70,7 +70,6 @@ impl FollowQueue {
 struct HubInner {
     next: u64,
     subs: HashMap<u64, Follower>,
-    lagged: HashSet<String>,
     /// The last seq published of each chat: one that does not go up is a new log's.
     last_seq: HashMap<String, u64>,
 }
@@ -165,17 +164,6 @@ impl FollowHub {
         }
     }
 
-    /// A follower of `chat_id` was dropped (slow or write failure): its next subscribe answers
-    /// `resync: true`.
-    pub fn mark_lagged(&self, chat_id: &str) {
-        self.inner.lock().lagged.insert(chat_id.to_string());
-    }
-
-    /// Consume the lagged mark of `chat_id` (one resync per lagging gap).
-    pub fn take_lagged(&self, chat_id: &str) -> bool {
-        self.inner.lock().lagged.remove(chat_id)
-    }
-
     pub fn subscriber_count(&self, chat_id: &str) -> usize {
         self.inner
             .lock()
@@ -248,18 +236,6 @@ mod tests {
         assert_eq!(seen.lock().len(), 3);
         assert_eq!(hub.subscriber_count("chat-a"), 0);
         assert_eq!(hub.subscriber_count("chat-b"), 0);
-    }
-
-    #[test]
-    fn a_lagged_mark_is_consumed_once_by_the_next_subscribe() {
-        let hub = FollowHub::new();
-        assert!(!hub.take_lagged("chat-a"));
-        hub.mark_lagged("chat-a");
-        assert!(hub.take_lagged("chat-a"));
-        assert!(!hub.take_lagged("chat-a"));
-        hub.mark_lagged("chat-b");
-        assert!(!hub.take_lagged("chat-a"));
-        assert!(hub.take_lagged("chat-b"));
     }
 
     #[test]

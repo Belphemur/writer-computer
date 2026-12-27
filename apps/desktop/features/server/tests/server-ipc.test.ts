@@ -101,12 +101,12 @@ describeFeatureIpc({
     server_start_host: { call: () => ipc.startHost("h1"), args: { id: "h1" } },
     server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },
     server_remove_host: {
-      call: () => ipc.removeHost("h1", true),
-      args: { id: "h1", deleteVolumes: true },
+      call: () => ipc.removeHost("h1", true, true),
+      args: { id: "h1", deleteVolumes: true, takeBack: true },
     },
     server_follow_subscribe: {
-      call: () => ipc.followSubscribe("h1", "c1", 5),
-      args: { hostId: "h1", chatId: "c1", afterSeq: 5 },
+      call: () => ipc.followSubscribe("h1", "c1", 5, "s1"),
+      args: { hostId: "h1", chatId: "c1", afterSeq: 5, stream: "s1" },
     },
     server_follow_unsubscribe: {
       call: () => ipc.followUnsubscribe("h1", 7),

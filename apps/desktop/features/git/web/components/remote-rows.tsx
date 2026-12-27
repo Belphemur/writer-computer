@@ -9,7 +9,7 @@ import { installGitLabelForPlatform } from "@/lib/platform-labels";
 import { describeError, logger } from "@/lib/logger";
 import { detectPlatform } from "@/lib/platform";
 import { useFeatureSecretsStore } from "@/stores/feature-secrets-store";
-import { onSecretEntryDone } from "@/stores/secrets-store";
+import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
 import {
   installGit,
   removeRemote,
@@ -39,6 +39,7 @@ const INPUT =
   "min-w-0 flex-1 rounded-md border border-[var(--border-color)] bg-transparent px-2 py-1 text-xs text-[var(--text-primary)] focus-visible:outline-none focus-visible:border-[var(--accent)]";
 
 export const TOKEN_KEY = "features.git.token";
+const refreshToken = () => void useFeatureSecretsStore.getState().refresh("git");
 
 export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: SettingDef[] }) {
   const apply = useGitStatus((s) => s.apply);
@@ -56,20 +57,11 @@ export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: 
   const linked = status.remote != null;
 
   useEffect(() => {
-    void useFeatureSecretsStore.getState().refresh("git");
+    refreshToken();
     tools().then(setMachine, () => logger.warn("git", "could not look for git and the forge CLIs"));
-    // the entry window stored the token: read which keys are set again
-    let off: (() => void) | null = null;
-    let gone = false;
-    onSecretEntryDone(() => void useFeatureSecretsStore.getState().refresh("git")).then(
-      (un) => (gone ? un() : (off = un)),
-      () => {},
-    );
-    return () => {
-      gone = true;
-      off?.();
-    };
   }, []);
+  // the entry window stored the token: read which keys are set again
+  useSecretEntryDone(refreshToken);
 
   const run = async (action: () => Promise<GitStatus>) => {
     setBusy(true);

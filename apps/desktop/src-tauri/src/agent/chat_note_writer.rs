@@ -9,7 +9,7 @@ use super::chat_store::{self, ChatStoreError, ExpectedWriter, Writes};
 use super::events::AgentEvent;
 use super::ports::ChatSessionInfo;
 use crate::features::scope::Spawner;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -74,9 +74,9 @@ struct Inner {
     /// `OwnershipChanged` refusals of slots dropped for a foreign device: readable through
     /// [`ChatNoteWriter::last_error`] after the slot is gone.
     errors: HashMap<String, ChatStoreError>,
-    /// The chats reported as not being saved ([`SaveReport`]); outlives a slot, so a chat opened
-    /// again is reported as saved again.
-    unsaved: HashSet<String>,
+    /// The chats reported as not being saved ([`SaveReport`]) with the error; outlives a slot, so a
+    /// chat opened again is reported as saved again.
+    unsaved: HashMap<String, ChatStoreError>,
     stop: bool,
     worker_done: bool,
 }
@@ -103,8 +103,8 @@ impl Shared {
         let changed = {
             let mut g = self.lock();
             match failed {
-                Some(_) => g.unsaved.insert(chat_id.to_string()),
-                None => g.unsaved.remove(chat_id),
+                Some(e) => g.unsaved.insert(chat_id.to_string(), e.clone()).is_none(),
+                None => g.unsaved.remove(chat_id).is_some(),
             }
         };
         if !changed {
@@ -175,7 +175,7 @@ impl ChatNoteWriter {
             inner: Mutex::new(Inner {
                 slots: HashMap::new(),
                 errors: HashMap::new(),
-                unsaved: HashSet::new(),
+                unsaved: HashMap::new(),
                 stop: false,
                 worker_done: false,
             }),
@@ -467,13 +467,16 @@ impl ChatNoteWriter {
     /// Write now (ignoring the debounce) and wait until everything the chat held when this was
     /// called is on disk. `Some`: it is not, with the error of the write this call forced (never
     /// an older one; also kept in `errors`), or because the worker is gone. A chat with nothing in
-    /// memory has nothing to lose: `None`.
+    /// memory has nothing to lose: `None`, unless it was reported as not being saved
+    /// ([`Self::cannot_save`]), which is its error until a write succeeds.
     pub fn flush(&self, chat_id: &str) -> Option<ChatStoreError> {
         let mut g = self.shared.lock();
         // the write that carries what is held now: the next one to end, or the one after it when
         // one is already on its way with an older text
         let goal = {
-            let slot = g.slots.get(chat_id)?;
+            let Some(slot) = g.slots.get(chat_id) else {
+                return g.unsaved.get(chat_id).cloned();
+            };
             slot.ended + 1 + u64::from(slot.writing && slot.dirty)
         };
         loop {

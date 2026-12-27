@@ -2293,10 +2293,28 @@ describe("openSavedChat", () => {
       }
       type Scene = Awaited<ReturnType<typeof scene>>;
 
+      /** The steer whose card says "not delivered". */
+      const undelivered = (s: Scene) => {
+        const block = get()
+          .chats[s.id]!.turns.flatMap((t) => t.blocks)
+          .find((b) => b.kind === "steer" && b.undelivered);
+        return block?.kind === "steer" ? block.message.messageId : "";
+      };
+      /** A steer the backend took and then dropped. */
+      const dropSteer = async (s: Scene) => {
+        await s.run();
+        await s.write(TEXT, { steer: true });
+        const { id } = get()
+          .chats[s.id]!.turns.flatMap((t) => t.blocks)
+          .find((b) => b.kind === "steer")!;
+        s.emit(event({ type: "steer-undelivered", messageId: id.slice("steer:".length) }));
+      };
+
       /** Where the text is: `ready` brings the chat there, `write` is what the user does. */
       const places: Record<
         string,
-        { ready?: (s: Scene) => unknown; write: (s: Scene) => unknown }
+        // `taken`: the backend took it before anything happened to the chat
+        { taken?: boolean; ready?: (s: Scene) => unknown; write: (s: Scene) => unknown }
       > = {
         "typed, not sent": {
           write: (s) => {
@@ -2331,6 +2349,7 @@ describe("openSavedChat", () => {
           write: (s) => void s.write(TEXT),
         },
         "taken by the CLI mid-turn, not saved": {
+          taken: true,
           ready: async (s) => {
             await s.run();
             await s.write(TEXT);
@@ -2364,6 +2383,28 @@ describe("openSavedChat", () => {
             await flushAgentChats();
           },
           write: () => get().retry(),
+        },
+        "steered, dropped, then sent again by its Retry": {
+          ready: dropSteer,
+          write: (s) => get().retry(undelivered(s)),
+        },
+        "steered, dropped and saved so, then sent again by its Retry": {
+          ready: async (s) => {
+            await dropSteer(s);
+            s.emit(finished("completed"));
+            await flushAgentChats();
+          },
+          write: (s) => get().retry(undelivered(s)),
+        },
+        "steered, stopped before it went out, then sent again by its Retry": {
+          ready: async (s) => {
+            await s.run();
+            const sent = s.write(TEXT, { steer: true });
+            await get().stop();
+            await sent;
+            s.emit(finished("interrupted"));
+          },
+          write: (s) => get().retry(undelivered(s)),
         },
         "sent again to a new session": {
           ready: (s) => {
@@ -2401,6 +2442,17 @@ describe("openSavedChat", () => {
         await moveRemoteChatToServer(s.id).finally(remove);
       };
 
+      /** A Matrix take that began before the text was written: it stops the turn first; what waited
+       *  behind it goes out and is refused. */
+      const takeCommits = async (s: Scene, saves: () => unknown) => {
+        if (get().chats[s.id]!.state !== "idle") s.emit(finished("interrupted"));
+        await settle(5);
+        await saves();
+        s.refused = CHAT_OWNERSHIP_REFUSED;
+        s.gate = false;
+        notifyChatMovedToServer(s.id);
+      };
+
       /** What happens to the chat: `before` the text is written, and after. */
       const happenings: Record<
         string,
@@ -2414,16 +2466,12 @@ describe("openSavedChat", () => {
         },
         "a Matrix take under way when it is written": {
           before: (s) => void (s.gate = true),
-          run: async (s) => {
-            // the take stops the turn first; what waited behind it goes out and is refused
-            if (get().chats[s.id]!.state !== "idle") s.emit(finished("interrupted"));
-            await settle(5);
-            // the summary takes seconds, so a save lands before the host has the chat
-            await flushAgentChats();
-            s.refused = CHAT_OWNERSHIP_REFUSED;
-            s.gate = false;
-            notifyChatMovedToServer(s.id);
-          },
+          // the summary takes seconds, so a save lands before the host has the chat
+          run: (s) => takeCommits(s, flushAgentChats),
+        },
+        "a Matrix take under way when it is written, that commits before the next save": {
+          before: (s) => void (s.gate = true),
+          run: (s) => takeCommits(s, () => {}),
         },
         "a save refused after another desktop took it": {
           run: async (s) => {
@@ -2506,7 +2554,7 @@ describe("openSavedChat", () => {
 
       const times = (text: string, part: string) => text.split(part).length - 1;
 
-      for (const [place, { ready, write }] of Object.entries(places))
+      for (const [place, { taken, ready, write }] of Object.entries(places))
         for (const [happening, { before, run }] of Object.entries(happenings))
           it(`${place}; ${happening}`, async () => {
             const s = await scene();
@@ -2522,7 +2570,7 @@ describe("openSavedChat", () => {
             // refused by the handoff: not left as "not sent" in the note the server owns now
             if (before) expect(messages.filter((m) => m.unsent)).toEqual([]);
             // nor on a card with its own Retry, for the handoff may still fail
-            if (before && draft?.text.includes(TEXT))
+            if (before && !taken && draft?.text.includes(TEXT))
               expect(JSON.stringify(get().chats[s.id]!.turns)).not.toContain(TEXT);
             for (const part of place.includes("more text") ? [TEXT, MORE] : [TEXT])
               expect({
@@ -2583,17 +2631,74 @@ describe("openSavedChat", () => {
         expect(parseChatNote(s.note).messages.map((m) => m.text)).toContain(`${TEXT}\n\n${MORE}`);
       });
 
-      it("sending an undelivered steer again leaves what is typed in the composer", async () => {
+      it("sending an undelivered steer again leaves the composer as it is, text or only an image", async () => {
+        const OTHER: ContextRef = { kind: "image", path: ".chats/images/b.png" };
+        for (const typed of ["", MORE, TEXT]) {
+          const s = await scene();
+          await dropSteer(s);
+          get().addDraftImages(s.id, [OTHER]);
+          get().setDraft(s.id, { text: typed });
+          await get().retry(undelivered(s));
+          expect(get().drafts[s.id]).toMatchObject({ text: typed, mentions: [OTHER] });
+          const cards = get()
+            .chats[s.id]!.turns.flatMap((t) => t.blocks)
+            .flatMap((b) => (b.kind === "steer" ? [b] : []));
+          expect(cards).toHaveLength(1);
+          expect(cards[0]).toMatchObject({ message: { text: TEXT, context: [IMAGE] } });
+          expect(cards[0]).not.toHaveProperty("undelivered");
+        }
+      });
+
+      it("Retry waits for a Move to server under way", async () => {
+        for (const steer of [false, true]) {
+          const s = await scene();
+          if (steer) await dropSteer(s);
+          else {
+            s.failNextSend = true;
+            await s.write(TEXT);
+          }
+          const id = steer ? undelivered(s) : undefined;
+          useAgentStore.setState((st) => ({
+            chats: { [s.id]: { ...st.chats[s.id]!, remotePending: "moving-to-server" } },
+          }));
+          const before = get().chats[s.id]!;
+          await get().retry(id);
+          expect(get().chats[s.id]).toBe(before);
+        }
+      });
+
+      it("a message refused by a Matrix take says why it is in the composer", async () => {
         const s = await scene();
-        get().addDraftImages(s.id, [IMAGE]);
-        get().setDraft(s.id, { text: TEXT });
-        // the card's Retry
-        await get().sendNow("the steer");
-        expect(get().drafts[s.id]).toMatchObject({ text: TEXT, mentions: [IMAGE] });
-        expect(get().chats[s.id]!.turns.at(-1)!.user).toMatchObject({
-          text: "the steer",
-          context: [],
-        });
+        s.gate = true;
+        await s.write(TEXT);
+        expect(get().drafts[s.id]!.text).toBe(TEXT);
+        expect(get().chats[s.id]!.localNotice).toBe("This chat is moving to the server.");
+      });
+
+      it("the text a closed tab left goes with its chat, and to no chat of another vault", async () => {
+        const root = (path: string | null) => useWorkspaceStore.setState({ root: path } as never);
+        const was = useWorkspaceStore.getState().root;
+        try {
+          for (const what of ["delete", "other vault", "same vault"]) {
+            root("/vault-a");
+            const s = await scene();
+            get().setDraft(s.id, { text: TEXT });
+            get().closeChat(s.id);
+            await settle(5);
+            if (what === "delete") get().discardDeletedChat(s.id);
+            if (what === "other vault") {
+              root("/vault-b");
+              await get().openSavedChat(s.id);
+              expect(get().drafts[s.id]?.text ?? "").toBe("");
+              get().closeChat(s.id);
+              root("/vault-a");
+            }
+            await get().openSavedChat(s.id);
+            expect(get().drafts[s.id]?.text ?? "").toBe(what === "delete" ? "" : TEXT);
+          }
+        } finally {
+          root(was);
+        }
       });
 
       it("a note changed on disk does not drop a message whose save failed", async () => {

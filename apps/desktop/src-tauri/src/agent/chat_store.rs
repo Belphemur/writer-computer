@@ -1457,7 +1457,7 @@ fn write_lock() -> &'static Mutex<()> {
 
 fn read_head(path: &Path, max: usize) -> std::io::Result<String> {
     let mut buf = Vec::with_capacity(max.min(4096));
-    std::fs::File::open(path)?
+    crate::open_folder::open(path)?
         .take(max as u64)
         .read_to_end(&mut buf)?;
     // A cut can land inside a multi-byte character: drop the partial tail.
@@ -2907,7 +2907,7 @@ fn timestamp_free(text: &str) -> Option<String> {
 /// keys differ, so re-saving the same oversized chat that retains exactly the same content does
 /// not advance `updated_at`; `bounded` itself when the retained content changed.
 fn keep_unchanged_stamp(abs: &Path, bounded: String) -> String {
-    let Ok(disk) = std::fs::read_to_string(abs) else {
+    let Ok(disk) = vault_ops::read_text(abs) else {
         return bounded;
     };
     let same = timestamp_free(&bounded)

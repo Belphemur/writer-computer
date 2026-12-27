@@ -237,7 +237,10 @@ fn only_keys_differ(root: &Path, repo: &git::Repo, head: &str, rel: &str) -> boo
     let Ok(Some(id)) = repo.blob_id_at(head, rel) else {
         return false;
     };
-    let (Ok(head), Ok(disk)) = (repo.blob(&id), std::fs::read(root.join(rel))) else {
+    let (Ok(head), Ok(disk)) = (
+        repo.blob(&id),
+        vault_ops::read_bytes_in(root, &root.join(rel)),
+    ) else {
         return false;
     };
     let hash = |b: &[u8]| std::str::from_utf8(b).ok().and_then(note_stamp::stamp_hash);
@@ -970,7 +973,7 @@ pub fn migrate(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, Cli
         // run wrote: one saved by someone else since stays pending, and is said
         let mut ours: BTreeSet<&str> = BTreeSet::new();
         for r in &written {
-            let holds = std::fs::read_to_string(root.join(&r.rel))
+            let holds = vault_ops::read_text_in(root, &root.join(&r.rel))
                 .is_ok_and(|text| fingerprint(&text) == r.wrote);
             if holds {
                 ours.insert(r.rel.as_str());

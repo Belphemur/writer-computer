@@ -1,10 +1,17 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect } from "react";
 import { detectPlatform } from "@/lib/platform";
 import { confirmAction } from "@/lib/tauri";
 import { secretStoreLabelForPlatform } from "@/lib/platform-labels";
-import { onSecretEntryDone, useSecretsStore } from "@/stores/secrets-store";
+import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
+import { useSecretsStore } from "@/stores/secrets-store";
 import { isValidSettingsSecretName } from "@/lib/secrets-client";
-import { BUTTON, ROW, INPUT } from "./secret-form";
+import { AddSecret } from "./add-secret";
+import { BUTTON, ROW } from "./secret-form";
+
+const nameProblem = (name: string) =>
+  isValidSettingsSecretName(name)
+    ? null
+    : "Use lowercase letters, digits and dashes, or a name like JIRA_TOKEN.";
 
 /** The folder name of a project path: what the label and a title say, never the whole path. */
 const folderOf = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
@@ -14,54 +21,6 @@ function scopeLabel(projects: readonly string[]): string {
   return projects.length === 1
     ? `${folderOf(projects[0]!)} only`
     : `${projects.length} projects only`;
-}
-
-/** The name of a new secret. Its value is typed in the secret-entry window, which opens from here:
- *  nothing in this page ever holds a value. */
-function AddSecret({
-  busy,
-  onEnter,
-}: {
-  busy: boolean;
-  onEnter: (name: string) => Promise<boolean>;
-}) {
-  const [name, setName] = useState("");
-  const [problem, setProblem] = useState<string | null>(null);
-  async function go() {
-    if (!isValidSettingsSecretName(name)) {
-      setProblem("Use lowercase letters, digits and dashes, or a name like JIRA_TOKEN.");
-      return;
-    }
-    setProblem(null);
-    if (await onEnter(name)) setName("");
-  }
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          value={name}
-          placeholder="secret-name"
-          aria-label="Secret name"
-          spellCheck={false}
-          autoComplete="off"
-          onChange={(e) => setName(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void go();
-          }}
-          className={`${INPUT} w-48`}
-        />
-        <button type="button" className={BUTTON} disabled={busy} onClick={() => void go()}>
-          Enter value…
-        </button>
-      </div>
-      {problem && (
-        <div role="alert" className="text-[13px] text-red-500">
-          {problem}
-        </div>
-      )}
-    </div>
-  );
 }
 
 export function SecretsSection() {
@@ -79,18 +38,7 @@ export function SecretsSection() {
   }, [refresh]);
 
   // the entry window stored a value: read the list again (the window told only a name and a flag)
-  useEffect(() => {
-    let off: (() => void) | null = null;
-    let gone = false;
-    onSecretEntryDone(() => void entered()).then(
-      (un) => (gone ? un() : (off = un)),
-      () => {},
-    );
-    return () => {
-      gone = true;
-      off?.();
-    };
-  }, [entered]);
+  useSecretEntryDone(useCallback(() => void entered(), [entered]));
 
   async function onDelete(id: string) {
     const ok = await confirmAction(
@@ -205,7 +153,7 @@ export function SecretsSection() {
         </div>
       )}
       <h2 className="mb-3 text-[13px] font-medium text-[var(--text-muted)]">Add a secret</h2>
-      <AddSecret busy={busy} onEnter={enter} />
+      <AddSecret busy={busy} placeholder="secret-name" problemOf={nameProblem} onEnter={enter} />
     </section>
   );
 }

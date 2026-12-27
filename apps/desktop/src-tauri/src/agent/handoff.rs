@@ -527,6 +527,10 @@ pub fn desktop_handoff_with_summary(
     .map_err(|e| handoff_error_text(&e))
 }
 
+/// The refusal of a device that does not own the chat. The words are what the other side reads it
+/// by (`OwnershipRefusal::NotOwner`).
+pub const NOT_OWNER: &str = "the chat is not owned by this device";
+
 /// The one ownership check of a desktop handoff, made once its turn has stopped: this device owns
 /// the note, at the owner and epoch the write is then fenced with.
 pub fn desktop_writer(
@@ -539,7 +543,7 @@ pub fn desktop_writer(
         .map_err(|_| "the chat note could not be read".to_string())?
         .ok_or_else(|| "not a chat note".to_string())?;
     if chat_store::owner_allows(&meta, Some(from_device)).is_err() {
-        return Err("chat is not owned by this device".to_string());
+        return Err(NOT_OWNER.to_string());
     }
     Ok(ExpectedWriter::from_meta(&meta))
 }

@@ -494,7 +494,7 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
 pub fn delete(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let t = ctx.target(args)?;
     if args.flag("permanent") {
-        std::fs::remove_file(&t.abs)?;
+        crate::open_folder::remove(&t.abs)?;
         crate::vault_events::deleted_abs(ctx.root()?, &t.abs);
         return Ok(format!("Deleted {}\n", t.rel));
     }

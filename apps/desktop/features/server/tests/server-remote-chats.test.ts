@@ -47,6 +47,7 @@ const RAW_SNAPSHOT = {
   ownerEpoch: 2,
   state: "running" as const,
   afterSeq: 1,
+  stream: "run-1",
   events: [
     {
       chatId: "c1",
@@ -106,6 +107,12 @@ beforeEach(() => {
   });
 });
 
+const ownerTarget = async () => {
+  const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
+  if (!target || "unavailable" in target) throw new Error("no target");
+  return target;
+};
+
 describe("server agentRemoteChats contribution", () => {
   it("returns null when no configured host owns the chat and offline state otherwise", async () => {
     expect(
@@ -119,9 +126,9 @@ describe("server agentRemoteChats contribution", () => {
       vault: null,
       error: null,
     });
-    const offline = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
-    expect(offline?.state).toBe("remote-offline");
-    expect(offline?.ownerDeviceId).toBe(OWNER);
+    const offline = await ownerTarget();
+    expect(offline.state).toBe("remote-offline");
+    expect(offline.ownerDeviceId).toBe(OWNER);
   });
 
   it("moveTarget says why a configured host cannot take a chat", async () => {
@@ -187,14 +194,14 @@ describe("server agentRemoteChats contribution", () => {
   });
 
   it("follow delivers snapshot, pushed events, resync and unsubscribes on dispose", async () => {
-    const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
-    expect(target?.state).toBe("remote-online");
-    expect(target?.hostName).toBe("Studio Host");
-    expect(target?.ownerName).toBe("Writer host");
+    const target = await ownerTarget();
+    expect(target.state).toBe("remote-online");
+    expect(target.hostName).toBe("Studio Host");
+    expect(target.ownerName).toBe("Writer host");
     const snapshots: RemoteFollowSnapshot[] = [];
     const events: { seq: number; event: unknown }[] = [];
     const resyncs: RemoteFollowSnapshot[] = [];
-    const stop = await target!.follow(
+    const stop = await target.follow(
       { chatId: "c1" },
       {
         onSnapshot: (s) => snapshots.push(s),
@@ -202,8 +209,8 @@ describe("server agentRemoteChats contribution", () => {
         onResync: (s) => resyncs.push(s),
       },
     );
-    expect(ipc.followSubscribe).toHaveBeenCalledWith("h1", "c1", null);
-    expect(snapshots[0]?.afterSeq).toBe(1);
+    expect(ipc.followSubscribe).toHaveBeenCalledWith("h1", "c1", null, null);
+    expect(snapshots[0]).toMatchObject({ afterSeq: 1, stream: "run-1" });
     expect(snapshots[0]?.events[0]?.seq).toBe(1);
     emitEvent({
       hostId: "h1",
@@ -229,15 +236,32 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.followUnsubscribe).toHaveBeenCalledWith("h1", 9);
   });
 
+  it("follow asks for what came after an event of the stream it was in", async () => {
+    const target = await ownerTarget();
+    const handlers = { onSnapshot: () => {}, onEvent: () => {}, onResync: () => {} };
+    await target.follow({ chatId: "c1", afterSeq: 4, stream: "run-1" }, handlers);
+    expect(ipc.followSubscribe).toHaveBeenCalledWith("h1", "c1", 4, "run-1");
+  });
+
+  it("a server list that cannot be read is told apart from no server", async () => {
+    ipc.hostsList.mockRejectedValue(new Error("disk"));
+    const unavailable = { unavailable: "The server list could not be read." };
+    expect(await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER })).toEqual(
+      unavailable,
+    );
+    expect(await serverRemoteChats.moveTarget()).toEqual(unavailable);
+    expect(await serverRemoteChats.hasHost()).toBe(false);
+  });
+
   it("routes read, action, take over and move to server calls", async () => {
-    const target = await serverRemoteChats.remoteChat({ chatId: "c1", ownerDeviceId: OWNER });
-    expect(await target!.read("c1")).toEqual({ markdown: "# note", summary: {} });
-    expect(await target!.action("c1", "rename", "Renamed")).toEqual({
+    const target = await ownerTarget();
+    expect(await target.read("c1")).toEqual({ markdown: "# note", summary: {} });
+    expect(await target.action("c1", "rename", "Renamed")).toEqual({
       summary: { title: "Renamed" },
     });
-    expect(await target!.takeOver("c1", "req-1")).toEqual({ markdown: "# taken", epoch: 3 });
-    expect(await target!.cancelTakeOver("c1", "req-1")).toBe(true);
-    expect(await target!.moveToServer("c1")).toEqual({ markdown: "# moved", epoch: 1 });
+    expect(await target.takeOver("c1", "req-1")).toEqual({ markdown: "# taken", epoch: 3 });
+    expect(await target.cancelTakeOver("c1", "req-1")).toBe(true);
+    expect(await target.moveToServer("c1")).toEqual({ markdown: "# moved", epoch: 1 });
     expect(ipc.chatRead).toHaveBeenCalledWith("h1", "c1");
     expect(ipc.chatAction).toHaveBeenCalledWith("h1", "c1", "rename", "Renamed");
     expect(ipc.ownershipTake).toHaveBeenCalledWith("h1", "c1", "req-1");

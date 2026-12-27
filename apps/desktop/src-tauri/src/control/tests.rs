@@ -2309,10 +2309,10 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             .test_host
             .spawn_identity()
             .unwrap()
-            .opencode_dir
-            .join("data");
-        std::fs::create_dir_all(opencode_data.join("opencode")).unwrap();
-        std::fs::write(opencode_data.join("opencode/auth.json"), "imported").unwrap();
+            .agents_data_home()
+            .join("opencode");
+        std::fs::create_dir_all(&opencode_data).unwrap();
+        std::fs::write(opencode_data.join("auth.json"), "imported").unwrap();
         for backend in ["claude", "opencode", "claude", "opencode"] {
             let backend = || map_args(vec![("backend", rmpv::Value::String(backend.into()))]);
             client.call("credentials.delete", backend()).await.unwrap();
@@ -2725,28 +2725,6 @@ fn an_invalid_pair_device_id_is_unauthorized_and_leaves_the_code_active() {
         .unwrap() else {
             panic!("expected PairIssued");
         };
-        setup.shutdown().await;
-    });
-}
-
-#[test]
-fn a_device_store_read_failure_during_auth_is_unauthorized() {
-    rt().block_on(async {
-        let setup = setup().await;
-        let control = setup.data_dir.join("control");
-        std::fs::create_dir_all(&control).unwrap();
-        std::fs::write(control.join(devices::DEVICES_FILE), b"{not json").unwrap();
-        let error = ControlClient::connect(
-            setup.addr,
-            &setup.identity.pin,
-            &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", devices::new_token()),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unauthorized);
-        assert_eq!(error.message, "unauthorized");
         setup.shutdown().await;
     });
 }
@@ -4691,9 +4669,7 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         }
         assert!(gone, "the server removed the hub subscriber");
 
-        // a slow follower is marked lagged; a from-now subscribe still keeps the pinned shape
-        // (events [], afterSeq head, resync false) and consumes the lagged mark
-        hub.mark_lagged(&chat_id);
+        // a from-now subscribe: events [], afterSeq head, resync false
         let (_id2, snapshot2) = client
             .subscribe(
                 "follow",
@@ -4709,33 +4685,6 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         assert_eq!(snapshot2["resync"], false, "{snapshot2}");
         assert_eq!(snapshot2["events"].as_array().unwrap().len(), 0);
         assert_eq!(snapshot2["afterSeq"], 0);
-        // the lagged mark was consumed: a following explicit subscribe is not a resync
-        let (_id3, snapshot3) = client
-            .subscribe(
-                "follow",
-                wire(&super::protocol::FollowSubscribeArgs {
-                    chat_id: chat_id.clone(),
-                    after_seq: Some(0),
-                    stream: None,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(to_json(snapshot3)["resync"], false);
-        // an explicit subscriber behind a fresh lagged mark asks for a resync
-        hub.mark_lagged(&chat_id);
-        let (_id4, snapshot4) = client
-            .subscribe(
-                "follow",
-                wire(&super::protocol::FollowSubscribeArgs {
-                    chat_id,
-                    after_seq: Some(0),
-                    stream: None,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(to_json(snapshot4)["resync"], true);
         setup.shutdown().await;
     });
 }
@@ -5981,10 +5930,50 @@ fn a_follower_is_resynced_when_its_chat_gets_a_new_session() {
             after_seq: None,
             stream: None,
         });
+        // or goes on from the snapshot: it gets what came since, and no second resync
+        let from_there = wire(&super::protocol::FollowSubscribeArgs {
+            chat_id: chat_id.clone(),
+            after_seq: resyncs[0]["afterSeq"].as_u64(),
+            stream: resyncs[0]["stream"].as_str().map(str::to_string),
+        });
+        let on = call_cmd(&setup, "follow.subscribe", "desk-1", from_there).await;
+        let on = to_json(on.unwrap());
+        assert_eq!(on["resync"], false, "{on}");
+        let since = resyncs[0]["afterSeq"].as_u64().unwrap() + 1..=3;
+        let got: Vec<u64> = on["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, since.collect::<Vec<_>>());
         let again = call_cmd(&setup, "follow.subscribe", "desk-1", from_now).await;
         let again = to_json(again.unwrap());
         assert_eq!(again["resync"], false);
         assert_eq!(again["afterSeq"], 3);
+        setup.shutdown().await;
+    });
+}
+
+/// A desktop that is told `unauthorized` stops connecting and asks to be paired again: that is not
+/// the answer to a device store that cannot be read for a moment.
+#[test]
+fn an_unreadable_device_store_is_no_refusal_of_the_device() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = paired_token(&setup, "desk-1");
+        let hello = || Hello::with_token("desk-1", "Desk", &token);
+        let path = devices::devices_path(&setup.data_dir);
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let error = connect_hello(&setup, hello()).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            protocol::ControlErrorCode::Unavailable,
+            "{error:?}"
+        );
+        std::fs::write(&path, good).unwrap();
+        welcomed(&setup, hello()).await;
         setup.shutdown().await;
     });
 }

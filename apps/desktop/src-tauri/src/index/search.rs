@@ -912,7 +912,7 @@ impl LineMatcher {
         max: usize,
         snippet_len: usize,
     ) -> Res<(Vec<Snippet>, bool)> {
-        let bytes = match std::fs::read(abs) {
+        let bytes = match crate::open_folder::read(abs) {
             Ok(b) => b,
             Err(_) => return Ok((Vec::new(), true)),
         };

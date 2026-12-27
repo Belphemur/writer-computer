@@ -39,7 +39,7 @@ pub fn read(root: &Path) -> Result<Option<String>, ConfigError> {
             ".writer/{FILE} is larger than {} KB",
             MAX_BYTES / 1024
         ))),
-        Ok(_) => std::fs::read_to_string(&path)
+        Ok(_) => crate::vault_ops::read_text_in(root, &path)
             .map(Some)
             .map_err(|e| ConfigError::Io(e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

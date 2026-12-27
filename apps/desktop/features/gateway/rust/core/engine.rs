@@ -45,6 +45,7 @@ pub const RECONCILE_INTERVAL_MS: u64 = 30_000;
 const SEND_FAILURE_LINE: &str = "That message could not be sent.";
 /// How long an Error notification waits for its TurnFinished before it is posted on its own (G4).
 const ERROR_FLUSH_MS: u64 = 150;
+const NOT_RUN: &str = "Your last message was not run.";
 /// The line that replaces a turn the last run of the host did not finish.
 const RESTARTED_LINE: &str = "The host restarted. Send your message again.";
 /// `gateway.status` while a paired device cannot be given the room keys.
@@ -469,10 +470,10 @@ pub(crate) enum EngineAction {
         rollback: Option<Box<GatewayConfig>>,
         follow: SettingFollow,
     },
-    SettingList {
-        key: String,
-        values: Vec<String>,
-        rollback: Option<Box<GatewayConfig>>,
+    /// Put one user on the host's allowlist (`listed`: they were on it when this was queued).
+    AllowUser {
+        user: String,
+        listed: bool,
         follow: SettingFollow,
     },
     FetchExcerpt {
@@ -520,6 +521,8 @@ pub(crate) enum ActionResult {
     Leave(Result<(), TransportError>),
     Agent(Result<(), String>),
     Setting(Result<(), String>),
+    /// The user is on the host's allowlist, or was taken off it meanwhile (`false`).
+    Allowed(Result<bool, String>),
     Excerpt(Option<Vec<String>>),
     Membership(Result<bool, TransportError>),
     OwnershipStarted,
@@ -630,9 +633,9 @@ impl EngineIo {
                 }
                 None => ActionResult::Setting(Ok(())),
             },
-            EngineAction::SettingList { key, values, .. } => match &self.settings {
-                Some(w) => ActionResult::Setting(w.set_list(key, values)),
-                None => ActionResult::Setting(Ok(())),
+            EngineAction::AllowUser { user, listed, .. } => match &self.settings {
+                Some(w) => ActionResult::Allowed(w.allow_user(user, *listed)),
+                None => ActionResult::Allowed(Ok(true)),
             },
             EngineAction::FetchExcerpt { chat_id, turn_id } => {
                 ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
@@ -747,6 +750,9 @@ pub struct Engine {
     turn_error: HashMap<String, String>,
     /// Unacknowledged Error notifications (text, deadline) posted if no TurnFinished follows (G4).
     error_pending: HashMap<String, (String, u64)>,
+    /// Chats whose waiting message was given back, and when the room is told. Not at once: a
+    /// take-over that ends now says it in its own line ([`Self::forget_chat`]).
+    given_back: HashMap<String, u64>,
     /// The requests whose card is not posted yet, by request id.
     undelivered: HashMap<String, Undelivered>,
     pending_turns: HashMap<String, VecDeque<PendingTurn>>,
@@ -912,6 +918,7 @@ impl Engine {
             turn_text: HashMap::new(),
             turn_error: HashMap::new(),
             error_pending: HashMap::new(),
+            given_back: HashMap::new(),
             undelivered: HashMap::new(),
             pending_turns: HashMap::new(),
             typing: BTreeMap::new(),
@@ -932,7 +939,7 @@ impl Engine {
             #[cfg(test)]
             reconcile_calls: 0,
         };
-        engine.queue_pairing_trusts(false);
+        engine.queue_pairing_trusts();
         // a user may have left the allowlist while the host was off
         if engine.forget_unlisted_devices() {
             engine.save_state();
@@ -972,7 +979,7 @@ impl Engine {
         let name = self.device_name(owner.as_deref().unwrap_or_default());
         let mut line = format!("Moved to {name}. Send !take to get it back.");
         if turn.waiting || turn.unsent {
-            line.push_str(" Your last message was not run.");
+            line.push_str(&format!(" {NOT_RUN}"));
         }
         self.deliver(&room, &line);
     }
@@ -1099,21 +1106,6 @@ impl Engine {
         });
     }
 
-    fn set_setting_list(
-        &mut self,
-        key: &str,
-        values: &[String],
-        rollback: Option<GatewayConfig>,
-        follow: SettingFollow,
-    ) {
-        self.outbox.push(EngineAction::SettingList {
-            key: key.to_string(),
-            values: values.to_vec(),
-            rollback: rollback.map(Box::new),
-            follow,
-        });
-    }
-
     /// The one mapping from a persisted gateway string setting to the in-memory config copy,
     /// applied only after the host write succeeded (the field table lives in `config::GatewayConfig`).
     fn apply_setting_string_ok(&mut self, key: &str, value: &str, now: u64) {
@@ -1124,12 +1116,17 @@ impl Engine {
         }
     }
 
-    /// [`Self::apply_setting_string_ok`] for a list setting (`gateway.allowlist`).
-    fn apply_setting_list_ok(&mut self, key: &str, values: &[String], now: u64) {
-        if self.config.apply_setting_list(key, values) {
-            self.transport.set_allowlist(&self.config.allowlist);
-            let _ = self.sync_mode(now);
+    /// The user of a pairing was taken off the allowlist while it was being saved: the pairing ends
+    /// with its code, and they stay off.
+    fn drop_pairing(&mut self, now: u64) {
+        self.pairing_pending = false;
+        if let Err(e) = store::clear_pairing(&self.gateway_dir) {
+            self.fail(e);
         }
+        if let Some(live) = self.pairing_live.take() {
+            self.request_pairing_leave(&live.room_id);
+        }
+        let _ = self.sync_mode(now);
     }
 
     fn finish_setting_ok(&mut self, follow: SettingFollow, now: u64) {
@@ -1149,7 +1146,7 @@ impl Engine {
                 self.pairing_live = None;
                 if is_direct {
                     self.state.pairing_room = None;
-                    self.state.bind_control(&sender, &room_id);
+                    self.replace_control_room(&sender, &room_id);
                     self.outbox.push(EngineAction::SetRoomTag {
                         room: room_id.clone(),
                         tag: "writer.control".into(),
@@ -1177,6 +1174,15 @@ impl Engine {
                 }
                 let _ = self.sync_mode(now);
             }
+        }
+    }
+
+    /// `room` is the control room of `user` from here on, and the bot leaves the one before it (G5).
+    fn replace_control_room(&mut self, user: &str, room: &str) {
+        let previous = self.state.control_room_of(user).map(str::to_string);
+        self.state.bind_control(user, room);
+        if let Some(old) = previous.filter(|old| old != room) {
+            self.queue_leave(&old, LeaveHook::Plain);
         }
     }
 
@@ -1237,17 +1243,15 @@ impl Engine {
         });
     }
 
-    /// Queue what is still to be done for the paired devices: at a start, for those not given the
-    /// keys yet; after a login for every one, because it may have begun a new crypto store, which
-    /// trusts no device.
-    fn queue_pairing_trusts(&mut self, after_login: bool) {
+    /// Queue the trust of every paired device, and what is still to be taken back, at a start and
+    /// after a login. A login may begin a new crypto store, which trusts no device, and a stop in the
+    /// middle of one leaves that store with a record that says `Given`: the record is never proof.
+    fn queue_pairing_trusts(&mut self) {
         let before = self.state.paired_devices.clone();
         self.outbox.withdraw_trusts();
-        for (user, paired) in &before {
-            if after_login || paired.trust != PairTrust::Given {
-                let room = self.state.control_room_of(user).unwrap_or(user).to_string();
-                self.queue_trust(user, &room);
-            }
+        for user in before.keys() {
+            let room = self.state.control_room_of(user).unwrap_or(user).to_string();
+            self.queue_trust(user, &room);
         }
         self.outbox.withdraw_forgets(|_, _| true);
         for (user, device) in std::mem::take(&mut self.state.forget_devices) {
@@ -1360,7 +1364,7 @@ impl Engine {
             | EngineAction::SetModel { .. }
             | EngineAction::SettingString { .. }
             | EngineAction::SettingStrings { .. }
-            | EngineAction::SettingList { .. }
+            | EngineAction::AllowUser { .. }
             | EngineAction::FetchExcerpt { .. }
             | EngineAction::AdoptTakenOver { .. } => false,
         }
@@ -1938,18 +1942,17 @@ impl Engine {
                 }
                 self.finish_setting_ok(follow, now);
             }
-            (
-                EngineAction::SettingList {
-                    key,
-                    values,
-                    follow,
-                    ..
-                },
-                ActionResult::Setting(Ok(())),
-            ) => {
+            (EngineAction::AllowUser { user, follow, .. }, ActionResult::Allowed(Ok(added))) => {
                 self.settings_error = None;
-                self.apply_setting_list_ok(&key, &values, now);
-                self.finish_setting_ok(follow, now);
+                // the host's list is asked again: the user can be removed between the write and here
+                if added && self.settings.as_ref().is_none_or(|w| w.allows(&user)) {
+                    self.config.allow_once(&user);
+                    self.transport.set_allowlist(&self.config.allowlist);
+                    let _ = self.sync_mode(now);
+                    self.finish_setting_ok(follow, now);
+                } else {
+                    self.drop_pairing(now);
+                }
             }
             (
                 EngineAction::SettingString {
@@ -1980,23 +1983,12 @@ impl Engine {
                 }
                 self.setting_failed(e, follow, now);
             }
-            (
-                EngineAction::SettingList {
-                    values,
-                    rollback,
-                    follow,
-                    ..
-                },
-                ActionResult::Setting(Err(e)),
-            ) => {
-                if let Some(before) = rollback {
-                    self.config.undo_allowlist(&values, &before);
-                }
+            (EngineAction::AllowUser { follow, .. }, ActionResult::Allowed(Err(e))) => {
                 self.setting_failed(e, follow, now);
             }
             (EngineAction::SettingString { .. }, _)
             | (EngineAction::SettingStrings { .. }, _)
-            | (EngineAction::SettingList { .. }, _) => {}
+            | (EngineAction::AllowUser { .. }, _) => {}
             (EngineAction::FetchExcerpt { chat_id, turn_id }, ActionResult::Excerpt(excerpt)) => {
                 let matched = self.pending_turns.get_mut(&chat_id).and_then(|turns| {
                     turns
@@ -2466,18 +2458,9 @@ impl Engine {
                             self.counters.ignored += 1;
                             self.queue_decline(&room_id);
                         } else {
-                            // a new DM replaces the old control room: bind it, leave the
-                            // old one, and feed the invite's first messages (G5, G19)
-                            let previous = self
-                                .state
-                                .control_room_of(&sender)
-                                .filter(|old| *old != room_id)
-                                .map(str::to_string);
-                            self.state.bind_control(&sender, &room_id);
+                            // and feed the invite's first messages (G19)
+                            self.replace_control_room(&sender, &room_id);
                             self.save_state();
-                            if let Some(old) = previous {
-                                self.queue_leave(&old, LeaveHook::Plain);
-                            }
                             for msg in messages {
                                 self.handle_message(msg, now);
                             }
@@ -2826,7 +2809,7 @@ impl Engine {
         self.sync_down = false;
         self.sync_mode(now);
         self.rearm_pairing_leave();
-        self.queue_pairing_trusts(true);
+        self.queue_pairing_trusts();
     }
 
     /// Record a class-only transport failure on the `gateway.status` error field.
@@ -2979,6 +2962,19 @@ impl Engine {
             self.set_running(&chat_id, false);
             if let Some(room) = self.state.active_room_of(&chat_id).map(str::to_string) {
                 self.deliver(&room, &text);
+            }
+        }
+        let given_back: Vec<String> = self
+            .given_back
+            .iter()
+            .filter(|(_, at)| now >= **at)
+            .map(|(chat, _)| chat.clone())
+            .collect();
+        for chat_id in given_back {
+            self.given_back.remove(&chat_id);
+            self.agent.told_unsent(&chat_id);
+            if let Some(room) = self.state.active_room_of(&chat_id).map(str::to_string) {
+                self.deliver(&room, NOT_RUN);
             }
         }
         // pairing room timeout or code expiry
@@ -3345,15 +3341,10 @@ impl Engine {
             return PairOutcome::NoDevice;
         };
         self.pairing_pending = true;
-        let rollback = self.config.clone();
-        self.config.allow_once(&m.sender);
-        self.transport.set_allowlist(&self.config.allowlist);
-        let allowlist = self.config.allowlist.clone();
-        self.set_setting_list(
-            keys::ALLOWLIST,
-            &allowlist,
-            Some(rollback),
-            SettingFollow::Pair {
+        self.outbox.push(EngineAction::AllowUser {
+            user: m.sender.clone(),
+            listed: self.config.allowed(&m.sender),
+            follow: SettingFollow::Pair {
                 room_id: live.room_id.clone(),
                 sender: m.sender.clone(),
                 device: PairedDevice {
@@ -3363,7 +3354,7 @@ impl Engine {
                 },
                 is_direct: live.is_direct,
             },
-        );
+        });
         PairOutcome::Paired
     }
 
@@ -3743,6 +3734,7 @@ impl Engine {
                     .unwrap_or_else(|| self.agent.default_agent());
                 let ask = |choose: Option<String>, turn: u64| ModelAsk {
                     room_id: m.room_id.clone(),
+                    user: m.sender.clone(),
                     backend,
                     chat_id: Some(chat_id.to_string()),
                     choose,
@@ -3888,6 +3880,7 @@ impl Engine {
         self.turn_text.remove(chat_id);
         self.turn_error.remove(chat_id);
         self.error_pending.remove(chat_id);
+        self.given_back.remove(chat_id);
         self.set_running(chat_id, false);
         self.note_unsent_answer(chat_id);
     }
@@ -4059,7 +4052,7 @@ impl Engine {
                 self.handle_agent(room, id);
             }
             Command::Model { id } => {
-                self.handle_control_model(room, id);
+                self.handle_control_model(room, &m.sender, id);
             }
             Command::Mode { name } => {
                 self.handle_mode(room, name);
@@ -4513,10 +4506,11 @@ impl Engine {
         );
     }
 
-    fn handle_control_model(&mut self, room: &str, id: Option<String>) {
+    fn handle_control_model(&mut self, room: &str, user: &str, id: Option<String>) {
         let backend = self.default_backend();
         let ask = |choose: Option<String>, turn: u64| ModelAsk {
             room_id: room.to_string(),
+            user: user.to_string(),
             backend: backend.clone(),
             chat_id: None,
             choose,
@@ -4601,6 +4595,7 @@ impl Engine {
     fn answer_model_ask(&mut self, ask: ModelAsk, models: Result<Vec<AgentModel>, String>) {
         let ModelAsk {
             room_id,
+            user: _,
             backend,
             chat_id,
             choose,
@@ -5024,12 +5019,14 @@ impl Engine {
                 self.deliver(&room_id, &line);
             }
             AgentNotification::ModelsListed { ask, models } => {
-                // the chat may have been closed or moved while its program answered
-                let gone = ask.chat_id.as_deref().is_some_and(|chat| {
-                    ask.choose.is_some()
-                        && (!self.opened.contains_key(chat)
-                            || self.ownership(chat) != Ownership::Ours)
-                });
+                // the user may have been removed while the program answered, and the chat closed or
+                // moved
+                let gone = !self.config.allowed(&ask.user)
+                    || ask.chat_id.as_deref().is_some_and(|chat| {
+                        ask.choose.is_some()
+                            && (!self.opened.contains_key(chat)
+                                || self.ownership(chat) != Ownership::Ours)
+                    });
                 if !gone {
                     self.answer_model_ask(ask, models);
                 }
@@ -5044,6 +5041,11 @@ impl Engine {
                     };
                     self.deliver(&room, &text);
                 }
+            }
+            AgentNotification::Received => self.set_running(chat_id, true),
+            AgentNotification::GivenBack => {
+                self.given_back
+                    .insert(chat_id.to_string(), now.saturating_add(ERROR_FLUSH_MS));
             }
             AgentNotification::Error { message } => {
                 let text = message.trim();

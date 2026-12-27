@@ -445,7 +445,8 @@ pub fn read_file_impl(path: &str) -> Result<FileContent, AppError> {
     }
     // Code files are guarded: never past 20 MiB, never binary or invalid UTF-8.
     let content = if crate::code_files::is_code_path(&file_path) {
-        crate::code_files::read_text_guarded(&file_path).map_err(|e| AppError::Io(e.to_string()))?
+        crate::code_files::read_text_guarded(&file_path.canonicalize()?)
+            .map_err(|e| AppError::Io(e.to_string()))?
     } else {
         fs::read_to_string(&file_path)?
     };
@@ -569,7 +570,7 @@ fn write_bytes_atomic_gated(
         let _ = folder.remove(&temp);
         return Ok(None);
     }
-    folder.rename(&temp, name)?;
+    folder.rename(&temp, &folder, name)?;
 
     Ok(Some(WriteResult {
         path: reported_path.to_string(),

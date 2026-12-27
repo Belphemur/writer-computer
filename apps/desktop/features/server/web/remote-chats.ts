@@ -9,6 +9,7 @@ import type {
   AgentRemoteChatContribution,
   RemoteActionReply,
   RemoteEventEnvelope,
+  RemoteFollowCursor,
   RemoteFollowEvent,
   RemoteFollowHandlers,
   RemoteFollowSnapshot,
@@ -27,6 +28,7 @@ const snapshotOf = (raw: ipc.FollowSnapshot): RemoteFollowSnapshot => ({
   state: raw.state,
   ...(raw.sessionId ? { sessionId: raw.sessionId } : {}),
   afterSeq: raw.afterSeq,
+  ...(raw.stream ? { stream: raw.stream } : {}),
   events: raw.events.map((e) => ({
     chatId: e.chatId,
     seq: e.seq,
@@ -45,7 +47,7 @@ const targetFor = (
   hostName: host.name,
   state,
   async follow(
-    opts: { chatId: string; afterSeq?: number },
+    opts: { chatId: string } & Partial<RemoteFollowCursor>,
     handlers: RemoteFollowHandlers<RemoteFollowEvent>,
   ): Promise<() => void> {
     let subscriptionId: number | null = null;
@@ -78,7 +80,12 @@ const targetFor = (
     const offResync = await ipc.listenFollowResync(deliverResync);
     let reply: ipc.FollowSubscribeReply;
     try {
-      reply = await ipc.followSubscribe(host.id, opts.chatId, opts.afterSeq ?? null);
+      reply = await ipc.followSubscribe(
+        host.id,
+        opts.chatId,
+        opts.afterSeq ?? null,
+        opts.stream ?? null,
+      );
     } catch (e) {
       offEvent();
       offResync();
@@ -129,17 +136,20 @@ const onlineState = async (host: ipc.HostRecord): Promise<"remote-online" | "rem
   }
 };
 
-const storedHosts = (): Promise<ipc.HostRecord[]> =>
+/** The configured hosts, or null when the list cannot be read: that is not "no server". */
+const storedHosts = (): Promise<ipc.HostRecord[] | null> =>
   ipc.hostsList().catch((e: unknown) => {
     logger.warn("server", `the stored servers could not be read: ${String(e)}`);
-    return [];
+    return null;
   });
+const LIST_UNREADABLE = { unavailable: "The server list could not be read." };
 
 export const serverRemoteChats = {
   id: "server.remote-chats",
   async remoteChat({ ownerDeviceId }) {
     if (!ownerDeviceId) return null;
     const hosts = await storedHosts();
+    if (!hosts) return LIST_UNREADABLE;
     const host = hosts.find((h) => h.deviceId === ownerDeviceId);
     if (!host) return null;
     const check = await ipc.testConnection(host.id).catch(() => null);
@@ -152,6 +162,7 @@ export const serverRemoteChats = {
   },
   async moveTarget() {
     const hosts = await storedHosts();
+    if (!hosts) return LIST_UNREADABLE;
     let fallback: ServerRemoteChat | { unavailable: string } | null = null;
     for (const host of hosts) {
       const info = await ipc.hostInfo(host.id).catch(() => null);
@@ -176,7 +187,7 @@ export const serverRemoteChats = {
   },
   async hasHost() {
     const hosts = await storedHosts();
-    return hosts.length > 0;
+    return hosts !== null && hosts.length > 0;
   },
   async canMoveChat({ owner }) {
     if (!owner) return true;

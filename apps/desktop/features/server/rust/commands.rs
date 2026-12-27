@@ -8,8 +8,9 @@ use super::control::{
     self, AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostAgent, HostInfo, LogLine,
     CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
 };
-use super::store::{self, HostRecord};
+use super::store::{self, HostRecord, HostSummary};
 use crate::commands::blocking;
+use crate::control::commands::CredentialsDeleteReply;
 use crate::control::protocol::{ControlError, ControlErrorCode};
 use crate::error::AppError;
 use crate::plugin_secrets::PluginSecrets;
@@ -241,6 +242,25 @@ pub struct HostCheck {
     pub agents: Vec<HostAgent>,
     #[serde(default)]
     pub gateway: GatewayStatus,
+    /// As [`HostInfo`] has them.
+    pub safe_mode: bool,
+    pub crash_disabled: Vec<String>,
+}
+
+impl HostCheck {
+    fn not_connected(status: &str, error: String) -> Self {
+        Self {
+            status: status.into(),
+            version: None,
+            host_name: None,
+            vault: None,
+            error: Some(error),
+            agents: Vec::new(),
+            gateway: GatewayStatus::default(),
+            safe_mode: false,
+            crash_disabled: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -313,12 +333,8 @@ struct DeviceArgs {
 #[tauri::command]
 pub async fn server_hosts_list<R: Runtime>(
     app: tauri::AppHandle<R>,
-) -> Result<Vec<HostRecord>, AppError> {
-    blocking(move || {
-        let data = app_data(&app)?;
-        store::load(&data).map_err(io_err)
-    })
-    .await
+) -> Result<Vec<HostSummary>, AppError> {
+    blocking(move || store::summaries(&app_data(&app)?).map_err(io_err)).await
 }
 
 #[tauri::command]
@@ -412,7 +428,7 @@ pub async fn server_host_remove<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        with_host_disconnected(&app, &id, |data, secrets| {
+        with_host_disconnected(&app, &id, false, |data, secrets| {
             store::remove_host_and_secret(data, secrets, &id).map_err(io_err)
         })?;
         hosts_changed(&app);
@@ -447,15 +463,7 @@ pub(crate) fn host_check_for_control_error(
     } else {
         "offline"
     };
-    HostCheck {
-        status: status.into(),
-        version: None,
-        host_name: None,
-        vault: None,
-        error: Some(error.message),
-        agents: Vec::new(),
-        gateway: GatewayStatus::default(),
-    }
+    HostCheck::not_connected(status, error.message)
 }
 
 #[tauri::command]
@@ -471,15 +479,10 @@ pub async fn server_test_connection<R: Runtime>(
         // a missing token is "not paired"; a malformed secret store stays an explicit error
         let secret = store::host_secret(&*secrets_of(&app)?, &host.host_id).map_err(io_err)?;
         let Some(secret) = secret else {
-            return Ok(HostCheck {
-                status: "not-paired".into(),
-                version: None,
-                host_name: None,
-                vault: None,
-                error: Some("this host has no stored device token".into()),
-                agents: Vec::new(),
-                gateway: GatewayStatus::default(),
-            });
+            return Ok(HostCheck::not_connected(
+                "not-paired",
+                "this host has no stored device token".into(),
+            ));
         };
         let (device_id, device_name) = device_identity(&app)?;
         let (token, pin) = (secret.token, secret.pin);
@@ -510,6 +513,8 @@ pub async fn server_test_connection<R: Runtime>(
                     error: info.warning,
                     agents: info.agents,
                     gateway: info.gateway,
+                    safe_mode: info.safe_mode,
+                    crash_disabled: info.crash_disabled,
                 })
             }
             Err(error) => Ok(host_check_for_control_error(error)),
@@ -971,16 +976,17 @@ pub async fn server_credentials_status<R: Runtime>(
     .await
 }
 
-/// Takes a login sent to the host back off it (`credentials.delete`).
+/// Takes a login sent to the host back off it (`credentials.delete`); the answer says what is left
+/// for the user to do on the server.
 #[tauri::command]
 pub async fn server_credentials_delete<R: Runtime>(
     id: String,
     backend: String,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<CredentialsDeleteReply, AppError> {
     blocking(move || {
         let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        let _: serde_json::Value = control::call(
+        control::call(
             &host.address,
             &pin,
             &token,
@@ -990,8 +996,7 @@ pub async fn server_credentials_delete<R: Runtime>(
             "credentials.delete",
             Some(&BackendArgs { backend }),
         )
-        .map_err(AppError::Refused)?;
-        Ok(())
+        .map_err(AppError::Refused)
     })
     .await
 }
@@ -1149,7 +1154,7 @@ fn login_registry<R: Runtime>(
         .ok_or_else(|| AppError::Refused("the server feature is not running".into()))
 }
 
-/// Start the interactive Claude Code login (`claude setup-token` with piped stdin/stdout/stderr);
+/// Start the interactive Claude Code login (`claude setup-token` in a pseudo-terminal);
 /// output streams to the dialog and the token is forwarded on exit, redacted from every event.
 #[tauri::command]
 pub async fn server_login_start<R: Runtime>(
@@ -1192,7 +1197,7 @@ pub async fn server_login_start<R: Runtime>(
     .await
 }
 
-/// Write one line to the running login child's stdin (a pasted code or confirmation).
+/// Write one line to the running login's terminal (a pasted code or confirmation).
 #[tauri::command]
 pub async fn server_login_input<R: Runtime>(
     login_id: String,
@@ -1479,12 +1484,24 @@ fn container_step(
     if !docker_step_ok(&out, &["no such container"]) {
         return Err(docker_failure(failed, &out));
     }
-    if !has_context(host) {
-        return Err(AppError::Refused(format!(
-            "No container named {container} in the default Docker context, and this server's own context was not recorded. Look for {container} with the Docker CLI."
-        )));
+    match not_in_guessed_context(host, container, &out) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// What to say when `out` is Docker finding no `container` in a context that was only guessed.
+fn not_in_guessed_context(
+    host: &HostRecord,
+    container: &str,
+    out: &crate::process_run::Output,
+) -> Option<AppError> {
+    let missing = !out.ok() && docker_step_ok(out, &["no such container"]);
+    (missing && !has_context(host)).then(|| {
+        AppError::Refused(format!(
+            "No container named {container} in the default Docker context, and this server's own context was not recorded. Look for {container} with the Docker CLI."
+        ))
+    })
 }
 
 fn docker_program() -> Result<PathBuf, AppError> {
@@ -1910,8 +1927,9 @@ pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String)
     ))
 }
 
-/// Capture a failed start's bounded logs (so "Show logs" still has the diagnosis) and remove the
-/// container: used for a `docker run` that failed or timed out after creating it and for every
+/// Capture a failed start's bounded logs (so "Show logs" still has the diagnosis), then stop and
+/// remove the container (a host killed before it counts as started brings the next one nearer to
+/// safe mode): used for a `docker run` that failed or timed out after creating it and for every
 /// failure after the run. Only a `docker logs` that succeeded against a container that exists is
 /// stored; a failed `docker logs` (for example `No such container` after `docker run` refused
 /// before creating one) never overwrites stored logs. Best-effort; a cleanup failure is logged
@@ -1940,39 +1958,93 @@ pub(crate) fn cleanup_failed_start(data: &Path, context: Option<&str>, container
             }
         }
     }
-    match docker_run(
-        context,
-        &docker_remove_args(container),
-        Duration::from_secs(30),
-    ) {
-        Ok(out) if out.ok() => {}
-        Ok(out) => log::warn!(
-            target: "server",
-            "cleaning up the failed server container failed (exit {})",
-            out.code.map_or("none".to_string(), |c| c.to_string())
-        ),
-        Err(ce) => {
-            log::warn!(target: "server", "cleaning up the failed server container failed: {ce}");
+    for args in [docker_stop_args(container), docker_remove_args(container)] {
+        match docker_run(context, &args, Duration::from_secs(60)) {
+            Ok(out) if docker_step_ok(&out, &["no such container"]) => {}
+            Ok(out) => log::warn!(
+                target: "server",
+                "cleaning up the failed server container failed ({}, exit {})",
+                args[0],
+                out.code.map_or("none".to_string(), |c| c.to_string())
+            ),
+            Err(e) => log::warn!(
+                target: "server",
+                "cleaning up the failed server container failed ({}): {e}",
+                args[0]
+            ),
         }
     }
     captured
 }
 
-/// What "Start and pair" is doing now, for the window that asked.
+/// What a start of a server is doing now, for the window that asked.
 pub(crate) const START_PROGRESS: &str = "server:start-progress";
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum StartPhase {
+pub enum StartPhase {
     Pull,
     Start,
     OpenVault,
     Pair,
 }
 
-#[derive(Clone, Serialize)]
-struct StartProgress {
+/// The payload of [`START_PROGRESS`].
+#[derive(Clone, Serialize, specta::Type)]
+pub struct StartProgress {
     phase: StartPhase,
+}
+
+/// The one way a server's container is started, new or stopped: its steps are told to the window
+/// that asked, and a second start of the same container is refused while it runs.
+struct Start<'a, R: Runtime> {
+    app: &'a tauri::AppHandle<R>,
+    window: &'a str,
+    context: Option<&'a str>,
+    container: &'a str,
+    _only: super::connections::Starting,
+}
+
+impl<'a, R: Runtime> Start<'a, R> {
+    fn begin(
+        app: &'a tauri::AppHandle<R>,
+        window: &'a str,
+        context: Option<&'a str>,
+        container: &'a str,
+    ) -> Result<Self, AppError> {
+        let only = connections_of(app)?
+            .starting(&pinned_context(context), container)
+            .ok_or_else(|| AppError::Refused("this server is already starting".into()))?;
+        Ok(Self {
+            app,
+            window,
+            context,
+            container,
+            _only: only,
+        })
+    }
+
+    fn at(&self, phase: StartPhase) {
+        let _ = self
+            .app
+            .emit_to(self.window, START_PROGRESS, StartProgress { phase });
+    }
+
+    /// `docker run` or `docker start`.
+    fn run(&self, args: &[String]) -> Result<crate::process_run::Output, AppError> {
+        self.at(StartPhase::Start);
+        docker_run(self.context, args, Duration::from_secs(60))
+    }
+
+    /// [`when_up`], which is mostly the vault being opened.
+    fn wait<T>(
+        &self,
+        restarts: u32,
+        ask: impl Fn() -> Result<T, AskFailed>,
+    ) -> Result<T, AppError> {
+        self.at(StartPhase::OpenVault);
+        when_up(self.app, self.context, self.container, restarts, ask)
+    }
 }
 
 /// The container name is free and the image is here (pulled when it was not). A container of that
@@ -2181,13 +2253,7 @@ pub async fn server_start_and_pair<R: Runtime>(
 ) -> Result<HostRecord, AppError> {
     let window = webview.label().to_string();
     blocking(move || {
-        let at = |phase| {
-            let _ = app.emit_to(window.as_str(), START_PROGRESS, StartProgress { phase });
-        };
         let data = app_data(&app)?;
-        // Every attempt clears the previous attempt's failed-start logs first, so a failure
-        // before `docker run` (probe, image inspect/pull) never shows stale logs.
-        let _ = store::set_failed_logs(&data, None);
         let name = text_field(&input.name, 128, "host name").map_err(AppError::Refused)?;
         // pin the real context name: an explicit choice as given, else the current context's
         // name resolved once here, so every later operation names it explicitly (B3, decision 4)
@@ -2240,9 +2306,13 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_image(&image).map_err(AppError::Refused)?;
         let _ = docker_program()?;
         let container = "writer-server".to_string();
+        let start = Start::begin(&app, &window, context.as_deref(), &container)?;
+        // Every attempt clears the previous attempt's failed-start logs first, so a failure
+        // before `docker run` (probe, image inspect/pull) never shows stale logs.
+        let _ = store::set_failed_logs(&data, None);
         // A failure before `docker run` leaves nothing to clean up; its reason is kept for
         // "Show logs".
-        if let Err(e) = ready_to_run(context.as_deref(), &container, &image, &at) {
+        if let Err(e) = ready_to_run(context.as_deref(), &container, &image, &|p| start.at(p)) {
             store_failed_reason(&data, context.as_deref(), &container, &e.to_string());
             return Err(e);
         }
@@ -2258,8 +2328,7 @@ pub async fn server_start_and_pair<R: Runtime>(
             zone.as_deref(),
             &image,
         );
-        at(StartPhase::Start);
-        let started = match docker_run(context.as_deref(), &run_args, Duration::from_secs(60)) {
+        let started = match start.run(&run_args) {
             Ok(out) => out,
             Err(e) => {
                 if !cleanup_failed_start(&data, context.as_deref(), &container) {
@@ -2286,7 +2355,6 @@ pub async fn server_start_and_pair<R: Runtime>(
         }
         // The whole post-run sequence has one exit: any Err captures the container's bounded logs
         // (so "Show logs" still has the diagnosis after the container is gone) and removes it.
-        at(StartPhase::OpenVault);
         let pair = |pin, host_id, code| {
             pair_and_store(
                 &app,
@@ -2301,8 +2369,8 @@ pub async fn server_start_and_pair<R: Runtime>(
                 vault_volume.clone(),
             )
         };
-        let outcome = when_up(&app, context.as_deref(), &container, 0, || {
-            at(StartPhase::Pair);
+        let outcome = start.wait(0, || {
+            start.at(StartPhase::Pair);
             pair_once(context.as_deref(), &container, pair)
         });
         match outcome {
@@ -2359,8 +2427,10 @@ pub async fn server_stop_host<R: Runtime>(
 #[tauri::command]
 pub async fn server_start_host<R: Runtime>(
     id: String,
+    webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
+    let window = webview.label().to_string();
     blocking(move || {
         let host = store::find(&app_data(&app)?, &id)
             .map_err(io_err)?
@@ -2375,16 +2445,14 @@ pub async fn server_start_host<R: Runtime>(
                 )
             })?;
         let context = host.context.as_deref();
-        let started = docker_run(
-            context,
-            &["start".into(), container.to_string()],
-            Duration::from_secs(60),
-        )?;
+        let start = Start::begin(&app, &window, context, container)?;
+        let started = start.run(&["start".into(), container.to_string()])?;
         if !started.ok() {
-            return Err(docker_failure("the server could not be started", &started));
+            return Err(not_in_guessed_context(&host, container, &started)
+                .unwrap_or_else(|| docker_failure("the server could not be started", &started)));
         }
         let restarts = inspect_state(context, container).map_or(0, |out| restart_count(&out));
-        when_up(&app, context, container, restarts, || {
+        start.wait(restarts, || {
             let (host, token, pin, device_id, device_name) =
                 stored_connection(&app, &id).map_err(AskFailed::Refused)?;
             // any answer will do
@@ -2484,10 +2552,11 @@ pub(crate) fn remove_host_in(
 pub async fn server_remove_host<R: Runtime>(
     id: String,
     delete_volumes: bool,
+    take_back: bool,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        with_host_disconnected(&app, &id, |data, secrets| {
+        with_host_disconnected(&app, &id, take_back, |data, secrets| {
             remove_host_in(data, secrets, &id, delete_volumes)
         })?;
         hosts_changed(&app);
@@ -2526,19 +2595,22 @@ fn restart_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
 }
 
 /// Runs a removal with the host's connection closed; a refused one leaves the host, and its
-/// connection with it.
+/// connection with it. A chat that still waits to be delivered to the host refuses it, or is this
+/// desktop's again first when the caller says `take_back`.
 fn with_host_disconnected<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
+    take_back: bool,
     remove: impl FnOnce(&Path, &PluginSecrets) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    if let Ok(registry) = connections_of(app) {
-        registry.remove(id);
-    }
-    let done = app_data(app).and_then(|data| remove(&data, &*secrets_of(app)?));
+    let (data, registry) = (app_data(app)?, connections_of(app)?);
+    registry.remove(id);
+    let done = registry
+        .leave_none_waiting(app, &data, id, take_back)
+        .and_then(|()| remove(&data, &*secrets_of(app)?));
     if done.is_err() {
         restart_host_connection(app, id);
-    } else if let Ok(registry) = connections_of(app) {
+    } else {
         // stopping the container can take a minute: a call meanwhile connected again
         registry.remove(id);
     }
@@ -2612,12 +2684,14 @@ pub async fn server_follow_subscribe<R: Runtime>(
     host_id: String,
     chat_id: String,
     after_seq: Option<u64>,
+    stream: Option<String>,
     app: tauri::AppHandle<R>,
 ) -> Result<FollowSubscribeReply, AppError> {
     blocking(move || {
         let client = ensure_connection(&app, &host_id)?;
-        let (subscription_id, snapshot) =
-            client.subscribe(&chat_id, after_seq).map_err(control_err)?;
+        let (subscription_id, snapshot) = client
+            .subscribe(&chat_id, after_seq, stream)
+            .map_err(control_err)?;
         Ok(FollowSubscribeReply {
             subscription_id,
             snapshot,

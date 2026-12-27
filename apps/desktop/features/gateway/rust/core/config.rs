@@ -133,7 +133,12 @@ pub fn permission_mode_words(mode: &str) -> Option<&'static str> {
 /// The feature glue writes through the host's normal settings path; tests record the calls.
 pub trait SettingsWriter: Send + Sync {
     fn set_string(&self, key: &str, value: &str) -> Result<(), String>;
-    fn set_list(&self, key: &str, values: &[String]) -> Result<(), String>;
+    /// Add `user` to the host's allowlist as it is at that moment, under the lock every settings
+    /// write takes, so nobody else's entry changes. `listed`: they were on it when this was asked
+    /// for, so they are not added again when they are gone from it. `false`: they were removed.
+    fn allow_user(&self, user: &str, listed: bool) -> Result<bool, String>;
+    /// Is `user` on the host's allowlist now?
+    fn allows(&self, user: &str) -> bool;
     /// Write several string settings in one host mutation when the host supports it.
     fn set_strings(&self, entries: &[(&str, &str)]) -> Result<(), String> {
         for (key, value) in entries {
@@ -141,6 +146,29 @@ pub trait SettingsWriter: Send + Sync {
         }
         Ok(())
     }
+}
+
+/// Does the stored allowlist name `user`?
+pub fn lists(stored: Option<&ConfigValue>, user: &str) -> bool {
+    matches!(stored, Some(ConfigValue::List(users)) if users.iter().any(|u| u == user))
+}
+
+/// [`SettingsWriter::allow_user`] on the stored allowlist: whether `user` is allowed after it, and
+/// the list to write when it changes.
+pub fn with_user(
+    stored: Option<&ConfigValue>,
+    user: &str,
+    listed: bool,
+) -> (bool, Option<ConfigValue>) {
+    if lists(stored, user) || listed {
+        return (lists(stored, user), None);
+    }
+    let mut users = match stored {
+        Some(ConfigValue::List(users)) => users.clone(),
+        _ => Vec::new(),
+    };
+    users.push(user.to_string());
+    (true, Some(ConfigValue::List(users)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,13 +279,6 @@ impl GatewayConfig {
         }
     }
 
-    /// The write of the allowlist `values` failed: without the users it would have added. One that
-    /// was removed meanwhile stays removed.
-    pub fn undo_allowlist(&mut self, values: &[String], before: &Self) {
-        self.allowlist
-            .retain(|user| before.allowed(user) || !values.contains(user));
-    }
-
     /// What becomes of a shell command of a host chat, whatever the permission mode: the shell gate
     /// decides it by `gateway.command-approvals` alone (`ShellPolicy::Gateway`).
     pub fn command_words(&self) -> &'static str {
@@ -266,15 +287,6 @@ impl GatewayConfig {
         } else {
             "Shell commands are refused."
         }
-    }
-
-    /// The one mapping from a persisted list setting key to its config field.
-    pub fn apply_setting_list(&mut self, key: &str, values: &[String]) -> bool {
-        match key {
-            keys::ALLOWLIST => self.allowlist = values.to_vec(),
-            _ => return false,
-        }
-        true
     }
 
     /// Has the bot account's homeserver and user id; without both the feature stays idle.

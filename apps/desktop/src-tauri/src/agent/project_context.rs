@@ -850,7 +850,8 @@ pub struct InstructionAudit {
     /// Vault-relative directory ("" for the vault root).
     pub dir: String,
     pub status: InstructionStatus,
-    /// Injected inline text (`None` for a file over the cap, which is referenced by path).
+    /// Injected inline text (`None` for a file over the cap or outside the vault, which is
+    /// referenced by path).
     pub text: Option<String>,
     pub bytes: u64,
 }
@@ -865,13 +866,14 @@ fn imports_agents(claude_md: &str) -> bool {
     claude_md.contains("@AGENTS.md") || claude_md.contains("@./AGENTS.md")
 }
 
-/// Audit one directory (two `exists` checks and at most one small read).
+/// Audit one directory of the vault `root` (two `exists` checks and at most one small read).
 pub fn audit_dir(
-    dir_abs: &Path,
+    root: &Path,
     dir_rel: &str,
     mode: InjectMode,
     cli_old: bool,
 ) -> std::io::Result<Option<InstructionAudit>> {
+    let dir_abs = root.join(dir_rel);
     let agents = dir_abs.join(AGENTS_FILE);
     let meta = match std::fs::metadata(&agents) {
         Ok(m) if m.is_file() => m,
@@ -880,7 +882,11 @@ pub fn audit_dir(
     let make = |status: InstructionStatus| -> std::io::Result<Option<InstructionAudit>> {
         let inject = matches!(status, InstructionStatus::Injected { .. });
         let text = if inject && meta.len() <= MAX_INJECT_BYTES {
-            Some(String::from_utf8_lossy(&std::fs::read(&agents)?).into_owned())
+            // a file that a link leads to outside the vault is named, never read here: the agent
+            // reads it with its own rights
+            crate::vault_ops::read_bytes_in(root, &agents)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
         } else {
             None
         };
@@ -1006,8 +1012,7 @@ pub fn build(input: &BundleInput) -> std::io::Result<ContextBundle> {
         instructions.push(a);
     }
     if let Some(p) = input.project {
-        let dir = input.root.join(&p.info.path);
-        if let Some(a) = audit_dir(&dir, &p.info.path, input.mode, cli_old)? {
+        if let Some(a) = audit_dir(input.root, &p.info.path, input.mode, cli_old)? {
             instructions.push(a);
         }
     }
@@ -2184,13 +2189,29 @@ mod tests {
     fn dir_with(files: &[(&str, &str)]) -> TempDir {
         let d = TempDir::new().unwrap();
         for (n, c) in files {
-            std::fs::write(d.path().join(n), c).unwrap();
+            std::fs::create_dir_all(d.path().join("Projects/P")).unwrap();
+            std::fs::write(d.path().join("Projects/P").join(n), c).unwrap();
         }
         d
     }
 
     fn audit(d: &TempDir, mode: InjectMode, old: bool) -> Option<InstructionAudit> {
         audit_dir(d.path(), "Projects/P", mode, old).unwrap()
+    }
+
+    /// On a host the agent can make this link, and the prompt is built by the host's own user.
+    #[cfg(unix)]
+    #[test]
+    fn instructions_that_lead_out_of_the_vault_are_named_and_never_read() {
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("secrets.json");
+        std::fs::write(&secret, "host secret").unwrap();
+        let d = dir_with(&[("CLAUDE.md", "other")]);
+        std::os::unix::fs::symlink(&secret, d.path().join("Projects/P/AGENTS.md")).unwrap();
+        let a = audit(&d, InjectMode::Auto, false).unwrap();
+        assert!(matches!(a.status, InstructionStatus::Injected { .. }));
+        assert_eq!(a.text, None);
+        assert_eq!(a.path(), "Projects/P/AGENTS.md");
     }
 
     #[test]

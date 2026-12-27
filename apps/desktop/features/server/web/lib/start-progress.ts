@@ -1,0 +1,29 @@
+// What a start of a server is doing now, told the same way by the setup dialog and by the row's Start.
+import * as ipc from "../ipc";
+
+export type StartPhase = ipc.StartPhase;
+
+const PHASES: Record<StartPhase, string> = {
+  pull: "Downloading image…",
+  start: "Starting…",
+  "open-vault": "Opening vault…",
+  pair: "Pairing…",
+};
+export const phaseLabel = (phase: StartPhase | null) => PHASES[phase ?? "start"];
+
+/** Runs `start` and tells its phases, null once it is over. It listens before the start is asked for,
+ *  or the first phase is missed; a start that cannot be followed still runs. */
+export async function withStartProgress<T>(
+  onPhase: (phase: StartPhase | null) => void,
+  start: () => Promise<T>,
+): Promise<T> {
+  const stopListening = await ipc
+    .listenStartProgress((p) => onPhase(p.phase))
+    .catch(() => () => {});
+  try {
+    return await start();
+  } finally {
+    stopListening();
+    onPhase(null);
+  }
+}

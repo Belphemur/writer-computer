@@ -263,11 +263,16 @@ fn a_chat_the_host_cannot_save_is_not_handed_over() {
 fn a_chat_whose_note_cannot_be_read_tells_its_room_once() {
     let Some(t) = taking_host() else { return };
     let path = chat_store::find(&t.root, &t.chat).unwrap().unwrap();
-    std::fs::remove_file(path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     for text in ["hello", "again"] {
         let _ = t.agent.send(&t.chat, text);
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(t.saving(), [true]);
+    // the note is back, without what was said meanwhile: a take says so instead of handing it over
+    std::fs::write(&path, before).unwrap();
+    let refused = t.take().unwrap_err();
+    assert_eq!(refused.message, "the chat could not be saved on the server");
     t.close();
 }

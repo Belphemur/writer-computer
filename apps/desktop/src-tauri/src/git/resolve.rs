@@ -104,7 +104,7 @@ fn versions(root: &Path, repo: &Repo, path: &str) -> Result<Versions> {
 }
 
 fn disk_text(root: &Path, path: &str) -> Result<String> {
-    text(std::fs::read(place(root, path)?.abs)?)
+    text(crate::open_folder::read(&place(root, path)?.abs)?)
 }
 
 /// The view of the conflicted file at `path`. `mine` is the user's buffer when the file is open
@@ -329,7 +329,7 @@ pub fn take(
         let v = versions(root, &repo, path)?;
         return match side {
             Take::Mine => {
-                let bytes = std::fs::read(place(root, path)?.abs)?;
+                let bytes = crate::open_folder::read(&place(root, path)?.abs)?;
                 let bytes = match String::from_utf8(bytes) {
                     Ok(mine) => merge::take_stamped(path, &mine, &v.theirs, stamping).into_bytes(),
                     Err(e) => e.into_bytes(),
@@ -363,7 +363,7 @@ pub fn take(
     }
     match side {
         Take::Mine => {
-            let mine = std::fs::read(place(root, &copy)?.abs)?;
+            let mine = crate::open_folder::read(&place(root, &copy)?.abs)?;
             put(root, &file, &mine)?;
             remove(root, &copy)?;
         }

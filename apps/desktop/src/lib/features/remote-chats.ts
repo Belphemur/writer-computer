@@ -25,9 +25,14 @@ export interface RemoteFollowSnapshot<E = RemoteFollowEvent> {
   state: string;
   sessionId?: string | null;
   afterSeq: number;
+  /** The run of the host's session `afterSeq` counts in: a number of another run means nothing. */
+  stream?: string | null;
   events: RemoteEventEnvelope<E>[];
   resync: boolean;
 }
+
+/** Where a follow stands: the last event seen and the stream it is in. */
+export type RemoteFollowCursor = Pick<RemoteFollowSnapshot, "afterSeq" | "stream">;
 
 export interface RemoteFollowHandlers<E = RemoteFollowEvent> {
   onSnapshot: (snapshot: RemoteFollowSnapshot<E>) => void;
@@ -57,7 +62,7 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   state: "remote-online" | "remote-offline";
   /** Subscribe to the live follow; the returned disposer stops it. */
   follow(
-    opts: { chatId: string; afterSeq?: number },
+    opts: { chatId: string } & Partial<RemoteFollowCursor>,
     handlers: RemoteFollowHandlers<E>,
   ): Promise<() => void>;
   /** Read the note bytes for a follow resync. */
@@ -74,19 +79,24 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   moveToServer(chatId: string): Promise<RemoteTakeoverResult>;
 }
 
-export type MoveTarget<E = RemoteFollowEvent> = AgentRemoteChat<E> | { unavailable: string } | null;
+/** The owner asked for; `unavailable` when there is one that cannot serve, or whether there is one is
+ *  not known now, with the sentence that tells the user why; null when there is none. */
+export type RemoteChatAnswer<E = RemoteFollowEvent> =
+  | AgentRemoteChat<E>
+  | { unavailable: string }
+  | null;
 
 export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
   /** `<feature id>.<name>`. */
   id: string;
-  /** The remote owner of `chatId` when `ownerDeviceId` is one this feature serves; null otherwise. */
+  /** The remote owner of `chatId` when `ownerDeviceId` is one this feature serves; null otherwise.
+   *  `unavailable` when that could not be found out: what a pane shows then stays. */
   remoteChat(args: {
     chatId: string;
     ownerDeviceId: string | null;
-  }): Promise<AgentRemoteChat<E> | null> | AgentRemoteChat<E> | null;
-  /** A configured owner that can take a locally-owned chat (Move to server); `unavailable` when one
-   *  is configured and cannot, with the sentence that tells the user why; null when there is none. */
-  moveTarget?(): Promise<MoveTarget<E>> | MoveTarget<E>;
+  }): Promise<RemoteChatAnswer<E>> | RemoteChatAnswer<E>;
+  /** A configured owner that can take a locally-owned chat (Move to server). */
+  moveTarget?(): Promise<RemoteChatAnswer<E>> | RemoteChatAnswer<E>;
   /** Cheap check whether any owner is configured (no host probe or connection). */
   hasHost?(): Promise<boolean> | boolean;
   /** Whether this chat can be moved to a configured owner: false when it is owned by another

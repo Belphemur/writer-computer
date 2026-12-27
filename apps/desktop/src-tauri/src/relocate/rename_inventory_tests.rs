@@ -22,8 +22,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "open_folder.rs",
-        2,
-        "`Folder::rename` itself, whose callers are counted where they call it",
+        3,
+        "`Folder::rename` and `open_folder::rename` themselves, whose callers are counted where they call it",
     ),
     (
         "pysandbox/chat_tmp_files.rs",
@@ -123,8 +123,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Renames in `text`: `fs::rename(`, `renameat(`, `folder.rename(` (an open folder's,
-/// `open_folder.rs`), and a bare call of `rename` (or an alias it was imported
+/// Renames in `text`: `fs::rename(`, `renameat(`, `folder.rename(` and `open_folder::rename` (an
+/// open folder's, `open_folder.rs`), and a bare call of `rename` (or an alias it was imported
 /// as: `use std::fs::rename as mv`) in a file that imported it, however it is imported
 /// (`use std::fs::rename`, `use std::{fs::rename, ..}`, `use std::fs::{.., rename}`). A bare call
 /// follows whitespace, `=`, `{`, `(`, `;`, `,` or `!`, never `.`, `::` or `fn `. Comment lines
@@ -137,10 +137,15 @@ fn renames_in(text: &str) -> usize {
     let mut n: usize = code
         .iter()
         .map(|l| {
-            ["fs::rename(", "renameat(", "folder.rename("]
-                .iter()
-                .map(|call| l.matches(call).count())
-                .sum::<usize>()
+            [
+                "fs::rename(",
+                "renameat(",
+                "folder.rename(",
+                "open_folder::rename",
+            ]
+            .iter()
+            .map(|call| l.matches(call).count())
+            .sum::<usize>()
         })
         .sum();
     let mut names: Vec<String> = Vec::new();

@@ -11,7 +11,7 @@
 use crate::index::patch::{self, PatchError, ValueType};
 use crate::note_stamp;
 use crate::note_stamp::Stamping;
-use crate::open_folder::Folder;
+use crate::open_folder::{self, Folder};
 use serde_json::Value as Json;
 use std::path::{Component, Path, PathBuf};
 
@@ -436,9 +436,7 @@ pub fn confine_markdown(root: &Path, input: &str) -> Result<Confined, VaultOpErr
 /// The text of the file at `abs`, a path whose links are resolved ([`Confined::abs`]): a link that
 /// appears on the way since is an error, never followed (`open_folder`).
 pub fn read_text(abs: &Path) -> Result<String, VaultOpError> {
-    let (folder, name) = Folder::of(abs)?;
-    let bytes = folder.read(name)?;
-    String::from_utf8(bytes)
+    String::from_utf8(open_folder::read(abs)?)
         .map_err(|_| VaultOpError::Invalid(format!("{} is not valid UTF-8 text", abs.display())))
 }
 
@@ -460,6 +458,11 @@ pub fn read_text_in(root: &Path, path: &Path) -> Result<String, VaultOpError> {
     read_text(&settle(root, path)?)
 }
 
+/// The bytes of [`read_text_in`], for a file that need not be text.
+pub fn read_bytes_in(root: &Path, path: &Path) -> Result<Vec<u8>, VaultOpError> {
+    Ok(open_folder::read(&settle(root, path)?)?)
+}
+
 /// The app's one atomic write (temp file + rename, `commands::fs`).
 pub fn write_text(abs: &Path, text: &str) -> Result<(), VaultOpError> {
     write_bytes(abs, text.as_bytes())
@@ -472,7 +475,7 @@ fn abs_str(abs: &Path) -> Result<&str, VaultOpError> {
 
 /// Makes the folder `abs` goes into where it is missing, through no link.
 pub fn create_parent(abs: &Path) -> Result<(), VaultOpError> {
-    Ok(crate::open_folder::make_parent(abs)?)
+    Ok(open_folder::make_parent(abs)?)
 }
 
 /// The folder `abs` goes into, which must be there.
@@ -795,9 +798,9 @@ pub fn set_executable(abs: &Path, executable: bool) -> Result<(), VaultOpError> 
     Ok(())
 }
 
-/// Removes a file; one that is already gone is fine.
+/// Removes the file at `abs`, a path whose links are resolved; one that is already gone is fine.
 pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
-    match std::fs::remove_file(abs) {
+    match open_folder::remove(abs) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
@@ -3001,7 +3004,6 @@ mod tests {
             ("commands/recents.rs", (1, "app data: the recents list")),
             ("commands/workspace.rs", (2, "app data: window and workspace state")),
             ("managed_skills/user_dir.rs", (1, "the session bundle's plugin manifest")),
-            ("git/ignore.rs", (4, "`.gitignore`, never a note")),
             (
                 "cli/mod.rs",
                 (1, "`write_back`: a chart or a drawing, not eligible"),
@@ -3015,8 +3017,7 @@ mod tests {
                 (1, "`create_new_file`: a new chart or drawing, not a note"),
             ),
             ("agent/permission_rules.rs", (1, "a rules file, never a note")),
-            ("git/mod.rs", (1, "device-local git files under .writer/git")),
-            ("git/repo.rs", (1, "`.gitattributes`, never a note")),
+            ("git/mod.rs", (2, "device-local git files under .writer/git, `.gitignore`, `.gitattributes`")),
             (
                 "git/sync.rs",
                 (1, "the conflict copy of a large file, never read whole"),
@@ -3024,8 +3025,8 @@ mod tests {
             (
                 "relocate/mod.rs",
                 (
-                    2,
-                    "a staged link rewrite and its rollback, its exemption recorded first (`exempt_note`)",
+                    1,
+                    "the rollback of a link rewrite, its exemption recorded first (`exempt_note`)",
                 ),
             ),
             (
@@ -3049,7 +3050,7 @@ mod tests {
         let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
         let mut found: BTreeMap<String, usize> = BTreeMap::new();
         for (base, prefix) in [(src.clone(), ""), (features, "features/")] {
-            scan(&base, &base, prefix, &mut found);
+            scan(&base, &base, prefix, &WRITES, &mut found);
         }
         let allowed_features: BTreeMap<&str, (usize, &str)> = BTreeMap::from([
             (
@@ -3092,10 +3093,121 @@ mod tests {
         }
     }
 
+    /// Every read of a file by its plain path in the code that answers an agent's tool, builds a
+    /// prompt, lists the vault or commits it. On a host these run as Writer's own user, which may
+    /// read what the agent may not, and the agent can put a link where a vault file was: a vault
+    /// file is read through [`read_text`], [`read_text_in`], [`read_bytes_in`] or `open_folder`,
+    /// and any other read is listed here with its reason.
+    #[test]
+    fn no_other_code_reads_a_vault_file_by_its_plain_path() {
+        use std::collections::BTreeMap;
+        let answers = [
+            "agent/",
+            "bases/",
+            "cli/",
+            "git/",
+            "index/",
+            "lint/",
+            "note_stamp/",
+            "relocate/",
+            "code_files.rs",
+            "md_table.rs",
+            "skills_run.rs",
+            "features/",
+        ];
+        let allowed: BTreeMap<&str, (usize, &str)> = BTreeMap::from(READS_OK);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
+        let mut found: BTreeMap<String, usize> = BTreeMap::new();
+        for (base, prefix) in [(src, ""), (features, "features/")] {
+            scan(&base, &base, prefix, &READS, &mut found);
+        }
+        found.retain(|file, _| answers.iter().any(|a| file.starts_with(a)));
+        let listed: BTreeMap<String, usize> = allowed
+            .iter()
+            .map(|(file, (n, _))| (file.to_string(), *n))
+            .collect();
+        assert_eq!(
+            found, listed,
+            "a vault file is read through `vault_ops` or `open_folder`; list any other read with its reason"
+        );
+    }
+
+    const READS: [&str; 3] = ["fs::read(", "fs::read_to_string(", "File::open("];
+    const READS_OK: [(&str, (usize, &str)); 22] = [
+        // a file of the vault or of the agent's home of which only a yes or no leaves the function
+        (
+            "agent/gate_source.rs",
+            (1, "whether a skill says it goes online"),
+        ),
+        (
+            "agent/project_context.rs",
+            (1, "whether CLAUDE.md imports AGENTS.md"),
+        ),
+        (
+            "agent/shell_gate.rs",
+            (1, "the header of a script a command names"),
+        ),
+        (
+            "agent/skills.rs",
+            (1, "whether two skill folders are the same"),
+        ),
+        (
+            "features/skills/rust/write.rs",
+            (1, "whether a skill says it goes online"),
+        ),
+        (
+            "git/lfs.rs",
+            (
+                3,
+                "whether a file is a pointer; the repository's own folder",
+            ),
+        ),
+        // the user's own files, on a desktop only
+        (
+            "agent/memory.rs",
+            (2, "the import of Claude Code's own memory"),
+        ),
+        ("git/signing.rs", (1, "the signature a program just wrote")),
+        (
+            "git/forgejo.rs",
+            (1, "the user's own login file of the `tea` program"),
+        ),
+        // the repository's own folder
+        ("git/mod.rs", (1, "`.git/HEAD`")),
+        ("git/repo.rs", (1, "`.git/info/attributes`")),
+        // Writer's own folders, which the agent may not write
+        ("agent/model_cache.rs", (1, "app data")),
+        ("agent/pending_delete.rs", (1, "app data")),
+        ("agent/route_memory.rs", (1, "app data")),
+        ("cli/vault.rs", (1, "app data")),
+        ("features/gateway/rust/core/store.rs", (2, "app data")),
+        (
+            "features/gateway/rust/matrix/matrix_transport.rs",
+            (5, "app data"),
+        ),
+        ("features/opencode/rust/plugin_tools.rs", (2, "app data")),
+        ("features/opencode/rust/server.rs", (1, "app data")),
+        ("features/recovery.rs", (1, "app data")),
+        ("features/server/rust/store.rs", (1, "app data")),
+        ("features/skills/rust/manifests.rs", (1, "app data")),
+    ];
+    const WRITES: [&str; 8] = [
+        "vault_ops::write_text(",
+        "vault_ops::write_bytes",
+        "vault_ops::create_bytes",
+        "vault_ops::create_numbered(",
+        "vault_ops::create_beside(",
+        "vault_ops::create_copy_in_place(",
+        "fs::write(",
+        "write_file_impl(",
+    ];
+
     fn scan(
         dir: &Path,
         base: &Path,
         prefix: &str,
+        calls: &[&str],
         found: &mut std::collections::BTreeMap<String, usize>,
     ) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -3106,7 +3218,7 @@ mod tests {
                 }) {
                     continue;
                 }
-                scan(&path, base, prefix, found);
+                scan(&path, base, prefix, calls, found);
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -3143,20 +3255,7 @@ mod tests {
                 // the sanctioned route of a write that is not an edit of a note (a sync, a merge
                 // result, a restore): it records the note's exemption first
                 .filter(|l| !l.contains("_bytes_mechanical("))
-                .filter(|l| {
-                    [
-                        "vault_ops::write_text(",
-                        "vault_ops::write_bytes",
-                        "vault_ops::create_bytes",
-                        "vault_ops::create_numbered(",
-                        "vault_ops::create_beside(",
-                        "vault_ops::create_copy_in_place(",
-                        "fs::write(",
-                        "write_file_impl(",
-                    ]
-                    .iter()
-                    .any(|p| l.contains(p))
-                })
+                .filter(|l| calls.iter().any(|p| l.contains(p)))
                 .count();
             if n > 0 {
                 let rel = path

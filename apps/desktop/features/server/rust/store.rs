@@ -43,6 +43,16 @@ pub struct HostRecord {
     pub vault_volume: Option<String>,
 }
 
+/// A configured host and what this desktop still owes it.
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSummary {
+    #[serde(flatten)]
+    pub host: HostRecord,
+    /// How many chats were given to the host and are not confirmed by it.
+    pub waiting_chats: usize,
+}
+
 /// Bounded logs of the last failed Docker start, captured before the failed container was
 /// removed so "Show logs" can still show the startup/pairing failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +207,23 @@ pub fn update_host(
     let updated = host.clone();
     write_file(data_dir, &file)?;
     Ok(Some(updated))
+}
+
+/// Every host with its [`HostSummary::waiting_chats`].
+pub fn summaries(data_dir: &Path) -> Result<Vec<HostSummary>, String> {
+    let file = read_file(data_dir)?;
+    let waiting = |id: &str| {
+        let given = file.pending_gives.iter().filter(|g| g.host == id);
+        let chats: std::collections::BTreeSet<_> = given.map(|g| (&g.vault, &g.chat_id)).collect();
+        chats.len()
+    };
+    let hosts = file.hosts.iter().cloned();
+    Ok(hosts
+        .map(|host| HostSummary {
+            waiting_chats: waiting(&host.id),
+            host,
+        })
+        .collect())
 }
 
 /// The chats `host` has not confirmed yet, oldest first.

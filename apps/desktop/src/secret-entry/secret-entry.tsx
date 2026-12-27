@@ -153,13 +153,15 @@ export function SecretEntry({ client }: { client: EntryClient }) {
         {NEVER_SEES}
       </p>
       <p className="note" data-entry-where>
-        {info.agent
-          ? `Stored in your system keychain and granted to the agent ${
-              info.folder === null ? "in every project" : `in "${info.folder}" only`
-            }. Sent to the network only in online Python runs you approve.`
-          : info.feature
-            ? `Stored in your system keychain, for ${info.feature} only. Values are never shown.`
-            : "Stored in your system keychain. Values are never shown."}
+        {info.server
+          ? `Stored on ${info.server}, for its agent. Values are never shown.`
+          : info.agent
+            ? `Stored in your system keychain and granted to the agent ${
+                info.folder === null ? "in every project" : `in "${info.folder}" only`
+              }. Sent to the network only in online Python runs you approve.`
+            : info.feature
+              ? `Stored in your system keychain, for ${info.feature} only. Values are never shown.`
+              : "Stored in your system keychain. Values are never shown."}
       </p>
       {problem && (
         <p className="problem" role="alert" data-entry-problem>

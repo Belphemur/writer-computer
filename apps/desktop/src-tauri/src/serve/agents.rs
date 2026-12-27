@@ -603,9 +603,11 @@ pub fn import_opencode_auth(
 }
 
 /// Take a backend's login off this host: the stored value, and for OpenCode everything it keeps
-/// under its data folder too, because the import left its own copy there. That folder also holds
-/// OpenCode's sessions; the chats are in the vault and continue from their notes. Its files belong
-/// to the agents' user, so a child of that user removes them. No login stored is not an error.
+/// in its own data folder too, because the import left its own copy there. That folder also holds
+/// OpenCode's sessions; the chats are in the vault and continue from their notes. The folder above
+/// it is `XDG_DATA_HOME` of every program an agent runs, and is not OpenCode's to clear. The files
+/// belong to the agents' user, so a child of that user removes them. No login stored is not an
+/// error.
 ///
 /// Answers what is left for the user to do, if anything: on a server without agent folders
 /// OpenCode's data is the user's own and is never removed, so its copy of a login that was
@@ -637,7 +639,7 @@ pub fn forget_login(
     };
     let mut cmd = std::process::Command::new("rm");
     cmd.args(["-rf", "--"])
-        .arg(identity.opencode_dir.join("data"))
+        .arg(identity.agents_data_home().join("opencode"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -851,6 +853,24 @@ mod tests {
             assert_eq!(store.feature_get(key).unwrap(), None, "{key}");
         }
         assert_eq!(forget_login(None, &store, BACKEND_OPENCODE).unwrap(), None);
+    }
+
+    #[test]
+    fn signing_out_of_opencode_leaves_the_data_of_other_programs() {
+        let tmp = host_test_tempdir();
+        let id = current_identity_in(tmp.path());
+        let data = id.agents_data_home();
+        for file in ["opencode/auth.json", "opencode/storage/s", "gh/state"] {
+            std::fs::create_dir_all(data.join(file).parent().unwrap()).unwrap();
+            std::fs::write(data.join(file), "x").unwrap();
+        }
+        let store = PluginSecrets::new(Box::new(crate::plugin_secrets::MemoryBackend::default()));
+        assert_eq!(
+            forget_login(Some(&id), &store, BACKEND_OPENCODE).unwrap(),
+            None
+        );
+        assert!(!data.join("opencode").exists());
+        assert!(data.join("gh/state").exists());
     }
 
     #[test]

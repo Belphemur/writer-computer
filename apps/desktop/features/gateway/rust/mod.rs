@@ -468,9 +468,12 @@ impl GatewayRuntime {
     }
 
     fn apply_config(self: &Arc<Self>, host: &dyn Host) {
-        let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
         if let Some(engine) = self.engine() {
-            engine.lock().set_config(config, (self.clock)());
+            // read under the engine's lock: a value read before it could undo a write that the
+            // engine took in meanwhile
+            let mut engine = engine.lock();
+            let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
+            engine.set_config(config, (self.clock)());
         } else {
             // a failed engine init is retried when settings change (e.g. after the corrupt
             // state file is repaired); a successful rebuild clears init_error
@@ -594,9 +597,24 @@ impl SettingsWriter for HostSettings {
             .write_global_setting(key, ConfigValue::String(value.to_string()))
     }
 
-    fn set_list(&self, key: &str, values: &[String]) -> Result<(), String> {
+    fn allow_user(&self, user: &str, listed: bool) -> Result<bool, String> {
+        let mut allowed = true;
         self.host
-            .write_global_setting(key, ConfigValue::List(values.to_vec()))
+            .update_global_setting(core::config::keys::ALLOWLIST, &mut |now| {
+                let (is_allowed, list) = core::config::with_user(now, user, listed);
+                allowed = is_allowed;
+                list
+            })?;
+        Ok(allowed)
+    }
+
+    fn allows(&self, user: &str) -> bool {
+        core::config::lists(
+            self.host
+                .global_setting(core::config::keys::ALLOWLIST)
+                .as_ref(),
+            user,
+        )
     }
 
     fn set_strings(&self, entries: &[(&str, &str)]) -> Result<(), String> {

@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(engine_cfg.default_agent, "value");
         assert_eq!(engine_cfg.default_model, "value");
         assert_eq!(engine_cfg.default_model_backend, "value");
-        assert!(engine_cfg.apply_setting_list(keys::ALLOWLIST, &["@a:m.example".into()]));
+        engine_cfg.allow_once("@a:m.example");
         assert_eq!(engine_cfg.allowlist, vec!["@a:m.example".to_string()]);
     }
 

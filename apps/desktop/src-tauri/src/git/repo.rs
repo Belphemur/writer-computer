@@ -777,14 +777,15 @@ impl Repo {
             return known;
         }
         let names = |t: &str| t.contains("filter=lfs");
-        let read = |p: PathBuf| std::fs::read_to_string(p).is_ok_and(|t| names(&t));
-        let mut found = read(self.root.join(".gitattributes"))
-            || read(self.common_dir().join("info").join("attributes"));
+        let read = |rel: &str| super::read_rules(&self.root, rel).is_ok_and(|t| names(&t));
+        let info = self.common_dir().join("info").join("attributes");
+        let mut found =
+            read(lfs::ATTRIBUTES_FILE) || std::fs::read_to_string(info).is_ok_and(|t| names(&t));
         if !found {
             if let Ok(index) = self.repo.index_or_empty() {
                 found = index.entries().iter().any(|e| {
                     let path = e.path(&index);
-                    path.ends_with(b".gitattributes") && read(self.root.join(rel_of(path)))
+                    path.ends_with(lfs::ATTRIBUTES_FILE.as_bytes()) && read(&rel_of(path))
                 });
             }
         }
@@ -864,7 +865,7 @@ impl Repo {
     }
 
     fn raw_id(&self, path: &Path) -> Option<gix::ObjectId> {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = crate::open_folder::read(path).ok()?;
         gix::objs::compute_hash(self.repo.object_hash(), gix::object::Kind::Blob, &bytes).ok()
     }
 
@@ -915,7 +916,7 @@ impl Repo {
     /// Files Writer's managed `.gitattributes` block tracks whose version in HEAD is a pointer:
     /// what the panel counts as "in LFS".
     pub fn lfs_files(&self) -> Vec<String> {
-        let text = std::fs::read_to_string(self.root.join(".gitattributes")).unwrap_or_default();
+        let text = super::read_rules(&self.root, lfs::ATTRIBUTES_FILE).unwrap_or_default();
         lfs::tracked(&text)
             .into_iter()
             .filter(|rel| self.head_pointer(rel).is_some())
@@ -1327,7 +1328,7 @@ impl Repo {
                 }
             }
             if !lines.is_empty() {
-                let included = changes.iter().any(|c| c.path() == ".gitattributes");
+                let included = changes.iter().any(|c| c.path() == lfs::ATTRIBUTES_FILE);
                 self.track_in_attributes(&mut editor, index, &lines, included)?;
             }
             Ok(())
@@ -1392,16 +1393,12 @@ impl Repo {
         lines: &BTreeSet<String>,
         included: bool,
     ) -> Result<()> {
-        let file = self.root.join(".gitattributes");
-        let on_disk = match std::fs::read_to_string(&file) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let file = self.root.join(lfs::ATTRIBUTES_FILE);
+        let on_disk = super::read_rules(&self.root, lfs::ATTRIBUTES_FILE)?;
         let committed = if included {
             on_disk.clone()
         } else {
-            self.head_blob(self.head_tree().as_ref(), ".gitattributes")
+            self.head_blob(self.head_tree().as_ref(), lfs::ATTRIBUTES_FILE)
                 .and_then(|id| self.blob(&id.to_string()).ok())
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default()
@@ -1414,12 +1411,7 @@ impl Repo {
         let for_commit = lfs::apply(&committed, &paths);
         let for_disk = lfs::apply(&on_disk, &paths);
         if for_disk != on_disk {
-            // the one confined, atomic write the app has
-            let root = self.root.canonicalize()?;
-            let confined = crate::vault_ops::confine(&root, ".gitattributes")
-                .map_err(|e| Error::Git(e.to_string()))?;
-            crate::vault_ops::write_bytes(&confined.abs, for_disk.as_bytes())
-                .map_err(|e| Error::Git(e.to_string()))?;
+            super::write_rules(&self.root, lfs::ATTRIBUTES_FILE, &for_disk)?;
         }
         self.lfs_rules.set(None);
         let id = self
@@ -1429,14 +1421,14 @@ impl Repo {
             .detach();
         if for_commit == for_disk {
             let meta = gix::index::fs::Metadata::from_path_no_follow(&file)?;
-            self.push_entry(editor, index, ".gitattributes", id, &file, &meta)
+            self.push_entry(editor, index, lfs::ATTRIBUTES_FILE, id, &file, &meta)
         } else {
             // the file on disk holds more than the commit: the index entry is left stale on
             // purpose, so the next status finds the rest pending
             self.push_entry_with(
                 editor,
                 index,
-                ".gitattributes",
+                lfs::ATTRIBUTES_FILE,
                 id,
                 false,
                 Default::default(),
@@ -2312,7 +2304,7 @@ pub(crate) fn read_after_stat(
 ) -> io::Result<(Vec<u8>, gix::index::fs::Metadata)> {
     let meta = gix::index::fs::Metadata::from_path_no_follow(path)?;
     between();
-    Ok((std::fs::read(path)?, meta))
+    Ok((crate::open_folder::read(path)?, meta))
 }
 
 /// Makes every entry whose mtime is at or after `since` (unix seconds, the second granularity

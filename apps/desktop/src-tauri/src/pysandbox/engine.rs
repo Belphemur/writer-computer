@@ -287,7 +287,7 @@ mod tests {
             ("HOME", &identity.home),
             ("TMPDIR", &identity.tmp_dir),
             ("CLAUDE_CONFIG_DIR", &identity.claude_dir),
-            ("XDG_DATA_HOME", &identity.opencode_dir.join("data")),
+            ("XDG_DATA_HOME", &identity.agents_data_home()),
         ] {
             assert_eq!(
                 value(&host, name).as_deref(),

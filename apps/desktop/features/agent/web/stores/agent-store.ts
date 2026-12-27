@@ -49,12 +49,14 @@ import {
   isBusy,
   isRequestOpen,
   isComposerDisabled,
+  takesNoMessage,
   markCancelling,
   NOT_SENT,
   reduceEvents,
   reopenStopped,
   markTaken,
   takeBackMessage,
+  undeliveredSteer,
   withCardWaits,
 } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
@@ -123,6 +125,7 @@ import {
   followChatNoteRename,
   reloadChatNoteIfOpen,
 } from "@features/agent/web/lib/chat-editor-sync";
+import { keyedQueue } from "@/lib/keyed-queue";
 import { logger } from "@/lib/logger";
 import { relativeInVault } from "@/lib/paths";
 import { loadAgentChats, saveAgentChats, type AgentChatsSession } from "@/lib/session";
@@ -328,7 +331,9 @@ interface AgentState {
   /** The user's Stop on an "allowed for this chat" line; an error text or null. */
   revokeChatAllow: (allowId: string) => Promise<string | null>;
   setPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
-  retry: () => Promise<void>;
+  /** Sends a message of the open chat again, in place of the card that shows it: the last one, or
+   *  the "not delivered" steer with this id. What is typed in the composer stays there. */
+  retry: (steerId?: MessageId) => Promise<void>;
   /** Detects a backend's program (the chat's not-found card reads it); resolves to what it found,
    *  null when the check failed. */
   detectBinary: (
@@ -785,6 +790,9 @@ export const CHAT_HANDOFF_IN_PROGRESS = chatErrors.handoffInProgress;
 export const CHAT_OWNERSHIP_REFUSED_NOTICE =
   "This chat is read-only on this device: another device now owns it.";
 
+/** Why a message is in the composer again while the chat is being handed to a server. */
+const CHAT_MOVING_NOTICE = "This chat is moving to the server.";
+
 /** The shared error text for a chat note that disappeared (spec 3.1). One shared source:
  *  `shared/agent-chat-errors.json`, twin `chat_store::chat_missing_message`. */
 export const CHAT_NOT_FOUND = chatErrors.notFound;
@@ -827,7 +835,7 @@ let activeBranchSeq = 0;
 // (`drafts`), the chip (`queued`, and `written` for a line the CLI was given), or `unsaved`. It
 // leaves for the note when a save wrote it, and for the composer by `giveBack`, the one way back.
 
-const unsaved = createUnsavedTexts();
+const unsaved = createUnsavedTexts(() => useWorkspaceStore.getState().root);
 
 /** A text that is no message of the note: it was never sent. */
 const neverSent = (t: UnsavedText) => t.messageId === null;
@@ -912,7 +920,7 @@ const persistence = {
             owner: req.owner ?? null,
             epoch: req.epoch ?? null,
           });
-          unsaved.take(chatId, (t) => held.includes(t));
+          unsaved.remove(chatId, held);
           return summary;
         } catch (e) {
           for (const text of held) text.inSave = false;
@@ -1926,7 +1934,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
           const chat = takeBackMessage(s.chats[chatId]!, messageId);
           return {
             // (the turn a steer was for still runs)
-            ...withChat(s, chatId, opts.steer ? chat : { ...chat, state: "idle" }),
+            ...withChat(s, chatId, {
+              ...chat,
+              ...(opts.steer ? {} : { state: "idle" as const }),
+              localNotice: CHAT_MOVING_NOTICE,
+            }),
             notes: s.notes[chatId]
               ? { ...s.notes, [chatId]: unrecordSend(s.notes[chatId]!, messageId) }
               : s.notes,
@@ -1935,6 +1947,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
         // also when a save wrote it meanwhile: the next one takes it out of the note again
         unsaved.take(chatId, (t) => t.messageId === messageId);
         returnToDraft(chatId, draft);
+        // now, not after the debounce: once the server has the chat no save of ours lands, and the
+        // text would be in its note and in the composer
+        scheduleSave(chatId);
+        void persistence.saver().flush(chatId);
         return;
       }
       if (!opts.replay && !live && resumeSessionId !== null && isSessionMissing(message)) {
@@ -2108,15 +2124,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
   const removals = new Map<ChatId, number>();
 
   /** One chip operation at a time per chat: a second Enter waits for the answer of the first. */
-  const lineOps = new Map<ChatId, Promise<void>>();
-  function inOrder(chatId: ChatId, op: () => Promise<void>): Promise<void> {
-    const run = (lineOps.get(chatId) ?? Promise.resolve()).then(op);
-    lineOps.set(
-      chatId,
-      run.catch(() => undefined),
-    );
-    return run;
-  }
+  const { run: inOrder } = keyedQueue<ChatId>();
 
   /** Enter while a turn runs (or a message already waits). Several messages become one: the chip
    *  shows the merged text at once (`appendTail`), then `reconcileLine` takes the line still
@@ -2419,15 +2427,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (get().order.length === 0) get().newChat();
     },
     discardDeletedChat: (chatId) => {
+      // a tab closed before left its note and its texts here
+      closed.delete(chatId);
+      persistence.saver().cancel(chatId);
+      recallWaiting(chatId);
+      unsaved.clear(chatId);
       const chat = get().chats[chatId];
       if (!chat) return;
       void import("./remote-chat").then((m) => m.stopFollow(chatId));
       releaseBranchLoad(chatId);
       stopEpoch.set(chatId, (stopEpoch.get(chatId) ?? 0) + 1);
-      closed.delete(chatId);
-      persistence.saver().cancel(chatId);
-      recallWaiting(chatId);
-      unsaved.clear(chatId);
       if (hasChatStarted(chat) || chat.opening) {
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
@@ -2582,23 +2591,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
         }
         return;
       }
-      const inComposer = get().drafts[chatId] ?? EMPTY_DRAFT;
-      // a message that is not the composer's (the Retry of a steer) leaves what is typed there
-      const composed = !inComposer.text.trim() || inComposer.text.trim() === text;
-      const draftNow = composed
-        ? inComposer
-        : { ...EMPTY_DRAFT, activeNote: inComposer.activeNote };
+      const draftNow = get().drafts[chatId] ?? EMPTY_DRAFT;
       const context = contextForSend(draftNow, text);
       if (selectionsOverCap(draftNow, text)) showSelectionLimitNotice();
       // Clear the draft now; the mentions and the selection flag are consumed, the active-note
       // choice persists.
-      if (composed)
-        get().setDraft(chatId, {
-          text: "",
-          mentions: [],
-          parked: [],
-          removedSelections: [],
-        });
+      get().setDraft(chatId, { text: "", mentions: [], parked: [], removedSelections: [] });
       const draft: SentDraft = { ...draftNow, text };
       if (opts.steer && canSteer(chat)) {
         await deliver(chatId, text, context, { steer: true, draft });
@@ -2845,28 +2843,39 @@ export const useAgentStore = create<AgentState>((set, get) => {
       }
       scheduleSave(chatId);
     },
-    retry: async () => {
+    retry: async (steerId) => {
       const chatId = get().activeChatId;
       const chat = chatId ? get().chats[chatId] : null;
       // (a chat that takes no message keeps the one it shows)
-      if (!chatId || !chat || isBusy(chat) || chat.ownershipRefused || chat.noteMissing) return;
-      const last = [...chat.turns].reverse().find((t) => t.user);
-      if (!last?.user) return;
+      if (!chatId || !chat || takesNoMessage(chat)) return;
+      const steer = steerId !== undefined && canSteer(chat);
+      if (isBusy(chat) && !steer) return;
+      const message =
+        steerId === undefined
+          ? [...chat.turns].reverse().find((t) => t.user)?.user
+          : undeliveredSteer(chat, steerId);
+      if (!message) return;
+      const { messageId: id, text, context } = message;
+      const note = get().notes[chatId];
+      // a send the backend never took is in the note, marked: the new send replaces it, and its
+      // card in the pane
+      const recorded = isUnsent(note, id);
+      // a steer the user stopped is on its card only: from here on it is a text to keep
+      if (steerId !== undefined && !recorded) unsaved.add(chatId, id, draftOf({ text, context }));
       set((s) => {
-        const note = s.notes[chatId];
-        // a send the backend never took is in the note, marked: the new send replaces it, and
-        // its card in the pane
-        const id = last.user!.messageId;
-        const again = isUnsent(note, id);
-        const open = { ...s.chats[chatId]!, error: null, state: "idle" as const };
+        const now = s.chats[chatId]!;
+        // (a steer leaves the turn, and an error that is not its own, to `deliver`)
+        const open = steerId === undefined ? { ...now, error: null, state: "idle" as const } : now;
         return {
-          ...withChat(s, chatId, again ? takeBackMessage(open, id) : open),
-          ...(note && again ? { notes: { ...s.notes, [chatId]: unrecordSend(note, id) } } : {}),
+          ...withChat(
+            s,
+            chatId,
+            recorded || steerId !== undefined ? takeBackMessage(open, id) : open,
+          ),
+          ...(note && recorded ? { notes: { ...s.notes, [chatId]: unrecordSend(note, id) } } : {}),
         };
       });
-      await deliver(chatId, last.user.text, last.user.context, {
-        replaces: last.user.messageId,
-      });
+      await deliver(chatId, text, context, { steer, replaces: id });
     },
     detectBinary: async (backendId, override) => {
       const backend = backendOrDefault(backendId);

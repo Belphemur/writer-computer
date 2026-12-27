@@ -1150,6 +1150,22 @@ fn a_chat_that_cannot_be_saved_is_reported_once_and_once_when_it_can_again() {
     assert_eq!(reports.lock().unwrap()[1], None);
 }
 
+/// A chat whose note could not be opened has no slot, and its text is lost: a take hears it.
+#[test]
+fn a_chat_reported_as_not_saved_fails_a_flush_until_a_write_succeeds() {
+    let o = owned();
+    let other = "11111111-2222-4333-8444-555555555555";
+    assert!(o.writer.flush(other).is_none(), "nothing to lose");
+    let unreadable = ChatStoreError::Io("unreadable".into());
+    o.writer.cannot_save(other, &unreadable);
+    assert!(matches!(o.writer.flush(other), Some(ChatStoreError::Io(_))));
+    o.writer.cannot_save(ID, &unreadable);
+    o.writer.send(ID, &msg("m-u1", "Saved."));
+    assert!(o.writer.flush(ID).is_none());
+    o.writer.close(ID);
+    assert!(o.writer.flush(ID).is_none());
+}
+
 #[test]
 fn a_save_reason_names_the_kind_and_never_the_path() {
     for (error, reason) in [

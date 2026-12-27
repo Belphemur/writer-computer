@@ -613,6 +613,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         options.data_dir.clone(),
         vault.to_string_lossy().into_owned(),
         listen_addr.to_string(),
+        features.containment.recovery(),
     );
     reporter.start();
     let line = listening_line(listen_addr);

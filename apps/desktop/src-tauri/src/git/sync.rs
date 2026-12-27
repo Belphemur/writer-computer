@@ -187,7 +187,7 @@ struct Progress {
 const PROGRESS: &str = "sync-state.json";
 
 fn read_progress(root: &Path) -> Option<Progress> {
-    serde_json::from_str(&std::fs::read_to_string(super::local_path(root, PROGRESS)).ok()?).ok()
+    serde_json::from_str(&super::read_local(root, PROGRESS)?).ok()
 }
 
 fn write_progress(root: &Path, p: &Progress) -> io::Result<()> {
@@ -254,7 +254,7 @@ fn recover_with(
 
 fn read_disk(path: &Path) -> Option<Vec<u8>> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => std::fs::read(path).ok(),
+        Ok(m) if m.is_file() => crate::open_folder::read(path).ok(),
         _ => None,
     }
 }

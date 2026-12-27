@@ -29,8 +29,7 @@ struct State {
 const FILE: &str = "state.json";
 
 fn read(root: &Path) -> State {
-    std::fs::read_to_string(super::local_path(root, FILE))
-        .ok()
+    super::read_local(root, FILE)
         .and_then(|t| serde_json::from_str::<State>(&t).ok())
         .unwrap_or_default()
 }

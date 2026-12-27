@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 pub const VERSION_LINE: &str = "version https://git-lfs.github.com/spec/v1";
 /// A pointer file is never bigger than this (git-lfs's own limit is 1024 bytes).
 const MAX_POINTER_BYTES: u64 = 1024;
+/// The file whose managed block names what goes to LFS.
+pub const ATTRIBUTES_FILE: &str = ".gitattributes";
 /// What the attributes line says for a tracked file.
 const ATTRIBUTES: &str = "filter=lfs diff=lfs merge=lfs -text";
 
@@ -160,7 +162,7 @@ fn stream(src: &mut impl Read, mut sink: Option<&mut dyn Write>) -> io::Result<P
 
 /// The pointer of a file, hashed in chunks.
 pub fn pointer_of_file(path: &Path) -> io::Result<Pointer> {
-    stream(&mut File::open(path)?, None)
+    stream(&mut crate::open_folder::open(path)?, None)
 }
 
 pub fn pointer_of_bytes(bytes: &[u8]) -> Pointer {
@@ -217,7 +219,7 @@ pub fn store_file(common: &Path, file: &Path) -> io::Result<Pointer> {
     let tmp = temp_in(common)?;
     let result = (|| {
         let mut dst = File::create(&tmp)?;
-        let p = stream(&mut File::open(file)?, Some(&mut dst))?;
+        let p = stream(&mut crate::open_folder::open(file)?, Some(&mut dst))?;
         dst.sync_all()?;
         if p != known {
             return Err(io::Error::other("the file changed while it was saved"));

@@ -1504,7 +1504,11 @@ exit 0
     assert!(err.contains("pairing the server failed"), "{err}");
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("logs --tail 200 writer-server"), "{logged}");
-    assert!(logged.contains("rm -f writer-server"), "{logged}");
+    // a host that is asked to stop started well: one that is killed counts as a crash, and two of
+    // them put the next start in safe mode
+    let stopped = logged.find("stop -t ").expect("stopped");
+    let gone = logged.find("rm -f writer-server").expect("removed");
+    assert!(stopped < gone, "{logged}");
     assert!(
         removed.exists(),
         "container removed after logs were captured"
@@ -4419,6 +4423,11 @@ impl ControlStub {
                                             ),
                                         ),
                                     }
+                                        } else if cmd == "credentials.delete" {
+                                            Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
+                                                "note": "Take the setting out by hand."
+                                            }))
+                                            .unwrap())
                                         } else {
                                             Ok(rmpv::Value::Map(Vec::new()))
                                         };
@@ -5787,6 +5796,27 @@ fn a_retry_the_host_already_went_on_with_leaves_the_chat_there() {
     }
 }
 
+/// The same answers to the move itself: taking the chat back would leave two owners.
+#[test]
+fn a_move_the_host_already_went_on_with_leaves_the_chat_there() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    for (answer, says) in [
+        (GiveReply::MovedOn, "already has this chat"),
+        (GiveReply::Unexplained, "may already have it"),
+    ] {
+        let m = Moving::new(true);
+        m.host_answers(answer);
+        let err = m.move_to_host().unwrap_err();
+        assert!(err.contains(says) && !err.contains("stays here"), "{err}");
+        assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
+        assert_eq!(m.meta().owner_epoch, Some(2), "as the host was given it");
+        assert_eq!(m.pending(), 0);
+        assert!(m.returned.lock().unwrap().is_empty());
+        assert_eq!(gives(&m.stub), 1, "it is not sent again");
+    }
+}
+
 /// A declined move leaves the chat here under a newer epoch than the host was sent, with the
 /// session it had, and the pane learns the new owner keys.
 #[test]
@@ -6052,6 +6082,7 @@ fn a_removed_host_keeps_no_connection() {
     let removal = tauri::async_runtime::spawn(commands::server_remove_host(
         "host-1".into(),
         false,
+        false,
         m.app.handle().clone(),
     ));
     assert!(m.within(10, || std::fs::read_to_string(&log)
@@ -6240,6 +6271,146 @@ fn a_server_that_does_not_start_says_why_and_is_kept() {
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(!logged.contains("rm "), "{logged}");
     }
+}
+
+/// A stopped server is started once at a time and tells its steps, and one whose Docker context was
+/// never recorded is not reported as gone from a context that was only guessed.
+#[test]
+fn a_start_is_the_only_one_and_says_what_it_is_doing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let go = dir.path().join("go");
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        &format!(
+            r#"if [ "$1" = start ]; then while [ ! -e '{go}' ]; do sleep 0.1; done; fi"#,
+            go = go.display()
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    store::update_host(&m.data(), "host-1", |h| {
+        h.context = Some("default".into());
+        h.container = Some("writer-server".into());
+    })
+    .unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let window = m.app.get_webview_window("main").unwrap();
+    window.listen("server:start-progress", move |e| {
+        let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+        sink.lock().unwrap().push(v);
+    });
+    let first = tauri::async_runtime::spawn(commands::server_start_host(
+        "host-1".into(),
+        window.as_ref().clone(),
+        m.app.handle().clone(),
+    ));
+    assert!(m.within(10, || log.exists()));
+    let second = call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap_err();
+    assert!(second.contains("already starting"), "{second}");
+    std::fs::write(&go, "").unwrap();
+    tauri::async_runtime::block_on(first).unwrap().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["start", "open-vault"].map(|phase| json!({ "phase": phase }))
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(logged.matches("start writer-server").count(), 1, "{logged}");
+    // the first is over: another start runs
+    call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap();
+}
+
+#[test]
+fn a_start_in_a_guessed_context_says_that_it_was_guessed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        r#"if [ "$1" = start ]; then echo 'Error response from daemon: No such container: writer-server' >&2; exit 1; fi"#,
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    store::update_host(&m.data(), "host-1", |h| {
+        h.context = None;
+        h.container = Some("writer-server".into());
+    })
+    .unwrap();
+    let err = call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap_err();
+    assert!(err.contains("own context was not recorded"), "{err}");
+}
+
+/// A chat the server never confirmed is counted, keeps the server from being removed, and is this
+/// desktop's again when the user removes it all the same.
+#[test]
+fn a_removed_host_leaves_no_chat_behind() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.host_answers(GiveReply::Hangup);
+    m.move_to_host().unwrap_err();
+    let hosts = call(&m.app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(hosts[0]["waitingChats"], 1, "{hosts}");
+    assert_eq!(hosts[0]["id"], "host-1");
+    let remove = |take_back: bool| {
+        call(
+            &m.app,
+            "server_remove_host",
+            json!({"id": "host-1", "deleteVolumes": false, "takeBack": take_back}),
+        )
+    };
+    for refused in [
+        remove(false),
+        call(&m.app, "server_host_remove", json!({"id": "host-1"})),
+    ] {
+        let err = refused.unwrap_err();
+        assert!(err.contains("still wait"), "{err}");
+        assert!(store::find(&m.data(), "host-1").unwrap().is_some());
+        assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
+    }
+    remove(true).unwrap();
+    assert!(store::find(&m.data(), "host-1").unwrap().is_none());
+    assert_eq!(m.meta().owner, Some(m.device()));
+    assert_eq!(
+        m.meta().owner_epoch,
+        Some(3),
+        "one more than the host was given"
+    );
+    assert_eq!(m.pending(), 0);
+    assert!(m.within(2, || m.returned.lock().unwrap().len() == 1));
+}
+
+/// A give that hangs on one host does not hold a chat for another.
+#[test]
+fn each_host_has_its_own_delivery() {
+    let registry = std::sync::Arc::new(connections::ConnectionRegistry::new(
+        crate::features::scope::Spawner::detached(),
+    ));
+    let one = registry.delivery_of("host-1");
+    let _held = one.lock();
+    assert!(registry.delivery_of("host-1").try_lock().is_none());
+    assert!(registry.delivery_of("host-2").try_lock().is_some());
+}
+
+/// What the user has still to do on the server reaches them.
+#[test]
+fn forgetting_a_login_answers_with_the_hosts_note() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    let reply = call(
+        &m.app,
+        "server_credentials_delete",
+        json!({"id": "host-1", "backend": "claude"}),
+    )
+    .unwrap();
+    assert_eq!(reply, json!({ "note": "Take the setting out by hand." }));
 }
 
 /// Setup tells its window what it is doing, each step once and in order.

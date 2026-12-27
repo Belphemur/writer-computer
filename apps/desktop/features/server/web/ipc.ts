@@ -13,9 +13,26 @@ interface Later {
   commands: {
     /** Replace a host's container with this app's image, on the same volumes, port and context. */
     serverUpdateHost: (id: string) => Promise<unknown>;
+    /** `secrets.list` of the host: its agent's secrets, by name. */
+    serverSecretsList: (id: string) => Promise<HostSecret[]>;
+    /** Opens the secret-entry window for this name; the window sends the value to the host
+     *  (`secrets.put`) and tells `secret-entry:done`. */
+    serverSecretEnter: (id: string, name: string) => Promise<null>;
+    /** `secrets.delete` of the host. */
+    serverSecretsDelete: (id: string, name: string) => Promise<null>;
   };
-  /** The host runs another Writer version than this app's own image. */
-  HostCheck: { updateAvailable?: boolean | null };
+  HostCheck: {
+    /** The host runs another Writer version than this app's own image. */
+    updateAvailable?: boolean | null;
+  };
+}
+/** One secret of a host's agent: a name, never a value. */
+export interface HostSecret {
+  name: string;
+  /** The host has a value for it. */
+  set: boolean;
+  /** A chat on the host asked for it and waits. */
+  waiting: boolean;
 }
 /** A command the bindings already have keeps their signature, so a call that does not fit it is a
  *  type error. */
@@ -27,7 +44,20 @@ type LaterCommands = {
 const later: LaterCommands = commands as LaterCommands;
 export const updateHost = later.serverUpdateHost ?? null;
 
+export interface HostSecretCommands {
+  list: Later["commands"]["serverSecretsList"];
+  enter: Later["commands"]["serverSecretEnter"];
+  remove: Later["commands"]["serverSecretsDelete"];
+}
+const { serverSecretsList, serverSecretEnter, serverSecretsDelete } = later;
+/** Null while the app has no commands for them. */
+export const hostSecrets: HostSecretCommands | null =
+  serverSecretsList && serverSecretEnter && serverSecretsDelete
+    ? { list: serverSecretsList, enter: serverSecretEnter, remove: serverSecretsDelete }
+    : null;
+
 export type HostRecord = wire.HostRecord;
+export type HostSummary = wire.HostSummary;
 export type HostPatch = wire.HostPatch;
 export type HostCheck = wire.HostCheck & Later["HostCheck"];
 export type HostInfo = wire.HostInfo;
@@ -100,30 +130,33 @@ export interface LoginFinishedPayload {
   ok: boolean;
   error: string | null;
 }
-/** What "Start and pair" is doing now. Starting a stopped server (`startHost`) sends none. */
-export interface StartProgressPayload {
-  phase: "pull" | "start" | "open-vault" | "pair";
-}
+export type StartPhase = wire.StartPhase;
 const setupEvents = featureEvents<{
   "login-output": LoginOutputPayload;
   "login-finished": LoginFinishedPayload;
-  "start-progress": StartProgressPayload;
+  "start-progress": wire.StartProgress;
 }>(manifest.id);
 export const listenLoginOutput = (fn: (p: LoginOutputPayload) => void) =>
   setupEvents.listen("login-output", fn);
 export const listenLoginFinished = (fn: (p: LoginFinishedPayload) => void) =>
   setupEvents.listen("login-finished", fn);
-export const listenStartProgress = (fn: (p: StartProgressPayload) => void) =>
+export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
   setupEvents.listen("start-progress", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
 export const startHost = (id: string) => commands.serverStartHost(id);
 export const stopHost = (id: string) => commands.serverStopHost(id);
-export const removeHost = (id: string, deleteVolumes: boolean) =>
-  commands.serverRemoveHost(id, deleteVolumes);
+/** `takeBack`: the chats that wait to be delivered to it are this computer's again. Without it the
+ *  command refuses while some wait. */
+export const removeHost = (id: string, deleteVolumes: boolean, takeBack: boolean) =>
+  commands.serverRemoveHost(id, deleteVolumes, takeBack);
 
-export const followSubscribe = (hostId: string, chatId: string, afterSeq: number | null = null) =>
-  commands.serverFollowSubscribe(hostId, chatId, afterSeq);
+export const followSubscribe = (
+  hostId: string,
+  chatId: string,
+  afterSeq: number | null = null,
+  stream: string | null = null,
+) => commands.serverFollowSubscribe(hostId, chatId, afterSeq, stream);
 export const followUnsubscribe = (hostId: string, subscriptionId: number) =>
   commands.serverFollowUnsubscribe(hostId, subscriptionId);
 export const chatRead = (hostId: string, chatId: string) => commands.serverChatRead(hostId, chatId);

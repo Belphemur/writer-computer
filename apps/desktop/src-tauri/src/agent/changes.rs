@@ -136,7 +136,8 @@ fn settled_pre(tools: &ToolTable, tool: &str, input: &Value, abs: &Path, snap: S
 
 /// Reads `abs` as it is now. `keep_text` false (the budget is spent) keeps only the fingerprint.
 fn read_snap(abs: &Path, keep_text: bool) -> Snap {
-    let meta = match std::fs::metadata(abs) {
+    // `abs` is a confined path: a link there now was put there since, and is not followed
+    let meta = match std::fs::symlink_metadata(abs) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Snap::Text(None),
         Err(_) => return Snap::Opaque(Some((0, None))),
@@ -145,7 +146,7 @@ fn read_snap(abs: &Path, keep_text: bool) -> Snap {
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES || !keep_text {
         return Snap::Opaque(Some(print));
     }
-    match std::fs::read(abs) {
+    match crate::open_folder::read(abs) {
         Ok(bytes) => match text_diff::as_text(&bytes) {
             Some(text) => Snap::Text(Some(text.to_owned())),
             None => Snap::Opaque(Some(print)),
@@ -1119,20 +1120,14 @@ fn restore(root: &Path, f: &FileRec) -> Result<(), String> {
     }
     match &f.pre {
         Snap::Text(Some(text)) => {
-            if let Some(parent) = c.abs.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+            vault_ops::create_parent(&c.abs).map_err(|e| e.to_string())?;
             // not recorded as a self-write: the watcher reports it like any external edit, so an
             // open tab reloads
             // the Undo is not an update of the note (`Origin::Mechanical`): written as the turn found it
             vault_ops::write_note_at(root, &c.abs, text, vault_ops::Origin::Mechanical)
                 .map_err(|e| e.to_string())?;
         }
-        Snap::Text(None) => match std::fs::remove_file(&c.abs) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        },
+        Snap::Text(None) => vault_ops::remove_file(&c.abs).map_err(|e| e.to_string())?,
         Snap::Opaque(_) | Snap::Unknown(_) => return Err("no copy from before the turn".into()),
     }
     f.reverted.store(true, Ordering::SeqCst);

@@ -29,8 +29,9 @@ can_edit_vault() {
 # and still owned by root) has no owner to keep: it becomes writer-host's, 0770.
 mkdir -p /data/vault
 if [ "$(stat -c %u /data/vault)" = 0 ] && [ -z "$(find /data/vault -mindepth 1 -print -quit)" ]; then
-  chown writer-host:writer-agent /data/vault
-  chmod 0770 /data/vault
+  # a mount may refuse both: what is asked below is only whether the server can write there
+  chown writer-host:writer-agent /data/vault 2>/dev/null || true
+  chmod 0770 /data/vault 2>/dev/null || true
 fi
 # A network or read-only mount may refuse the change: that matters only when the server then cannot
 # write there. The `writer-server: ` line is what the desktop's setup shows as the reason.

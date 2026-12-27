@@ -8,6 +8,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .plugin_name("server")
         .dangerously_cast_bigints_to_number()
         .disable_serde_phases()
+        .typ::<commands::StartProgress>()
         .commands(collect_commands![
             commands::server_hosts_list::<Wry>,
             commands::server_host_add::<Wry>,

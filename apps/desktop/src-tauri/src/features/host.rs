@@ -161,6 +161,15 @@ pub trait Host: Send + Sync + Any {
         }
         Ok(())
     }
+    /// Change one global setting from what it is at that moment: `change` gets the value under the
+    /// lock every settings write takes, and nothing is written when it answers `None`.
+    fn update_global_setting(
+        &self,
+        _key: &str,
+        _change: &mut dyn FnMut(Option<&ConfigValue>) -> Option<ConfigValue>,
+    ) -> Result<(), String> {
+        Err("settings are read-only on this host".into())
+    }
     /// Ask a paired desktop device over the control channel (`ownership.request` for Matrix
     /// `/take`, SPECs/server-mode-spec.md §4.5). Errors are classified as `offline`,
     /// `timeout`, `refused:<reason>` or `failed:<reason>`. Hosts without a control listener

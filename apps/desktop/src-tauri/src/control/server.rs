@@ -457,21 +457,33 @@ async fn handle_connection(
     session(stream, host, limits, auth, session_permit, watch).await;
 }
 
-/// The session's revoke watch, or `None` when the device is not paired with this token any more.
+/// The answer while the paired devices cannot be read: the desktop tries again, where
+/// `unauthorized` would have it ask the user to pair again.
+fn store_unread() -> ControlError {
+    log::warn!(target: "control", "the device store could not be read during authentication");
+    ControlError::unavailable("the device store is unavailable")
+}
+
+/// The session's revoke watch, or the refusal of a device that is not paired with this token any
+/// more.
 /// The watch is there before the check, so a revoke (or a new pairing) that came after the
 /// authentication is seen by one of the two. Asked before the desktop hears that it is in: from
 /// then on it can be asked something at once.
 async fn watch_paired(
     data_dir: &std::path::Path,
     auth: &SessionAuth,
-) -> Option<devices::DeviceWatch> {
+) -> Result<devices::DeviceWatch, ControlError> {
     let watch = devices::watch(data_dir, &auth.device_id);
     let dir = data_dir.to_path_buf();
     let (device, token_hash) = (auth.device_id.clone(), auth.token_hash.clone());
     let paired =
         tokio::task::spawn_blocking(move || devices::device_matches(&dir, &device, &token_hash))
             .await;
-    matches!(paired, Ok(Ok(true))).then_some(watch)
+    match paired {
+        Ok(Ok(true)) => Ok(watch),
+        Ok(Ok(false)) => Err(ControlError::unauthorized()),
+        _ => Err(store_unread()),
+    }
 }
 
 /// Why a pairing attempt did not create a device: an auth failure (generic `unauthorized`, logged
@@ -489,8 +501,8 @@ enum PairFailure {
 
 /// Run the `Hello` authentication: send `Welcome` (token) or `PairIssued` (pairing code) and
 /// return the authenticated session binding; on failure send the one generic `unauthorized`
-/// refusal (auth/pairing failures and store read failures during auth; the cap and device-store
-/// write failures after a valid code stay distinct) and return `None`. Only pairing-code
+/// refusal (auth/pairing failures; the cap and a device store that cannot be read or written stay
+/// distinct) and return `None`. Only pairing-code
 /// failures are counted by the per-peer throttle; a paired device with a valid token is never
 /// refused because its address made pairing mistakes.
 #[derive(Clone, Copy)]
@@ -540,8 +552,7 @@ async fn authenticate(
                     return None;
                 }
                 _ => {
-                    log::warn!(target: "control", "the device store could not be read during authentication");
-                    refuse(stream, ControlError::unauthorized(), write_timeout).await;
+                    refuse(stream, store_unread(), write_timeout).await;
                     return None;
                 }
             };
@@ -566,9 +577,12 @@ async fn authenticate(
                 token_hash: record.token_hash,
                 persistent: hello.persistent,
             };
-            let Some(watch) = watch_paired(&data_dir, &auth).await else {
-                refuse(stream, ControlError::unauthorized(), write_timeout).await;
-                return None;
+            let watch = match watch_paired(&data_dir, &auth).await {
+                Ok(watch) => watch,
+                Err(refusal) => {
+                    refuse(stream, refusal, write_timeout).await;
+                    return None;
+                }
             };
             let welcome = ControlFrame::Welcome(Welcome {
                 v: PROTOCOL_VERSION,
@@ -620,11 +634,17 @@ async fn authenticate(
             let add_token = token.clone();
             let permits = Arc::clone(session_permits);
             let slot = Arc::clone(pre_auth);
+            let failures = Arc::clone(throttle);
             let paired = tokio::task::spawn_blocking(move || {
                 let now = crate::features::recovery::now_ms();
+                // counted here: this runs to its end also when the connection is cut meanwhile
+                let refused = |why| {
+                    failures.lock().record_failure(peer_ip, Instant::now());
+                    Err(PairFailure::Auth(why))
+                };
                 let claim = match pairing::claim(&dir, &code, now) {
                     Ok(claim) => claim,
-                    Err(why) => return Err(PairFailure::Auth(why)),
+                    Err(why) => return refused(why),
                 };
                 // the permit comes between the verified code and the stored device: a wrong code
                 // never takes one, and with none free nothing has been used up
@@ -654,7 +674,7 @@ async fn authenticate(
                     }
                     Err(e) if e == devices::HOST_ID_ERROR => {
                         let _ = claim.restore();
-                        Err(PairFailure::Auth(e))
+                        refused(e)
                     }
                     Err(why) => {
                         let _ = claim.restore();
@@ -679,7 +699,6 @@ async fn authenticate(
                 }
                 Ok(Err(PairFailure::Auth(why))) => {
                     log::debug!(target: "control", "pairing refused: {why}");
-                    throttle.lock().record_failure(peer_ip, Instant::now());
                     refuse(stream, ControlError::unauthorized(), write_timeout).await;
                     return None;
                 }
@@ -726,17 +745,21 @@ async fn authenticate(
                 persistent: false,
             };
             let watch = watch_paired(&data_dir, &auth).await;
-            let delivered = if watch.is_some() {
-                let issued = ControlFrame::PairIssued(PairIssued {
-                    token,
-                    device_id: public.device_id.clone(),
-                });
-                write_frame_within(stream, &issued, write_timeout).await
-            } else {
-                refuse(stream, ControlError::unauthorized(), write_timeout).await;
-                false
+            let watch = match watch {
+                Ok(watch) => {
+                    let issued = ControlFrame::PairIssued(PairIssued {
+                        token,
+                        device_id: public.device_id.clone(),
+                    });
+                    let delivered = write_frame_within(stream, &issued, write_timeout).await;
+                    delivered.then_some(watch)
+                }
+                Err(refusal) => {
+                    refuse(stream, refusal, write_timeout).await;
+                    None
+                }
             };
-            let Some(watch) = watch.filter(|_| delivered) else {
+            let Some(watch) = watch else {
                 // the token never arrived: no device that nobody can use, and a desktop that was
                 // paired already keeps the token it has
                 let undone =
@@ -975,7 +998,6 @@ enum Outbound {
     },
     Lagged {
         server_id: u64,
-        hub: Arc<crate::agent::follow::FollowHub>,
         hub_id: u64,
         chat_id: String,
     },
@@ -1097,14 +1119,12 @@ fn drop_follower(
     out_tx: &mpsc::UnboundedSender<Outbound>,
     server_id: u64,
     dropped: &AtomicBool,
-    hub: &Arc<crate::agent::follow::FollowHub>,
     hub_id: u64,
     chat_id: &str,
 ) {
     if !dropped.swap(true, Ordering::AcqRel) {
         let _ = out_tx.send(Outbound::Lagged {
             server_id,
-            hub: Arc::clone(hub),
             hub_id,
             chat_id: chat_id.to_string(),
         });
@@ -1117,7 +1137,6 @@ fn emit_follow_event(
     server_id: u64,
     queue: &Arc<FollowQueue>,
     dropped: &AtomicBool,
-    hub: &Arc<crate::agent::follow::FollowHub>,
     hub_id: u64,
     chat_id: &str,
     env: crate::agent::events::AgentEventEnvelope,
@@ -1126,7 +1145,7 @@ fn emit_follow_event(
         return;
     }
     if !queue.try_push() {
-        drop_follower(out_tx, server_id, dropped, hub, hub_id, chat_id);
+        drop_follower(out_tx, server_id, dropped, hub_id, chat_id);
         return;
     }
     let event = match crate::ipc::protocol::to_wire(&env.event) {
@@ -1261,7 +1280,7 @@ async fn session(
                             break 'session;
                         }
                     }
-                    Some(Outbound::Lagged { server_id, hub, hub_id, chat_id }) => {
+                    Some(Outbound::Lagged { server_id, hub_id, chat_id }) => {
                         if subs.get(&server_id).is_some_and(|s| s.hub_id == hub_id) {
                             // Tell the client its follower lagged: a fresh resync snapshot with
                             // the host's head (forced by an unreachable after_seq) so it reads
@@ -1289,12 +1308,12 @@ async fn session(
                                     snapshot,
                                 }))
                                 .or_else(|| resync_fallback_frame(server_id, &chat_id));
-                            if let Some(frame) = frame {
-                                if !write_split_frame(&mut writer, &frame, write_timeout).await {
-                                    break 'session;
-                                }
+                            // the follower is told, or the session ends: the desktop connects
+                            // again and asks from the seq it had
+                            let Some(frame) = frame else { break 'session };
+                            if !write_split_frame(&mut writer, &frame, write_timeout).await {
+                                break 'session;
                             }
-                            hub.mark_lagged(&chat_id);
                         }
                     }
                     None => break 'session,
@@ -1455,7 +1474,6 @@ async fn session(
                     let hub_id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let gate = Arc::new(Mutex::new(FollowGate::default()));
                     let out_tx_sink = out_tx.clone();
-                    let hub_sink = Arc::clone(&hub);
                     let queue_sink = Arc::clone(&queue);
                     let dropped_sink = Arc::clone(&dropped);
                     let hub_id_sink = Arc::clone(&hub_id_cell);
@@ -1470,7 +1488,6 @@ async fn session(
                             id,
                             &queue_sink,
                             &dropped_sink,
-                            &hub_sink,
                             hub_id_sink.load(Ordering::Acquire),
                             &chat_id_sink,
                             env,
@@ -1479,14 +1496,13 @@ async fn session(
                     // register first, then take the snapshot: events published in between are
                     // buffered and dropped if the snapshot already carries them, or delivered
                     let restarted: Arc<dyn Fn() + Send + Sync> = {
-                        let (out_tx, hub, dropped) =
-                            (out_tx.clone(), Arc::clone(&hub), Arc::clone(&dropped));
+                        let (out_tx, dropped) = (out_tx.clone(), Arc::clone(&dropped));
                         let (hub_id, gate) = (Arc::clone(&hub_id_cell), Arc::clone(&gate));
                         let chat_id = chat_id.clone();
                         Arc::new(move || {
                             if gate.lock().restart() {
                                 let hub_id = hub_id.load(Ordering::Acquire);
-                                drop_follower(&out_tx, id, &dropped, &hub, hub_id, &chat_id);
+                                drop_follower(&out_tx, id, &dropped, hub_id, &chat_id);
                             }
                         })
                     };
@@ -1506,10 +1522,10 @@ async fn session(
                             flush_follow_gate(
                                 &gate,
                                 after,
-                                || drop_follower(&out_tx, id, &dropped, &hub, hub_id, &chat_id),
+                                || drop_follower(&out_tx, id, &dropped, hub_id, &chat_id),
                                 |env| {
                                     emit_follow_event(
-                                        &out_tx, id, &queue, &dropped, &hub, hub_id, &chat_id, env,
+                                        &out_tx, id, &queue, &dropped, hub_id, &chat_id, env,
                                     );
                                 },
                             );
@@ -1694,14 +1710,14 @@ mod watch_tests {
             persistent: false,
         };
         devices::add(dir.path(), "desk-1", "Desk", "tok", 1).unwrap();
-        assert!(watch_paired(dir.path(), &auth("tok")).await.is_some());
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_ok());
         // between the authentication and the watch: paired again, then revoked
         devices::add(dir.path(), "desk-1", "Desk", "fresh", 2).unwrap();
-        assert!(watch_paired(dir.path(), &auth("tok")).await.is_none());
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_err());
         let live = watch_paired(dir.path(), &auth("fresh")).await.unwrap();
         devices::revoke(dir.path(), "desk-1").unwrap();
         assert!(live.is_revoked());
-        assert!(watch_paired(dir.path(), &auth("fresh")).await.is_none());
+        assert!(watch_paired(dir.path(), &auth("fresh")).await.is_err());
     }
 }
 

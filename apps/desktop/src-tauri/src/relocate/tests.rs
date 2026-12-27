@@ -477,6 +477,32 @@ fn an_authorized_move_still_refuses_git_and_paths_outside_the_vault() {
     assert!(outside.path().join("o.md").is_file());
 }
 
+/// The agent of a host can swap a planned file, or a folder above it, for a link while a move
+/// runs: nothing outside the vault is read, moved or written, and the vault stays as it was.
+#[cfg(unix)]
+#[test]
+fn a_link_swapped_in_after_the_plan_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    let outside = TempDir::new().unwrap();
+    let private = outside.path().canonicalize().unwrap();
+    let secret = |name: &str, text: &str| fs::write(private.join(name), text).unwrap();
+    let kept = |name: &str| fs::read_to_string(private.join(name)).unwrap();
+    // the same bytes behind the link: only the refusal to follow it tells the two apart
+    secret("Ref.md", "[[Old]]\n");
+    secret("Old.md", "o\n");
+    for swapped in ["refs", "a"] {
+        let (_v, _d, root, index) = vault(&[("a/Old.md", "o\n"), ("refs/Ref.md", "[[Old]]\n")]);
+        let p = plan(&root, &index, "a/Old.md", "a/New.md", true).unwrap();
+        assert_eq!(p.edits.len(), 1);
+        fs::rename(root.join(swapped), root.join("was")).unwrap();
+        symlink(&private, root.join(swapped)).unwrap();
+        apply(&p).unwrap_err();
+        assert_eq!(kept("Ref.md"), "[[Old]]\n", "{swapped}");
+        assert_eq!(kept("Old.md"), "o\n", "{swapped}");
+        assert_eq!(fs::read_dir(&private).unwrap().count(), 2, "{swapped}");
+    }
+}
+
 #[test]
 fn the_staged_commit_and_the_rollback_run_under_the_note_write_lock() {
     let (_v, _d, root, index) = vault(&[("Proj/a.md", "[[Proj/c]]\n"), ("Proj/c.md", "c\n")]);

@@ -4,7 +4,7 @@
 use super::agent::{
     AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult, TurnState,
 };
-use super::config::{GatewayConfig, SettingsWriter};
+use super::config::{self, GatewayConfig, SettingsWriter};
 use super::engine::Engine;
 use super::transport::{
     ConnectionMode, EmojiEntry, EventId, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo,
@@ -13,6 +13,7 @@ use super::transport::{
 };
 use crate::agent::backend::AgentModel;
 use crate::agent::events::{PermissionDecision, Question, QuestionAnswer, SecretOutcome};
+use crate::config::ConfigValue;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -908,6 +909,10 @@ impl AgentPort for FakeAgent {
         }
     }
 
+    fn told_unsent(&self, chat_id: &str) {
+        self.inner.lock().unsent.remove(chat_id);
+    }
+
     fn request_ownership(
         &self,
         chat_id: &str,
@@ -1061,7 +1066,8 @@ impl AgentPort for FakeAgent {
 #[derive(Default)]
 pub struct RecordingSettings {
     pub strings: Mutex<Vec<(String, String)>>,
-    pub lists: Mutex<Vec<(String, Vec<String>)>>,
+    /// The host's stored allowlist; `None` when nothing was stored.
+    pub allowlist: Mutex<Option<ConfigValue>>,
     pub fail: Mutex<bool>,
 }
 
@@ -1076,12 +1082,33 @@ impl SettingsWriter for RecordingSettings {
         Ok(())
     }
 
-    fn set_list(&self, key: &str, values: &[String]) -> Result<(), String> {
+    fn allow_user(&self, user: &str, listed: bool) -> Result<bool, String> {
         if *self.fail.lock() {
             return Err("settings write failed".into());
         }
-        self.lists.lock().push((key.to_string(), values.to_vec()));
-        Ok(())
+        let mut stored = self.allowlist.lock();
+        let (allowed, list) = config::with_user(stored.as_ref(), user, listed);
+        if list.is_some() {
+            *stored = list;
+        }
+        Ok(allowed)
+    }
+
+    fn allows(&self, user: &str) -> bool {
+        config::lists(self.allowlist.lock().as_ref(), user)
+    }
+}
+
+impl RecordingSettings {
+    pub fn set_allowlist(&self, users: &[String]) {
+        *self.allowlist.lock() = Some(ConfigValue::List(users.to_vec()));
+    }
+
+    pub fn listed(&self) -> Vec<String> {
+        match &*self.allowlist.lock() {
+            Some(ConfigValue::List(users)) => users.clone(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -1104,6 +1131,7 @@ impl Harness {
         let transport = Arc::new(FakeTransport::new());
         let agent = Arc::new(FakeAgent::new());
         let settings = Arc::new(RecordingSettings::default());
+        settings.set_allowlist(&config.allowlist);
         let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let engine = Self::start(

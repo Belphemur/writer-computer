@@ -6,10 +6,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
 import { logger } from "@/lib/logger";
+import { confirmAction } from "@/lib/tauri";
 import { newestQuestion } from "@/lib/newest";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
-import { agentSummary, backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
+import {
+  agentSummary,
+  backendLabel,
+  gatewaySummary,
+  hostTrouble,
+  runnableBackends,
+  TONE_CLASS,
+} from "../lib/host-summary";
+import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
 import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
 import { GatewayStep } from "./gateway-step";
 
@@ -25,12 +34,7 @@ const STEPS = [
 export const AGENTS_STEP = 2;
 export const GATEWAY_STEP = 4;
 
-const PHASES: Record<ipc.StartProgressPayload["phase"], string> = {
-  pull: "Downloading image…",
-  start: "Starting…",
-  "open-vault": "Opening vault…",
-  pair: "Pairing…",
-};
+type LoginJob = "send" | "token" | `sign-out:${string}`;
 
 /** The last address a login printed: the page the user has to open. */
 const loginUrl = (output: string) => output.match(/https:\/\/[!-~]+/g)?.slice(-1)[0] ?? null;
@@ -78,7 +82,7 @@ export function ServerSetupDialog({
   const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
-  const [phase, setPhase] = useState<ipc.StartProgressPayload["phase"] | null>(null);
+  const [phase, setPhase] = useState<StartPhase | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string | null>(null);
   const [logsBusy, setLogsBusy] = useState(false);
@@ -88,7 +92,14 @@ export function ServerSetupDialog({
   const [installError, setInstallError] = useState<string | null>(null);
   const [skipped, setSkipped] = useState<Record<string, boolean>>({});
   const [agentBusy, setAgentBusy] = useState<string | null>(null);
-  const [loginBusy, setLoginBusy] = useState<string | null>(null);
+  /** The one thing being done to a login; the ref is the truth, for a click that comes before the
+   *  render. */
+  const [loginBusy, setLoginBusy] = useState<LoginJob | null>(null);
+  const loginBusyRef = useRef(false);
+  /** The Claude token typed here: sent once and cleared, never stored or logged. */
+  const [claudeToken, setClaudeToken] = useState("");
+  /** What a sign-out left for the user to do on the server. */
+  const [signOutNote, setSignOutNote] = useState<{ backend: string; text: string } | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [claudeLogin, setClaudeLogin] = useState<{
     id: string | null;
@@ -204,23 +215,20 @@ export function ServerSetupDialog({
     setStartBusy(true);
     setStartError(null);
     setLogs(null);
-    // listening before the start is asked for, or its first phase is missed; a start that cannot be
-    // followed still runs
-    const stopListening = await ipc
-      .listenStartProgress((p) => setPhase(p.phase))
-      .catch(() => () => {});
     try {
-      const record = await ipc.startAndPair({
-        name: name.trim() || "Writer server",
-        context: trimmedContext || "default",
-        vaultPath: vaultPath.trim() || null,
-        vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
-        dataVolume: null,
-        port: portNumber,
-        bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
-        address,
-        image: image.trim() || null,
-      });
+      const record = await withStartProgress(setPhase, () =>
+        ipc.startAndPair({
+          name: name.trim() || "Writer server",
+          context: trimmedContext || "default",
+          vaultPath: vaultPath.trim() || null,
+          vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
+          dataVolume: null,
+          port: portNumber,
+          bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
+          address,
+          image: image.trim() || null,
+        }),
+      );
       setHost(record);
       setStep(AGENTS_STEP);
       onHostsChanged?.();
@@ -230,8 +238,6 @@ export function ServerSetupDialog({
       setStartError(message(e));
       onHostsChanged?.();
     } finally {
-      stopListening();
-      setPhase(null);
       setStartBusy(false);
     }
   };
@@ -280,25 +286,59 @@ export function ServerSetupDialog({
     }
   };
 
-  const forward = async (backend: string) => {
-    if (!host || loginBusy || claudeRef.current.running || backend !== "opencode") return;
-    setLoginBusy(backend);
+  /** One change of a login at a time (a repeated click does nothing), then every login is read
+   *  again. */
+  const changeLogin = async (job: LoginJob, change: (hostId: string) => Promise<void>) => {
+    if (!host || loginBusyRef.current || claudeRef.current.running) return;
+    loginBusyRef.current = true;
+    setLoginBusy(job);
     setLoginError(null);
+    setSignOutNote(null);
     try {
-      await ipc.forwardLogin(host.id, backend);
-      const ok = await ipc.credentialsStatus(host.id, backend).catch(() => false);
-      setConfigured((c) => ({ ...c, [backend]: ok }));
+      await change(host.id);
       await refreshInfo(host.id);
     } catch (e) {
-      logger.warn("server", "forwarding the login failed");
+      logger.warn("server", "changing an agent login failed");
       setLoginError(message(e));
     } finally {
+      loginBusyRef.current = false;
       setLoginBusy(null);
     }
   };
 
+  const forward = () =>
+    changeLogin("send", async (id) => {
+      await ipc.forwardLogin(id, "opencode");
+    });
+
+  const saveClaudeToken = () => {
+    const token = claudeToken.trim();
+    if (!token) return;
+    setClaudeToken("");
+    void changeLogin("token", async (id) => {
+      await ipc.credentialsPut(id, "claude", "oauth-token", token);
+      setClaudeLogin(null);
+    });
+  };
+
+  const signOut = async (backend: string) => {
+    if (!host) return;
+    const yes = await confirmAction(
+      `Sign ${backendLabel(backend)} out of ${host.name}?`,
+      "Sign out",
+      `sign-out-server:${host.id}:${backend}`,
+    );
+    if (yes !== true) return;
+    await changeLogin(`sign-out:${backend}`, async (id) => {
+      const note = (await ipc.credentialsDelete(id, backend))?.note;
+      setConfigured((c) => ({ ...c, [backend]: false }));
+      if (note) setSignOutNote({ backend, text: note });
+    });
+  };
+
   const startClaude = async () => {
-    if (!host || loginBusy || claudeRef.current.running) return;
+    if (!host || loginBusyRef.current || claudeRef.current.running) return;
+    setSignOutNote(null);
     loginBufferRef.current = [];
     const mine: typeof claudeRef.current = { id: null, running: true };
     claudeRef.current = mine;
@@ -426,6 +466,7 @@ export function ServerSetupDialog({
 
   const agent = (backend: string) => info?.agents?.find((a) => a.backend === backend);
   const backends = runnableBackends(info);
+  const trouble = info && hostTrouble(info);
   const signInUrl = claudeLogin ? loginUrl(claudeLogin.output) : null;
   return (
     <ModalShell
@@ -592,7 +633,7 @@ export function ServerSetupDialog({
           </p>
           {startBusy ? (
             <p className={MUTED} data-test="server-starting">
-              {phase ? PHASES[phase] : "Starting…"}
+              {phaseLabel(phase)}
             </p>
           ) : (
             startError && (
@@ -724,28 +765,50 @@ export function ServerSetupDialog({
             .map((id) => (
               <div
                 key={id}
-                className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
+                className="space-y-1 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
                 data-test={`server-login-${id}`}
               >
-                <div className="text-[13px] text-[var(--text-primary)]">
-                  {backendLabel(id)}{" "}
-                  <span className={MUTED}>{configured[id] ? "Configured" : "Not configured"}</span>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="text-[13px] text-[var(--text-primary)]">
+                    {backendLabel(id)}{" "}
+                    <span className={MUTED}>
+                      {configured[id] ? "Configured" : "Not configured"}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {configured[id] && (
+                      <button
+                        type="button"
+                        className={BUTTON}
+                        disabled={loginBusy !== null || claudeRunning}
+                        data-test={`server-login-sign-out-${id}`}
+                        onClick={() => void signOut(id)}
+                      >
+                        {loginBusy === `sign-out:${id}` ? "Signing out…" : "Sign out"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={BUTTON}
+                      disabled={loginBusy !== null || claudeRunning}
+                      data-test={`server-login-forward-${id}`}
+                      onClick={() => (id === "claude" ? void startClaude() : void forward())}
+                    >
+                      {id === "claude"
+                        ? claudeRunning
+                          ? "Signing in…"
+                          : "Sign in to Claude Code"
+                        : loginBusy === "send"
+                          ? "Signing in…"
+                          : "Send OpenCode login"}
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  className={BUTTON}
-                  disabled={loginBusy !== null || claudeRunning}
-                  data-test={`server-login-forward-${id}`}
-                  onClick={() => (id === "claude" ? void startClaude() : void forward(id))}
-                >
-                  {id === "claude"
-                    ? claudeRunning
-                      ? "Signing in…"
-                      : "Sign in to Claude Code"
-                    : loginBusy === id
-                      ? "Signing in…"
-                      : "Send OpenCode login"}
-                </button>
+                {signOutNote?.backend === id && (
+                  <p className={MUTED} data-test="server-login-note">
+                    {signOutNote.text}
+                  </p>
+                )}
               </div>
             ))}
           {claudeLogin && (
@@ -809,6 +872,35 @@ export function ServerSetupDialog({
               {loginError}
             </p>
           )}
+          {!skipped.claude && !claudeRunning && (!configured.claude || claudeLogin !== null) && (
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                autoComplete="off"
+                className={INPUT}
+                value={claudeToken}
+                placeholder="or a token from claude setup-token"
+                aria-label="Claude Code token"
+                onChange={(e) => setClaudeToken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    saveClaudeToken();
+                  }
+                }}
+                data-test="server-login-token"
+              />
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={loginBusy !== null || claudeToken.trim() === ""}
+                data-test="server-login-token-save"
+                onClick={saveClaudeToken}
+              >
+                {loginBusy === "token" ? "Saving…" : "Save"}
+              </button>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <button type="button" className={BUTTON} onClick={() => setStep(AGENTS_STEP)}>
               Back
@@ -860,6 +952,15 @@ export function ServerSetupDialog({
                 <p className={MUTED} data-test="server-done-gateway">
                   {gatewaySummary(info.gateway)}
                 </p>
+                {trouble && (
+                  <p
+                    role="status"
+                    className={`text-[13px] ${TONE_CLASS[trouble.tone]}`}
+                    data-test="server-done-trouble"
+                  >
+                    {trouble.text}
+                  </p>
+                )}
               </>
             )
           )}

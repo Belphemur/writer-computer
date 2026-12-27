@@ -4,7 +4,7 @@
 //! agent go on. Nothing for a room is attempted while the homeserver is known to be away
 //! ([`Outbox::set_paused`]), so an outage never uses up the attempts.
 
-use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook};
+use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook, Reader};
 use std::collections::{HashMap, VecDeque};
 
 /// Attempts of one round of a message, made without a pause between them.
@@ -83,6 +83,21 @@ fn room_of(action: &EngineAction) -> Option<&str> {
     }
 }
 
+/// The user a message or an edit is written for.
+fn reader_of(action: &EngineAction) -> Option<&str> {
+    match action {
+        EngineAction::Deliver {
+            to: Reader::User(user),
+            ..
+        }
+        | EngineAction::EditCard {
+            to: Reader::User(user),
+            ..
+        } => Some(user),
+        _ => None,
+    }
+}
+
 impl Outbox {
     pub fn push(&mut self, action: EngineAction) {
         self.queue.push_back(action);
@@ -101,6 +116,18 @@ impl Outbox {
 
     fn ready(&self, action: &EngineAction) -> bool {
         room_of(action).is_none_or(|room| !self.paused && !self.holds.contains_key(room))
+            && !self.waits_for_trust(action)
+    }
+
+    /// Is `action` for a user whose device is still to be trusted? It could not be read there, in
+    /// any of their rooms.
+    fn waits_for_trust(&self, action: &EngineAction) -> bool {
+        let Some(reader) = reader_of(action) else {
+            return false;
+        };
+        self.queue
+            .iter()
+            .any(|a| matches!(a, EngineAction::TrustPairingDevice { user, .. } if user == reader))
     }
 
     pub fn has_ready(&self) -> bool {
