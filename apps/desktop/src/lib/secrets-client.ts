@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import codes from "@shared/secret-errors.json";
 import rules from "@shared/secret-rules.json";
 import { errorMessage } from "@/lib/error-message";
 
@@ -18,23 +19,24 @@ export interface SecretEntryFailed {
   message: string;
 }
 
-/** The code Rust puts in front when a server did not answer a value it was sent: it may have stored
- *  it. Only a put ends so. */
-const MAYBE_SAVED = /^ETIMEDOUT:/;
 const withoutClass = (e: unknown): string => errorMessage(e).replace(/^IO error:\s*/i, "");
+
+/** Whether a server did not answer a value it was sent: it may have stored it. Rust puts the code in
+ *  front (`shared/secret-errors.json`, read by both); only a put ends so. */
+const maybeSaved = (e: unknown): boolean => withoutClass(e).startsWith(`${codes.maybeStored}:`);
 
 /** What to show of a secret or folder command's rejection: its words, without the error class or the
  *  code Rust puts in front ("EPERM: not confirmed in the dialog; …"). Every surface that shows one
- *  uses it. */
-export function secretErrorText(e: unknown): string {
-  const text = withoutClass(e);
-  if (MAYBE_SAVED.test(text)) return "It may have been saved: check the server.";
-  return text.replace(/^E[A-Z]+:\s*/, "");
-}
+ *  uses it, or `sentSecretErrorText` where a value went to a server. */
+export const secretErrorText = (e: unknown): string => withoutClass(e).replace(/^E[A-Z]+:\s*/, "");
+
+/** The same where a value was sent to a server. */
+export const sentSecretErrorText = (e: unknown): string =>
+  maybeSaved(e) ? "It may have been saved: check the server." : secretErrorText(e);
 
 /** The same for a save that is over and whose window is gone: it names the secret. */
 export const secretSaveFailedText = (name: string, e: unknown): string =>
-  MAYBE_SAVED.test(withoutClass(e))
+  maybeSaved(e)
     ? `"${name}" may have been saved: check the server.`
     : `"${name}" was not saved: ${secretErrorText(e)}`;
 

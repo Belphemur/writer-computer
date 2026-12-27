@@ -801,7 +801,7 @@ pub(crate) enum Operation {
 
 impl Operation {
     /// What another operation on the same server is refused with while this one runs.
-    fn running(self) -> &'static str {
+    pub(crate) fn running(self) -> &'static str {
         match self {
             Operation::Start | Operation::SetUp => "this server is already starting",
             Operation::Stop => "this server is being stopped",
@@ -970,11 +970,31 @@ fn any_start(running: &RunningByKey) -> bool {
     running.values().any(|(what, _)| what.is_start())
 }
 
-/// The refusal while an operation runs on any of `keys`.
-fn free(running: &RunningByKey, keys: &[OperationKey]) -> Result<(), AppError> {
-    match keys.iter().find_map(|key| running.get(key)) {
-        Some((other, _)) => Err(AppError::Refused(other.running().into())),
-        None => Ok(()),
+/// The operation that runs on any of `keys`.
+fn running_on(running: &RunningByKey, keys: &[OperationKey]) -> Option<Operation> {
+    keys.iter()
+        .find_map(|key| running.get(key))
+        .map(|(what, _)| *what)
+}
+
+/// What `ask` answers on a thread of `spawner`, unless it is `over` before.
+fn answer_until<T: Send + 'static>(
+    spawner: &Spawner,
+    over: impl Fn() -> bool,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    spawner
+        .spawn("server-ask", move |_| {
+            let _ = tx.send(ask());
+        })
+        .ok()?;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(answer) => return Some(answer),
+            Err(RecvTimeoutError::Timeout) if !over() => {}
+            Err(_) => return None,
+        }
     }
 }
 
@@ -1043,6 +1063,26 @@ impl ConnectionRegistry {
         what: Operation,
         keys: Vec<OperationKey>,
     ) -> Result<Operating, AppError> {
+        self.begin(what, keys)?
+            .map_err(|other| AppError::Refused(other.running().into()))
+    }
+
+    /// The one question about the server `keys` name ([`OperationKey::Question`]). `None`: one about
+    /// it is open already, which is no error: whoever asks again gets nothing, and the open one is
+    /// answered.
+    pub(crate) fn begin_question(
+        &self,
+        keys: Vec<OperationKey>,
+    ) -> Result<Option<Operating>, AppError> {
+        Ok(self.begin(Operation::Ask, keys)?.ok())
+    }
+
+    /// The operation, or the one that runs on any of `keys` already.
+    fn begin(
+        &self,
+        what: Operation,
+        keys: Vec<OperationKey>,
+    ) -> Result<Result<Operating, Operation>, AppError> {
         let mut running = self.running.by_key.lock();
         if what == Operation::Stop {
             self.end_start(&mut running, &keys);
@@ -1051,23 +1091,28 @@ impl ConnectionRegistry {
         if self.clients.lock().stopped {
             return Err(not_running());
         }
-        free(&running, &keys)?;
+        if let Some(other) = running_on(&running, &keys) {
+            return Ok(Err(other));
+        }
         let stop = StopSignal::default();
         running.extend(keys.iter().map(|key| (key.clone(), (what, stop.clone()))));
         drop(running);
         self.running.tell(what);
-        Ok(Operating {
+        Ok(Ok(Operating {
             running: Arc::clone(&self.running),
             what,
             keys,
             stop,
-        })
+        }))
     }
 
     /// Whether an operation on `keys` could begin now: asked before the user is, so a question that
     /// a yes could not act on is not put.
     pub(crate) fn check_free(&self, keys: &[OperationKey]) -> Result<(), AppError> {
-        free(&self.running.by_key.lock(), keys)
+        match running_on(&self.running.by_key.lock(), keys) {
+            Some(other) => Err(AppError::Refused(other.running().into())),
+            None => Ok(()),
+        }
     }
 
     /// `told` is called whenever an operation on a server began or ended, however it ended. Once.
@@ -1123,26 +1168,26 @@ impl ConnectionRegistry {
         }
     }
 
-    /// Runs `ask` on a thread of its own and waits for its answer, or until `stop` fires: an address
-    /// that is not there or a dialog nobody answers holds up no Stop. `None`: there is no answer.
+    /// Asks the server on a thread of its own and waits for its answer, or until `stop` fires: an
+    /// address that is not there holds up no Stop. `None`: there is no answer.
     pub(crate) fn ask_until_stopped<T: Send + 'static>(
         &self,
         stop: &StopSignal,
         ask: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let (tx, rx) = mpsc::channel();
-        self.spawner
-            .spawn("server-ask", move |_| {
-                let _ = tx.send(ask());
-            })
-            .ok()?;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(answer) => return Some(answer),
-                Err(RecvTimeoutError::Timeout) if !stop.is_stopped() => {}
-                Err(_) => return None,
-            }
-        }
+        answer_until(&self.spawner, || stop.is_stopped(), ask)
+    }
+
+    /// Asks the user in a dialog, which may stay unanswered for ever: the wait ends with `stop`, and
+    /// with the feature. Nothing can close the dialog, so its thread is not one the feature waits
+    /// for when it stops; what it answers later is not read.
+    pub(crate) fn ask_user_until_stopped<T: Send + 'static>(
+        &self,
+        stop: &StopSignal,
+        ask: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let over = || stop.is_stopped() || self.spawner.token().is_cancelled();
+        answer_until(&Spawner::detached(), over, ask)
     }
 
     pub(crate) fn delivery_of(&self, host_id: &str) -> Arc<Mutex<()>> {
@@ -1274,8 +1319,8 @@ impl ConnectionRegistry {
     /// Before the server `host_id` is removed: no chat may still wait to be delivered to it, or it
     /// would be nobody's to go on with. They are taken back, which only the user can decide (a server
     /// that did not answer may have one): the question they said yes to named them. A chat whose
-    /// vault is not there (an unplugged disk) cannot be written; it stays recorded, and is delivered
-    /// if the same server is paired again. The caller holds the removal's [`Operation`], so no move
+    /// vault cannot be read in full (an unplugged disk) stays recorded, and is delivered if the same
+    /// server is paired again. The caller holds the removal's [`Operation`], so no move
     /// begins while this looks and after. `window` asked for the removal.
     pub(crate) fn leave_none_waiting<R: Runtime>(
         &self,
@@ -1304,7 +1349,7 @@ impl ConnectionRegistry {
         let away = store::away(&waiting.iter().collect::<Vec<_>>());
         for give in &waiting {
             if away.contains(&give) {
-                log::warn!(target: "server", "a chat of a vault that is not there still waits for a removed server");
+                log::warn!(target: "server", "a chat of a vault that cannot be read in full still waits for a removed server");
             } else if !take_back_from(
                 app,
                 data,
@@ -1683,6 +1728,36 @@ mod tests {
             assert!(asking.join().unwrap().is_none());
         });
         drop(answer);
+    }
+
+    /// A dialog left open when the feature stops: the command answers at once, and the feature does
+    /// not wait for the dialog's thread.
+    #[test]
+    fn a_dialog_left_open_does_not_outlive_the_feature() {
+        let scope = crate::features::scope::FeatureScope::new("server", None);
+        let registry = ConnectionRegistry::new(scope.spawner());
+        let (answer, waits) = mpsc::channel::<()>();
+        let (asked, is_asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            let asking = s.spawn(|| {
+                registry.ask_user_until_stopped(&StopSignal::default(), move || {
+                    asked.send(()).unwrap();
+                    waits.recv()
+                })
+            });
+            is_asked.recv().unwrap();
+            let left = scope.shutdown(Duration::from_millis(200));
+            let end = Instant::now() + Duration::from_secs(5);
+            while !asking.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ended = asking.is_finished();
+            // whatever happened, the dialog is answered now: a failure is not a test that hangs
+            drop(answer);
+            assert!(ended, "the command still waits for the dialog");
+            assert!(left.is_empty(), "{left:?}");
+            assert!(asking.join().unwrap().is_none());
+        });
     }
 
     struct NoopObserver;

@@ -2159,7 +2159,7 @@ mod tests {
     }
 
     impl crate::secret_confirm::Confirm for Dialog {
-        fn confirm(&self, _: &str, message: &str) -> bool {
+        fn confirm(&self, _: &str, message: &str, _: &str) -> bool {
             self.asked.lock().unwrap().push(message.to_string());
             self.yes
         }

@@ -7,12 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const calls = vi.hoisted(() => ({
   list: [] as { secret: string; project: string }[],
   revoked: [] as string[][],
+  refuse: null as string | null,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: { secret: string; project: string }) => {
     if (cmd === "secrets_approvals") return calls.list;
     if (cmd === "secrets_folder_choices") return { builtin: [], writable: [], sockets: [] };
     if (cmd === "secrets_revoke_approval") {
+      // Tauri rejects with the command's error as a string
+      // eslint-disable-next-line typescript/only-throw-error
+      if (calls.refuse) throw calls.refuse;
       calls.revoked.push([args!.secret, args!.project]);
       calls.list = calls.list.filter(
         (r) => !(r.secret === args!.secret && r.project === args!.project),
@@ -40,6 +44,7 @@ beforeEach(() => {
     { secret: "*", project: "/vault/Work" },
   ];
   calls.revoked = [];
+  calls.refuse = null;
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -71,6 +76,19 @@ describe("Python sandbox page", () => {
         r.getAttribute("data-python-approval"),
       ),
     ).toEqual(["*"]);
+  });
+
+  it("says in words why one could not be revoked, also after the list was read again", async () => {
+    calls.refuse = "IO error: EIO: the keychain is locked";
+    await act(async () => root.render(<PythonSection />));
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label^="Revoke JIRA_TOKEN"]')!
+        .click(),
+    );
+    expect(container.querySelector("[data-python-approvals] [role=alert]")!.textContent).toBe(
+      "the keychain is locked",
+    );
   });
 
   it("says so when there is none", async () => {

@@ -29,9 +29,7 @@ struct State {
 const FILE: &str = "state.json";
 
 fn load(root: &Path) -> io::Result<State> {
-    let read = super::read_local(root, FILE)
-        .map_err(|e| io::Error::other(format!("{e}: fix it or delete it")))?;
-    Ok(read.unwrap_or_default())
+    Ok(super::read_local(root, FILE)?.unwrap_or_default())
 }
 
 fn read(root: &Path) -> State {

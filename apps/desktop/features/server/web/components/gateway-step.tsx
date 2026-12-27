@@ -5,13 +5,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DROPDOWN_SETTINGS_CLASS, Dropdown } from "@/components/dropdown/dropdown";
 import { BooleanControl, NumberControl } from "@/components/settings-panel/setting-control";
 import { SelectControl } from "@/components/settings-panel/select-control";
+import { errorMessage } from "@/lib/error-message";
 import { keyedQueue } from "@/lib/keyed-queue";
 import { newestQuestion } from "@/lib/newest";
 import { ALL_FEATURE_SETTINGS } from "@/lib/settings-schema";
 import { useSettingsStore } from "@/stores/settings-store";
 import * as ipc from "../ipc";
 import { backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
-import { BUTTON, INPUT, LINK, MUTED, message } from "../lib/ui";
+import { BUTTON, INPUT, LINK, MUTED } from "../lib/ui";
 
 /** How often the status is read while the step shows: the verification emoji and the paired account
  *  come from the user's phone, so nothing on this side says when. */
@@ -89,7 +90,7 @@ export function GatewayStep({
       setStatus(next);
       setStatusError(null);
     } catch (e) {
-      if (isNewest()) setStatusError(message(e));
+      if (isNewest()) setStatusError(errorMessage(e));
     }
   }, [host.id, newestStatus]);
 
@@ -111,7 +112,7 @@ export function GatewayStep({
         setConfigError(null);
       } catch (e) {
         if (!live) return;
-        setConfigError(message(e));
+        setConfigError(errorMessage(e));
         retry = setTimeout(() => void loadConfig(), STATUS_INTERVAL_MS);
       }
     };
@@ -138,7 +139,7 @@ export function GatewayStep({
         await work();
         await readStatus();
       } catch (e) {
-        setError(message(e));
+        setError(errorMessage(e));
       } finally {
         const at = jobsRef.current.indexOf(job);
         jobsRef.current = jobsRef.current.filter((_, i) => i !== at);

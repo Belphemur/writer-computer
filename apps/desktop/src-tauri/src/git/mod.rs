@@ -91,26 +91,19 @@ const MAX_LOCAL_BYTES: u64 = 16 * 1024 * 1024;
 /// A device-local file, `None` when there is none. One that is there and does not read (a link, not
 /// text, not JSON) is an error and never "nothing": the user may have stopped the vault's history
 /// in it, or a file may be in conflict. Its readers go on as stopped or paused, and no write
-/// replaces it. Logged once until it reads again (the status is asked every few seconds).
+/// replaces it. The error says how to go on, and is logged once until the file reads again (the
+/// status is asked every few seconds).
 fn read_local<T: serde::de::DeserializeOwned>(
     root: &Path,
     name: &str,
 ) -> std::io::Result<Option<T>> {
     static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
     let rel = format!("{LOCAL_DIR}/{name}");
-    let path = root.join(&rel);
-    match crate::vault_ops::read_json_settings(root, &rel, MAX_LOCAL_BYTES) {
-        Ok(read) => {
-            TOLD.over(&path);
-            Ok(read)
-        }
-        Err(e) => {
-            if TOLD.first(&path) {
-                log::warn!(target: "git", "git: version history is paused: {e}");
-            }
-            Err(std::io::Error::other(e.to_string()))
-        }
-    }
+    let read = crate::vault_ops::read_json_settings(root, &rel, MAX_LOCAL_BYTES);
+    TOLD.read(&root.join(&rel), read, |e| {
+        log::warn!(target: "git", "git: a file of the version history cannot be read: {e}");
+    })
+    .map_err(|e| std::io::Error::other(format!("{e}: fix it or delete it")))
 }
 
 /// The text of the rule file `rel` of the vault (`.gitignore`, `.gitattributes`), empty when there

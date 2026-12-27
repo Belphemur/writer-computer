@@ -1489,6 +1489,28 @@ fn conflicts_that_cannot_be_read_pause_the_vault_and_refuse_a_commit() {
         .is_some());
 }
 
+/// Whichever file it is, the error says how to go on.
+#[test]
+fn a_damaged_file_says_what_to_do_with_it() {
+    let dir = vault();
+    let root = dir.path();
+    for name in ["state.json", "conflicts.json", "sync-state.json"] {
+        damage(root, name, 0);
+        let err = super::read_local::<serde_json::Value>(root, name).unwrap_err();
+        let said = err.to_string();
+        assert!(
+            said.contains(name) && said.ends_with(": fix it or delete it"),
+            "{said}"
+        );
+        assert_eq!(said.matches("fix it").count(), 1, "{said}");
+    }
+    let resumed = state::set_paused(root, false).unwrap_err().to_string();
+    assert!(
+        resumed.contains("conflicts.json") && resumed.ends_with("fix it or delete it"),
+        "{resumed}"
+    );
+}
+
 /// The same for the two other files: an interrupted sync stays one, and a "Sync anyway" is not
 /// recorded over the decisions that may be repaired.
 #[test]

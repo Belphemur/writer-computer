@@ -5,10 +5,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
+import { errorMessage } from "@/lib/error-message";
 import { logger } from "@/lib/logger";
 import { confirmAction } from "@/lib/tauri";
 import { newestQuestion } from "@/lib/newest";
-import { secretErrorText } from "@/lib/secrets-client";
+import { sentSecretErrorText } from "@/lib/secrets-client";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
 import {
@@ -20,8 +21,10 @@ import {
   TONE_CLASS,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
-import { ANOTHER_ACTION, BUTTON, INPUT, MUTED, message } from "../lib/ui";
+import { useIsOpen } from "../lib/state";
+import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
 import { GatewayStep } from "./gateway-step";
+import { StartFailure } from "./start-failure";
 
 const STEPS = [
   "Docker target",
@@ -54,6 +57,8 @@ const bufferLoginEvent = (buffer: BufferedLoginEvent[], event: BufferedLoginEven
 const LOCAL_BIND = "127.0.0.1";
 const REMOTE_BIND = "0.0.0.0";
 const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
+/** The Docker context a field names: what Docker, the app and the progress events know it by. */
+const contextName = (typed: string) => typed.trim() || "default";
 
 export function ServerSetupDialog({
   host: existing,
@@ -61,6 +66,7 @@ export function ServerSetupDialog({
   onClose,
   onDone,
   onHostsChanged,
+  onFailedLate,
 }: {
   /** A server that is already paired: opens at `step`, and nothing is started. */
   host?: ipc.HostRecord;
@@ -68,12 +74,16 @@ export function ServerSetupDialog({
   onClose: () => void;
   onDone: (host: ipc.HostRecord) => void;
   onHostsChanged?: () => void;
+  /** The start failed after this dialog was closed. */
+  onFailedLate?: (text: string, context: string) => void;
 }) {
+  const isOpen = useIsOpen();
   const [step, setStep] = useState(existing ? firstStep : 0);
   const [docker, setDocker] = useState<ipc.DockerInfo | null>(null);
   const [dockerError, setDockerError] = useState<string | null>(null);
   const [name, setName] = useState("Writer server");
   const [context, setContext] = useState("");
+  const target = contextName(context);
   const [vaultPath, setVaultPath] = useState("");
   const [vaultVolume, setVaultVolume] = useState("writer-vault");
   const [port, setPort] = useState("8443");
@@ -90,8 +100,6 @@ export function ServerSetupDialog({
   const [stopped, setStopped] = useState(false);
   const [phase, setPhase] = useState<StartPhase | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
-  const [logs, setLogs] = useState<string | null>(null);
-  const [logsBusy, setLogsBusy] = useState(false);
   const [host, setHost] = useState<ipc.HostRecord | null>(existing ?? null);
   const [info, setInfo] = useState<ipc.HostInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
@@ -138,7 +146,7 @@ export function ServerSetupDialog({
         setHostAddress(local ? localAddress("8443") : "");
         setBind(local ? LOCAL_BIND : REMOTE_BIND);
       })
-      .catch((e) => live && setDockerError(message(e)));
+      .catch((e) => live && setDockerError(errorMessage(e)));
     return () => {
       live = false;
     };
@@ -146,7 +154,7 @@ export function ServerSetupDialog({
 
   /** Locality comes from the Rust-computed endpoint flag on the listed context (B10). */
   const contextLocal = (value: string) => {
-    const name = value.trim() || "default";
+    const name = contextName(value);
     const hit = docker?.contexts.find((c) => c.name === name);
     return hit ? hit.local : name === "default";
   };
@@ -168,7 +176,7 @@ export function ServerSetupDialog({
       } catch (e) {
         if (!isNewest()) return;
         setInfo(null);
-        setInfoError(message(e));
+        setInfoError(errorMessage(e));
       }
     },
     [newestInfo],
@@ -200,7 +208,8 @@ export function ServerSetupDialog({
         void refreshInfo(hostId);
       } else {
         setClaudeLogin((s) => (s ? { ...s, running: false, id: p.loginId } : s));
-        setLoginError(p.error ?? "the login failed");
+        // the login made a token here and sent it to the server
+        setLoginError(p.error ? sentSecretErrorText(p.error) : "the login failed");
       }
     },
     [refreshInfo],
@@ -209,7 +218,6 @@ export function ServerSetupDialog({
   const start = async () => {
     if (startBusy) return;
     const portNumber = Number(port) || 8443;
-    const target = context.trim() || "default";
     const local = contextLocal(context);
     const address = hostAddress.trim() || (local ? localAddress(port) : "");
     if (!address) {
@@ -219,7 +227,6 @@ export function ServerSetupDialog({
     setStartBusy(true);
     setStopped(false);
     setStartError(null);
-    setLogs(null);
     try {
       const record = await withStartProgress({ context: target }, setPhase, () =>
         ipc.startAndPair({
@@ -244,7 +251,8 @@ export function ServerSetupDialog({
       await refreshInfo(record.id);
     } catch (e) {
       logger.warn("server", "starting the server failed");
-      setStartError(message(e));
+      if (isOpen()) setStartError(errorMessage(e));
+      else onFailedLate?.(errorMessage(e), target);
       onHostsChanged?.();
     } finally {
       setStartBusy(false);
@@ -258,28 +266,12 @@ export function ServerSetupDialog({
     setStopBusy(true);
     setStopError(null);
     try {
-      await ipc.stopSetup(context.trim() || "default");
+      await ipc.stopSetup(target);
     } catch (e) {
       logger.warn("server", "stopping the setup failed");
-      setStopError(message(e));
+      setStopError(errorMessage(e));
     } finally {
       setStopBusy(false);
-    }
-  };
-
-  const showLogs = async () => {
-    if (logsBusy) return;
-    if (logs !== null) {
-      setLogs(null);
-      return;
-    }
-    setLogsBusy(true);
-    try {
-      setLogs(await ipc.containerLogs("writer-server", context.trim() || null, 80));
-    } catch (e) {
-      setLogs(message(e));
-    } finally {
-      setLogsBusy(false);
     }
   };
 
@@ -305,7 +297,7 @@ export function ServerSetupDialog({
       await ipc.agentsInstall(host.id, backend, update);
       await refreshInfo(host.id);
     } catch (e) {
-      setInstallError(message(e));
+      setInstallError(errorMessage(e));
     } finally {
       setAgentBusy(null);
     }
@@ -327,7 +319,7 @@ export function ServerSetupDialog({
       await refreshInfo(host.id);
     } catch (e) {
       logger.warn("server", "changing an agent login failed");
-      setLoginError(secretErrorText(e));
+      setLoginError(sentSecretErrorText(e));
     } finally {
       loginBusyRef.current = false;
       setLoginBusy(null);
@@ -420,7 +412,7 @@ export function ServerSetupDialog({
             }
           : s,
       );
-      setLoginError(message(e));
+      setLoginError(errorMessage(e));
     }
   };
 
@@ -441,7 +433,7 @@ export function ServerSetupDialog({
     try {
       await ipc.loginInput(current.id, line);
     } catch (e) {
-      setLoginError(message(e));
+      setLoginError(errorMessage(e));
     }
   };
 
@@ -667,20 +659,7 @@ export function ServerSetupDialog({
               {phaseLabel(phase)}
             </p>
           ) : (
-            startError && (
-              <p role="alert" className="flex items-baseline gap-2 text-[13px]">
-                <span>{startError}</span>
-                <button
-                  type="button"
-                  className="underline"
-                  disabled={logsBusy}
-                  data-test="server-show-logs"
-                  onClick={() => void showLogs()}
-                >
-                  {logsBusy ? "Loading…" : logs === null ? "Show logs" : "Hide logs"}
-                </button>
-              </p>
-            )
+            startError && <StartFailure text={startError} context={target} />
           )}
           {stopError && startBusy && (
             <p role="alert" className="text-[13px]" data-test="server-stop-error">
@@ -691,19 +670,6 @@ export function ServerSetupDialog({
             <p role="status" className={MUTED} data-test="server-start-stopped">
               Stopped by you.
             </p>
-          )}
-          {logsBusy && (
-            <p className={MUTED} data-test="server-logs-loading">
-              Loading logs…
-            </p>
-          )}
-          {logs !== null && !logsBusy && (
-            <pre
-              data-test="server-container-logs"
-              className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] p-2 text-[11px] text-[var(--text-muted)]"
-            >
-              {logs || "(no logs)"}
-            </pre>
           )}
           <div className="flex items-center justify-between gap-2">
             {startBusy ? (

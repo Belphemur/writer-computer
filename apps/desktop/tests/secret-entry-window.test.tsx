@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => undefined) }));
 
+import codes from "@shared/secret-errors.json";
 import { SecretEntry } from "../src/secret-entry/secret-entry";
 import { tauriEntryClient, type EntryClient, type EntryInfo } from "../src/secret-entry/client";
 import { NEVER_SEES } from "../src/lib/secret-copy";
@@ -203,6 +204,21 @@ describe("the window", () => {
     const where = $("[data-entry-where]")?.textContent;
     expect(where).toContain("Stored on Studio (studio:8443), for its agent");
     expect(where).not.toContain("keychain");
+  });
+
+  it("says that a value sent to a server may have been saved, and only then", async () => {
+    const submit = () => Promise.reject(`${codes.maybeStored}: no answer in time`);
+    for (const [server, text] of [
+      ["Studio", "It may have been saved: check the server."],
+      [null, "no answer in time"],
+    ] as const) {
+      await mount({ ...INFO, server, serverAddress: server }, { submit });
+      await type(container.querySelector<HTMLInputElement>("input")!, VALUE);
+      await act(async () => button("Save").click());
+      expect($("[data-entry-problem]")?.textContent).toBe(text);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
   });
 
   it("says every project for the user's own skill form and names the feature for a feature's secret", async () => {

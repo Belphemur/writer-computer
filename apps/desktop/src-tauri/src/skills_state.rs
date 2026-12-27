@@ -85,14 +85,16 @@ fn entries(name: &str, file: File) -> Result<Off, String> {
     })
 }
 
-/// What a chat is handed of a switch file: every skill off when it cannot be read.
-fn or_all_off(read: Result<Off, String>) -> Off {
-    read.unwrap_or_else(|e| {
+/// What a chat is handed of the switch file at `path`: every skill off when it cannot be read. (Read
+/// at every shell call of an agent.)
+fn or_all_off(path: &Path, read: Result<Off, String>) -> Off {
+    static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
+    TOLD.read(path, read, |e| {
         log::warn!("skills: a switch file cannot be read, its skills are off: {e}");
-        Off {
-            entries: BTreeSet::new(),
-            unknown: true,
-        }
+    })
+    .unwrap_or_else(|_| Off {
+        entries: BTreeSet::new(),
+        unknown: true,
     })
 }
 
@@ -124,7 +126,7 @@ fn ensure_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn read_vault(root: &Path) -> Off {
-    or_all_off(load_vault(root))
+    or_all_off(&root.join(VAULT_FILE), load_vault(root))
 }
 
 /// The vault's switches for a write of them: an error for a file that cannot be read or is not one,
@@ -148,12 +150,16 @@ pub fn set_vault(root: &Path, rel_dir: &str, on: bool) -> Result<(), String> {
 }
 
 pub fn read_global(data_dir: &Path) -> Off {
-    or_all_off(load_global(data_dir))
+    or_all_off(&global_file(data_dir), load_global(data_dir))
+}
+
+fn global_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE)
 }
 
 /// [`load_vault`] of the global switches.
 fn load_global(data_dir: &Path) -> Result<Off, String> {
-    match fs::read_to_string(data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE)) {
+    match fs::read_to_string(global_file(data_dir)) {
         Ok(text) => serde_json::from_str(&text)
             .map_err(|_| format!("{GLOBAL_FILE} is not valid JSON"))
             .and_then(|file| entries(GLOBAL_FILE, file)),

@@ -1,9 +1,11 @@
 // "Connect to a server": pairs a host that runs without this computer's Docker, from the line
 // `writer serve pair` prints there.
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
+import { errorMessage } from "@/lib/error-message";
 import * as ipc from "../ipc";
-import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
+import { useIsOpen } from "../lib/state";
+import { BUTTON, INPUT, MUTED } from "../lib/ui";
 
 /** `<hostId> <fingerprint> <code>`, as `writer serve pair` prints it; null when it is not that. */
 export function parsePairingLine(line: string) {
@@ -17,11 +19,14 @@ export function ConnectServerDialog({
   onClose,
   onDone,
   onHostsChanged,
+  onFailedLate,
 }: {
   onClose: () => void;
   onDone: (host: ipc.HostRecord) => void;
   /** The server answered after this dialog was closed: it is paired, and nothing opens. */
   onHostsChanged: () => void;
+  /** The connection failed after this dialog was closed. */
+  onFailedLate: (text: string) => void;
 }) {
   const [name, setName] = useState("Writer server");
   const [address, setAddress] = useState("");
@@ -29,13 +34,7 @@ export function ConnectServerDialog({
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const open = useRef(true);
-  useEffect(() => {
-    open.current = true;
-    return () => {
-      open.current = false;
-    };
-  }, []);
+  const isOpen = useIsOpen();
 
   const connect = async () => {
     if (busyRef.current) return;
@@ -55,10 +54,11 @@ export function ConnectServerDialog({
         parsed.hostId,
         parsed.code,
       );
-      if (open.current) onDone(host);
+      if (isOpen()) onDone(host);
       else onHostsChanged();
     } catch (e) {
-      setError(message(e));
+      if (isOpen()) setError(errorMessage(e));
+      else onFailedLate(errorMessage(e));
     } finally {
       busyRef.current = false;
       setBusy(false);

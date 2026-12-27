@@ -22,6 +22,22 @@ impl ToldOnce {
     pub fn over(&self, path: &Path) {
         self.0.lock().remove(path);
     }
+
+    /// What reading `path` gave. A file that stays unreadable is told by its first reader only,
+    /// until it reads again: some files are read every few seconds.
+    pub fn read<T, E>(
+        &self,
+        path: &Path,
+        read: Result<T, E>,
+        tell: impl FnOnce(&E),
+    ) -> Result<T, E> {
+        match &read {
+            Ok(_) => self.over(path),
+            Err(e) if self.first(path) => tell(e),
+            Err(_) => {}
+        }
+        read
+    }
 }
 
 #[cfg(test)]
@@ -35,5 +51,21 @@ mod tests {
         assert!(told.first(a) && !told.first(a) && told.first(b));
         told.over(a);
         assert!(told.first(a) && !told.first(b));
+    }
+
+    #[test]
+    fn a_file_that_stays_unreadable_is_one_line_until_it_reads() {
+        let told = ToldOnce::new();
+        let lines = std::cell::Cell::new(0);
+        let read = |result: Result<u8, &'static str>| {
+            told.read(Path::new("a"), result, |_| lines.set(lines.get() + 1))
+        };
+        for _ in 0..2 {
+            assert_eq!(read(Err("damaged")), Err("damaged"));
+        }
+        assert_eq!(lines.get(), 1);
+        assert_eq!(read(Ok(7)), Ok(7));
+        read(Err("damaged")).unwrap_err();
+        assert_eq!(lines.get(), 2);
     }
 }

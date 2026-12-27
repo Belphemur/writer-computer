@@ -2,16 +2,35 @@
 //! let another server take a known one's place, or take one off this computer: its name would be
 //! free for another one. The page cannot answer these for them.
 
-use super::store::HostSummary;
+use super::store::{HostRecord, HostSummary};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Question {
     pub title: &'static str,
     pub message: String,
+    /// The confirming button: what it does.
+    pub yes: &'static str,
+}
+
+/// What is behind the container name of a record. Only a container that says it is the record's own
+/// is stopped and removed, with its volumes: another server can have taken the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Behind {
+    /// The record names no container: the server was added by hand.
+    NoContainer,
+    /// The container made by the record's setup.
+    Own,
+    /// No container has the name.
+    Gone,
+    /// The container of another setup, or one Writer did not make.
+    Other,
+    /// A record from before containers were labelled: nothing says whose the container is.
+    Unknown,
 }
 
 pub(crate) fn replace(server: &str, address: &str) -> Question {
     Question {
+        yes: "Replace",
         title: "Replace this server?",
         message: format!(
             "Another server at {address} would take the place of \u{201c}{server}\u{201d}. The secrets, logins and chats you send to it would go there. Allow this only if you set the server up again yourself.",
@@ -19,15 +38,9 @@ pub(crate) fn replace(server: &str, address: &str) -> Question {
     }
 }
 
-pub(crate) fn remove(host: &HostSummary, delete_volumes: bool) -> Question {
-    let left = if delete_volumes {
-        "Its volumes are deleted with all that is in them, including the agent logins."
-    } else if host.host.container.is_some() {
-        "Its volumes are kept, including the agent logins."
-    } else {
-        "The server itself keeps running."
-    };
-    about(host, "Remove this server?", left)
+pub(crate) fn remove(host: &HostSummary, delete_volumes: bool, behind: Behind) -> Question {
+    let left = what_goes(&host.host, delete_volumes, behind);
+    about(host, "Remove this server?", &left, "Remove")
 }
 
 pub(crate) fn forget(host: &HostSummary) -> Question {
@@ -35,10 +48,51 @@ pub(crate) fn forget(host: &HostSummary) -> Question {
         host,
         "Forget this server?",
         "The server may still be running.",
+        "Forget",
     )
 }
 
-fn about(host: &HostSummary, title: &'static str, left: &str) -> Question {
+/// What the removal does besides taking the entry off this computer, or that it does nothing else.
+fn what_goes(host: &HostRecord, delete_volumes: bool, behind: Behind) -> String {
+    let volumes = match host.volumes()[..] {
+        [] => None,
+        [one] => Some(format!("the volume {one}")),
+        ref all => Some(format!("the volumes {}", all.join(" and "))),
+    };
+    match behind {
+        Behind::Own if !delete_volumes => {
+            "Its volumes are kept, including the agent logins.".into()
+        }
+        Behind::Own if host.vault_volume.is_some() => {
+            "The notes in its vault are deleted for good, and the agent logins.".into()
+        }
+        Behind::Own => {
+            "The agent logins are deleted with its volume. The folder of its vault is kept.".into()
+        }
+        Behind::NoContainer => {
+            "Only the entry here is removed: the server itself is left as it is.".into()
+        }
+        Behind::Other => {
+            "Another container has the name of its container now. Only the entry here is removed."
+                .into()
+        }
+        Behind::Gone => {
+            let mut left =
+                "Its container is not there any more. Only the entry here is removed.".to_string();
+            if let Some(volumes) = volumes {
+                left.push_str(&format!(" To delete {volumes}, use Docker."));
+            }
+            left
+        }
+        Behind::Unknown => {
+            let container = host.container_name().unwrap_or_default();
+            let and = volumes.map_or_else(String::new, |v| format!(" and {v}"));
+            format!("Only the entry here is removed: Writer cannot tell that the container {container} is this server\u{2019}s. To delete it{and}, use Docker.")
+        }
+    }
+}
+
+fn about(host: &HostSummary, title: &'static str, left: &str, yes: &'static str) -> Question {
     let mut message = format!(
         "\u{201c}{}\u{201d} at {}. {left}",
         host.host.name, host.host.address
@@ -47,11 +101,16 @@ fn about(host: &HostSummary, title: &'static str, left: &str) -> Question {
         message.push(' ');
         message.push_str(&sentence);
     }
-    Question { title, message }
+    Question {
+        title,
+        message,
+        yes,
+    }
 }
 
 /// What happens to the chats the server has not received: a sentence for those that come back and
-/// one for each vault that is not there.
+/// one for each vault that cannot be read in full: not there, or with a folder or note that cannot be
+/// read.
 fn waiting(host: &HostSummary) -> Vec<String> {
     let count = |n: usize| format!("{n} {}", if n == 1 { "chat" } else { "chats" });
     let away: usize = host.waiting_away.iter().map(|a| a.chats).sum();
@@ -66,7 +125,7 @@ fn waiting(host: &HostSummary) -> Vec<String> {
     }
     out.extend(host.waiting_away.iter().map(|a| {
         format!(
-            "{} in \u{201c}{}\u{201d} cannot come back: that vault is not here.",
+            "{} in \u{201c}{}\u{201d} cannot come back: that vault cannot be read in full now.",
             count(a.chats),
             a.vault
         )
@@ -113,25 +172,55 @@ mod tests {
             question.message
         };
         says(
-            remove(&host(false, 0, &[]), false),
-            &["The server itself keeps running."],
+            remove(&host(false, 0, &[]), false, Behind::NoContainer),
+            &["the server itself is left as it is"],
         );
         says(
-            remove(&host(true, 1, &[]), false),
+            remove(&host(true, 1, &[]), false, Behind::Own),
             &[
                 "volumes are kept",
                 "1 chat it has not received comes back to this computer.",
             ],
         );
         let some = says(
-            remove(&host(true, 3, &[("Notes", 1)]), true),
+            remove(&host(true, 3, &[("Notes", 1)]), true, Behind::Own),
             &[
-                "volumes are deleted",
+                "The agent logins are deleted",
                 "2 chats it has not received come back",
-                "1 chat in \u{201c}Notes\u{201d} cannot come back",
+                "1 chat in \u{201c}Notes\u{201d} cannot come back: that vault cannot be read in full now.",
             ],
         );
-        assert!(!some.contains("kept"), "{some}");
+        assert!(!some.contains("The notes"), "{some}");
+        let mut with_vault = host(true, 0, &[]);
+        with_vault.host.data_volume = Some("writer-data".into());
+        with_vault.host.vault_volume = Some("writer-vault".into());
+        let notes = says(
+            remove(&with_vault, true, Behind::Own),
+            &["The notes in its vault are deleted for good"],
+        );
+        assert!(!notes.contains("kept"), "{notes}");
+        // what is not shown to be its own is left, and the question says so
+        for (behind, part) in [
+            (
+                Behind::Gone,
+                "To delete the volumes writer-data and writer-vault, use Docker.",
+            ),
+            (Behind::Other, "Another container has the name"),
+            (
+                Behind::Unknown,
+                "To delete it and the volumes writer-data and writer-vault, use Docker.",
+            ),
+        ] {
+            let left = says(
+                remove(&with_vault, true, behind),
+                &["nly the entry here is removed", part],
+            );
+            assert!(!left.contains("deleted for good"), "{left}");
+        }
+        // the button says what it does
+        assert_eq!(remove(&with_vault, true, Behind::Own).yes, "Remove");
+        assert_eq!(forget(&with_vault).yes, "Forget");
+        assert_eq!(replace("Studio", "127.0.0.1:8443").yes, "Replace");
         let none_back = says(
             forget(&host(true, 2, &[("Notes", 2)])),
             &["may still be running", "2 chats in \u{201c}Notes\u{201d}"],

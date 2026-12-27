@@ -14,13 +14,17 @@ import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/moc
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 import { SecretStorage } from "@features/obsidian-host/web/host/api/secret-storage";
 import { folderChoiceProblem } from "@/lib/folder-choices-client";
-import { secretErrorText, secretSaveFailedText } from "@/lib/secrets-client";
+import { secretErrorText, secretSaveFailedText, sentSecretErrorText } from "@/lib/secrets-client";
+import codes from "@shared/secret-errors.json";
 import { setFeatureSecretsClient, useFeatureSecretsStore } from "@/stores/feature-secrets-store";
 
 const client = createMockAgentClient({ goldens: goldens as unknown as Goldens });
 const fails = (e: unknown) => async () => {
   throw e;
 };
+
+/** What Rust answers for a value a server may have stored. */
+const LATE = `${codes.maybeStored}: the host did not answer in time`;
 
 const SURFACES: Record<string, (e: unknown) => unknown> = {
   "the mapping": secretErrorText,
@@ -58,7 +62,8 @@ const CASES: [unknown, string][] = [
   [new Error("EEXIST: it is there"), "it is there"],
   [{ message: "ENOENT: no such secret" }, "no such secret"],
   ["the server is away", "the server is away"],
-  ["ETIMEDOUT: the host did not answer in time", "It may have been saved: check the server."],
+  // nothing here sent a value to a server: none is spoken of
+  [LATE, "the host did not answer in time"],
 ];
 
 describe("a secret error", () => {
@@ -73,9 +78,13 @@ describe("a secret error", () => {
   });
 
   it("never says a value was not saved when that is not known", () => {
-    expect(secretSaveFailedText("KEY", "ETIMEDOUT: the host did not answer in time")).toBe(
-      '"KEY" may have been saved: check the server.',
-    );
+    for (const late of [LATE, `IO error: ${LATE}`]) {
+      expect(sentSecretErrorText(late)).toBe("It may have been saved: check the server.");
+      expect(secretSaveFailedText("KEY", late)).toBe(
+        '"KEY" may have been saved: check the server.',
+      );
+    }
+    expect(sentSecretErrorText("EIO: locked")).toBe("locked");
     expect(secretSaveFailedText("KEY", "EIO: locked")).toBe('"KEY" was not saved: locked');
   });
 });

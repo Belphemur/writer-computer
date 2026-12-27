@@ -17,8 +17,11 @@ export const commands = {
 	 */
 	serverSetups: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:server|server_setups", undefined, options),
 	serverHostUpdate: (id: string, patch: HostPatch, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_update", { id, patch }, options),
-	/** Drops the host from this computer and leaves the server itself alone. False: the user said no. */
-	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_host_remove", { id }, options),
+	/**
+	 * Drops the host from this computer and leaves the server itself alone. `None`: the user is being
+	 * asked about it already.
+	 */
+	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemovalEnd | null>("plugin:server|server_host_remove", { id }, options),
 	serverTestConnection: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostCheck>("plugin:server|server_test_connection", { id }, options),
 	serverInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostInfo>("plugin:server|server_info", { id }, options),
 	serverPair: (name: string, address: string, pin: string, hostId: string, code: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_pair", { name, address, pin, hostId, code }, options),
@@ -79,10 +82,10 @@ export const commands = {
 	 */
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
 	/**
-	 * Removes the server: its container, its volumes when `delete_volumes`, and its record here. False:
-	 * the user said no.
+	 * Removes the server: its container, its volumes when `delete_volumes`, and its record here. `None`:
+	 * the user is being asked about it already.
 	 */
-	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
+	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RemovalEnd | null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
 	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, stream: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq, stream }, options),
 	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
 	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
@@ -790,6 +793,11 @@ export type HostRecord = {
 	 *  host" with volume deletion.
 	 */
 	vaultVolume?: string | null,
+	/**
+	 *  The id of the setup that made the container, which its label names too: a container of that
+	 *  name with another label is another server's. Absent on a record from before the label.
+	 */
+	setup?: string | null,
 };
 
 /**  A configured host and what this desktop still owes it. */
@@ -925,6 +933,16 @@ export type QuestionOption = {
  *  steer, process end, the CLI withdrawing the request).
  */
 export type QuestionResolution = "answered" | "skipped" | "cancelled";
+
+/**
+ *  How a removal the user was asked about ended. A refusal is an error of the command instead: the
+ *  removal did not begin, and nothing was removed.
+ */
+export type RemovalEnd = { end: "removed" } | 
+/**  The user said no. */
+{ end: "kept" } | 
+/**  It began and failed: the entry is still there, and what it names may be half gone. */
+{ end: "failed"; error: string };
 
 /**  Why the backend is retrying a request, as a class (never the provider's own text). */
 export type RetryCause = "rate-limit" | "overloaded" | "network" | "provider";

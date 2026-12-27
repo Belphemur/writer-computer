@@ -133,3 +133,12 @@ Decided while the maintainer was away. None of these is the maintainer's word ye
 9. **The secret-entry window for a server is bound to the host id, the address and the certificate pin it was opened for.** A value goes there or nowhere. Replacing a known server's pin or host id asks in a native dialog first.
    - Why: a value typed for one server must not reach another that took its place.
    - Cost: a server that was set up again needs one confirmation, and an open window has to be opened again.
+10. **The app itself asks before a server is removed or forgotten, in a native dialog, and two servers never share a name.** No command takes a server's record from a page: only a setup or a pairing stores one.
+    - Why: a page or a plugin could otherwise remove a server, and store its own under the name the user knows. The question names the server, so the name has to say which one it is.
+    - Cost: one native dialog for each removal. A name stays taken by a server that is gone until its entry is removed, also for a setup that would use the same container.
+11. **A container is a server's own only when its label says so.** Each setup puts its id on the container as `computer.writer.setup` and in the server's record; Start, Stop, Remove and the clean-up of a failed setup compare the two. A container has one record.
+    - Why: every setup uses the same container name and, by default, the same volumes, so removing an old entry could delete the server that came after it, with the notes in its vault.
+    - Cost: a container made before there was a label (development builds only) has to be removed by hand, and Remove takes only its entry. When the container is gone, its volumes are named and have to be deleted with Docker.
+12. **A host reads no Git config of its machine** (system, global or from the environment), as it trusts none of the repository's (entry 3).
+    - Why: that config can name programs to run and files to include, and on a host nobody chose it for Writer.
+    - Cost: settings made there for Git, such as an identity, an ignore file or a credential helper, have no effect on what Writer reads.

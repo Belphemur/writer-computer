@@ -369,7 +369,7 @@ mod tests {
     }
 
     impl Confirm for Dialog {
-        fn confirm(&self, _: &str, m: &str) -> bool {
+        fn confirm(&self, _: &str, m: &str, _: &str) -> bool {
             self.asked.lock().push(m.to_string());
             self.yes
         }

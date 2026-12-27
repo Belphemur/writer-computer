@@ -42,6 +42,63 @@ pub struct HostRecord {
     /// host" with volume deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_volume: Option<String>,
+    /// The id of the setup that made the container, which its label names too: a container of that
+    /// name with another label is another server's. Absent on a record from before the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+}
+
+/// Where a setup put a server in Docker, and what it made for it: all of it on a record, or none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    pub context: Option<String>,
+    pub container: Option<String>,
+    pub data_volume: Option<String>,
+    pub vault_volume: Option<String>,
+    pub setup: Option<String>,
+}
+
+impl HostRecord {
+    pub fn set_place(&mut self, place: Place) {
+        self.context = place.context;
+        self.container = place.container;
+        self.data_volume = place.data_volume;
+        self.vault_volume = place.vault_volume;
+        self.setup = place.setup;
+    }
+
+    /// The container Writer started for this server; `None` for a server added by hand.
+    pub fn container_name(&self) -> Option<&str> {
+        self.container
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+    }
+
+    /// The volumes its setup named, each once: the data, then the vault when it is no folder.
+    pub fn volumes(&self) -> Vec<&str> {
+        let named = [&self.data_volume, &self.vault_volume];
+        let mut volumes: Vec<&str> = Vec::new();
+        for volume in named.into_iter().flatten().map(|v| v.trim()) {
+            if !volume.is_empty() && !volumes.contains(&volume) {
+                volumes.push(volume);
+            }
+        }
+        volumes
+    }
+
+    /// Whether this is the server in `(container, context)`.
+    pub fn runs_in(&self, container: &str, context: Option<&str>) -> bool {
+        self.container_name() == Some(container.trim())
+            && normalized_context(self.context.as_deref()) == normalized_context(context)
+    }
+}
+
+/// A Docker context as records are compared by it: blank and `"default"` fold to None.
+pub fn normalized_context(context: Option<&str>) -> Option<&str> {
+    context
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "default")
 }
 
 /// A configured host and what this desktop still owes it.
@@ -231,8 +288,20 @@ fn store_guard() -> std::sync::MutexGuard<'static, ()> {
     STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The one write of a whole record. A container has one record: any other that named this one's is
+/// of a server whose container is gone, and keeps nothing by which this one could be stopped or
+/// deleted. The setup that made it ends in the same write: a quit after it leaves no setup on record
+/// whose container is a server's.
 fn upsert_locked(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String> {
     let mut file = read_file(data_dir)?;
+    if let Some(container) = record.container_name() {
+        let others = file.hosts.iter_mut().filter(|h| h.id != record.id);
+        for other in others.filter(|h| h.runs_in(container, record.context.as_deref())) {
+            other.set_place(Place::default());
+        }
+    }
+    file.setups
+        .retain(|s| Some(s.as_str()) != record.setup.as_deref());
     match file.hosts.iter_mut().find(|h| h.id == record.id) {
         Some(existing) => {
             let before = std::mem::replace(existing, record.clone()).address;
@@ -274,6 +343,7 @@ fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
     write_file(data_dir, &file)
 }
 
+#[cfg(test)]
 pub fn remove(data_dir: &Path, id: &str) -> Result<(), String> {
     let _guard = store_guard();
     remove_locked(data_dir, id)
@@ -360,7 +430,8 @@ pub fn setup_began(data_dir: &Path, id: &str) -> Result<(), String> {
     write_file(data_dir, &file)
 }
 
-/// The container of the setup `id` has a record now, or is gone.
+/// The container of the setup `id` is gone, or was never made. (One that got a record ends with it,
+/// [`upsert_locked`].)
 pub fn setup_ended(data_dir: &Path, id: &str) -> Result<(), String> {
     let _guard = store_guard();
     let mut file = read_file(data_dir)?;
@@ -477,7 +548,9 @@ pub fn identity_change(
 }
 
 /// The stored record that `record` would replace. Refused when a second server would get a known
-/// one's name; two that already share a name can still be paired again.
+/// one's name; two that already share a name can still be paired again. The one answer for a setup
+/// before it begins (a record with no id: any server of that name has it), for a pairing before its
+/// code is used, and for the save.
 pub fn replaced_by(data_dir: &Path, record: &HostRecord) -> Result<Option<HostRecord>, String> {
     let hosts = load(data_dir)?;
     let previous = hosts.iter().find(|h| h.id == record.id).cloned();
@@ -488,8 +561,8 @@ pub fn replaced_by(data_dir: &Path, record: &HostRecord) -> Result<Option<HostRe
 }
 
 /// Save a host record and its device secret as one failure-atomic step: the record goes first
-/// (a failed save never touches the keychain); if the secret write fails, the previous record is
-/// restored (or the new record removed) and the old secret stays. On success, a record whose
+/// (a failed save never touches the keychain); if the secret write fails, the file is put back as it
+/// was and the old secret stays. On success, a record whose
 /// `host_id` changed drops the previous `host_id`'s secret, whether or not a new secret is given.
 /// A save that puts another server in place of a known one is refused unless it is exactly the
 /// change the user `agreed` to: what is stored can have changed while they were asked.
@@ -506,14 +579,11 @@ pub fn save_host_and_secret(
         return Err("this server changed meanwhile: try again".into());
     }
     let previous = replaced_by(data_dir, &record)?;
+    let before = read_file(data_dir)?;
     let saved = upsert_locked(data_dir, record)?;
     if let Some((token, pin)) = secret {
         if let Err(e) = store_host_secret(secrets, &saved.host_id, token, pin) {
-            let rollback = match previous {
-                Some(old) => upsert_locked(data_dir, old).map(|_| ()),
-                None => remove_locked(data_dir, &saved.id),
-            };
-            if let Err(r) = rollback {
+            if let Err(r) = write_file(data_dir, &before) {
                 log::warn!(target: "server", "rolling back the host record failed: {r}");
             }
             return Err(e);
@@ -530,7 +600,7 @@ pub fn save_host_and_secret(
 }
 
 /// Remove a host record and its device secret as one failure-atomic step: the record goes first
-/// (a failed save leaves the secret intact); if the secret removal fails the record is restored,
+/// (a failed save leaves the secret intact); if the secret removal fails the file is put back,
 /// so neither an orphan secret nor a credential-less record is left behind.
 pub fn remove_host_and_secret(
     data_dir: &Path,
@@ -541,9 +611,10 @@ pub fn remove_host_and_secret(
     let Some(host) = find(data_dir, id)? else {
         return remove_locked(data_dir, id);
     };
+    let before = read_file(data_dir)?;
     remove_locked(data_dir, id)?;
     if let Err(e) = remove_host_secret(secrets, &host.host_id) {
-        if let Err(r) = upsert_locked(data_dir, host) {
+        if let Err(r) = write_file(data_dir, &before) {
             log::warn!(target: "server", "restoring the host record failed: {r}");
         }
         return Err(e);
@@ -659,7 +730,50 @@ mod tests {
             container: None,
             data_volume: None,
             vault_volume: None,
+            setup: None,
         }
+    }
+
+    fn placed(id: &str, context: Option<&str>, setup: &str) -> HostRecord {
+        let mut host = record(id);
+        host.name = format!("Studio {id}");
+        host.host_id = format!("h-{id}");
+        host.set_place(Place {
+            context: context.map(str::to_string),
+            container: Some("writer-server".into()),
+            data_volume: Some("writer-data".into()),
+            vault_volume: Some("writer-vault".into()),
+            setup: Some(setup.into()),
+        });
+        host
+    }
+
+    /// The save of a server takes the container from every record that named it, and ends its setup;
+    /// one that failed changes neither.
+    #[test]
+    fn a_container_has_one_record_and_its_setup_ends_with_it() {
+        use crate::plugin_secrets::Flaky;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let flaky = Flaky::default();
+        let secrets = PluginSecrets::new(Box::new(flaky.clone()));
+        let elsewhere = placed("other", Some("ssh://builder"), "s-other");
+        upsert(data, elsewhere.clone()).unwrap();
+        upsert(data, placed("a", Some("default"), "s-a")).unwrap();
+        setup_began(data, "s-b").unwrap();
+        setup_began(data, "s-c").unwrap();
+        let before = std::fs::read(path(data)).unwrap();
+        let b = placed("b", None, "s-b");
+        *flaky.fail_set.lock() = Some("locked".into());
+        save_host_and_secret(data, &secrets, b.clone(), Some(("tok", "pin"))).unwrap_err();
+        assert_eq!(std::fs::read(path(data)).unwrap(), before);
+        *flaky.fail_set.lock() = None;
+        save_host_and_secret(data, &secrets, b.clone(), Some(("tok", "pin"))).unwrap();
+        let mut a = placed("a", None, "s-a");
+        a.set_place(Place::default());
+        assert_eq!(load(data).unwrap(), vec![elsewhere, a, b]);
+        assert!(!is_unfinished_setup(data, "s-b").unwrap());
+        assert!(is_unfinished_setup(data, "s-c").unwrap());
     }
 
     #[test]

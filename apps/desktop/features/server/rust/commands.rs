@@ -8,8 +8,8 @@ use super::control::{
     self, AgentsInstallReply, CredentialsStatusReply, GatewayStatus, HostAgent, HostInfo, LogLine,
     CREDENTIALS_PUT, HOST_INFO, INSTALL, SHORT,
 };
-use super::questions::{self, Question};
-use super::store::{self, HostRecord, HostSummary};
+use super::questions::{self, Behind, Question};
+use super::store::{self, normalized_context, HostRecord, HostSummary};
 use crate::commands::blocking;
 use crate::control::commands::{
     CredentialsDeleteReply, ListedSecret, SecretsDeleteArgs, SecretsPutArgs,
@@ -355,44 +355,62 @@ pub async fn server_setups<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Vec<S
     blocking(move || Ok(connections_of(&app)?.setups())).await
 }
 
-/// The user's answer to `question` about `host` in the native dialog. One at a time per server, and
-/// one that `stop` ends is a no: what the dialog still on the screen answers is not read.
-fn ask_user<R: Runtime>(
+/// The one dialog about `host`, while it is held. `None`: another one about it is open already.
+fn question_about<R: Runtime>(
     app: &tauri::AppHandle<R>,
     host: &HostRecord,
+) -> Result<Option<super::connections::Operating>, AppError> {
+    let keys = [&host.id, &host.host_id].map(|id| OperationKey::Question(id.clone()));
+    connections_of(app)?.begin_question(keys.into())
+}
+
+/// The user's answer to `question` in the native dialog; `held` is what keeps another one about the
+/// same server away. One that `stop` or the end of the feature ends is a no: what the dialog still
+/// on the screen answers is not read.
+fn ask_user<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    _held: &super::connections::Operating,
     question: Question,
     stop: &StopSignal,
 ) -> Result<bool, AppError> {
-    let registry = connections_of(app)?;
-    let keys = [&host.id, &host.host_id].map(|id| OperationKey::Question(id.clone()));
-    let _only = registry.operate(Operation::Ask, keys.into())?;
     let confirm = app
         .try_state::<crate::commands::confirm::ConfirmPort>()
         .ok_or_else(|| AppError::Refused(crate::secret_confirm::UNAVAILABLE.into()))?
         .0
         .clone();
-    let ask = move || confirm.confirm(question.title, &question.message);
-    Ok(registry.ask_until_stopped(stop, ask).unwrap_or(false))
+    let ask = move || confirm.confirm(question.title, &question.message, question.yes);
+    let answer = connections_of(app)?.ask_user_until_stopped(stop, ask);
+    Ok(answer.unwrap_or(false))
 }
 
+/// What the user said yes to in one pairing: its next try does not ask again.
+pub(crate) type Agreed = parking_lot::Mutex<Option<store::IdentityChange>>;
+
 /// The user's yes to `record` (and `pin`) taking the place of a server this desktop knows; `None`
-/// when it takes nobody's. The save checks the answer against what is stored then
-/// ([`store::save_host_and_secret`]).
+/// when it takes nobody's. Asked once for one change (`agreed`). The save checks the answer against
+/// what is stored then ([`store::save_host_and_secret`]).
 pub(crate) fn agreed_identity<R: Runtime>(
     app: &tauri::AppHandle<R>,
     record: &HostRecord,
     pin: Option<&str>,
     stop: &StopSignal,
+    agreed: &Agreed,
 ) -> Result<Option<store::IdentityChange>, AppError> {
     let change =
         store::identity_change(&app_data(app)?, &*secrets_of(app)?, record, pin).map_err(io_err)?;
     let Some(change) = change else {
         return Ok(None);
     };
+    if agreed.lock().as_ref() == Some(&change) {
+        return Ok(Some(change));
+    }
+    let held = question_about(app, record)?
+        .ok_or_else(|| AppError::Refused(Operation::Ask.running().into()))?;
     let question = questions::replace(&change.server, &record.address);
-    if !ask_user(app, record, question, stop)? {
+    if !ask_user(app, &held, question, stop)? {
         return Err(AppError::Refused("The server was not replaced.".into()));
     }
+    *agreed.lock() = Some(change.clone());
     Ok(Some(change))
 }
 
@@ -457,22 +475,39 @@ pub async fn server_host_update<R: Runtime>(
     .await
 }
 
-/// Drops the host from this computer and leaves the server itself alone. False: the user said no.
+/// How a removal the user was asked about ended. A refusal is an error of the command instead: the
+/// removal did not begin, and nothing was removed.
+#[derive(Debug, Serialize, specta::Type)]
+#[serde(tag = "end", rename_all = "lowercase")]
+pub enum RemovalEnd {
+    Removed,
+    /// The user said no.
+    Kept,
+    /// It began and failed: the entry is still there, and what it names may be half gone.
+    Failed {
+        error: AppError,
+    },
+}
+
+/// Drops the host from this computer and leaves the server itself alone. `None`: the user is being
+/// asked about it already.
 #[tauri::command]
 pub async fn server_host_remove<R: Runtime>(
     id: String,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<bool, AppError> {
+) -> Result<Option<RemovalEnd>, AppError> {
     let window = webview.label().to_string();
     blocking(move || {
         let removal = Removal {
             what: Operation::Forget,
-            question: &questions::forget,
+            // Docker is not asked: this is the way out when it does not answer
+            behind: &|_| Ok(Behind::NoContainer),
+            question: &|host, _| questions::forget(host),
             window: &window,
         };
-        remove_on_yes(&app, &id, removal, |data, secrets| {
-            store::remove_host_and_secret(data, secrets, &id).map_err(io_err)
+        remove_on_yes(&app, &id, removal, |data, secrets, host, _| {
+            store::remove_host_and_secret(data, secrets, &host.id).map_err(io_err)
         })
     })
     .await
@@ -491,6 +526,22 @@ fn stored_connection<R: Runtime>(
         .ok_or_else(|| AppError::Refused("this host has no stored device token".into()))?;
     let (device_id, device_name) = device_identity(app)?;
     Ok((host, secret.token, secret.pin, device_id, device_name))
+}
+
+/// How the error of a sent value begins that the server may have stored
+/// (`shared/secret-errors.json`; the page reads the same file).
+pub(crate) fn maybe_stored() -> &'static str {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Codes {
+        maybe_stored: String,
+    }
+    static CODES: std::sync::OnceLock<Codes> = std::sync::OnceLock::new();
+    let codes = CODES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/secret-errors.json"))
+            .expect("shared/secret-errors.json")
+    });
+    &codes.maybe_stored
 }
 
 /// A server as it was when something for it began: a value typed, printed or exported later goes to
@@ -560,8 +611,8 @@ impl Target {
     }
 
     /// Send a value that was given for this server: refused when the record names another one now.
-    /// A server that did not answer in time may have stored it: that error begins with `ETIMEDOUT`,
-    /// so nobody is told that it was not.
+    /// A server that did not answer in time may have stored it: that error begins with
+    /// [`maybe_stored`], so nobody is told that it was not.
     fn send_value<R: Runtime, A: Serialize>(
         &self,
         app: &tauri::AppHandle<R>,
@@ -581,7 +632,7 @@ impl Target {
             .map(|_| ())
             .map_err(|e| {
                 AppError::Refused(match e.code {
-                    ControlErrorCode::Timeout => format!("ETIMEDOUT: {}", e.message),
+                    ControlErrorCode::Timeout => format!("{}: {}", maybe_stored(), e.message),
                     _ => e.message,
                 })
             })
@@ -695,32 +746,26 @@ fn paired_record(host_id: &str, name: &str, address: &str) -> HostRecord {
         container: None,
         data_volume: None,
         vault_volume: None,
+        setup: None,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_paired<R: Runtime>(
     app: &tauri::AppHandle<R>,
     paired: &control::Paired,
     name: String,
     address: String,
     pin: String,
-    context: Option<String>,
-    container: Option<String>,
-    data_volume: Option<String>,
-    vault_volume: Option<String>,
+    place: store::Place,
     agreed: Option<&store::IdentityChange>,
 ) -> Result<HostRecord, String> {
-    let record = HostRecord {
+    let mut record = HostRecord {
         device_id: paired.host_device_id.clone(),
         version: paired.host_version.clone(),
         last_seen: Some(crate::features::recovery::now_ms() as f64),
-        context,
-        container,
-        data_volume,
-        vault_volume,
         ..paired_record(&paired.host_id, &name, &address)
     };
+    record.set_place(place);
     let secret = Some((paired.token.as_str(), pin.as_str()));
     let saved = save_host(app, record, secret, agreed)?;
     let data = app_data(app).map_err(|e| e.to_string())?;
@@ -739,11 +784,9 @@ fn pair_and_store<R: Runtime>(
     pin: String,
     expected_host_id: String,
     code: String,
-    context: Option<String>,
-    container: Option<String>,
-    data_volume: Option<String>,
-    vault_volume: Option<String>,
+    place: store::Place,
     stop: &StopSignal,
+    agreed: &Agreed,
 ) -> Result<HostRecord, ControlError> {
     let (device_id, device_name) =
         device_identity(app).map_err(|e| ControlError::internal(e.to_string()))?;
@@ -752,8 +795,8 @@ fn pair_and_store<R: Runtime>(
     let expected = paired_record(&expected_host_id, &name, &address);
     let data = app_data(app).map_err(|e| ControlError::internal(e.to_string()))?;
     store::replaced_by(&data, &expected).map_err(refused)?;
-    let agreed =
-        agreed_identity(app, &expected, Some(&pin), stop).map_err(|e| refused(e.to_string()))?;
+    let agreed = agreed_identity(app, &expected, Some(&pin), stop, agreed)
+        .map_err(|e| refused(e.to_string()))?;
     let stopped = || ControlError::new(ControlErrorCode::Conflict, STOPPED);
     if stop.is_stopped() {
         return Err(stopped());
@@ -801,10 +844,7 @@ fn pair_and_store<R: Runtime>(
         name,
         address.clone(),
         pin.clone(),
-        context,
-        container,
-        data_volume,
-        vault_volume,
+        place,
         agreed.as_ref(),
     ) {
         Ok(saved) => saved,
@@ -859,11 +899,9 @@ pub async fn server_pair<R: Runtime>(
             pin.trim().to_string(),
             host_id.trim().to_string(),
             code.trim().to_string(),
-            None,
-            None,
-            None,
-            None,
+            store::Place::default(),
             &StopSignal::default(),
+            &Agreed::default(),
         )
         .map_err(control_err)?;
         hosts_changed(&app);
@@ -939,24 +977,11 @@ pub(crate) fn pinned_context(context: Option<&str>) -> String {
         .to_string()
 }
 
-/// A Docker context as the server commands compare it: blank and `"default"` fold to None.
-pub(crate) fn normalized_context(context: Option<&str>) -> Option<&str> {
-    context
-        .map(str::trim)
-        .filter(|c| !c.is_empty() && *c != "default")
-}
-
 /// Whether a stored host record already owns `(container, context)`: a refused Start or an
 /// aborted setup never stores a diagnosis under a managed host's name, which would shadow its
 /// live logs.
 pub(crate) fn container_is_managed(data: &Path, container: &str, context: Option<&str>) -> bool {
-    store::load(data).is_ok_and(|hosts| hosts.iter().any(|h| runs_in(h, container, context)))
-}
-
-/// Whether `host` is the server in `(container, context)`.
-fn runs_in(host: &HostRecord, container: &str, context: Option<&str>) -> bool {
-    host.container.as_deref().map(str::trim) == Some(container)
-        && normalized_context(host.context.as_deref()) == normalized_context(context)
+    store::load(data).is_ok_and(|hosts| hosts.iter().any(|h| h.runs_in(container, context)))
 }
 
 /// Store one failed start's bounded error reason when the container's own logs were not
@@ -1705,6 +1730,70 @@ fn container_exists(docker: &Docker, container: &str) -> Result<bool, AppError> 
     Ok(!out.stdout.trim().is_empty())
 }
 
+/// How Docker says that a container is not there. Never "no such" alone: a machine whose name does
+/// not resolve ("no such host") says nothing about its containers.
+const NO_CONTAINER: &[&str] = &["no such container", "no such object"];
+
+/// Who made a container, as its label says ([`SETUP_LABEL`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Maker {
+    /// There is no such container.
+    Gone,
+    /// It has no label: Writer did not make it, or made it before there was one.
+    Unnamed,
+    Setup(String),
+}
+
+/// An error: Docker did not say, so nothing is known.
+fn maker_of(docker: &Docker, container: &str) -> Result<Maker, AppError> {
+    let format = format!("{{{{index .Config.Labels \"{SETUP_LABEL}\"}}}}");
+    let args = ["inspect", "-f", &format, "--type", "container", container].map(String::from);
+    let out = docker.run(&args, Duration::from_secs(10))?;
+    if !out.ok() {
+        return if docker_step_ok(&out, NO_CONTAINER) {
+            Ok(Maker::Gone)
+        } else {
+            Err(docker_failure("Docker did not answer", &out))
+        };
+    }
+    Ok(match out.stdout.trim() {
+        "" | "<no value>" => Maker::Unnamed,
+        setup => Maker::Setup(setup.to_string()),
+    })
+}
+
+/// What is behind the container name of `host` now.
+pub(crate) fn behind(host: &HostRecord) -> Result<Behind, AppError> {
+    behind_in(&Docker::of(host), host)
+}
+
+fn behind_in(docker: &Docker, host: &HostRecord) -> Result<Behind, AppError> {
+    let Some(container) = host.container_name() else {
+        return Ok(Behind::NoContainer);
+    };
+    Ok(
+        match (maker_of(docker, container)?, host.setup.as_deref()) {
+            // in a context that is only guessed, a container that is missing may be on another machine
+            (Maker::Gone, _) if !has_context(host) => Behind::Unknown,
+            (Maker::Gone, _) => Behind::Gone,
+            (Maker::Setup(id), Some(own)) if id == own => Behind::Own,
+            (Maker::Unnamed, None) => Behind::Unknown,
+            _ => Behind::Other,
+        },
+    )
+}
+
+/// Refused when the container `host` names is another server's now.
+fn is_not_anothers(docker: &Docker, host: &HostRecord) -> Result<(), AppError> {
+    match behind_in(docker, host)? {
+        Behind::Other => Err(AppError::Refused(format!(
+            "The container {} belongs to another server now. Nothing was done to it.",
+            host.container_name().unwrap_or_default()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// One idempotent Docker step: exit 0, or a non-zero exit whose stderr is Docker's own
 /// "already gone" message for the object kind (`No such container`/`No such volume`). A missing
 /// container or volume is success so a retried Remove reaches `remove_host_and_secret`; any real
@@ -1728,19 +1817,21 @@ fn has_context(host: &HostRecord) -> bool {
         .is_some_and(|c| !c.trim().is_empty())
 }
 
-/// Stop or remove the host's container. "No such container" is success only in a recorded
-/// context: in a guessed one the server may still run on another machine.
+/// Stop or remove the host's container, unless it is another server's now. "No such container" is
+/// success only in a recorded context: in a guessed one the server may still run on another machine.
 fn container_step(
     host: &HostRecord,
     container: &str,
     args: &[String],
     failed: &str,
 ) -> Result<(), AppError> {
-    let out = docker_run(host.context.as_deref(), args, Duration::from_secs(60))?;
+    let docker = Docker::of(host);
+    is_not_anothers(&docker, host)?;
+    let out = docker.run(args, Duration::from_secs(60))?;
     if out.ok() {
         return Ok(());
     }
-    if !docker_step_ok(&out, &["no such container"]) {
+    if !docker_step_ok(&out, NO_CONTAINER) {
         return Err(docker_failure(failed, &out));
     }
     match not_in_guessed_context(host, container, &out) {
@@ -1755,7 +1846,7 @@ fn not_in_guessed_context(
     container: &str,
     out: &crate::process_run::Output,
 ) -> Option<AppError> {
-    let missing = !out.ok() && docker_step_ok(out, &["no such container"]);
+    let missing = !out.ok() && docker_step_ok(out, NO_CONTAINER);
     (missing && !has_context(host)).then(|| {
         AppError::Refused(format!(
             "No container named {container} in the default Docker context, and this server's own context was not recorded. Look for {container} with the Docker CLI."
@@ -1942,11 +2033,7 @@ fn docker_run(
     args: &[String],
     timeout: Duration,
 ) -> Result<crate::process_run::Output, AppError> {
-    let docker = Docker {
-        context: context.map(str::to_string),
-        stop: CancelToken::default(),
-    };
-    docker.run(args, timeout)
+    Docker::in_context(context).run(args, timeout)
 }
 
 /// Docker in one context, for calls that `stop` ends at once.
@@ -1957,6 +2044,18 @@ struct Docker {
 }
 
 impl Docker {
+    /// With nothing to stop it.
+    fn in_context(context: Option<&str>) -> Self {
+        Self {
+            context: context.map(str::to_string),
+            stop: CancelToken::default(),
+        }
+    }
+
+    fn of(host: &HostRecord) -> Self {
+        Self::in_context(host.context.as_deref())
+    }
+
     fn run(
         &self,
         args: &[String],
@@ -2259,7 +2358,7 @@ fn remove_container(context: Option<&str>, container: &str) -> bool {
     for args in [docker_stop_args(container), docker_remove_args(container)] {
         gone = false;
         match docker_run(context, &args, Duration::from_secs(60)) {
-            Ok(out) if docker_step_ok(&out, &["no such container"]) => gone = true,
+            Ok(out) if docker_step_ok(&out, NO_CONTAINER) => gone = true,
             Ok(out) => log::warn!(
                 target: "server",
                 "cleaning up the failed server container failed ({}, exit {})",
@@ -2308,9 +2407,11 @@ pub enum StartOf {
 
 /// What an operation on `host` holds: the record, and the container it names.
 fn operation_keys(host: &HostRecord) -> Vec<OperationKey> {
-    let container = host.container.as_deref().filter(|c| !c.trim().is_empty());
     let mut keys = vec![OperationKey::Host(host.id.clone())];
-    keys.extend(container.map(|c| container_key(host.context.as_deref(), c)));
+    keys.extend(
+        host.container_name()
+            .map(|c| container_key(host.context.as_deref(), c)),
+    );
     keys
 }
 
@@ -2427,26 +2528,40 @@ impl<'a, R: Runtime> Start<'a, R> {
     }
 
     /// A new server that did not come up leaves no container, and its reason for "Show logs". One
-    /// the user stopped has no reason to show. `made` says whether `docker run` had answered.
+    /// the user stopped has no reason to show. `made` says whether `docker run` had answered. Only
+    /// the container of this `setup` is logged and removed: another one can have come to that name
+    /// since it was looked at.
     fn clean_up(&self, data: &Path, setup: &str, reason: &AppError, made: Made) {
         let context = self.docker.context.as_deref();
-        if !self.only.stop.is_stopped() && !capture_failed_logs(data, context, self.container) {
+        let docker = Docker::in_context(context);
+        // `None`: Docker did not say
+        let is_there = || match maker_of(&docker, self.container) {
+            Ok(maker) => Some(maker == Maker::Setup(setup.to_string())),
+            Err(e) => {
+                log::warn!(target: "server", "the container of a failed start could not be looked at: {e}");
+                None
+            }
+        };
+        let there = is_there();
+        if !self.only.stop.is_stopped()
+            && !(there == Some(true) && capture_failed_logs(data, context, self.container))
+        {
             store_failed_reason(data, context, self.container, &reason.to_string());
         }
-        let gone = remove_container(context, self.container);
+        let gone = match there {
+            Some(true) => remove_container(context, self.container),
+            Some(false) => true,
+            None => false,
+        };
         match made {
             Made::Answered if gone => forget_setup(data, setup),
             Made::Answered => {}
             // Docker may still make the container of a command that was cut: it is looked for again,
             // and one that comes later still is known by its setup, which stays on record
             Made::Cut => {
-                let docker = Docker {
-                    context: self.docker.context.clone(),
-                    stop: CancelToken::default(),
-                };
                 for _ in 0..LATE_LOOKS {
                     std::thread::sleep(LATE_LOOK);
-                    if container_exists(&docker, self.container).unwrap_or(false) {
+                    if is_there() == Some(true) {
                         remove_container(context, self.container);
                     }
                 }
@@ -2474,7 +2589,7 @@ enum Made {
 const LATE_LOOKS: u32 = 2;
 const LATE_LOOK: Duration = Duration::from_secs(1);
 
-/// The setup's container has a record, or is gone: a later one of that name is not its own.
+/// The setup's container is gone, or was never made: a later one of that name is not its own.
 fn forget_setup(data: &Path, setup: &str) {
     if let Err(e) = store::setup_ended(data, setup) {
         log::warn!(target: "server", "a setup that ended is still on record: {e}");
@@ -2491,13 +2606,11 @@ fn unfinished_setup_of(
     if container_is_managed(data, container, docker.context.as_deref()) {
         return Ok(None);
     }
-    let format = format!("{{{{index .Config.Labels \"{SETUP_LABEL}\"}}}}");
-    let args = ["inspect", "-f", &format, container].map(String::from);
-    let out = docker.run(&args, Duration::from_secs(10))?;
-    let setup = out.stdout.trim();
-    let left =
-        out.ok() && !setup.is_empty() && store::is_unfinished_setup(data, setup).map_err(io_err)?;
-    Ok(left.then(|| setup.to_string()))
+    let Maker::Setup(setup) = maker_of(docker, container)? else {
+        return Ok(None);
+    };
+    let left = store::is_unfinished_setup(data, &setup).map_err(io_err)?;
+    Ok(left.then_some(setup))
 }
 
 /// The container name is free and the image is here (pulled when it was not). A container that a
@@ -2568,7 +2681,7 @@ const REACH_TRIES: u32 = 3;
 /// failed says nothing, unless the container is gone.
 fn container_stopped(out: &crate::process_run::Output, restarts: u32) -> bool {
     if !out.ok() {
-        return out.stderr.to_lowercase().contains("no such");
+        return docker_step_ok(out, NO_CONTAINER);
     }
     let mut state = out.stdout.split_whitespace();
     let running = state.next() == Some("true");
@@ -2726,10 +2839,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         });
         // before anything slow: a Stop finds the start from here on
         let start = Start::begin(&app, &window, context.as_deref(), SETUP_CONTAINER, None)?;
-        // said before the image is pulled; the server this container was before may keep its name
-        let mut others = store::load(&data).map_err(io_err)?;
-        others.retain(|h| !runs_in(h, SETUP_CONTAINER, context.as_deref()));
-        store::name_is_free(&others, &paired_record("", &name, "")).map_err(AppError::Refused)?;
+        // said before the image is pulled; the host id, which may be a known server's, comes later
+        store::replaced_by(&data, &paired_record("", &name, "")).map_err(AppError::Refused)?;
         let data_volume = input
             .data_volume
             .map(|s| s.trim().to_string())
@@ -2818,6 +2929,14 @@ pub async fn server_start_and_pair<R: Runtime>(
         // (so "Show logs" still has the diagnosis after the container is gone) and removes it.
         let (progress, docker) = (start.progress.clone(), start.docker.clone());
         let stop = start.only.stop.clone();
+        let place = store::Place {
+            context,
+            container: Some(container.clone()),
+            data_volume: Some(data_volume),
+            vault_volume,
+            setup: Some(setup.clone()),
+        };
+        let agreed = Agreed::default();
         let outcome = start.wait(0, move || {
             progress.at(StartPhase::Pair);
             pair_once(&docker, &container, |pin, host_id, code| {
@@ -2828,17 +2947,15 @@ pub async fn server_start_and_pair<R: Runtime>(
                     pin,
                     host_id,
                     code,
-                    context.clone(),
-                    Some(container.clone()),
-                    Some(data_volume.clone()),
-                    vault_volume.clone(),
+                    place.clone(),
                     &stop,
+                    &agreed,
                 )
             })
         });
-        match &outcome {
-            Ok(_) => forget_setup(&data, &setup),
-            Err(e) => start.clean_up(&data, &setup, e, Made::Answered),
+        // one that is stored ended the setup in the same write
+        if let Err(e) = &outcome {
+            start.clean_up(&data, &setup, e, Made::Answered);
         }
         start.end(outcome)
     })
@@ -2873,7 +2990,7 @@ pub(crate) fn stop_host_in(
     let host = store::find(data, id)
         .map_err(io_err)?
         .ok_or_else(|| AppError::NotFound("host".into()))?;
-    if let Some(container) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
+    if let Some(container) = host.container_name() {
         container_step(
             &host,
             container,
@@ -2916,15 +3033,9 @@ pub async fn server_start_host<R: Runtime>(
         let host = store::find(&app_data(&app)?, &id)
             .map_err(io_err)?
             .ok_or_else(|| AppError::NotFound("host".into()))?;
-        let container = host
-            .container
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .ok_or_else(|| {
-                AppError::Refused(
-                    "Writer did not set up this server: start it on its machine".into(),
-                )
-            })?;
+        let container = host.container_name().ok_or_else(|| {
+            AppError::Refused("Writer did not set up this server: start it on its machine".into())
+        })?;
         let context = host.context.as_deref();
         let start = Start::begin(&app, &window, context, container, Some(&host))?;
         let up = start_stored(&start, &host);
@@ -2940,6 +3051,7 @@ pub async fn server_start_host<R: Runtime>(
 
 /// `docker start`, until the server answers.
 fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(), AppError> {
+    is_not_anothers(&start.docker, host)?;
     let started = start.run(&["start".into(), start.container.to_string()])?;
     if !started.ok() {
         return Err(not_in_guessed_context(host, start.container, &started)
@@ -2967,96 +3079,81 @@ fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(
     })
 }
 
+/// Takes the entry off this computer, and before it what is shown to be the server's own: the
+/// container its setup made and, when `delete_volumes`, the volumes it named. `behind` is what the
+/// user was told is there. In every other case Docker is not touched: the container can be another
+/// server's by now, and the volumes with it (their names are the same for every setup), or be on
+/// another machine (issue #121 S2, decision 4).
 pub(crate) fn remove_host_in(
     data: &Path,
     secrets: &PluginSecrets,
-    id: &str,
+    host: &HostRecord,
     delete_volumes: bool,
+    behind: Behind,
 ) -> Result<(), AppError> {
-    let host = store::find(data, id).map_err(io_err)?;
-    let Some(host) = host else {
-        return store::remove(data, id).map_err(io_err);
-    };
-    let container = host.container.as_deref().filter(|c| !c.trim().is_empty());
-    // an old record that names no context: never guess one and delete volumes, or stop a container,
-    // on another machine (issue #121 S2, decision 4)
-    if delete_volumes && !has_context(&host) {
-        return Err(AppError::Refused(
-            "This host has no Docker context recorded; delete its volumes from the Docker CLI after choosing the right context.".into(),
-        ));
-    }
-    // Docker is touched only when this record carries the Docker metadata it names: a
-    // manually added host must never run `docker rm` against a default container name.
-    if let Some(container) = container {
+    if let Some(container) = host.container_name().filter(|_| behind == Behind::Own) {
         // Stop first so the host gets its shutdown budget instead of `rm -f`'s immediate SIGKILL.
         container_step(
-            &host,
+            host,
             container,
             &docker_stop_args(container),
             "the server container could not be stopped",
         )?;
         container_step(
-            &host,
+            host,
             container,
             &docker_remove_args(container),
             "the server container could not be removed",
         )?;
-    }
-    if delete_volumes {
-        let mut volumes: Vec<(&str, &str)> = Vec::new();
-        if let Some(volume) = host
-            .data_volume
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            volumes.push((volume, "data"));
-        }
-        if let Some(volume) = host
-            .vault_volume
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            if volumes.iter().all(|(seen, _)| *seen != volume) {
-                volumes.push((volume, "vault"));
-            }
-        }
-        for (volume, what) in volumes {
-            let out = docker_run(
-                host.context.as_deref(),
-                &docker_volume_rm_args(volume),
-                Duration::from_secs(30),
-            )?;
-            if !docker_step_ok(&out, &["no such volume"]) {
-                return Err(docker_failure(
-                    &format!("the server {what} volume could not be removed"),
-                    &out,
-                ));
-            }
+        if delete_volumes {
+            remove_volumes(host)?;
         }
     }
-    store::remove_host_and_secret(data, secrets, id).map_err(io_err)
+    store::remove_host_and_secret(data, secrets, &host.id).map_err(io_err)
 }
 
-/// Removes the server: its container, its volumes when `delete_volumes`, and its record here. False:
-/// the user said no.
+/// Deletes the volumes of a server whose container was just removed. With the container goes what
+/// shows that they are its own, so a later try deletes none: the error names those that are left.
+fn remove_volumes(host: &HostRecord) -> Result<(), AppError> {
+    let docker = Docker::of(host);
+    let (mut left, mut why) = (Vec::new(), None);
+    for volume in host.volumes() {
+        let failed = match docker.run(&docker_volume_rm_args(volume), Duration::from_secs(30)) {
+            Ok(out) if docker_step_ok(&out, &["no such volume"]) => continue,
+            Ok(out) => docker_failure("Docker did not delete it", &out),
+            Err(e) => e,
+        };
+        left.push(volume);
+        why.get_or_insert(failed);
+    }
+    match why {
+        None => Ok(()),
+        Some(why) => Err(AppError::Refused(format!(
+            "The container is removed, but {} could not be deleted. Delete it with Docker. {why}",
+            left.join(" and ")
+        ))),
+    }
+}
+
+/// Removes the server: its container, its volumes when `delete_volumes`, and its record here. `None`:
+/// the user is being asked about it already.
 #[tauri::command]
 pub async fn server_remove_host<R: Runtime>(
     id: String,
     delete_volumes: bool,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<bool, AppError> {
+) -> Result<Option<RemovalEnd>, AppError> {
     let window = webview.label().to_string();
     blocking(move || {
         let removal = Removal {
             what: Operation::Remove,
-            question: &|host| questions::remove(host, delete_volumes),
+            behind: &behind,
+            question: &|host, behind| questions::remove(host, delete_volumes, behind),
             window: &window,
         };
-        remove_on_yes(&app, &id, removal, |data, secrets| {
-            remove_host_in(data, secrets, &id, delete_volumes)
+        remove_on_yes(&app, &id, removal, |data, secrets, host, behind| {
+            remove_host_in(data, secrets, host, delete_volumes, behind)
         })
     })
     .await
@@ -3094,7 +3191,9 @@ fn restart_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
 /// One way to take a server off this computer.
 struct Removal<'a> {
     what: Operation,
-    question: &'a dyn Fn(&HostSummary) -> Question,
+    /// Looks at what the removal would act on.
+    behind: &'a dyn Fn(&HostRecord) -> Result<Behind, AppError>,
+    question: &'a dyn Fn(&HostSummary, Behind) -> Question,
     /// The window that asked for it.
     window: &'a str,
 }
@@ -3104,13 +3203,14 @@ struct Removal<'a> {
 /// goes frees its name for another server, so no page may take one off by itself. The host's
 /// connection is closed meanwhile; a removal that failed leaves the host, and its connection with
 /// it. The operation is held to the end: no start, stop or move of a chat begins on a host that is
-/// going. False: the user said no.
+/// going. What is behind the record's container is looked at before the question, which says it, and
+/// again after the yes: the removal does what the user was told, or does not begin.
 fn remove_on_yes<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
     removal: Removal<'_>,
-    remove: impl FnOnce(&Path, &PluginSecrets) -> Result<(), AppError>,
-) -> Result<bool, AppError> {
+    remove: impl FnOnce(&Path, &PluginSecrets, &HostRecord, Behind) -> Result<(), AppError>,
+) -> Result<Option<RemovalEnd>, AppError> {
     let (data, registry) = (app_data(app)?, connections_of(app)?);
     let id = id.trim();
     let stored = || -> Result<Option<HostSummary>, AppError> {
@@ -3119,45 +3219,57 @@ fn remove_on_yes<R: Runtime>(
         Ok(hosts.pop())
     };
     // what the user is asked about, and what the removal then works on
-    let subject = |host: &HostSummary| {
+    let subject = |host: &HostSummary, behind: Behind| {
         (
-            (removal.question)(host),
+            (removal.question)(host, behind),
             host.host.host_id.clone(),
             operation_keys(&host.host),
+            behind,
         )
     };
     // gone already: there is nothing to ask about
     let Some(host) = stored()? else {
-        return Ok(true);
+        return Ok(Some(RemovalEnd::Removed));
     };
-    let asked = subject(&host);
-    let keys = asked.2.clone();
+    let keys = operation_keys(&host.host);
     // nothing a yes could not act on is asked
     registry.check_free(&keys)?;
-    if !ask_user(app, &host.host, asked.0.clone(), &StopSignal::default())? {
-        return Ok(false);
+    let Some(held) = question_about(app, &host.host)? else {
+        return Ok(None);
+    };
+    // Docker did not answer: the most the removal can do is what the user is asked about, and the
+    // removal itself then says why it failed
+    let told = (removal.behind)(&host.host).unwrap_or(Behind::Own);
+    let asked = subject(&host, told);
+    if !ask_user(app, &held, asked.0.clone(), &StopSignal::default())? {
+        return Ok(Some(RemovalEnd::Kept));
     }
     let _only = registry.operate(removal.what, keys)?;
-    match stored()? {
-        None => return Ok(true),
-        Some(now) if subject(&now) == asked => {}
-        Some(_) => {
-            return Err(AppError::Refused(
-                "This server changed meanwhile. Nothing was removed: try again.".into(),
-            ))
-        }
+    let Some(now) = stored()? else {
+        return Ok(Some(RemovalEnd::Removed));
+    };
+    let behind = (removal.behind)(&now.host);
+    if subject(&now, *behind.as_ref().unwrap_or(&told)) != asked {
+        return Err(AppError::Refused(
+            "This server changed meanwhile. Nothing was removed: try again.".into(),
+        ));
     }
     registry.remove(id);
-    let done = registry
-        .leave_none_waiting(app, &data, id, removal.window)
-        .and_then(|()| remove(&data, &*secrets_of(app)?));
-    if done.is_err() {
-        restart_host_connection(app, id);
-    } else {
+    let left = registry.leave_none_waiting(app, &data, id, removal.window);
+    let done = left.map(|()| {
+        let secrets = secrets_of(app)?;
+        remove(&data, &secrets, &now.host, behind?)
+    });
+    if let Ok(Ok(())) = done {
         // stopping the container can take a minute: a call meanwhile connected again
         registry.remove(id);
+    } else {
+        restart_host_connection(app, id);
     }
-    done.map(|()| true)
+    Ok(Some(match done? {
+        Ok(()) => RemovalEnd::Removed,
+        Err(error) => RemovalEnd::Failed { error },
+    }))
 }
 
 /// Every configured host, when the feature starts. A host that is down costs its backoff.

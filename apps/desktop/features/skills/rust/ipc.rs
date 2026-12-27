@@ -2577,7 +2577,7 @@ pub(crate) mod tests {
             );
             struct Yes;
             impl crate::secret_confirm::Confirm for Yes {
-                fn confirm(&self, _: &str, _: &str) -> bool {
+                fn confirm(&self, _: &str, _: &str, _: &str) -> bool {
                     true
                 }
             }

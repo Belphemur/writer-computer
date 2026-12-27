@@ -4,6 +4,7 @@ import {
   agentSecretNameProblem,
   agentSecretValueProblem,
   secretErrorText,
+  sentSecretErrorText,
 } from "@/lib/secrets-client";
 import type { EntryClient, EntryInfo } from "./client";
 
@@ -72,7 +73,7 @@ export function SecretEntry({ client }: { client: EntryClient }) {
       setValue("");
     } catch (e) {
       setValue("");
-      setProblem(messageOf(e));
+      setProblem(messageOf(e, info.server ? sentSecretErrorText : secretErrorText));
     } finally {
       setBusy(false);
     }
@@ -187,6 +188,6 @@ export function SecretEntry({ client }: { client: EntryClient }) {
 }
 
 /** A rejection's text: Tauri rejects with the command's error as a string (never a value). */
-function messageOf(e: unknown): string {
-  return typeof e === "string" && e ? secretErrorText(e) : "Writer could not store the secret.";
+function messageOf(e: unknown, text: (e: unknown) => string): string {
+  return typeof e === "string" && e ? text(e) : "Writer could not store the secret.";
 }

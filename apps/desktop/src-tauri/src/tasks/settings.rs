@@ -144,12 +144,13 @@ fn load_statuses(root: &Path) -> Result<StatusTable, VaultOpError> {
 }
 
 /// The status table to show tasks with, where nothing is written: the defaults while a file of it
-/// cannot be read.
+/// cannot be read. (Read at every Bases query.)
 pub fn shown_statuses(root: &Path) -> StatusTable {
-    load_statuses(root).unwrap_or_else(|e| {
+    static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
+    TOLD.read(root, load_statuses(root), |e| {
         log::warn!("tasks: shown with the default statuses: {e}");
-        StatusTable::default()
     })
+    .unwrap_or_default()
 }
 
 /// The format the Tasks plugin is set to write, if the vault has its settings.

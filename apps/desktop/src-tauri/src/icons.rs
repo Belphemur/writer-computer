@@ -268,10 +268,11 @@ fn load_iconize(root: &Path) -> Result<Iconize, IconError> {
 
 /// [`load_iconize`] to show icons with: data that cannot be read only misses its icons.
 fn shown_iconize(root: &Path) -> Iconize {
-    load_iconize(root).unwrap_or_else(|e| {
+    static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
+    TOLD.read(root, load_iconize(root), |e| {
         log::warn!("icons: the icons of Iconize are not shown: {e}");
-        Iconize::default()
     })
+    .unwrap_or_default()
 }
 
 // ---------- Resolution ----------
