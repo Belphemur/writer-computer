@@ -12,7 +12,7 @@ Writer can run a server in Docker on a machine you own, such as a home server, a
 
 Writer checks Docker on this computer, SSH to the machine, and Docker on that machine. Then it creates a Docker context, which is Docker's name for a machine it can control, and checks that it works. When a check fails, Writer says why and what to do. Fix it and check again.
 
-Writer asks for the address only. It never asks for or stores a password or a key, and it never accepts a host key for you.
+Writer asks for the address only. It never asks for or stores a password or a key, and it never accepts a host key for you: its check fails on a machine your computer does not know, whatever your SSH settings say. After the check, Docker makes its own SSH connections, and those follow your SSH settings.
 
 The rest of this page is the same setup by hand. The examples use the user `me` on a machine named `homeserver`.
 
@@ -83,7 +83,7 @@ Writer does not encrypt this data. It is as protected as that machine's disk, so
 
 ## Update the server
 
-When this computer has a newer Writer, a server that Writer set up shows **Update** in Settings > Server. Writer replaces the container and keeps the volumes and the pairing. If the new version does not start, Writer starts the old one again. If Writer was closed in the middle and the container is gone, **Start** makes it again.
+When this computer has a newer Writer, a server that Writer set up shows **Update** in Settings > Server. Writer replaces the container and keeps the volumes and the pairing. If the new version does not start, Writer starts the old one again. If Writer was closed in the middle and the container is gone, **Start** makes it again, unless the server's data is not on that Docker machine or the server still answers from somewhere else.
 
 Writer does not update a server you started yourself. It only tells you that a newer version exists.
 

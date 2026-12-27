@@ -54,6 +54,11 @@ pub fn is_later_release(found: &str, other: &str) -> bool {
     matches!((parse(found), parse(other)), (Some((a, _)), Some((b, _))) if a > b)
 }
 
+/// Whether both are of one release, whatever pre-release either is. One that cannot be read is not.
+pub fn is_same_release(a: &str, b: &str) -> bool {
+    matches!((parse(a), parse(b)), (Some((a, _)), Some((b, _))) if a == b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +88,14 @@ mod tests {
         assert!(is_later_release("0.18.0-rc.1", "0.17.9"));
         for same in ["0.17.0", "v0.17.0-rc.3", "0.16.9", "latest"] {
             assert!(!is_later_release(same, "0.17.0-rc.2"), "{same}");
+        }
+    }
+
+    #[test]
+    fn a_release_is_the_same_whatever_its_pre_release() {
+        assert!(is_same_release("0.17.0", "v0.17.0-rc.2"));
+        for (a, b) in [("0.17.1", "0.17.0"), ("0.16.0", "0.17.0"), ("dev", "dev")] {
+            assert!(!is_same_release(a, b), "{a} {b}");
         }
     }
 }

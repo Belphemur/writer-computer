@@ -902,9 +902,12 @@ impl Running {
     }
 }
 
-/// How long a Stop waits for the start it ended to let go of the server: a stopped setup first stops
-/// and removes its container, which Docker is given two minutes for.
-const START_LETS_GO: Duration = Duration::from_secs(150);
+/// How long a Stop waits for the start it ended to let go of the server: longer than what no Stop
+/// cuts of an update, of which the removal of a stopped setup's container is a part. The rest is for
+/// Docker commands that end after their limit, a few seconds each. Only a Docker that hangs at every
+/// step takes that long.
+pub(super) const START_LETS_GO: Duration =
+    super::update::UNCUT.saturating_add(Duration::from_secs(90));
 
 /// One operation on a server, until it is dropped.
 pub(crate) struct Operating {

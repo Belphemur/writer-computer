@@ -19,6 +19,9 @@ const MADE_BY: &str = "setup-of-this-server";
 /// For the fakes that are held until a test lets go of them.
 const HOLDS: &str = "at() { : > at; }\nhang() { while [ ! -e go ]; do sleep 0.1; done; }";
 
+/// What Docker says over SSH while `unreachable` is there, with a user and a machine of its own.
+const UNREACHABLE: &str = "error during connect: command [ssh -l r4-user -- r4-machine docker system dial-stdio] has exited: connect to host r4-machine port 22: Connection refused";
+
 fn image(version: &str) -> String {
     commands::server_image_for(version)
 }
@@ -57,7 +60,8 @@ fn made_here(id: &str, image: &str) -> HostRecord {
 }
 
 /// A server this desktop set up: its container (the image in `image`, its label in `label`, running
-/// while `up` is there), its record, and what answers at its address.
+/// while `up` is there), its data volume (while `writer-data` is there), its record, and what answers
+/// at its address while the container runs.
 struct Setup {
     app: tauri::App<MockRuntime>,
     stub: ControlStub,
@@ -84,9 +88,13 @@ shift 2
 label=
 for image; do case "$image" in computer.writer.setup=*) label=${{image#*=}};; esac; done
 gone() {{ [ -e image ] || {{ echo 'Error: No such container: writer-server' >&2; exit 1; }}; }}
-case "$*" in *Labels*) gone; cat label; exit 0;; esac
+case "$*" in *Labels*)
+  [ -e unreachable ] && {{ echo '{UNREACHABLE}' >&2; exit 1; }}
+  gone; cat label; exit 0;;
+esac
 {rules}
 case "$1 $2" in
+  "volume inspect") [ -e "$3" ] || {{ echo "Error response from daemon: get $3: no such volume" >&2; exit 1; }}; exit 0;;
   "image inspect") exit 1;;
   "ps -a") [ -e image ] && echo abc; exit 0;;
   "inspect -f") gone; if [ -e up ]; then echo true false 0; else echo false false 0; fi; exit 0;;
@@ -103,12 +111,14 @@ exit 0
         std::fs::write(dir.path().join("image"), format!("{}\n", image(OLD))).unwrap();
         std::fs::write(dir.path().join("label"), format!("{MADE_BY}\n")).unwrap();
         std::fs::write(dir.path().join("up"), "").unwrap();
+        std::fs::write(dir.path().join("writer-data"), "").unwrap();
         let docker = DockerOverrideGuard::new(&docker);
         let lock = app_lock();
         let device = crate::device::GlobalsGuard::new();
         let app = server_app();
         let identity = stub_identity(dir.path());
         let stub = ControlStub::start(&identity, None);
+        *stub.up_with.lock().unwrap() = Some(dir.path().join("up"));
         let mut host = made_here("host-1", &image(OLD));
         host.address = stub.addr.to_string();
         host.host_id = identity.host_id.clone();
@@ -147,6 +157,24 @@ exit 0
     fn lose_container(&self) {
         std::fs::remove_file(self.dir.path().join("image")).unwrap();
         std::fs::remove_file(self.dir.path().join("up")).unwrap();
+    }
+
+    /// It is gone from this Docker, but the server still answers: it runs on another machine.
+    fn runs_elsewhere(&self) {
+        self.lose_container();
+        *self.stub.up_with.lock().unwrap() = None;
+    }
+
+    /// Neither Start nor Update makes the container that is gone, and both say `why`.
+    fn assert_not_made_again(&self, why: &str) {
+        let before = self.host();
+        for cmd in ["server_start_host", "server_update_host"] {
+            let err = call(&self.app, cmd, json!({"id": "host-1"})).unwrap_err();
+            assert!(err.contains(why), "{cmd}: {err}");
+            self.assert_untouched();
+            assert!(!self.log().contains("pull "), "{cmd}: {}", self.log());
+            assert_eq!(self.host(), before, "{cmd}");
+        }
     }
 
     fn assert_untouched(&self) {
@@ -434,6 +462,65 @@ fn a_start_without_a_container_makes_it_again() {
     assert_eq!(s.log().matches(" run -d ").count(), 1);
 }
 
+/// The context points at another machine now, or its engine was changed for another one: neither has
+/// the server's data, and a new server is not what Start and Update are for.
+#[test]
+fn a_container_is_not_made_again_where_its_data_is_not() {
+    let s =
+        Setup::new("if [ \"$1\" = volume ] && [ -e mute ]; then echo 'no answer' >&2; exit 1; fi");
+    s.lose_container();
+    // Docker that does not say is no yes
+    let mute = s.dir.path().join("mute");
+    std::fs::write(&mute, "").unwrap();
+    s.assert_not_made_again("Docker did not answer: no answer");
+    std::fs::remove_file(mute).unwrap();
+
+    std::fs::remove_file(s.dir.path().join("writer-data")).unwrap();
+    s.assert_not_made_again("data is not on this Docker machine");
+}
+
+/// The other machine can have a volume of that name: a server that answers is not one that is gone.
+#[test]
+fn a_container_is_not_made_again_while_its_server_answers() {
+    let s = Setup::new("");
+    s.runs_elsewhere();
+    s.assert_not_made_again("still runs, but not where its Docker context points");
+    // so does one that answers something else
+    *s.stub.info.lock().unwrap() = None;
+    s.assert_not_made_again("Writer cannot tell whether this server still runs");
+}
+
+/// The server that answers must be the new one: an old one that still runs elsewhere is no update.
+#[test]
+fn an_update_is_done_only_when_the_new_version_answers() {
+    let s = Setup::new("");
+    let before = s.host();
+    *s.stub.info.lock().unwrap() = Some(info(&before.host_id, OLD, Some(false)));
+    let err = s.update().unwrap_err();
+    assert!(err.contains("still says version 0.0.1"), "{err}");
+    s.assert_rolled_back(&before);
+    let offered = call(&s.app, "server_update_info", json!({"id": "host-1"})).unwrap();
+    assert_eq!(offered["available"], ours());
+}
+
+/// What Docker says of an SSH machine names it and the user there: the log has neither.
+#[test]
+fn the_log_does_not_name_the_other_machine() {
+    crate::logging::test_logger();
+    let new = image(&ours());
+    let s = Setup::new(&format!(
+        "if [ \"$1\" = run ] && [ \"$image\" = '{new}' ]; then echo 'no luck' >&2; exit 125; fi"
+    ));
+    let unreachable = s.dir.path().join("unreachable");
+    s.on_phase("restore", move || std::fs::write(&unreachable, "").unwrap());
+    s.update().unwrap_err();
+    let records = crate::logging::test_records();
+    assert!(records.iter().any(|r| r.contains("could not be looked at")));
+    for private in ["r4-user", "r4-machine"] {
+        assert!(!records.iter().any(|r| r.contains(private)), "{private}");
+    }
+}
+
 #[test]
 fn a_turn_that_starts_during_the_download_is_not_cut_short() {
     let s = Setup::new("");
@@ -595,6 +682,17 @@ esac"
         assert_eq!(s.container(), (new.clone(), true), "{phase}");
         assert_eq!(s.host().version, Some(ours()), "{phase}");
     }
+}
+
+/// A Stop that gave up before the update let go would leave the server running.
+#[test]
+fn a_stop_outlasts_what_it_cannot_cut_of_an_update() {
+    use super::connections::START_LETS_GO;
+    use super::update::UNCUT;
+    // the two containers alone: a look and a step for each of the old one's two, and a run
+    assert!(UNCUT >= (commands::LOOK + commands::STEP) * 2 + commands::STEP);
+    assert!(UNCUT > commands::CLEAN_UP, "of a setup");
+    assert!(START_LETS_GO > UNCUT, "{START_LETS_GO:?} {UNCUT:?}");
 }
 
 /// The container of an update, of one that failed and of a repaired start is the record's own:

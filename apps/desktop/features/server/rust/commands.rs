@@ -1766,6 +1766,12 @@ fn container_exists(docker: &Docker, container: &str) -> Result<bool, AppError> 
 /// How Docker says that a container is not there. Never "no such" alone: a machine whose name does
 /// not resolve ("no such host") says nothing about its containers.
 pub(super) const NO_CONTAINER: &[&str] = &["no such container", "no such object"];
+pub(super) const NO_VOLUME: &[&str] = &["no such volume"];
+
+/// The longest one look at a container or a volume takes.
+pub(super) const LOOK: Duration = Duration::from_secs(10);
+/// The longest one start, stop, removal or `docker run` takes.
+pub(super) const STEP: Duration = Duration::from_secs(60);
 
 /// Who made a container, as its label says ([`SETUP_LABEL`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -1781,7 +1787,7 @@ enum Maker {
 fn maker_of(docker: &Docker, container: &str) -> Result<Maker, AppError> {
     let format = format!("{{{{index .Config.Labels \"{SETUP_LABEL}\"}}}}");
     let args = ["inspect", "-f", &format, "--type", "container", container].map(String::from);
-    let out = docker.run(&args, Duration::from_secs(10))?;
+    let out = docker.run(&args, LOOK)?;
     if !out.ok() {
         return if docker_step_ok(&out, NO_CONTAINER) {
             Ok(Maker::Gone)
@@ -1860,7 +1866,7 @@ pub(super) fn container_step(
 ) -> Result<(), AppError> {
     let docker = Docker::of(host);
     is_not_anothers(&docker, host)?;
-    let out = docker.run(args, Duration::from_secs(60))?;
+    let out = docker.run(args, STEP)?;
     if out.ok() {
         return Ok(());
     }
@@ -2375,11 +2381,7 @@ pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String)
 /// one) never overwrites stored logs. Returns whether the container's own logs were captured.
 pub(crate) fn capture_failed_logs(data: &Path, context: Option<&str>, container: &str) -> bool {
     let mut captured = false;
-    if let Ok(logs) = docker_run(
-        context,
-        &docker_logs_args(container, Some(200)),
-        Duration::from_secs(10),
-    ) {
+    if let Ok(logs) = docker_run(context, &docker_logs_args(container, Some(200)), LOOK) {
         if logs.ok() {
             let text = combined_log_text(logs.stdout, &logs.stderr);
             // A `created` container's `docker logs` exits 0 with no output: that is not a capture,
@@ -2407,7 +2409,7 @@ fn remove_container(context: Option<&str>, container: &str) -> bool {
     let mut gone = false;
     for args in [docker_stop_args(container), docker_remove_args(container)] {
         gone = false;
-        match docker_run(context, &args, Duration::from_secs(60)) {
+        match docker_run(context, &args, STEP) {
             Ok(out) if docker_step_ok(&out, NO_CONTAINER) => gone = true,
             Ok(out) => log::warn!(
                 target: "server",
@@ -2611,8 +2613,9 @@ impl<'a, R: Runtime> Start<'a, R> {
         // `None`: Docker did not say
         let is_there = || match maker_of(&docker, self.container) {
             Ok(maker) => Some(maker == Maker::Setup(setup.to_string())),
-            Err(e) => {
-                log::warn!(target: "server", "the container of a failed start could not be looked at: {e}");
+            // not the error itself: over SSH, Docker names the machine and the user there
+            Err(_) => {
+                log::warn!(target: "server", "the container of a failed start could not be looked at: Docker did not answer");
                 None
             }
         };
@@ -2665,6 +2668,20 @@ pub(super) enum Made {
 /// How often, and how far apart, a container is looked for that Docker may still make.
 const LATE_LOOKS: u32 = 2;
 const LATE_LOOK: Duration = Duration::from_secs(1);
+
+/// The longest [`remove_container`] takes.
+const REMOVAL: Duration = STEP.saturating_mul(2);
+/// The longest [`Start::clean_up`] takes, which no Stop cuts: it looks at the container, reads its
+/// logs and removes it, then does so for one that comes late.
+pub(super) const CLEAN_UP: Duration = LOOK
+    .saturating_mul(2)
+    .saturating_add(REMOVAL)
+    .saturating_add(
+        LATE_LOOK
+            .saturating_add(LOOK)
+            .saturating_add(REMOVAL)
+            .saturating_mul(LATE_LOOKS),
+    );
 
 /// The setup's container is gone, or was never made: a later one of that name is not its own.
 fn forget_setup(data: &Path, setup: &str) {
@@ -2784,7 +2801,7 @@ pub(super) fn inspect_state(
         container,
     ]
     .map(String::from);
-    docker.run(&args, Duration::from_secs(10))
+    docker.run(&args, LOOK)
 }
 
 /// Wait for the started container and `ask` its server until it answers. The control listener
@@ -3157,7 +3174,7 @@ pub async fn server_start_host<R: Runtime>(
 fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(), AppError> {
     is_not_anothers(&start.docker, host)?;
     start.progress.at(StartPhase::Start);
-    let restarts = start_container(start, &start.docker, host)?;
+    let restarts = start_container(start, host)?;
     let (app, id) = (start.app.clone(), host.id.clone());
     start.wait(StartPhase::OpenVault, restarts, move || {
         let (host, token, pin, device_id, device_name) =
@@ -3218,7 +3235,7 @@ fn remove_volumes(host: &HostRecord) -> Result<(), AppError> {
     let (mut left, mut why) = (Vec::new(), None);
     for volume in host.volumes() {
         let failed = match docker.run(&docker_volume_rm_args(volume), Duration::from_secs(30)) {
-            Ok(out) if docker_step_ok(&out, &["no such volume"]) => continue,
+            Ok(out) if docker_step_ok(&out, NO_VOLUME) => continue,
             Ok(out) => docker_failure("Docker did not delete it", &out),
             Err(e) => e,
         };

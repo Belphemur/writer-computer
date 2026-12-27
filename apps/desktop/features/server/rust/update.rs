@@ -11,7 +11,7 @@ use super::commands::{
     docker_remove_args, docker_run_args, docker_step_ok, docker_stop_args, has_context,
     image_ready, inspect_state, io_err, is_not_anothers, keep_failed_reason,
     output_is_name_conflict, restart_host_connection, stored_connection, stored_host, AskFailed,
-    Docker, Made, Start, StartPhase, NO_CONTAINER,
+    Docker, Made, Start, StartPhase, CLEAN_UP, LOOK, NO_CONTAINER, NO_VOLUME, STEP,
 };
 use super::connections::Operation;
 use super::control::{self, HostInfo, HOST_INFO};
@@ -136,7 +136,7 @@ impl Recipe<'_> {
             image,
         );
         let out = Docker::of(self.host)
-            .run(&args, Duration::from_secs(60))
+            .run(&args, STEP)
             .map_err(|why| RunFailed {
                 why,
                 made: Made::Cut,
@@ -159,6 +159,32 @@ impl Recipe<'_> {
     fn run_again(&self) -> Result<(), AppError> {
         self.run(&self.shape.image).map_err(|failed| failed.why)
     }
+
+    /// Refuses to make a container that is gone unless it can only be that the app ended between the
+    /// two containers of an update. The record names a context, which can point at another machine or
+    /// another engine by now: there the server's data is not, or its server still answers.
+    fn may_make_again<R: Runtime>(&self, start: &Start<'_, R>) -> Result<(), AppError> {
+        let args = ["volume", "inspect", self.data_volume].map(String::from);
+        let volume = start.docker.run(&args, LOOK)?;
+        if !volume.ok() {
+            return Err(if docker_step_ok(&volume, NO_VOLUME) {
+                AppError::Refused(
+                    "This server's data is not on this Docker machine. Nothing was started.".into(),
+                )
+            } else {
+                docker_failure("Docker did not answer", &volume)
+            });
+        }
+        let (app, id) = (start.app.clone(), self.host.id.clone());
+        let why = match start.ask(move || ask_host(&app, &id)) {
+            Err(AskFailed::Again(_)) => return Ok(()),
+            Ok(_) => "This server still runs, but not where its Docker context points now. Nothing was started.".to_string(),
+            Err(AskFailed::Refused(e)) => {
+                format!("Writer cannot tell whether this server still runs ({e}). Nothing was started.")
+            }
+        };
+        Err(AppError::Refused(why))
+    }
 }
 
 /// Why a `docker run` did not work, and whether it may still leave a container.
@@ -172,12 +198,26 @@ struct RunFailed {
 /// set up.
 pub(super) fn start_container<R: Runtime>(
     start: &Start<'_, R>,
-    docker: &Docker,
     host: &HostRecord,
 ) -> Result<u32, AppError> {
-    let container = start.container;
+    let docker = &start.docker;
+    start_or_make(docker, start.container, host, |recipe| {
+        recipe.check().map_err(AppError::Refused)?;
+        recipe.may_make_again(start)?;
+        // an image no container uses may have been cleaned up
+        image_ready(start, docker, &recipe.shape.image)
+    })
+}
+
+/// [`start_container`]; `may_make` is asked before a container that is gone is made.
+fn start_or_make(
+    docker: &Docker,
+    container: &str,
+    host: &HostRecord,
+    may_make: impl FnOnce(&Recipe<'_>) -> Result<(), AppError>,
+) -> Result<u32, AppError> {
     let args = ["start".to_string(), container.to_string()];
-    let out = docker.run(&args, Duration::from_secs(60))?;
+    let out = docker.run(&args, STEP)?;
     if out.ok() {
         let state = inspect_state(docker, container);
         return Ok(state.map_or(0, |out| commands::restart_count(&out)));
@@ -187,9 +227,7 @@ pub(super) fn start_container<R: Runtime>(
         return Err(commands::not_in_guessed_context(host, container, &out)
             .unwrap_or_else(|| docker_failure("the server could not be started", &out)));
     };
-    recipe.check().map_err(AppError::Refused)?;
-    // an image no container uses may have been cleaned up
-    image_ready(start, docker, &recipe.shape.image)?;
+    may_make(&recipe)?;
     recipe.run_again()?;
     Ok(0)
 }
@@ -215,6 +253,16 @@ fn ask_host<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<HostInfo,
     Ok(info)
 }
 
+/// The longest an update runs on with no Stop to cut it: the old container is looked at and stopped,
+/// looked at and removed, and the new one run ([`Update::replace`]); when that fails too, it is
+/// cleaned up and the old one run again ([`Update::roll_back`], whose other way is shorter).
+pub(super) const UNCUT: Duration = LOOK
+    .saturating_add(STEP)
+    .saturating_mul(2)
+    .saturating_add(STEP)
+    .saturating_add(CLEAN_UP)
+    .saturating_add(STEP);
+
 /// One update that runs.
 struct Update<'a, R: Runtime> {
     start: &'a Start<'a, R>,
@@ -234,10 +282,14 @@ impl<R: Runtime> Update<'_, R> {
     }
 
     /// Refuses to replace another server's container, a server that works, or one that is ahead of
-    /// this app. A stopped one has no turn to lose; one that runs must say that it has none.
+    /// this app. A stopped one has no turn to lose; one that runs must say that it has none; one that
+    /// is gone must be gone for good ([`Recipe::may_make_again`]).
     fn may_replace(&self) -> Result<(), AppError> {
         is_not_anothers(&self.start.docker, self.recipe.host)?;
         let state = inspect_state(&self.start.docker, self.recipe.container)?;
+        if !state.ok() && docker_step_ok(&state, NO_CONTAINER) {
+            return self.recipe.may_make_again(self.start);
+        }
         if container_stopped(&state, u32::MAX) {
             return Ok(());
         }
@@ -291,19 +343,27 @@ impl<R: Runtime> Update<'_, R> {
         })
     }
 
-    /// The server of the new container; `None` when the update is over while it waits for it. The new
+    /// The server of the new container, which says this app's release: another one is an old server
+    /// that still answers at the address. `None` when the update is over while it waits for it. The new
     /// container then stays: it is the server's, and the record names the version before until one
     /// answers, so the next update tries again.
     fn run(&self, image: &str) -> Result<Option<HostInfo>, Failed> {
         self.replace(image)?;
-        match self.start.wait(StartPhase::OpenVault, 0, self.asks()) {
-            Ok(info) => Ok(Some(info)),
-            Err(_) if self.is_over() => Ok(None),
-            Err(why) => Err(Failed {
-                why,
-                left: Left::New(Made::Answered),
-            }),
-        }
+        let why = match self.start.wait(StartPhase::OpenVault, 0, self.asks()) {
+            Ok(info) if crate::version::is_same_release(&info.version, this_version()) => {
+                return Ok(Some(info))
+            }
+            Ok(info) => AppError::Refused(format!(
+                "the server that answers still says version {}",
+                info.version
+            )),
+            Err(_) if self.is_over() => return Ok(None),
+            Err(why) => why,
+        };
+        Err(Failed {
+            why,
+            left: Left::New(Made::Answered),
+        })
     }
 
     /// The old server again, from the same run shape. What the user is told; `None` when a Stop ended
@@ -317,8 +377,13 @@ impl<R: Runtime> Update<'_, R> {
             Left::Old => {
                 let docker = Docker::of(self.recipe.host);
                 // it may be why the old one was not stopped
-                is_not_anothers(&docker, self.recipe.host)
-                    .and_then(|()| start_container(self.start, &docker, self.recipe.host))
+                is_not_anothers(&docker, self.recipe.host).and_then(|()| {
+                    let Recipe {
+                        host, container, ..
+                    } = *self.recipe;
+                    // one that is gone was removed just now: it, its image and its data were here
+                    start_or_make(&docker, container, host, |_| Ok(()))
+                })
             }
             Left::New(made) => {
                 let setup = self.recipe.setup;

@@ -127,3 +127,8 @@ Options 2 and 3 are not rejected for ever. A server that starts alone must find 
 - Campaign phase 10 of server mode (tracking issue #117); built on the round-3 review fixes of PR #122.
 - Amends section 7 of ADR [2026-12-22](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md) (desktop-driven setup); that ADR is not edited.
 - Decided in auto mode, for review: Writer creates the Docker context through Docker's CLI; a user-managed server shows a version line and no button.
+- 2026-12-27, after the review of the merged phase (decided in auto mode, for review):
+  - Writer's own `ssh` check also passes `-o StrictHostKeyChecking=yes`, so the `ssh` command shown above is not the whole argument list. Docker's own SSH connection for a context follows the user's SSH settings; Writer cannot set that option for it, and the website page says so.
+  - A missing container is made again, on Start or Update, only when the record's data volume is in that context and nothing answers at the server's stored address; otherwise Writer refuses and says why. An update counts as done only when the server that answers reports this app's release.
+  - A container carries its setup's id as a label, the record keeps it, and an update, its rollback and a repaired start create the container with the record's own id (ADR [2026-12-26, pairing and setup defaults](2026-12-26-give-the-pairing-device-room-keys-before-verification-and-settle-the-server-setup-defaults.md)).
+  - Stop waits as long as the calls of an update it cannot cut can take, which is up to 752 s when Docker hangs at every step (it was a fixed 150 s, which could end before the update did). A rollback no longer checks for or pulls the old image first.

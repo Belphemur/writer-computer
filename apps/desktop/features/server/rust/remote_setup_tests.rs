@@ -107,12 +107,13 @@ fn a_machine_that_works_ends_with_a_verified_context() {
             RemoteStep::Verify
         ]
     );
-    // every value is an argument of its own, and no option touches the host key check
+    // every value is an argument of its own, and an unknown host key is refused whatever the user's
+    // SSH config says: a command line option wins over it
     assert_eq!(
         fakes.log(),
         [
-            "ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=10] [-p] [2222] [me@homeserver] [true]",
-            "ssh [-o] [BatchMode=yes] [-o] [ConnectTimeout=10] [-p] [2222] [me@homeserver] [docker version --format '{{.Server.Version}}']",
+            "ssh [-o] [BatchMode=yes] [-o] [StrictHostKeyChecking=yes] [-o] [ConnectTimeout=10] [-p] [2222] [me@homeserver] [true]",
+            "ssh [-o] [BatchMode=yes] [-o] [StrictHostKeyChecking=yes] [-o] [ConnectTimeout=10] [-p] [2222] [me@homeserver] [docker version --format '{{.Server.Version}}']",
             "docker [context] [inspect] [home] [--format] [{{.Endpoints.docker.Host}}]",
             "docker [context] [create] [home] [--docker] [host=ssh://me@homeserver:2222]",
             "docker [--context] [home] [info] [--format] [{{.OperatingSystem}}|{{.Architecture}}]",
@@ -449,7 +450,8 @@ fn it_stops_at_the_first_failure() {
         assert_eq!(steps.last(), Some(&step));
         assert!(done.context.is_none() && done.created.is_none());
         assert_eq!(fakes.log().len(), runs, "{:?}", fakes.log());
-        assert!(!fakes.log().iter().any(|l| l.contains("StrictHostKey")));
+        let strict = "[-o] [StrictHostKeyChecking=yes]";
+        assert!(fakes.log().iter().all(|l| l.contains(strict)));
     }
 }
 

@@ -1,8 +1,8 @@
 //! "Another machine" of the setup dialog (`SPECs/server-mode-spec.md` §5.2 step 1, ADR
 //! 2026-12-26-guide-remote-docker-setup-...): five checks in order, stopped at the first failure,
 //! that end with a Docker context for a machine reached over SSH. Writer asks for the address only;
-//! SSH uses the user's own keys, agent and known hosts, and nothing here changes how it checks a
-//! host key. The context is made by Docker's own CLI; one that exists is reused or refused, never
+//! SSH uses the user's own keys, agent and known hosts, and accepts no unknown host key here; the
+//! connections Docker makes through the context follow the user's SSH config. The context is made by Docker's own CLI; one that exists is reused or refused, never
 //! overwritten or removed. Nothing logs the address.
 
 use super::commands::{
@@ -169,11 +169,19 @@ impl Remote {
         }
     }
 
-    /// `remote` is one argument, run by the login shell there: a constant, never a user's value.
+    /// `remote` is one argument, run by the login shell there: a constant, never a user's value. An
+    /// unknown host key fails the check, also when the user's own SSH config would accept it.
     pub(crate) fn ssh_args(&self, remote: &'static str) -> Vec<String> {
-        let mut args: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-            .map(String::from)
-            .to_vec();
+        let mut args: Vec<String> = [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=10",
+        ]
+        .map(String::from)
+        .to_vec();
         args.extend(self.port_args());
         args.push(self.login());
         args.push(remote.into());

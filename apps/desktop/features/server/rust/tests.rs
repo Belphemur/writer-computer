@@ -4397,6 +4397,8 @@ pub(super) struct ControlStub {
     pub(super) addr: std::net::SocketAddr,
     /// The answer to `host.info`, an empty one while there is none.
     pub(super) info: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    /// Every connection is dropped while this file is not there.
+    pub(super) up_with: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     give: std::sync::Arc<std::sync::Mutex<GiveReply>>,
     /// The command it takes and never answers.
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
@@ -4438,6 +4440,8 @@ impl ControlStub {
         let give_thread = std::sync::Arc::clone(&give);
         let info = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
         let info_thread = std::sync::Arc::clone(&info);
+        let up_with = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let up_with_thread = std::sync::Arc::clone(&up_with);
         let unanswered = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
         let subs_thread = std::sync::Arc::clone(&subscribes);
@@ -4463,6 +4467,10 @@ impl ControlStub {
                     let Ok(Ok((stream, _))) = accepted else {
                         continue;
                     };
+                    let up_with = up_with_thread.lock().unwrap().clone();
+                    if up_with.is_some_and(|file| !file.exists()) {
+                        continue;
+                    }
                     // every connection on its own task: the persistent connection never keeps a
                     // one-shot call waiting
                     let acceptor = acceptor.clone();
@@ -4660,6 +4668,7 @@ impl ControlStub {
         Self {
             addr,
             info,
+            up_with,
             give,
             unanswered,
             subscribes,
