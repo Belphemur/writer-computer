@@ -37,6 +37,7 @@ use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
 use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
+use crate::version::parse as parse_version;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -431,21 +432,6 @@ impl VersionIssue {
             .into_iter()
             .find(|issue| issue.wording() == wording)
     }
-}
-
-/// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
-fn parse_version(v: &str) -> Option<([u64; 3], bool)> {
-    let v = v.trim().trim_start_matches('v');
-    let v = v.split('+').next()?;
-    let (core, pre) = match v.split_once('-') {
-        Some((core, _)) => (core, true),
-        None => (v, false),
-    };
-    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((
-        [it.next()??, it.next()??, it.next().unwrap_or(Some(0))?],
-        pre,
-    ))
 }
 
 /// The major of the minimum: the line of releases the contract was fetched from (`2` for `2.x`).

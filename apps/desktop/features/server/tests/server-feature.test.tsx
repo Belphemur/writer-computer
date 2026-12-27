@@ -31,7 +31,7 @@ const ipc = vi.hoisted(() => ({
   listenLoginOutput: vi.fn(),
   listenLoginFinished: vi.fn(),
   listenStartProgress: vi.fn(),
-  updateHost: vi.fn(),
+  updateInfo: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
   startHost: vi.fn(),
@@ -57,7 +57,7 @@ const ipc = vi.hoisted(() => ({
   gatewayVerificationAccept: vi.fn(),
   gatewayVerificationReject: vi.fn(),
 }));
-vi.mock("../web/ipc", () => ipc);
+vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data" }));
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
 const confirmAction = vi.hoisted(() => vi.fn(async () => true));
@@ -101,6 +101,7 @@ beforeEach(() => {
   Object.values(ipc).forEach((f) => f.mockReset());
   ipc.hostsList.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
+  ipc.updateInfo.mockResolvedValue({ managed: false, available: null });
   ipc.loginStart.mockResolvedValue("login-1");
   ipc.loginInput.mockResolvedValue(null);
   ipc.loginStop.mockResolvedValue(null);
@@ -1707,15 +1708,6 @@ describe("server feature", () => {
     );
   });
 
-  it("offers Update only when the host runs another version", async () => {
-    await showHost();
-    expect(at("[data-server-update=h1]")).toBeNull();
-    act(() => root.render(<></>));
-    await showHost({ updateAvailable: true });
-    await click("[data-server-update=h1]");
-    expect(ipc.updateHost).toHaveBeenCalledWith("h1");
-  });
-
   it("connects a server from the line writer serve pair printed", async () => {
     setLoginsMocks();
     ipc.pair.mockResolvedValue(STUDIO);
@@ -1796,18 +1788,6 @@ describe("server feature", () => {
       "remove-server-host:h1",
     );
     expect(ipc.removeHost).toHaveBeenCalledWith("h1", false);
-  });
-
-  it("offers no Update while the app has no command for it", async () => {
-    const { updateHost } = ipc;
-    Object.assign(ipc, { updateHost: null });
-    try {
-      await showHost({ updateAvailable: true });
-      expect(at("[data-server-update=h1]")).toBeNull();
-      expect(at("[data-server-stop=h1]")).not.toBeNull();
-    } finally {
-      Object.assign(ipc, { updateHost });
-    }
   });
 
   describe("gateway settings that overlap", () => {

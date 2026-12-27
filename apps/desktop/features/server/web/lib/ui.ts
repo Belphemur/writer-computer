@@ -9,5 +9,6 @@ export const BUTTON =
 export const LINK =
   "text-[13px] text-[var(--text-muted)] underline hover:text-[var(--text-primary)]";
 export const MUTED = "text-[13px] text-[var(--text-muted)]";
+export const DANGER = "text-[13px] text-[var(--danger)]";
 
 export const message = (e: unknown) => describeError(e).message.replace(/^Error:\s*/, "");

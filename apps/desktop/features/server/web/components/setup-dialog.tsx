@@ -10,8 +10,11 @@ import { newestQuestion } from "@/lib/newest";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
 import { agentSummary, backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
+import { PHASES } from "../lib/progress";
 import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
 import { GatewayStep } from "./gateway-step";
+import { RemoteTarget } from "./remote-target";
+import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
 
 const STEPS = [
   "Docker target",
@@ -24,13 +27,6 @@ const STEPS = [
 /** Where a server that already exists enters the dialog. */
 export const AGENTS_STEP = 2;
 export const GATEWAY_STEP = 4;
-
-const PHASES: Record<ipc.StartProgressPayload["phase"], string> = {
-  pull: "Downloading image…",
-  start: "Starting…",
-  "open-vault": "Opening vault…",
-  pair: "Pairing…",
-};
 
 /** The last address a login printed: the page the user has to open. */
 const loginUrl = (output: string) => output.match(/https:\/\/[!-~]+/g)?.slice(-1)[0] ?? null;
@@ -49,6 +45,9 @@ const bufferLoginEvent = (buffer: BufferedLoginEvent[], event: BufferedLoginEven
 const LOCAL_BIND = "127.0.0.1";
 const REMOTE_BIND = "0.0.0.0";
 const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
+/** Where a new server is reached: here, on the machine that was checked, or for the user to say. */
+const defaultAddress = (local: boolean, machine: string | undefined, port: string) =>
+  local ? localAddress(port) : machine ? `${machine}:${port || "8443"}` : "";
 
 export function ServerSetupDialog({
   host: existing,
@@ -78,7 +77,14 @@ export function ServerSetupDialog({
   const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
-  const [phase, setPhase] = useState<ipc.StartProgressPayload["phase"] | null>(null);
+  const [phase, setPhase] = useState<ipc.StartPhase | null>(null);
+  /** "Another machine" asks for its address. */
+  const [adding, setAdding] = useState(false);
+  /** The machines reached from here, by the context that was made for each. */
+  const [machines, setMachines] = useState<Record<string, string>>({});
+  /** The contexts Writer made since the dialog opened. */
+  const [created, setCreated] = useState<string[]>([]);
+  const [machineWarning, setMachineWarning] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string | null>(null);
   const [logsBusy, setLogsBusy] = useState(false);
@@ -207,7 +213,7 @@ export function ServerSetupDialog({
     // listening before the start is asked for, or its first phase is missed; a start that cannot be
     // followed still runs
     const stopListening = await ipc
-      .listenStartProgress((p) => setPhase(p.phase))
+      .listenStartProgress((p) => !p.host && setPhase(p.phase))
       .catch(() => () => {});
     try {
       const record = await ipc.startAndPair({
@@ -255,15 +261,37 @@ export function ServerSetupDialog({
   const changePort = (value: string) => {
     setPort(value);
     if (!addressEdited) {
-      setHostAddress(contextLocal(context) ? localAddress(value) : "");
+      setHostAddress(defaultAddress(contextLocal(context), machines[context], value));
     }
   };
 
-  const changeContext = (next: string) => {
+  const applyContext = (next: string, local: boolean, machine: string | undefined) => {
+    setAdding(false);
+    setMachineWarning(null);
     setContext(next);
-    const local = contextLocal(next);
-    if (!addressEdited) setHostAddress(local ? localAddress(port) : "");
+    if (!addressEdited) setHostAddress(defaultAddress(local, machine, port));
     if (!bindEdited) setBind(local ? LOCAL_BIND : REMOTE_BIND);
+  };
+  const changeContext = (next: string) => applyContext(next, contextLocal(next), machines[next]);
+
+  const changeTarget = (remote: boolean) => {
+    if (remote) {
+      setAdding(true);
+      return;
+    }
+    const locals = docker?.contexts.filter((c) => c.local) ?? [];
+    const back = locals.find((c) => c.current) ?? locals[0];
+    if (contextLocal(context)) setAdding(false);
+    else applyContext(back?.name ?? "default", true, undefined);
+  };
+
+  const machineReady = (ready: ipc.DockerContext, machine: string, warning: string | null) => {
+    setDocker((d) =>
+      d ? { ...d, contexts: [...d.contexts.filter((c) => c.name !== ready.name), ready] } : d,
+    );
+    setMachines((m) => ({ ...m, [ready.name]: machine }));
+    applyContext(ready.name, false, machine);
+    setMachineWarning(warning);
   };
 
   const install = async (backend: string, update: boolean) => {
@@ -468,6 +496,22 @@ export function ServerSetupDialog({
             </div>
           )}
           {docker?.found && (
+            <TargetChoice remote={adding || !contextLocal(context)} onChange={changeTarget} />
+          )}
+          {docker?.found && adding && (
+            <>
+              <RemoteTarget
+                contexts={docker.contexts.filter((c) => !c.local)}
+                onPick={changeContext}
+                onReady={machineReady}
+                onCreated={(name) => setCreated((c) => (c.includes(name) ? c : [...c, name]))}
+              />
+              <button type="button" className={BUTTON} onClick={onClose}>
+                Cancel
+              </button>
+            </>
+          )}
+          {docker?.found && !adding && (
             <>
               <div className="block space-y-1" data-test="server-context">
                 <span className={MUTED}>Docker context</span>
@@ -483,6 +527,11 @@ export function ServerSetupDialog({
                   className={`${DROPDOWN_SETTINGS_CLASS} w-full max-w-none`}
                 />
               </div>
+              {machineWarning && (
+                <p role="alert" className="text-[13px]" data-test="server-machine-warning">
+                  {machineWarning}
+                </p>
+              )}
               <label className="block space-y-1">
                 <span className={MUTED}>Name</span>
                 <input
@@ -493,7 +542,7 @@ export function ServerSetupDialog({
                 />
               </label>
               <label className="block space-y-1">
-                <span className={MUTED}>Vault folder on the Docker host</span>
+                <span className={MUTED}>Vault folder</span>
                 <input
                   className={INPUT}
                   value={vaultPath}
@@ -501,6 +550,7 @@ export function ServerSetupDialog({
                   onChange={(e) => setVaultPath(e.target.value)}
                   data-test="server-vault-path"
                 />
+                <VaultPlace context={context} local={contextLocal(context)} />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
                     Writer sets this folder's group to writer-agent and makes it group-writable. You
@@ -519,6 +569,7 @@ export function ServerSetupDialog({
                   />
                 </label>
               )}
+              <DataPlace context={context} local={contextLocal(context)} />
               <div className="flex gap-3">
                 <label className="block flex-1 space-y-1">
                   <span className={MUTED}>Control port</span>
@@ -875,6 +926,11 @@ export function ServerSetupDialog({
           </div>
         </div>
       )}
+      {created
+        .filter((name) => !host || name !== context)
+        .map((name) => (
+          <UnusedContext key={name} name={name} />
+        ))}
     </ModalShell>
   );
 }

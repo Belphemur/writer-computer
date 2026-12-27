@@ -39,12 +39,12 @@ fn app_with_secrets(
     app
 }
 
-fn app() -> tauri::App<MockRuntime> {
+pub(super) fn app() -> tauri::App<MockRuntime> {
     app_with_secrets(Box::new(MemoryBackend::default()))
 }
 
 /// `app()` plus the managed app state the desktop adopt paths use (`AppState`).
-fn server_app() -> tauri::App<MockRuntime> {
+pub(super) fn server_app() -> tauri::App<MockRuntime> {
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
     let appdata = dir.path().join("appdata");
@@ -70,11 +70,11 @@ fn server_app() -> tauri::App<MockRuntime> {
 
 static APP_DATA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn app_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn app_lock() -> std::sync::MutexGuard<'static, ()> {
     APP_DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn call(
+pub(super) fn call(
     app: &tauri::App<MockRuntime>,
     cmd: &str,
     args: serde_json::Value,
@@ -289,12 +289,12 @@ fn host_address_defaults_locally_and_is_required_for_a_remote_context() {
 /// must run into it sleep far longer.
 const TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(4);
 
-struct DockerOverrideGuard {
+pub(super) struct DockerOverrideGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl DockerOverrideGuard {
-    fn new(script: &Path) -> Self {
+    pub(super) fn new(script: &Path) -> Self {
         let lock = super::commands::DOCKER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -322,7 +322,11 @@ fn temp_hosts() -> (tempfile::TempDir, PluginSecrets) {
     (dir, secrets)
 }
 
-fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> store::HostRecord {
+pub(super) fn record_with(
+    id: &str,
+    container: Option<&str>,
+    data_volume: Option<&str>,
+) -> store::HostRecord {
     store::HostRecord {
         id: id.into(),
         name: "Studio".into(),
@@ -335,6 +339,7 @@ fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> 
         container: container.map(str::to_string),
         data_volume: data_volume.map(str::to_string),
         vault_volume: None,
+        run_shape: None,
     }
 }
 
@@ -1725,6 +1730,10 @@ exit 0
     let record = call(&app, "server_start_and_pair", json!({"input": input})).unwrap();
     assert_eq!(record["hostId"].as_str(), Some(identity.host_id.as_str()));
     assert_eq!(record["container"], "writer-server");
+    assert_eq!(
+        record["runShape"],
+        json!({"vaultSource": "writer-vault", "bind": "127.0.0.1", "port": 18445, "image": "test:1"})
+    );
     assert!(run_succeeded.exists(), "the second docker run succeeded");
     // a successful start leaves no stored failed log, so Show logs returns the live docker logs
     let live = call(
@@ -2085,7 +2094,7 @@ fn bounded_tail_keeps_the_end_on_a_char_boundary() {
     assert_eq!(commands::bounded_tail(&text, 6), "tail");
 }
 
-fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+pub(super) fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     std::fs::write(&path, script).unwrap();
@@ -2901,6 +2910,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         },
         paired_devices: 2,
         warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
+        turn_running: true,
     };
     let bytes = rmp_serde::to_vec_named(&reply).unwrap();
     let parsed: control::HostInfo = rmp_serde::from_slice(&bytes).unwrap();
@@ -3165,7 +3175,7 @@ impl Drop for ClaudeProgramGuard {
     }
 }
 
-fn wait_for(timeout: std::time::Duration, mut check: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(timeout: std::time::Duration, mut check: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if check() {
@@ -4221,8 +4231,10 @@ impl GiveReply {
     }
 }
 
-struct ControlStub {
-    addr: std::net::SocketAddr,
+pub(super) struct ControlStub {
+    pub(super) addr: std::net::SocketAddr,
+    /// The answer to `host.info`, an empty one while there is none.
+    pub(super) info: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     give: std::sync::Arc<std::sync::Mutex<GiveReply>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -4233,7 +4245,7 @@ struct ControlStub {
 }
 
 impl ControlStub {
-    fn start(
+    pub(super) fn start(
         identity: &crate::control::identity::ControlIdentity,
         take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
     ) -> Self {
@@ -4260,6 +4272,8 @@ impl ControlStub {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let give = std::sync::Arc::new(std::sync::Mutex::new(GiveReply::Accept));
         let give_thread = std::sync::Arc::clone(&give);
+        let info = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let info_thread = std::sync::Arc::clone(&info);
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
@@ -4289,6 +4303,7 @@ impl ControlStub {
                     let host_id = host_id.clone();
                     let take_reply = take_reply.clone();
                     let give_thread = std::sync::Arc::clone(&give_thread);
+                    let info_thread = std::sync::Arc::clone(&info_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
@@ -4406,22 +4421,31 @@ impl ControlStub {
                                     {
                                         return;
                                     }
-                                    let outcome =
-                                        if cmd == "ownership.give" {
-                                            give.wire()
-                                        } else if cmd == "ownership.take" {
-                                            match &take_reply {
-                                        Some(reply) => crate::ipc::protocol::to_wire(reply)
-                                            .map_err(crate::control::protocol::ControlError::from),
-                                        None => Err(
-                                            crate::control::protocol::ControlError::bad_request(
-                                                "no take reply",
+                                    let outcome = if cmd == "ownership.give" {
+                                        give.wire()
+                                    } else if cmd == "ownership.take" {
+                                        match &take_reply {
+                                            Some(reply) => crate::ipc::protocol::to_wire(reply)
+                                                .map_err(
+                                                    crate::control::protocol::ControlError::from,
+                                                ),
+                                            None => Err(
+                                                crate::control::protocol::ControlError::bad_request(
+                                                    "no take reply",
+                                                ),
                                             ),
-                                        ),
-                                    }
-                                        } else {
-                                            Ok(rmpv::Value::Map(Vec::new()))
-                                        };
+                                        }
+                                    } else if let Some(info) = info_thread
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .filter(|_| cmd == "host.info")
+                                    {
+                                        crate::ipc::protocol::to_wire(info)
+                                            .map_err(crate::control::protocol::ControlError::from)
+                                    } else {
+                                        Ok(rmpv::Value::Map(Vec::new()))
+                                    };
                                     let _ = crate::control::protocol::write_frame(
                                         &mut writer,
                                         &crate::control::protocol::ControlFrame::Reply(
@@ -4454,6 +4478,7 @@ impl ControlStub {
         });
         Self {
             addr,
+            info,
             give,
             subscribes,
             calls,
@@ -4474,7 +4499,7 @@ impl Drop for ControlStub {
     }
 }
 
-fn server_registry(
+pub(super) fn server_registry(
     app: &tauri::App<MockRuntime>,
 ) -> Option<std::sync::Arc<connections::ConnectionRegistry>> {
     crate::features::state_of::<tauri::test::MockRuntime, connections::ConnectionRegistry>(
@@ -4483,7 +4508,7 @@ fn server_registry(
     )
 }
 
-fn stub_identity(dir: &Path) -> crate::control::identity::ControlIdentity {
+pub(super) fn stub_identity(dir: &Path) -> crate::control::identity::ControlIdentity {
     crate::device::identity_pinned(dir).unwrap();
     crate::control::identity::load_or_create(dir).unwrap()
 }
@@ -6266,7 +6291,8 @@ fn setup_says_what_it_is_doing() {
     let _ = call(&app, "server_start_and_pair", start_input("127.0.0.1:9"));
     assert_eq!(
         *seen.lock().unwrap(),
-        ["pull", "start", "open-vault", "pair"].map(|phase| json!({ "phase": phase }))
+        ["pull", "start", "open-vault", "pair"]
+            .map(|phase| json!({ "phase": phase, "host": null }))
     );
 }
 

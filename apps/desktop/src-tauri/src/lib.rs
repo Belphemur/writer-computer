@@ -82,6 +82,7 @@ mod updater;
 pub mod url_value;
 pub mod vault_events;
 pub mod vault_ops;
+mod version;
 mod watcher;
 pub mod workspace;
 pub mod writer_cli;

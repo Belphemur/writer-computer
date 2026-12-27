@@ -11,8 +11,10 @@ pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
 mod login;
+mod remote_setup;
 pub(crate) mod store;
 mod terminal;
+mod update;
 
 use crate::features::scope::FeatureScope;
 use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
@@ -45,6 +47,8 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
             registry.stop_all();
         }
     });
+    scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
+    scope.manage(update::HostOperations::default());
     // off the main thread: the host list and the keychain are read there
     let app = app.clone();
     let spawned = scope.spawn("server-connect", move |token| {
@@ -63,4 +67,8 @@ impl<R: Runtime> TauriFeature<R> for Server {
 }
 
 #[cfg(test)]
+mod remote_setup_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;

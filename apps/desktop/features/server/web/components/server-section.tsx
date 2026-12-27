@@ -10,6 +10,7 @@ import { agentSummary, gatewaySummary } from "../lib/host-summary";
 import { BUTTON, LINK, message } from "../lib/ui";
 import { ConnectServerDialog } from "./connect-dialog";
 import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
+import { UpdateRow } from "./update-row";
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
@@ -151,7 +152,6 @@ export function ServerSection() {
     setDialog(null);
     void load();
   };
-  const { updateHost } = ipc;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -218,17 +218,6 @@ export function ServerSection() {
                         </button>
                       </>
                     )}
-                    {check?.updateAvailable && h.container && updateHost && (
-                      <button
-                        type="button"
-                        className={LINK}
-                        disabled={busy !== null}
-                        data-server-update={h.id}
-                        onClick={() => void act("update", h, () => updateHost(h.id))}
-                      >
-                        {busy === `update:${h.id}` ? "Updating…" : "Update"}
-                      </button>
-                    )}
                     <button
                       type="button"
                       className={LINK}
@@ -275,6 +264,13 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
+                <UpdateRow
+                  host={h}
+                  version={check?.version}
+                  busy={busy !== null}
+                  run={(work) => void act("update", h, work)}
+                  onShowLogs={() => void showLogs(h)}
+                />
                 {stuck === h.id && (
                   <div
                     className="flex items-center justify-between gap-4 border-t border-[var(--line-subtler)] px-4 py-2 text-[13px]"

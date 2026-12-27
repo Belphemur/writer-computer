@@ -3909,6 +3909,31 @@ fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
     });
 }
 
+/// What an update of this host asks before it stops it.
+#[test]
+fn host_info_says_whether_a_turn_is_running() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let sessions = empty_sessions(&setup);
+        let ask = || call_cmd(&setup, "host.info", "desk-1", empty_args());
+        assert_eq!(to_json(ask().await.unwrap())["turnRunning"], false);
+        let session = crate::agent::transport_tests::open_test_session(
+            &sessions,
+            crate::serve::SERVE_LABEL,
+            &chat_id,
+            &setup._vault,
+            Arc::new(|_| {}),
+        );
+        session
+            .send(crate::agent::files::Outgoing::text("hello"))
+            .unwrap();
+        assert_eq!(to_json(ask().await.unwrap())["turnRunning"], true);
+        setup.shutdown().await;
+    });
+}
+
 #[test]
 fn chat_read_and_actions_on_a_host_owned_chat() {
     rt().block_on(async {

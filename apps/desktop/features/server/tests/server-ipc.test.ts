@@ -28,6 +28,8 @@ const input = {
   image: "img:1",
 };
 
+const machine = { host: "homeserver", user: "me", port: 22, name: "homeserver" };
+
 describeFeatureIpc({
   id: manifest.id,
   commands: manifest.rust.commands,
@@ -98,6 +100,13 @@ describeFeatureIpc({
     },
     server_docker_info: { call: () => ipc.dockerInfo(), args: {} },
     server_start_and_pair: { call: () => ipc.startAndPair(input), args: { input } },
+    server_remote_check: {
+      call: () => ipc.remoteCheck("run-1", machine),
+      args: { run: "run-1", input: machine },
+    },
+    server_remote_cancel: { call: () => ipc.remoteCancel("run-1"), args: { run: "run-1" } },
+    server_update_info: { call: () => ipc.updateInfo("h1"), args: { id: "h1" } },
+    server_update_host: { call: () => ipc.updateHost("h1"), args: { id: "h1" } },
     server_start_host: { call: () => ipc.startHost("h1"), args: { id: "h1" } },
     server_stop_host: { call: () => ipc.stopHost("h1"), args: { id: "h1" } },
     server_remove_host: {

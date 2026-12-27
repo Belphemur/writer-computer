@@ -70,6 +70,13 @@ export const DOCS: ContentSection = {
       source: "src/docs/use-opencode.md",
     },
     {
+      slug: "server-on-another-machine",
+      title: "Set up a server on another machine",
+      description:
+        "Run a Writer Computer server in Docker on another machine over SSH: the guided setup, the same steps by hand, where the data is stored and how to fix errors.",
+      source: "src/docs/server-on-another-machine.md",
+    },
+    {
       slug: "keyboard-shortcuts",
       title: "Keyboard shortcuts",
       description:
