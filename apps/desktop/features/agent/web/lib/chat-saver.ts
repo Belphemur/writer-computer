@@ -25,6 +25,8 @@ type Slot = {
   dirty: boolean;
   cancelled: boolean;
   build: () => SaveRequest | null;
+  /** What the last save answered, since `finish` built what waits. */
+  answer: ChatSummary | null;
 };
 
 export type ChatSaver = {
@@ -37,7 +39,8 @@ export type ChatSaver = {
   reopen(chatId: ChatId): void;
   /** Writes everything that waits, after the write it waits for, and starts clean (no sticky
    *  cancel): the feature is turned off. What waits is built now, for the chats are gone once this
-   *  returns; `mayWrite` is asked again right before a write that had to wait. */
+   *  returns; `mayWrite` is asked again right before a write that had to wait, and the owner it is
+   *  written under is the one the save before it answered with. */
   finish(mayWrite: () => boolean): Promise<unknown>;
   /** Is a write scheduled, running or queued? Then the pane's text is newer than the note's. */
   pending(chatId: ChatId): boolean;
@@ -64,6 +67,7 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
     slot.inFlight = (async () => {
       try {
         const summary = await opts.save(chatId, req);
+        slot.answer = summary;
         if (!slot.cancelled) opts.onSaved?.(chatId, summary);
       } catch (e) {
         if (!slot.cancelled) opts.onError?.(chatId, e);
@@ -95,6 +99,7 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
         dirty: false,
         cancelled: false,
         build,
+        answer: null,
       };
       slots.set(chatId, slot);
       slot.build = build;
@@ -121,7 +126,14 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
       const last = [...slots].map(([chatId, slot]) => {
         if (slot.timer || slot.dirty) {
           const req = slot.build();
-          slot.build = () => (mayWrite() ? req : null);
+          slot.answer = null;
+          slot.build = () => {
+            if (!req || !mayWrite()) return null;
+            // the save it waited for may have claimed the note for this device. Only our own save's
+            // answer says so, never the disk: a note handed to another device stays refused
+            const { owner, ownerEpoch } = slot.answer ?? {};
+            return owner == null || ownerEpoch == null ? req : { ...req, owner, epoch: ownerEpoch };
+          };
         }
         return flushSlot(chatId, slot);
       });

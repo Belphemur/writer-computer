@@ -94,6 +94,12 @@
 
 - Review (server mode, decided in auto mode 2026-12-27): the whole list, thirteen decisions with why and what each costs, is "Decided in auto mode, review (2026-12-27)" in [the ADR of 2026-12-26](docs/decisions/2026-12-26-give-the-pairing-device-room-keys-before-verification-and-settle-the-server-setup-defaults.md#decided-in-auto-mode-review-2026-12-27); its entries 1 to 4 are the rules for the vault's files on a host. Entries 5, 7 and 8 have their own lines below; entry 6 is answered (the ADR's "Answered by the maintainer")
 - Idea (approved 2026-12-27): split a local full Rust test run into pure modules at full parallel and process-starting modules (agent, server, opencode, git, pysandbox, skills) at two threads. Every process start costs about 250 ms on the maintainer's Mac, so the full run takes 54 minutes there against 6 on CI.
+- Server removal (`join-review5.md` finding 2): "The server may still be running." is shown after Writer itself removed the container, when Docker fails right after or a later Forget fails (`remove_host_in` in `features/server/rust/commands.rs`, `server-section.tsx`)
+- Agent off and on (`join-review5.md` finding 3): any error reading a chat's note is shown as "This chat note no longer exists on disk."; only a missing note should be (`restoreChats` in `agent-store.ts`)
+- Agent off and on (`join-review5.md` finding 4): with `agent.restore-chats` off, a chat kept aside is dropped from `asideTabs` while its text waits only in memory; if its note is then deleted, the text cannot be reached
+- Server removal (`join-review5.md` finding 5): after a half-done deletion the next question still names a volume that is already deleted (`features/server/rust/questions.rs`)
+- Agent off (`join-review5.md`, outside the range, first): a chat whose last save failed is not saved again when the agent is turned off, so answers only the pane had are lost (`resetAgentStore`)
+- Agent off and on (`join-review5.md`, outside the range, second): a chat known to have no note and with nothing unsent does not come back, and its transcript was only in the pane
 - Review: should the gateway tell the owner once when a vault cannot be read?
 - Review: an unlabelled server container left by an older version is never replaced; offer it with a question?
 - Review: Forget this server always asks, also when no chat waits.

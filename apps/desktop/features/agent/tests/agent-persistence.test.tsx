@@ -47,7 +47,7 @@ import {
   unrecordSend,
   writtenIn,
 } from "@features/agent/web/lib/chat-persist";
-import { createChatSaver } from "@features/agent/web/lib/chat-saver";
+import { createChatSaver, type SaveRequest } from "@features/agent/web/lib/chat-saver";
 import type { AgentEvent, ChatSummary, ContextRef, HandOff } from "@features/agent/web/lib/events";
 import {
   canStop,
@@ -401,6 +401,31 @@ describe("chat-from-note", () => {
   });
 });
 
+type NoteOwner = { owner: string | null; epoch: number | null };
+const THIS_DEVICE = "this-device";
+/** An id this device had before its host name changed. */
+const REPLACED_DEVICE = "this-device-before";
+
+/** The owner of each chat's note on disk, and a save that refuses and claims as Rust does
+ *  (`save_chat_in`, `check_writer`): the owner the writer expects must be the one on disk, only a
+ *  writer that expects none makes a new note, and a note without an owner, or of a replaced device
+ *  id, is claimed for this device. */
+function noteOwners() {
+  const owners = new Map<string, NoteOwner>();
+  const save = (a: { chatId: string; owner?: string | null; epoch?: number | null }) => {
+    const [owner, epoch] = [a.owner ?? null, a.epoch ?? null];
+    const disk = owners.get(a.chatId);
+    if (!disk && (owner !== null || epoch !== null)) throw new Error(CHAT_NOT_FOUND);
+    if (disk && (disk.owner !== owner || disk.epoch !== epoch))
+      throw new Error(CHAT_OWNERSHIP_REFUSED);
+    const now =
+      owner === THIS_DEVICE ? { owner, epoch } : { owner: THIS_DEVICE, epoch: (epoch ?? 0) + 1 };
+    owners.set(a.chatId, now);
+    return { ...SUMMARY, chatId: a.chatId, owner: now.owner, ownerEpoch: now.epoch };
+  };
+  return { owners, save };
+}
+
 // ---------------------------------------------------------------------------------------------
 describe("chat saver", () => {
   const summary = SUMMARY;
@@ -564,6 +589,63 @@ describe("chat saver", () => {
       await vi.advanceTimersByTimeAsync(20);
       expect(written.at(-1)).toBe("after");
     }
+  });
+
+  it("finish writes what waits under the owner the save before it answered with", async () => {
+    const starts: Record<string, NoteOwner | undefined> = {
+      "a new chat": undefined,
+      "a note without an owner": { owner: null, epoch: null },
+      "a note of a replaced device id": { owner: REPLACED_DEVICE, epoch: 4 },
+      "handed to another device meanwhile": undefined,
+    };
+    for (const [name, start] of Object.entries(starts)) {
+      const handedOff = name === "handed to another device meanwhile";
+      const disk = noteOwners();
+      if (start) disk.owners.set("c", start);
+      const written: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const save = vi.fn(async (chatId: string, req: SaveRequest) => {
+        const answer = disk.save({ chatId, ...req });
+        written.push(req.markdown);
+        if (req.markdown === "first") await gate;
+        if (handedOff) disk.owners.set("c", { owner: "host-1", epoch: 2 });
+        return answer;
+      });
+      const onError = vi.fn();
+      const saver = createChatSaver({ save, onError, delayMs: 10 });
+      const change = (markdown: string) => () => ({
+        markdown,
+        titleHint: "t",
+        ...(start ?? { owner: null, epoch: null }),
+      });
+      saver.schedule("c", change("first"));
+      await vi.advanceTimersByTimeAsync(11);
+      saver.schedule("c", change("waiting"));
+      const all = saver.finish(() => true);
+      release();
+      await all;
+      expect(save, name).toHaveBeenCalledTimes(2);
+      expect(written, name).toEqual(handedOff ? ["first"] : ["first", "waiting"]);
+      expect(onError.mock.calls, name).toEqual(
+        handedOff ? [["c", new Error(CHAT_OWNERSHIP_REFUSED)]] : [],
+      );
+    }
+  });
+
+  it("finish does not go back to the owner of an older save", async () => {
+    const save = vi.fn(async (_id: string, _req: SaveRequest) => ({
+      ...SUMMARY,
+      owner: THIS_DEVICE,
+      ownerEpoch: 1,
+    }));
+    const saver = createChatSaver({ save, delayMs: 10 });
+    saver.schedule("c", () => ({ markdown: "a", titleHint: "t", owner: null, epoch: null }));
+    await vi.advanceTimersByTimeAsync(11);
+    // the chat went to a server and came back since
+    saver.schedule("c", () => ({ markdown: "b", titleHint: "t", owner: THIS_DEVICE, epoch: 3 }));
+    await saver.finish(() => true);
+    expect(save.mock.lastCall![1]).toMatchObject({ markdown: "b", owner: THIS_DEVICE, epoch: 3 });
   });
 });
 
@@ -2265,12 +2347,18 @@ describe("openSavedChat", () => {
           if (at.hold) await released();
           return handOff();
         };
+        const disk = noteOwners();
         const { client } = fakeHistory({
           save: async (a) => {
             if (at.holdSaves) await released();
             if (at.refused) throw new Error(at.refused);
-            at.note = a.markdown;
-            return { ...SUMMARY, chatId: a.chatId };
+            if (at.missing) disk.owners.delete(a.chatId);
+            const summary = disk.save(a);
+            // the claim is in the note
+            const doc = parseChatNote(a.markdown);
+            const { owner, ownerEpoch } = summary;
+            at.note = serializeChatNote({ ...doc, meta: { ...doc.meta, owner, ownerEpoch } });
+            return summary;
           },
           peek: async (chatId) => {
             if (at.missing || chatId !== at.id) throw new Error(CHAT_NOT_FOUND);
@@ -2815,6 +2903,23 @@ describe("openSavedChat", () => {
           await get().restoreChats(ROOT);
           expect(JSON.stringify(get().chats[s.id]!.turns)).toContain("THE ANSWER");
         }
+      });
+
+      it("a change that waits behind a chat's first save is written when the agent is turned off", async () => {
+        const s = await scene();
+        s.id = get().newChat();
+        await get().sendMessage("a question");
+        s.holdSaves = true;
+        const first = flushAgentChats();
+        await settle();
+        s.emit(event({ type: "text", messageId: "m", blockIndex: 0, text: "THE ANSWER" }));
+        s.emit(finished("completed"));
+        resetAgentStoreForTests();
+        s.holdSaves = false;
+        s.release();
+        await first;
+        await get().restoreChats(ROOT);
+        expect(JSON.stringify(get().chats[s.id]!.turns)).toContain("THE ANSWER");
       });
 
       it("a chat that comes back waits for the save that turning the agent off began", async () => {
