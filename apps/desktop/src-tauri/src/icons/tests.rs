@@ -324,6 +324,24 @@ fn with_the_feature_off_a_move_and_a_delete_write_nothing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_store_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+    let (_d, root) = vault();
+    let outside = TempDir::new().unwrap();
+    let theirs = outside.path().join("icons.json");
+    let text = r#"{"icons":{},"A.md":"🚀"}"#;
+    fs::write(&theirs, text).unwrap();
+    for rel in [STORE_FILE, ICONIZE_FILE] {
+        fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&theirs, root.join(rel)).unwrap();
+    }
+    assert!(matches!(load(&root), Err(IconError::Invalid(_))));
+    assert_eq!(load_iconize(&root), Iconize::default());
+    assert!(save(&root, &Store::default()).is_err());
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), text);
+}
+
 #[test]
 fn a_symlinked_writer_dir_is_refused() {
     #[cfg(unix)]
@@ -335,6 +353,6 @@ fn a_symlinked_writer_dir_is_refused() {
             set(&root, &paths(&["a.md"]), "emoji:✅", None),
             Err(IconError::Invalid(_))
         ));
-        assert!(!outside.path().join(FILE).exists());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

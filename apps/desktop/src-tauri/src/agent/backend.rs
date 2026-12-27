@@ -636,6 +636,8 @@ mod tests {
     #[test]
     fn a_wrapper_that_leaves_a_background_process_still_gives_its_list() {
         use std::os::unix::fs::PermissionsExt;
+        // the first run of a process asks the login shell for its PATH: not the user's own shell
+        std::env::set_var("SHELL", "/bin/sh");
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         std::fs::write(dir.path().join("answer.json"), answer_line(rows)).unwrap();

@@ -122,6 +122,7 @@ const INFO: EntryInfo = {
   agent: true,
   folder: "Work",
   feature: null,
+  server: null,
   replaces: false,
 };
 const VALUE = "sentinel-Zq93-VALUE";

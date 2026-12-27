@@ -2141,7 +2141,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert_eq!(to_json(put), serde_json::json!({}));
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["features.test.token"])
+            serde_json::json!([{"name": "features.test.token", "set": true, "waiting": false}])
         );
         let raw = std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
             .unwrap();
@@ -2341,7 +2341,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             .set_pending_secret("github-token", "/vault/A");
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["github-token"])
+            serde_json::json!([{"name": "github-token", "set": false, "waiting": true}])
         );
         // a non-env name is refused as invalid_args with nothing stored or answered
         let err = client
@@ -2439,11 +2439,23 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 .map(String::as_str),
             Some(sentinel)
         );
-        // the resolved agent secret stays listed and replaceable without widening its project
-        assert_eq!(
-            to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["GITHUB_TOKEN"])
-        );
+        // the resolved agent secret stays listed and replaceable without widening its project; a
+        // chat of another project that asks for it again waits although it has a value
+        for waiting in [true, false] {
+            if waiting {
+                setup
+                    .test_host
+                    .set_pending_secret("GITHUB_TOKEN", "/vault/B");
+            } else {
+                setup.test_host.clear_pending_secret("GITHUB_TOKEN");
+            }
+            let listed = to_json(client.call_empty("secrets.list").await.unwrap());
+            assert_eq!(
+                listed,
+                serde_json::json!([{"name": "GITHUB_TOKEN", "set": true, "waiting": waiting}])
+            );
+            assert!(!listed.to_string().contains(sentinel));
+        }
         let second = "sentinel-second-Zq93-value";
         client
             .call(
@@ -3425,29 +3437,27 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         )
         .unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // each command has the time it has on a server: a scanned Mac takes a second and more for
+        // every program one of them starts, and they start several
+        let call = |cmd: &'static str, args: Vec<(&'static str, rmpv::Value)>| {
+            let command = commands::find(cmd).unwrap();
+            let limit = command.descriptor().timeout;
+            dispatch_endpoint(command, &setup.host, "desk-42", map_args(args), limit)
+        };
+        let backend = || ("backend", rmpv::Value::String("opencode".into()));
         let put = || {
-            dispatch_endpoint(
-                commands::find("credentials.put").unwrap(),
-                &setup.host,
-                "desk-42",
-                map_args(vec![
-                    ("backend", rmpv::Value::String("opencode".into())),
+            call(
+                "credentials.put",
+                vec![
+                    backend(),
                     ("kind", rmpv::Value::String("auth-export".into())),
                     ("value", rmpv::Value::String("{\"providers\":{}}".into())),
-                ]),
-                Duration::from_secs(5),
+                ],
             )
         };
+        let update = || call("agents.update", vec![backend()]);
         let status = || async {
-            let reply = dispatch_endpoint(
-                commands::find("credentials.status").unwrap(),
-                &setup.host,
-                "desk-42",
-                map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
+            let reply = call("credentials.status", vec![backend()]).await.unwrap();
             to_json(reply)["configured"].as_bool().unwrap()
         };
         let err = put().await.unwrap_err();
@@ -3460,29 +3470,13 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         assert!(status().await, "a successful import is configured");
 
         std::fs::write(&flag, b"fail").unwrap();
-        let err = dispatch_endpoint(
-            commands::find("agents.update").unwrap(),
-            &setup.host,
-            "desk-42",
-            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+        let err = update().await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
         assert!(err.message.contains("could not be imported"), "{}", err.message);
         assert!(!status().await, "a failed re-import clears configured");
 
         std::fs::remove_file(&flag).unwrap();
-        let reply = dispatch_endpoint(
-            commands::find("agents.update").unwrap(),
-            &setup.host,
-            "desk-42",
-            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
+        let reply = update().await.unwrap();
         assert_eq!(to_json(reply)["version"], OPENCODE_MIN);
         assert!(status().await);
         setup.shutdown().await;
@@ -5720,15 +5714,46 @@ fn a_pairing_whose_code_is_verified_is_never_cut_by_other_connections() {
                 .unwrap()
                 .is_some()
         };
+        assert!(opens(&issued.token) && opens(&old));
+        drop(welcomed(&setup, Hello::with_token("desk-1", "Desk", &issued.token)).await);
         assert!(opens(&issued.token) && !opens(&old));
         setup.shutdown().await;
     });
 }
 
-// ----- CTL-N11: pairing again ends the sessions of the old token -----
+/// The answer with the new token is lost on its way: the desktop goes on with the one it has, and
+/// needs no third pairing. One that did get the answer uses it, and the old token is over.
+#[test]
+fn a_desktop_whose_new_token_was_lost_goes_on_with_the_old_one() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let old = paired_token(&setup, "desk-1");
+        let hello = |token: &str| Hello::with_token("desk-1", "Desk", token);
+        let mut open = welcomed(&setup, hello(&old)).await;
+        let pair = async || {
+            let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+            match pair_again(&setup, &code).await.unwrap().unwrap() {
+                Connected::PairIssued { issued, .. } => issued.token,
+                other => panic!("expected PairIssued: {other:?}"),
+            }
+        };
+        let _lost = pair().await;
+        open.call_empty("devices.list").await.unwrap();
+        drop(welcomed(&setup, hello(&old)).await);
+        let arrived = pair().await;
+        let mut again = welcomed(&setup, hello(&arrived)).await;
+        assert!(open.call_empty("devices.list").await.is_err());
+        let refused = connect_hello(&setup, hello(&old)).await.unwrap_err();
+        assert_eq!(refused.code, ControlErrorCode::Unauthorized);
+        again.call_empty("devices.list").await.unwrap();
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N11: using a new token ends the sessions of the old one -----
 
 #[test]
-fn pairing_again_ends_a_silent_session_of_the_replaced_token() {
+fn using_a_new_token_ends_a_silent_session_of_the_replaced_one() {
     rt().block_on(async {
         let setup = setup().await;
         let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
@@ -5741,7 +5766,9 @@ fn pairing_again_ends_a_silent_session_of_the_replaced_token() {
             .await
             .unwrap();
         let mut reader = client.into_io().reader;
-        devices::add(&setup.data_dir, "desk-1", "Desk", &devices::new_token(), 2).unwrap();
+        let fresh = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &fresh, 2).unwrap();
+        drop(welcomed(&setup, Hello::with_token("desk-1", "Desk", &fresh)).await);
         tokio::time::sleep(Duration::from_millis(300)).await;
         for seq in 1..=3u64 {
             sessions.follow_hub().publish(&notice_env(&chat_id, seq));

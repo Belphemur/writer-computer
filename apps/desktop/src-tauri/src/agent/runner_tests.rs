@@ -9483,8 +9483,9 @@ fn a_first_spawn_renders_for_mcp_at_once_and_a_stdio_days_entry_is_ignored() {
     assert_eq!(h.remembered(), None);
     let started = Instant::now();
     h.start_rendered(CHAT);
+    // under the 5 s of the MCP probe, over the programs a first start runs (3 s on a scanned Mac)
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_millis(4500),
         "nothing is waited for: {:?}",
         started.elapsed()
     );

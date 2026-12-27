@@ -43,8 +43,8 @@ pub use bundle_dir::{
     Written as BundleWritten, PLUGIN_NAME,
 };
 pub use migrate::{
-    recorded as migration_recorded, remove_vault_copies, run_job, run_job_with, system_trash,
-    Cleanup, Entry as MigrationEntry, Job, Migration, Outcome,
+    recorded as migration_recorded, remove_vault_copies, run_job, run_job_with, Cleanup,
+    Entry as MigrationEntry, Job, Migration, Outcome,
 };
 pub use user_dir::{
     ensure as ensure_user_skills, sweep as sweep_user_skills, UserSkillLink, UserSkills,

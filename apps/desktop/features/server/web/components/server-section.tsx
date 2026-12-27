@@ -6,7 +6,13 @@ import { useEffect, useRef, useState } from "react";
 import { newestQuestion } from "@/lib/newest";
 import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
-import { agentSummary, gatewaySummary, hostTrouble, TONE_CLASS } from "../lib/host-summary";
+import {
+  agentSummary,
+  gatewaySummary,
+  hostTrouble,
+  TONE_CLASS,
+  waitingChatsText,
+} from "../lib/host-summary";
 import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
 import { BUTTON, LINK, message } from "../lib/ui";
 import { ConnectServerDialog } from "./connect-dialog";
@@ -139,35 +145,50 @@ export function ServerSection() {
     }
   };
 
-  const remove = async (host: ipc.HostSummary, deleteVolumes: boolean) => {
+  /** The host as it is now: a chat may have been moved, or delivered, since the rows were read. */
+  const reread = async (host: ipc.HostSummary) => {
+    const now = await ipc.hostsList().catch(() => []);
+    return now.find((h) => h.id === host.id) ?? host;
+  };
+
+  const remove = async (row: ipc.HostSummary, deleteVolumes: boolean) => {
     if (busy) return;
+    const host = await reread(row);
     const kept = host.container
       ? "Its volumes are kept, including the agent logins."
       : "The server itself keeps running.";
-    // as it is now: a chat may have been moved, or delivered, since the rows were read
-    const now = await ipc.hostsList().catch(() => []);
-    const waiting = (now.find((h) => h.id === host.id) ?? host).waitingChats;
-    const back =
-      waiting === 0
-        ? ""
-        : waiting === 1
-          ? " 1 chat it has not received comes back to this computer."
-          : ` ${waiting} chats it has not received come back to this computer.`;
     const yes = await confirmAction(
-      (deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`) +
-        back,
+      [
+        deleteVolumes ? `Remove ${host.name} and its volumes?` : `Remove ${host.name}? ${kept}`,
+        ...waitingChatsText(host),
+      ].join(" "),
       "Remove host",
       `remove-server-host:${host.id}`,
     );
     if (yes !== true) return;
-    await act("remove", host, () => ipc.removeHost(host.id, deleteVolumes, waiting > 0));
+    await act("remove", host, () => ipc.removeHost(host.id, deleteVolumes, host.waitingChats > 0));
+  };
+
+  /** Drops the row of a host whose Remove failed. Asks only when chats still wait for it. */
+  const forget = async (row: ipc.HostSummary) => {
+    if (busy) return;
+    const host = await reread(row);
+    if (host.waitingChats > 0) {
+      const yes = await confirmAction(
+        [`Forget ${host.name}?`, ...waitingChatsText(host)].join(" "),
+        "Forget server",
+        `forget-server-host:${host.id}`,
+      );
+      if (yes !== true) return;
+    }
+    await act("forget", host, () => ipc.hostRemove(host.id, host.waitingChats > 0));
   };
 
   const closeDialog = () => {
     setDialog(null);
     void load();
   };
-  const { updateHost, hostSecrets } = ipc;
+  const { updateHost } = ipc;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -242,17 +263,15 @@ export function ServerSection() {
                         >
                           Matrix
                         </button>
-                        {hostSecrets && (
-                          <button
-                            type="button"
-                            className={LINK}
-                            aria-expanded={secretsFor === h.id}
-                            data-server-secrets={h.id}
-                            onClick={() => setSecretsFor((was) => (was === h.id ? null : h.id))}
-                          >
-                            Secrets
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          className={LINK}
+                          aria-expanded={secretsFor === h.id}
+                          data-server-secrets={h.id}
+                          onClick={() => setSecretsFor((was) => (was === h.id ? null : h.id))}
+                        >
+                          Secrets
+                        </button>
                       </>
                     )}
                     {check?.updateAvailable && h.container && updateHost && (
@@ -327,15 +346,13 @@ export function ServerSection() {
                       className={LINK}
                       disabled={busy !== null}
                       data-server-forget={h.id}
-                      onClick={() => void act("forget", h, () => ipc.hostRemove(h.id))}
+                      onClick={() => void forget(h)}
                     >
                       Forget this server
                     </button>
                   </div>
                 )}
-                {hostSecrets && connected && secretsFor === h.id && (
-                  <HostSecrets host={h} commands={hostSecrets} />
-                )}
+                {connected && secretsFor === h.id && <HostSecrets host={h} />}
                 {logsFor === h.id && (
                   <div
                     className="border-t border-[var(--line-subtler)] px-4 py-2"

@@ -3182,12 +3182,8 @@ fn apply_action(
     match action {
         ChatAction::Delete => {
             on_write.wrote(&abs);
-            crate::commands::fs::delete_entry_with(
-                abs.to_str()
-                    .ok_or_else(|| ChatStoreError::Invalid("path is not valid UTF-8".into()))?,
-                permanent,
-            )
-            .map_err(|e| ChatStoreError::Io(e.to_string()))?;
+            crate::commands::fs::delete_resolved(&abs, permanent)
+                .map_err(|e| ChatStoreError::Io(e.to_string()))?;
             forget(root, chat_id);
             Ok(None)
         }

@@ -451,6 +451,24 @@ pub fn try_begin_install(backend: &str) -> Option<InstallGuard> {
     })
 }
 
+/// A program that works on the agents' own folders (the vendor installer, `opencode auth import`,
+/// `rm`): the environment an agent gets here, never with a stored login (the probes after an
+/// install and the auth import read `secrets` themselves).
+fn agent_command(
+    identity: Option<&SpawnIdentity>,
+    program: impl AsRef<std::ffi::OsStr>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    crate::host_env::apply(&mut cmd);
+    cmd.env_clear().envs(env::child_env_with(
+        identity,
+        &[],
+        &crate::plugin_env::login_path(),
+        None,
+    ));
+    cmd
+}
+
 pub fn install_or_update(
     identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
@@ -465,18 +483,8 @@ pub fn install_or_update(
         .as_deref()
         .and_then(|p| ProgramFile::of(identity, p));
     let spawner = host_spawner(identity);
-    let mut cmd = std::process::Command::new(&spec.program);
-    crate::host_env::apply(&mut cmd);
-    // the vendor installer needs no login credential: never hand it the stored token (the
-    // post-install probes and auth import read `secrets` themselves)
+    let mut cmd = agent_command(identity, &spec.program);
     cmd.args(&spec.args)
-        .env_clear()
-        .envs(env::child_env_with(
-            identity,
-            &[],
-            &crate::plugin_env::login_path(),
-            None,
-        ))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -558,16 +566,8 @@ pub fn import_opencode_auth(
         return Ok(false);
     };
     let spawner = host_spawner(identity);
-    let mut cmd = std::process::Command::new(&program);
-    crate::host_env::apply(&mut cmd);
+    let mut cmd = agent_command(identity, &program);
     cmd.args(["auth", "import"])
-        .env_clear()
-        .envs(env::child_env_with(
-            identity,
-            &[],
-            &crate::plugin_env::login_path(),
-            None,
-        ))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -637,7 +637,7 @@ pub fn forget_login(
         forget_import()?;
         return Ok(imported.then_some(OPENCODE_KEEPS_A_COPY));
     };
-    let mut cmd = std::process::Command::new("rm");
+    let mut cmd = agent_command(Some(identity), "rm");
     cmd.args(["-rf", "--"])
         .arg(identity.agents_data_home().join("opencode"))
         .stdin(std::process::Stdio::null())

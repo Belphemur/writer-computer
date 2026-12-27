@@ -10,16 +10,17 @@ import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
 import { LINK, MUTED, message } from "../lib/ui";
 
-export function HostSecrets({
-  host,
-  commands,
-}: {
-  host: ipc.HostRecord;
-  commands: ipc.HostSecretCommands;
-}) {
-  const [secrets, setSecrets] = useState<readonly ipc.HostSecret[] | null>(null);
+/** Off until the maintainer says which projects a name added here is granted to: the server refuses
+ *  a name that no chat and no feature asked for. The question is in TODOS.md, Up Next: "Server mode,
+ *  open question for you (blocks "Add" on a server's Secrets page)". */
+const ADDING_A_NAME_IS_DECIDED: boolean = false;
+
+export function HostSecrets({ host }: { host: ipc.HostRecord }) {
+  const [secrets, setSecrets] = useState<readonly ipc.ListedSecret[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The secret whose entry window is being opened: the server is asked first. */
+  const [opening, setOpening] = useState<string | null>(null);
   /** The secret being removed. */
   const [removing, setRemoving] = useState<string | null>(null);
   const [newestLoad] = useState(() => newestQuestion());
@@ -27,14 +28,14 @@ export function HostSecrets({
   const load = useCallback(async () => {
     const isNewest = newestLoad();
     try {
-      const listed = await commands.list(host.id);
+      const listed = await ipc.secretsList(host.id);
       if (!isNewest()) return;
       setSecrets(listed);
       setLoadError(null);
     } catch (e) {
       if (isNewest()) setLoadError(message(e));
     }
-  }, [host.id, commands, newestLoad]);
+  }, [host.id, newestLoad]);
 
   useEffect(() => {
     void load();
@@ -44,12 +45,15 @@ export function HostSecrets({
 
   const enter = async (name: string) => {
     setError(null);
+    setOpening(name);
     try {
-      await commands.enter(host.id, name);
+      await ipc.secretEnter(host.id, name);
       return true;
     } catch (e) {
       setError(message(e));
       return false;
+    } finally {
+      setOpening(null);
     }
   };
 
@@ -63,7 +67,7 @@ export function HostSecrets({
     setError(null);
     setRemoving(name);
     try {
-      await commands.remove(host.id, name);
+      await ipc.secretsDelete(host.id, name);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -106,10 +110,11 @@ export function HostSecrets({
                 <button
                   type="button"
                   className={LINK}
+                  disabled={opening !== null}
                   aria-label={`${set ? "Replace" : "Set"} ${name}`}
                   onClick={() => void enter(name)}
                 >
-                  {set ? "Replace…" : "Set…"}
+                  {opening === name ? "Opening…" : set ? "Replace…" : "Set…"}
                 </button>
                 {set && (
                   <button
@@ -127,12 +132,14 @@ export function HostSecrets({
           ))}
         </ul>
       )}
-      <AddSecret
-        busy={false}
-        placeholder="JIRA_TOKEN"
-        problemOf={agentSecretNameProblem}
-        onEnter={enter}
-      />
+      {ADDING_A_NAME_IS_DECIDED && (
+        <AddSecret
+          busy={opening !== null}
+          placeholder="JIRA_TOKEN"
+          problemOf={agentSecretNameProblem}
+          onEnter={enter}
+        />
+      )}
     </div>
   );
 }

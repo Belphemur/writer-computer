@@ -38,7 +38,10 @@ describeFeatureIpc({
       args: { host, token: "tok1", pin: "pin1" },
     },
     server_host_update: { call: () => ipc.hostUpdate("h1", patch), args: { id: "h1", patch } },
-    server_host_remove: { call: () => ipc.hostRemove("h1"), args: { id: "h1" } },
+    server_host_remove: {
+      call: () => ipc.hostRemove("h1", true),
+      args: { id: "h1", takeBack: true },
+    },
     server_test_connection: { call: () => ipc.testConnection("h1"), args: { id: "h1" } },
     server_info: { call: () => ipc.hostInfo("h1"), args: { id: "h1" } },
     server_pair: {
@@ -75,6 +78,15 @@ describeFeatureIpc({
     server_credentials_delete: {
       call: () => ipc.credentialsDelete("h1", "claude"),
       args: { id: "h1", backend: "claude" },
+    },
+    server_secrets_list: { call: () => ipc.secretsList("h1"), args: { id: "h1" } },
+    server_secret_enter: {
+      call: () => ipc.secretEnter("h1", "JIRA_TOKEN"),
+      args: { id: "h1", name: "JIRA_TOKEN" },
+    },
+    server_secrets_delete: {
+      call: () => ipc.secretsDelete("h1", "JIRA_TOKEN"),
+      args: { id: "h1", name: "JIRA_TOKEN" },
     },
     server_credentials_put: {
       call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),

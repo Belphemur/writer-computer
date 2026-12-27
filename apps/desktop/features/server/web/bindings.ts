@@ -13,7 +13,11 @@ export const commands = {
 	serverHostsList: (options?: InvokeOptions) => __TAURI_INVOKE<HostSummary[]>("plugin:server|server_hosts_list", undefined, options),
 	serverHostAdd: (host: HostRecord, token: string | null, pin: string | null, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_add", { host, token, pin }, options),
 	serverHostUpdate: (id: string, patch: HostPatch, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_update", { id, patch }, options),
-	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_host_remove", { id }, options),
+	/**
+	 * Drops the host from this computer and leaves the server itself alone. `take_back` as for
+	 * [`server_remove_host`].
+	 */
+	serverHostRemove: (id: string, takeBack: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_host_remove", { id, takeBack }, options),
 	serverTestConnection: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostCheck>("plugin:server|server_test_connection", { id }, options),
 	serverInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostInfo>("plugin:server|server_info", { id }, options),
 	serverPair: (name: string, address: string, pin: string, hostId: string, code: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_pair", { name, address, pin, hostId, code }, options),
@@ -30,6 +34,15 @@ export const commands = {
 	 * for the user to do on the server.
 	 */
 	serverCredentialsDelete: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<CredentialsDeleteReply>("plugin:server|server_credentials_delete", { id, backend }, options),
+	/** The names of the host's secrets and their state, never a value. */
+	serverSecretsList: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<ListedSecret[]>("plugin:server|server_secrets_list", { id }, options),
+	/**
+	 * Opens the secret-entry window for `name` on the host. The value is typed there and goes to the
+	 * host from there; this command takes and returns none.
+	 */
+	serverSecretEnter: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secret_enter", { id, name }, options),
+	/** Takes a secret off the host. */
+	serverSecretsDelete: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_delete", { id, name }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -362,6 +375,13 @@ export type AgentsInstallReply = {
 	version: string,
 };
 
+/**  Chats of a vault that is not there: without it only the vault can be named. */
+export type AwayChats = {
+	/**  The vault's folder name. */
+	vault: string,
+	chats: number,
+};
+
 /**  How a changed file got on the card, i.e. how far its "before" can be trusted. */
 export type ChangeOrigin = 
 /**  An `Edit`/`MultiEdit`/`Write`/`NotebookEdit` call: a trusted pre-image, a diff, Undo. */
@@ -478,6 +498,17 @@ export type ConfigView = {
 	permissionMode?: string | null,
 };
 
+export type ConnectionStatusPayload = {
+	hostId: string,
+	connected: boolean,
+	hostName?: string | null,
+	/**
+	 *  Why there is no connection, when waiting does not help: `not-paired` (the status word of
+	 *  `HostCheck`), the host no longer knows this desktop.
+	 */
+	reason?: string | null,
+};
+
 /**
  *  The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
  *  to do on the server itself.
@@ -576,6 +607,20 @@ export type Folder = {
 	 *  their own path only). Display only.
 	 */
 	loginTokens: string[],
+};
+
+export type FollowEventPayload = {
+	hostId: string,
+	subscriptionId: number,
+	seq: number,
+	event: AgentEvent,
+};
+
+export type FollowResyncPayload = {
+	hostId: string,
+	subscriptionId: number,
+	snapshot: FollowSnapshot,
+	resync: boolean,
 };
 
 /**
@@ -733,7 +778,21 @@ export type HostRecord = {
 export type HostSummary = {
 	/**  How many chats were given to the host and are not confirmed by it. */
 	waitingChats: number,
+	/**
+	 *  Those of them that cannot be taken back now, because their vault is not there (an unplugged
+	 *  disk).
+	 */
+	waitingAway: AwayChats[],
 } & HostRecord;
+
+/**  One entry of `secrets.list`: a name and its state, never a value. */
+export type ListedSecret = {
+	name: string,
+	/**  The host has a value for it. */
+	set: boolean,
+	/**  A chat on the host asked for it and waits. */
+	waiting: boolean,
+};
 
 /**
  *  One log entry as a view shows it. The one type the host `logs.tail` reply serializes and the
@@ -752,6 +811,19 @@ export type LogLine = {
 	 *  `unknown` in the generated TypeScript.
 	 */
 	fields?: unknown | null,
+};
+
+export type LoginFinished = {
+	loginId: string,
+	backend: string,
+	ok: boolean,
+	error?: string | null,
+};
+
+export type LoginOutput = {
+	loginId: string,
+	stream: string,
+	text: string,
 };
 
 /**  One entry of `init.mcp_servers` (or of a backend's own list): the server name and its state. */

@@ -17,6 +17,7 @@ use crate::secret_consumers::Consumer;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Every entry window's label starts with this; the capability's window pattern is
 /// `secret-entry-*`.
@@ -28,8 +29,11 @@ pub const PAGE: &str = "secret-entry.html";
 /// The event the opener hears when a value was stored: a name and a flag, never the value.
 pub const DONE_EVENT: &str = "secret-entry:done";
 
+/// Sends a secret `(name, value)` to the server it is for.
+pub type Put = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
 /// What storing the value means.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Purpose {
     /// Settings > Secrets: the user's own secret. Nothing is granted by it; a replaced secret keeps
     /// its grants.
@@ -41,6 +45,13 @@ pub enum Purpose {
     /// A built-in feature's own declared secret (Settings > Features, the Git token): stored under
     /// the request's name (the key) for that feature, and granted to nobody else.
     Feature { id: String },
+    /// Settings > Server > Secrets: the value goes to the paired server `server` (its name) and is
+    /// stored there, never in this computer's keychain. `replaces`: the server has a value.
+    Server {
+        server: String,
+        replaces: bool,
+        put: Put,
+    },
 }
 
 /// A value the window may be opened with (a token found in the composer). Its `Debug` and every
@@ -88,6 +99,8 @@ pub struct Info {
     pub folder: Option<String>,
     /// The value is a built-in feature's own secret (the feature's id).
     pub feature: Option<String>,
+    /// The value goes to this server (its name), for the server's agent.
+    pub server: Option<String>,
     /// A secret of this name is stored: saving replaces it.
     pub replaces: bool,
 }
@@ -138,6 +151,7 @@ impl Entries {
         let open = self.open.lock();
         let r = open.get(label).ok_or(GONE)?;
         let replaces = match (&r.name, &r.purpose) {
+            (_, Purpose::Server { replaces, .. }) => *replaces,
             (Some(n), Purpose::Feature { .. }) => !store
                 .feature_keys_set(std::slice::from_ref(n))
                 .map_err(|_| unreadable())?
@@ -149,7 +163,7 @@ impl Entries {
             name: r.name.clone(),
             suggested: r.suggested.clone(),
             has_prefill: r.prefill.is_some(),
-            agent: matches!(r.purpose, Purpose::Agent { .. }),
+            agent: matches!(r.purpose, Purpose::Agent { .. } | Purpose::Server { .. }),
             folder: match &r.purpose {
                 Purpose::Agent {
                     project: Some(project),
@@ -158,6 +172,10 @@ impl Entries {
             },
             feature: match &r.purpose {
                 Purpose::Feature { id } => Some(id.clone()),
+                _ => None,
+            },
+            server: match &r.purpose {
+                Purpose::Server { server, .. } => Some(server.clone()),
                 _ => None,
             },
             replaces,
@@ -207,6 +225,10 @@ impl Entries {
                 (ctx.feature_set)(id, &name, &value)?;
                 existed
             }
+            Purpose::Server { replaces, put, .. } => {
+                put(&name, &value)?;
+                *replaces
+            }
             Purpose::Agent { project } => {
                 let consumer = ctx
                     .agent
@@ -248,7 +270,6 @@ fn unreadable() -> String {
 mod tests {
     use super::*;
     use crate::pysandbox::testkit::Keychain;
-    use std::sync::Arc;
 
     const SENTINEL: &str = "sentinel-Zq93-VALUE";
     const PROJECT: &str = "/vault/Work";
@@ -565,6 +586,52 @@ mod tests {
             .unwrap()
             .refused
             .is_empty());
+    }
+
+    /// A server's secret goes to the server and nowhere else: no keychain, no grant dialog. While
+    /// the server refuses it the window goes on asking, and no error carries the value.
+    #[test]
+    fn a_servers_secret_goes_to_the_server_and_never_to_this_keychain() {
+        let (s, kc) = store();
+        let (d, entries, told) = (dialog(false), Entries::default(), Arc::default());
+        let sent = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let (sink, away) = (sent.clone(), Arc::new(Mutex::new(true)));
+        let gone = away.clone();
+        entries.register(
+            "w".into(),
+            request(
+                Some("JIRA_TOKEN"),
+                Purpose::Server {
+                    server: "Studio".into(),
+                    replaces: true,
+                    put: Arc::new(move |name, value| {
+                        if *gone.lock() {
+                            return Err("the server is away".into());
+                        }
+                        sink.lock().push((name.into(), value.into()));
+                        Ok(())
+                    }),
+                },
+                &told,
+            ),
+        );
+        // a keychain that cannot be read does not matter here
+        *kc.fail.lock() = Some("keychain locked".into());
+        let info = entries.info("w", &s).unwrap();
+        assert_eq!(info.server.as_deref(), Some("Studio"));
+        assert!(info.agent && info.replaces && info.folder.is_none() && info.feature.is_none());
+        let submit = || entries.submit("w", None, Some(SENTINEL.into()), &ctx(&s, &d));
+        assert_eq!(submit().unwrap_err(), "the server is away");
+        assert!(entries.is_open("w") && told.lock().is_empty());
+        *away.lock() = false;
+        let saved = submit().unwrap();
+        assert!(saved.replaced && saved.name == "JIRA_TOKEN");
+        assert_eq!(
+            *sent.lock(),
+            [("JIRA_TOKEN".to_string(), SENTINEL.to_string())]
+        );
+        assert_eq!(told.lock().as_slice(), [saved]);
+        assert!(doc(&kc).is_empty() && d.asked.lock().is_empty());
     }
 
     /// A feature's own secret goes to the feature's write path under its key and nowhere else, and

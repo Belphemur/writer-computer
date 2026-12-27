@@ -21,6 +21,7 @@
 
 use crate::index::patch::{self, ValueType};
 use crate::index::PropertyCount;
+use crate::vault_ops::{self, VaultOpError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -235,6 +236,15 @@ pub enum PropertyTypeError {
     Io(String),
 }
 
+impl From<VaultOpError> for PropertyTypeError {
+    fn from(e: VaultOpError) -> Self {
+        match e {
+            VaultOpError::Invalid(m) | VaultOpError::Refused(m) => PropertyTypeError::Invalid(m),
+            other => PropertyTypeError::Io(other.to_string()),
+        }
+    }
+}
+
 /// The vault's property name, normalised the way Obsidian keys `types.json`.
 pub fn normalize(name: &str) -> String {
     name.trim().to_lowercase()
@@ -373,16 +383,24 @@ pub fn seed_values(mut observed: Vec<(String, i64)>) -> Vec<String> {
     clean_values(observed.into_iter().map(|(v, _)| v).collect())
 }
 
-/// Parse a types file leniently: an unreadable or invalid file, or an unknown entry, is skipped (a
-/// broken file must not break the panel).
-fn read_types(path: &Path, parse: fn(&str) -> Option<PropertyType>) -> BTreeMap<String, Recorded> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(file) = serde_json::from_slice::<TypesFile>(&bytes) else {
-        return BTreeMap::new();
-    };
-    file.types
+/// A types file read leniently: an unreadable or invalid one is empty (a broken file must not break
+/// the panel).
+fn read_lenient(root: &Path, rel: &str) -> TypesFile {
+    vault_ops::read_settings(root, rel, u64::MAX)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The types of a file, an unknown entry skipped.
+fn read_types(
+    root: &Path,
+    rel: &str,
+    parse: fn(&str) -> Option<PropertyType>,
+) -> BTreeMap<String, Recorded> {
+    read_lenient(root, rel)
+        .types
         .iter()
         .filter_map(|(k, v)| Recorded::from_entry(v, parse).map(|r| (normalize(k), r)))
         .collect()
@@ -397,14 +415,9 @@ fn pinned_of(entry: &serde_json::Value) -> Option<u32> {
 }
 
 /// The pins of Writer's file, leniently (a broken file has none).
-fn read_pins(path: &Path) -> BTreeMap<String, u32> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(file) = serde_json::from_slice::<TypesFile>(&bytes) else {
-        return BTreeMap::new();
-    };
-    file.types
+fn read_pins(root: &Path) -> BTreeMap<String, u32> {
+    read_lenient(root, WRITER_FILE)
+        .types
         .iter()
         .filter_map(|(k, v)| Some((normalize(k), pinned_of(v)?)))
         .collect()
@@ -461,9 +474,9 @@ pub struct TypeTable {
 impl TypeTable {
     pub fn load(root: &Path) -> TypeTable {
         TypeTable {
-            writer: read_types(&root.join(WRITER_FILE), PropertyType::parse),
-            obsidian: read_types(&root.join(OBSIDIAN_FILE), PropertyType::parse_obsidian),
-            pins: read_pins(&root.join(WRITER_FILE)),
+            writer: read_types(root, WRITER_FILE, PropertyType::parse),
+            obsidian: read_types(root, OBSIDIAN_FILE, PropertyType::parse_obsidian),
+            pins: read_pins(root),
         }
     }
 
@@ -824,8 +837,8 @@ pub fn set_type_with_icons(
             "a property name must be one non-empty line".into(),
         ));
     }
-    let dir = writer_dir(root)?;
-    let mut file = read_file(&dir)?;
+    writer_dir(root)?;
+    let mut file = read_file(root)?;
     let recorded = file
         .types
         .get(&key)
@@ -852,27 +865,28 @@ pub fn set_type_with_icons(
         Recorded { ty, values, icons }.to_entry(),
     );
     file.types.insert(key, entry);
-    write_file(&dir, &file)
+    write_file(root, &file)
 }
 
 /// Writer's record as stored; a missing file is an empty one, an invalid one is refused.
-fn read_file(dir: &Path) -> Result<TypesFile, PropertyTypeError> {
-    match std::fs::read(dir.join("property-types.json")) {
-        Ok(bytes) => serde_json::from_slice::<TypesFile>(&bytes).map_err(|e| {
-            PropertyTypeError::Invalid(format!("{WRITER_FILE} is not valid JSON: {e}"))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TypesFile::default()),
-        Err(e) => Err(PropertyTypeError::Io(e.to_string())),
-    }
+fn read_file(root: &Path) -> Result<TypesFile, PropertyTypeError> {
+    let Some(text) = vault_ops::read_settings(root, WRITER_FILE, u64::MAX)? else {
+        return Ok(TypesFile::default());
+    };
+    serde_json::from_str(&text)
+        .map_err(|e| PropertyTypeError::Invalid(format!("{WRITER_FILE} is not valid JSON: {e}")))
 }
 
 /// Atomic replace of Writer's record: the one place the file is written.
-fn write_file(dir: &Path, file: &TypesFile) -> Result<(), PropertyTypeError> {
+fn write_file(root: &Path, file: &TypesFile) -> Result<(), PropertyTypeError> {
     let mut body =
         serde_json::to_string_pretty(file).map_err(|e| PropertyTypeError::Io(e.to_string()))?;
     body.push('\n');
-    crate::plugins::write_atomic(dir, "property-types.json", body.as_bytes())
-        .map_err(PropertyTypeError::Io)
+    Ok(vault_ops::write_settings(
+        root,
+        WRITER_FILE,
+        body.as_bytes(),
+    )?)
 }
 
 /// Pin (`true`) or unpin `name` vault-wide in Writer's own file: a pin takes the next place after
@@ -887,8 +901,8 @@ pub fn set_pinned(root: &Path, name: &str, pinned: bool) -> Result<(), PropertyT
             "a property name must be one non-empty line".into(),
         ));
     }
-    let dir = writer_dir(root)?;
-    let mut file = read_file(&dir)?;
+    writer_dir(root)?;
+    let mut file = read_file(root)?;
     // the file's keys are matched as the table reads them: lower-cased
     let stored = file.types.keys().find(|k| normalize(k) == key).cloned();
     let current = stored.as_ref().and_then(|k| pinned_of(&file.types[k]));
@@ -929,7 +943,7 @@ pub fn set_pinned(root: &Path, name: &str, pinned: bool) -> Result<(), PropertyT
             file.types.get_mut(&k).unwrap()["pinned"] = serde_json::json!(place);
         }
     }
-    write_file(&dir, &file)
+    write_file(root, &file)
 }
 
 /// Append to every enum property's list the text values the notes hold that the list lacks (the
@@ -1088,6 +1102,26 @@ mod tests {
             std::fs::read_to_string(v.path().join(WRITER_FILE)).unwrap(),
             "{ not json"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_types_file_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+        use std::os::unix::fs::symlink;
+        let (v, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = out.path().join("types.json");
+        let text = r#"{"types":{"secret":"number"}}"#;
+        std::fs::write(&theirs, text).unwrap();
+        for rel in [WRITER_FILE, OBSIDIAN_FILE] {
+            let at = v.path().join(rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(&theirs, at).unwrap();
+        }
+        let table = TypeTable::load(v.path());
+        assert!(table.writer.is_empty() && table.obsidian.is_empty());
+        assert!(set_type(v.path(), "a", PropertyType::Text, None, vec![]).is_err());
+        assert!(set_pinned(v.path(), "a", true).is_err());
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), text);
     }
 
     #[cfg(unix)]

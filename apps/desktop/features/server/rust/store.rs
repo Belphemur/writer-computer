@@ -6,6 +6,7 @@
 
 use crate::plugin_secrets::PluginSecrets;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The file name under the app data dir.
@@ -51,6 +52,18 @@ pub struct HostSummary {
     pub host: HostRecord,
     /// How many chats were given to the host and are not confirmed by it.
     pub waiting_chats: usize,
+    /// Those of them that cannot be taken back now, because their vault is not there (an unplugged
+    /// disk).
+    pub waiting_away: Vec<AwayChats>,
+}
+
+/// Chats of a vault that is not there: without it only the vault can be named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AwayChats {
+    /// The vault's folder name.
+    pub vault: String,
+    pub chats: usize,
 }
 
 /// Bounded logs of the last failed Docker start, captured before the failed container was
@@ -209,21 +222,44 @@ pub fn update_host(
     Ok(Some(updated))
 }
 
-/// Every host with its [`HostSummary::waiting_chats`].
+/// Every host with the chats that wait for it.
 pub fn summaries(data_dir: &Path) -> Result<Vec<HostSummary>, String> {
     let file = read_file(data_dir)?;
     let waiting = |id: &str| {
-        let given = file.pending_gives.iter().filter(|g| g.host == id);
-        let chats: std::collections::BTreeSet<_> = given.map(|g| (&g.vault, &g.chat_id)).collect();
-        chats.len()
+        let mut chats: BTreeMap<&Path, BTreeSet<&str>> = BTreeMap::new();
+        for give in file.pending_gives.iter().filter(|g| g.host == id) {
+            chats.entry(&give.vault).or_default().insert(&give.chat_id);
+        }
+        chats
+    };
+    let away = |vault: &Path, chats: usize| AwayChats {
+        vault: vault
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+        chats,
     };
     let hosts = file.hosts.iter().cloned();
     Ok(hosts
-        .map(|host| HostSummary {
-            waiting_chats: waiting(&host.id),
-            host,
+        .map(|host| {
+            let waiting = waiting(&host.id);
+            HostSummary {
+                waiting_chats: waiting.values().map(BTreeSet::len).sum(),
+                waiting_away: waiting
+                    .iter()
+                    .filter(|(vault, _)| !vault_is_there(vault))
+                    .map(|(vault, chats)| away(vault, chats.len()))
+                    .collect(),
+                host,
+            }
         })
         .collect())
+}
+
+/// Whether the vault of a waiting chat can be written now.
+pub(crate) fn vault_is_there(vault: &Path) -> bool {
+    vault.is_dir()
 }
 
 /// The chats `host` has not confirmed yet, oldest first.

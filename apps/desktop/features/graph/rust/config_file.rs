@@ -1,9 +1,10 @@
 //! `.writer/graph.json`: the graph view's per-vault settings (color groups, filters, forces). The
 //! web half owns the shape; here it is opaque JSON under a size cap. Tauri-free: confined to the
 //! vault by `property_types::writer_dir` (a symlinked `.writer` is refused), written atomically
-//! by `plugins::write_atomic`, and never anywhere near `.obsidian/graph.json`.
+//! by `vault_ops::write_settings`, and never anywhere near `.obsidian/graph.json`.
 
 use crate::property_types::{writer_dir, PropertyTypeError};
+use crate::vault_ops;
 use std::path::Path;
 
 pub const FILE: &str = "graph.json";
@@ -32,19 +33,11 @@ pub fn read(root: &Path) -> Result<Option<String>, ConfigError> {
     if !root.join(".writer").exists() {
         return Ok(None);
     }
-    let dir = writer_dir(root)?;
-    let path = dir.join(FILE);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() as usize > MAX_BYTES => Err(ConfigError::Invalid(format!(
-            ".writer/{FILE} is larger than {} KB",
-            MAX_BYTES / 1024
-        ))),
-        Ok(_) => crate::vault_ops::read_text_in(root, &path)
-            .map(Some)
-            .map_err(|e| ConfigError::Io(e.to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ConfigError::Io(e.to_string())),
-    }
+    writer_dir(root)?;
+    Ok(
+        vault_ops::read_settings(root, &format!(".writer/{FILE}"), MAX_BYTES as u64)
+            .map_err(PropertyTypeError::from)?,
+    )
 }
 
 /// The `display` options of a surface and the values the web half accepts for them
@@ -119,8 +112,11 @@ pub fn write(root: &Path, content: &str) -> Result<(), ConfigError> {
     let parsed = serde_json::from_str::<serde_json::Value>(content)
         .map_err(|e| ConfigError::Invalid(format!("the graph config is not valid JSON: {e}")))?;
     validate(&parsed)?;
-    let dir = writer_dir(root)?;
-    crate::plugins::write_atomic(&dir, FILE, content.as_bytes()).map_err(ConfigError::Io)
+    writer_dir(root)?;
+    Ok(
+        vault_ops::write_settings(root, &format!(".writer/{FILE}"), content.as_bytes())
+            .map_err(PropertyTypeError::from)?,
+    )
 }
 
 #[cfg(test)]
@@ -192,6 +188,19 @@ mod tests {
             );
         }
         assert_eq!(read(vault.path()).unwrap().as_deref(), Some(ok));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+        let (vault, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = out.path().join("graph.json");
+        std::fs::write(&theirs, "{\"secret\":1}").unwrap();
+        std::fs::create_dir(vault.path().join(".writer")).unwrap();
+        std::os::unix::fs::symlink(&theirs, vault.path().join(".writer").join(FILE)).unwrap();
+        assert!(matches!(read(vault.path()), Err(ConfigError::Invalid(_))));
+        assert!(write(vault.path(), "{}").is_err());
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "{\"secret\":1}");
     }
 
     #[cfg(unix)]

@@ -21,9 +21,9 @@
 //!   `relocate::apply`, the app's rename and delete and the CLI's delete); an Iconize-only icon is
 //!   copied to the new path and hidden at the old one. [`on_delete`] drops them. Both write nothing while the feature is off ([`set_enabled`]).
 
-use crate::plugins::write_atomic;
 use crate::property_types::{valid_icon, writer_dir, PropertyTypeError};
 use crate::vault_events::moved_key;
+use crate::vault_ops;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const FILE: &str = "icons.json";
+pub const STORE_FILE: &str = ".writer/icons.json";
 /// Where the Iconize plugin keeps its data, relative to the vault. Only ever read.
 pub const ICONIZE_FILE: &str = ".obsidian/plugins/obsidian-icon-folder/data.json";
 /// Larger than any real file (a few hundred bytes per iconized note); a bigger one is a bug.
@@ -131,7 +131,7 @@ pub fn normalize_icon(input: &str) -> Option<String> {
 impl Store {
     fn parse(text: &str) -> Result<Store, IconError> {
         let mut doc: Map<String, Value> = serde_json::from_str(text)
-            .map_err(|e| IconError::Invalid(format!(".writer/{FILE} is not valid JSON: {e}")))?;
+            .map_err(|e| IconError::Invalid(format!("{STORE_FILE} is not valid JSON: {e}")))?;
         let mut icons = BTreeMap::new();
         if let Some(Value::Object(raw)) = doc.remove("icons") {
             for (path, entry) in raw {
@@ -177,24 +177,19 @@ pub fn load(root: &Path) -> Result<Store, IconError> {
     if !root.join(".writer").exists() {
         return Ok(Store::default());
     }
-    let path = writer_dir(root)?.join(FILE);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_BYTES => Err(IconError::Invalid(format!(
-            ".writer/{FILE} is larger than {} MB",
-            MAX_BYTES / (1024 * 1024)
-        ))),
-        Ok(_) => {
-            Store::parse(&std::fs::read_to_string(&path).map_err(|e| IconError::Io(e.to_string()))?)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
-        Err(e) => Err(IconError::Io(e.to_string())),
+    writer_dir(root)?;
+    match vault_ops::read_settings(root, STORE_FILE, MAX_BYTES).map_err(PropertyTypeError::from)? {
+        Some(text) => Store::parse(&text),
+        None => Ok(Store::default()),
     }
 }
 
 /// Replace the file with `store` (atomic). Never called with the feature off.
 fn save(root: &Path, store: &Store) -> Result<(), IconError> {
-    let dir = writer_dir(root)?;
-    write_atomic(&dir, FILE, store.render()?.as_bytes()).map_err(IconError::Io)
+    writer_dir(root)?;
+    let text = store.render()?;
+    Ok(vault_ops::write_settings(root, STORE_FILE, text.as_bytes())
+        .map_err(PropertyTypeError::from)?)
 }
 
 /// Run `edit` over the store and write it back when it reports a change. The one write path.
@@ -268,18 +263,9 @@ pub fn parse_iconize(text: &str) -> Iconize {
 /// Iconize's data for a vault; empty when the plugin is not there. Read-only: nothing under
 /// `.obsidian` is ever written. A link that leaves the vault is not followed.
 pub fn load_iconize(root: &Path) -> Iconize {
-    let path = root.join(ICONIZE_FILE);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return Iconize::default();
-    };
-    let inside = match (path.canonicalize(), root.canonicalize()) {
-        (Ok(p), Ok(r)) => p.starts_with(r),
-        _ => false,
-    };
-    if !inside || meta.len() > MAX_BYTES {
-        return Iconize::default();
-    }
-    std::fs::read_to_string(&path)
+    vault_ops::read_settings(root, ICONIZE_FILE, MAX_BYTES)
+        .ok()
+        .flatten()
         .map(|t| parse_iconize(&t))
         .unwrap_or_default()
 }

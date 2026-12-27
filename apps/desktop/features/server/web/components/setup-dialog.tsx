@@ -40,8 +40,8 @@ type LoginJob = "send" | "token" | `sign-out:${string}`;
 const loginUrl = (output: string) => output.match(/https:\/\/[!-~]+/g)?.slice(-1)[0] ?? null;
 
 type BufferedLoginEvent =
-  | { kind: "output"; payload: ipc.LoginOutputPayload }
-  | { kind: "finished"; payload: ipc.LoginFinishedPayload };
+  | { kind: "output"; payload: ipc.LoginOutput }
+  | { kind: "finished"; payload: ipc.LoginFinished };
 
 const MAX_BUFFERED_LOGIN_EVENTS = 64;
 
@@ -174,7 +174,7 @@ export function ServerSetupDialog({
     if (existing) void refreshInfo(existing.id);
   }, [existing, refreshInfo]);
 
-  const applyLoginOutput = useCallback((p: ipc.LoginOutputPayload) => {
+  const applyLoginOutput = useCallback((p: ipc.LoginOutput) => {
     setClaudeLogin((s) => {
       if (!s || !s.running || s.id !== p.loginId) return s;
       const output = s.output + p.text;
@@ -186,7 +186,7 @@ export function ServerSetupDialog({
   }, []);
 
   const applyLoginFinished = useCallback(
-    (p: ipc.LoginFinishedPayload, hostId: string) => {
+    (p: ipc.LoginFinished, hostId: string) => {
       claudeRef.current = { id: null, running: false };
       if (p.backend !== "claude") return;
       if (p.ok) {

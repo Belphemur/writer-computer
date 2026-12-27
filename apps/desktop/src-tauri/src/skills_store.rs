@@ -1031,7 +1031,7 @@ pub struct Deleted {
 }
 
 /// Deletes a skill's folder as the listing gave it (the user's Delete, in Settings and in the
-/// card). `trash` is what moves a path to the trash (the app passes `trash::delete`).
+/// card). `trash` is what moves a path to the trash (the app passes `open_folder::trash`).
 ///
 /// - A plain folder, or a skill that is itself a link: the folder's own entry is trashed, so a
 ///   link costs the link only and what it points to stays.

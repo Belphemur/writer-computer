@@ -1276,22 +1276,34 @@ pub async fn retitle_note(
     .await
 }
 
+/// [`delete_resolved`] of a path whose folder may be reached through links (the sidebar shows a
+/// linked folder's files at the link's path).
+pub fn delete_entry_with(path: &str, permanent: bool) -> Result<(), AppError> {
+    let entry = Path::new(path);
+    let missing = || AppError::NotFound(path.to_string());
+    let (dir, name) = entry.parent().zip(entry.file_name()).ok_or_else(missing)?;
+    let dir = dir.canonicalize().map_err(|_| missing())?;
+    delete_resolved(&dir.join(name), permanent)
+}
+
+/// Deletes the file or folder at `entry`, a path whose folder's links are resolved: a link that
+/// appears on the way since is an error (`open_folder`), and a link at the name goes itself.
+///
 /// `permanent` deletes for good. Plugins that churn temp files use it: the system trash goes
 /// through Finder, which plays its trash sound for every move.
-pub fn delete_entry_with(path: &str, permanent: bool) -> Result<(), AppError> {
-    let entry_path = PathBuf::from(path);
-    if !entry_path.exists() {
-        return Err(AppError::NotFound(path.to_string()));
+pub fn delete_resolved(entry: &Path, permanent: bool) -> Result<(), AppError> {
+    if !entry.exists() {
+        return Err(AppError::NotFound(entry.display().to_string()));
     }
-    if permanent {
-        if entry_path.is_dir() {
-            fs::remove_dir_all(&entry_path)?;
-        } else {
-            fs::remove_file(&entry_path)?;
-        }
-        return Ok(());
+    if !permanent {
+        return crate::open_folder::trash(entry).map_err(|e| trash_failure(&e));
     }
-    trash::delete(&entry_path).map_err(|e| trash_failure(&e.to_string()))?;
+    if fs::symlink_metadata(entry)?.is_dir() {
+        crate::open_folder::Folder::of(entry)?;
+        fs::remove_dir_all(entry)?;
+    } else {
+        crate::open_folder::remove(entry)?;
+    }
     Ok(())
 }
 
@@ -2483,6 +2495,30 @@ mod tests {
 
         delete_entry_with(&path.to_string_lossy(), false).unwrap();
         assert!(!path.exists());
+    }
+
+    /// The folder was resolved, then became a link: nothing behind it goes, by either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolved_path_whose_folder_became_a_link_deletes_nothing() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("private/sub")).unwrap();
+        fs::write(root.join("private/a.md"), "a").unwrap();
+        symlink(root.join("private"), root.join("notes")).unwrap();
+        for name in ["a.md", "sub"] {
+            for permanent in [true, false] {
+                assert!(delete_resolved(&root.join("notes").join(name), permanent).is_err());
+                assert!(root.join("private").join(name).exists());
+            }
+        }
+        // the sidebar's path through a link is resolved first, and a link itself goes alone
+        let shown = root.join("notes/a.md");
+        delete_entry_with(&shown.to_string_lossy(), true).unwrap();
+        assert!(!root.join("private/a.md").exists());
+        delete_entry_with(&root.join("notes").to_string_lossy(), true).unwrap();
+        assert!(!root.join("notes").is_symlink() && root.join("private/sub").exists());
     }
 
     #[test]

@@ -466,14 +466,14 @@ fn store_unread() -> ControlError {
 
 /// The session's revoke watch, or the refusal of a device that is not paired with this token any
 /// more.
-/// The watch is there before the check, so a revoke (or a new pairing) that came after the
+/// The watch is there before the check, so a revoke (or a newer token's first use) that came after the
 /// authentication is seen by one of the two. Asked before the desktop hears that it is in: from
 /// then on it can be asked something at once.
 async fn watch_paired(
     data_dir: &std::path::Path,
     auth: &SessionAuth,
 ) -> Result<devices::DeviceWatch, ControlError> {
-    let watch = devices::watch(data_dir, &auth.device_id);
+    let watch = devices::watch(data_dir, &auth.device_id, &auth.token_hash);
     let dir = data_dir.to_path_buf();
     let (device, token_hash) = (auth.device_id.clone(), auth.token_hash.clone());
     let paired =
@@ -537,6 +537,7 @@ async fn authenticate(
         }
         Ok(super::protocol::HelloAuth::Token(token)) => {
             let token = token.to_string();
+            let token_hash = devices::token_hash(&token);
             let dir = data_dir.clone();
             let device_id = hello.device_id.clone();
             let claimed = hello.replaced_ids.clone();
@@ -574,7 +575,7 @@ async fn authenticate(
             }
             let auth = SessionAuth {
                 device_id: record.device_id,
-                token_hash: record.token_hash,
+                token_hash,
                 persistent: hello.persistent,
             };
             let watch = match watch_paired(&data_dir, &auth).await {
@@ -1711,8 +1712,13 @@ mod watch_tests {
         };
         devices::add(dir.path(), "desk-1", "Desk", "tok", 1).unwrap();
         assert!(watch_paired(dir.path(), &auth("tok")).await.is_ok());
-        // between the authentication and the watch: paired again, then revoked
+        // between the authentication and the watch: paired again and the new token used, then
+        // revoked
         devices::add(dir.path(), "desk-1", "Desk", "fresh", 2).unwrap();
+        assert!(watch_paired(dir.path(), &auth("tok")).await.is_ok());
+        devices::authenticate_as(dir.path(), "fresh", "desk-1", &[])
+            .unwrap()
+            .unwrap();
         assert!(watch_paired(dir.path(), &auth("tok")).await.is_err());
         let live = watch_paired(dir.path(), &auth("fresh")).await.unwrap();
         devices::revoke(dir.path(), "desk-1").unwrap();

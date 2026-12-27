@@ -401,14 +401,24 @@ pub fn read_global_string(global_config_dir: &Path, key: &str) -> Option<String>
 /// The vault's own config file, the workspace layer: `<root>/.writer/config`. The one spelling of
 /// the path, for the settings loader and for the code that reads a switch without it.
 pub fn workspace_config_path(root: &Path) -> PathBuf {
-    root.join(".writer").join("config")
+    root.join(WORKSPACE_CONFIG)
+}
+
+const WORKSPACE_CONFIG: &str = ".writer/config";
+
+/// The text of [`workspace_config_path`]; one that cannot be used is no config.
+fn read_workspace_config(root: &Path) -> Option<String> {
+    crate::vault_ops::read_settings(root, WORKSPACE_CONFIG, u64::MAX).unwrap_or_else(|_| {
+        log::warn!("config: the vault's own config cannot be read and is ignored");
+        None
+    })
 }
 
 /// One boolean of the vault's own `config` (`<root>/.writer/config`, the workspace layer), read
 /// without a [`Settings`]: what the code that writes a note (the app and the `writer` CLI alike)
 /// asks. `None` when the file or the key is absent, or the value is not a boolean.
 pub fn read_workspace_bool(root: &Path, key: &str) -> Option<bool> {
-    let raw = std::fs::read_to_string(workspace_config_path(root)).ok()?;
+    let raw = read_workspace_config(root)?;
     parse_config_with_defaults(&raw, None)
         .remove(key)?
         .as_bool()
@@ -494,13 +504,13 @@ pub struct Settings {
     global_raw: String,
     workspace_raw: String,
     global_path: PathBuf,
-    workspace_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
 }
 
 pub(crate) struct WorkspaceSettingsLayer {
     values: HashMap<String, ConfigValue>,
     raw: String,
-    path: PathBuf,
+    root: PathBuf,
 }
 
 pub(crate) struct WorkspaceSettingsLoader {
@@ -509,15 +519,18 @@ pub(crate) struct WorkspaceSettingsLoader {
 
 impl WorkspaceSettingsLoader {
     pub(crate) fn read(&self, workspace_root: &Path) -> WorkspaceSettingsLayer {
-        let path = workspace_config_path(workspace_root);
-        let (raw, values) = if path.exists() {
-            let raw = std::fs::read_to_string(&path).unwrap_or_default();
-            let values = parse_config_with_defaults(&raw, Some(&self.defaults));
-            (raw, values)
-        } else {
-            (String::new(), HashMap::new())
+        let (raw, values) = match read_workspace_config(workspace_root) {
+            Some(raw) => {
+                let values = parse_config_with_defaults(&raw, Some(&self.defaults));
+                (raw, values)
+            }
+            None => (String::new(), HashMap::new()),
         };
-        WorkspaceSettingsLayer { values, raw, path }
+        WorkspaceSettingsLayer {
+            values,
+            raw,
+            root: workspace_root.to_path_buf(),
+        }
     }
 }
 
@@ -561,7 +574,7 @@ impl Settings {
             global_raw,
             workspace_raw: String::new(),
             global_path,
-            workspace_path: None,
+            workspace_root: None,
         };
 
         // Migrate from old preferences.json if it exists and config doesn't
@@ -858,14 +871,14 @@ impl Settings {
     pub(crate) fn install_workspace_layer(&mut self, layer: WorkspaceSettingsLayer) {
         self.workspace = layer.values;
         self.workspace_raw = layer.raw;
-        self.workspace_path = Some(layer.path);
+        self.workspace_root = Some(layer.root);
     }
 
     /// Clear workspace-level settings.
     pub fn clear_workspace(&mut self) {
         self.workspace.clear();
         self.workspace_raw.clear();
-        self.workspace_path = None;
+        self.workspace_root = None;
     }
 
     /// Get the merged value for a key: workspace → global → default.
@@ -942,23 +955,23 @@ impl Settings {
             ));
         }
         let value = self.normalize_value(key, value);
-        let ws_path = match &self.workspace_path {
-            Some(p) => p.clone(),
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "no workspace config path",
-                ))
-            }
-        };
+        let root = self.open_workspace()?;
         self.workspace.insert(key.to_string(), value.clone());
         let mut current = parse_config_with_defaults(&self.workspace_raw, Some(&self.defaults));
         current.insert(key.to_string(), value);
         self.workspace_raw = serialize_config(&current, &self.workspace_raw);
-        if let Some(parent) = ws_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&ws_path, &self.workspace_raw)
+        self.write_workspace(&root)
+    }
+
+    fn open_workspace(&self) -> std::io::Result<PathBuf> {
+        self.workspace_root.clone().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no workspace is open")
+        })
+    }
+
+    fn write_workspace(&self, root: &Path) -> std::io::Result<()> {
+        crate::vault_ops::write_settings(root, WORKSPACE_CONFIG, self.workspace_raw.as_bytes())
+            .map_err(std::io::Error::other)
     }
 
     fn normalize_value(&self, key: &str, value: ConfigValue) -> ConfigValue {
@@ -984,18 +997,10 @@ impl Settings {
 
     /// Remove a key override from the workspace scope.
     pub fn reset_workspace(&mut self, key: &str) -> std::io::Result<()> {
-        let ws_path = match &self.workspace_path {
-            Some(p) => p.clone(),
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "no workspace config path",
-                ))
-            }
-        };
+        let root = self.open_workspace()?;
         self.workspace.remove(key);
         self.workspace_raw = remove_key_from_config(key, &self.workspace_raw);
-        std::fs::write(&ws_path, &self.workspace_raw)
+        self.write_workspace(&root)
     }
 
     /// Reload global config from disk.
@@ -1009,11 +1014,6 @@ impl Settings {
     /// Path to the global config file.
     pub fn global_path(&self) -> &Path {
         &self.global_path
-    }
-
-    /// Path to the workspace config file, if any.
-    pub fn workspace_path(&self) -> Option<&Path> {
-        self.workspace_path.as_deref()
     }
 }
 
@@ -1640,6 +1640,56 @@ mod tests {
             again.get("code-files.word-wrap"),
             Some(&ConfigValue::Bool(false))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_config_that_links_out_of_the_vault_is_neither_read_nor_written() {
+        use std::os::unix::fs::symlink;
+        let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = out.path().join("config");
+        std::fs::write(&theirs, "editor.font-size = 33\n").unwrap();
+        // the folder, then the file alone
+        for whole_folder in [true, false] {
+            let ws = tempfile::tempdir().unwrap();
+            if whole_folder {
+                symlink(out.path(), ws.path().join(".writer")).unwrap();
+            } else {
+                std::fs::create_dir(ws.path().join(".writer")).unwrap();
+                symlink(&theirs, workspace_config_path(ws.path())).unwrap();
+            }
+            let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+            settings.load_workspace(ws.path());
+            assert_ne!(
+                settings.get("editor.font-size"),
+                Some(&ConfigValue::Number(33.0))
+            );
+            assert!(settings
+                .set_workspace("editor.font-size", ConfigValue::Number(20.0))
+                .is_err());
+            assert!(settings.reset_workspace("editor.font-size").is_err());
+            assert_eq!(
+                std::fs::read_to_string(&theirs).unwrap(),
+                "editor.font-size = 33\n"
+            );
+        }
+        // a link that stays in the vault is one way to keep the file elsewhere in it
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws.path().join(".writer")).unwrap();
+        std::fs::write(ws.path().join("shared"), "editor.font-size = 21\n").unwrap();
+        symlink("../shared", workspace_config_path(ws.path())).unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        settings.load_workspace(ws.path());
+        assert_eq!(
+            settings.get("editor.font-size"),
+            Some(&ConfigValue::Number(21.0))
+        );
+        settings
+            .set_workspace("editor.font-size", ConfigValue::Number(22.0))
+            .unwrap();
+        let shared = std::fs::read_to_string(ws.path().join("shared")).unwrap();
+        assert!(shared.contains("22"), "{shared}");
+        assert!(workspace_config_path(ws.path()).is_symlink());
     }
 
     #[test]

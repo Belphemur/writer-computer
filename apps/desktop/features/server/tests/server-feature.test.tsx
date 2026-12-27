@@ -14,6 +14,9 @@ const ipc = vi.hoisted(() => ({
   hostAdd: vi.fn(),
   hostUpdate: vi.fn(),
   hostRemove: vi.fn(),
+  secretsList: vi.fn(),
+  secretEnter: vi.fn(),
+  secretsDelete: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
   pair: vi.fn(),
@@ -58,8 +61,7 @@ const ipc = vi.hoisted(() => ({
   gatewayVerificationAccept: vi.fn(),
   gatewayVerificationReject: vi.fn(),
 }));
-const secrets = vi.hoisted(() => ({ list: vi.fn(), enter: vi.fn(), remove: vi.fn() }));
-vi.mock("../web/ipc", () => Object.assign(ipc, { hostSecrets: secrets }));
+vi.mock("../web/ipc", () => ipc);
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
 const confirmAction = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => true));
@@ -115,8 +117,7 @@ beforeEach(() => {
       return () => {};
     },
   });
-  for (const f of [...Object.values(ipc), ...Object.values(secrets)])
-    if (vi.isMockFunction(f)) f.mockReset();
+  for (const f of Object.values(ipc)) if (vi.isMockFunction(f)) f.mockReset();
   confirmAction.mockReset().mockResolvedValue(true);
   gatewayQueue.clear();
   ipc.hostsList.mockResolvedValue([]);
@@ -1432,6 +1433,7 @@ describe("server feature", () => {
     version: "0.16.0",
     container: "writer-server",
     waitingChats: 0,
+    waitingAway: [],
   };
   const CONFIG = {
     enabled: true,
@@ -2012,7 +2014,7 @@ describe("server feature", () => {
 
   describe("Secrets of a server", () => {
     const openSecrets = async (list: object[]) => {
-      secrets.list.mockResolvedValue(list);
+      ipc.secretsList.mockResolvedValue(list);
       await showHost();
       await click("[data-server-secrets=h1]");
     };
@@ -2024,43 +2026,46 @@ describe("server feature", () => {
         { name: "ASKED", set: false, waiting: true },
         { name: "JIRA_TOKEN", set: true, waiting: false },
       ]);
-      expect(secrets.list).toHaveBeenCalledWith("h1");
+      expect(ipc.secretsList).toHaveBeenCalledWith("h1");
       expect(row("ASKED").textContent).toBe("ASKEDA chat is waitingSet…");
       expect(row("JIRA_TOKEN").textContent).toBe("JIRA_TOKENSetReplace…Remove");
       await click("[data-server-secrets=h1]");
       expect(at("[data-server-secrets-panel=h1]")).toBeNull();
     });
 
-    it("a value is typed in the entry window: this page only opens it, for a name that works", async () => {
-      secrets.enter.mockResolvedValue(null);
+    it("a value is typed in the entry window: this page only opens it, once, for a listed name", async () => {
+      let opened: () => void = () => {};
+      ipc.secretEnter.mockImplementation(() => new Promise<void>((r) => (opened = r)));
+      await openSecrets([{ name: "ASKED", set: false, waiting: true }]);
+      const button = at('[aria-label="Set ASKED"]')!;
+      act(() => button.click());
+      expect(button.textContent).toBe("Opening…");
+      act(() => button.click());
+      await act(async () => opened());
+      expect(button.textContent).toBe("Set…");
+      expect(ipc.secretEnter.mock.calls).toEqual([["h1", "ASKED"]]);
+      // no value here, and no new name until it is decided who gets it
+      expect(at("[data-server-secrets-panel=h1] input")).toBeNull();
+      // the window stored it
+      ipc.secretsList.mockResolvedValue([{ name: "ASKED", set: true, waiting: false }]);
+      await act(async () => entryDone());
+      expect(row("ASKED").textContent).toBe("ASKEDSetReplace…Remove");
+    });
+
+    it("says why the entry window did not open", async () => {
+      ipc.secretEnter.mockRejectedValue(new Error("the server is away"));
       await openSecrets([{ name: "ASKED", set: false, waiting: true }]);
       await press("Set ASKED");
-      const name = at('[aria-label="Secret name"]') as HTMLInputElement;
-      const add = async (value: string) => {
-        setInput(name, value);
-        act(() => (name.nextElementSibling as HTMLButtonElement).click());
-        await flush();
-      };
-      await add("not a name");
-      expect(at("[data-server-secrets-panel=h1]")!.textContent).toContain("must look like");
-      await add("NEW_TOKEN");
-      expect(secrets.enter.mock.calls).toEqual([
-        ["h1", "ASKED"],
-        ["h1", "NEW_TOKEN"],
-      ]);
-      expect(at("[data-server-secrets-panel=h1] input[type=password]")).toBeNull();
-      // the window stored it
-      secrets.list.mockResolvedValue([{ name: "NEW_TOKEN", set: true, waiting: false }]);
-      await act(async () => entryDone());
-      expect(row("NEW_TOKEN").textContent).toContain("Set");
+      expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
+      expect(at('[aria-label="Set ASKED"]')!.textContent).toBe("Set…");
     });
 
     it("Remove asks once and says when it failed", async () => {
       await openSecrets([{ name: "JIRA_TOKEN", set: true, waiting: false }]);
       confirmAction.mockResolvedValueOnce(false);
       await press("Remove JIRA_TOKEN");
-      expect(secrets.remove).not.toHaveBeenCalled();
-      secrets.remove.mockRejectedValueOnce(new Error("the server is away"));
+      expect(ipc.secretsDelete).not.toHaveBeenCalled();
+      ipc.secretsDelete.mockRejectedValueOnce(new Error("the server is away"));
       await press("Remove JIRA_TOKEN");
       expect(confirmAction).toHaveBeenLastCalledWith(
         'Remove the secret "JIRA_TOKEN" from Studio?',
@@ -2068,24 +2073,16 @@ describe("server feature", () => {
         "remove-server-secret:h1:JIRA_TOKEN",
       );
       expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
-      secrets.remove.mockResolvedValue(null);
-      secrets.list.mockResolvedValue([]);
+      ipc.secretsDelete.mockResolvedValue(null);
+      ipc.secretsList.mockResolvedValue([]);
       await press("Remove JIRA_TOKEN");
-      expect(secrets.remove).toHaveBeenLastCalledWith("h1", "JIRA_TOKEN");
+      expect(ipc.secretsDelete).toHaveBeenLastCalledWith("h1", "JIRA_TOKEN");
       expect(at("[data-server-secrets-panel=h1]")!.textContent).toContain("No secrets yet.");
     });
 
-    it("is not offered for a server that is away, nor while the app has no commands for it", async () => {
+    it("is not offered for a server that is away", async () => {
       await showHost({ status: "offline" });
       expect(at("[data-server-secrets=h1]")).toBeNull();
-      act(() => root.render(<></>));
-      Object.assign(ipc, { hostSecrets: null });
-      try {
-        await showHost();
-        expect(at("[data-server-secrets=h1]")).toBeNull();
-      } finally {
-        Object.assign(ipc, { hostSecrets: secrets });
-      }
     });
   });
 
@@ -2294,8 +2291,42 @@ describe("server feature", () => {
     expect(at("[data-server-stuck=h1]")!.textContent).toContain("may still be running");
     ipc.hostsList.mockResolvedValue([]);
     await click("[data-server-forget=h1]");
-    expect(ipc.hostRemove).toHaveBeenCalledWith("h1");
+    expect(ipc.hostRemove).toHaveBeenCalledWith("h1", false);
     expect(at("[data-server-row=h1]")).toBeNull();
     expect(container.textContent).not.toContain("Docker did not answer in time");
+  });
+
+  it("a host chats of a missing vault wait for is forgotten on one yes that names the vault", async () => {
+    ipc.removeHost.mockRejectedValue(new Error("Docker did not answer in time"));
+    ipc.hostRemove.mockResolvedValue(null);
+    const waiting = {
+      ...STUDIO,
+      waitingChats: 4,
+      waitingAway: [
+        { vault: "Work", chats: 2 },
+        { vault: "Home", chats: 1 },
+      ],
+    };
+    await showHost({}, waiting);
+    await click("[data-server-remove-menu=h1]");
+    await click("[data-server-remove=h1]");
+    const text =
+      '1 chat it has not received comes back to this computer. 2 chats in "Work" cannot come back: that vault is not here. 1 chat in "Home" cannot come back: that vault is not here.';
+    expect(confirmAction).toHaveBeenLastCalledWith(
+      `Remove Studio? Its volumes are kept, including the agent logins. ${text}`,
+      "Remove host",
+      "remove-server-host:h1",
+    );
+    confirmAction.mockClear().mockResolvedValueOnce(false);
+    await click("[data-server-forget=h1]");
+    expect(ipc.hostRemove).not.toHaveBeenCalled();
+    await click("[data-server-forget=h1]");
+    expect(confirmAction).toHaveBeenCalledTimes(2);
+    expect(confirmAction).toHaveBeenLastCalledWith(
+      `Forget Studio? ${text}`,
+      "Forget server",
+      "forget-server-host:h1",
+    );
+    expect(ipc.hostRemove.mock.calls).toEqual([["h1", true]]);
   });
 });

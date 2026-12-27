@@ -1,5 +1,5 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
-use super::commands;
+use super::{commands, connections, login};
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
 
@@ -8,7 +8,13 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .plugin_name("server")
         .dangerously_cast_bigints_to_number()
         .disable_serde_phases()
+        // the payloads of the feature's events
         .typ::<commands::StartProgress>()
+        .typ::<login::LoginOutput>()
+        .typ::<login::LoginFinished>()
+        .typ::<connections::FollowEventPayload>()
+        .typ::<connections::FollowResyncPayload>()
+        .typ::<connections::ConnectionStatusPayload>()
         .commands(collect_commands![
             commands::server_hosts_list::<Wry>,
             commands::server_host_add::<Wry>,
@@ -25,6 +31,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_credentials_status::<Wry>,
             commands::server_credentials_put::<Wry>,
             commands::server_credentials_delete::<Wry>,
+            commands::server_secrets_list::<Wry>,
+            commands::server_secret_enter::<Wry>,
+            commands::server_secrets_delete::<Wry>,
             commands::server_forward_login::<Wry>,
             commands::server_login_start::<Wry>,
             commands::server_login_input::<Wry>,

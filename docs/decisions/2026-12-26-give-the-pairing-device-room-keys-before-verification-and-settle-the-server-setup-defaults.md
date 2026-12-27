@@ -68,8 +68,8 @@ Also decided on 2026-12-26:
 
 ### Verification
 
-- [ ] A device with the recorded key is trusted again after a new login, another key is not (`features/gateway/rust/core/tests.rs`, with a fake transport; the test is there, tick it with the Rust run of this round).
-- [ ] No other code reads a vault file by its plain path (`vault_ops::tests::no_other_code_reads_a_vault_file_by_its_plain_path`; as above).
+- [x] A device with the recorded key is trusted again after a new login, another key is not (`features/gateway/rust/core/tests.rs`, with a fake transport).
+- [x] No other code reads a vault file by its plain path (`vault_ops::tests::no_other_code_reads_a_vault_file_by_its_plain_path`).
 - [x] The Secrets page, Sign out, Remove and the server's line (`features/server/tests/server-feature.test.tsx`, with a fake IPC).
 - [ ] A real phone pairs, reads the answer and verifies. No test carries a really decrypted message to the trust step: check before a release.
 

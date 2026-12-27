@@ -1,7 +1,7 @@
 // Terse one-line host summaries shared by the setup Done step and the Settings > Server row
 // (SPECs/server-mode-spec.md §5.2): vault, agents and gateway state.
 import { FEATURE_MANIFESTS } from "@/lib/features/manifests";
-import type { HostAgent, HostCheck, HostInfo } from "../ipc";
+import type { HostAgent, HostCheck, HostInfo, HostSummary } from "../ipc";
 
 const BACKEND_LABELS: Record<string, string> = {
   claude: "Claude Code",
@@ -29,6 +29,27 @@ export function agentSummary(agents: readonly HostAgent[] | undefined): string {
       return `${backendLabel(a.backend)}${version}${issue}`;
     })
     .join(" · ");
+}
+
+/** What happens to the chats a server has not received when it leaves this computer: a sentence for
+ *  those that come back and one for each vault that is not there. */
+export function waitingChatsText({
+  waitingChats,
+  waitingAway,
+}: Pick<HostSummary, "waitingChats" | "waitingAway">): string[] {
+  const back = waitingChats - waitingAway.reduce((sum, { chats }) => sum + chats, 0);
+  const count = (chats: number) => `${chats} ${chats === 1 ? "chat" : "chats"}`;
+  return [
+    ...(back > 0
+      ? [
+          `${count(back)} it has not received ${back === 1 ? "comes" : "come"} back to this computer.`,
+        ]
+      : []),
+    ...waitingAway.map(
+      ({ vault, chats }) =>
+        `${count(chats)} in "${vault}" cannot come back: that vault is not here.`,
+    ),
+  ];
 }
 
 const featureName = (id: string) => FEATURE_MANIFESTS.find((m) => m.id === id)?.name ?? id;

@@ -1399,6 +1399,29 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(useAgentStore.getState().movingToServer).toEqual({});
   });
 
+  it("a declined move says why once in the pane, whichever of its two answers lands first", async () => {
+    const note = NOTE.replace(OWNER, "this-device").replace("owner-epoch: 2", "owner-epoch: 3");
+    const load = vi.fn(async () => ({ markdown: note, summary: {}, readOnly: false }));
+    configureChatPersistenceForTests({ history: { load } as unknown as ChatHistoryClient });
+    const why = "The server did not take the chat. It stays on this computer.";
+    let eventFirst = true;
+    const moveToServer = vi.fn(async () => {
+      if (eventFirst) notifyChatReturned(RID, why);
+      throw new Error(why);
+    });
+    const made = makeTarget({ moveToServer });
+    register({ remoteChat: () => made.target, moveTarget: () => made.target });
+    for (eventFirst of [true, false]) {
+      seedChat({ ownershipRefused: false, state: "idle" });
+      expect(await moveRemoteChatToServer(RID)).toEqual({ ok: false, error: why });
+      if (!eventFirst) notifyChatReturned(RID, why);
+      await vi.waitFor(() => expect(current().localNotice).toBe(why));
+      act(() => root.render(<RemoteChatBar chat={current()} />));
+      expect(container.textContent).toBe("");
+    }
+    configureChatPersistenceForTests({});
+  });
+
   it("a move that cannot run says why", async () => {
     seedChat({ ownershipRefused: false, state: "idle" });
     const none = { ok: false, error: "No server is configured." };

@@ -173,7 +173,12 @@ fn hosts_list_and_remove_work_through_the_real_acl() {
     .unwrap();
     assert_eq!(updated["name"], "Renamed");
     assert_eq!(updated["version"], "0.16.0");
-    call(&app, "server_host_remove", json!({"id": "host-1"})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": "host-1"}),
+    )
+    .unwrap();
     assert_eq!(
         call(&app, "server_hosts_list", json!({})).unwrap(),
         json!([])
@@ -427,7 +432,7 @@ fn host_record_save_and_trim_fold_the_default_context_alias() {
     call(
         &app,
         "server_host_remove",
-        json!({"id": "host-default-ctx"}),
+        json!({"id": "host-default-ctx", "takeBack": false}),
     )
     .unwrap();
 }
@@ -894,6 +899,9 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("devices.list", control::SHORT),
         ("devices.revoke", control::SHORT),
         ("credentials.status", control::SHORT),
+        ("secrets.list", control::SHORT),
+        ("secrets.put", control::SHORT),
+        ("secrets.delete", control::SHORT),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -1266,7 +1274,12 @@ fn server_pair_trims_the_host_id_and_pairing_code_before_pairing() {
     let stored = call(&app, "server_hosts_list", json!({})).unwrap();
     assert_eq!(stored[0]["id"], identity.host_id.as_str());
     assert_eq!(stored[0]["hostId"], identity.host_id.as_str());
-    call(&app, "server_host_remove", json!({"id": identity.host_id})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": identity.host_id}),
+    )
+    .unwrap();
     let _ = tx.send(());
     join.join().unwrap();
 }
@@ -1355,7 +1368,12 @@ fn paired_record_validates_host_supplied_fields_before_storing() {
             .len(),
         1
     );
-    call(&app, "server_host_remove", json!({"id": id})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": id}),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1739,7 +1757,12 @@ exit 0
     .unwrap();
     assert_eq!(live, json!("startup log sentinel\n"));
 
-    call(&app, "server_host_remove", json!({"id": record["id"]})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": record["id"]}),
+    )
+    .unwrap();
     if let Ok(data) = app.path().app_data_dir() {
         let _ = store::set_failed_logs(&data, None);
     }
@@ -2698,7 +2721,12 @@ fn server_host_add_replacing_a_host_rolls_back_metadata_when_the_keychain_fails(
             .token,
         "tok1"
     );
-    call(&app, "server_host_remove", json!({"id": "host-rollback"})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": "host-rollback"}),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -2720,7 +2748,11 @@ fn removing_a_host_rolls_back_the_record_when_the_keychain_delete_fails() {
     )
     .unwrap();
     *flaky.fail.lock() = Some("keychain locked".into());
-    let err = call(&app, "server_host_remove", json!({"id": "host-remove"}));
+    let err = call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": "host-remove"}),
+    );
     assert!(err.is_err());
     *flaky.fail.lock() = None;
     let listed = call(&app, "server_hosts_list", json!({})).unwrap();
@@ -2733,7 +2765,12 @@ fn removing_a_host_rolls_back_the_record_when_the_keychain_delete_fails() {
             .token,
         "tok1"
     );
-    call(&app, "server_host_remove", json!({"id": "host-remove"})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": "host-remove"}),
+    )
+    .unwrap();
 }
 
 /// L11: the connection status comes from the typed control error code, never from message text.
@@ -2838,7 +2875,12 @@ fn host_record_and_start_input_refuse_unknown_fields_and_add_trims() {
         }),
     )
     .is_err());
-    call(&app, "server_host_remove", json!({"id": "host-trim"})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": "host-trim"}),
+    )
+    .unwrap();
 }
 
 /// LOW 5: the desktop `logs.tail` reply is the host's one `LogLine` type (re-exported through
@@ -2970,7 +3012,12 @@ fn test_connection_reports_not_paired_without_a_token_and_errors_on_malformed_st
         let secrets = app.state::<PluginSecrets>();
         let _ = secrets.feature_delete(store::HOST_TOKENS_KEY);
     }
-    call(&app, "server_host_remove", json!({"id": "host-nopair"})).unwrap();
+    call(
+        &app,
+        "server_host_remove",
+        json!({"takeBack": false,"id": "host-nopair"}),
+    )
+    .unwrap();
 }
 
 /// The stream scanner holds a token word that spans read chunks, redacts it and still yields the
@@ -4410,27 +4457,34 @@ impl ControlStub {
                                     {
                                         return;
                                     }
-                                    let outcome =
-                                        if cmd == "ownership.give" {
-                                            give.wire()
-                                        } else if cmd == "ownership.take" {
-                                            match &take_reply {
-                                        Some(reply) => crate::ipc::protocol::to_wire(reply)
-                                            .map_err(crate::control::protocol::ControlError::from),
-                                        None => Err(
-                                            crate::control::protocol::ControlError::bad_request(
-                                                "no take reply",
+                                    let outcome = if cmd == "ownership.give" {
+                                        give.wire()
+                                    } else if cmd == "ownership.take" {
+                                        match &take_reply {
+                                            Some(reply) => crate::ipc::protocol::to_wire(reply)
+                                                .map_err(
+                                                    crate::control::protocol::ControlError::from,
+                                                ),
+                                            None => Err(
+                                                crate::control::protocol::ControlError::bad_request(
+                                                    "no take reply",
+                                                ),
                                             ),
-                                        ),
-                                    }
-                                        } else if cmd == "credentials.delete" {
-                                            Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
-                                                "note": "Take the setting out by hand."
-                                            }))
-                                            .unwrap())
-                                        } else {
-                                            Ok(rmpv::Value::Map(Vec::new()))
-                                        };
+                                        }
+                                    } else if cmd == "credentials.delete" {
+                                        Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
+                                            "note": "Take the setting out by hand."
+                                        }))
+                                        .unwrap())
+                                    } else if cmd == "secrets.list" {
+                                        Ok(crate::ipc::protocol::to_wire(&serde_json::json!([
+                                            {"name": "ASKED", "set": false, "waiting": true},
+                                            {"name": "JIRA_TOKEN", "set": true, "waiting": false}
+                                        ]))
+                                        .unwrap())
+                                    } else {
+                                        Ok(rmpv::Value::Map(Vec::new()))
+                                    };
                                     let _ = crate::control::protocol::write_frame(
                                         &mut writer,
                                         &crate::control::protocol::ControlFrame::Reply(
@@ -6367,7 +6421,11 @@ fn a_removed_host_leaves_no_chat_behind() {
     };
     for refused in [
         remove(false),
-        call(&m.app, "server_host_remove", json!({"id": "host-1"})),
+        call(
+            &m.app,
+            "server_host_remove",
+            json!({"takeBack": false,"id": "host-1"}),
+        ),
     ] {
         let err = refused.unwrap_err();
         assert!(err.contains("still wait"), "{err}");
@@ -6384,6 +6442,41 @@ fn a_removed_host_leaves_no_chat_behind() {
     );
     assert_eq!(m.pending(), 0);
     assert!(m.within(2, || m.returned.lock().unwrap().len() == 1));
+}
+
+/// Forget with a chat whose vault is not there: the list names the vault, the host goes on the
+/// user's yes, and the chat stays as it is: on its disk, and recorded for the same server.
+#[test]
+fn a_host_is_forgotten_while_a_chats_vault_is_away() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(true);
+    m.host_answers(GiveReply::Hangup);
+    m.move_to_host().unwrap_err();
+    let hosts = || call(&m.app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(hosts()[0]["waitingAway"], json!([]));
+    let unplugged = m.root.with_extension("unplugged");
+    std::fs::rename(&m.root, &unplugged).unwrap();
+    let name = m.root.file_name().unwrap().to_string_lossy();
+    assert_eq!(hosts()[0]["waitingChats"], 1);
+    assert_eq!(
+        hosts()[0]["waitingAway"],
+        json!([{"vault": name, "chats": 1}])
+    );
+    let forget = |take_back: bool| {
+        call(
+            &m.app,
+            "server_host_remove",
+            json!({"id": "host-1", "takeBack": take_back}),
+        )
+    };
+    forget(false).unwrap_err();
+    forget(true).unwrap();
+    assert!(store::find(&m.data(), "host-1").unwrap().is_none());
+    assert_eq!(m.pending(), 1);
+    assert!(m.returned.lock().unwrap().is_empty());
+    std::fs::rename(&unplugged, &m.root).unwrap();
+    assert_eq!(m.meta().owner.as_deref(), Some("host-device"));
 }
 
 /// A give that hangs on one host does not hold a chat for another.
@@ -6411,6 +6504,76 @@ fn forgetting_a_login_answers_with_the_hosts_note() {
     )
     .unwrap();
     assert_eq!(reply, json!({ "note": "Take the setting out by hand." }));
+}
+
+/// The Secrets page: names from the host, a value only from the entry window to the host, and no
+/// window for a name the host does not list.
+#[test]
+fn a_hosts_secrets_are_listed_replaced_and_removed_by_name() {
+    const SENTINEL: &str = "sentinel-Zq93-VALUE";
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    let handle = m.app.handle();
+    assert_eq!(
+        call(&m.app, "server_secrets_list", json!({"id": "host-1"})).unwrap(),
+        json!([
+            {"name": "ASKED", "set": false, "waiting": true},
+            {"name": "JIRA_TOKEN", "set": true, "waiting": false}
+        ])
+    );
+
+    // refused before a window opens: this app has no window registry, so opening would panic
+    let err = call(
+        &m.app,
+        "server_secret_enter",
+        json!({"id": "host-1", "name": "NEW_TOKEN"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("does not ask for this secret"), "{err}");
+
+    let Ok(purpose) = commands::secret_for_host(handle, "host-1", "JIRA_TOKEN") else {
+        panic!("the host lists it");
+    };
+    let crate::secret_entry::Purpose::Server {
+        server,
+        replaces,
+        put,
+    } = purpose
+    else {
+        panic!("a server's secret");
+    };
+    assert_eq!((server.as_str(), replaces), ("Studio", true));
+    put("JIRA_TOKEN", SENTINEL).unwrap();
+    call(
+        &m.app,
+        "server_secrets_delete",
+        json!({"id": "host-1", "name": "JIRA_TOKEN"}),
+    )
+    .unwrap();
+    let sent = m.stub.call_args.lock().unwrap().clone();
+    let args_of = |cmd: &str| {
+        let of: Vec<_> = sent.iter().filter(|(c, _)| c == cmd).collect();
+        assert_eq!(of.len(), 1, "{cmd}");
+        of[0].1.clone()
+    };
+    assert_eq!(
+        args_of("secrets.put"),
+        json!({"name": "JIRA_TOKEN", "value": SENTINEL})
+    );
+    assert_eq!(args_of("secrets.delete"), json!({"name": "JIRA_TOKEN"}));
+    // nothing of it stays on this computer
+    let kept = secrets_of_app(&m.app);
+    assert!(!kept.contains(&"JIRA_TOKEN".to_string()), "{kept:?}");
+
+    m.stub.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    store::remove(&m.data(), "host-1").unwrap();
+    let err = put("JIRA_TOKEN", SENTINEL).unwrap_err();
+    assert!(!err.contains(SENTINEL), "{err}");
+}
+
+fn secrets_of_app(app: &tauri::App<MockRuntime>) -> Vec<String> {
+    app.state::<PluginSecrets>().list_ids().unwrap()
 }
 
 /// Setup tells its window what it is doing, each step once and in order.

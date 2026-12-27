@@ -300,6 +300,8 @@ mod tests {
         let skills =
             std::fs::read_to_string(manifest.join("../features/skills/rust/commands.rs")).unwrap();
         let features = std::fs::read_to_string(manifest.join("src/commands/features.rs")).unwrap();
+        let server =
+            std::fs::read_to_string(manifest.join("../features/server/rust/commands.rs")).unwrap();
         let take = |src: &str, name: &str| -> String {
             let at = src.find(&format!("pub async fn {name}")).unwrap();
             let end = src[at..].find(") -> Result").unwrap();
@@ -311,6 +313,7 @@ mod tests {
             take(&skills, "skills_review_answer"),
             take(&skills, "skills_create"),
             take(&features, "feature_secret_entry_open"),
+            take(&server, "server_secret_enter"),
         ] {
             assert!(!sig.contains("value") && !sig.contains("secret:"), "{sig}");
         }
@@ -361,6 +364,7 @@ mod tests {
             agent: false,
             folder: None,
             feature: None,
+            server: None,
             replaces: false,
         };
         let mut rust_keys: Vec<String> = serde_json::to_value(&info)

@@ -174,7 +174,7 @@ pub fn effective_setting(writer: &str, obsidian: Option<&str>) -> String {
 /// The vault's Obsidian attachment setting, read-only. Missing file, bad JSON
 /// or a missing key mean "no opinion".
 pub fn read_obsidian_setting(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join(".obsidian").join("app.json")).ok()?;
+    let text = crate::vault_ops::read_settings(root, ".obsidian/app.json", u64::MAX).ok()??;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
     json.get("attachmentFolderPath")?
         .as_str()
@@ -868,6 +868,18 @@ mod tests {
         assert!(save(&root, ".obsidian/attachments", "x.png", Source::Bytes(PNG)).is_err());
         assert!(!root.join(".obsidian").exists());
         assert!(!root.parent().unwrap().join("out").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_obsidian_setting_that_links_out_of_the_vault_is_not_read() {
+        let (_d, root) = vault();
+        let out = TempDir::new().unwrap();
+        let theirs = out.path().join("app.json");
+        fs::write(&theirs, r#"{"attachmentFolderPath":"theirs"}"#).unwrap();
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        std::os::unix::fs::symlink(&theirs, root.join(".obsidian/app.json")).unwrap();
+        assert_eq!(read_obsidian_setting(&root), None);
     }
 
     #[cfg(unix)]

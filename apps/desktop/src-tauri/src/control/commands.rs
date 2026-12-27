@@ -676,11 +676,22 @@ fn secret_write_error(error: String) -> IpcError {
     }
 }
 
+/// One entry of `secrets.list`: a name and its state, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedSecret {
+    pub name: String,
+    /// The host has a value for it.
+    pub set: bool,
+    /// A chat on the host asked for it and waits.
+    pub waiting: bool,
+}
+
 pub struct SecretsListCmd;
 
 impl Rpc for SecretsListCmd {
     type Args = NoArgs;
-    type Reply = Vec<String>;
+    type Reply = Vec<ListedSecret>;
 
     fn name(&self) -> &'static str {
         "secrets.list"
@@ -693,18 +704,27 @@ impl Rpc for SecretsListCmd {
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                let mut keys = secrets
+                let mut names = secrets
                     .feature_keys_set(&declared)
                     .map_err(|_| secret_store_error())?;
-                keys.extend(pending);
-                keys.extend(
+                names.extend(
                     secrets
                         .agent_granted_keys()
                         .map_err(|_| secret_store_error())?,
                 );
-                keys.sort();
-                keys.dedup();
-                Ok(keys)
+                // an asked name can hold a value that no project of the agent has yet
+                let stored = secrets.list_ids().map_err(|_| secret_store_error())?;
+                names.extend(pending.iter().filter(|n| stored.contains(n)).cloned());
+                let set: std::collections::BTreeSet<String> = names.into_iter().collect();
+                let waiting: std::collections::BTreeSet<String> = pending.into_iter().collect();
+                Ok(set
+                    .union(&waiting)
+                    .map(|name| ListedSecret {
+                        name: name.clone(),
+                        set: set.contains(name),
+                        waiting: waiting.contains(name),
+                    })
+                    .collect())
             })
             .await
         })

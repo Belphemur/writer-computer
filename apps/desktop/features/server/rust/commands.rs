@@ -10,10 +10,13 @@ use super::control::{
 };
 use super::store::{self, HostRecord, HostSummary};
 use crate::commands::blocking;
-use crate::control::commands::CredentialsDeleteReply;
-use crate::control::protocol::{ControlError, ControlErrorCode};
+use crate::control::commands::{
+    CredentialsDeleteReply, ListedSecret, SecretsDeleteArgs, SecretsPutArgs,
+};
+use crate::control::protocol::{ControlError, ControlErrorCode, SecretWire};
 use crate::error::AppError;
 use crate::plugin_secrets::PluginSecrets;
+use crate::secret_entry::Purpose;
 use crate::serve::health::{VAULT_FAILED, VAULT_OPENING};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -422,13 +425,16 @@ pub async fn server_host_update<R: Runtime>(
     .await
 }
 
+/// Drops the host from this computer and leaves the server itself alone. `take_back` as for
+/// [`server_remove_host`].
 #[tauri::command]
 pub async fn server_host_remove<R: Runtime>(
     id: String,
+    take_back: bool,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        with_host_disconnected(&app, &id, false, |data, secrets| {
+        with_host_disconnected(&app, &id, take_back, |data, secrets| {
             store::remove_host_and_secret(data, secrets, &id).map_err(io_err)
         })?;
         hosts_changed(&app);
@@ -997,6 +1003,109 @@ pub async fn server_credentials_delete<R: Runtime>(
             Some(&BackendArgs { backend }),
         )
         .map_err(AppError::Refused)
+    })
+    .await
+}
+
+/// One short call to a configured host with its stored token.
+fn short_call<R: Runtime, T: serde::de::DeserializeOwned, A: Serialize>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+    cmd: &str,
+    args: Option<&A>,
+) -> Result<T, AppError> {
+    let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
+    control::call(
+        &host.address,
+        &pin,
+        &token,
+        &device_id,
+        &device_name,
+        SHORT,
+        cmd,
+        args,
+    )
+    .map_err(AppError::Refused)
+}
+
+/// The names of the host's secrets and their state, never a value.
+#[tauri::command]
+pub async fn server_secrets_list<R: Runtime>(
+    id: String,
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<ListedSecret>, AppError> {
+    blocking(move || short_call(&app, &id, "secrets.list", None::<&()>)).await
+}
+
+/// What the secret-entry window does with a value for `name` on the host `id`: it sends it there,
+/// over a connection made at that moment. Only a name the host lists: `secrets.put` grants nothing
+/// new (`SPECs/server-mode-spec.md` §6.8).
+pub(crate) fn secret_for_host<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+    name: &str,
+) -> Result<Purpose, AppError> {
+    let host = store::find(&app_data(app)?, id)
+        .map_err(io_err)?
+        .ok_or_else(|| AppError::NotFound("host".into()))?;
+    let listed: Vec<ListedSecret> = short_call(app, id, "secrets.list", None::<&()>)?;
+    let known = listed
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| AppError::Refused(format!("{} does not ask for this secret", host.name)))?;
+    let (app, id) = (app.clone(), id.to_string());
+    Ok(Purpose::Server {
+        server: host.name,
+        replaces: known.set,
+        put: Arc::new(move |name, value| {
+            let args = SecretsPutArgs {
+                name: name.to_string(),
+                value: SecretWire::new(value),
+            };
+            short_call(&app, &id, "secrets.put", Some(&args))
+                .map(|_: serde_json::Value| ())
+                .map_err(|e| e.to_string())
+        }),
+    })
+}
+
+/// Opens the secret-entry window for `name` on the host. The value is typed there and goes to the
+/// host from there; this command takes and returns none.
+#[tauri::command]
+pub async fn server_secret_enter<R: Runtime>(
+    id: String,
+    name: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let opener = webview.label().to_string();
+    blocking(move || {
+        let purpose = secret_for_host(&app, &id, &name)?;
+        crate::commands::secret_entry::open(
+            &app,
+            crate::secret_entry::Request {
+                name: Some(name),
+                suggested: None,
+                purpose,
+                done: crate::commands::secret_entry::tell_opener(app.clone(), opener.clone()),
+                opener,
+                prefill: None,
+            },
+        )
+    })
+    .await
+}
+
+/// Takes a secret off the host.
+#[tauri::command]
+pub async fn server_secrets_delete<R: Runtime>(
+    id: String,
+    name: String,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    blocking(move || {
+        let args = SecretsDeleteArgs { name };
+        short_call(&app, &id, "secrets.delete", Some(&args)).map(|_: serde_json::Value| ())
     })
     .await
 }

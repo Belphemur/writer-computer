@@ -8,6 +8,7 @@
 //! - A global skill (the home's `.agents/skills`): `skills/global-off.json` in the app data folder,
 //!   same shape, entries are skill names, per device (the home is not in the vault).
 
+use crate::vault_ops;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -69,11 +70,8 @@ pub struct Switches {
     pub global: Off,
 }
 
-fn read_file(path: &Path) -> Off {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Off::default();
-    };
-    match serde_json::from_str::<File>(&text) {
+fn parse(text: &str) -> Off {
+    match serde_json::from_str::<File>(text) {
         Ok(f) if f.version == VERSION => Off(f.off.into_iter().collect()),
         // an unreadable file never switches anything off by guess; the next write replaces it
         _ => {
@@ -83,13 +81,19 @@ fn read_file(path: &Path) -> Off {
     }
 }
 
-fn write_file(dir: &Path, name: &str, off: &Off) -> Result<(), String> {
+fn render(off: &Off) -> Result<String, String> {
     let body = serde_json::to_string_pretty(&File {
         version: VERSION,
         off: off.0.iter().cloned().collect(),
     })
     .map_err(|e| e.to_string())?;
-    crate::plugins::write_atomic(dir, name, (body + "\n").as_bytes())
+    Ok(body + "\n")
+}
+
+/// The one write of a vault's file.
+fn write_vault(root: &Path, off: &Off) -> Result<(), String> {
+    ensure_dir(root, ".writer")?;
+    vault_ops::write_settings(root, VAULT_FILE, render(off)?.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// A real folder (never a link) of `parent`, created when missing.
@@ -105,7 +109,13 @@ fn ensure_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn read_vault(root: &Path) -> Off {
-    read_file(&root.join(VAULT_FILE))
+    match vault_ops::read_settings(root, VAULT_FILE, u64::MAX) {
+        Ok(text) => text.map(|t| parse(&t)).unwrap_or_default(),
+        Err(_) => {
+            log::warn!("skills: the vault's switch file cannot be read and is ignored");
+            Off::default()
+        }
+    }
 }
 
 /// Switches the skill whose folder is `rel_dir` (vault-relative, forward slashes) on or off.
@@ -115,12 +125,13 @@ pub fn set_vault(root: &Path, rel_dir: &str, on: bool) -> Result<(), String> {
     if !off.set(rel_dir, on) {
         return Ok(());
     }
-    let dir = ensure_dir(root, ".writer")?;
-    write_file(&dir, "skills.json", &off)
+    write_vault(root, &off)
 }
 
 pub fn read_global(data_dir: &Path) -> Off {
-    read_file(&data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE))
+    fs::read_to_string(data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE))
+        .map(|t| parse(&t))
+        .unwrap_or_default()
 }
 
 /// Switches the global skill `name` on or off.
@@ -131,7 +142,7 @@ pub fn set_global(data_dir: &Path, name: &str, on: bool) -> Result<(), String> {
         return Ok(());
     }
     let dir = ensure_dir(data_dir, GLOBAL_DIR)?;
-    write_file(&dir, GLOBAL_FILE, &off)
+    crate::plugins::write_atomic(&dir, GLOBAL_FILE, render(&off)?.as_bytes())
 }
 
 /// A skill's folder (or a project that holds skills) moved from `from` to `to`, vault-relative:
@@ -155,8 +166,7 @@ pub fn on_move(root: &Path, from: &str, to: &str) -> Result<(), String> {
         off.0.remove(&old);
         off.0.insert(new);
     }
-    let dir = ensure_dir(root, ".writer")?;
-    write_file(&dir, "skills.json", &off)
+    write_vault(root, &off)
 }
 
 /// A file or folder at `rel` was deleted: its entries are dropped, so a later skill of the same
@@ -175,8 +185,7 @@ pub fn on_delete(root: &Path, rel: &str) -> Result<(), String> {
     for k in gone {
         off.0.remove(&k);
     }
-    let dir = ensure_dir(root, ".writer")?;
-    write_file(&dir, "skills.json", &off)
+    write_vault(root, &off)
 }
 
 /// Both files, for the loader.
@@ -294,6 +303,24 @@ mod tests {
         on_move(fresh.path(), "a", "b").unwrap();
         on_delete(fresh.path(), "a").unwrap();
         assert!(!fresh.path().join(".writer").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_switch_file_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+        let (t, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = out.path().join("skills.json");
+        let text = r#"{"version":1,"off":["a"]}"#;
+        fs::write(&theirs, text).unwrap();
+        fs::create_dir(t.path().join(".writer")).unwrap();
+        std::os::unix::fs::symlink(&theirs, t.path().join(VAULT_FILE)).unwrap();
+        assert!(read_vault(t.path()).is_empty());
+        let refused = set_vault(t.path(), "b", false).unwrap_err();
+        assert_eq!(
+            refused,
+            ".writer/skills.json is a link that leads out of the vault"
+        );
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), text);
     }
 
     #[cfg(unix)]

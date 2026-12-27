@@ -13,26 +13,11 @@ interface Later {
   commands: {
     /** Replace a host's container with this app's image, on the same volumes, port and context. */
     serverUpdateHost: (id: string) => Promise<unknown>;
-    /** `secrets.list` of the host: its agent's secrets, by name. */
-    serverSecretsList: (id: string) => Promise<HostSecret[]>;
-    /** Opens the secret-entry window for this name; the window sends the value to the host
-     *  (`secrets.put`) and tells `secret-entry:done`. */
-    serverSecretEnter: (id: string, name: string) => Promise<null>;
-    /** `secrets.delete` of the host. */
-    serverSecretsDelete: (id: string, name: string) => Promise<null>;
   };
   HostCheck: {
     /** The host runs another Writer version than this app's own image. */
     updateAvailable?: boolean | null;
   };
-}
-/** One secret of a host's agent: a name, never a value. */
-export interface HostSecret {
-  name: string;
-  /** The host has a value for it. */
-  set: boolean;
-  /** A chat on the host asked for it and waits. */
-  waiting: boolean;
 }
 /** A command the bindings already have keeps their signature, so a call that does not fit it is a
  *  type error. */
@@ -43,18 +28,6 @@ type LaterCommands = {
 };
 const later: LaterCommands = commands as LaterCommands;
 export const updateHost = later.serverUpdateHost ?? null;
-
-export interface HostSecretCommands {
-  list: Later["commands"]["serverSecretsList"];
-  enter: Later["commands"]["serverSecretEnter"];
-  remove: Later["commands"]["serverSecretsDelete"];
-}
-const { serverSecretsList, serverSecretEnter, serverSecretsDelete } = later;
-/** Null while the app has no commands for them. */
-export const hostSecrets: HostSecretCommands | null =
-  serverSecretsList && serverSecretEnter && serverSecretsDelete
-    ? { list: serverSecretsList, enter: serverSecretEnter, remove: serverSecretsDelete }
-    : null;
 
 export type HostRecord = wire.HostRecord;
 export type HostSummary = wire.HostSummary;
@@ -81,6 +54,7 @@ export type GatewayLoginReply = wire.GatewayLoginReply;
 export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
+export type ListedSecret = wire.ListedSecret;
 
 export const hostsList = () => commands.serverHostsList();
 export const hostAdd = (
@@ -90,7 +64,9 @@ export const hostAdd = (
 ) => commands.serverHostAdd(host, token, pin);
 export const hostUpdate = (id: string, patch: wire.HostPatch) =>
   commands.serverHostUpdate(id, patch);
-export const hostRemove = (id: string) => commands.serverHostRemove(id);
+/** Forgets the host here and leaves the server alone; `takeBack` as for `removeHost`. */
+export const hostRemove = (id: string, takeBack: boolean) =>
+  commands.serverHostRemove(id, takeBack);
 export const testConnection = (id: string) => commands.serverTestConnection(id);
 export const hostInfo = (id: string) => commands.serverInfo(id);
 export const pair = (name: string, address: string, pin: string, hostId: string, code: string) =>
@@ -113,32 +89,28 @@ export const credentialsPut = (id: string, backend: string, kind: string, value:
   commands.serverCredentialsPut(id, backend, kind, value);
 export const credentialsDelete = (id: string, backend: string) =>
   commands.serverCredentialsDelete(id, backend);
+export const secretsList = (id: string) => commands.serverSecretsList(id);
+/** Opens the secret-entry window for a name the host lists; the window sends the value to the host
+ *  and tells `secret-entry:done`. */
+export const secretEnter = (id: string, name: string) => commands.serverSecretEnter(id, name);
+export const secretsDelete = (id: string, name: string) => commands.serverSecretsDelete(id, name);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
 export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);
 export const loginInput = (loginId: string, line: string) =>
   commands.serverLoginInput(loginId, line);
 export const loginStop = (loginId: string) => commands.serverLoginStop(loginId);
-export interface LoginOutputPayload {
-  loginId: string;
-  stream: "stdout" | "stderr";
-  text: string;
-}
-export interface LoginFinishedPayload {
-  loginId: string;
-  backend: string;
-  ok: boolean;
-  error: string | null;
-}
+export type LoginOutput = wire.LoginOutput;
+export type LoginFinished = wire.LoginFinished;
 export type StartPhase = wire.StartPhase;
 const setupEvents = featureEvents<{
-  "login-output": LoginOutputPayload;
-  "login-finished": LoginFinishedPayload;
+  "login-output": wire.LoginOutput;
+  "login-finished": wire.LoginFinished;
   "start-progress": wire.StartProgress;
 }>(manifest.id);
-export const listenLoginOutput = (fn: (p: LoginOutputPayload) => void) =>
+export const listenLoginOutput = (fn: (p: wire.LoginOutput) => void) =>
   setupEvents.listen("login-output", fn);
-export const listenLoginFinished = (fn: (p: LoginFinishedPayload) => void) =>
+export const listenLoginFinished = (fn: (p: wire.LoginFinished) => void) =>
   setupEvents.listen("login-finished", fn);
 export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
   setupEvents.listen("start-progress", fn);
@@ -146,8 +118,9 @@ export const dockerInfo = () => commands.serverDockerInfo();
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
 export const startHost = (id: string) => commands.serverStartHost(id);
 export const stopHost = (id: string) => commands.serverStopHost(id);
-/** `takeBack`: the chats that wait to be delivered to it are this computer's again. Without it the
- *  command refuses while some wait. */
+/** `takeBack`: the chats that wait to be delivered to it are this computer's again, except those of
+ *  a vault that is not there (`waitingAway`), which stay as they are. Without it the command refuses
+ *  while some wait. */
 export const removeHost = (id: string, deleteVolumes: boolean, takeBack: boolean) =>
   commands.serverRemoveHost(id, deleteVolumes, takeBack);
 
@@ -191,23 +164,9 @@ export const gatewayVerificationAccept = (hostId: string, flowId: string) =>
 export const gatewayVerificationReject = (hostId: string, flowId: string) =>
   commands.serverGatewayVerificationReject(hostId, flowId);
 
-export interface FollowEventPayload {
-  hostId: string;
-  subscriptionId: number;
-  seq: number;
-  event: wire.AgentEvent;
-}
-export interface FollowResyncPayload {
-  hostId: string;
-  subscriptionId: number;
-  snapshot: wire.FollowSnapshot;
-  resync: boolean;
-}
-export interface ConnectionStatusPayload {
-  hostId: string;
-  connected: boolean;
-  hostName?: string | null;
-}
+export type FollowEventPayload = wire.FollowEventPayload;
+export type FollowResyncPayload = wire.FollowResyncPayload;
+export type ConnectionStatusPayload = wire.ConnectionStatusPayload;
 const followEvents = featureEvents<{
   "follow-event": FollowEventPayload;
   "follow-resync": FollowResyncPayload;

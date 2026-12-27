@@ -56,6 +56,23 @@ pub fn remove(path: &Path) -> Result<()> {
     folder.remove(name)
 }
 
+/// Moves the file or folder at `path` to the system's trash; a link there goes itself.
+///
+/// The trash of every system takes a path, so this one cannot happen in the opened folder: the
+/// folder is reached with no link followed right before, and a link put on the way between that and
+/// the trash's own use of the path is still followed.
+pub fn trash(path: &Path) -> std::result::Result<(), String> {
+    trash_by(path, |p| ::trash::delete(p).map_err(|e| e.to_string()))
+}
+
+fn trash_by(
+    path: &Path,
+    to_trash: impl FnOnce(&Path) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    Folder::of(path).map_err(|e| e.to_string())?;
+    to_trash(path)
+}
+
 /// Gives the file or folder at `from` the path `to`, whose folder must be there.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     let ((folder, name), (into, as_name)) = (Folder::of(from)?, Folder::of(to)?);
@@ -326,12 +343,27 @@ mod tests {
         assert!(remove(&at("sub/a")).is_err());
         assert!(rename(&at("sub/a"), &at("taken")).is_err());
         assert!(rename(&at("mine"), &at("sub/a")).is_err());
+        assert!(trash_by(&at("sub/a"), |_| panic!("the trash was asked")).is_err());
         assert_eq!(std::fs::read(at("private/a")).unwrap(), b"secret");
         assert_eq!(read(&at("mine")).unwrap(), b"mine");
         rename(&at("mine"), &at("private/b")).unwrap();
         assert_eq!(std::fs::read(at("private/b")).unwrap(), b"mine");
         remove(&at("sub")).unwrap();
         assert!(at("private/a").exists() && !at("sub").exists());
+    }
+
+    #[test]
+    fn the_trash_is_asked_for_the_entry_itself_a_link_included() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        symlink("/etc/hosts", &link).unwrap();
+        let mut asked = None;
+        trash_by(&link, |p| {
+            asked = Some(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(asked, Some(link));
     }
 
     /// Passing through a folder needs no right to list it (`/home` of a shared machine).

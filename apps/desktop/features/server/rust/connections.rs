@@ -31,25 +31,27 @@ pub(crate) const FOLLOW_RESYNC: &str = "server:follow-resync";
 pub(crate) const CONNECTION_STATUS: &str = "server:connection-status";
 pub(crate) const CHAT_RETURNED: &str = "server:chat-returned";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowEventPayload {
     pub host_id: String,
     pub subscription_id: u64,
     pub seq: u64,
+    #[specta(type = crate::agent::events::AgentEvent)]
     pub event: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowResyncPayload {
     pub host_id: String,
     pub subscription_id: u64,
+    #[specta(type = crate::control::protocol::FollowSnapshot)]
     pub snapshot: serde_json::Value,
     pub resync: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionStatusPayload {
     pub host_id: String,
@@ -505,6 +507,12 @@ fn settle(data: &Path, give: &PendingGive) {
     }
 }
 
+/// Whether `error` says that the note of `give` is gone for good. One that is missing with its vault
+/// (a disk pulled after the vault was seen) is only away, and stays recorded.
+fn note_is_gone(give: &PendingGive, error: &chat_store::ChatStoreError) -> bool {
+    matches!(error, chat_store::ChatStoreError::NotFound(_)) && store::vault_is_there(&give.vault)
+}
+
 /// What became of one [`PendingGive`]. The first two are settled, the others are still pending.
 pub(crate) enum Delivery {
     /// The host has the chat.
@@ -754,6 +762,7 @@ fn take_back_from<R: Runtime>(
             log::warn!(target: "server", "a chat the server did not take could not be written");
             false
         }
+        Err(e @ chat_store::ChatStoreError::NotFound(_)) if !note_is_gone(give, &e) => false,
         // the note went on meanwhile, or is gone
         Err(_) => {
             settle(data, give);
@@ -896,13 +905,13 @@ impl ConnectionRegistry {
         }
         // asked before the note is read: once it is not in hand, the note says what was written
         let in_hand = self.in_hand.lock().contains(give);
-        if !give.vault.is_dir() {
+        if !store::vault_is_there(&give.vault) {
             // an unplugged disk: the chat is given when the vault is back
             return Delivery::Later(ControlError::unavailable("the vault is not available"));
         }
         let note = match chat_store::load(&give.vault, &give.chat_id) {
             Ok((_, note)) => note,
-            Err(chat_store::ChatStoreError::NotFound(_)) => {
+            Err(e) if note_is_gone(give, &e) => {
                 settle(data, give);
                 return Delivery::Gone;
             }
@@ -983,7 +992,7 @@ impl ConnectionRegistry {
             ));
         }
         for give in &waiting {
-            if !give.vault.is_dir() {
+            if !store::vault_is_there(&give.vault) {
                 log::warn!(target: "server", "a chat of a vault that is not there still waits for a removed server");
             } else if !take_back_from(
                 app,
@@ -1206,6 +1215,23 @@ impl ConnectionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_that_is_missing_with_its_vault_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let give = |vault: std::path::PathBuf| PendingGive {
+            host: "host-1".into(),
+            vault,
+            chat_id: "4b0f8a53-1c1e-4a53-9f0c-0d5a3f1c2b7e".into(),
+            epoch: 2,
+        };
+        for (vault, gone) in [(root.clone(), true), (root.join("unplugged"), false)] {
+            let give = give(vault);
+            let error = chat_store::load(&give.vault, &give.chat_id).unwrap_err();
+            assert_eq!(note_is_gone(&give, &error), gone, "{error:?}");
+        }
+    }
 
     /// A save under way when the turn was stopped is not the save that follows the stop.
     #[test]

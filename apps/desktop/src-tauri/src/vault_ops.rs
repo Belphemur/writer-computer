@@ -13,6 +13,7 @@ use crate::note_stamp;
 use crate::note_stamp::Stamping;
 use crate::open_folder::{self, Folder};
 use serde_json::Value as Json;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -461,6 +462,46 @@ pub fn read_text_in(root: &Path, path: &Path) -> Result<String, VaultOpError> {
 /// The bytes of [`read_text_in`], for a file that need not be text.
 pub fn read_bytes_in(root: &Path, path: &Path) -> Result<Vec<u8>, VaultOpError> {
     Ok(open_folder::read(&settle(root, path)?)?)
+}
+
+/// The text of a settings file of the vault `root` (`rel`: Writer's own under `.writer`, or one of
+/// Obsidian's, read only), `None` when there is none. A link that stays in the vault is followed; one
+/// that leads out of it, anything but a regular file and a file over `max` bytes are errors.
+pub fn read_settings(root: &Path, rel: &str, max: u64) -> Result<Option<String>, VaultOpError> {
+    let read = || -> Result<String, VaultOpError> {
+        let file = open_folder::open(&settle_settings(root, rel)?)?;
+        let mut bytes = Vec::new();
+        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(VaultOpError::Invalid(format!(
+                "{rel} is larger than {} KB",
+                max / 1024
+            )));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| VaultOpError::Invalid(format!("{rel} is not valid UTF-8 text")))
+    };
+    match read() {
+        Ok(text) => Ok(Some(text)),
+        Err(VaultOpError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replaces the settings file `rel` of the vault `root` atomically, its folder made when missing.
+/// Links as in [`read_settings`]: nothing outside the vault is ever written.
+pub fn write_settings(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), VaultOpError> {
+    write_bytes_creating(&settle_settings(root, rel)?, bytes)
+}
+
+/// [`settle`] whose refusal names the file in the vault only: these errors reach the log.
+fn settle_settings(root: &Path, rel: &str) -> Result<PathBuf, VaultOpError> {
+    settle(root, &root.join(rel)).map_err(|e| match e {
+        VaultOpError::Invalid(_) => {
+            VaultOpError::Invalid(format!("{rel} is a link that leads out of the vault"))
+        }
+        other => other,
+    })
 }
 
 /// The app's one atomic write (temp file + rename, `commands::fs`).
@@ -1683,6 +1724,23 @@ mod tests {
             assert!(new(gone).is_err(), "{gone}");
         }
         assert!(!root.join("Nowhere").exists());
+    }
+
+    #[test]
+    fn a_settings_file_is_read_and_written_whole_under_its_cap() {
+        let (_d, r) = root();
+        std::fs::remove_dir_all(r.join(".writer")).unwrap();
+        assert_eq!(read_settings(&r, ".writer/x.json", 4).unwrap(), None);
+        assert!(!r.join(".writer").exists(), "a read makes nothing");
+        write_settings(&r, ".writer/x.json", b"1234").unwrap();
+        assert_eq!(
+            read_settings(&r, ".writer/x.json", 4).unwrap().as_deref(),
+            Some("1234")
+        );
+        let over = read_settings(&r, ".writer/x.json", 3);
+        assert!(matches!(over, Err(VaultOpError::Invalid(_))), "{over:?}");
+        std::fs::create_dir(r.join(".writer/dir")).unwrap();
+        assert!(read_settings(&r, ".writer/dir", 4).is_err());
     }
 
     #[test]
@@ -2999,7 +3057,7 @@ mod tests {
             ("telemetry.rs", (1, "app data: the consent record")),
             ("updater.rs", (1, "app data: the updater state")),
             ("logging.rs", (1, "app log folder: a pid file")),
-            ("config.rs", (2, "workspace settings files (`.writer/config`)")),
+            ("device_tabs.rs", (1, "this device's own list under `.writer/sessions`")),
             ("spellcheck/dictionaries.rs", (3, "app data: downloaded dictionaries")),
             ("commands/recents.rs", (1, "app data: the recents list")),
             ("commands/workspace.rs", (2, "app data: window and workspace state")),
@@ -3110,9 +3168,16 @@ mod tests {
             "lint/",
             "note_stamp/",
             "relocate/",
+            "attachments.rs",
             "code_files.rs",
+            "config.rs",
+            "device_tabs.rs",
+            "icons.rs",
             "md_table.rs",
+            "property_types.rs",
             "skills_run.rs",
+            "skills_state.rs",
+            "spellcheck/personal.rs",
             "features/",
         ];
         let allowed: BTreeMap<&str, (usize, &str)> = BTreeMap::from(READS_OK);
@@ -3133,8 +3198,20 @@ mod tests {
         );
     }
 
+    /// The system's trash takes a path, so it is asked in one place, right after that path was checked.
+    #[test]
+    fn only_open_folder_asks_the_trash() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../features");
+        let mut found = std::collections::BTreeMap::new();
+        for (base, prefix) in [(src, ""), (features, "features/")] {
+            scan(&base, &base, prefix, &["trash::delete"], &mut found);
+        }
+        assert_eq!(found, [("open_folder.rs".to_string(), 1)].into());
+    }
+
     const READS: [&str; 3] = ["fs::read(", "fs::read_to_string(", "File::open("];
-    const READS_OK: [(&str, (usize, &str)); 22] = [
+    const READS_OK: [(&str, (usize, &str)); 25] = [
         // a file of the vault or of the agent's home of which only a yes or no leaves the function
         (
             "agent/gate_source.rs",
@@ -3164,6 +3241,7 @@ mod tests {
             ),
         ),
         // the user's own files, on a desktop only
+        ("attachments.rs", (1, "the file the user dropped")),
         (
             "agent/memory.rs",
             (2, "the import of Claude Code's own memory"),
@@ -3181,6 +3259,11 @@ mod tests {
         ("agent/pending_delete.rs", (1, "app data")),
         ("agent/route_memory.rs", (1, "app data")),
         ("cli/vault.rs", (1, "app data")),
+        ("config.rs", (3, "app data: the global config")),
+        (
+            "skills_state.rs",
+            (1, "app data: the global skill switches"),
+        ),
         ("features/gateway/rust/core/store.rs", (2, "app data")),
         (
             "features/gateway/rust/matrix/matrix_transport.rs",
