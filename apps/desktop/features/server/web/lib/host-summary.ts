@@ -31,6 +31,13 @@ export function agentSummary(agents: readonly HostAgent[] | undefined): string {
     .join(" · ");
 }
 
+/** The address is not the one the server was paired at: what it was and what it is, or null. */
+export const changedAddressText = ({
+  address,
+  addressWas,
+}: Pick<HostSummary, "address" | "addressWas">): string | null =>
+  addressWas ? `Address changed: ${addressWas} → ${address}` : null;
+
 /** What happens to the chats a server has not received when it leaves this computer: a sentence for
  *  those that come back and one for each vault that is not there. */
 export function waitingChatsText({

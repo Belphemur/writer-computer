@@ -17,6 +17,13 @@ export interface SecretEntryFailed {
   message: string;
 }
 
+/** What to show of a secret command's rejection: its words, without the error class or the code Rust
+ *  puts in front ("EPERM: not confirmed in the dialog; …"). Every surface that shows one uses it. */
+export const secretErrorText = (e: unknown): string =>
+  (e instanceof Error ? e.message : String(e))
+    .replace(/^IO error:\s*/i, "")
+    .replace(/^E[A-Z]+:\s*/, "");
+
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */
 

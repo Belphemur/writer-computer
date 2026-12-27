@@ -40,6 +40,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_login_stop::<Wry>,
             commands::server_docker_info,
             commands::server_start_and_pair::<Wry>,
+            commands::server_stop_setup::<Wry>,
             commands::server_start_host::<Wry>,
             commands::server_stop_host::<Wry>,
             commands::server_remove_host::<Wry>,

@@ -5,7 +5,7 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
 import { getWorkspaceChromeMode } from "@/lib/compact-mode";
 import { CLOSE_REQUESTED_EVENT } from "@/lib/close-window";
-import { SECRET_ENTRY_FAILED, type SecretEntryFailed } from "@/lib/secrets-client";
+import { SECRET_ENTRY_FAILED, secretErrorText, type SecretEntryFailed } from "@/lib/secrets-client";
 import { saveAndDestroyWindow } from "@/stores/window-close";
 
 // Native menu items that drive in-app navigation emit a Tauri event from the
@@ -22,7 +22,7 @@ export const MENU_EVENT_HANDLERS: Record<string, (payload?: unknown) => void> = 
   // The secret-entry window this one opened was cancelled while it saved, and the save failed.
   [SECRET_ENTRY_FAILED]: (payload) => {
     const { name, message } = payload as SecretEntryFailed;
-    showEditorNotice(`"${name}" was not saved: ${message}`, { sticky: true });
+    showEditorNotice(`"${name}" was not saved: ${secretErrorText(message)}`, { sticky: true });
   },
 };
 

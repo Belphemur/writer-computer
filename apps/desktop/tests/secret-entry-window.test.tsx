@@ -295,7 +295,9 @@ describe("the window", () => {
     const field = container.querySelector<HTMLInputElement>("input")!;
     await type(field, VALUE);
     await act(async () => button("Save").click());
-    expect($("[data-entry-problem]")?.textContent).toContain("not confirmed");
+    expect($("[data-entry-problem]")?.textContent).toBe(
+      "not confirmed in the dialog; nothing was changed",
+    );
     expect(field.value).toBe("");
     expect(container.innerHTML).not.toContain(VALUE);
     expect(button("Save")).toBeDefined();

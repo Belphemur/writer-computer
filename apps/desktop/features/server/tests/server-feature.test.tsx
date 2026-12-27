@@ -40,6 +40,7 @@ const ipc = vi.hoisted(() => ({
   startAndPair: vi.fn(),
   startHost: vi.fn(),
   stopHost: vi.fn(),
+  stopSetup: vi.fn(),
   removeHost: vi.fn(),
   followSubscribe: vi.fn(),
   followUnsubscribe: vi.fn(),
@@ -1899,7 +1900,76 @@ describe("server feature", () => {
     }
   });
 
-  it("with the feature off Settings shows no server, sign-out, token field, secrets or trouble", async () => {
+  it("a server whose address changed since it was paired says what it was and what it is", async () => {
+    for (const status of ["connected", "offline"]) {
+      await showHost({ status }, { ...STUDIO, addressWas: "old.example:8443" });
+      expect(at("[data-server-address-changed=h1]")!.textContent).toBe(
+        `Address changed: old.example:8443 → ${STUDIO.address}`,
+      );
+      act(() => root.render(<></>));
+      for (const addressWas of [undefined, null]) {
+        await showHost({ status }, { ...STUDIO, addressWas });
+        expect(at("[data-server-address-changed=h1]")).toBeNull();
+        act(() => root.render(<></>));
+      }
+    }
+  });
+
+  it("Stop on the row of a server that starts ends the start, once, and waits for nothing else", async () => {
+    await showHost({ status: "offline" });
+    expect(at("[data-server-stop=h1]")).toBeNull();
+    let started: (v: unknown) => void = () => {};
+    let stopped: (v: unknown) => void = () => {};
+    ipc.startHost.mockImplementation(() => new Promise((r) => (started = r)));
+    ipc.stopHost.mockImplementation(() => new Promise((r) => (stopped = r)));
+    await click("[data-server-start=h1]");
+    const stop = at("[data-server-stop=h1]") as HTMLButtonElement;
+    expect(stop.disabled).toBe(false);
+    act(() => {
+      stop.click();
+      stop.click();
+    });
+    await flush();
+    expect(ipc.stopHost.mock.calls).toEqual([["h1"]]);
+    expect(at("[data-server-stop=h1]")!.textContent).toBe("Stopping…");
+    // the start ended first: the row is still the Stop's
+    await act(async () => started(null));
+    await flush();
+    expect(at("[data-server-stop=h1]")!.textContent).toBe("Stopping…");
+    expect(at("[data-server-start=h1]")).toBeNull();
+    await act(async () => stopped(null));
+    await flush();
+    expect((at("[data-server-start=h1]") as HTMLButtonElement).disabled).toBe(false);
+    expect(at("[data-server-stop=h1]")).toBeNull();
+    expect(at("[data-server-settings] > [role=alert]")).toBeNull();
+  });
+
+  it("Stop in setup ends the start, says so without an error, and another start can follow", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [{ name: "desk", current: true, endpoint: "unix:///x", local: true }],
+    });
+    let started: (v: unknown) => void = () => {};
+    ipc.startAndPair.mockImplementation(() => new Promise((r) => (started = r)));
+    ipc.stopSetup.mockResolvedValue(null);
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await click("[data-test=server-next]");
+    expect(at("[data-test=server-start-stop]")).toBeNull();
+    await click("[data-test=server-start]");
+    await click("[data-test=server-start-stop]");
+    expect(ipc.stopSetup.mock.calls).toEqual([["desk"]]);
+    await act(async () => started(null));
+    await flush();
+    expect(at("[data-test=server-start-stopped]")!.textContent).toBe("Stopped by you.");
+    expect(at("[role=alert]")).toBeNull();
+    expect(at("[data-test=server-step-start]")).not.toBeNull();
+    await click("[data-test=server-start]");
+    expect(ipc.startAndPair).toHaveBeenCalledTimes(2);
+    expect(at("[data-test=server-start-stopped]")).toBeNull();
+  });
+
+  it("with the feature off Settings shows no server,sign-out, token field, secrets or trouble", async () => {
     // the pages of the features that are on, as Settings mounts them
     const Pages = () =>
       useFeatureSections()
@@ -1911,17 +1981,17 @@ describe("server feature", () => {
       act(() => useSettingsStore.setState({ settings }));
       syncBuiltinFeatures(host, [{ manifest, definition: server }], settings);
       setLoginsMocks();
-      ipc.hostsList.mockResolvedValue([STUDIO]);
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, addressWas: "old.example:8443" }]);
       ipc.testConnection.mockResolvedValue({ status: "connected", safeMode: true });
       render(<Pages />);
       await act(() => vi.dynamicImportSettled());
       await flush();
       return container.querySelectorAll(
-        "[data-server-settings], [data-server-secrets], [data-server-configure], [data-server-trouble]",
+        "[data-server-settings], [data-server-secrets], [data-server-configure], [data-server-trouble], [data-server-address-changed]",
       ).length;
     };
     try {
-      expect(await shown(true)).toBe(4);
+      expect(await shown(true)).toBe(5);
       ipc.hostsList.mockClear();
       expect(await shown(false)).toBe(0);
       expect(container.textContent).toBe("");

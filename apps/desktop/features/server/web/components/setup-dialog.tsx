@@ -82,6 +82,9 @@ export function ServerSetupDialog({
   const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
+  const [stopBusy, setStopBusy] = useState(false);
+  /** The last start ended because the user stopped it. */
+  const [stopped, setStopped] = useState(false);
   const [phase, setPhase] = useState<StartPhase | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string | null>(null);
@@ -211,6 +214,7 @@ export function ServerSetupDialog({
       return;
     }
     setStartBusy(true);
+    setStopped(false);
     setStartError(null);
     setLogs(null);
     try {
@@ -227,6 +231,10 @@ export function ServerSetupDialog({
           image: image.trim() || null,
         }),
       );
+      if (!record) {
+        setStopped(true);
+        return;
+      }
       setHost(record);
       setStep(AGENTS_STEP);
       onHostsChanged?.();
@@ -237,6 +245,20 @@ export function ServerSetupDialog({
       onHostsChanged?.();
     } finally {
       setStartBusy(false);
+    }
+  };
+
+  /** Ends the start under way, whatever it waits for; `start` then says that it was stopped. */
+  const stopStart = async () => {
+    if (stopBusy) return;
+    setStopBusy(true);
+    try {
+      await ipc.stopSetup(context.trim() || "default");
+    } catch (e) {
+      logger.warn("server", "stopping the setup failed");
+      setStartError(message(e));
+    } finally {
+      setStopBusy(false);
     }
   };
 
@@ -655,6 +677,11 @@ export function ServerSetupDialog({
               </p>
             )
           )}
+          {stopped && !startBusy && (
+            <p role="status" className={MUTED} data-test="server-start-stopped">
+              Stopped by you.
+            </p>
+          )}
           {logsBusy && (
             <p className={MUTED} data-test="server-logs-loading">
               Loading logs…
@@ -669,14 +696,21 @@ export function ServerSetupDialog({
             </pre>
           )}
           <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              className={BUTTON}
-              disabled={startBusy}
-              onClick={() => setStep(0)}
-            >
-              Back
-            </button>
+            {startBusy ? (
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={stopBusy}
+                data-test="server-start-stop"
+                onClick={() => void stopStart()}
+              >
+                {stopBusy ? "Stopping…" : "Stop"}
+              </button>
+            ) : (
+              <button type="button" className={BUTTON} onClick={() => setStep(0)}>
+                Back
+              </button>
+            )}
             <button
               type="button"
               className={BUTTON}

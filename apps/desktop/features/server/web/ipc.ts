@@ -115,8 +115,13 @@ export const listenLoginFinished = (fn: (p: wire.LoginFinished) => void) =>
 export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
   setupEvents.listen("start-progress", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
+/** Null: the user stopped it (`stopSetup`). */
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
+/** Ends the setup that runs in this Docker context; its container goes with it. */
+export const stopSetup = (context: string | null) => commands.serverStopSetup(context);
+/** Null: the user stopped it meanwhile (`stopHost`). */
 export const startHost = (id: string) => commands.serverStartHost(id);
+/** Also ends a start of it that runs. */
 export const stopHost = (id: string) => commands.serverStopHost(id);
 /** `takeBack`: the chats that wait to be delivered to it are this computer's again, except those of
  *  a vault that is not there (`waitingAway`), which stay as they are. Without it the command refuses

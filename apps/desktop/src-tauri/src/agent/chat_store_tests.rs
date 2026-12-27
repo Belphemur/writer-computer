@@ -1733,12 +1733,15 @@ fn a_folder_or_a_note_that_cannot_be_read_hides_no_deletion() {
     assert_eq!(find_readable(&root, ID2).unwrap(), None);
 }
 
-/// A vault that holds nothing but chats looks like an empty mount point: only a deletion Writer
-/// made itself is one there.
+/// A fresh vault holds nothing but chats. It is still the folder they were seen in, so a deletion
+/// is one, whoever made it; the mount point of an unplugged disk is another folder.
 #[test]
-fn a_chat_writer_deleted_is_gone_in_a_vault_with_nothing_else() {
+fn a_deleted_chat_is_gone_in_a_vault_with_nothing_else() {
     let d = TempDir::new().unwrap();
-    let root = d.path().canonicalize().unwrap();
+    let root = d.path().canonicalize().unwrap().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    // nothing was ever seen here
+    unreadable(is_gone(&root, ID));
     for id in [ID, ID2] {
         save(&root, id, &note(id, None, "Plan", 1), None).unwrap();
     }
@@ -1755,11 +1758,44 @@ fn a_chat_writer_deleted_is_gone_in_a_vault_with_nothing_else() {
     )
     .unwrap();
     assert!(is_gone(&root, ID).unwrap());
-    std::fs::remove_file(find(&root, ID2).unwrap().unwrap()).unwrap();
+
+    // the disk goes away, and a chat is written into the folder it leaves behind
+    let away = root.with_extension("unplugged");
+    std::fs::rename(&root, &away).unwrap();
     unreadable(is_gone(&root, ID2));
-    // written again: a later look is a new question
+    std::fs::create_dir(&root).unwrap();
+    unreadable(is_gone(&root, ID2));
+    let other = "aaaaaaaa-0000-4000-8000-000000000003";
+    save(&root, other, &note(other, None, "Plan", 1), None).unwrap();
+    unreadable(is_gone(&root, ID2));
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    assert!(!is_gone(&root, ID2).unwrap());
+    std::fs::remove_file(find(&root, ID2).unwrap().unwrap()).unwrap();
+    assert!(is_gone(&root, ID2).unwrap());
+}
+
+/// What Writer deleted itself is proof on its own, and only until the chat is written again.
+#[test]
+fn a_chat_writer_deleted_stays_gone_while_the_vault_is_away() {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    save(&root, ID, &note(ID, None, "Plan", 1), None).unwrap();
+    let expected = ExpectedWriter::at(None, None);
+    let delete = ChatAction::Delete;
+    action_with(&root, ID, delete, None, true, &expected, None, &Quiet).unwrap();
+    let away = root.with_extension("unplugged");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
     save(&root, ID, &note(ID, None, "Plan", 2), None).unwrap();
-    std::fs::remove_file(find(&root, ID).unwrap().unwrap()).unwrap();
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
     unreadable(is_gone(&root, ID));
 }
 

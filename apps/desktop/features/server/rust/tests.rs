@@ -6981,8 +6981,132 @@ fn a_changed_address_is_shown_as_changed() {
 
 // ----- one operation on a server at a time -----
 
-/// While a server starts nothing else is done to it, by its record or by its container, and the
-/// refusal says what is going on.
+/// Stop in every phase of a setup: the start ends at once with no error, its container goes, nothing
+/// of it is kept, and the next setup finds the server free.
+#[test]
+fn a_stop_ends_a_setup_in_every_phase() {
+    let pairs = format!(r#"*"serve pair"*) echo '{PAIR_LINE}'; exit 0;;"#);
+    // the address answers the connection and nothing more
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = silent.local_addr().unwrap().to_string();
+    for (phase, rule, made) in [
+        ("probe", "ps*) at; hang;;", false),
+        (
+            "pull",
+            "'image inspect'*) exit 1;; pull*) at; hang;;",
+            false,
+        ),
+        ("run", "run*) at; hang;;", true),
+        ("health check", r#"*"serve health"*) at; hang;;"#, true),
+        (
+            "waiting for health",
+            r#"*"serve health"*) at; echo 'no health record' >&2; exit 1;;"#,
+            true,
+        ),
+        ("pairing code", r#"*"serve pair"*) at; hang;;"#, true),
+        ("pairing", pairs.replace("echo", "at; echo").as_str(), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, at) = (dir.path().join("docker.log"), dir.path().join("at"));
+        let docker = fake_docker_running(
+            dir.path(),
+            &log,
+            &format!(
+                "at() {{ : > '{at}'; }}\nhang() {{ while :; do sleep 0.1; done; }}\ncase \"$*\" in {rule} esac",
+                at = at.display()
+            ),
+        );
+        // well above what Docker is given here, so nothing ends by a timeout
+        let _guard =
+            DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_secs(120));
+        let _app_guard = app_lock();
+        let app = app();
+        let window = app.get_webview_window("main").unwrap();
+        let mut input = start_input(&silent);
+        input["input"]["context"] = json!("default");
+        let setup = tauri::async_runtime::spawn(commands::server_start_and_pair(
+            serde_json::from_value(input["input"].clone()).unwrap(),
+            window.as_ref().clone(),
+            app.handle().clone(),
+        ));
+        assert!(
+            wait_for(std::time::Duration::from_secs(30), || at.exists()),
+            "{phase}"
+        );
+        let began = std::time::Instant::now();
+        call(&app, "server_stop_setup", json!({"context": "default"})).unwrap();
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "{phase}: {:?}",
+            began.elapsed()
+        );
+        let ended = tauri::async_runtime::block_on(setup).unwrap();
+        assert!(ended.unwrap().is_none(), "{phase}: stopped is no error");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        for step in ["stop -t ", "rm -f writer-server"] {
+            assert_eq!(logged.contains(step), made, "{phase}: {logged}");
+        }
+        let data = app.path().app_data_dir().unwrap();
+        assert!(store::load(&data).unwrap().is_empty(), "{phase}");
+        assert_eq!(
+            store::failed_logs(&data, "writer-server", Some("default")).unwrap(),
+            None,
+            "{phase}"
+        );
+        // the server is free, and a Stop with nothing to stop is no error
+        call(&app, "server_stop_setup", json!({"context": "default"})).unwrap();
+        let next = call(&app, "server_start_and_pair", {
+            input["input"]["port"] = json!(0);
+            input
+        });
+        assert!(next.unwrap_err().contains("the port"), "{phase}");
+    }
+}
+
+/// Stop on the row of a server that starts: the start ends with no error, and the container is
+/// stopped after it and kept.
+#[test]
+fn a_stop_ends_the_start_of_a_stored_server() {
+    for (phase, rule) in [
+        ("start", "start*) at; hang;;"),
+        ("waiting for health", r#"*"serve health"*) at; exit 1;;"#),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, at) = (dir.path().join("docker.log"), dir.path().join("at"));
+        let docker = fake_docker_running(
+            dir.path(),
+            &log,
+            &format!(
+                "at() {{ : > '{at}'; }}\nhang() {{ while :; do sleep 0.1; done; }}\ncase \"$*\" in {rule} esac",
+                at = at.display()
+            ),
+        );
+        let _guard =
+            DockerOverrideGuard::with_timeout_cap(&docker, std::time::Duration::from_secs(120));
+        let _g = app_lock();
+        let _device = crate::device::GlobalsGuard::new();
+        let m = Moving::new(true);
+        m.in_docker();
+        let window = m.app.get_webview_window("main").unwrap();
+        let start = tauri::async_runtime::spawn(commands::server_start_host(
+            "host-1".into(),
+            window.as_ref().clone(),
+            m.app.handle().clone(),
+        ));
+        assert!(m.within(30, || at.exists()), "{phase}");
+        call(&m.app, "server_stop_host", json!({"id": "host-1"})).unwrap();
+        let ended = tauri::async_runtime::block_on(start).unwrap();
+        assert!(ended.unwrap().is_none(), "{phase}: stopped is no error");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let last = logged.lines().last().unwrap();
+        assert!(last.starts_with("stop -t "), "{phase}: {logged}");
+        assert!(!logged.contains("rm "), "{phase}: {logged}");
+        assert!(store::find(&m.data(), "host-1").unwrap().is_some());
+    }
+}
+
+/// While a server starts nothing but a Stop is done to it, by its record or by its container, and
+/// the refusal says what is going on.
 #[test]
 fn nothing_else_is_done_to_a_server_that_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -7011,7 +7135,6 @@ fn nothing_else_is_done_to_a_server_that_starts() {
     let mut setup = start_input("127.0.0.1:9");
     setup["input"]["context"] = json!("default");
     let refusals = [
-        ("server_stop_host", json!({"id": "host-1"})),
         (
             "server_remove_host",
             json!({"id": "host-1", "deleteVolumes": false, "takeBack": false}),

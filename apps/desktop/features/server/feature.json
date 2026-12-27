@@ -35,6 +35,7 @@
       "server_login_start",
       "server_docker_info",
       "server_start_and_pair",
+      "server_stop_setup",
       "server_start_host",
       "server_stop_host",
       "server_remove_host",

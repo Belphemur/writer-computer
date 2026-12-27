@@ -60,12 +60,22 @@ export const commands = {
 	/** Stop a running login at once (the dialog also calls this on close/unmount). */
 	serverLoginStop: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_stop", { loginId }, options),
 	serverDockerInfo: (options?: InvokeOptions) => __TAURI_INVOKE<DockerInfo>("plugin:server|server_docker_info", undefined, options),
-	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_start_and_pair", { input }, options),
+	/** Sets a new server up; `None`: the user stopped it ([`server_stop_setup`]). */
+	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_start_and_pair", { input }, options),
+	/**
+	 * Ends the setup that runs in `context`: its container is stopped and removed, and
+	 * [`server_start_and_pair`] answers `None`. With no setup running there is nothing to do.
+	 */
+	serverStopSetup: (context: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_setup", { context }, options),
 	/**
 	 * Start the stored host's stopped container and wait until its server answers. A failed start
-	 * leaves the container: it is the user's, with its logs.
+	 * leaves the container: it is the user's, with its logs. `None`: the user stopped it meanwhile.
 	 */
-	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_start_host", { id }, options),
+	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_start_host", { id }, options),
+	/**
+	 * Stops the stored host's container. A start of it that runs ends first ([`server_start_host`]
+	 * answers `None`), so this never waits for a server to come up.
+	 */
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
 	serverRemoveHost: (id: string, deleteVolumes: boolean, takeBack: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes, takeBack }, options),
 	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, stream: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq, stream }, options),

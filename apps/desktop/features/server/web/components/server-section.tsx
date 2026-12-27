@@ -8,6 +8,7 @@ import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
 import {
   agentSummary,
+  changedAddressText,
   gatewaySummary,
   hostTrouble,
   TONE_CLASS,
@@ -50,7 +51,8 @@ export function ServerSection() {
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [phase, setPhase] = useState<StartPhase | null>(null);
-  const busyRef = useRef(false);
+  /** `busy` as it is now, for a click that comes before the render. */
+  const busyRef = useRef<string | null>(null);
 
   const [newestLoad] = useState(() => newestQuestion());
 
@@ -130,9 +132,12 @@ export function ServerSection() {
   /** One action on a host at a time (a repeated click does nothing), then the rows are read again.
    *  False: another one is under way, and nothing was done. */
   const act = async (name: string, host: ipc.HostRecord, work: () => Promise<unknown>) => {
-    if (busyRef.current) return false;
-    busyRef.current = true;
-    setBusy(`${name}:${host.id}`);
+    const mine = `${name}:${host.id}`;
+    // Stop never waits for a start: it takes its place, and the start under way ends by itself
+    const endsStart = name === "stop" && busyRef.current === `start:${host.id}`;
+    if (busyRef.current !== null && !endsStart) return false;
+    busyRef.current = mine;
+    setBusy(mine);
     setStuck(null);
     try {
       await work();
@@ -141,8 +146,10 @@ export function ServerSection() {
       setError(message(e));
       if (name === "remove") setStuck(host.id);
     } finally {
-      busyRef.current = false;
-      setBusy(null);
+      if (busyRef.current === mine) {
+        busyRef.current = null;
+        setBusy(null);
+      }
     }
     return true;
   };
@@ -221,12 +228,24 @@ export function ServerSection() {
             const connected = check?.status === "connected";
             const startable = check?.status === "offline" && h.container;
             const trouble = connected ? hostTrouble(check) : null;
+            const moved = changedAddressText(h);
+            const starting = busy === `start:${h.id}`;
+            const stopping = busy === `stop:${h.id}`;
             return (
               <div key={h.id} data-server-row={h.id}>
                 <div className={`${ROW} ${i === 0 ? "" : "border-t border-[var(--line-subtler)]"}`}>
                   <div className="min-w-0">
                     <div className="font-medium text-[var(--text-primary)]">{h.name}</div>
                     <div className={MUTED}>{h.address}</div>
+                    {moved && (
+                      <div
+                        role="status"
+                        className={`text-[12px] ${TONE_CLASS.warning}`}
+                        data-server-address-changed={h.id}
+                      >
+                        {moved}
+                      </div>
+                    )}
                     {connected && (
                       <div
                         className="text-[12px] text-[var(--text-muted)]"
@@ -309,7 +328,7 @@ export function ServerSection() {
                           ? "Hide logs"
                           : "Show logs"}
                     </button>
-                    {startable ? (
+                    {startable && !stopping && (
                       <button
                         type="button"
                         className={LINK}
@@ -321,22 +340,21 @@ export function ServerSection() {
                           )
                         }
                       >
-                        {busy === `start:${h.id}` ? phaseLabel(phase) : "Start"}
+                        {starting ? phaseLabel(phase) : "Start"}
                       </button>
-                    ) : (
-                      // Stop, Start, Update and the volumes are Docker's: a server that was only
-                      // connected has no container here
-                      h.container && (
-                        <button
-                          type="button"
-                          className={LINK}
-                          disabled={busy !== null}
-                          data-server-stop={h.id}
-                          onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
-                        >
-                          {busy === `stop:${h.id}` ? "Stopping…" : "Stop"}
-                        </button>
-                      )
+                    )}
+                    {/* Stop, Start, Update and the volumes are Docker's: a server that was only
+                        connected has no container here. A start that runs can be stopped. */}
+                    {h.container && (!startable || starting || stopping) && (
+                      <button
+                        type="button"
+                        className={LINK}
+                        disabled={busy !== null && !starting}
+                        data-server-stop={h.id}
+                        onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
+                      >
+                        {stopping ? "Stopping…" : "Stop"}
+                      </button>
                     )}
                     <RemoveHost
                       host={h}

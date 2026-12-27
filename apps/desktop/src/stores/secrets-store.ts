@@ -4,6 +4,7 @@
 // plugin's getSecret/SecretComponent sees it without a restart.
 import { create } from "zustand";
 import {
+  secretErrorText,
   tauriSecretsClient,
   type SecretConsumer,
   type SecretEntry,
@@ -11,11 +12,6 @@ import {
 } from "@/lib/secrets-client";
 import { newestQuestion } from "@/lib/newest";
 import { emitSecretsChanged, emitSecretsReady } from "@/lib/features/workspace-events";
-
-const messageOf = (e: unknown): string =>
-  (e instanceof Error ? e.message : String(e))
-    .replace(/^IO error:\s*/i, "")
-    .replace(/^E[A-Z]+:\s*/, "");
 
 interface SecretsState {
   ids: readonly string[];
@@ -62,7 +58,7 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
       await run();
       await emitSecretsChanged();
     } catch (e) {
-      set({ busy: false, actionError: messageOf(e) });
+      set({ busy: false, actionError: secretErrorText(e) });
       await get().refresh();
       return false;
     }
@@ -89,7 +85,7 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
         // The Rust side has the document now, so a host that hydrated empty can fill its cache.
         await emitSecretsReady();
       } catch (e) {
-        if (isNewest()) set({ status: "error", error: messageOf(e) });
+        if (isNewest()) set({ status: "error", error: secretErrorText(e) });
       }
     },
     enter: async (id) => {
@@ -98,7 +94,7 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
         await client.openEntry(id);
         return true;
       } catch (e) {
-        set({ actionError: messageOf(e) });
+        set({ actionError: secretErrorText(e) });
         return false;
       }
     },

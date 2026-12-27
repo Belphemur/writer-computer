@@ -54,6 +54,7 @@
 use super::events::{
     ChatSummary, FileChangeSummary, TitleSource, TurnChangesSummary, TurnFinishReason,
 };
+use super::vault_identity;
 use crate::index::patch::{self, NoteProperty, PatchError};
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
@@ -1488,14 +1489,14 @@ fn cache() -> &'static Mutex<HashMap<(PathBuf, String), PathBuf>> {
     CACHE.get_or_init(Default::default)
 }
 
-/// The chats this process deleted itself: the one proof [`is_gone`] has in a vault that holds
-/// nothing but chats.
+/// The chats this process deleted itself: proof for [`is_gone`] whatever the vault looks like now.
 fn deleted_here() -> &'static Mutex<HashSet<(PathBuf, String)>> {
     static DELETED: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
     DELETED.get_or_init(Default::default)
 }
 
 fn remember(root: &Path, id: &str, abs: &Path) {
+    vault_identity::saw(root, || shows_entries(root).is_ok_and(|shown| shown));
     deleted_here()
         .lock()
         .remove(&(root.to_path_buf(), id.to_string()));
@@ -1732,23 +1733,33 @@ pub fn find_readable(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Whether the vault can be told from an empty mount point: its folder is listed and shows at
-/// least one entry that is not hidden. Writer's own folders (`.writer`, `.agents`) prove nothing,
-/// because a running host makes them again in the empty folder an unmounted disk leaves behind.
-pub fn vault_is_readable(root: &Path) -> Result<()> {
+/// Whether the vault's folder shows at least one entry that is not hidden. Writer's own folders
+/// (`.writer`, `.agents`) prove nothing, because a running host makes them again in the empty
+/// folder an unmounted disk leaves behind.
+fn shows_entries(root: &Path) -> Result<bool> {
     for entry in std::fs::read_dir(root).map_err(cannot_tell)? {
         let name = entry.map_err(cannot_tell)?.file_name();
         let name = name.to_string_lossy();
         if !crate::vault_ops::is_hidden_name(&name) && name != LOST_AND_FOUND {
-            return Ok(());
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+/// Whether the vault can be told from an empty mount point: its folder is listed, and shows an
+/// entry that is not hidden or is the very folder chats were seen in ([`vault_identity`]: a fresh
+/// vault holds nothing but chats).
+pub fn vault_is_readable(root: &Path) -> Result<()> {
+    if shows_entries(root)? || vault_identity::is_known(root) {
+        return Ok(());
     }
     Err(cannot_tell("the folder is empty"))
 }
 
 /// The one rule for "this chat was deleted": true only when the vault and every chats folder in it
-/// were read and the note is in none of them, or when Writer deleted it itself. A missing or empty vault folder
-/// ([`vault_is_readable`]), a folder that cannot be listed and a note that may be the chat's but
+/// were read and the note is in none of them, or when Writer deleted it itself. A missing vault
+/// folder, an empty one that is not the vault's ([`vault_is_readable`]), a folder that cannot be listed and a note that may be the chat's but
 /// cannot be read are errors: nobody knows, so nothing may be announced, left or dropped.
 pub fn is_gone(root: &Path, chat_id: &str) -> Result<bool> {
     let mut problem = Problem::default();

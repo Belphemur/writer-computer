@@ -953,8 +953,6 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     );
 
     let note2 = chat_store::find(&root, &chat2).unwrap().unwrap();
-    // a vault with nothing else in it could be one that is not mounted
-    std::fs::write(root.join("Welcome.md"), "hello\n").unwrap();
     std::fs::remove_file(&note2).unwrap();
     engine.reconcile_chats(11);
     engine.pump_local(11);
@@ -2264,8 +2262,6 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         .expect("chat created");
     let room = engine.state().active_room_of(&chat_id).unwrap().to_string();
     let abs = chat_store::find(&root, &chat_id).unwrap().unwrap();
-    // a vault with nothing else in it could be one that is not mounted
-    std::fs::write(root.join("Welcome.md"), "hello\n").unwrap();
     std::fs::remove_file(&abs).unwrap();
     let engine = Arc::new(Mutex::new(engine));
     let rt = Arc::new(GatewayRuntime {

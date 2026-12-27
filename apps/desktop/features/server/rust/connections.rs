@@ -18,10 +18,11 @@ use crate::control::protocol::{
 };
 use crate::error::AppError;
 use crate::features::scope::{CancelToken, Spawner};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -759,7 +760,7 @@ pub struct ConnectionRegistry {
     /// The takes in flight by request id; `true` once the host acknowledged a cancel.
     takes: Mutex<HashMap<String, bool>>,
     /// What runs on which server now ([`Self::operate`]).
-    running: Running,
+    running: Arc<Running>,
     spawner: Spawner,
 }
 
@@ -794,20 +795,66 @@ pub(crate) enum OperationKey {
     Container { context: String, name: String },
 }
 
-type Running = Arc<Mutex<HashMap<OperationKey, Operation>>>;
+/// How a Stop ends a start that runs: every wait of the start ends when it fires, and a Stop that
+/// comes after [`Self::keep`] changes nothing of the start any more.
+#[derive(Clone, Default)]
+pub(crate) struct StopSignal {
+    token: CancelToken,
+    kept: Arc<Mutex<bool>>,
+}
+
+impl StopSignal {
+    pub(crate) fn token(&self) -> &CancelToken {
+        &self.token
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// The start did what it is for: from here on no Stop undoes it. False: a Stop came first.
+    pub(crate) fn keep(&self) -> bool {
+        let mut kept = self.kept.lock();
+        *kept = *kept || !self.token.is_cancelled();
+        *kept
+    }
+
+    fn stop(&self) {
+        let kept = self.kept.lock();
+        if !*kept {
+            self.token.cancel();
+        }
+    }
+}
+
+type RunningByKey = HashMap<OperationKey, (Operation, StopSignal)>;
+
+#[derive(Default)]
+struct Running {
+    by_key: Mutex<RunningByKey>,
+    /// An operation ended.
+    over: Condvar,
+}
+
+/// How long a Stop waits for the start it ended to let go of the server: a stopped setup first stops
+/// and removes its container, which Docker is given two minutes for.
+const START_LETS_GO: Duration = Duration::from_secs(150);
 
 /// One operation on a server, until it is dropped.
 pub(crate) struct Operating {
-    running: Running,
+    running: Arc<Running>,
     keys: Vec<OperationKey>,
+    /// Fired by a Stop; only a start looks at it.
+    pub(crate) stop: StopSignal,
 }
 
 impl Drop for Operating {
     fn drop(&mut self) {
-        let mut running = self.running.lock();
+        let mut running = self.running.by_key.lock();
         for key in &self.keys {
             running.remove(key);
         }
+        self.running.over.notify_all();
     }
 }
 
@@ -849,6 +896,14 @@ fn take_back_from<R: Runtime>(
             true
         }
     }
+}
+
+/// The start that runs on any of `keys`.
+fn running_start(running: &RunningByKey, keys: &[OperationKey]) -> Option<StopSignal> {
+    keys.iter().find_map(|key| match running.get(key) {
+        Some((Operation::Start, stop)) => Some(stop.clone()),
+        _ => None,
+    })
 }
 
 fn not_running() -> AppError {
@@ -900,9 +955,9 @@ impl ConnectionRegistry {
             registry: self,
             give: give.clone(),
         };
-        let running = self.running.lock();
+        let running = self.running.by_key.lock();
         match running.get(&OperationKey::Host(give.host.clone())) {
-            Some(leaving @ (Operation::Remove | Operation::Forget)) => {
+            Some((leaving @ (Operation::Remove | Operation::Forget), _)) => {
                 Err(leaving.running().to_string())
             }
             _ => Ok(giving),
@@ -910,21 +965,69 @@ impl ConnectionRegistry {
     }
 
     /// The one operation on what `keys` name; while another one runs on any of it, the refusal
-    /// says which.
+    /// says which. A Stop is never refused for a start: it ends the start first.
     pub(crate) fn operate(
         &self,
         what: Operation,
         keys: Vec<OperationKey>,
     ) -> Result<Operating, AppError> {
-        let mut running = self.running.lock();
-        if let Some(other) = keys.iter().find_map(|key| running.get(key)) {
+        let mut running = self.running.by_key.lock();
+        if what == Operation::Stop {
+            self.end_start(&mut running, &keys);
+        }
+        if let Some((other, _)) = keys.iter().find_map(|key| running.get(key)) {
             return Err(AppError::Refused(other.running().into()));
         }
-        running.extend(keys.iter().map(|key| (key.clone(), what)));
+        let stop = StopSignal::default();
+        running.extend(keys.iter().map(|key| (key.clone(), (what, stop.clone()))));
         Ok(Operating {
             running: Arc::clone(&self.running),
             keys,
+            stop,
         })
+    }
+
+    /// Ends the start that runs on what `keys` name and waits until it let go of the server. With
+    /// none running there is nothing to do.
+    pub(crate) fn stop_start(&self, keys: &[OperationKey]) -> Result<(), AppError> {
+        let mut running = self.running.by_key.lock();
+        self.end_start(&mut running, keys);
+        match running_start(&running, keys) {
+            Some(_) => Err(AppError::Refused(Operation::Start.running().into())),
+            None => Ok(()),
+        }
+    }
+
+    fn end_start(&self, running: &mut MutexGuard<'_, RunningByKey>, keys: &[OperationKey]) {
+        let deadline = Instant::now() + START_LETS_GO;
+        while let Some(start) = running_start(running, keys) {
+            start.stop();
+            if self.running.over.wait_until(running, deadline).timed_out() {
+                return;
+            }
+        }
+    }
+
+    /// Runs `ask` on a thread of its own and waits for its answer, or until `stop` fires: an address
+    /// that is not there or a dialog nobody answers holds up no Stop. `None`: there is no answer.
+    pub(crate) fn ask_until_stopped<T: Send + 'static>(
+        &self,
+        stop: &StopSignal,
+        ask: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = mpsc::channel();
+        self.spawner
+            .spawn("server-ask", move |_| {
+                let _ = tx.send(ask());
+            })
+            .ok()?;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(answer) => return Some(answer),
+                Err(RecvTimeoutError::Timeout) if !stop.is_stopped() => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     pub(crate) fn delivery_of(&self, host_id: &str) -> Arc<Mutex<()>> {
@@ -1387,6 +1490,68 @@ mod tests {
     }
     use crate::control::protocol::{ControlError, ControlErrorCode};
     use std::time::{Duration, Instant};
+
+    fn keys() -> Vec<OperationKey> {
+        vec![OperationKey::Host("host-1".into())]
+    }
+
+    /// A Stop ends the start and holds the server only once the start let go of it; an end of the
+    /// start never releases what the Stop holds.
+    #[test]
+    fn a_stop_takes_the_server_after_the_start_let_go_of_it() {
+        let registry = ConnectionRegistry::new(Spawner::detached());
+        let start = registry.operate(Operation::Start, keys()).unwrap();
+        let let_go = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let stop = s.spawn(|| {
+                let stop = registry.operate(Operation::Stop, keys()).unwrap();
+                assert!(let_go.load(std::sync::atomic::Ordering::SeqCst));
+                stop
+            });
+            assert!(!start.stop.token().sleep(Duration::from_secs(20)), "told");
+            std::thread::sleep(Duration::from_millis(100));
+            let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(start);
+            let _stop = stop.join().unwrap();
+            let refused = registry.operate(Operation::Start, keys()).err().unwrap();
+            assert!(refused.to_string().contains("being stopped"), "{refused}");
+        });
+        registry.operate(Operation::Start, keys()).unwrap();
+    }
+
+    /// What a start finished is not undone by a Stop that comes after it.
+    #[test]
+    fn a_stop_after_a_start_is_done_does_not_undo_it() {
+        let done = StopSignal::default();
+        assert!(done.keep());
+        done.stop();
+        assert!(!done.is_stopped() && done.keep());
+        let stopped = StopSignal::default();
+        stopped.stop();
+        assert!(stopped.is_stopped() && !stopped.keep());
+    }
+
+    /// A question that is never answered (a dialog, an address that is not there) holds up no Stop.
+    #[test]
+    fn a_question_nobody_answers_ends_with_the_stop() {
+        let registry = ConnectionRegistry::new(Spawner::detached());
+        let stop = StopSignal::default();
+        assert_eq!(registry.ask_until_stopped(&stop, || 7), Some(7));
+        let (answer, waits) = mpsc::channel::<()>();
+        let (asked, is_asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            let asking = s.spawn(|| {
+                registry.ask_until_stopped(&stop, move || {
+                    asked.send(()).unwrap();
+                    waits.recv()
+                })
+            });
+            is_asked.recv().unwrap();
+            stop.stop();
+            assert!(asking.join().unwrap().is_none());
+        });
+        drop(answer);
+    }
 
     struct NoopObserver;
 

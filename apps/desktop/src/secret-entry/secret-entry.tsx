@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { NEVER_SEES } from "@/lib/secret-copy";
-import { agentSecretNameProblem, agentSecretValueProblem } from "@/lib/secrets-client";
+import {
+  agentSecretNameProblem,
+  agentSecretValueProblem,
+  secretErrorText,
+} from "@/lib/secrets-client";
 import type { EntryClient, EntryInfo } from "./client";
 
 /**
@@ -184,5 +188,5 @@ export function SecretEntry({ client }: { client: EntryClient }) {
 
 /** A rejection's text: Tauri rejects with the command's error as a string (never a value). */
 function messageOf(e: unknown): string {
-  return typeof e === "string" && e ? e : "Writer could not store the secret.";
+  return typeof e === "string" && e ? secretErrorText(e) : "Writer could not store the secret.";
 }
