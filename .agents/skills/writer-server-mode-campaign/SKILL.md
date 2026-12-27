@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.11.0
+version: 0.12.0
 author: Writer maintainers
 license: MIT
 platforms: [linux]

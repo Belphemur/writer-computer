@@ -44,6 +44,55 @@ How the round-3 review of PR #122 (140 defects: 17 high, 60 medium, 63 low, post
 - **Tests red on the review machine and on the untouched base** (process-start deadlines of 150 ms to 1.5 s against slow
   starts): list them once in every brief so no engineer chases them, and leave their verdict to CI.
 
+## Getting the join to LAND (2026-12-27)
+
+The join took six blind review rounds. Rounds 1 to 4 each returned NO-LAND; rounds 3 and 4 found their blockers in
+code the fix round before had just added. What changed that:
+
+- **A fix round fixes blockers only.** Briefs that said "fix every low" and "look for the same mistake elsewhere" made
+  each round a 2,000 to 3,000 line diff with new behaviour, and the next fresh reviewer found its mediums in that new
+  code. From round 5 the brief was: only the listed findings, the smallest correct change, no refactor, no sibling
+  hunt, remove code where that closes a finding, everything else to `TODOS.md` by finding number. Rounds 5 and 6 were
+  13 and 4 files, and round 6 returned LAND.
+- **The lead adds no feature during a fix round.** A retry of a failed volume deletion, added by the lead's own
+  decision, was the next round's data-loss blocker (a Docker volume keeps the label of the setup that created it, so
+  a label cannot show whose volume it is now). It was taken back.
+- **A review brief separates who decided what.** List the maintainer's decisions as settled, and the lead's
+  auto-mode decisions as "not settled: say so if one is wrong". Listing both as settled shielded a wrong one from the
+  only independent read it got.
+- **A narrow round gets a narrow review.** One reviewer for the range of that round, with a rule that a finding in
+  code the range did not touch or make worse goes under "Outside the range" and does not decide the verdict.
+- **After a LAND: one fix pass, then land.** No second review of that pass, so its brief says to prefer a clear
+  refusal over new machinery.
+- **Merging a later phase into the reviewed join** (phase 10 was cut before the join's rules existed): the join's
+  rules win; name in the brief each rule the phase must now hold (here: the recreated container keeps the record's
+  setup label; one per-server guard; one progress path). The plain resolution may not compile on its own: commit the
+  resolution and the changes it needs as one merge commit. Then a blind review of the phase as it would land.
+
+## Tests, CI and watching agents
+
+- **The full Rust suite runs on CI, not on the review machine.** Where every process start costs about 250 ms, the
+  full library run takes 54 minutes at two threads and fails on timing when run in parallel; on Linux CI it takes
+  about 6 minutes. Engineers run the modules they touched; the lead pushes and starts `ci.yml` by hand
+  (`workflow_dispatch`). Read the result per job: the run's overall conclusion says "failure" when a non-blocking
+  macOS job was cancelled, while the "CI gate" job is the one that decides.
+- **A job's log can be read while the run is still going** through the jobs API (`actions/jobs/<id>/logs`); the run's
+  own log view waits for the whole run.
+- **CI found what the review machine could not:** a GNU `stat` format that differs from the BSD one, a test that ran
+  through its neighbour's fake program, and a real defect behind a flaky test (a limit shared by all chats). Find the
+  cause of each failure; do not lengthen a wait.
+- **Every background agent gets a stall watchdog:** a small script that exits, which wakes the lead, when the agent's
+  transcript has not grown for 20 minutes and no build or test process uses CPU. An engineer waiting an hour on a
+  test run looks the same as a hung one without it.
+
+## Answering the threads
+
+Have an agent draft one answer per unresolved thread into a JSON file, checked against the code at the landed commit,
+with a verdict each (fixed, fixed differently, decided, deferred, not fixed) and never post. The lead checks that every
+cited commit, path and test name exists, reads every answer that is not "fixed", then posts with a resumable script
+and resolves only what is fixed or decided by the maintainer. An answer that would say "not fixed, and not tracked" is
+held back until it is fixed or has a `TODOS.md` line. Count the threads first: bots add their own (here 148, not 137).
+
 ## Posting a large review on GitHub
 
 One request with all inline comments was refused (`422`, "Line could not be resolved" for about half of them) and the
