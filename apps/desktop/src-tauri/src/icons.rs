@@ -172,7 +172,7 @@ impl Store {
     }
 }
 
-/// The store of a vault (empty when it has none). Reads nothing outside the vault.
+/// The store of a vault (empty when it has none).
 pub fn load(root: &Path) -> Result<Store, IconError> {
     if !root.join(".writer").exists() {
         return Ok(Store::default());
@@ -261,11 +261,13 @@ pub fn parse_iconize(text: &str) -> Iconize {
 }
 
 /// Iconize's data for a vault; empty when the plugin is not there. Read-only: nothing under
-/// `.obsidian` is ever written. A link that leaves the vault is not followed.
+/// `.obsidian` is ever written. One that cannot be read is logged: only its icons are missing.
 pub fn load_iconize(root: &Path) -> Iconize {
     vault_ops::read_settings(root, ICONIZE_FILE, MAX_BYTES)
-        .ok()
-        .flatten()
+        .unwrap_or_else(|_| {
+            log::warn!("icons: the data of Iconize cannot be read, its icons are not shown");
+            None
+        })
         .map(|t| parse_iconize(&t))
         .unwrap_or_default()
 }

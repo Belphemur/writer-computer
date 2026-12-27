@@ -95,8 +95,8 @@ fn cleanup_locked(root: std::path::PathBuf, trash: Trash<'_>) -> Cleanup {
         let step = v
             .confine(&real)
             .and_then(|abs| {
-                let text =
-                    std::fs::read_to_string(abs.join(SKILL_FILE)).map_err(|e| e.to_string())?;
+                let text = crate::vault_ops::read_text(&abs.join(SKILL_FILE))
+                    .map_err(|e| e.to_string())?;
                 let marker = parse_marker(&text).ok_or("the marker is gone")?;
                 Ok((abs, marker))
             })
@@ -116,7 +116,7 @@ fn cleanup_locked(root: std::path::PathBuf, trash: Trash<'_>) -> Cleanup {
                     if crate::fs_entry::symlink_in_path(&v.root, parent_rel).is_none()
                         && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
                     {
-                        let _ = std::fs::remove_file(at);
+                        let _ = crate::open_folder::remove(&at);
                     }
                 }
             }

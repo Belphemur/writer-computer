@@ -144,7 +144,7 @@ pub fn policy_for(settings: &Settings) -> cf::Policy {
 pub fn apply_for_cli(data_dir: &Path) {
     let enabled = features::cli_enabled(data_dir, &manifest().id);
     let mut policy = cf::policy_from_settings(enabled, None, None, None, None, None);
-    policy.features_off = features::switched_off(|m| features::cli_enabled(data_dir, &m.id));
+    policy.features_off = features::cli_switched_off(data_dir);
     cf::set_policy(policy);
 }
 

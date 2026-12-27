@@ -801,10 +801,12 @@ pub(super) fn recording_signer(dir: &Path, ssh: bool, report: bool) -> (PathBuf,
 fn logged_args(log: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let _ = std::fs::remove_file(log);
+    // gix names the folder as the system does, Writer with its links resolved
     let tmp = std::env::temp_dir();
+    let real = tmp.canonicalize().unwrap();
     text.lines()
         .map(|l| {
-            if Path::new(l).starts_with(&tmp) {
+            if [&tmp, &real].iter().any(|t| Path::new(l).starts_with(t)) {
                 "<tmp>".to_string()
             } else {
                 l.to_string()

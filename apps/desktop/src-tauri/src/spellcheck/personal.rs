@@ -75,7 +75,7 @@ fn rel() -> String {
     format!(".writer/{FILE}")
 }
 
-/// The vault's personal dictionary; empty when there is no file. Reads nothing outside the vault.
+/// The vault's personal dictionary; empty when there is no file.
 pub fn load(root: &Path) -> Result<Personal, PersonalError> {
     let text =
         vault_ops::read_settings(root, &rel(), MAX_BYTES).map_err(PropertyTypeError::from)?;
@@ -263,15 +263,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_dictionary_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+    fn a_dictionary_that_links_out_of_the_vault_is_the_users_on_the_desktop_and_refused_on_a_host()
+    {
         let (vault, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let theirs = out.path().join("words");
         std::fs::write(&theirs, "secret\n").unwrap();
         std::fs::create_dir(vault.path().join(".writer")).unwrap();
         std::os::unix::fs::symlink(&theirs, vault.path().join(rel())).unwrap();
-        assert!(matches!(load(vault.path()), Err(PersonalError::Invalid(_))));
-        assert!(add(vault.path(), "word").is_err());
-        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "secret\n");
+        {
+            let _host = crate::features::HostGuard::host();
+            assert!(matches!(load(vault.path()), Err(PersonalError::Invalid(_))));
+            assert!(add(vault.path(), "word").is_err());
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "secret\n");
+        }
+        assert_eq!(load(vault.path()).unwrap().words(), vec!["secret"]);
+        add(vault.path(), "word").unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "secret\nword\n");
     }
 
     #[cfg(unix)]

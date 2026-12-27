@@ -91,12 +91,11 @@ impl Default for TaskSettings {
 }
 
 fn read_json(root: &Path, rel: &str) -> Option<Json> {
-    let path = root.join(rel);
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    match serde_json::from_slice(&std::fs::read(&path).ok()?) {
+    let text = crate::vault_ops::read_settings(root, rel, MAX_FILE_BYTES).unwrap_or_else(|_| {
+        log::warn!("a task settings file cannot be read and is ignored");
+        None
+    })?;
+    match serde_json::from_str(&text) {
         Ok(j) => Some(j),
         Err(_) => {
             log::warn!("a task settings file is not valid JSON and is ignored");

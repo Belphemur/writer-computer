@@ -8,10 +8,11 @@
 //! Nothing here writes into `.obsidian` (`vault_ops::confine` refuses it); the
 //! app.json is only read.
 
+use crate::open_folder::Folder;
 use crate::vault_ops::{self, VaultOpError};
 use serde::Deserialize;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -172,13 +173,23 @@ pub fn effective_setting(writer: &str, obsidian: Option<&str>) -> String {
 }
 
 /// The vault's Obsidian attachment setting, read-only. Missing file, bad JSON
-/// or a missing key mean "no opinion".
-pub fn read_obsidian_setting(root: &Path) -> Option<String> {
-    let text = crate::vault_ops::read_settings(root, ".obsidian/app.json", u64::MAX).ok()??;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    json.get("attachmentFolderPath")?
-        .as_str()
-        .map(str::to_owned)
+/// or a missing key mean "no opinion"; a file that is there and cannot be read
+/// is an error, so a file is not put in a folder the user did not choose.
+pub fn read_obsidian_setting(root: &Path) -> Result<Option<String>, AttachmentError> {
+    let text = vault_ops::read_settings(root, ".obsidian/app.json", u64::MAX)
+        .map_err(|e| AttachmentError::Io(format!("The attachment folder is not known: {e}")))?;
+    let json = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    Ok(json.and_then(|j| Some(j.get("attachmentFolderPath")?.as_str()?.to_owned())))
+}
+
+/// [`effective_setting`] in the vault at `root`: Obsidian's file is only asked when Writer has no
+/// setting of its own.
+pub fn setting_in(root: &Path, writer: &str) -> Result<String, AttachmentError> {
+    let obsidian = match writer.trim() {
+        "" => read_obsidian_setting(root)?,
+        _ => None,
+    };
+    Ok(effective_setting(writer, obsidian.as_deref()))
 }
 
 fn trim_slashes(s: &str) -> &str {
@@ -310,14 +321,11 @@ fn save_typed(
         .parent()
         .ok_or_else(|| AttachmentError::Invalid("invalid attachment folder".into()))?
         .to_path_buf();
-    fs::create_dir_all(&dir)?;
-    // Re-check after creation: a pre-existing link in the folder chain resolves now.
-    let dir = dir.canonicalize()?;
-    if !dir.starts_with(root) {
-        return Err(AttachmentError::Invalid(
-            "the attachment folder is outside the vault".into(),
-        ));
-    }
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(&dir);
+    // its links are resolved: one that appears on the way since is an error, and the file is made in
+    // this very folder whatever its path leads to by then
+    let into = Folder::make(&dir)?;
 
     let suffix = match ext.as_str() {
         "" => String::new(),
@@ -327,25 +335,18 @@ fn save_typed(
     vault_ops::first_free(&stem, vault_ops::Numbering::FromOne, |name| {
         let file_name = format!("{name}{suffix}");
         let target = dir.join(&file_name);
-        let created = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target);
-        let mut out = match created {
-            Ok(f) => f,
+        let create = |from: &mut dyn io::Read| {
+            vault_ops::write_new(&into, file_name.as_ref(), from, None).map(|_| ())
+        };
+        let created = match &source {
+            Source::Bytes(bytes) => create(&mut &**bytes),
+            // the user's own file, wherever they dropped it from
+            Source::File(path) => fs::File::open(path).and_then(|mut f| create(&mut f)),
+        };
+        match created {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
             Err(e) => return Err(e.into()),
-        };
-        let written = match &source {
-            Source::Bytes(bytes) => out.write_all(bytes),
-            Source::File(path) => {
-                fs::File::open(path).and_then(|mut f| io::copy(&mut f, &mut out).map(|_| ()))
-            }
-        };
-        if let Err(e) = written.and_then(|_| out.flush()) {
-            drop(out);
-            let _ = fs::remove_file(&target);
-            return Err(e.into());
         }
         let rel = target
             .strip_prefix(root)
@@ -627,6 +628,7 @@ async fn download_image_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
     use tempfile::TempDir;
 
     fn vault() -> (TempDir, PathBuf) {
@@ -757,15 +759,20 @@ mod tests {
     #[test]
     fn reads_the_obsidian_setting_without_touching_it() {
         let (_d, root) = vault();
-        assert_eq!(read_obsidian_setting(&root), None);
+        let read = || read_obsidian_setting(&root).unwrap();
+        assert_eq!(read(), None);
         fs::create_dir_all(root.join(".obsidian")).unwrap();
         let app = root.join(".obsidian/app.json");
         fs::write(&app, r#"{"attachmentFolderPath":"./media"}"#).unwrap();
-        assert_eq!(read_obsidian_setting(&root).as_deref(), Some("./media"));
+        assert_eq!(read().as_deref(), Some("./media"));
         fs::write(&app, "{not json").unwrap();
-        assert_eq!(read_obsidian_setting(&root), None);
+        assert_eq!(read(), None);
         fs::write(&app, r#"{"other":1}"#).unwrap();
-        assert_eq!(read_obsidian_setting(&root), None);
+        assert_eq!(read(), None);
+        // there and unreadable: not the default folder, unless Writer's own setting answers
+        fs::write(&app, b"\xff\xfe").unwrap();
+        assert!(setting_in(&root, "").is_err());
+        assert_eq!(setting_in(&root, "pics").unwrap(), "pics");
         // A save never creates or changes anything inside .obsidian.
         fs::write(&app, r#"{"attachmentFolderPath":"/"}"#).unwrap();
         let before = fs::read(&app).unwrap();
@@ -872,14 +879,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_obsidian_setting_that_links_out_of_the_vault_is_not_read() {
+    fn an_obsidian_setting_that_links_out_of_the_vault_is_read_on_the_desktop_only() {
         let (_d, root) = vault();
         let out = TempDir::new().unwrap();
         let theirs = out.path().join("app.json");
         fs::write(&theirs, r#"{"attachmentFolderPath":"theirs"}"#).unwrap();
         fs::create_dir_all(root.join(".obsidian")).unwrap();
         std::os::unix::fs::symlink(&theirs, root.join(".obsidian/app.json")).unwrap();
-        assert_eq!(read_obsidian_setting(&root), None);
+        assert_eq!(setting_in(&root, "").unwrap(), "theirs");
+        let _host = crate::features::HostGuard::host();
+        assert!(setting_in(&root, "").is_err());
+    }
+
+    /// Security review R9: a folder of the way that becomes a link after the check takes no file.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_check_takes_no_file() {
+        let (_d, root) = vault();
+        let (_o, outside) = vault();
+        let (dir, to) = (root.join("img"), outside.clone());
+        fs::create_dir(&dir).unwrap();
+        let swapped = dir.clone();
+        crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+            fs::remove_dir(&swapped).unwrap();
+            std::os::unix::fs::symlink(&to, &swapped).unwrap();
+        })));
+        let saved = save(&root, "img", "pic.png", Source::Bytes(PNG));
+        crate::commands::fs::before_rename_hook(None);
+        assert!(saved.is_err() && dir.is_symlink());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        // and a link at the name itself is a taken name, never written through
+        fs::write(outside.join("key"), "secret").unwrap();
+        fs::write(root.join("pic.png"), PNG).unwrap();
+        std::os::unix::fs::symlink(outside.join("key"), root.join("pic 1.png")).unwrap();
+        let saved = save(&root, "", "pic.png", Source::Bytes(PNG)).unwrap();
+        assert_eq!(saved.file_name, "pic 2.png");
+        assert_eq!(fs::read(outside.join("key")).unwrap(), b"secret");
     }
 
     #[cfg(unix)]

@@ -10,6 +10,7 @@
 //! `confine` answers it. The first folder is the one exception (`/var` and `/tmp` are links on
 //! macOS): only the system can put a link in `/`.
 
+use crate::features::HostKind;
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
 use std::io::{Error, ErrorKind, Read, Result};
@@ -50,19 +51,77 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
     folder.read(name)
 }
 
+/// The first `cap + 1` bytes of the regular file at `path` (one byte over the cap says "it was
+/// longer"), the one capped read of a skill's `SKILL.md`. Each caller decodes them its own way.
+pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open(path)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Removes the file at `path`; a link there goes itself, never what it leads to.
 pub fn remove(path: &Path) -> Result<()> {
     let (folder, name) = Folder::of(path)?;
     folder.remove(name)
 }
 
-/// Moves the file or folder at `path` to the system's trash; a link there goes itself.
+/// Removes the file or folder at `path` with everything in it, never through a link: one there, or
+/// anywhere below it, goes itself.
+pub fn remove_tree(path: &Path) -> Result<()> {
+    let (folder, name) = Folder::of(path)?;
+    folder.remove_tree(name)
+}
+
+/// Makes the folder `path`, which must not exist, in a folder that must be there.
+pub fn create_dir(path: &Path) -> Result<()> {
+    let (folder, name) = Folder::of(path)?;
+    folder.create_dir(name)
+}
+
+/// Removes the folder `path`, which must be empty.
+pub fn remove_dir(path: &Path) -> Result<()> {
+    let (folder, name) = Folder::of(path)?;
+    folder.remove_dir(name)
+}
+
+/// Writer's own trash in a vault: where [`trash`] of a headless host puts an entry, one folder for
+/// each delete so its name stays. The managed ignore block keeps it out of the repository.
+pub const OWN_TRASH: &str = ".writer/trash";
+
+/// Moves the file or folder at `path` to the trash; a link there goes itself.
 ///
-/// The trash of every system takes a path, so this one cannot happen in the opened folder: the
-/// folder is reached with no link followed right before, and a link put on the way between that and
-/// the trash's own use of the path is still followed.
+/// On the desktop that is the system's. Its interface takes a path, so it cannot happen in the
+/// opened folder: the folder is reached with no link followed right before, and a link put on the way
+/// between that and the trash's own use of the path is still followed. On a headless host the agent
+/// can put one, so there the entry is renamed, in the opened folders, into [`OWN_TRASH`] of its
+/// vault.
 pub fn trash(path: &Path) -> std::result::Result<(), String> {
+    if HostKind::running() == HostKind::Host {
+        return trash_in_vault(path).map_err(|e| e.to_string());
+    }
     trash_by(path, |p| ::trash::delete(p).map_err(|e| e.to_string()))
+}
+
+fn trash_in_vault(path: &Path) -> Result<()> {
+    let (folder, name) = Folder::of(path)?;
+    // the vault: the farthest folder above that holds Writer's own (above the vault the agent makes
+    // none, and one it makes below only counts when the vault's is gone)
+    let vault = path
+        .ancestors()
+        .skip(1)
+        .filter(|dir| Folder::open(&dir.join(".writer")).is_ok())
+        .last()
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "the vault has no .writer folder"))?;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let own = format!("{}-{}", now.as_millis(), uuid::Uuid::new_v4());
+    let into = vault.join(OWN_TRASH).join(own);
+    let moved = Folder::make(&into).and_then(|into| folder.rename(name, &into, name));
+    if moved.is_err() {
+        let _ = remove_dir(&into);
+    }
+    moved
 }
 
 fn trash_by(
@@ -94,8 +153,8 @@ fn regular(file: File) -> Result<File> {
 #[cfg(unix)]
 mod imp {
     use super::*;
-    use crate::pysandbox::nofollow;
-    use std::ffi::{CStr, CString};
+    use crate::pysandbox::{nofollow, read_names};
+    use std::ffi::{CStr, CString, OsString};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -230,6 +289,72 @@ mod imp {
             // SAFETY: a name we own, relative to an open descriptor
             done(unsafe { libc::unlinkat(self.fd(), name.as_ptr(), 0) })
         }
+
+        /// Makes the folder `name`, which must not exist.
+        pub fn create_dir(&self, name: &OsStr) -> Result<()> {
+            let name = c(name)?;
+            // SAFETY: a name we own, relative to an open descriptor
+            done(unsafe { libc::mkdirat(self.fd(), name.as_ptr(), 0o777) })
+        }
+
+        /// Removes the empty folder `name`.
+        pub fn remove_dir(&self, name: &OsStr) -> Result<()> {
+            rmdir(self.fd(), &c(name)?)
+        }
+
+        /// The names in this folder.
+        pub fn names(&self) -> Result<Vec<OsString>> {
+            let names = list(&listable(self.fd(), c".")?)?;
+            Ok(names
+                .iter()
+                .map(|n| OsStr::from_bytes(n.to_bytes()).to_owned())
+                .collect())
+        }
+
+        /// Removes `name`, a folder with everything in it; a link goes itself.
+        pub fn remove_tree(&self, name: &OsStr) -> Result<()> {
+            remove_tree_at(self.fd(), &c(name)?, 0)
+        }
+    }
+
+    /// Deeper than any path a system can name; it bounds the recursion on a tree made to be deep.
+    const MAX_DEPTH: usize = 2048;
+
+    fn rmdir(dir: RawFd, name: &CStr) -> Result<()> {
+        // SAFETY: a name we own, relative to an open descriptor
+        done(unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) })
+    }
+
+    /// The folder `name` of `dir`, open to be listed.
+    fn listable(dir: RawFd, name: &CStr) -> Result<OwnedFd> {
+        nofollow::open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .map_err(Error::from_raw_os_error)
+    }
+
+    fn list(dir: &OwnedFd) -> Result<Vec<CString>> {
+        read_names(dir.as_raw_fd(), usize::MAX)
+            .filter(|read| !read.failed)
+            .map(|read| read.names)
+            .ok_or_else(|| Error::other("the folder could not be listed"))
+    }
+
+    fn remove_tree_at(dir: RawFd, name: &CStr, depth: usize) -> Result<()> {
+        // a folder is opened by a call that follows no link, so what is no folder is told by it
+        let inside = match listable(dir, name) {
+            Ok(inside) => inside,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                // SAFETY: a name we own, relative to an open descriptor
+                return done(unsafe { libc::unlinkat(dir, name.as_ptr(), 0) });
+            }
+            Err(e) => return Err(e),
+        };
+        if depth == MAX_DEPTH {
+            return Err(Error::other("the folder is too deep"));
+        }
+        for entry in list(&inside)? {
+            remove_tree_at(inside.as_raw_fd(), &entry, depth + 1)?;
+        }
+        rmdir(dir, name)
     }
 
     fn step(dir: RawFd, name: &CStr) -> Result<OwnedFd> {
@@ -281,6 +406,28 @@ mod imp {
 
         pub fn remove(&self, name: &OsStr) -> Result<()> {
             std::fs::remove_file(self.0.join(name))
+        }
+
+        pub fn create_dir(&self, name: &OsStr) -> Result<()> {
+            std::fs::create_dir(self.0.join(name))
+        }
+
+        pub fn remove_dir(&self, name: &OsStr) -> Result<()> {
+            std::fs::remove_dir(self.0.join(name))
+        }
+
+        pub fn names(&self) -> Result<Vec<std::ffi::OsString>> {
+            std::fs::read_dir(&self.0)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect()
+        }
+
+        pub fn remove_tree(&self, name: &OsStr) -> Result<()> {
+            let path = self.0.join(name);
+            if std::fs::symlink_metadata(&path)?.is_dir() {
+                return std::fs::remove_dir_all(path);
+            }
+            std::fs::remove_file(path)
         }
     }
 }
@@ -364,6 +511,84 @@ mod tests {
         })
         .unwrap();
         assert_eq!(asked, Some(link));
+    }
+
+    /// Security review R8: a folder goes with everything in it, and a link in it (or the link the
+    /// whole became) goes itself; what it leads to stays.
+    #[test]
+    fn a_tree_is_removed_and_nothing_behind_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("private/sub")).unwrap();
+        std::fs::write(at("private/sub/a"), "secret").unwrap();
+        std::fs::create_dir_all(at("tree/b/c")).unwrap();
+        std::fs::write(at("tree/b/c/f"), "x").unwrap();
+        symlink(at("private"), at("tree/b/out")).unwrap();
+        symlink(at("private/sub/a"), at("tree/file")).unwrap();
+        symlink("nowhere", at("tree/dangling")).unwrap();
+        let mut names = Folder::open(&at("tree")).unwrap().names().unwrap();
+        names.sort();
+        assert_eq!(names, ["b", "dangling", "file"]);
+        assert!(remove_dir(&at("tree")).is_err(), "only an empty one");
+        remove_tree(&at("tree")).unwrap();
+        assert!(!at("tree").exists());
+        symlink(at("private"), at("swapped")).unwrap();
+        assert!(remove_tree(&at("swapped/sub")).is_err());
+        assert!(create_dir(&at("swapped/new")).is_err());
+        remove_tree(&at("swapped")).unwrap();
+        assert!(std::fs::symlink_metadata(at("swapped")).is_err());
+        assert_eq!(std::fs::read(at("private/sub/a")).unwrap(), b"secret");
+        assert!(!at("private/new").exists());
+        create_dir(&at("new")).unwrap();
+        assert!(create_dir(&at("new")).is_err(), "never one that is there");
+        remove_dir(&at("new")).unwrap();
+        assert!(remove_tree(&at("gone")).is_err());
+    }
+
+    /// Security review R8: a host's trash is a folder of the vault, reached by renames in opened
+    /// folders. The names stay, a second delete of a name replaces nothing, and through a link
+    /// nothing is moved, whichever side it is on.
+    #[test]
+    fn the_trash_of_a_host_is_the_vaults_own_and_is_reached_through_no_link() {
+        let _host = crate::features::HostGuard::host();
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("v/.writer")).unwrap();
+        // a folder of the same name below the vault is not taken for the vault's
+        std::fs::create_dir_all(at("v/P/.writer")).unwrap();
+        std::fs::create_dir_all(at("private/sub")).unwrap();
+        let kept = || -> Vec<String> {
+            let Ok(runs) = std::fs::read_dir(at("v").join(OWN_TRASH)) else {
+                return Vec::new();
+            };
+            let mut out: Vec<String> = runs
+                .flat_map(|run| std::fs::read_dir(run.unwrap().path()).unwrap())
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            out.sort();
+            out
+        };
+        for text in ["one", "two"] {
+            std::fs::write(at("v/P/a.md"), text).unwrap();
+            trash(&at("v/P/a.md")).unwrap();
+            assert!(!at("v/P/a.md").exists());
+        }
+        std::fs::create_dir_all(at("v/P/folder/deep")).unwrap();
+        trash(&at("v/P/folder")).unwrap();
+        symlink(at("private"), at("v/link")).unwrap();
+        assert!(trash(&at("v/link/sub")).is_err());
+        trash(&at("v/link")).unwrap();
+        assert_eq!(kept(), ["a.md", "a.md", "folder", "link"]);
+        assert!(trash(&at("v/gone")).is_err());
+        assert_eq!(kept().len(), 4);
+
+        // the trash itself became a link: nothing lands behind it, and the entry stays
+        std::fs::remove_dir_all(at("v/.writer/trash")).unwrap();
+        symlink(at("private"), at("v/.writer/trash")).unwrap();
+        assert!(trash(&at("v/P")).is_err());
+        assert!(at("v/P").is_dir());
+        assert_eq!(std::fs::read_dir(at("private")).unwrap().count(), 1);
+        assert!(at("private/sub").is_dir());
     }
 
     /// Passing through a folder needs no right to list it (`/home` of a shared machine).

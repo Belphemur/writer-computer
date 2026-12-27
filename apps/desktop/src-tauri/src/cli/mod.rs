@@ -48,6 +48,7 @@ mod tests;
 pub use clipboard::{Clipboard, SystemClipboard};
 pub use cmd_app::{AppLink, SocketLink};
 
+use crate::features::HostKind;
 use crate::index::{Index, IndexError};
 use crate::vault_ops::{self, Confined, Seen, VaultOpError};
 use crate::writer_cli::Launcher;
@@ -195,6 +196,9 @@ pub struct Env {
     pub app: std::sync::Arc<dyn AppLink>,
     /// Where the handlers run: their own process, or inside the app ([`Runs`]).
     pub runs: Runs,
+    /// Whose tools these are, the desktop's or a headless host's: a feature the host does not run
+    /// serves no command and no tool there ([`feature_off`]).
+    pub host: HostKind,
 }
 
 /// Where the CLI's handlers run (ADR 2026-12-15). The one fact a handler asks before it does
@@ -331,6 +335,7 @@ impl Env {
             mcp: std::sync::OnceLock::new(),
             app: std::sync::Arc::new(SocketLink),
             runs: Runs::Process,
+            host: HostKind::running(),
         }
     }
 
@@ -640,13 +645,24 @@ pub fn is_parity_invocation(args: &[String]) -> bool {
         || registry::app_control(first)
 }
 
-/// Why a command of a built-in feature cannot run: the feature's switch (`features.<id>.enabled`
-/// in the app's global settings) is off. `None` for core commands and for a feature that is on.
-/// The one gate for every feature's CLI commands (`CommandSpec::feature`), then the command's own
-/// extra condition (`CommandSpec::gate`).
+/// Why a command of a built-in feature cannot run: this host does not run the feature (spec 2.2),
+/// or the feature's switch (`features.<id>.enabled` in the app's global settings) is off. `None`
+/// for core commands and for a feature that is on. The one gate for every feature's CLI commands
+/// (`CommandSpec::feature`) on every route (a shell, the MCP server, the tools served in the app),
+/// then the command's own extra condition (`CommandSpec::gate`).
 pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
-    if let (Some(id), Ok(dir)) = (spec.feature, env.data_dir()) {
-        match crate::features::cli_off(&dir, id) {
+    if let Some(id) = spec.feature {
+        match crate::features::cli_off(env.data_dir().ok().as_deref(), id, env.host) {
+            Some(crate::features::Off::NotHere(host)) => {
+                return Some(format!(
+                    "{}: the {id} feature {}",
+                    spec.name,
+                    match host {
+                        HostKind::Host => "does not run on a Writer server",
+                        HostKind::Desktop => "runs only on a Writer server",
+                    }
+                ));
+            }
             Some(crate::features::Off::Itself) => {
                 return Some(format!(
                     "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",

@@ -7,9 +7,10 @@
 //! symlinks kept), parsed without expanding includes and written back losslessly, so a hand-edited
 //! file keeps its comments and order. The user's global, XDG and system config are never opened for
 //! writing; reads honour them (`insteadOf` in [`remote_url`]). A `.git/config` that is a symlink is
-//! followed and the target replaced, as git does: it is the user's own setup.
+//! followed and the target replaced, as git does: it is the user's own setup. A headless host, where
+//! the agent could have put it there, writes none of this (`repo::writable`).
 
-use super::repo::{git, open_gix, Result};
+use super::repo::{git, open_gix, writable, Result};
 use gix::bstr::ByteSlice;
 use gix::config::Source;
 use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
@@ -25,6 +26,7 @@ pub struct Entry<'a> {
 }
 
 fn transaction(repo: &gix::Repository) -> Result<gix::config::FileTransaction> {
+    writable()?;
     let path = repo.config_path(Source::Local).map_err(git)?;
     repo.config_file_mut(path).map_err(git)
 }
@@ -135,6 +137,7 @@ pub fn set_local(root: &Path, entries: &[Entry<'_>]) -> Result<()> {
 /// still holds a comment or another key stays, as in git. The refs go first, so a failure leaves the remote configured and the call can be
 /// repeated.
 pub fn remove_remote(root: &Path, name: &str) -> Result<()> {
+    writable()?;
     let repo = open_gix(root)?;
     let prefix = format!("refs/remotes/{name}/");
     let mut edits = Vec::new();

@@ -157,7 +157,7 @@ fn dir(root: &Path, create: bool) -> Result<Option<PathBuf>, DeviceTabsError> {
                 if !create {
                     return Ok(None);
                 }
-                std::fs::create_dir(&path).map_err(io)?;
+                open_folder::create_dir(&path).map_err(io)?;
             }
             Err(e) => return Err(io(e)),
         }

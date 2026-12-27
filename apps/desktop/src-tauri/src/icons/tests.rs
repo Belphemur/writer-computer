@@ -326,7 +326,7 @@ fn with_the_feature_off_a_move_and_a_delete_write_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn a_store_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+fn a_store_that_links_out_of_the_vault_is_the_users_on_the_desktop_and_refused_on_a_host() {
     let (_d, root) = vault();
     let outside = TempDir::new().unwrap();
     let theirs = outside.path().join("icons.json");
@@ -336,10 +336,18 @@ fn a_store_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
         fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&theirs, root.join(rel)).unwrap();
     }
-    assert!(matches!(load(&root), Err(IconError::Invalid(_))));
-    assert_eq!(load_iconize(&root), Iconize::default());
-    assert!(save(&root, &Store::default()).is_err());
-    assert_eq!(fs::read_to_string(&theirs).unwrap(), text);
+    {
+        let _host = crate::features::HostGuard::host();
+        assert!(matches!(load(&root), Err(IconError::Invalid(_))));
+        assert_eq!(load_iconize(&root), Iconize::default());
+        assert!(save(&root, &Store::default()).is_err());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), text);
+    }
+    assert!(load(&root).is_ok());
+    assert!(load_iconize(&root).icons.contains_key("A.md"));
+    save(&root, &Store::default()).unwrap();
+    assert_ne!(fs::read_to_string(&theirs).unwrap(), text);
+    assert!(root.join(STORE_FILE).is_symlink(), "the link stays");
 }
 
 #[test]

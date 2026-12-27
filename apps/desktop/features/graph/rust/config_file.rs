@@ -28,7 +28,7 @@ impl From<PropertyTypeError> for ConfigError {
     }
 }
 
-/// The file's text, or `None` when the vault has none yet. Reads nothing outside the vault.
+/// The file's text, or `None` when the vault has none yet.
 pub fn read(root: &Path) -> Result<Option<String>, ConfigError> {
     if !root.join(".writer").exists() {
         return Ok(None);
@@ -192,15 +192,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_config_that_links_out_of_the_vault_is_neither_read_nor_replaced() {
+    fn a_config_that_links_out_of_the_vault_is_the_users_on_the_desktop_and_refused_on_a_host() {
         let (vault, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let theirs = out.path().join("graph.json");
         std::fs::write(&theirs, "{\"secret\":1}").unwrap();
         std::fs::create_dir(vault.path().join(".writer")).unwrap();
         std::os::unix::fs::symlink(&theirs, vault.path().join(".writer").join(FILE)).unwrap();
-        assert!(matches!(read(vault.path()), Err(ConfigError::Invalid(_))));
-        assert!(write(vault.path(), "{}").is_err());
-        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "{\"secret\":1}");
+        {
+            let _host = crate::features::HostGuard::host();
+            assert!(matches!(read(vault.path()), Err(ConfigError::Invalid(_))));
+            assert!(write(vault.path(), "{}").is_err());
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "{\"secret\":1}");
+        }
+        assert!(read(vault.path()).unwrap().unwrap().contains("secret"));
+        write(vault.path(), "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "{}");
     }
 
     #[cfg(unix)]

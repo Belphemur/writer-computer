@@ -54,9 +54,7 @@ pub use user_dir::{
 use crate::vault_ops::{self, VaultOpError};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// The skills that teach the vault queries (`BundledSkill::query`, declared by their owners), among
@@ -130,7 +128,6 @@ const SKILL_FILE: &str = "SKILL.md";
 /// vault at once). Across processes the writes are atomic and deterministic,
 /// so concurrent runs converge on the same bytes.
 static SYNC_LOCK: Mutex<()> = Mutex::new(());
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -406,7 +403,7 @@ pub fn managed_folders(root: &Path) -> Vec<ManagedDir> {
                 continue;
             };
             // a bounded read: the marker sits in the frontmatter at the top
-            let Ok(text) = std::fs::read_to_string(real.join(SKILL_FILE)) else {
+            let Ok(text) = vault_ops::read_text(&real.join(SKILL_FILE)) else {
                 continue;
             };
             if parse_marker(&text).is_some() {
@@ -459,10 +456,6 @@ struct Vault {
     mode: Mode,
 }
 
-fn io_err(e: std::io::Error) -> String {
-    e.to_string()
-}
-
 impl Vault {
     fn confine(&self, rel: &str) -> Result<PathBuf, String> {
         vault_ops::confine(&self.root, rel)
@@ -472,62 +465,42 @@ impl Vault {
 
     /// `Ok(None)` when the file does not exist; non-UTF-8 content is `Err`.
     fn read(&self, abs: &Path) -> Result<Option<String>, std::io::Error> {
-        match std::fs::read_to_string(abs) {
+        let text = crate::open_folder::read(abs).and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
+        });
+        match text {
             Ok(t) => Ok(Some(t)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Atomic write: a unique temp file in the same directory, then rename.
+    /// Atomic write, its folder made when missing.
     fn write(&self, abs: &Path, text: &str) -> Result<(), String> {
         if self.mode == Mode::Check {
             return Ok(());
         }
-        let parent = abs
-            .parent()
-            .ok_or_else(|| format!("invalid path {}", abs.display()))?;
-        std::fs::create_dir_all(parent).map_err(io_err)?;
-        let tmp = parent.join(format!(
-            ".writer-skill-{}-{}.tmp",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, abs)
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io_err(e));
-        }
-        Ok(())
+        vault_ops::write_bytes_creating(abs, text.as_bytes()).map_err(|e| e.to_string())
     }
 
     fn remove_file(&self, abs: &Path) -> Result<(), String> {
         if self.mode == Mode::Check {
             return Ok(());
         }
-        match std::fs::remove_file(abs) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io_err(e)),
-        }
+        vault_ops::remove_file(abs).map_err(|e| e.to_string())
     }
 
     /// Best effort: only removes an empty directory.
     fn remove_empty_dir(&self, abs: &Path) {
         if self.mode == Mode::Apply {
-            let _ = std::fs::remove_dir(abs);
+            let _ = crate::open_folder::remove_dir(abs);
         }
     }
 }
 
-/// A temp file of an interrupted atomic write.
+/// A temp file of an interrupted atomic write (the first form is an earlier version's).
 fn is_temp_name(name: &str) -> bool {
-    name.starts_with(".writer-skill-") && name.ends_with(".tmp")
+    (name.starts_with(".writer-skill-") && name.ends_with(".tmp")) || vault_ops::is_temp_name(name)
 }
 
 /// Names of the entries in `dir`, or `None` when it is not a directory.
@@ -828,7 +801,7 @@ fn is_current(skill: Option<&BundledSkill>, rel: &str, abs: &Path) -> bool {
     let Some(file) = skill.files.iter().find(|f| f.rel == rel) else {
         return false;
     };
-    std::fs::read_to_string(abs).is_ok_and(|have| have == render(skill, file))
+    vault_ops::read_text(abs).is_ok_and(|have| have == render(skill, file))
 }
 
 /// Remove a managed skill folder: the files its marker lists, `SKILL.md`, the sub-folders that
