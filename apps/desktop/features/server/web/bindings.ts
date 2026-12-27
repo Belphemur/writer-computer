@@ -928,7 +928,9 @@ export type RemovalEnd = { end: "removed" } |
 /**  The user said no. */
 { end: "kept" } | 
 /**  It began and failed: the entry is still there, and what it names may be half gone. */
-{ end: "failed"; error: string };
+{ end: "failed"; error: string; 
+/**  Its container is known to be gone: the server does not run. */
+containerGone: boolean };
 
 /**  Why the backend is retrying a request, as a class (never the provider's own text). */
 export type RetryCause = "rate-limit" | "overloaded" | "network" | "provider";

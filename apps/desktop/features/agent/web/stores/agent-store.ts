@@ -895,8 +895,9 @@ function putTextsAside(chatId: ChatId) {
   if (holdsDraft(draft)) unsaved.add(chatId, null, draft);
 }
 
-/** The tabs with unsent text and no note to come back from (nothing was sent yet, or the note is
- *  gone), while the feature is off. The text itself is in `unsaved`. */
+/** The tabs with unsent text, while the feature is off. Only reading the note when it is on again
+ *  tells whether there is one to come back from: a tab with none comes back from here
+ *  (`restoreChats`). The text itself is in `unsaved`. */
 type AsideTab = {
   root: string | null;
   chat: Chat;
@@ -1186,6 +1187,16 @@ export function isChatMissing(message: string): boolean {
   return message.includes(CHAT_NOT_FOUND);
 }
 
+/** A chat whose note is not on disk: its transcript is all there is, and may be saved as a new note. */
+const missingNoteChat = (chat: Chat): Chat => ({
+  ...chat,
+  state: "ended",
+  noteMissing: true,
+  ownershipRefused: false,
+  saveError: CHAT_NOT_FOUND,
+  localNotice: CHAT_NOTE_MISSING_NOTICE,
+});
+
 /** A saved note is missing: stop saving/running this pane and show the separate missing-note
  *  state offering to save the transcript as a new note. The messages sent are in that transcript;
  *  what was never sent is back in the composer. Idempotent. */
@@ -1203,19 +1214,7 @@ export function applyNoteMissing(chatId: ChatId): void {
       chat.localNotice === CHAT_NOTE_MISSING_NOTICE
     )
       return s;
-    return {
-      chats: {
-        ...s.chats,
-        [chatId]: {
-          ...chat,
-          state: "ended" as const,
-          noteMissing: true,
-          ownershipRefused: false,
-          saveError: CHAT_NOT_FOUND,
-          localNotice: CHAT_NOTE_MISSING_NOTICE,
-        },
-      },
-    };
+    return withChat(s, chatId, missingNoteChat(chat));
   });
   giveBack(chatId, neverSent);
 }
@@ -3153,8 +3152,20 @@ export const useAgentStore = create<AgentState>((set, get) => {
         choice: ChatModelChoice | null;
         owner: string | null;
       }[] = [];
+      const aside = asideTabs.filter((t) => t.root === root);
+      // its note cannot be read: the tab as it was when the feature went off
+      const bringBack = ({ chat, note, choice }: AsideTab) =>
+        restored.push({
+          // (without a message it never had a note)
+          chat: savedMessages(note).length > 0 ? missingNoteChat(chat) : chat,
+          note,
+          markdown: null,
+          choice,
+          owner: null,
+        });
+      const has = (id: ChatId) => !!get().chats[id] || restored.some((r) => r.chat.chatId === id);
       for (const ref of saved?.chats ?? []) {
-        if (get().chats[ref.chatId]) continue;
+        if (has(ref.chatId)) continue;
         try {
           const { summary, markdown, readOnly } = await persistence.history.load(ref.chatId);
           const doc = parseChatNote(markdown);
@@ -3169,16 +3180,24 @@ export const useAgentStore = create<AgentState>((set, get) => {
             owner: summary.owner ?? null,
           });
         } catch (e) {
+          const kept = aside.find((t) => t.chat.chatId === ref.chatId);
+          if (kept) {
+            bringBack(kept);
+            continue;
+          }
           // the note is gone (or unreadable): the chat drops out of the saved list
           logger.log("debug", "agent", `skipping a chat to restore: ${String(e)}`);
         }
       }
+      for (const kept of aside) {
+        if (has(kept.chat.chatId)) continue;
+        // not among the chats to restore: with a note it waits in History, and its text with it
+        const there = await persistence.history.peek(kept.chat.chatId).catch(() => null);
+        if (!there) bringBack(kept);
+      }
       // the vault changed while the notes loaded: this restore is stale
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
-      const aside = asideTabs.filter((t) => t.root === root);
-      asideTabs = asideTabs.filter((t) => t.root !== root);
-      for (const { chat, note, choice } of aside)
-        restored.push({ chat, note, markdown: null, choice, owner: null });
+      asideTabs = asideTabs.filter((t) => !aside.includes(t));
       if (restored.length > 0) {
         let installedIds: ChatId[] = [];
         set((s) => {
@@ -3649,25 +3668,35 @@ function resetAgentStore() {
   const { order, chats, notes, chatModels } = useAgentStore.getState();
   // a send under way would go out once its chat is in a tab again
   for (const id of order) endSends(id, "left");
-  lastSaves = Promise.all([lastSaves, ...order.map((id) => persistence.saver().flush(id))]);
   const { root } = useWorkspaceStore.getState();
+  // (the off/on cycle starts clean: no sticky cancel from a refusal outlives the feature)
+  const saves = persistence.saver().finish(
+    // never into another vault
+    () => useWorkspaceStore.getState().root === root,
+  );
+  lastSaves = Promise.all([lastSaves, saves]);
   for (const id of order) {
     putTextsAside(id);
     const [chat, note] = [chats[id], notes[id]];
-    // (one that is still opening has its note on disk)
-    if (!chat || !note || chat.opening || unsaved.of(id).length === 0) continue;
-    if (!chat.noteMissing && savedMessages(note).length > 0) continue;
+    if (!chat || !note || unsaved.of(id).length === 0) continue;
     const { projectPath, backendId } = chat;
+    asideTabs = asideTabs.filter((t) => t.root !== root || t.chat.chatId !== id);
     asideTabs.push({
       root,
-      // the transcript of a missing note is nowhere else; what else has no message is a new chat
-      chat: chat.noteMissing ? chat : createChat(id, { projectPath, backendId }),
+      // without a message (or still opening) it is a new chat; else its process is gone, and no
+      // event will say so
+      chat:
+        savedMessages(note).length > 0
+          ? reduceEvents(
+              chat,
+              [{ type: "session-ended", reason: "closed", exitCode: null, signal: null }],
+              Date.now(),
+            )
+          : createChat(id, { projectPath, backendId }),
       note,
       choice: chatModels[id] ?? null,
     });
   }
-  // the off/on cycle starts clean: no sticky cancel from a refusal outlives the feature
-  persistence.instance?.reset();
   teardownRuntime();
   runtimeStarting = null;
   chatRestore.reset(chatRestore.io, chatRestore.delayMs);

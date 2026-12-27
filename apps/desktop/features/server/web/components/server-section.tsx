@@ -47,8 +47,8 @@ const ACTION_OF: Record<NonNullable<ipc.HostSummary["operation"]>, Action> = {
 };
 
 /** Why the last action on a server failed. `forget`: a removal began and failed, so the entry can be
- *  dropped without the server. */
-type Failure = { text: string; forget: boolean };
+ *  dropped without the server. `gone`: that removal is known to have taken the container. */
+type Failure = { text: string; forget: boolean; gone?: boolean };
 
 export function ServerSection() {
   const [hosts, setHosts] = useState<ipc.HostSummary[] | null>(null);
@@ -87,6 +87,9 @@ export function ServerSection() {
   const running = useRef<ReadonlySet<string>>(new Set());
   /** How the servers are may have changed: the next read that works asks each of them. */
   const lookNext = useRef(true);
+  /** The servers of the last read, each asked how it is by then: one that is not among them came
+   *  since (another window paired it). */
+  const listedBefore = useRef<ReadonlySet<string>>(new Set());
 
   const look = (listed: ipc.HostSummary[]) => {
     const isNewest = newestLook();
@@ -113,7 +116,7 @@ export function ServerSection() {
 
   /** The one read of the page: the servers, what runs on them and the setups. A read that a newer one
    *  overtook changes nothing. Each server is asked how it is when `andLook`, or when something that
-   *  ran has ended since. */
+   *  ran has ended since, or a server is new. */
   const read = async (andLook: boolean) => {
     if (andLook) lookNext.current = true;
     const isNewest = newestRead();
@@ -140,6 +143,8 @@ export function ServerSection() {
     ]);
     if ([...running.current].some((id) => !now.has(id))) lookNext.current = true;
     running.current = now;
+    if (listed.value.some((h) => !listedBefore.current.has(h.id))) lookNext.current = true;
+    listedBefore.current = new Set(listed.value.map((h) => h.id));
     if (!lookNext.current) return;
     lookNext.current = false;
     look(listed.value);
@@ -221,12 +226,16 @@ export function ServerSection() {
     try {
       const answer = await work();
       if (answer?.end === "failed")
-        failures.set(id, { text: errorMessage(answer.error), forget: true });
+        failures.set(id, {
+          text: errorMessage(answer.error),
+          forget: true,
+          gone: answer.containerGone,
+        });
       if (answer && answer.end !== "kept") await read(true);
     } catch (e) {
       // refused: this one did nothing, and one that failed before still did
-      const forget = failures.now.current[id]?.forget ?? false;
-      failures.set(id, { text: errorMessage(e), forget });
+      const { forget = false, gone } = failures.now.current[id] ?? {};
+      failures.set(id, { text: errorMessage(e), forget, gone });
       await read(true);
     }
     if (first) asking.set(id, null);
@@ -434,7 +443,9 @@ export function ServerSection() {
                   >
                     <div className="min-w-0">
                       <p role="alert">{failure.text}</p>
-                      {failure.forget && <p className={MUTED}>The server may still be running.</p>}
+                      {failure.forget && !failure.gone && (
+                        <p className={MUTED}>The server may still be running.</p>
+                      )}
                     </div>
                     {failure.forget && (
                       <button

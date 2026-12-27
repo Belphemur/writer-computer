@@ -1935,7 +1935,11 @@ describe("server feature", () => {
 
     it("a removal that failed keeps Forget for each server, and is looked at again", async () => {
       await showBoth();
-      ipc.removeHost.mockResolvedValue({ end: "failed", error: "volume is in use" });
+      ipc.removeHost.mockResolvedValue({
+        end: "failed",
+        error: "volume is in use",
+        containerGone: true,
+      });
       for (const id of ["h1", "h2"]) {
         await click(`[data-server-remove-menu=${id}]`);
         ipc.testConnection.mockClear();
@@ -1971,6 +1975,21 @@ describe("server feature", () => {
     await flush();
     expect(at("[data-server-remove-menu=h1]")!.textContent).toBe("Remove");
     expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("a server paired by hand in another window is asked how it is, once", async () => {
+    await showHost();
+    ipc.testConnection.mockClear();
+    // it takes its time to answer
+    ipc.testConnection.mockImplementation(() => new Promise(() => {}));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    await act(async () => hostsChanged());
+    await flush();
+    expect(ipc.testConnection).toHaveBeenCalledWith("h2");
+    ipc.testConnection.mockClear();
+    await act(async () => hostsChanged());
+    await flush();
+    expect(ipc.testConnection).not.toHaveBeenCalled();
   });
 
   it("the servers are shown when their changes cannot be followed", async () => {
@@ -2730,7 +2749,11 @@ describe("server feature", () => {
   });
 
   it("a host whose Remove fails can be forgotten", async () => {
-    ipc.removeHost.mockResolvedValue({ end: "failed", error: "Docker did not answer in time" });
+    ipc.removeHost.mockResolvedValue({
+      end: "failed",
+      error: "Docker did not answer in time",
+      containerGone: false,
+    });
     ipc.hostRemove.mockResolvedValue({ end: "removed" });
     await showHost();
     expect(at("[data-server-forget=h1]")).toBeNull();
@@ -2748,6 +2771,19 @@ describe("server feature", () => {
     await act(async () => hostsChanged());
     expect(at("[data-server-row=h1]")).not.toBeNull();
     expect(at("[data-server-failure=h1]")).toBeNull();
+  });
+
+  it("a server whose container is known to be gone is not said to run", async () => {
+    ipc.removeHost.mockResolvedValue({
+      end: "failed",
+      error: "writer-vault could not be deleted",
+      containerGone: true,
+    });
+    await showHost();
+    await click("[data-server-remove-menu=h1]");
+    await click("[data-server-remove=h1]");
+    expect(at("[data-server-failure=h1]")!.textContent).toContain("could not be deleted");
+    expect(at("[data-server-failure=h1]")!.textContent).not.toContain("running");
   });
 
   it("setups that could not be read are said, and the servers still show", async () => {

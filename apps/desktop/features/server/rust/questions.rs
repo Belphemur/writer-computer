@@ -13,20 +13,15 @@ pub(crate) struct Question {
 }
 
 /// What is behind the container name of a record. Only a container that says it is the record's own
-/// is stopped and removed, with its volumes: another server can have taken the name. When it is
-/// gone, only the volumes that say so themselves are the record's own.
+/// is stopped and removed, with its volumes: another server can have taken the name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Behind {
     /// The record names no container: the server was added by hand.
     NoContainer,
     /// The container made by the record's setup.
     Own,
-    /// No container has the name. The volumes of the record that are still there: those its setup
-    /// made, and those that nothing shows to be its own.
-    Gone {
-        own: Vec<String>,
-        others: Vec<String>,
-    },
+    /// No container has the name.
+    Gone,
     /// The container of another setup, or one Writer did not make.
     Other,
     /// A record from before containers were labelled: nothing says whose the container is.
@@ -58,18 +53,20 @@ pub(crate) fn forget(host: &HostRecord, chats: &WaitingChats) -> Question {
         host,
         chats,
         "Forget this server?",
-        "The server may still be running.",
+        // Docker is not asked, so this holds whether the server runs or its container is gone
+        "If the server still runs, it is left running.",
         "Forget",
     )
 }
 
 /// What the removal does besides taking the entry off this computer, or that it does nothing else.
 fn what_goes(host: &HostRecord, delete_volumes: bool, behind: &Behind) -> String {
+    let volumes = the_volumes(&host.volumes());
     match behind {
-        Behind::Own if !delete_volumes => {
-            "Its volumes are kept, including the agent logins.".into()
-        }
-        Behind::Own => deleted(host, host.vault_volume.is_some(), true),
+        Behind::Own => match volumes.filter(|_| delete_volumes) {
+            Some(volumes) => deleted(host, &volumes),
+            None => "Its volumes are kept, including the agent logins.".into(),
+        },
         Behind::NoContainer => {
             "Only the entry here is removed: the server itself is left as it is.".into()
         }
@@ -77,40 +74,30 @@ fn what_goes(host: &HostRecord, delete_volumes: bool, behind: &Behind) -> String
             "Another container has the name of its container now. Only the entry here is removed."
                 .into()
         }
-        Behind::Gone { own, others } => {
-            let is_own = |volume: &Option<String>| {
-                let volume = volume.as_deref().map(str::trim);
-                delete_volumes && own.iter().any(|v| Some(v.as_str()) == volume)
-            };
-            let goes = deleted(host, is_own(&host.vault_volume), is_own(&host.data_volume));
-            let mut left = format!("Its container is not there any more. {goes}");
-            let kept = own.iter().filter(|_| !delete_volumes).chain(others);
-            if let Some(volumes) = the_volumes(&kept.map(String::as_str).collect::<Vec<_>>()) {
+        Behind::Gone => {
+            let mut left =
+                "Its container is not there any more. Only the entry here is removed.".to_string();
+            if let Some(volumes) = volumes {
                 left.push_str(&format!(" To delete {volumes}, use Docker."));
             }
             left
         }
         Behind::Unknown => {
             let container = host.container_name().unwrap_or_default();
-            let and =
-                the_volumes(&host.volumes()).map_or_else(String::new, |v| format!(" and {v}"));
+            let and = volumes.map_or_else(String::new, |v| format!(" and {v}"));
             format!("Only the entry here is removed: Writer cannot tell that the container {container} is this server\u{2019}s. To delete it{and}, use Docker.")
         }
     }
 }
 
-/// What is lost with the volumes that go: the one with the notes, the one with the logins.
-fn deleted(host: &HostRecord, notes: bool, logins: bool) -> String {
-    match (notes, logins) {
-        (true, true) => "The notes in its vault are deleted for good, and the agent logins.",
-        (true, false) => "The notes in its vault are deleted for good.",
-        (false, true) if host.vault_volume.is_none() => {
-            "The agent logins are deleted with its volume. The folder of its vault is kept."
-        }
-        (false, true) => "The agent logins are deleted with its volume.",
-        (false, false) => "Only the entry here is removed.",
+/// That `volumes` go, and what is lost with them. A setup takes a volume that is there already, and
+/// nothing records that it was: the question says that this goes too.
+fn deleted(host: &HostRecord, volumes: &str) -> String {
+    if host.vault_volume.is_some() {
+        format!("This deletes {volumes} for good, with the notes in its vault and the agent logins, and with everything they held before this server was set up.")
+    } else {
+        format!("This deletes {volumes} for good, with the agent logins and everything it held before this server was set up. The folder of its vault is kept.")
     }
-    .into()
 }
 
 fn the_volumes(names: &[&str]) -> Option<String> {
@@ -213,77 +200,48 @@ mod tests {
                 "1 chat it has not received comes back to this computer.",
             ],
         );
+        let mut with_folder = host(true);
+        with_folder.data_volume = Some("writer-data".into());
         let some = says(
             remove(
-                &host(true),
+                &with_folder,
                 &chats(3, &[("Notes", 1)]),
                 true,
                 &Behind::Own,
             ),
             &[
-                "The agent logins are deleted",
+                "This deletes the volume writer-data for good, with the agent logins and everything it held before this server was set up. The folder of its vault is kept.",
                 "2 chats it has not received come back",
                 "1 chat in \u{201c}Notes\u{201d} cannot come back: that vault cannot be read in full now.",
             ],
         );
-        assert!(!some.contains("The notes"), "{some}");
+        assert!(!some.contains("the notes"), "{some}");
         let none = chats(0, &[]);
-        let mut with_vault = host(true);
-        with_vault.data_volume = Some("writer-data".into());
-        with_vault.vault_volume = Some("writer-vault".into());
+        let mut with_vault = with_folder;
+        // a volume the user already had
+        with_vault.vault_volume = Some("notes-archive".into());
         let notes = says(
             remove(&with_vault, &none, true, &Behind::Own),
-            &["The notes in its vault are deleted for good"],
+            &["This deletes the volumes writer-data and notes-archive for good, with the notes in its vault and the agent logins, and with everything they held before this server was set up."],
         );
         assert!(!notes.contains("kept"), "{notes}");
-        let gone = |own: &[&str], others: &[&str]| Behind::Gone {
-            own: own.iter().map(|v| v.to_string()).collect(),
-            others: others.iter().map(|v| v.to_string()).collect(),
-        };
         // what is not shown to be its own is left, and the question says so
         for (behind, part) in [
             (
-                gone(&[], &["writer-data", "writer-vault"]),
-                "To delete the volumes writer-data and writer-vault, use Docker.",
+                Behind::Gone,
+                "To delete the volumes writer-data and notes-archive, use Docker.",
             ),
             (Behind::Other, "Another container has the name"),
             (
                 Behind::Unknown,
-                "To delete it and the volumes writer-data and writer-vault, use Docker.",
+                "To delete it and the volumes writer-data and notes-archive, use Docker.",
             ),
         ] {
             let left = says(
                 remove(&with_vault, &none, true, &behind),
                 &["nly the entry here is removed", part],
             );
-            assert!(!left.contains("deleted for good"), "{left}");
-        }
-        // without its container, only what its own volumes hold is said to go
-        for (delete, behind, parts, not) in [
-            (
-                true,
-                gone(&["writer-vault"], &[]),
-                vec!["The notes in its vault are deleted for good."],
-                "Docker",
-            ),
-            (
-                true,
-                gone(&["writer-data"], &["writer-vault"]),
-                vec![
-                    "The agent logins are deleted with its volume. To delete the volume writer-vault, use Docker.",
-                ],
-                "notes",
-            ),
-            (
-                false,
-                gone(&["writer-vault"], &[]),
-                vec!["Only the entry here is removed. To delete the volume writer-vault, use Docker."],
-                "deleted for good",
-            ),
-            (true, gone(&[], &[]), vec!["Only the entry here is removed."], "Docker"),
-        ] {
-            let said = says(remove(&with_vault, &none, delete, &behind), &parts);
-            assert!(!said.contains(not), "{said}");
+            assert!(!left.contains("for good"), "{left}");
         }
         // the button says what it does
         let yes = remove(&with_vault, &none, true, &Behind::Own).yes;
@@ -292,7 +250,10 @@ mod tests {
         assert_eq!(replace("Studio", "127.0.0.1:8443").yes, "Replace");
         let none_back = says(
             forget(&host(true), &chats(2, &[("Notes", 2)])),
-            &["may still be running", "2 chats in \u{201c}Notes\u{201d}"],
+            &[
+                "If the server still runs, it is left running.",
+                "2 chats in \u{201c}Notes\u{201d}",
+            ],
         );
         assert!(!none_back.contains("has not received"), "{none_back}");
     }

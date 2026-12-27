@@ -533,18 +533,37 @@ describe("chat saver", () => {
     expect(save).toHaveBeenCalledTimes(1);
   });
 
-  it("reset clears sticky cancels and pending timers", async () => {
-    const save = vi.fn(async () => summary);
-    const saver = createChatSaver({ save, delayMs: 10 });
-    saver.schedule("d", () => ({ markdown: "pending", titleHint: "t" }));
-    saver.cancel("c");
-    saver.reset();
-    await vi.advanceTimersByTimeAsync(20);
-    expect(save).not.toHaveBeenCalled();
-    saver.schedule("c", () => ({ markdown: "after reset", titleHint: "t" }));
-    await vi.advanceTimersByTimeAsync(20);
-    expect(save).toHaveBeenCalledTimes(1);
-    expect(save).toHaveBeenCalledWith("c", { markdown: "after reset", titleHint: "t" });
+  it("finish writes what waits as it is now, and clears sticky cancels", async () => {
+    for (const debounced of [true, false]) {
+      const written: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const save = vi.fn(async (_id: string, req: { markdown: string }) => {
+        written.push(req.markdown);
+        if (req.markdown === "v1") await gate;
+        return summary;
+      });
+      const saver = createChatSaver({ save, delayMs: 10 });
+      let now: string | null = "v1";
+      const build = () => (now === null ? null : { markdown: now, titleHint: "t" });
+      saver.schedule("held", build);
+      await vi.advanceTimersByTimeAsync(11);
+      now = "v2";
+      saver.schedule("held", build);
+      saver.schedule("idle", build);
+      saver.cancel("gone");
+      // the newer change still waits for its timer, or its timer found the write running
+      if (!debounced) await vi.advanceTimersByTimeAsync(11);
+      const all = saver.finish(() => true);
+      now = null;
+      expect(written).toEqual(["v1", "v2"]);
+      release();
+      await all;
+      expect(written).toEqual(["v1", "v2", "v2"]);
+      saver.schedule("gone", () => ({ markdown: "after", titleHint: "t" }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(written.at(-1)).toBe("after");
+    }
   });
 });
 
@@ -2201,6 +2220,8 @@ describe("openSavedChat", () => {
           /** Why saves are refused now. */
           refused: null as string | null,
           missing: false,
+          /** `agent.restore-chats`. */
+          restores: true,
           /** A handoff to a server is under way. */
           gate: false,
           session: false,
@@ -2251,8 +2272,8 @@ describe("openSavedChat", () => {
             at.note = a.markdown;
             return { ...SUMMARY, chatId: a.chatId };
           },
-          peek: async () => {
-            if (at.missing) throw new Error(CHAT_NOT_FOUND);
+          peek: async (chatId) => {
+            if (at.missing || chatId !== at.id) throw new Error(CHAT_NOT_FOUND);
             return {
               summary: SUMMARY,
               markdown: at.refused
@@ -2276,10 +2297,10 @@ describe("openSavedChat", () => {
           delayMs: 60_000,
           reload: async () => false,
           chatsIo: {
-            load: async () => ({
-              chats: [{ chatId: at.id, sessionId: null }],
-              activeChatId: at.id,
-            }),
+            load: async () =>
+              at.restores
+                ? { chats: [{ chatId: at.id, sessionId: null }], activeChatId: at.id }
+                : null,
             save: async () => {},
           },
         });
@@ -2702,6 +2723,98 @@ describe("openSavedChat", () => {
         expect(get().drafts[s.id]!.text).toBe(TEXT);
         expect(get().chats[s.id]!.turns[0]!.user?.text).toBe("first");
         expect(get().chats[s.id]!.noteMissing).toBe(true);
+      });
+
+      const firstText = (id: string) => get().chats[id]!.turns[0]!.user?.text;
+
+      it("a chat whose note went unnoticed keeps its transcript and its text", async () => {
+        for (const gone of ["before the agent is off", "while it is off"])
+          for (const running of [false, true]) {
+            const s = await scene();
+            if (running) await s.run();
+            get().setDraft(s.id, { text: TEXT });
+            s.missing = gone === "before the agent is off";
+            resetAgentStoreForTests();
+            s.missing = true;
+            await get().restoreChats(ROOT);
+            expect(get().order).toEqual([s.id]);
+            expect(get().drafts[s.id]!.text).toBe(TEXT);
+            expect(firstText(s.id)).toBe("first");
+            expect(get().chats[s.id]).toMatchObject({ noteMissing: true, state: "ended" });
+            // nothing runs any more
+            expect(get().chats[s.id]!.turns.filter((t) => t.status === "running")).toEqual([]);
+          }
+      });
+
+      it("a new chat whose first save failed comes back with its text", async () => {
+        const s = await scene();
+        const fresh = get().newChat();
+        s.refused = "disk full";
+        await get().sendMessage(MORE);
+        await flushAgentChats();
+        get().setDraft(fresh, { text: TEXT });
+        resetAgentStoreForTests();
+        s.refused = null;
+        await get().restoreChats(ROOT);
+        expect(get().order).toEqual([s.id, fresh]);
+        expect(get().drafts[fresh]!.text).toBe(TEXT);
+        expect(firstText(fresh)).toBe(MORE);
+      });
+
+      it("a missing note that is back is read again, in one tab", async () => {
+        const s = await scene();
+        notifyChatSaveErrorForTests(s.id, new Error(CHAT_NOT_FOUND));
+        get().setDraft(s.id, { text: TEXT });
+        resetAgentStoreForTests();
+        s.note = s.note.replaceAll("first", "from the disk");
+        await get().restoreChats(ROOT);
+        expect(get().order).toEqual([s.id]);
+        expect(get().drafts[s.id]!.text).toBe(TEXT);
+        expect(firstText(s.id)).toBe("from the disk");
+        expect(get().chats[s.id]!.noteMissing).toBeFalsy();
+      });
+
+      it("a chat that is not in the restored list waits in History when its note is there", async () => {
+        const s = await scene();
+        s.restores = false;
+        get().setDraft(s.id, { text: TEXT });
+        resetAgentStoreForTests();
+        await get().restoreChats(ROOT);
+        expect(get().chats[s.id]).toBeUndefined();
+        await get().openSavedChat(s.id);
+        expect(get().drafts[s.id]!.text).toBe(TEXT);
+        // and in a tab when it is not
+        s.missing = true;
+        resetAgentStoreForTests();
+        await get().restoreChats(ROOT);
+        expect(get().order).toEqual([s.id]);
+        expect(get().drafts[s.id]!.text).toBe(TEXT);
+      });
+
+      it("a change that waits behind a save is written when the agent is turned off", async () => {
+        for (const elsewhere of [false, true]) {
+          const s = await scene();
+          await s.run();
+          s.holdSaves = true;
+          await s.write(MORE, { steer: true });
+          const first = flushAgentChats();
+          await settle();
+          // the answer ends while that save is held
+          s.emit(event({ type: "text", messageId: "m", blockIndex: 0, text: "THE ANSWER" }));
+          s.emit(finished("completed"));
+          resetAgentStoreForTests();
+          if (elsewhere) useWorkspaceStore.setState({ root: "/other" });
+          s.holdSaves = false;
+          s.release();
+          await first;
+          await settle(5);
+          // never written into another vault
+          expect(s.note.includes("THE ANSWER")).toBe(!elsewhere);
+          useWorkspaceStore.setState({ root: ROOT });
+          if (elsewhere) continue;
+          await get().restoreChats(ROOT);
+          expect(JSON.stringify(get().chats[s.id]!.turns)).toContain("THE ANSWER");
+        }
       });
 
       it("a chat that comes back waits for the save that turning the agent off began", async () => {

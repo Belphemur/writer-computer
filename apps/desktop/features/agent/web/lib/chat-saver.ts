@@ -35,8 +35,10 @@ export type ChatSaver = {
   cancel(chatId: ChatId): void;
   /** Clears a cancel's sticky refusal for `chatId`: the chat is open again on this device. */
   reopen(chatId: ChatId): void;
-  /** Clears every sticky cancel and pending timer (the feature turned off and on again). */
-  reset(): void;
+  /** Writes everything that waits, after the write it waits for, and starts clean (no sticky
+   *  cancel): the feature is turned off. What waits is built now, for the chats are gone once this
+   *  returns; `mayWrite` is asked again right before a write that had to wait. */
+  finish(mayWrite: () => boolean): Promise<unknown>;
   /** Is a write scheduled, running or queued? Then the pane's text is newer than the note's. */
   pending(chatId: ChatId): boolean;
 };
@@ -76,6 +78,14 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
     return slot.inFlight;
   }
 
+  async function flushSlot(chatId: ChatId, slot: Slot): Promise<void> {
+    if (slot.timer) {
+      clearTimeout(slot.timer);
+      await run(chatId, slot);
+    }
+    await slot.inFlight;
+  }
+
   return {
     schedule(chatId, build) {
       if (cancelled.has(chatId)) return;
@@ -91,15 +101,9 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
       if (slot.timer) clearTimeout(slot.timer);
       slot.timer = setTimeout(() => void run(chatId, slot), delay);
     },
-    async flush(chatId) {
-      if (cancelled.has(chatId)) return;
-      const slot = slots.get(chatId);
-      if (!slot) return;
-      if (slot.timer) {
-        clearTimeout(slot.timer);
-        await run(chatId, slot);
-      }
-      await slot.inFlight;
+    flush(chatId) {
+      const slot = cancelled.has(chatId) ? undefined : slots.get(chatId);
+      return slot ? flushSlot(chatId, slot) : Promise.resolve();
     },
     cancel(chatId) {
       cancelled.add(chatId);
@@ -113,14 +117,17 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
     reopen(chatId) {
       cancelled.delete(chatId);
     },
-    reset() {
-      for (const slot of slots.values()) {
-        slot.cancelled = true;
-        if (slot.timer) clearTimeout(slot.timer);
-        slot.timer = null;
-      }
+    finish(mayWrite) {
+      const last = [...slots].map(([chatId, slot]) => {
+        if (slot.timer || slot.dirty) {
+          const req = slot.build();
+          slot.build = () => (mayWrite() ? req : null);
+        }
+        return flushSlot(chatId, slot);
+      });
       slots.clear();
       cancelled.clear();
+      return Promise.all(last);
     },
     pending(chatId) {
       const slot = slots.get(chatId);
