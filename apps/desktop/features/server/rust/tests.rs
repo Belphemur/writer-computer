@@ -71,12 +71,12 @@ fn app_without_dialog(
     app
 }
 
-fn app() -> tauri::App<MockRuntime> {
+pub(super) fn app() -> tauri::App<MockRuntime> {
     app_with_secrets(Box::new(MemoryBackend::default()))
 }
 
 /// `app()` plus the managed app state the desktop adopt paths use (`AppState`).
-fn server_app() -> tauri::App<MockRuntime> {
+pub(super) fn server_app() -> tauri::App<MockRuntime> {
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
     let appdata = dir.path().join("appdata");
@@ -127,11 +127,11 @@ fn save_host(
 
 static APP_DATA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn app_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn app_lock() -> std::sync::MutexGuard<'static, ()> {
     APP_DATA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn call(
+pub(super) fn call(
     app: &tauri::App<MockRuntime>,
     cmd: &str,
     args: serde_json::Value,
@@ -343,7 +343,7 @@ fn host_address_defaults_locally_and_is_required_for_a_remote_context() {
 
 /// Long enough for the first start of a script just written, on a loaded machine; the fakes that
 /// must run into it sleep far longer.
-const TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(4);
+pub(super) const TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The setup of the records of these tests, which their container is labelled with.
 const SETUP: &str = "setup-1";
@@ -390,12 +390,12 @@ fn remove_now(
     commands::remove_host_in(data, secrets, &host, delete_volumes, behind)
 }
 
-struct DockerOverrideGuard {
+pub(super) struct DockerOverrideGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl DockerOverrideGuard {
-    fn new(script: &Path) -> Self {
+    pub(super) fn new(script: &Path) -> Self {
         let lock = super::commands::DOCKER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -428,7 +428,11 @@ fn temp_hosts() -> (tempfile::TempDir, PluginSecrets) {
     (dir, secrets)
 }
 
-fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> store::HostRecord {
+pub(super) fn record_with(
+    id: &str,
+    container: Option<&str>,
+    data_volume: Option<&str>,
+) -> store::HostRecord {
     store::HostRecord {
         id: id.into(),
         name: "Studio".into(),
@@ -441,6 +445,7 @@ fn record_with(id: &str, container: Option<&str>, data_volume: Option<&str>) -> 
         container: container.map(str::to_string),
         data_volume: data_volume.map(str::to_string),
         vault_volume: None,
+        run_shape: None,
         setup: container.map(|_| SETUP.to_string()),
     }
 }
@@ -1415,6 +1420,7 @@ fn paired_record_validates_host_supplied_fields_before_storing() {
                 data_volume: Some("writer-data".into()),
                 vault_volume: Some("writer-vault".into()),
                 setup: Some(SETUP.into()),
+                run_shape: None,
             },
             None,
         )
@@ -1852,6 +1858,10 @@ exit 0
     let record = call(&app, "server_start_and_pair", json!({"input": input})).unwrap();
     assert_eq!(record["hostId"].as_str(), Some(identity.host_id.as_str()));
     assert_eq!(record["container"], "writer-server");
+    assert_eq!(
+        record["runShape"],
+        json!({"vaultSource": "writer-vault", "bind": "127.0.0.1", "port": 18445, "image": "test:1"})
+    );
     assert!(run_succeeded.exists(), "the second docker run succeeded");
     // a successful start leaves no stored failed log, so Show logs returns the live docker logs
     let live = call(
@@ -2212,7 +2222,7 @@ fn bounded_tail_keeps_the_end_on_a_char_boundary() {
     assert_eq!(commands::bounded_tail(&text, 6), "tail");
 }
 
-fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+pub(super) fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     std::fs::write(&path, script).unwrap();
@@ -3025,6 +3035,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         },
         paired_devices: 2,
         warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
+        turn_running: Some(true),
     };
     let bytes = rmp_serde::to_vec_named(&reply).unwrap();
     let parsed: control::HostInfo = rmp_serde::from_slice(&bytes).unwrap();
@@ -3305,7 +3316,7 @@ impl Drop for ClaudeProgramGuard {
     }
 }
 
-fn wait_for(timeout: std::time::Duration, mut check: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(timeout: std::time::Duration, mut check: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if check() {
@@ -3525,12 +3536,14 @@ fn login_start_refuses_non_claude_backends() {
     assert!(err.contains("unknown backend"), "{err}");
 }
 
-/// A6: the host stores the paired device before it writes `PairIssued`, so a host that closes
-/// right after `PairIssued` must still leave the desktop paired with the token stored.
-#[test]
-fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued() {
-    let _g = app_lock();
-    let app = app();
+/// The token [`host_that_pairs`] gives.
+fn issued_token() -> String {
+    "a".repeat(64)
+}
+
+/// A host that pairs with the first desktop that asks, and closes: its address, its certificate's
+/// pin, and the thread it runs on.
+fn host_that_pairs() -> (String, String, std::thread::JoinHandle<()>) {
     let host_dir = tempfile::tempdir().unwrap();
     let identity = {
         let _g = crate::device::lock_globals();
@@ -3540,10 +3553,7 @@ fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued()
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let pin = identity.pin.clone();
     let config = crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
-    let token = "a".repeat(64);
-    let token_for_wire = token.clone();
     let server = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3569,7 +3579,7 @@ fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued()
                 &mut tls,
                 &crate::control::protocol::ControlFrame::PairIssued(
                     crate::control::protocol::PairIssued {
-                        token: token_for_wire,
+                        token: issued_token(),
                         device_id: "host-device-1".into(),
                     },
                 ),
@@ -3579,6 +3589,16 @@ fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued()
             // drop immediately: no host.info answer
         })
     });
+    (addr, identity.pin, server)
+}
+
+/// A6: the host stores the paired device before it writes `PairIssued`, so a host that closes
+/// right after `PairIssued` must still leave the desktop paired with the token stored.
+#[test]
+fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued() {
+    let _g = app_lock();
+    let app = app();
+    let (addr, pin, server) = host_that_pairs();
     let stored = call(
         &app,
         "server_pair",
@@ -3602,9 +3622,54 @@ fn pairing_stores_the_host_and_token_even_if_the_host_closes_after_pair_issued()
     let secret = crate::features::server::store::host_secret(&secrets, "host-id-1")
         .unwrap()
         .expect("the token was stored with the host record");
-    assert_eq!(secret.token, token);
-    assert_eq!(secret.pin, identity.pin);
+    assert_eq!(secret.token, issued_token());
+    assert_eq!(secret.pin, pin);
     let _ = data;
+}
+
+/// A server set up on another machine is one like any other: its container is labelled with the id
+/// its record keeps, and the record says how it was made, so this desktop updates it.
+#[test]
+fn a_server_set_up_on_another_machine_knows_its_container_and_how_it_was_made() {
+    let (addr, pin, server) = host_that_pairs();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("docker.log");
+    let host_id = PAIR_LINE.split(' ').next().unwrap();
+    let docker = fake_docker_running(
+        dir.path(),
+        &log,
+        &format!(
+            r#"case "$*" in
+  "context "*) echo ssh://me@studio; exit 0;;
+  *"serve pair"*) echo '{host_id} {pin} PAIRCODE12345678'; exit 0;;
+esac"#
+        ),
+    );
+    let _guard = DockerOverrideGuard::new(&docker);
+    let _app_guard = app_lock();
+    let app = app();
+    let mut input = start_input(&addr);
+    input["input"]["context"] = json!("studio-box");
+    input["input"]["image"] = json!(null);
+    call(&app, "server_start_and_pair", input).unwrap();
+    server.join().unwrap();
+    let data = app.path().app_data_dir().unwrap();
+    let hosts = store::load(&data).unwrap();
+    let [host] = hosts.as_slice() else {
+        panic!("{hosts:?}");
+    };
+    let setup = host.setup.as_deref().unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let run = logged.lines().find(|l| l.starts_with("run ")).unwrap();
+    let label = format!("--label {}={setup} ", commands::SETUP_LABEL);
+    assert!(run.contains(&label), "{run}");
+    assert_eq!(host.context.as_deref(), Some("studio-box"));
+    assert_eq!(
+        commands::behind(host).unwrap(),
+        super::questions::Behind::Own
+    );
+    assert!(super::update::update_info(host).managed);
+    assert!(!store::is_unfinished_setup(&data, setup).unwrap());
 }
 
 /// S10: a pairing record that could not be stored revokes the issued device using the desktop's
@@ -4328,8 +4393,12 @@ impl GiveReply {
     }
 }
 
-struct ControlStub {
-    addr: std::net::SocketAddr,
+pub(super) struct ControlStub {
+    pub(super) addr: std::net::SocketAddr,
+    /// The answer to `host.info`, an empty one while there is none.
+    pub(super) info: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    /// Every connection is dropped while this file is not there.
+    pub(super) up_with: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     give: std::sync::Arc<std::sync::Mutex<GiveReply>>,
     /// The command it takes and never answers.
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
@@ -4342,7 +4411,7 @@ struct ControlStub {
 }
 
 impl ControlStub {
-    fn start(
+    pub(super) fn start(
         identity: &crate::control::identity::ControlIdentity,
         take_reply: Option<crate::control::protocol::OwnershipTakeReply>,
     ) -> Self {
@@ -4369,6 +4438,10 @@ impl ControlStub {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let give = std::sync::Arc::new(std::sync::Mutex::new(GiveReply::Accept));
         let give_thread = std::sync::Arc::clone(&give);
+        let info = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let info_thread = std::sync::Arc::clone(&info);
+        let up_with = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let up_with_thread = std::sync::Arc::clone(&up_with);
         let unanswered = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
         let subs_thread = std::sync::Arc::clone(&subscribes);
@@ -4394,12 +4467,17 @@ impl ControlStub {
                     let Ok(Ok((stream, _))) = accepted else {
                         continue;
                     };
+                    let up_with = up_with_thread.lock().unwrap().clone();
+                    if up_with.is_some_and(|file| !file.exists()) {
+                        continue;
+                    }
                     // every connection on its own task: the persistent connection never keeps a
                     // one-shot call waiting
                     let acceptor = acceptor.clone();
                     let host_id = host_id.clone();
                     let take_reply = take_reply.clone();
                     let give_thread = std::sync::Arc::clone(&give_thread);
+                    let info_thread = std::sync::Arc::clone(&info_thread);
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
@@ -4535,6 +4613,14 @@ impl ControlStub {
                                                 ),
                                             ),
                                         }
+                                    } else if let Some(info) = info_thread
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .filter(|_| cmd == "host.info")
+                                    {
+                                        crate::ipc::protocol::to_wire(info)
+                                            .map_err(crate::control::protocol::ControlError::from)
                                     } else if cmd == "credentials.delete" {
                                         Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
                                             "note": "Take the setting out by hand."
@@ -4581,6 +4667,8 @@ impl ControlStub {
         });
         Self {
             addr,
+            info,
+            up_with,
             give,
             unanswered,
             subscribes,
@@ -4602,7 +4690,7 @@ impl Drop for ControlStub {
     }
 }
 
-fn server_registry(
+pub(super) fn server_registry(
     app: &tauri::App<MockRuntime>,
 ) -> Option<std::sync::Arc<connections::ConnectionRegistry>> {
     crate::features::state_of::<tauri::test::MockRuntime, connections::ConnectionRegistry>(
@@ -4611,7 +4699,7 @@ fn server_registry(
     )
 }
 
-fn stub_identity(dir: &Path) -> crate::control::identity::ControlIdentity {
+pub(super) fn stub_identity(dir: &Path) -> crate::control::identity::ControlIdentity {
     crate::device::identity_pinned(dir).unwrap();
     crate::control::identity::load_or_create(dir).unwrap()
 }
@@ -7951,6 +8039,7 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
                 data_volume: Some("writer-data".into()),
                 vault_volume: Some("writer-vault".into()),
                 setup: Some("setup-b".into()),
+                run_shape: None,
             },
             None,
         )

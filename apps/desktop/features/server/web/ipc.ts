@@ -6,33 +6,13 @@ import manifest from "../feature.json";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
-/** The one list of what this page is built for and the generated bindings do not carry yet, by the
- *  names the bindings will have. The page works without each: a missing command hides its button, a
- *  missing field its control or its label. Once `bindings.ts` has an entry, delete it here. */
-interface Later {
-  commands: {
-    /** Replace a host's container with this app's image, on the same volumes, port and context. */
-    serverUpdateHost: (id: string) => Promise<unknown>;
-  };
-  HostCheck: {
-    /** The host runs another Writer version than this app's own image. */
-    updateAvailable?: boolean | null;
-  };
-}
-/** A command the bindings already have keeps their signature, so a call that does not fit it is a
- *  type error. */
-type LaterCommands = {
-  [K in keyof Later["commands"]]?: K extends keyof typeof commands
-    ? (typeof commands)[K]
-    : Later["commands"][K];
-};
-const later: LaterCommands = commands as LaterCommands;
-export const updateHost = later.serverUpdateHost ?? null;
+/** The volumes of a server that is set up here: its data, and its vault when no folder is given. */
+export { dataVolume, vaultVolume } from "./bindings";
 
 export type HostRecord = wire.HostRecord;
 export type HostSummary = wire.HostSummary;
 export type HostPatch = wire.HostPatch;
-export type HostCheck = wire.HostCheck & Later["HostCheck"];
+export type HostCheck = wire.HostCheck;
 export type HostInfo = wire.HostInfo;
 export type HostAgent = wire.HostAgent;
 export type LogLine = wire.LogLine;
@@ -40,6 +20,13 @@ export type ServerDevice = wire.ServerDevice;
 export type DockerInfo = wire.DockerInfo;
 export type DockerContext = wire.DockerContext;
 export type StartServerInput = wire.StartServerInput;
+export type StartPhase = wire.StartPhase;
+export type RemoteStep = wire.RemoteStep;
+export type StartProgress = wire.StartProgress;
+export type RemoteFailure = wire.RemoteFailure;
+export type RemoteCheck = wire.RemoteCheck;
+export type RemoteProgress = wire.RemoteProgress;
+export type UpdateInfo = wire.UpdateInfo;
 export type AgentsInstallReply = wire.AgentsInstallReply;
 export type FollowSnapshot = wire.FollowSnapshot;
 export type FollowSubscribeReply = wire.FollowSubscribeReply;
@@ -98,18 +85,25 @@ export const loginInput = (loginId: string, line: string) =>
 export const loginStop = (loginId: string) => commands.serverLoginStop(loginId);
 export type LoginOutput = wire.LoginOutput;
 export type LoginFinished = wire.LoginFinished;
-export type StartPhase = wire.StartPhase;
 export type StartOf = wire.StartOf;
 const setupEvents = featureEvents<{
   "login-output": wire.LoginOutput;
   "login-finished": wire.LoginFinished;
   "start-progress": wire.StartProgress;
+  "remote-progress": wire.RemoteProgress;
   "hosts-changed": null;
 }>(manifest.id);
 export const listenLoginOutput = (fn: (p: wire.LoginOutput) => void) =>
   setupEvents.listen("login-output", fn);
 export const listenLoginFinished = (fn: (p: wire.LoginFinished) => void) =>
   setupEvents.listen("login-finished", fn);
+export const listenRemoteProgress = (fn: (p: wire.RemoteProgress) => void) =>
+  setupEvents.listen("remote-progress", fn);
+export const remoteCheck = (run: string, input: wire.RemoteInput) =>
+  commands.serverRemoteCheck(run, input);
+export const remoteCancel = (run: string) => commands.serverRemoteCancel(run);
+export const updateInfo = (id: string) => commands.serverUpdateInfo(id);
+export const updateHost = (id: string) => commands.serverUpdateHost(id);
 export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
   setupEvents.listen("start-progress", fn);
 /** The stored servers changed, or an operation on one began or ended (`HostSummary.operation`). */

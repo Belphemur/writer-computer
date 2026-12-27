@@ -42,10 +42,25 @@ pub struct HostRecord {
     /// host" with volume deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_volume: Option<String>,
+    /// How this desktop made the container; absent for a server the user set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_shape: Option<RunShape>,
     /// The id of the setup that made the container, which its label names too: a container of that
     /// name with another label is another server's. Absent on a record from before the label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
+}
+
+/// What it takes to make a container again, beside what the record says anyway (its context, its
+/// name, its data volume and its setup): written once, by the setup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RunShape {
+    /// The vault folder on the Docker machine, or the vault volume's name.
+    pub vault_source: String,
+    pub bind: String,
+    pub port: u16,
+    pub image: String,
 }
 
 /// Where a setup put a server in Docker, and what it made for it: all of it on a record, or none.
@@ -56,6 +71,7 @@ pub struct Place {
     pub data_volume: Option<String>,
     pub vault_volume: Option<String>,
     pub setup: Option<String>,
+    pub run_shape: Option<RunShape>,
 }
 
 impl HostRecord {
@@ -65,6 +81,7 @@ impl HostRecord {
         self.data_volume = place.data_volume;
         self.vault_volume = place.vault_volume;
         self.setup = place.setup;
+        self.run_shape = place.run_shape;
     }
 
     /// The container Writer started for this server; `None` for a server added by hand.
@@ -120,6 +137,7 @@ pub struct HostSummary {
 #[serde(rename_all = "lowercase")]
 pub enum HostOperation {
     Starting,
+    Updating,
     Stopping,
     Removing,
 }
@@ -210,6 +228,9 @@ pub struct HostsFile {
     /// a quit cut off left a container no record names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setups: Vec<String>,
+    /// Keys this version does not know, written back as they were.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl HostsFile {
@@ -743,6 +764,7 @@ mod tests {
             container: None,
             data_volume: None,
             vault_volume: None,
+            run_shape: None,
             setup: None,
         }
     }
@@ -757,6 +779,12 @@ mod tests {
             data_volume: Some("writer-data".into()),
             vault_volume: Some("writer-vault".into()),
             setup: Some(setup.into()),
+            run_shape: Some(RunShape {
+                vault_source: "writer-vault".into(),
+                bind: "127.0.0.1".into(),
+                port: 8443,
+                image: "example.test/writer:1".into(),
+            }),
         });
         host
     }
@@ -809,6 +837,17 @@ mod tests {
         }
         remove(dir.path(), "host-1").unwrap();
         assert!(load(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_write_keeps_the_keys_it_does_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(path(dir.path()), r#"{"hosts":[],"later":{"a":1}}"#).unwrap();
+        upsert(dir.path(), record("host-1")).unwrap();
+        let raw = std::fs::read(path(dir.path())).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(raw["later"]["a"], 1);
+        assert!(raw["hosts"][0].get("runShape").is_none());
     }
 
     #[test]

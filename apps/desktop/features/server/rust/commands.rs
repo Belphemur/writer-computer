@@ -10,6 +10,7 @@ use super::control::{
 };
 use super::questions::{self, Behind, Question};
 use super::store::{self, normalized_context, HostRecord, HostSummary};
+use super::update::start_container;
 use crate::commands::blocking;
 use crate::control::commands::{
     CredentialsDeleteReply, ListedSecret, SecretsDeleteArgs, SecretsPutArgs,
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, Runtime};
 
-fn app_data<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, AppError> {
+pub(super) fn app_data<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, AppError> {
     app.path()
         .app_data_dir()
         .map_err(|_| AppError::Io("the app data folder is not available".into()))
@@ -76,8 +77,15 @@ fn device_identity<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(String, Str
     Ok((id, crate::device::name()))
 }
 
-fn io_err(e: String) -> AppError {
+pub(super) fn io_err(e: String) -> AppError {
     AppError::Io(e)
+}
+
+/// The record of the server `id`.
+pub(super) fn stored_host(data: &Path, id: &str) -> Result<HostRecord, AppError> {
+    store::find(data, id)
+        .map_err(io_err)?
+        .ok_or_else(|| AppError::NotFound("host".into()))
 }
 
 fn text_field(value: &str, max: usize, what: &str) -> Result<String, String> {
@@ -102,7 +110,7 @@ fn validate_key_field(value: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_container_name(name: &str) -> Result<(), String> {
+pub(super) fn validate_container_name(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     let mut chars = trimmed.chars();
     if trimmed.is_empty()
@@ -115,7 +123,7 @@ fn validate_container_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_volume_name(name: &str) -> Result<(), String> {
+pub(super) fn validate_volume_name(name: &str) -> Result<(), String> {
     validate_container_name(name).map_err(|_| "the volume name is invalid".into())
 }
 
@@ -131,7 +139,7 @@ fn validate_context(context: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_image(image: &str) -> Result<(), String> {
+pub(super) fn validate_image(image: &str) -> Result<(), String> {
     let trimmed = image.trim();
     if trimmed.is_empty()
         || trimmed.len() > 256
@@ -516,7 +524,7 @@ pub async fn server_host_remove<R: Runtime>(
     .await
 }
 
-fn stored_connection<R: Runtime>(
+pub(super) fn stored_connection<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
 ) -> Result<(HostRecord, String, String, String, String), AppError> {
@@ -750,6 +758,7 @@ fn paired_record(host_id: &str, name: &str, address: &str) -> HostRecord {
         data_volume: None,
         vault_volume: None,
         setup: None,
+        run_shape: None,
     }
 }
 
@@ -997,9 +1006,18 @@ pub(crate) fn store_failed_reason(
     container: &str,
     reason: &str,
 ) {
-    if container_is_managed(data, container, context) {
-        return;
+    if !container_is_managed(data, container, context) {
+        keep_failed_reason(data, context, container, reason);
     }
+}
+
+/// [`store_failed_reason`] whoever the container belongs to: a failed update is about a host's own.
+pub(super) fn keep_failed_reason(
+    data: &Path,
+    context: Option<&str>,
+    container: &str,
+    reason: &str,
+) {
     let redacted = crate::logging::redact(reason);
     let reason = bounded_tail(&redacted, 2048);
     if reason.is_empty() {
@@ -1048,10 +1066,16 @@ pub async fn server_container_logs<R: Runtime>(
         }
         // A failed start's stored logs/reason are that attempt's diagnosis: return them before
         // any Docker call, so a pre-existing or unrelated container is never read for it.
+        // A host's own container is read too: what is stored is an update that failed, and the
+        // old version runs again.
+        let mut before = String::new();
         if let Ok(data) = app_data(&app) {
             if let Ok(Some(text)) = store::failed_logs(&data, &container, context_norm) {
                 if !text.is_empty() {
-                    return Ok(text);
+                    if !container_is_managed(&data, &container, context_norm) {
+                        return Ok(text);
+                    }
+                    before = format!("The start that failed:\n{}\n\nNow:\n", text.trim_end());
                 }
             }
         }
@@ -1059,8 +1083,12 @@ pub async fn server_container_logs<R: Runtime>(
         let live = docker_run(context_norm, &args, Duration::from_secs(30));
         if let Ok(out) = &live {
             if out.ok() {
-                return Ok(combined_log_text(out.stdout.clone(), &out.stderr));
+                let live = combined_log_text(out.stdout.clone(), &out.stderr);
+                return Ok(before + live.as_str());
             }
+        }
+        if !before.is_empty() {
+            return Ok(before);
         }
         match live {
             Ok(_) => Err(AppError::Refused(
@@ -1697,7 +1725,7 @@ pub(crate) fn output_is_name_conflict(out: &crate::process_run::Output) -> bool 
 }
 
 /// What Docker said when it failed, redacted and bounded.
-fn docker_reason(out: &crate::process_run::Output) -> String {
+pub(super) fn docker_reason(out: &crate::process_run::Output) -> String {
     let said = if out.stderr.trim().is_empty() {
         &out.stdout
     } else {
@@ -1706,14 +1734,16 @@ fn docker_reason(out: &crate::process_run::Output) -> String {
     bounded_tail(&crate::logging::redact(said), 2048).to_string()
 }
 
+/// How Docker says that its daemon is not running, in lower case.
+pub(super) const NO_DAEMON: &[&str] = &[
+    "cannot connect to the docker daemon",
+    "is the docker daemon running",
+    "failed to connect to the docker api",
+];
+
 /// The error of a Docker command that ran and failed: `what`, with Docker's own reason. A daemon
 /// that is not running is the one case the user can fix at once, so it says how.
-fn docker_failure(what: &str, out: &crate::process_run::Output) -> AppError {
-    const NO_DAEMON: [&str; 3] = [
-        "cannot connect to the docker daemon",
-        "is the docker daemon running",
-        "failed to connect to the docker api",
-    ];
+pub(super) fn docker_failure(what: &str, out: &crate::process_run::Output) -> AppError {
     let reason = docker_reason(out);
     let lower = reason.to_lowercase();
     AppError::Refused(if NO_DAEMON.iter().any(|m| lower.contains(m)) {
@@ -1735,7 +1765,13 @@ fn container_exists(docker: &Docker, container: &str) -> Result<bool, AppError> 
 
 /// How Docker says that a container is not there. Never "no such" alone: a machine whose name does
 /// not resolve ("no such host") says nothing about its containers.
-const NO_CONTAINER: &[&str] = &["no such container", "no such object"];
+pub(super) const NO_CONTAINER: &[&str] = &["no such container", "no such object"];
+pub(super) const NO_VOLUME: &[&str] = &["no such volume"];
+
+/// The longest one look at a container or a volume takes.
+pub(super) const LOOK: Duration = Duration::from_secs(10);
+/// The longest one start, stop, removal or `docker run` takes.
+pub(super) const STEP: Duration = Duration::from_secs(60);
 
 /// Who made a container, as its label says ([`SETUP_LABEL`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -1751,7 +1787,7 @@ enum Maker {
 fn maker_of(docker: &Docker, container: &str) -> Result<Maker, AppError> {
     let format = format!("{{{{index .Config.Labels \"{SETUP_LABEL}\"}}}}");
     let args = ["inspect", "-f", &format, "--type", "container", container].map(String::from);
-    let out = docker.run(&args, Duration::from_secs(10))?;
+    let out = docker.run(&args, LOOK)?;
     if !out.ok() {
         return if docker_step_ok(&out, NO_CONTAINER) {
             Ok(Maker::Gone)
@@ -1787,7 +1823,7 @@ fn behind_in(docker: &Docker, host: &HostRecord) -> Result<Behind, AppError> {
 }
 
 /// Refused when the container `host` names is another server's now.
-fn is_not_anothers(docker: &Docker, host: &HostRecord) -> Result<(), AppError> {
+pub(super) fn is_not_anothers(docker: &Docker, host: &HostRecord) -> Result<(), AppError> {
     match behind_in(docker, host)? {
         Behind::Other => Err(AppError::Refused(format!(
             "The container {} belongs to another server now. Nothing was done to it.",
@@ -1801,7 +1837,7 @@ fn is_not_anothers(docker: &Docker, host: &HostRecord) -> Result<(), AppError> {
 /// "already gone" message for the object kind (`No such container`/`No such volume`). A missing
 /// container or volume is success so a retried Remove reaches `remove_host_and_secret`; any real
 /// error still surfaces.
-fn docker_step_ok(out: &crate::process_run::Output, missing_markers: &[&str]) -> bool {
+pub(super) fn docker_step_ok(out: &crate::process_run::Output, missing_markers: &[&str]) -> bool {
     if out.ok() {
         return true;
     }
@@ -1814,7 +1850,7 @@ fn docker_step_ok(out: &crate::process_run::Output, missing_markers: &[&str]) ->
 /// Whether the record names the Docker context its container lives in. Records written before
 /// contexts were pinned do not (issue #121 S2, decision 4): the default context they fall back to
 /// is a guess.
-fn has_context(host: &HostRecord) -> bool {
+pub(super) fn has_context(host: &HostRecord) -> bool {
     host.context
         .as_deref()
         .is_some_and(|c| !c.trim().is_empty())
@@ -1822,7 +1858,7 @@ fn has_context(host: &HostRecord) -> bool {
 
 /// Stop or remove the host's container, unless it is another server's now. "No such container" is
 /// success only in a recorded context: in a guessed one the server may still run on another machine.
-fn container_step(
+pub(super) fn container_step(
     host: &HostRecord,
     container: &str,
     args: &[String],
@@ -1830,7 +1866,7 @@ fn container_step(
 ) -> Result<(), AppError> {
     let docker = Docker::of(host);
     is_not_anothers(&docker, host)?;
-    let out = docker.run(args, Duration::from_secs(60))?;
+    let out = docker.run(args, STEP)?;
     if out.ok() {
         return Ok(());
     }
@@ -1844,7 +1880,7 @@ fn container_step(
 }
 
 /// What to say when `out` is Docker finding no `container` in a context that was only guessed.
-fn not_in_guessed_context(
+pub(super) fn not_in_guessed_context(
     host: &HostRecord,
     container: &str,
     out: &crate::process_run::Output,
@@ -1857,7 +1893,7 @@ fn not_in_guessed_context(
     })
 }
 
-fn docker_program() -> Result<PathBuf, AppError> {
+pub(super) fn docker_program() -> Result<PathBuf, AppError> {
     #[cfg(test)]
     if let Some(path) = DOCKER_PROGRAM_OVERRIDE
         .lock()
@@ -1882,14 +1918,21 @@ pub fn server_image_for(version: &str) -> String {
 
 /// The version of this build: `WRITER_BUILD_VERSION` set by the release workflow (the tag ref),
 /// else the Cargo package version (base `X.Y.Z`).
-fn build_version() -> &'static str {
+pub(super) fn build_version() -> &'static str {
     option_env!("WRITER_BUILD_VERSION")
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
-/// Why the published server image cannot run on a Docker machine, from `docker info`'s
+/// The argv whose output [`image_unsupported_on`] reads.
+pub(super) fn docker_info_args() -> Vec<String> {
+    ["info", "--format", "{{.OperatingSystem}}|{{.Architecture}}"]
+        .map(String::from)
+        .to_vec()
+}
+
+/// Why the published server image cannot run on a Docker machine, from [`docker_info_args`]'
 /// `<operating system>|<architecture>`: the image is built for x86_64 only, and a plain ARM Linux
 /// host restarts it for ever ("exec format error"). Docker Desktop and OrbStack emulate x86_64.
 pub(crate) fn image_unsupported_on(info: &str) -> Option<String> {
@@ -1942,6 +1985,14 @@ pub(crate) fn is_local_endpoint(endpoint: Option<&str>) -> bool {
     matches!(endpoint, Some(e) if e.starts_with("unix://") || e.starts_with("npipe://"))
 }
 
+/// The argv that prints the endpoint of the context `name`.
+pub(super) fn context_endpoint_args(name: &str) -> Vec<String> {
+    let format = "{{.Endpoints.docker.Host}}";
+    ["context", "inspect", name, "--format", format]
+        .map(String::from)
+        .to_vec()
+}
+
 /// Resolve whether the pinned Docker context `context` is local, from its endpoint (Rust owns the
 /// one rule so the dialog's `local` flag and the start command agree).
 pub(crate) fn context_is_local(context: &str) -> bool {
@@ -1956,15 +2007,7 @@ pub(crate) fn context_is_local(context: &str) -> bool {
     {
         return false;
     }
-    let args = [
-        "context",
-        "inspect",
-        &name,
-        "--format",
-        "{{.Endpoints.docker.Host}}",
-    ]
-    .map(String::from);
-    match docker_run_raw(&args, Duration::from_secs(10)) {
+    match docker_run_raw(&context_endpoint_args(&name), Duration::from_secs(10)) {
         Ok(out) if out.ok() => {
             let endpoint = out.stdout.lines().next().unwrap_or("").trim();
             is_local_endpoint((!endpoint.is_empty()).then_some(endpoint))
@@ -2031,7 +2074,7 @@ pub(crate) fn resolve_current_context() -> Result<String, AppError> {
 
 /// Run Docker against the pinned context, including Docker's `default`: an ambient setting or a
 /// switched current context must never retarget Stop/Remove/Delete volumes (B3).
-fn docker_run(
+pub(super) fn docker_run(
     context: Option<&str>,
     args: &[String],
     timeout: Duration,
@@ -2041,7 +2084,7 @@ fn docker_run(
 
 /// Docker in one context, for calls that `stop` ends at once.
 #[derive(Clone)]
-struct Docker {
+pub(super) struct Docker {
     context: Option<String>,
     stop: CancelToken,
 }
@@ -2055,11 +2098,11 @@ impl Docker {
         }
     }
 
-    fn of(host: &HostRecord) -> Self {
+    pub(super) fn of(host: &HostRecord) -> Self {
         Self::in_context(host.context.as_deref())
     }
 
-    fn run(
+    pub(super) fn run(
         &self,
         args: &[String],
         timeout: Duration,
@@ -2081,39 +2124,49 @@ fn docker_run_raw(
     docker_run_until(args, timeout, &CancelToken::default())
 }
 
-/// The one Docker runner: bounded, and ambient Docker overrides never reach the CLI. Only the
-/// commands about the contexts themselves call it directly: `--context` would win over the
-/// selected context they ask for.
+/// The one Docker runner, with nothing pinned. Only the commands about the contexts themselves call
+/// it directly: `--context` would win over the selected context they ask for.
 fn docker_run_until(
     args: &[String],
     timeout: Duration,
     stop: &CancelToken,
 ) -> Result<crate::process_run::Output, AppError> {
-    let program = docker_program()?;
-    let mut cmd = std::process::Command::new(&program);
-    crate::host_env::apply(&mut cmd);
-    cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let opts = crate::process_run::RunOptions::new(docker_timeout(timeout)).max_out(256 * 1024);
-    let finished = crate::process_run::run_to_end(
-        &crate::features::scope::Spawner::detached().with_token(stop.clone()),
-        cmd,
-        &opts,
-        crate::process_run::Keep::Ends,
-    )
-    .map_err(|e| match e {
+    let spawner = crate::features::scope::Spawner::detached().with_token(stop.clone());
+    run_bounded(&docker_program()?, &spawner, args, timeout).map_err(|e| match e {
         crate::process_run::RunError::Absent => AppError::Refused("Docker not found".into()),
         crate::process_run::RunError::Timeout => {
             AppError::Refused("Docker did not answer in time".into())
         }
         crate::process_run::RunError::Cancelled => AppError::Refused("Docker was stopped".into()),
         crate::process_run::RunError::Io(_) => AppError::Refused("Docker could not start".into()),
-    })?;
+    })
+}
+
+/// A `docker` or `ssh` command: arguments as a list, and ambient Docker overrides never reach it.
+pub(super) fn cli_command(program: &Path, args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    crate::host_env::apply(&mut cmd);
+    cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+    cmd.args(args);
+    cmd
+}
+
+/// The one runner of the `docker` and `ssh` CLIs, with a time and a size limit.
+pub(super) fn run_bounded(
+    program: &Path,
+    spawner: &crate::features::scope::Spawner,
+    args: &[String],
+    timeout: Duration,
+) -> Result<crate::process_run::Output, crate::process_run::RunError> {
+    let mut cmd = cli_command(program, args);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let opts = crate::process_run::RunOptions::new(docker_timeout(timeout)).max_out(256 * 1024);
+    let keep = crate::process_run::Keep::Ends;
+    let finished = crate::process_run::run_to_end(spawner, cmd, &opts, keep)?;
     if finished.timed_out {
-        return Err(AppError::Refused("Docker did not answer in time".into()));
+        return Err(crate::process_run::RunError::Timeout);
     }
     Ok(finished.output)
 }
@@ -2297,7 +2350,7 @@ pub(crate) fn vault_target(
             let volume = vault_volume
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "writer-vault".into());
+                .unwrap_or_else(|| VAULT_VOLUME.into());
             validate_volume_name(&volume)?;
             Ok((volume.clone(), Some(volume)))
         }
@@ -2328,11 +2381,7 @@ pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String)
 /// one) never overwrites stored logs. Returns whether the container's own logs were captured.
 pub(crate) fn capture_failed_logs(data: &Path, context: Option<&str>, container: &str) -> bool {
     let mut captured = false;
-    if let Ok(logs) = docker_run(
-        context,
-        &docker_logs_args(container, Some(200)),
-        Duration::from_secs(10),
-    ) {
+    if let Ok(logs) = docker_run(context, &docker_logs_args(container, Some(200)), LOOK) {
         if logs.ok() {
             let text = combined_log_text(logs.stdout, &logs.stderr);
             // A `created` container's `docker logs` exits 0 with no output: that is not a capture,
@@ -2360,7 +2409,7 @@ fn remove_container(context: Option<&str>, container: &str) -> bool {
     let mut gone = false;
     for args in [docker_stop_args(container), docker_remove_args(container)] {
         gone = false;
-        match docker_run(context, &args, Duration::from_secs(60)) {
+        match docker_run(context, &args, STEP) {
             Ok(out) if docker_step_ok(&out, NO_CONTAINER) => gone = true,
             Ok(out) => log::warn!(
                 target: "server",
@@ -2385,9 +2434,25 @@ pub(crate) const START_PROGRESS: &str = "server:start-progress";
 #[serde(rename_all = "kebab-case")]
 pub enum StartPhase {
     Pull,
+    /// Of an update: the old container stops.
+    Stop,
     Start,
     OpenVault,
     Pair,
+    /// An update failed: the old version is started again.
+    Restore,
+}
+
+/// The data volume of a server set up here, unless its input names another.
+pub(crate) const DATA_VOLUME: &str = "writer-data";
+/// The vault volume of a server set up here without a vault folder, unless its input names another.
+pub(crate) const VAULT_VOLUME: &str = "writer-vault";
+
+/// The time zone a new container gets: this computer's.
+pub(super) fn this_zone() -> Option<String> {
+    crate::local_time::system_name()
+        .inspect_err(|e| log::warn!(target: "server", "the server runs in UTC: {e}"))
+        .ok()
 }
 
 /// The payload of [`START_PROGRESS`].
@@ -2409,7 +2474,7 @@ pub enum StartOf {
 }
 
 /// What an operation on `host` holds: the record, and the container it names.
-fn operation_keys(host: &HostRecord) -> Vec<OperationKey> {
+pub(super) fn operation_keys(host: &HostRecord) -> Vec<OperationKey> {
     let mut keys = vec![OperationKey::Host(host.id.clone())];
     keys.extend(
         host.container_name()
@@ -2418,7 +2483,7 @@ fn operation_keys(host: &HostRecord) -> Vec<OperationKey> {
     keys
 }
 
-fn container_key(context: Option<&str>, container: &str) -> OperationKey {
+pub(super) fn container_key(context: Option<&str>, container: &str) -> OperationKey {
     OperationKey::Container {
         context: pinned_context(context),
         name: container.trim().to_string(),
@@ -2426,7 +2491,7 @@ fn container_key(context: Option<&str>, container: &str) -> OperationKey {
 }
 
 /// Tells the window that asked for a start what it is doing.
-struct Progress<R: Runtime> {
+pub(super) struct Progress<R: Runtime> {
     app: tauri::AppHandle<R>,
     window: String,
     of: StartOf,
@@ -2444,7 +2509,7 @@ impl<R: Runtime> Clone for Progress<R> {
 }
 
 impl<R: Runtime> Progress<R> {
-    fn at(&self, phase: StartPhase) {
+    pub(super) fn at(&self, phase: StartPhase) {
         let progress = StartProgress {
             phase,
             of: self.of.clone(),
@@ -2458,34 +2523,32 @@ impl<R: Runtime> Progress<R> {
 /// Why a start ended when a Stop ended it. Inside a start only: the command answers `None`.
 const STOPPED: &str = "Stopped by you.";
 
-/// The one way a server's container is started, new or stopped: its steps are told to the window
-/// that asked, and nothing else is done to the same server while it runs, except a Stop, which ends
-/// it: every wait of it returns at once, and it answers that it was stopped.
-struct Start<'a, R: Runtime> {
-    app: &'a tauri::AppHandle<R>,
-    progress: Progress<R>,
-    docker: Docker,
-    container: &'a str,
-    only: super::connections::Operating,
+/// The one way a server's container is started, new, stopped or in the place of an older one
+/// (`update.rs`): its steps are told to the window that asked, and nothing else is done to the same
+/// server while it runs, except a Stop, which ends it: every wait of it returns at once, and it
+/// answers that it was stopped.
+pub(super) struct Start<'a, R: Runtime> {
+    pub(super) app: &'a tauri::AppHandle<R>,
+    pub(super) progress: Progress<R>,
+    /// Every call of it ends with a Stop.
+    pub(super) docker: Docker,
+    pub(super) container: &'a str,
+    pub(super) only: super::connections::Operating,
 }
 
 impl<'a, R: Runtime> Start<'a, R> {
     /// `host`: the record of the server, which a new one does not have yet.
-    fn begin(
+    pub(super) fn begin(
         app: &'a tauri::AppHandle<R>,
         window: &str,
+        what: Operation,
         context: Option<&str>,
         container: &'a str,
         host: Option<&HostRecord>,
     ) -> Result<Self, AppError> {
-        let (what, keys, of) = match host {
-            Some(host) => (
-                Operation::Start,
-                operation_keys(host),
-                StartOf::HostId(host.id.clone()),
-            ),
+        let (keys, of) = match host {
+            Some(host) => (operation_keys(host), StartOf::HostId(host.id.clone())),
             None => (
-                Operation::SetUp,
                 vec![container_key(context, container)],
                 StartOf::Context(pinned_context(context)),
             ),
@@ -2507,41 +2570,52 @@ impl<'a, R: Runtime> Start<'a, R> {
         })
     }
 
-    /// `docker run` or `docker start`.
-    fn run(&self, args: &[String]) -> Result<crate::process_run::Output, AppError> {
-        self.progress.at(StartPhase::Start);
-        self.docker.run(args, Duration::from_secs(60))
+    /// Asks the server once, on a thread of its own, until a Stop.
+    pub(super) fn ask<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce() -> Result<T, AskFailed> + Send + 'static,
+    ) -> Result<T, AskFailed> {
+        connections_of(self.app)
+            .map_err(AskFailed::Refused)?
+            .ask_until_stopped(&self.only.stop, ask)
+            .unwrap_or_else(|| Err(AskFailed::Again("the server could not be asked".into())))
     }
 
-    /// [`when_up`], which is mostly the vault being opened. `ask` runs on a thread of its own.
-    fn wait<T: Send + 'static>(
+    /// [`when_up`], shown as `phase`: it is mostly the vault being opened.
+    pub(super) fn wait<T: Send + 'static>(
         &self,
+        phase: StartPhase,
         restarts: u32,
         ask: impl Fn() -> Result<T, AskFailed> + Send + Sync + 'static,
     ) -> Result<T, AppError> {
-        self.progress.at(StartPhase::OpenVault);
+        self.progress.at(phase);
         let ask = Arc::new(ask);
         when_up(self, restarts, || {
             let ask = Arc::clone(&ask);
-            connections_of(self.app)
-                .map_err(AskFailed::Refused)?
-                .ask_until_stopped(&self.only.stop, move || ask())
-                .unwrap_or_else(|| Err(AskFailed::Again("the server could not be asked".into())))
+            self.ask(move || ask())
         })
     }
 
-    /// A new server that did not come up leaves no container, and its reason for "Show logs". One
-    /// the user stopped has no reason to show. `made` says whether `docker run` had answered. Only
-    /// the container of this `setup` is logged and removed: another one can have come to that name
-    /// since it was looked at.
-    fn clean_up(&self, data: &Path, setup: &str, reason: &AppError, made: Made) {
+    /// A new container that did not come up goes, and its reason is kept for "Show logs", by `keep`
+    /// when it has no logs. One the user stopped has no reason to show. `made` says whether
+    /// `docker run` had answered. Only the container of this `setup` is logged and removed: another
+    /// one can have come to that name since it was looked at.
+    pub(super) fn clean_up(
+        &self,
+        data: &Path,
+        setup: &str,
+        reason: &AppError,
+        made: Made,
+        keep: impl Fn(&Path, Option<&str>, &str, &str),
+    ) {
         let context = self.docker.context.as_deref();
         let docker = Docker::in_context(context);
         // `None`: Docker did not say
         let is_there = || match maker_of(&docker, self.container) {
             Ok(maker) => Some(maker == Maker::Setup(setup.to_string())),
-            Err(e) => {
-                log::warn!(target: "server", "the container of a failed start could not be looked at: {e}");
+            // not the error itself: over SSH, Docker names the machine and the user there
+            Err(_) => {
+                log::warn!(target: "server", "the container of a failed start could not be looked at: Docker did not answer");
                 None
             }
         };
@@ -2549,7 +2623,7 @@ impl<'a, R: Runtime> Start<'a, R> {
         if !self.only.stop.is_stopped()
             && !(there == Some(true) && capture_failed_logs(data, context, self.container))
         {
-            store_failed_reason(data, context, self.container, &reason.to_string());
+            keep(data, context, self.container, &reason.to_string());
         }
         let gone = match there {
             Some(true) => remove_container(context, self.container),
@@ -2573,7 +2647,10 @@ impl<'a, R: Runtime> Start<'a, R> {
     }
 
     /// What the command answers: `None` when the user stopped the start, whatever it was doing.
-    fn end(&self, outcome: Result<HostRecord, AppError>) -> Result<Option<HostRecord>, AppError> {
+    pub(super) fn end(
+        &self,
+        outcome: Result<HostRecord, AppError>,
+    ) -> Result<Option<HostRecord>, AppError> {
         match outcome {
             Ok(host) => Ok(self.only.stop.keep().then_some(host)),
             Err(_) if self.only.stop.is_stopped() => Ok(None),
@@ -2583,7 +2660,7 @@ impl<'a, R: Runtime> Start<'a, R> {
 }
 
 /// Whether the `docker run` of a start ended by itself, or was cut by a Stop or by its limit.
-enum Made {
+pub(super) enum Made {
     Answered,
     Cut,
 }
@@ -2591,6 +2668,20 @@ enum Made {
 /// How often, and how far apart, a container is looked for that Docker may still make.
 const LATE_LOOKS: u32 = 2;
 const LATE_LOOK: Duration = Duration::from_secs(1);
+
+/// The longest [`remove_container`] takes.
+const REMOVAL: Duration = STEP.saturating_mul(2);
+/// The longest [`Start::clean_up`] takes, which no Stop cuts: it looks at the container, reads its
+/// logs and removes it, then does so for one that comes late.
+pub(super) const CLEAN_UP: Duration = LOOK
+    .saturating_mul(2)
+    .saturating_add(REMOVAL)
+    .saturating_add(
+        LATE_LOOK
+            .saturating_add(LOOK)
+            .saturating_add(REMOVAL)
+            .saturating_mul(LATE_LOOKS),
+    );
 
 /// The setup's container is gone, or was never made: a later one of that name is not its own.
 fn forget_setup(data: &Path, setup: &str) {
@@ -2634,6 +2725,15 @@ fn ready_to_run<R: Runtime>(
         log::info!(target: "server", "the container of a setup that was cut off is replaced");
         forget_setup(data, &left);
     }
+    image_ready(start, docker, image)
+}
+
+/// The image is on the Docker machine, pulled when it was not. `docker` says whether a Stop cuts it.
+pub(super) fn image_ready<R: Runtime>(
+    start: &Start<'_, R>,
+    docker: &Docker,
+    image: &str,
+) -> Result<(), AppError> {
     let inspect = docker.run(
         &["image".into(), "inspect".into(), image.to_string()],
         Duration::from_secs(30),
@@ -2644,14 +2744,7 @@ fn ready_to_run<R: Runtime>(
     // An ARM Linux machine cannot run the published image: said before the pull. An image already
     // there (pulled or built by hand) is the user's own choice and is not asked.
     if image == server_image_for(build_version()) {
-        let info = docker.run(
-            &[
-                "info".into(),
-                "--format".into(),
-                "{{.OperatingSystem}}|{{.Architecture}}".into(),
-            ],
-            Duration::from_secs(15),
-        );
+        let info = docker.run(&docker_info_args(), Duration::from_secs(15));
         if let Some(message) = info
             .ok()
             .filter(|out| out.ok())
@@ -2682,7 +2775,7 @@ const REACH_TRIES: u32 = 3;
 
 /// Whether the container stopped, or was restarted more than `restarts` times. An inspect that
 /// failed says nothing, unless the container is gone.
-fn container_stopped(out: &crate::process_run::Output, restarts: u32) -> bool {
+pub(super) fn container_stopped(out: &crate::process_run::Output, restarts: u32) -> bool {
     if !out.ok() {
         return docker_step_ok(out, NO_CONTAINER);
     }
@@ -2692,12 +2785,15 @@ fn container_stopped(out: &crate::process_run::Output, restarts: u32) -> bool {
     !running || restarting || restart_count(out) > restarts
 }
 
-fn restart_count(out: &crate::process_run::Output) -> u32 {
+pub(super) fn restart_count(out: &crate::process_run::Output) -> u32 {
     let count = out.stdout.split_whitespace().nth(2);
     count.and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-fn inspect_state(docker: &Docker, container: &str) -> Result<crate::process_run::Output, AppError> {
+pub(super) fn inspect_state(
+    docker: &Docker,
+    container: &str,
+) -> Result<crate::process_run::Output, AppError> {
     let args = [
         "inspect",
         "-f",
@@ -2705,7 +2801,7 @@ fn inspect_state(docker: &Docker, container: &str) -> Result<crate::process_run:
         container,
     ]
     .map(String::from);
-    docker.run(&args, Duration::from_secs(10))
+    docker.run(&args, LOOK)
 }
 
 /// Wait for the started container and `ask` its server until it answers. The control listener
@@ -2771,7 +2867,7 @@ fn when_up<R: Runtime, T>(
 }
 
 /// Why a server that is up did not answer.
-enum AskFailed {
+pub(super) enum AskFailed {
     /// It gave its answer.
     Refused(AppError),
     /// It could not be asked: worth another try.
@@ -2841,14 +2937,21 @@ pub async fn server_start_and_pair<R: Runtime>(
             None => resolve_current_context()?,
         });
         // before anything slow: a Stop finds the start from here on
-        let start = Start::begin(&app, &window, context.as_deref(), SETUP_CONTAINER, None)?;
+        let start = Start::begin(
+            &app,
+            &window,
+            Operation::SetUp,
+            context.as_deref(),
+            SETUP_CONTAINER,
+            None,
+        )?;
         // said before the image is pulled; the host id, which may be a known server's, comes later
         store::replaced_by(&data, &paired_record("", &name, "")).map_err(AppError::Refused)?;
         let data_volume = input
             .data_volume
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "writer-data".into());
+            .unwrap_or_else(|| DATA_VOLUME.into());
         validate_volume_name(&data_volume).map_err(AppError::Refused)?;
         let (vault_source, vault_volume) =
             vault_target(input.vault_path, input.vault_volume).map_err(AppError::Refused)?;
@@ -2891,9 +2994,6 @@ pub async fn server_start_and_pair<R: Runtime>(
             }
             return start.end(Err(e));
         }
-        let zone = crate::local_time::system_name()
-            .inspect_err(|e| log::warn!(target: "server", "the server runs in UTC: {e}"))
-            .ok();
         let setup = uuid::Uuid::new_v4().to_string();
         store::setup_began(&data, &setup).map_err(io_err)?;
         let run_args = docker_run_args(
@@ -2903,13 +3003,14 @@ pub async fn server_start_and_pair<R: Runtime>(
             &vault_source,
             &bind,
             port,
-            zone.as_deref(),
+            this_zone().as_deref(),
             &image,
         );
-        let started = match start.run(&run_args) {
+        start.progress.at(StartPhase::Start);
+        let started = match start.docker.run(&run_args, Duration::from_secs(60)) {
             Ok(out) => out,
             Err(e) => {
-                start.clean_up(&data, &setup, &e, Made::Cut);
+                start.clean_up(&data, &setup, &e, Made::Cut, store_failed_reason);
                 return start.end(Err(e));
             }
         };
@@ -2925,7 +3026,7 @@ pub async fn server_start_and_pair<R: Runtime>(
             let failure = docker_failure("the server container could not start", &started);
             // When Docker refused before creating a container there are no container logs to show:
             // store Docker's own reason so "Show logs" tells the same truth as the error.
-            start.clean_up(&data, &setup, &failure, Made::Answered);
+            start.clean_up(&data, &setup, &failure, Made::Answered, store_failed_reason);
             return start.end(Err(failure));
         }
         // The whole post-run sequence has one exit: any Err captures the container's bounded logs
@@ -2938,9 +3039,16 @@ pub async fn server_start_and_pair<R: Runtime>(
             data_volume: Some(data_volume),
             vault_volume,
             setup: Some(setup.clone()),
+            // in the same write as the record: a server without it is the user's to update
+            run_shape: Some(store::RunShape {
+                vault_source,
+                bind,
+                port,
+                image,
+            }),
         };
         let agreed = Agreed::default();
-        let outcome = start.wait(0, move || {
+        let outcome = start.wait(StartPhase::OpenVault, 0, move || {
             progress.at(StartPhase::Pair);
             pair_once(&docker, &container, |pin, host_id, code| {
                 pair_and_store(
@@ -2958,7 +3066,7 @@ pub async fn server_start_and_pair<R: Runtime>(
         });
         // one that is stored ended the setup in the same write
         if let Err(e) = &outcome {
-            start.clean_up(&data, &setup, e, Made::Answered);
+            start.clean_up(&data, &setup, e, Made::Answered, store_failed_reason);
         }
         start.end(outcome)
     })
@@ -3005,7 +3113,8 @@ pub(crate) fn stop_host_in(
 }
 
 /// Stops the stored host's container. A start of it that runs ends first ([`server_start_host`]
-/// answers `None`), so this never waits for a server to come up.
+/// answers `None`), so this never waits for a server to come up. An update does too, and what is
+/// stopped is then the container it left.
 #[tauri::command]
 pub async fn server_stop_host<R: Runtime>(
     id: String,
@@ -3014,17 +3123,16 @@ pub async fn server_stop_host<R: Runtime>(
     blocking(move || {
         let data = app_data(&app)?;
         let secrets = secrets_of(&app)?;
-        let host = store::find(&data, &id)
-            .map_err(io_err)?
-            .ok_or_else(|| AppError::NotFound("host".into()))?;
+        let host = stored_host(&data, &id)?;
         let _only = connections_of(&app)?.operate(Operation::Stop, operation_keys(&host))?;
         stop_host_in(&data, &secrets, &id)
     })
     .await
 }
 
-/// Start the stored host's stopped container and wait until its server answers. A failed start
-/// leaves the container: it is the user's, with its logs. `None`: the user stopped it meanwhile.
+/// Start the stored host's container ([`start_container`]) and wait until its server answers. A
+/// failed start leaves the container: it is the user's, with its logs. `None`: the user stopped it
+/// meanwhile.
 #[tauri::command]
 pub async fn server_start_host<R: Runtime>(
     id: String,
@@ -3033,17 +3141,27 @@ pub async fn server_start_host<R: Runtime>(
 ) -> Result<Option<HostRecord>, AppError> {
     let window = webview.label().to_string();
     blocking(move || {
-        let host = store::find(&app_data(&app)?, &id)
-            .map_err(io_err)?
-            .ok_or_else(|| AppError::NotFound("host".into()))?;
+        let data = app_data(&app)?;
+        let host = stored_host(&data, &id)?;
         let container = host.container_name().ok_or_else(|| {
             AppError::Refused("Writer did not set up this server: start it on its machine".into())
         })?;
         let context = host.context.as_deref();
-        let start = Start::begin(&app, &window, context, container, Some(&host))?;
+        let start = Start::begin(
+            &app,
+            &window,
+            Operation::Start,
+            context,
+            container,
+            Some(&host),
+        )?;
+        // as it is now that nothing else changes it: an update may just have ended
+        let host = stored_host(&data, &id)?;
         let up = start_stored(&start, &host);
         let done = start.end(up.map(|()| host.clone()))?;
         if done.is_some() {
+            // it runs: an update that failed before is history
+            let _ = store::set_failed_logs(&data, None);
             // the running client may be in a long pause between two tries
             restart_host_connection(&app, &id);
         }
@@ -3052,18 +3170,13 @@ pub async fn server_start_host<R: Runtime>(
     .await
 }
 
-/// `docker start`, until the server answers.
+/// The container is started, until the server answers.
 fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(), AppError> {
     is_not_anothers(&start.docker, host)?;
-    let started = start.run(&["start".into(), start.container.to_string()])?;
-    if !started.ok() {
-        return Err(not_in_guessed_context(host, start.container, &started)
-            .unwrap_or_else(|| docker_failure("the server could not be started", &started)));
-    }
-    let state = inspect_state(&start.docker, start.container);
-    let restarts = state.map_or(0, |out| restart_count(&out));
+    start.progress.at(StartPhase::Start);
+    let restarts = start_container(start, host)?;
     let (app, id) = (start.app.clone(), host.id.clone());
-    start.wait(restarts, move || {
+    start.wait(StartPhase::OpenVault, restarts, move || {
         let (host, token, pin, device_id, device_name) =
             stored_connection(&app, &id).map_err(AskFailed::Refused)?;
         // any answer will do
@@ -3122,7 +3235,7 @@ fn remove_volumes(host: &HostRecord) -> Result<(), AppError> {
     let (mut left, mut why) = (Vec::new(), None);
     for volume in host.volumes() {
         let failed = match docker.run(&docker_volume_rm_args(volume), Duration::from_secs(30)) {
-            Ok(out) if docker_step_ok(&out, &["no such volume"]) => continue,
+            Ok(out) if docker_step_ok(&out, NO_VOLUME) => continue,
             Ok(out) => docker_failure("Docker did not delete it", &out),
             Err(e) => e,
         };
@@ -3171,7 +3284,7 @@ use crate::control::protocol::{
     OwnershipTakeReply,
 };
 
-fn connections_of<R: Runtime>(
+pub(super) fn connections_of<R: Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<Arc<ConnectionRegistry>, AppError> {
     crate::features::state_of::<R, ConnectionRegistry>(app, "server")
@@ -3181,7 +3294,7 @@ fn connections_of<R: Runtime>(
 /// Replace the persistent client for `id` with one of the current host record and secret (a
 /// changed address, token, pin or device id never rides a stale client). A host without a token
 /// has no connection until it is paired.
-fn restart_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
+pub(super) fn restart_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
     let Ok(registry) = connections_of(app) else {
         return;
     };
@@ -3326,7 +3439,7 @@ fn connect_host<R: Runtime>(
     })
 }
 
-fn control_err(error: crate::control::protocol::ControlError) -> AppError {
+pub(super) fn control_err(error: crate::control::protocol::ControlError) -> AppError {
     AppError::Refused(error.message)
 }
 

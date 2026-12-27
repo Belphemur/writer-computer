@@ -23,8 +23,12 @@ import {
 import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
 import { useIsOpen } from "../lib/state";
 import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
+import { useUnusedContexts } from "../hooks/use-server-work";
+import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
+import { RemoteTarget } from "./remote-target";
 import { StartFailure } from "./start-failure";
+import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
 
 const STEPS = [
   "Docker target",
@@ -57,6 +61,9 @@ const bufferLoginEvent = (buffer: BufferedLoginEvent[], event: BufferedLoginEven
 const LOCAL_BIND = "127.0.0.1";
 const REMOTE_BIND = "0.0.0.0";
 const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
+/** Where a new server is reached: here, on the machine that was checked, or for the user to say. */
+const defaultAddress = (local: boolean, machine: string | undefined, port: string) =>
+  local ? localAddress(port) : machine ? `${machine}:${port || "8443"}` : "";
 /** The Docker context a field names: what Docker, the app and the progress events know it by. */
 const contextName = (typed: string) => typed.trim() || "default";
 
@@ -85,7 +92,7 @@ export function ServerSetupDialog({
   const [context, setContext] = useState("");
   const target = contextName(context);
   const [vaultPath, setVaultPath] = useState("");
-  const [vaultVolume, setVaultVolume] = useState("writer-vault");
+  const [vaultVolume, setVaultVolume] = useState<string>(ipc.vaultVolume);
   const [port, setPort] = useState("8443");
   const [bind, setBind] = useState(LOCAL_BIND);
   const [bindEdited, setBindEdited] = useState(false);
@@ -93,6 +100,12 @@ export function ServerSetupDialog({
   const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
+  /** "Another machine" asks for its address. */
+  const [adding, setAdding] = useState(false);
+  /** The machines reached from here, by the context that was made for each. */
+  const [machines, setMachines] = useState<Record<string, string>>({});
+  const unusedContexts = useUnusedContexts();
+  const [machineWarning, setMachineWarning] = useState<string | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
   /** Why the last Stop did not end the start. */
   const [stopError, setStopError] = useState<string | null>(null);
@@ -245,6 +258,7 @@ export function ServerSetupDialog({
         setStopped(true);
         return;
       }
+      contextSettled(target);
       setHost(record);
       setStep(AGENTS_STEP);
       onHostsChanged?.();
@@ -278,15 +292,37 @@ export function ServerSetupDialog({
   const changePort = (value: string) => {
     setPort(value);
     if (!addressEdited) {
-      setHostAddress(contextLocal(context) ? localAddress(value) : "");
+      setHostAddress(defaultAddress(contextLocal(context), machines[context], value));
     }
   };
 
-  const changeContext = (next: string) => {
+  const applyContext = (next: string, local: boolean, machine: string | undefined) => {
+    setAdding(false);
+    setMachineWarning(null);
     setContext(next);
-    const local = contextLocal(next);
-    if (!addressEdited) setHostAddress(local ? localAddress(port) : "");
+    if (!addressEdited) setHostAddress(defaultAddress(local, machine, port));
     if (!bindEdited) setBind(local ? LOCAL_BIND : REMOTE_BIND);
+  };
+  const changeContext = (next: string) => applyContext(next, contextLocal(next), machines[next]);
+
+  const changeTarget = (remote: boolean) => {
+    if (remote) {
+      setAdding(true);
+      return;
+    }
+    const locals = docker?.contexts.filter((c) => c.local) ?? [];
+    const back = locals.find((c) => c.current) ?? locals[0];
+    if (contextLocal(context)) setAdding(false);
+    else applyContext(back?.name ?? "default", true, undefined);
+  };
+
+  const machineReady = (ready: ipc.DockerContext, machine: string, warning: string | null) => {
+    setDocker((d) =>
+      d ? { ...d, contexts: [...d.contexts.filter((c) => c.name !== ready.name), ready] } : d,
+    );
+    setMachines((m) => ({ ...m, [ready.name]: machine }));
+    applyContext(ready.name, false, machine);
+    setMachineWarning(warning);
   };
 
   const install = async (backend: string, update: boolean) => {
@@ -532,6 +568,22 @@ export function ServerSetupDialog({
             </div>
           )}
           {docker?.found && (
+            <TargetChoice remote={adding || !contextLocal(context)} onChange={changeTarget} />
+          )}
+          {docker?.found && adding && (
+            <>
+              <RemoteTarget
+                contexts={docker.contexts.filter((c) => !c.local)}
+                onPick={changeContext}
+                onReady={machineReady}
+                onCreated={contextMade}
+              />
+              <button type="button" className={BUTTON} onClick={onClose}>
+                Cancel
+              </button>
+            </>
+          )}
+          {docker?.found && !adding && (
             <>
               <div className="block space-y-1" data-test="server-context">
                 <span className={MUTED}>Docker context</span>
@@ -547,6 +599,11 @@ export function ServerSetupDialog({
                   className={`${DROPDOWN_SETTINGS_CLASS} w-full max-w-none`}
                 />
               </div>
+              {machineWarning && (
+                <p role="alert" className="text-[13px]" data-test="server-machine-warning">
+                  {machineWarning}
+                </p>
+              )}
               <label className="block space-y-1">
                 <span className={MUTED}>Name</span>
                 <input
@@ -557,13 +614,19 @@ export function ServerSetupDialog({
                 />
               </label>
               <label className="block space-y-1">
-                <span className={MUTED}>Vault folder on the Docker host</span>
+                <span className={MUTED}>Vault folder</span>
                 <input
                   className={INPUT}
                   value={vaultPath}
                   placeholder="Blank: use a new named volume"
                   onChange={(e) => setVaultPath(e.target.value)}
                   data-test="server-vault-path"
+                />
+                <VaultPlace
+                  folder={vaultPath}
+                  volume={vaultVolume}
+                  context={context}
+                  local={contextLocal(context)}
                 />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
@@ -583,6 +646,7 @@ export function ServerSetupDialog({
                   />
                 </label>
               )}
+              <DataPlace context={context} local={contextLocal(context)} />
               <div className="flex gap-3">
                 <label className="block flex-1 space-y-1">
                   <span className={MUTED}>Control port</span>
@@ -964,6 +1028,9 @@ export function ServerSetupDialog({
           </div>
         </div>
       )}
+      {unusedContexts.map((name) => (
+        <UnusedContext key={name} name={name} onDismiss={() => contextSettled(name)} />
+      ))}
     </ModalShell>
   );
 }

@@ -1,13 +1,16 @@
-// What a start of a server is doing now, told the same way by the setup dialog and by the row's Start.
+// What a start of a server is doing now, told the same way by the setup dialog, by the row's Start and
+// by its Update.
 import * as ipc from "../ipc";
 
 export type StartPhase = ipc.StartPhase;
 
 const PHASES: Record<StartPhase, string> = {
   pull: "Downloading image…",
+  stop: "Stopping…",
   start: "Starting…",
   "open-vault": "Opening vault…",
   pair: "Pairing…",
+  restore: "Starting the old version again…",
 };
 export const phaseLabel = (phase: StartPhase | null) => PHASES[phase ?? "start"];
 

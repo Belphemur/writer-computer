@@ -12,12 +12,14 @@ pub(crate) mod connections;
 pub(crate) mod control;
 mod login;
 mod questions;
+mod remote_setup;
 pub(crate) mod store;
 mod terminal;
+mod update;
 
 use crate::features::scope::FeatureScope;
 use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 pub struct Server;
 
@@ -39,19 +41,24 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
             logins.kill_all();
         }
     });
-    let connections = scope.manage(connections::ConnectionRegistry::new(scope.spawner()));
+    // a second `manage` keeps the first
+    app.manage(std::sync::Arc::new(connections::Running::default()));
+    let running = std::sync::Arc::clone(&app.state::<std::sync::Arc<connections::Running>>());
+    let registry = connections::ConnectionRegistry::with_running(scope.spawner(), running);
+    let connections = scope.manage(registry);
     let weak_connections = std::sync::Arc::downgrade(&connections);
     scope.on_stop(move || {
         if let Some(registry) = weak_connections.upgrade() {
             registry.stop_all();
         }
     });
+    scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
     let told = app.clone();
     connections.on_operation(move || commands::hosts_changed(&told));
     let weak_connections = std::sync::Arc::downgrade(&connections);
     scope.busy_probe(move || {
         let starting = weak_connections.upgrade()?.is_starting();
-        starting.then(|| "a server that is starting".to_string())
+        starting.then(|| "a server that is starting or being updated".to_string())
     });
     // off the main thread: the host list and the keychain are read there
     let app = app.clone();
@@ -71,4 +78,8 @@ impl<R: Runtime> TauriFeature<R> for Server {
 }
 
 #[cfg(test)]
+mod remote_setup_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;

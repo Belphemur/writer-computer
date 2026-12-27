@@ -1886,6 +1886,44 @@ fn a_fresh_host_lists_the_models_its_agent_program_reports() {
     agent.shutdown();
 }
 
+/// Two first callers get the one store: a second one would take the place of the store a turn
+/// already runs in, and nobody would see that turn again.
+#[test]
+fn the_session_store_is_built_once_however_many_ask_first() {
+    use crate::features::host::Host;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let host = bare_host(data.path(), &vault.path().canonicalize().unwrap());
+    let agent = super::host_agent::HostAgent::new(
+        host.clone_host(),
+        crate::features::scope::Spawner::detached(),
+        host.points().unwrap().clone(),
+    );
+    assert!(agent.existing_sessions().is_none(), "asking builds nothing");
+    // the first build waits for a second one, which must not come
+    let builds = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&builds);
+    agent.set_build_hook(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(1);
+        while seen.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let (a, b) = std::thread::scope(|s| {
+        let other = s.spawn(|| agent.ensured_sessions().unwrap());
+        (agent.ensured_sessions().unwrap(), other.join().unwrap())
+    });
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert!(Arc::ptr_eq(&a, &agent.existing_sessions().unwrap()));
+    agent.shutdown();
+}
+
 #[test]
 fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
     use super::core::config::GatewayConfig;

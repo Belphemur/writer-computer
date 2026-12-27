@@ -1,5 +1,5 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
-use super::{commands, connections, login};
+use super::{commands, connections, login, remote_setup, update};
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
 
@@ -8,8 +8,11 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .plugin_name("server")
         .dangerously_cast_bigints_to_number()
         .disable_serde_phases()
+        .constant("dataVolume", commands::DATA_VOLUME)
+        .constant("vaultVolume", commands::VAULT_VOLUME)
         // the payloads of the feature's events
         .typ::<commands::StartProgress>()
+        .typ::<remote_setup::RemoteProgress>()
         .typ::<login::LoginOutput>()
         .typ::<login::LoginFinished>()
         .typ::<connections::FollowEventPayload>()
@@ -39,11 +42,15 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_login_input::<Wry>,
             commands::server_login_stop::<Wry>,
             commands::server_docker_info,
+            remote_setup::server_remote_check::<Wry>,
+            remote_setup::server_remote_cancel::<Wry>,
             commands::server_start_and_pair::<Wry>,
             commands::server_stop_setup::<Wry>,
             commands::server_start_host::<Wry>,
             commands::server_stop_host::<Wry>,
             commands::server_remove_host::<Wry>,
+            update::server_update_info::<Wry>,
+            update::server_update_host::<Wry>,
             commands::server_follow_subscribe::<Wry>,
             commands::server_follow_unsubscribe::<Wry>,
             commands::server_chat_read::<Wry>,

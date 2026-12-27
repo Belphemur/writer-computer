@@ -792,6 +792,8 @@ pub(crate) enum Operation {
     Start,
     /// The start of a server that has no record yet.
     SetUp,
+    /// Its container is replaced with one of a newer version.
+    Update,
     Stop,
     Remove,
     Forget,
@@ -804,6 +806,7 @@ impl Operation {
     pub(crate) fn running(self) -> &'static str {
         match self {
             Operation::Start | Operation::SetUp => "this server is already starting",
+            Operation::Update => "this server is being updated",
             Operation::Stop => "this server is being stopped",
             Operation::Remove => "this server is being removed",
             Operation::Forget => "this server is being forgotten",
@@ -815,14 +818,19 @@ impl Operation {
     fn shown(self) -> Option<HostOperation> {
         match self {
             Operation::Start => Some(HostOperation::Starting),
+            Operation::Update => Some(HostOperation::Updating),
             Operation::Stop => Some(HostOperation::Stopping),
             Operation::Remove | Operation::Forget => Some(HostOperation::Removing),
             Operation::SetUp | Operation::Ask => None,
         }
     }
 
+    /// A start, or an update, which ends in one: a Stop ends it.
     fn is_start(self) -> bool {
-        matches!(self, Operation::Start | Operation::SetUp)
+        matches!(
+            self,
+            Operation::Start | Operation::SetUp | Operation::Update
+        )
     }
 }
 
@@ -840,7 +848,8 @@ pub(crate) enum OperationKey {
 }
 
 /// How a Stop ends a start that runs: every wait of the start ends when it fires, and a Stop that
-/// comes after [`Self::keep`] changes nothing of the start any more.
+/// comes after [`Self::keep`] changes nothing of the start any more. (An update has one part it does
+/// not end: between the old container and the new one, `update.rs`.)
 #[derive(Clone, Default)]
 pub(crate) struct StopSignal {
     token: CancelToken,
@@ -873,8 +882,10 @@ impl StopSignal {
 
 type RunningByKey = HashMap<OperationKey, (Operation, StopSignal)>;
 
+/// What runs on which server now. The app's, not the feature's: an operation that did not end in time
+/// goes on when the feature is switched off, and must still be the only one when it is on again.
 #[derive(Default)]
-struct Running {
+pub(crate) struct Running {
     by_key: Mutex<RunningByKey>,
     /// An operation ended.
     over: Condvar,
@@ -891,9 +902,12 @@ impl Running {
     }
 }
 
-/// How long a Stop waits for the start it ended to let go of the server: a stopped setup first stops
-/// and removes its container, which Docker is given two minutes for.
-const START_LETS_GO: Duration = Duration::from_secs(150);
+/// How long a Stop waits for the start it ended to let go of the server: longer than what no Stop
+/// cuts of an update, of which the removal of a stopped setup's container is a part. The rest is for
+/// Docker commands that end after their limit, a few seconds each. Only a Docker that hangs at every
+/// step takes that long.
+pub(super) const START_LETS_GO: Duration =
+    super::update::UNCUT.saturating_add(Duration::from_secs(90));
 
 /// One operation on a server, until it is dropped.
 pub(crate) struct Operating {
@@ -1024,14 +1038,20 @@ const TAKE_BUDGET: Duration =
 const TAKE_RETRY: Duration = Duration::from_millis(500);
 
 impl ConnectionRegistry {
+    #[cfg(test)]
     pub fn new(spawner: Spawner) -> Self {
+        Self::with_running(spawner, Arc::default())
+    }
+
+    /// `running`: what ran before the feature was switched off and on.
+    pub(crate) fn with_running(spawner: Spawner, running: Arc<Running>) -> Self {
         Self {
             clients: Mutex::default(),
             delivery: Mutex::default(),
             runs: Mutex::default(),
             in_hand: Mutex::default(),
             takes: Mutex::default(),
-            running: Arc::default(),
+            running,
             spawner,
         }
     }
@@ -1142,7 +1162,7 @@ impl ConnectionRegistry {
         contexts
     }
 
-    /// Whether a server is being started: turning the feature off would end it.
+    /// Whether a server is being started or updated: turning the feature off would end it.
     pub(crate) fn is_starting(&self) -> bool {
         any_start(&self.running.by_key.lock())
     }
@@ -1152,8 +1172,8 @@ impl ConnectionRegistry {
     pub(crate) fn stop_start(&self, keys: &[OperationKey]) -> Result<(), AppError> {
         let mut running = self.running.by_key.lock();
         self.end_start(&mut running, keys);
-        match running_start(&running, keys) {
-            Some(_) => Err(AppError::Refused(Operation::Start.running().into())),
+        match running_on(&running, keys).filter(|what| what.is_start()) {
+            Some(what) => Err(AppError::Refused(what.running().into())),
             None => Ok(()),
         }
     }

@@ -35,6 +35,7 @@ const ipc = vi.hoisted(() => ({
   listenLoginOutput: vi.fn(),
   listenLoginFinished: vi.fn(),
   listenStartProgress: vi.fn(),
+  updateInfo: vi.fn(),
   listenHostsChanged: vi.fn(),
   updateHost: vi.fn(),
   dockerInfo: vi.fn(),
@@ -62,7 +63,7 @@ const ipc = vi.hoisted(() => ({
   gatewayVerificationAccept: vi.fn(),
   gatewayVerificationReject: vi.fn(),
 }));
-vi.mock("../web/ipc", () => ipc);
+vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
 const confirmAction = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => true));
@@ -88,6 +89,7 @@ import { gatewayQueue } from "../web/components/gateway-step";
 import { ServerSection } from "../web/components/server-section";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { gatewaySummary } from "../web/lib/host-summary";
+import { serverFailures, serverPhases, useServerWork } from "../web/stores/server-work-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const host = createFeatureHost({ onError: () => {} });
@@ -113,6 +115,9 @@ let hostsChanged: () => void = () => {};
 let entryDone: () => void = () => {};
 beforeEach(() => {
   useFeatureHealth.setState({ sessionOff: {}, safeMode: false });
+  useServerWork.setState({ unusedContexts: [] });
+  serverFailures.keepOnly([]);
+  serverPhases.keepOnly([]);
   setSecretsClient({
     ...tauriSecretsClient,
     onEntryDone: async (cb) => {
@@ -126,6 +131,7 @@ beforeEach(() => {
   ipc.hostsList.mockResolvedValue([]);
   ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
+  ipc.updateInfo.mockResolvedValue({ managed: false, available: null });
   ipc.loginStart.mockResolvedValue("login-1");
   ipc.loginInput.mockResolvedValue(null);
   ipc.loginStop.mockResolvedValue(null);
@@ -1749,15 +1755,6 @@ describe("server feature", () => {
     );
   });
 
-  it("offers Update only when the host runs another version", async () => {
-    await showHost();
-    expect(at("[data-server-update=h1]")).toBeNull();
-    act(() => root.render(<></>));
-    await showHost({ updateAvailable: true });
-    await click("[data-server-update=h1]");
-    expect(ipc.updateHost).toHaveBeenCalledWith("h1");
-  });
-
   it("connects a server from the line writer serve pair printed", async () => {
     setLoginsMocks();
     ipc.pair.mockResolvedValue(STUDIO);
@@ -2552,18 +2549,6 @@ describe("server feature", () => {
       await showHost({ status: "offline" });
       expect(at("[data-server-secrets=h1]")).toBeNull();
     });
-  });
-
-  it("offers no Update while the app has no command for it", async () => {
-    const { updateHost } = ipc;
-    Object.assign(ipc, { updateHost: null });
-    try {
-      await showHost({ updateAvailable: true });
-      expect(at("[data-server-update=h1]")).toBeNull();
-      expect(at("[data-server-stop=h1]")).not.toBeNull();
-    } finally {
-      Object.assign(ipc, { updateHost });
-    }
   });
 
   describe("gateway settings that overlap", () => {

@@ -723,6 +723,8 @@ struct TestHost {
     pending_secrets: std::sync::Mutex<Vec<(String, String, String, String)>>,
     answered_secrets: std::sync::Mutex<Vec<String>>,
     chat_sessions: std::sync::Mutex<Option<std::sync::Arc<crate::agent::session::AgentSessions>>>,
+    /// How often the store was asked for in the way that builds one.
+    store_builds: std::sync::atomic::AtomicUsize,
     open_vaults: std::sync::Mutex<Vec<std::path::PathBuf>>,
     workspace_state: Option<std::sync::Arc<crate::state::WorkspaceState>>,
 }
@@ -885,6 +887,14 @@ impl IpcHost for TestHost {
     fn control_chat_sessions(
         &self,
     ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        self.store_builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.existing_chat_sessions()
+    }
+
+    fn existing_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
         self.chat_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -971,6 +981,7 @@ async fn setup_with_live_features(
         pending_secrets: std::sync::Mutex::new(Vec::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
         chat_sessions: std::sync::Mutex::new(None),
+        store_builds: std::sync::atomic::AtomicUsize::new(0),
         open_vaults: std::sync::Mutex::new(vec![vault.clone()]),
         workspace_state: None,
     });
@@ -3909,6 +3920,35 @@ fn follow_subscribe_without_after_seq_starts_at_the_published_head() {
         let resumed = to_json(resumed);
         assert_eq!(resumed["events"].as_array().unwrap().len(), 1);
         assert_eq!(resumed["afterSeq"], head);
+        setup.shutdown().await;
+    });
+}
+
+/// What an update of this host asks before it stops it.
+#[test]
+fn host_info_says_whether_a_turn_is_running() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
+        let chat_id = host_owned_note(&setup, &host_device);
+        let ask = || call_cmd(&setup, "host.info", "desk-1", empty_args());
+        // no chat ran here yet: a plain no, and asking makes no session store
+        assert_eq!(to_json(ask().await.unwrap())["turnRunning"], false);
+        let sessions = empty_sessions(&setup);
+        assert_eq!(to_json(ask().await.unwrap())["turnRunning"], false);
+        let session = crate::agent::transport_tests::open_test_session(
+            &sessions,
+            crate::serve::SERVE_LABEL,
+            &chat_id,
+            &setup._vault,
+            Arc::new(|_| {}),
+        );
+        session
+            .send(crate::agent::files::Outgoing::text("hello"))
+            .unwrap();
+        assert_eq!(to_json(ask().await.unwrap())["turnRunning"], true);
+        let builds = &setup.test_host.store_builds;
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
         setup.shutdown().await;
     });
 }

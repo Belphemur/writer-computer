@@ -64,6 +64,13 @@ export const commands = {
 	/** Stop a running login at once (the dialog also calls this on close/unmount). */
 	serverLoginStop: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_stop", { loginId }, options),
 	serverDockerInfo: (options?: InvokeOptions) => __TAURI_INVOKE<DockerInfo>("plugin:server|server_docker_info", undefined, options),
+	/**
+	 * Check a machine and make the Docker context for it. The reply ends the run; the progress events
+	 * only say how far it is.
+	 */
+	serverRemoteCheck: (run: string, input: RemoteInput, options?: InvokeOptions) => __TAURI_INVOKE<RemoteCheck>("plugin:server|server_remote_check", { run, input }, options),
+	/** Stop a run: its program ends at once, and a context it made stays. */
+	serverRemoteCancel: (run: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remote_cancel", { run }, options),
 	/** Sets a new server up; `None`: the user stopped it ([`server_stop_setup`]). */
 	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_start_and_pair", { input }, options),
 	/**
@@ -72,13 +79,15 @@ export const commands = {
 	 */
 	serverStopSetup: (context: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_setup", { context }, options),
 	/**
-	 * Start the stored host's stopped container and wait until its server answers. A failed start
-	 * leaves the container: it is the user's, with its logs. `None`: the user stopped it meanwhile.
+	 * Start the stored host's container ([`start_container`]) and wait until its server answers. A
+	 * failed start leaves the container: it is the user's, with its logs. `None`: the user stopped it
+	 * meanwhile.
 	 */
 	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_start_host", { id }, options),
 	/**
 	 * Stops the stored host's container. A start of it that runs ends first ([`server_start_host`]
-	 * answers `None`), so this never waits for a server to come up.
+	 * answers `None`), so this never waits for a server to come up. An update does too, and what is
+	 * stopped is then the container it left.
 	 */
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
 	/**
@@ -86,6 +95,12 @@ export const commands = {
 	 * the user is being asked about it already.
 	 */
 	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RemovalEnd | null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
+	serverUpdateInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<UpdateInfo>("plugin:server|server_update_info", { id }, options),
+	/**
+	 * Replace the container of a server this desktop set up with one of this app's image. `None`: the
+	 * user stopped it meanwhile; the server has its old container or its new one.
+	 */
+	serverUpdateHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_update_host", { id }, options),
 	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, stream: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq, stream }, options),
 	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
 	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
@@ -152,6 +167,11 @@ export const tauriEvents = {
 	/** The drag operation left a window or was cancelled. */
 	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
+
+/* Constants */
+export const dataVolume = "writer-data" as const;
+
+export const vaultVolume = "writer-vault" as const;
 
 /* Types */
 export type AgentErrorKind = "binary-not-found" | "spawn-denied" | "spawn-failed" | "auth" | "rate-limit" | "api" | "protocol" | "process-exited" | "timeout" | "unknown";
@@ -751,10 +771,15 @@ export type HostInfo = {
 	pairedDevices?: number,
 	/**  Something the user should know about this host, in words to show. */
 	warning?: string | null,
+	/**
+	 *  A chat here is in the middle of a turn, which stopping this host would cut short. `None`:
+	 *  the host is too old to say, which is not a no.
+	 */
+	turnRunning?: boolean | null,
 };
 
 /**  An operation on a server as its row shows it. */
-export type HostOperation = "starting" | "stopping" | "removing";
+export type HostOperation = "starting" | "updating" | "stopping" | "removing";
 
 export type HostPatch = {
 	name?: string | null,
@@ -786,6 +811,8 @@ export type HostRecord = {
 	 *  host" with volume deletion.
 	 */
 	vaultVolume?: string | null,
+	/**  How this desktop made the container; absent for a server the user set up. */
+	runShape?: RunShape | null,
 	/**
 	 *  The id of the setup that made the container, which its label names too: a container of that
 	 *  name with another label is another server's. Absent on a record from before the label.
@@ -920,6 +947,45 @@ export type QuestionOption = {
  */
 export type QuestionResolution = "answered" | "skipped" | "cancelled";
 
+/**  The answer of one run. A stopped one has neither a context nor a failure. */
+export type RemoteCheck = {
+	/**  The verified context. */
+	context?: DockerContext | null,
+	failure?: RemoteFailure | null,
+	/**  The context this run made, also when a later check failed. */
+	created?: string | null,
+	/**  The machine works, but not with the published image. */
+	warning?: string | null,
+};
+
+/**  Why the checks stopped, and the one thing to do about it. */
+export type RemoteFailure = {
+	step: RemoteStep,
+	reason: string,
+	fix: string,
+	/**  A command that goes with `fix`, to copy into a terminal. */
+	command?: string | null,
+	/**  What SSH or Docker said, redacted and bounded. */
+	said: string,
+};
+
+export type RemoteInput = {
+	host: string,
+	user: string,
+	port: number,
+	/**  The name of the Docker context. */
+	name: string,
+};
+
+export type RemoteProgress = {
+	run: string,
+	step: RemoteStep,
+	/**  The context this run made. */
+	created?: string | null,
+};
+
+export type RemoteStep = "docker" | "ssh" | "remote-docker" | "context" | "verify";
+
 /**
  *  How a removal the user was asked about ended. A refusal is an error of the command instead: the
  *  removal did not begin, and nothing was removed.
@@ -934,6 +1000,18 @@ containerGone: boolean };
 
 /**  Why the backend is retrying a request, as a class (never the provider's own text). */
 export type RetryCause = "rate-limit" | "overloaded" | "network" | "provider";
+
+/**
+ *  What it takes to make a container again, beside what the record says anyway (its context, its
+ *  name, its data volume and its setup): written once, by the setup.
+ */
+export type RunShape = {
+	/**  The vault folder on the Docker machine, or the vault volume's name. */
+	vaultSource: string,
+	bind: string,
+	port: number,
+	image: string,
+};
 
 /**  The SAS payload surfaced to `gateway.status` while a device verification is in progress. */
 export type SasInfo = {
@@ -1000,7 +1078,11 @@ export type SessionEndReason = "exit" | "killed" | "closed" | "vault-switched";
  */
 export type StartOf = ({ hostId: string }) & { context?: never } | ({ context: string }) & { hostId?: never };
 
-export type StartPhase = "pull" | "start" | "open-vault" | "pair";
+export type StartPhase = "pull" | 
+/**  Of an update: the old container stops. */
+"stop" | "start" | "open-vault" | "pair" | 
+/**  An update failed: the old version is started again. */
+"restore";
 
 /**  The payload of [`START_PROGRESS`]. */
 export type StartProgress = {
@@ -1048,6 +1130,14 @@ export type TurnChangesSummary = {
 };
 
 export type TurnFinishReason = "completed" | "interrupted" | "error" | "max-turns" | "budget";
+
+/**  What the row of a server says about updates. */
+export type UpdateInfo = {
+	/**  This desktop set the server up, so it updates it. */
+	managed: boolean,
+	/**  This app's version, when the server runs an older one. */
+	available?: string | null,
+};
 
 export type UsageScope = "message" | "turn";
 

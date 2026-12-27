@@ -108,6 +108,9 @@ pub struct HostAgent {
     /// Test seam: runs after the busy check and before `queue_line` (a session-terminal race).
     #[cfg(test)]
     queue_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test seam: runs while the session store is built.
+    #[cfg(test)]
+    build_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     pub(crate) shutdowns: std::sync::atomic::AtomicUsize,
 }
@@ -171,6 +174,8 @@ impl HostAgent {
             #[cfg(test)]
             queue_hook: Mutex::new(None),
             #[cfg(test)]
+            build_hook: Mutex::new(None),
+            #[cfg(test)]
             shutdowns: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -179,6 +184,11 @@ impl HostAgent {
     #[cfg(test)]
     pub(crate) fn set_queue_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.queue_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_build_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.build_hook.lock() = Some(hook);
     }
 
     /// Install the vault's chat-note writer directly (tests). Replaces any previous writer after
@@ -309,15 +319,26 @@ impl HostAgent {
         writer.open(&open.chat_id, &open.label, chat, note, owner, epoch);
     }
 
+    /// The one session store, built by the first caller. The lock is held while it is built: a
+    /// second first caller would otherwise replace the store a turn already runs in. Nothing below
+    /// asks this agent for anything.
     fn sessions(&self) -> Result<Arc<AgentSessions>, String> {
-        if let Some(s) = self.sessions.lock().clone() {
-            return Ok(s);
+        let mut slot = self.sessions.lock();
+        if let Some(s) = slot.as_ref() {
+            return Ok(Arc::clone(s));
         }
         let sessions = Arc::new(AgentSessions::with_spawner(
             Timing::default(),
             self.spawner.clone(),
             self.points.clone(),
         )?);
+        #[cfg(test)]
+        {
+            let hook = self.build_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let ports = sessions.ports();
         ports.set_project(Arc::new(ProjectLibrary));
         ports.set_settings(Arc::new(HostSettingsPort {
@@ -343,7 +364,7 @@ impl HostAgent {
             crate::device::existing_id(dir).or_else(|| crate::device::id(dir).ok())
         });
         ports.set_chats(Arc::new(DesktopChats::new(state_for, device)));
-        *self.sessions.lock() = Some(Arc::clone(&sessions));
+        *slot = Some(Arc::clone(&sessions));
         Ok(sessions)
     }
 

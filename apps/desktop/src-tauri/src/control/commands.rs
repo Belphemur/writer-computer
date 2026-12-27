@@ -201,6 +201,12 @@ impl IpcHost for ControlHost {
         self.inner.control_chat_sessions()
     }
 
+    fn existing_chat_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        self.inner.existing_chat_sessions()
+    }
+
     fn host_workspace_state(
         &self,
         label: &str,
@@ -329,6 +335,10 @@ pub struct HostInfo {
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// A chat here is in the middle of a turn, which stopping this host would cut short. `None`:
+    /// the host is too old to say, which is not a no.
+    #[serde(default)]
+    pub turn_running: Option<bool>,
 }
 
 /// The one `gateway.status` reply shape: the neutral `GatewayStatusData` (never a hand-kept copy).
@@ -405,6 +415,10 @@ impl Rpc for HostInfoCmd {
                     gateway,
                     paired_devices: paired.len(),
                     warning: crate::local_time::zone_warning(),
+                    turn_running: Some(
+                        host.existing_chat_sessions()
+                            .is_some_and(|sessions| sessions.working_total() > 0),
+                    ),
                 })
             })
             .await

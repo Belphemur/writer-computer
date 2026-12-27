@@ -14,13 +14,17 @@ import {
   hostTrouble,
   TONE_CLASS,
 } from "../lib/host-summary";
-import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
+import { phaseLabel, withStartProgress } from "../lib/start-progress";
 import { useByKey } from "../lib/state";
 import { BUTTON, LINK } from "../lib/ui";
+import { useUnusedContexts } from "../hooks/use-server-work";
+import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
 import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
 import { StartFailure } from "./start-failure";
+import { UnusedContext } from "./target-facts";
+import { UpdateRow } from "./update-row";
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
@@ -42,20 +46,19 @@ type Action = "start" | "stop" | "update" | "remove";
 /** The action behind an operation the app says is running. */
 const ACTION_OF: Record<NonNullable<ipc.HostSummary["operation"]>, Action> = {
   starting: "start",
+  updating: "update",
   stopping: "stop",
   removing: "remove",
 };
-
-/** Why the last action on a server failed. `forget`: a removal began and failed, so the entry can be
- *  dropped without the server. `gone`: that removal is known to have taken the container. */
-type Failure = { text: string; forget: boolean; gone?: boolean };
+/** Stop never waits for these: it takes their place, and what is under way ends by itself. */
+const ends = (action: Action | null | undefined) => action === "start" || action === "update";
 
 export function ServerSection() {
   const [hosts, setHosts] = useState<ipc.HostSummary[] | null>(null);
   /** Why the servers could not be read. What an action failed on is kept apart, by server. */
   const [loadError, setLoadError] = useState<string | null>(null);
   const checks = useByKey<ipc.HostCheck>();
-  const failures = useByKey<Failure>();
+  const failures = useByKey(serverFailures);
   const [dialog, setDialog] = useState<OpenDialog>(null);
   /** What a dialog could no longer say, since it was closed. `context`: of a setup, which has logs. */
   const [failedLate, setFailedLate] = useState<{ text: string; context?: string } | null>(null);
@@ -64,10 +67,11 @@ export function ServerSection() {
   const [containerLogs, setContainerLogs] = useState<string>("");
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
+  const unusedContexts = useUnusedContexts();
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
   /** What this page is doing, by server: one action on a server never holds another server. */
   const busy = useByKey<Action>();
-  const phases = useByKey<StartPhase>();
+  const phases = useByKey(serverPhases);
   /** The servers this page asked to remove, until the app says how it went: only what the button says
    *  meanwhile. The app opens one question about a server and answers a repeat with null. */
   const asking = useByKey<true>();
@@ -165,7 +169,7 @@ export function ServerSection() {
     };
   }, []);
 
-  const showLogs = async (host: ipc.HostRecord) => {
+  const toggleLogs = async (host: ipc.HostRecord) => {
     if (logsBusyFor !== null) return;
     if (logsFor === host.id) {
       setLogsFor(null);
@@ -204,19 +208,24 @@ export function ServerSection() {
    *  again. */
   const act = async (name: Action, { id }: ipc.HostRecord, work: () => Promise<unknown>) => {
     const now = busy.now.current[id];
-    // Stop never waits for a start: it takes its place, and the start under way ends by itself
-    if (now !== undefined && !(name === "stop" && now === "start")) return;
+    if (now !== undefined && !(name === "stop" && ends(now))) return;
     busy.set(id, name);
     failures.set(id, null);
     try {
       await work();
     } catch (e) {
-      failures.set(id, { text: errorMessage(e), forget: false });
+      failures.set(id, { text: errorMessage(e), forget: false, logs: name === "update" });
     }
     // also after a failure: it may have done half
     await read(true);
     if (busy.now.current[id] === name) busy.set(id, null);
   };
+
+  /** A start or an update, with its phases on the row. */
+  const actInPhases = (name: Action, h: ipc.HostRecord, work: () => Promise<unknown>) =>
+    act(name, h, () =>
+      withStartProgress({ hostId: h.id }, (phase) => phases.set(h.id, phase), work),
+    );
 
   /** A removal, which the app asks about itself (`ipc.removeHost`). Nothing is under way while the
    *  question is open, so the row is not busy; the app says when it began. */
@@ -264,7 +273,6 @@ export function ServerSection() {
     setFailedLate(null);
     setDialog({ kind });
   };
-  const { updateHost } = ipc;
 
   return (
     <div className="space-y-4" data-server-settings>
@@ -290,6 +298,7 @@ export function ServerSection() {
             const moved = changedAddressText(h);
             const action = actionOn(h);
             const starting = action === "start";
+            const updating = action === "update";
             const stopping = action === "stop";
             return (
               <div key={h.id} data-server-row={h.id}>
@@ -364,23 +373,12 @@ export function ServerSection() {
                         </button>
                       </>
                     )}
-                    {check?.updateAvailable && h.container && updateHost && (
-                      <button
-                        type="button"
-                        className={LINK}
-                        disabled={action !== null}
-                        data-server-update={h.id}
-                        onClick={() => void act("update", h, () => updateHost(h.id))}
-                      >
-                        {action === "update" ? "Updating…" : "Update"}
-                      </button>
-                    )}
                     <button
                       type="button"
                       className={LINK}
                       disabled={logsBusyFor !== null}
                       data-server-logs={h.id}
-                      onClick={() => void showLogs(h)}
+                      onClick={() => void toggleLogs(h)}
                     >
                       {logsBusyFor === h.id
                         ? "Loading…"
@@ -388,32 +386,25 @@ export function ServerSection() {
                           ? "Hide logs"
                           : "Show logs"}
                     </button>
-                    {(startable || starting) && !stopping && (
+                    {(startable || starting) && !stopping && !updating && (
                       <button
                         type="button"
                         className={LINK}
                         disabled={action !== null}
                         data-server-start={h.id}
-                        onClick={() =>
-                          void act("start", h, () =>
-                            withStartProgress(
-                              { hostId: h.id },
-                              (phase) => phases.set(h.id, phase),
-                              () => ipc.startHost(h.id),
-                            ),
-                          )
-                        }
+                        onClick={() => void actInPhases("start", h, () => ipc.startHost(h.id))}
                       >
                         {starting ? phaseLabel(phases.values[h.id] ?? null) : "Start"}
                       </button>
                     )}
                     {/* Stop, Start, Update and the volumes are Docker's: a server that was only
-                        connected has no container here. A start that runs can be stopped. */}
-                    {h.container && (!startable || starting || stopping) && (
+                        connected has no container here. A start or an update that runs can be
+                        stopped. */}
+                    {h.container && (!startable || ends(action) || stopping) && (
                       <button
                         type="button"
                         className={LINK}
-                        disabled={action !== null && !starting}
+                        disabled={action !== null && !ends(action)}
                         data-server-stop={h.id}
                         onClick={() => void act("stop", h, () => ipc.stopHost(h.id))}
                       >
@@ -436,13 +427,25 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
+                <UpdateRow
+                  host={h}
+                  version={check?.version}
+                  busy={action !== null}
+                  updating={updating}
+                  phase={phases.values[h.id]}
+                  onUpdate={() => void actInPhases("update", h, () => ipc.updateHost(h.id))}
+                />
                 {failure && (
                   <div
                     className="flex items-center justify-between gap-4 border-t border-[var(--line-subtler)] px-4 py-2 text-[13px]"
                     data-server-failure={h.id}
                   >
-                    <div className="min-w-0">
-                      <p role="alert">{failure.text}</p>
+                    <div className="min-w-0 flex-1">
+                      {failure.logs ? (
+                        <StartFailure text={failure.text} context={h.context ?? "default"} />
+                      ) : (
+                        <p role="alert">{failure.text}</p>
+                      )}
                       {failure.forget && !failure.gone && (
                         <p className={MUTED}>The server may still be running.</p>
                       )}
@@ -547,6 +550,10 @@ export function ServerSection() {
           Set up server
         </button>
       </div>
+      {dialog === null &&
+        unusedContexts.map((name) => (
+          <UnusedContext key={name} name={name} onDismiss={() => contextSettled(name)} />
+        ))}
       {dialog?.kind === "setup" && (
         <ServerSetupDialog
           key={dialog.host?.id ?? "new"}

@@ -1,5 +1,5 @@
-// Why the setup of a server failed, with the logs the app kept of it: in the setup dialog, and on the
-// page when the dialog was closed meanwhile.
+// Why the setup or the update of a server failed, with the logs the app kept of it: in the setup
+// dialog, on the page when the dialog was closed meanwhile, and on the row of a server.
 import { useState } from "react";
 import { errorMessage } from "@/lib/error-message";
 import * as ipc from "../ipc";
