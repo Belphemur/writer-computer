@@ -138,7 +138,16 @@ pub fn resolve_host_identity(data_dir: &Path) -> Result<Option<SpawnIdentity>, S
     }
 }
 
+fn data_home(opencode_dir: &Path) -> PathBuf {
+    opencode_dir.join("data")
+}
+
 impl SpawnIdentity {
+    /// `XDG_DATA_HOME` of every agent child; each program has its own folder in it.
+    pub fn agents_data_home(&self) -> PathBuf {
+        data_home(&self.opencode_dir)
+    }
+
     /// The host identity for a host `--data-dir` (`/data/writer` → agents under `/data/agents`).
     pub fn for_host_data_dir(data_dir: &Path) -> Self {
         let base = data_dir
@@ -154,10 +163,7 @@ impl SpawnIdentity {
         let skills_dir = root.join("skills");
         let env = vec![
             ("HOME".to_string(), path(&home)),
-            (
-                "XDG_DATA_HOME".to_string(),
-                path(&opencode_dir.join("data")),
-            ),
+            ("XDG_DATA_HOME".to_string(), path(&data_home(&opencode_dir))),
             (
                 "XDG_CONFIG_HOME".to_string(),
                 path(&opencode_dir.join("config")),

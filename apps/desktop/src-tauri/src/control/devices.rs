@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub const DEVICES_FILE: &str = "devices.json";
 /// The most paired desktops one host accepts.
 pub const MAX_DEVICES: usize = 64;
+/// The most tokens of one desktop that wait for a newer one to be used.
+const MAX_EARLIER_TOKENS: usize = 8;
 /// The refusal when the store is already at [`MAX_DEVICES`].
 pub const CAP_ERROR: &str = "too many paired devices";
 /// The refusal of a device that pairs under this host's own id.
@@ -42,6 +44,31 @@ pub struct DeviceRecord {
     /// this same token presented the next one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaced_ids: Vec<String>,
+    /// The hashes of the tokens this one replaced, oldest first, until this one is first used: a
+    /// desktop that never got its new token goes on with the one it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_tokens: Vec<String>,
+}
+
+impl DeviceRecord {
+    /// Whether the token with the hash `hash` opens this record.
+    fn opened_by(&self, hash: &str) -> bool {
+        self.earlier_tokens
+            .iter()
+            .chain([&self.token_hash])
+            .any(|known| crate::ipc::protocol::token_matches(known, hash))
+    }
+
+    /// The tokens to keep when a pairing replaces this record's. Past the cap the oldest stays,
+    /// which is the one the desktop has used, and the next oldest goes.
+    fn tokens_so_far(&self) -> Vec<String> {
+        let mut hashes = self.earlier_tokens.clone();
+        hashes.push(self.token_hash.clone());
+        if hashes.len() > MAX_EARLIER_TOKENS {
+            hashes.remove(1);
+        }
+        hashes
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -118,7 +145,7 @@ fn position_of_token(doc: &DevicesDoc, token: &str) -> Option<usize> {
     let computed = token_hash(token);
     let mut matched = None;
     for (i, record) in doc.devices.iter().enumerate() {
-        if crate::ipc::protocol::token_matches(&record.token_hash, &computed) {
+        if record.opened_by(&computed) {
             matched = Some(i);
         }
     }
@@ -157,6 +184,8 @@ fn id_of(data_dir: &Path, doc: &DevicesDoc, id: &str) -> IdOf {
 /// token is the proof: when the record it opens is stored under one of them, the record moves to
 /// the new id. Refused, with nothing changed: an id that is not valid, this host's own, or
 /// another record's now or before (one paired desktop never takes the place of another).
+///
+/// The first use of a record's current token ends the tokens it replaced, and their sessions.
 pub fn authenticate_as(
     data_dir: &Path,
     token: &str,
@@ -168,30 +197,42 @@ pub fn authenticate_as(
     let Some(at) = position_of_token(&doc, token) else {
         return Ok(None);
     };
-    if doc.devices[at].device_id == device_id {
-        return Ok(Some(doc.devices[at].clone()));
-    }
     let old = doc.devices[at].device_id.clone();
-    if !claimed.contains(&old) || !crate::device::valid_id(device_id) {
-        return Ok(None);
-    }
-    match id_of(data_dir, &doc, device_id) {
-        IdOf::Nobody => {}
-        // a desktop that goes back to an id it had
-        IdOf::Replaced(its) if its == at => {}
-        _ => return Ok(None),
+    let renamed = old != device_id;
+    if renamed {
+        if !claimed.contains(&old) || !crate::device::valid_id(device_id) {
+            return Ok(None);
+        }
+        match id_of(data_dir, &doc, device_id) {
+            IdOf::Nobody => {}
+            // a desktop that goes back to an id it had
+            IdOf::Replaced(its) if its == at => {}
+            _ => return Ok(None),
+        }
     }
     let record = &mut doc.devices[at];
-    record.device_id = device_id.to_string();
-    record.replaced_ids.retain(|id| id != device_id);
-    record.replaced_ids.insert(0, old.clone());
-    record
-        .replaced_ids
-        .truncate(super::protocol::MAX_REPLACED_IDS);
+    let arrived = !record.earlier_tokens.is_empty()
+        && crate::ipc::protocol::token_matches(&record.token_hash, &token_hash(token));
+    if !renamed && !arrived {
+        return Ok(Some(record.clone()));
+    }
+    if arrived {
+        record.earlier_tokens.clear();
+    }
+    if renamed {
+        record.device_id = device_id.to_string();
+        record.replaced_ids.retain(|id| id != device_id);
+        record.replaced_ids.insert(0, old.clone());
+        record
+            .replaced_ids
+            .truncate(super::protocol::MAX_REPLACED_IDS);
+    }
     let record = record.clone();
     store_doc(data_dir, &doc)?;
-    // the sessions still open under the old id end; the desktop connects again as the new one
-    notify_revoked(data_dir, &old);
+    // the sessions still open under the old id end (the desktop connects again as the new one), or
+    // those of the replaced tokens
+    let goes_on = (!renamed).then_some(record.token_hash.as_str());
+    end_sessions(data_dir, &old, goes_on);
     Ok(Some(record))
 }
 
@@ -219,8 +260,13 @@ pub fn current_id(data_dir: &Path, id: &str) -> Result<String, String> {
 /// Live-session watches: a revocation closes the device's authenticated sessions promptly, even
 /// one that stopped reading (the write deadline bounds it too).
 type WatchKey = (PathBuf, String);
-type WatchSender = tokio::sync::watch::Sender<bool>;
-type Watchers = Mutex<HashMap<WatchKey, Vec<(u64, WatchSender)>>>;
+struct Watcher {
+    id: u64,
+    /// The hash of the token that opened the session.
+    token_hash: String,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+type Watchers = Mutex<HashMap<WatchKey, Vec<Watcher>>>;
 static WATCHERS: std::sync::OnceLock<Watchers> = std::sync::OnceLock::new();
 static NEXT_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -228,13 +274,22 @@ fn watchers() -> &'static Watchers {
     WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn notify_revoked(data_dir: &Path, device_id: &str) {
+/// Ends the live sessions of `device_id`, except those the token with the hash `goes_on` opened.
+fn end_sessions(data_dir: &Path, device_id: &str, goes_on: Option<&str>) {
     let key = (data_dir.to_path_buf(), device_id.to_string());
-    let removed = watchers().lock().remove(&key);
-    if let Some(list) = removed {
-        for (_, tx) in list {
-            let _ = tx.send(true);
+    let mut guard = watchers().lock();
+    let Some(list) = guard.get_mut(&key) else {
+        return;
+    };
+    list.retain(|w| {
+        let keep = goes_on == Some(w.token_hash.as_str());
+        if !keep {
+            let _ = w.tx.send(true);
         }
+        keep
+    });
+    if list.is_empty() {
+        guard.remove(&key);
     }
 }
 
@@ -260,7 +315,7 @@ impl Drop for DeviceWatch {
     fn drop(&mut self) {
         let mut guard = watchers().lock();
         if let Some(list) = guard.get_mut(&self.key) {
-            list.retain(|(id, _)| *id != self.id);
+            list.retain(|w| w.id != self.id);
             if list.is_empty() {
                 guard.remove(&self.key);
             }
@@ -268,27 +323,33 @@ impl Drop for DeviceWatch {
     }
 }
 
-/// Register a live session for `device_id` so [`revoke`] closes it.
-pub fn watch(data_dir: &Path, device_id: &str) -> DeviceWatch {
+/// Register a live session of `device_id`, opened by the token with the hash `token_hash`, so that
+/// [`revoke`], and the first use of a newer token, close it.
+pub fn watch(data_dir: &Path, device_id: &str, token_hash: &str) -> DeviceWatch {
     let key = (data_dir.to_path_buf(), device_id.to_string());
     let (tx, rx) = tokio::sync::watch::channel(false);
     let id = NEXT_WATCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut guard = watchers().lock();
     let list = guard.entry(key.clone()).or_default();
-    list.retain(|(_, tx)| tx.receiver_count() > 0);
-    list.push((id, tx));
+    list.retain(|w| w.tx.receiver_count() > 0);
+    list.push(Watcher {
+        id,
+        token_hash: token_hash.to_string(),
+        tx,
+    });
     DeviceWatch { key, id, rx }
 }
 
-/// Whether `device_id` is still paired with exactly `token_hash` (the live-session check): a
-/// revoke, or a revoke and re-pair with a fresh token, both fail. A missing file is no devices;
-/// a malformed or symlinked file is an error.
+/// Whether the token with the hash `token_hash` still opens `device_id` (the live-session check): it
+/// does not after a revoke, nor once a token that replaced it was used. A missing file is no
+/// devices; a malformed or symlinked file is an error.
 pub fn device_matches(data_dir: &Path, device_id: &str, token_hash: &str) -> Result<bool, String> {
     let _guard = DEVICES_LOCK.lock();
     let doc = load_doc(data_dir)?;
-    Ok(doc.devices.iter().any(|r| {
-        r.device_id == device_id && crate::ipc::protocol::token_matches(&r.token_hash, token_hash)
-    }))
+    Ok(doc
+        .devices
+        .iter()
+        .any(|r| r.device_id == device_id && r.opened_by(token_hash)))
 }
 
 /// What an [`add`] did to the store, for [`undo_add`].
@@ -304,7 +365,8 @@ pub struct Added {
 
 /// Store a newly paired desktop (or replace the record of an already-paired device id with its
 /// fresh token and name). Capped at [`MAX_DEVICES`]; refuses to grow past the cap, and refuses the
-/// host's own id. The sessions the replaced token opened end at once.
+/// host's own id. A replaced token, and the sessions it opened, go on until the new one is used
+/// ([`authenticate_as`]): only then is it known that the desktop has it.
 ///
 /// The one-time code is the owner's word for the id: one that another record had before (a copied
 /// or restored app-data folder) moves to the new record, so one record still answers for it.
@@ -323,6 +385,7 @@ pub fn add(
         token_hash: token_hash(token),
         created_at,
         replaced_ids: Vec::new(),
+        earlier_tokens: Vec::new(),
     };
     let mut added = Added {
         device_id: record.device_id.clone(),
@@ -335,6 +398,7 @@ pub fn add(
         IdOf::Current(at) => {
             let existing = &mut doc.devices[at];
             record.replaced_ids = existing.replaced_ids.clone();
+            record.earlier_tokens = existing.tokens_so_far();
             added.previous = Some(std::mem::replace(existing, record));
         }
         whose => {
@@ -352,9 +416,6 @@ pub fn add(
         }
     }
     store_doc(data_dir, &doc)?;
-    if added.previous.is_some() {
-        notify_revoked(data_dir, device_id);
-    }
     Ok(added)
 }
 
@@ -397,7 +458,7 @@ pub fn revoke(data_dir: &Path, device_id: &str) -> Result<bool, String> {
     };
     let revoked = doc.devices.remove(at);
     store_doc(data_dir, &doc)?;
-    notify_revoked(data_dir, &revoked.device_id);
+    end_sessions(data_dir, &revoked.device_id, None);
     Ok(true)
 }
 
@@ -459,6 +520,9 @@ mod tests {
         let token2 = new_token();
         add(dir.path(), "d1", "Desk 2", &token2, 200).unwrap();
         assert_eq!(list(dir.path()).unwrap().len(), 1);
+        authenticate_as(dir.path(), &token2, "d1", &[])
+            .unwrap()
+            .unwrap();
         assert!(authenticate(dir.path(), &token).unwrap().is_none());
         assert!(
             !device_matches(dir.path(), "d1", &hash).unwrap(),
@@ -498,6 +562,37 @@ mod tests {
         let moved_on = list(dir.path()).unwrap();
         undo_add(dir.path(), lost).unwrap();
         assert_eq!(list(dir.path()).unwrap(), moved_on);
+    }
+
+    /// A desktop that pairs again and never gets the answer has only its old token: it works, with
+    /// its sessions, until a newer one is used, which is the end of every one before it.
+    #[test]
+    fn a_token_that_was_replaced_works_until_the_new_one_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let opens = |token: &str| {
+            authenticate_as(data, token, "d1", &[]).unwrap().is_some()
+                && device_matches(data, "d1", &token_hash(token)).unwrap()
+        };
+        add(data, "d1", "Desk", "first", 1).unwrap();
+        let session = watch(data, "d1", &token_hash("first"));
+        // lost more often than hashes are kept: the one the desktop has is never the one dropped
+        for i in 0..2 * MAX_EARLIER_TOKENS {
+            add(data, "d1", "Desk", &format!("lost{i}"), 2).unwrap();
+        }
+        let kept = |data: &Path| list(data).unwrap()[0].earlier_tokens.len();
+        assert_eq!(kept(data), MAX_EARLIER_TOKENS);
+        assert!(opens("first") && opens("first") && !session.is_revoked());
+        add(data, "d1", "Desk", "last", 3).unwrap();
+        let pairing = watch(data, "d1", &token_hash("last"));
+        assert!(opens("last"));
+        assert!(session.is_revoked() && !pairing.is_revoked());
+        assert!(!opens("first") && !opens("lost0") && opens("last"));
+        assert_eq!(kept(data), 0);
+        // a revoke ends all of them
+        add(data, "d1", "Desk", "again", 4).unwrap();
+        assert!(revoke(data, "d1").unwrap());
+        assert!(pairing.is_revoked() && !opens("last") && !opens("again"));
     }
 
     #[test]
@@ -540,7 +635,7 @@ mod tests {
         authenticate_as(data, "tok-c", "c2", &["a1".into()])
             .unwrap()
             .unwrap();
-        let watch = watch(data, "c2");
+        let watch = watch(data, "c2", &token_hash("tok-c"));
         assert!(revoke(data, "a1").unwrap());
         assert!(watch.is_revoked());
         assert_eq!(ids(data), [("a2".to_string(), vec![])]);

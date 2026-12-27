@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { NEVER_SEES } from "@/lib/secret-copy";
-import { agentSecretNameProblem, agentSecretValueProblem } from "@/lib/secrets-client";
+import {
+  agentSecretNameProblem,
+  agentSecretValueProblem,
+  secretErrorText,
+  sentSecretErrorText,
+} from "@/lib/secrets-client";
 import type { EntryClient, EntryInfo } from "./client";
 
 /**
@@ -41,6 +46,8 @@ export function SecretEntry({ client }: { client: EntryClient }) {
 
   const held = !!info?.hasPrefill && useHeld;
 
+  // Never waits for a save under way: the window closes at once, and the window that opened it
+  // hears from Writer whether the value was stored.
   async function cancel() {
     setValue("");
     await client.cancel().catch(() => {});
@@ -66,7 +73,7 @@ export function SecretEntry({ client }: { client: EntryClient }) {
       setValue("");
     } catch (e) {
       setValue("");
-      setProblem(messageOf(e));
+      setProblem(messageOf(e, info.server ? sentSecretErrorText : secretErrorText));
     } finally {
       setBusy(false);
     }
@@ -153,13 +160,15 @@ export function SecretEntry({ client }: { client: EntryClient }) {
         {NEVER_SEES}
       </p>
       <p className="note" data-entry-where>
-        {info.agent
-          ? `Stored in your system keychain and granted to the agent ${
-              info.folder === null ? "in every project" : `in "${info.folder}" only`
-            }. Sent to the network only in online Python runs you approve.`
-          : info.feature
-            ? `Stored in your system keychain, for ${info.feature} only. Values are never shown.`
-            : "Stored in your system keychain. Values are never shown."}
+        {info.server
+          ? `Stored on ${info.server} (${info.serverAddress}), for its agent. Values are never shown.`
+          : info.agent
+            ? `Stored in your system keychain and granted to the agent ${
+                info.folder === null ? "in every project" : `in "${info.folder}" only`
+              }. Sent to the network only in online Python runs you approve.`
+            : info.feature
+              ? `Stored in your system keychain, for ${info.feature} only. Values are never shown.`
+              : "Stored in your system keychain. Values are never shown."}
       </p>
       {problem && (
         <p className="problem" role="alert" data-entry-problem>
@@ -167,11 +176,11 @@ export function SecretEntry({ client }: { client: EntryClient }) {
         </p>
       )}
       <div className="actions">
-        <button type="button" disabled={busy} onClick={() => void cancel()}>
+        <button type="button" onClick={() => void cancel()}>
           Cancel
         </button>
         <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
-          {info.replaces ? "Replace" : "Save"}
+          {busy ? "Saving…" : info.replaces ? "Replace" : "Save"}
         </button>
       </div>
     </main>
@@ -179,6 +188,6 @@ export function SecretEntry({ client }: { client: EntryClient }) {
 }
 
 /** A rejection's text: Tauri rejects with the command's error as a string (never a value). */
-function messageOf(e: unknown): string {
-  return typeof e === "string" && e ? e : "Writer could not store the secret.";
+function messageOf(e: unknown, text: (e: unknown) => string): string {
+  return typeof e === "string" && e ? text(e) : "Writer could not store the secret.";
 }

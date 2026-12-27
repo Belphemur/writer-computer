@@ -80,6 +80,8 @@ struct Fake {
     up: AtomicBool,
     /// What `holds_own_process` answers (`false`: a chat on a shared server, like OpenCode's).
     own_process: bool,
+    /// The process exits the next time this chat's place is counted.
+    exit_when_counted: AtomicBool,
     /// Each start's denied tools, in order.
     denied: Mutex<Vec<Vec<String>>>,
 }
@@ -248,6 +250,11 @@ impl Transport for Fake {
     }
 
     fn holds_own_process(&self) -> bool {
+        if self.exit_when_counted.swap(false, Ordering::SeqCst) {
+            let session = self.session.lock().upgrade().unwrap();
+            self.ended(143);
+            wait_for("the counted process is gone", || !session.is_live());
+        }
         self.own_process
     }
 }
@@ -433,6 +440,7 @@ fn open_fake(
                     fail_start: Mutex::new(None),
                     up: AtomicBool::new(false),
                     own_process,
+                    exit_when_counted: AtomicBool::new(false),
                     denied: Mutex::default(),
                 });
                 *keep.lock() = Some(Arc::clone(&fake));
@@ -625,6 +633,30 @@ fn a_steer_the_backend_never_takes_is_reported_undelivered() {
     assert!(events.contains(&AgentEvent::SteerUndelivered {
         message_id: id.into()
     }));
+}
+
+/// The receipt time runs out while the process is being replaced: the message waits for the exit,
+/// which sends it to the new process, instead of being given up in between.
+#[test]
+fn a_receipt_overdue_during_a_restart_is_left_to_the_new_process() {
+    let r = Rig::new();
+    r.send("work");
+    r.session
+        .steer(
+            Outgoing::text("change course"),
+            "22222222-2222-4222-8222-222222222222",
+        )
+        .unwrap();
+    r.session
+        .rebind("55555555-5555-4555-8555-555555555555".into());
+    assert_eq!(terminated(&r.fake), 1);
+    std::thread::sleep(timing().steer_ack * 2);
+    r.fake.ended(143);
+    let events = r.until("the new process", |_, _| sent(&r.fake).len() == 3);
+    assert_eq!(sent(&r.fake), ["work", "change course", "change course"]);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::SteerUndelivered { .. })));
 }
 
 #[test]
@@ -1312,6 +1344,36 @@ fn a_start_waits_for_a_closing_chat_instead_of_being_refused() {
     assert!(!starting.is_finished(), "it waits");
     fa.ended(143);
     assert_eq!(starting.join().unwrap(), Ok(()));
+}
+
+/// The closing chat exits just after its place was counted: the count was full and no chat is
+/// closing any more, and the start takes the place that is free now.
+#[test]
+fn a_chat_that_exits_while_the_places_are_counted_is_not_a_refusal() {
+    let w = Window::new(1.0);
+    let (a, fa) = w.idle_chat(1);
+    assert!(a.end_if_idle(Duration::ZERO).is_some());
+    fa.exit_when_counted.store(true, Ordering::SeqCst);
+    let (b, _) = w.chat(2);
+    assert_eq!(b.ensure_process(), Ok(()));
+    assert_eq!(w.sessions.live_count("w"), 1);
+}
+
+/// The same for the chat this start ended itself: its place is free, so no second chat is ended.
+#[test]
+fn a_chat_that_exits_while_the_places_are_counted_costs_no_other_chat() {
+    let w = Window::new(2.0);
+    let (_a, fa) = w.idle_chat(1);
+    let (_c, fc) = w.idle_chat(2);
+    let (b, _) = w.chat(3);
+    let (d, _) = w.chat(4);
+    let starting = std::thread::spawn(move || b.ensure_process());
+    wait_for("the oldest ended", || terminated(&fa) == 1);
+    // wakes the waiting start, which counts again while every place is still held
+    fa.exit_when_counted.store(true, Ordering::SeqCst);
+    d.place_freed();
+    assert_eq!(starting.join().unwrap(), Ok(()));
+    assert_eq!(terminated(&fc), 0, "the other idle chat was not ended");
 }
 
 /// A chat ended for room that does not exit in time: the start is refused and holds no place.

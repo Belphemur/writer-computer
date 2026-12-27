@@ -15,6 +15,7 @@ import {
   onRemoteHostsChanged,
   type AgentRemoteChat,
   type OwnedAgentRemoteChat,
+  type RemoteFollowCursor,
   type RemoteFollowEvent,
   type RemoteFollowSnapshot,
 } from "@/lib/features/remote-chats";
@@ -25,6 +26,7 @@ import {
   makeReadOnly,
   readOnlyChat,
   refreshOwnership,
+  takeUpTexts,
   useAgentStore,
 } from "./agent-store";
 import { reduceEvent } from "../lib/reduce";
@@ -42,8 +44,8 @@ type Session = {
   chatId: string;
   target: EventTarget;
   stop: (() => void) | null;
-  /** The last event seen. */
-  lastSeq: number;
+  /** The last event seen, and its stream. */
+  cursor: RemoteFollowCursor;
   /** The events that came before the host's answer to the subscription; null once it is here. */
   early: Envelope[] | null;
   /** The events that came while the note is being read, in order; null while none is read. */
@@ -100,14 +102,21 @@ async function firstFrom<T>(
   return null;
 }
 
-/** The remote chat target serving `ownerDeviceId` for `chatId`, or null (local-only UI). */
+/** The remote chat target serving `ownerDeviceId` for `chatId`, or null (local-only UI);
+ *  `unavailable` when nobody could say whether it is served. */
 export async function resolveRemoteTarget(
   chatId: string,
   ownerDeviceId: string | null,
-): Promise<EventTarget | null> {
+): Promise<EventTarget | { unavailable: string } | null> {
   if (!ownerDeviceId) return null;
-  const target = await firstFrom((c) => c.remoteChat({ chatId, ownerDeviceId }));
-  return target && adapt(target);
+  let unknown: { unavailable: string } | null = null;
+  const target = await firstFrom(async (c) => {
+    const answer = await c.remoteChat({ chatId, ownerDeviceId });
+    if (!answer || !("unavailable" in answer)) return answer;
+    unknown ??= answer;
+    return null;
+  });
+  return target ? adapt(target) : unknown;
 }
 
 type ResolveOwner = typeof resolveRemoteTarget;
@@ -116,7 +125,7 @@ type ResolveOwner = typeof resolveRemoteTarget;
  *  the chats it has (an unreachable host takes up to 25 seconds to say so). A target serves every
  *  chat of its owner. Made anew for each pass, so no answer outlives it. */
 export function oncePerOwner(): ResolveOwner {
-  const asked = new Map<string | null, Promise<EventTarget | null>>();
+  const asked = new Map<string | null, ReturnType<ResolveOwner>>();
   return (chatId, ownerDeviceId) => {
     const known = asked.get(ownerDeviceId);
     if (known) return known;
@@ -126,7 +135,8 @@ export function oncePerOwner(): ResolveOwner {
   };
 }
 
-/** Asks the host of a chat again; null when a newer question about the chat was asked meanwhile. The
+/** Asks the host of a chat again; null when a newer question about the chat was asked meanwhile, or
+ *  when nobody could say who serves it: what the pane shows stays. The
  *  one way a chat's host is asked, so a slow "offline" never replaces a newer "online". */
 async function askOwner(
   chatId: string,
@@ -137,7 +147,8 @@ async function askOwner(
   asking.set(chatId, ownerDeviceId);
   try {
     const target = await resolve(chatId, ownerDeviceId);
-    return isNewest() ? { target } : null;
+    if (!isNewest() || (target && "unavailable" in target)) return null;
+    return { target };
   } finally {
     if (isNewest()) asking.delete(chatId);
   }
@@ -335,6 +346,7 @@ async function readNote(session: Session, held: Envelope[] = []): Promise<void> 
         remoteInfo: { ...infoOf(target), state: "remote-online" },
         remoteFollowing: true,
       }));
+      takeUpTexts(chatId, markdown);
       return;
     }
   } catch (e) {
@@ -350,14 +362,14 @@ function onFollowEvent(session: Session, envelope: Envelope) {
     session.early.push(envelope);
     return;
   }
-  if (envelope.seq <= session.lastSeq) return;
-  if (envelope.seq > session.lastSeq + 1) {
+  if (envelope.seq <= session.cursor.afterSeq) return;
+  if (envelope.seq > session.cursor.afterSeq + 1) {
     // While a note is read the events that wait would be lost with the session: start over. Else
     // the host replays what was missed, or says that it cannot.
-    startFollow(session.chatId, session.target, session.held ? undefined : session.lastSeq);
+    startFollow(session.chatId, session.target, session.held ? undefined : session.cursor);
     return;
   }
-  session.lastSeq = envelope.seq;
+  session.cursor = { ...session.cursor, afterSeq: envelope.seq };
   if (session.held) {
     session.held.push(envelope);
     return;
@@ -390,12 +402,12 @@ function onFollowEvent(session: Session, envelope: Envelope) {
 }
 
 /** Subscribe `chatId` to `target`'s follow stream; replaces any existing subscription. Without
- *  `afterSeq` it follows from now and shows the host's note; with it the host sends what came after
+ *  `after` it follows from now and shows the host's note; with it the host sends what came after
  *  that event. `noteInHand`: the transcript already is the host's note (Move to server). */
 export function startFollow(
   chatId: string,
   target: EventTarget,
-  afterSeq?: number,
+  after?: RemoteFollowCursor,
   noteInHand = false,
 ): void {
   const refreshAtTurnEnd = sessions.get(chatId)?.refreshAtTurnEnd ?? false;
@@ -404,7 +416,7 @@ export function startFollow(
     chatId,
     target,
     stop: null,
-    lastSeq: afterSeq ?? 0,
+    cursor: after ?? { afterSeq: 0 },
     early: [],
     held: null,
     refreshAtTurnEnd,
@@ -422,10 +434,11 @@ export function startFollow(
       }));
       const early = session.early ?? [];
       session.early = null;
-      if (afterSeq !== undefined && !snapshot.resync) {
+      if (after && !snapshot.resync) {
+        session.cursor = { ...session.cursor, stream: snapshot.stream };
         for (const envelope of snapshot.events) onFollowEvent(session, envelope);
       } else {
-        session.lastSeq = snapshot.afterSeq;
+        session.cursor = { afterSeq: snapshot.afterSeq, stream: snapshot.stream };
         // what the running turn did before this moment is neither in the note nor in an event to
         // come
         session.refreshAtTurnEnd = midTurn(snapshot.state);
@@ -453,7 +466,7 @@ export function startFollow(
     },
   };
   void target
-    .follow({ chatId, ...(afterSeq !== undefined ? { afterSeq } : {}) }, handlers)
+    .follow({ chatId, ...after }, handlers)
     .then((stop) => {
       if (isCurrent(session)) {
         session.stop = stop;
@@ -530,9 +543,12 @@ function notServed(chatId: string) {
  *  (the server was forgotten) stops being live. */
 async function reattachRemoteChats() {
   const resolve = oncePerOwner();
+  const { chats, notes } = useAgentStore.getState();
   await Promise.all(
-    Object.values(useAgentStore.getState().chats).map(async ({ chatId, remoteInfo }) => {
-      const owner = asking.get(chatId) ?? remoteInfo?.ownerDeviceId;
+    Object.values(chats).map(async ({ chatId, remoteInfo, ownershipRefused }) => {
+      // (nobody could say who serves it when it was opened: its note still names the owner)
+      const named = ownershipRefused ? notes[chatId]?.meta.owner : null;
+      const owner = asking.get(chatId) ?? remoteInfo?.ownerDeviceId ?? named;
       if (!owner) return;
       const session = sessions.get(chatId);
       if (!session || session.failed) {
@@ -704,6 +720,7 @@ export function moveRemoteChatToServer(chatId: string): Promise<MoveOutcome> {
         watchRemoteAvailability();
         makeReadOnly(chatId);
         setChat(chatId, (chat) => followedChat(chat, done.markdown, target, false));
+        takeUpTexts(chatId, done.markdown);
         if (target.state === "remote-online") startFollow(chatId, target, undefined, true);
       }
       setMoving(chatId, false, null);
@@ -733,6 +750,7 @@ export async function routeRemoteChatAction(
 ): Promise<{ handled: boolean; summary?: unknown; reason?: string }> {
   const target = await resolve(chat.chatId, chat.owner ?? null);
   if (!target) return { handled: false };
+  if ("unavailable" in target) return { handled: true, reason: target.unavailable };
   if (target.state !== "remote-online") {
     return { handled: true, reason: "Owner is offline — actions are unavailable." };
   }

@@ -527,6 +527,10 @@ pub fn desktop_handoff_with_summary(
     .map_err(|e| handoff_error_text(&e))
 }
 
+/// The refusal of a device that does not own the chat. The words are what the other side reads it
+/// by (`OwnershipRefusal::NotOwner`).
+pub const NOT_OWNER: &str = "the chat is not owned by this device";
+
 /// The one ownership check of a desktop handoff, made once its turn has stopped: this device owns
 /// the note, at the owner and epoch the write is then fenced with.
 pub fn desktop_writer(
@@ -539,7 +543,7 @@ pub fn desktop_writer(
         .map_err(|_| "the chat note could not be read".to_string())?
         .ok_or_else(|| "not a chat note".to_string())?;
     if chat_store::owner_allows(&meta, Some(from_device)).is_err() {
-        return Err("chat is not owned by this device".to_string());
+        return Err(NOT_OWNER.to_string());
     }
     Ok(ExpectedWriter::from_meta(&meta))
 }
@@ -604,38 +608,52 @@ pub fn host_adopt_give(
     match chat_store::load(root, chat_id) {
         Ok((_, disk)) => {
             let disk_meta = chat_store::meta_from_text(&disk)
-                .map_err(|_| "the chat note could not be read".to_string())?
-                .ok_or_else(|| "the chat note could not be read".to_string())?;
+                .map_err(|_| UNREADABLE.to_string())?
+                .ok_or_else(|| UNREADABLE.to_string())?;
             if let Some(owner) = disk_meta.owner.as_deref() {
                 let replay = owner == host_device
                     && disk_meta.owner_epoch == Some(epoch)
                     && disk == markdown;
                 if !caller.is(owner) && !replay {
-                    return Ok(Some(refusal(root, chat_id, epoch)));
+                    return refusal(root, chat_id, epoch).map(Some);
                 }
             }
         }
-        Err(ChatStoreError::NotFound(_)) => {}
-        Err(_) => return Err("the chat note could not be read".to_string()),
+        // a copy that is here but cannot be read is not written over
+        Err(ChatStoreError::NotFound(_))
+            if matches!(chat_store::find_readable(root, chat_id), Ok(None)) => {}
+        Err(_) => return Err(UNREADABLE.to_string()),
     }
     match chat_store::adopt_owned_handoff(root, chat_id, host_device, markdown, epoch, on_write) {
         Ok(_) => Ok(None),
         Err(ChatStoreError::Io(_)) => Err("the chat note could not be written".to_string()),
-        Err(_) => Ok(Some(refusal(root, chat_id, epoch))),
+        Err(_) => refusal(root, chat_id, epoch).map(Some),
     }
 }
 
+/// What a host answers when it cannot read its own copy: an error, so the giver keeps the chat
+/// waiting and asks again. `NotTaken` would let it take back a chat that may have gone on here.
+const UNREADABLE: &str = "the chat note could not be read";
+
 /// What a refusal of a give at `epoch` says, from the copy that is here now.
-fn refusal(root: &Path, chat_id: &str, epoch: u32) -> GiveRefusal {
-    let here = chat_store::load(root, chat_id)
-        .ok()
-        .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten());
-    match here {
-        Some(m) if m.owner.is_some() && m.owner_epoch.is_some_and(|e| e >= epoch) => {
-            GiveRefusal::MovedOn
-        }
-        _ => GiveRefusal::NotTaken,
+fn refusal(root: &Path, chat_id: &str, epoch: u32) -> Result<GiveRefusal, String> {
+    let unreadable = |_| UNREADABLE.to_string();
+    if chat_store::find_readable(root, chat_id)
+        .map_err(unreadable)?
+        .is_none()
+    {
+        return Ok(GiveRefusal::NotTaken);
     }
+    let (_, text) = chat_store::load(root, chat_id).map_err(unreadable)?;
+    let here = chat_store::meta_from_text(&text)
+        .map_err(unreadable)?
+        .ok_or_else(|| UNREADABLE.to_string())?;
+    let ahead = here.owner.is_some() && here.owner_epoch.is_some_and(|e| e >= epoch);
+    Ok(if ahead {
+        GiveRefusal::MovedOn
+    } else {
+        GiveRefusal::NotTaken
+    })
 }
 
 #[cfg(test)]
@@ -766,6 +784,107 @@ mod tests {
             offer(&root, "desk-1", &edited, 4),
             Some(GiveRefusal::MovedOn)
         );
+    }
+
+    /// A copy that is here but cannot be read may have gone on: the giver is never told that the
+    /// chat was not taken, or it would take it back.
+    #[test]
+    fn a_give_over_a_copy_that_cannot_be_read_is_no_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, root, chat_id) = fixture_owned_by("desk-1");
+        let given = desktop_handoff(
+            Err(Fallback::NoProgram),
+            &root,
+            &chat_id,
+            "desk-1",
+            None,
+            "host-1",
+            2_000,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        let path = chat_store::find(&root, &chat_id).unwrap().unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let offer = || {
+            chat_store::forget_location(&root, &chat_id);
+            let writes = chat_store::Quiet;
+            let caller = Caller::new("desk-1", &[]);
+            host_adopt_give(
+                &root,
+                &chat_id,
+                caller,
+                "host-1",
+                &given.markdown,
+                given.epoch,
+                &writes,
+            )
+        };
+        mode(0o000);
+        if std::fs::read(&path).is_ok() {
+            return; // root reads everything
+        }
+        let answer = offer();
+        let direct = refusal(&root, &chat_id, given.epoch);
+        mode(0o644);
+        assert_eq!(answer, Err(UNREADABLE.to_string()));
+        assert_eq!(direct, Err(UNREADABLE.to_string()));
+        let kept = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(kept, 1, "no second copy is written beside it");
+        assert_eq!(
+            offer(),
+            Ok(None),
+            "the same note again, once it can be read"
+        );
+    }
+
+    /// A host whose vault is on an unplugged disk takes no chat: it would be hidden when the disk is
+    /// back, and nobody would have it. The giver keeps it waiting and offers it again.
+    #[test]
+    fn a_give_to_a_vault_that_is_away_is_no_answer_until_it_is_back() {
+        // a chat of no project: one whose project folder is missing is refused anyway
+        let loose = include_str!("../../../tests/fixtures/agent-chat-notes/basic.md")
+            .replace("writer-chat-project-path: Projects/Demo\n", "");
+        let chat_id = chat_store::meta_from_text(&loose).unwrap().unwrap().chat_id;
+        let giver = tempfile::tempdir().unwrap();
+        let giver = giver.path().canonicalize().unwrap();
+        chat_store::save(&giver, &chat_id, &loose, None).unwrap();
+        chat_store::claim_if_unowned(&giver, &chat_id, "desk-1", 1_000, &chat_store::Quiet)
+            .unwrap();
+        let given = desktop_handoff(
+            Err(Fallback::NoProgram),
+            &giver,
+            &chat_id,
+            "desk-1",
+            None,
+            "host-1",
+            2_000,
+            &chat_store::Quiet,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let seen = "aaaaaaaa-0000-4000-8000-000000000003";
+        let text = format!(
+            "---\nwriter-chat-id: {seen}\nwriter-chat-created: 1\nwriter-chat-updated: 1\n---\n"
+        );
+        chat_store::save(&root, seen, &text, None).unwrap();
+        let offer = || {
+            let caller = Caller::new("desk-1", &[]);
+            let (note, epoch) = (&given.markdown, given.epoch);
+            let writes = chat_store::Quiet;
+            host_adopt_give(&root, &chat_id, caller, "host-1", note, epoch, &writes)
+        };
+        let away = root.with_extension("unplugged");
+        std::fs::rename(&root, &away).unwrap();
+        assert!(offer().is_err());
+        std::fs::create_dir(&root).unwrap();
+        assert!(offer().is_err());
+        std::fs::remove_dir(&root).expect("nothing was written in the mount point");
+        std::fs::rename(&away, &root).unwrap();
+        assert_eq!(offer(), Ok(None));
     }
 
     #[test]

@@ -769,28 +769,17 @@ fn an_absent_switch_uses_the_manifest_default_through_both_paths() {
     // the CLI reads the same rule from the global config file: absent uses the default, a written
     // false turns the feature off, a written true turns it on
     let cli_dir = tempfile::tempdir().unwrap();
-    assert_eq!(
-        super::cli_off(cli_dir.path(), "git"),
-        None,
-        "absent uses default on"
-    );
+    let git_off = || super::cli_off(Some(cli_dir.path()), "git", HostKind::Desktop);
+    assert_eq!(git_off(), None, "absent uses default on");
     let mut config = Settings::new(cli_dir.path().to_path_buf()).unwrap();
     config
         .set_global("features.git.enabled", ConfigValue::Bool(false))
         .unwrap();
-    assert_eq!(
-        super::cli_off(cli_dir.path(), "git"),
-        Some(super::Off::Itself),
-        "written false is off"
-    );
+    assert_eq!(git_off(), Some(super::Off::Itself), "written false is off");
     config
         .set_global("features.git.enabled", ConfigValue::Bool(true))
         .unwrap();
-    assert_eq!(
-        super::cli_off(cli_dir.path(), "git"),
-        None,
-        "written true is on"
-    );
+    assert_eq!(git_off(), None, "written true is on");
 }
 
 /// `TestHost` follows the same settings layer contract as `TauriHost`: schema defaults through
@@ -1204,10 +1193,11 @@ fn a_failing_feature_on_a_test_host_runs_its_cleanup() {
     assert!(is_live_host(&host, "failing"));
     assert!(features.points.extended_by(POINT.id, "failing"));
     super::fail_with(&features, &host, "failing", "test", false);
-    wait_for("the failed feature is released", || {
+    // (released first, retracted after it, on the failure's own thread)
+    wait_for("the failed feature is released and retracted", || {
         !lifecycle::is_started(&features, "failing")
+            && !features.points.extended_by(POINT.id, "failing")
     });
-    assert!(!features.points.extended_by(POINT.id, "failing"));
 }
 
 /// A host whose `Host::features()` reports `None` or a different runtime never has the failing

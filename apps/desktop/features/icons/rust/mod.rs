@@ -67,7 +67,7 @@ pub fn manifest() -> Manifest {
 
 /// Is `path` one of the two files the icons come from (Writer's, Iconize's) in the vault `root`?
 fn is_icons_file(root: &Path, path: &Path) -> bool {
-    let ours: PathBuf = root.join(".writer").join(crate::icons::FILE);
+    let ours: PathBuf = root.join(crate::icons::STORE_FILE);
     path == ours || path == root.join(crate::icons::ICONIZE_FILE)
 }
 

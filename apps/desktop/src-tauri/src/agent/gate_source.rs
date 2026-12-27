@@ -5,7 +5,8 @@
 //! plugin asks `writer shell_gate`) answer the gate alike. Nothing is kept: a skill switched on or
 //! off is seen at once.
 
-use super::shell_gate::{GateData, GateSource, SkillFolder};
+use super::shell_gate::{GateData, GateSource, Redirect, SkillFolder};
+use crate::features::{self, HostKind};
 use std::path::{Path, PathBuf};
 
 /// The gate's facts over the app data folder `data_dir` (`None`: no settings, no data folder).
@@ -59,12 +60,23 @@ impl GateSource for DiskGateSource {
             )
             .is_none()
         });
-        let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
-        let projects: Vec<String> = super::project::list(root, false)
-            .map(|v| v.into_iter().map(|p| p.info.path).collect())
-            .unwrap_or_default();
-        let listed = super::skills::inventory(root, &projects, home.as_deref(), None, &switches)
-            .unwrap_or_default();
+        // where the tool that runs a skill's script is not served, the script is a command like any
+        // other, never one the agent is sent to a missing tool for
+        let served = crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
+            tool.feature.is_none_or(|id| {
+                features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
+            })
+        });
+        let listed = if served {
+            let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
+            let projects: Vec<String> = super::project::list(root, false)
+                .map(|v| v.into_iter().map(|p| p.info.path).collect())
+                .unwrap_or_default();
+            super::skills::inventory(root, &projects, home.as_deref(), None, &switches)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let skills = listed
             .into_iter()
@@ -119,6 +131,38 @@ impl GateSource for DiskGateSource {
 mod tests {
     use super::*;
     use crate::agent::shell_gate::GateSource;
+
+    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server, and
+    /// with the feature switched off.
+    #[test]
+    fn no_skill_is_named_where_skill_run_is_not_served() {
+        let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = vault.path().canonicalize().unwrap();
+        let skill = root.join(".agents/skills/x");
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: x\ndescription: Does x.\n---\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("scripts/run.py"), "print(1)\n").unwrap();
+        let source = DiskGateSource::for_bare_host(data.path().to_path_buf());
+        let named = || {
+            let mut dirs = source.data(&root).skills.into_iter().map(|s| s.dir);
+            dirs.any(|d| d == skill)
+        };
+        assert!(named());
+        {
+            let _host = crate::features::HostGuard::host();
+            assert!(!named());
+        }
+        std::fs::write(
+            data.path().join("config"),
+            "features.skills.enabled = false\n",
+        )
+        .unwrap();
+        assert!(!named());
+    }
 
     #[test]
     fn desktop_disk_source_leaves_the_data_dir_unprotected() {

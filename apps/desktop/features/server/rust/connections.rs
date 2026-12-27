@@ -7,7 +7,7 @@ use super::connection::{
     AskHandler, ConnectionObserver, FollowEventNotice, FollowResyncNotice, PersistentClient,
     PersistentConfig,
 };
-use super::store::{self, HostRecord, PendingGive};
+use super::store::{self, HostOperation, HostRecord, PendingGive};
 use crate::agent::chat_store::{self, WindowWrites, Writes};
 use crate::agent::handoff::{self, GiveRefusal};
 use crate::agent::session::AgentSessions;
@@ -18,11 +18,12 @@ use crate::control::protocol::{
 };
 use crate::error::AppError;
 use crate::features::scope::{CancelToken, Spawner};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
@@ -31,25 +32,27 @@ pub(crate) const FOLLOW_RESYNC: &str = "server:follow-resync";
 pub(crate) const CONNECTION_STATUS: &str = "server:connection-status";
 pub(crate) const CHAT_RETURNED: &str = "server:chat-returned";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowEventPayload {
     pub host_id: String,
     pub subscription_id: u64,
     pub seq: u64,
+    #[specta(type = crate::agent::events::AgentEvent)]
     pub event: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowResyncPayload {
     pub host_id: String,
     pub subscription_id: u64,
+    #[specta(type = crate::control::protocol::FollowSnapshot)]
     pub snapshot: serde_json::Value,
     pub resync: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionStatusPayload {
     pub host_id: String,
@@ -196,6 +199,8 @@ pub(crate) fn desktop_handoff_to_host_with<R: Runtime>(
     sessions: Option<Arc<AgentSessions>>,
 ) -> Result<handoff::HandoffOutcome, String> {
     let registry = ConnectionRegistry::new(Spawner::detached());
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    store::ensure_host_for_tests(&data, "host-1");
     let handed = desktop_handoff_to_host(
         app,
         &registry,
@@ -231,23 +236,8 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
     let device_id = crate::device::desktop_id(&data_dir)
         .ok_or_else(|| "the desktop identity is unavailable".to_string())?;
     let device_name = crate::device::name();
-    let state = app
-        .try_state::<crate::state::AppState>()
-        .ok_or_else(|| OwnershipRefusal::VaultNotOpen.text().to_string())?;
-    let mut found: Option<(String, std::path::PathBuf)> = None;
-    for label in state.labels() {
-        let Some(window) = state.get(&label) else {
-            continue;
-        };
-        let Some(root) = window.workspace_root.read().clone() else {
-            continue;
-        };
-        if chat_store::find(&root, chat_id).ok().flatten().is_some() {
-            found = Some((label, root));
-            break;
-        }
-    }
-    let (label, root) = found.ok_or_else(|| OwnershipRefusal::ChatNotOpen.text().to_string())?;
+    let (label, root) = window_where(app, |root| holds_chat(root, chat_id))
+        .ok_or_else(|| OwnershipRefusal::ChatNotOpen.text().to_string())?;
     let read = || -> Result<(String, chat_store::ChatMeta), String> {
         let (_, markdown) = chat_store::load(&root, chat_id)
             .map_err(|_| "the chat note could not be read".to_string())?;
@@ -257,7 +247,7 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
             .ok_or_else(|| "the chat note could not be read".to_string())?;
         Ok((markdown, meta))
     };
-    let (open, meta) = read()?;
+    let (_, meta) = read()?;
     if chat_store::owner_allows(&meta, Some(&device_id)).is_err() {
         return Err(OwnershipRefusal::NotOwner.text().to_string());
     }
@@ -274,14 +264,12 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
     // quiesce: the live turn ends, and the pane saves what it wrote, before anything reads the note
     if let Some(sessions) = &sessions {
         if sessions.quiesce(&label, chat_id) {
-            await_pane_save(&root, chat_id, &open);
+            await_pane_save(&root, chat_id);
         }
     }
     // the one expectation of this handoff: what its write is fenced with after the summary
     let expected = handoff::desktop_writer(&root, chat_id, &device_id)?;
-    let workspace = state.get(&label);
-    let writes: Arc<dyn Writes + Send + Sync> =
-        Arc::new(WindowWrites::for_state(label.clone(), workspace));
+    let writes = writes_of(app, &label);
     // the chat backend's own summariser (falling back to the capped replay inside branch)
     let feature_host = crate::features::host::TauriHost::for_workspace(app);
     let summary = handoff::summarize_chat(
@@ -301,7 +289,12 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
         // a chat from before ownership keys is claimed below, at epoch 1
         epoch: expected.epoch.unwrap_or(1).saturating_add(1),
     };
-    let _giving = registry.giving(&give);
+    let _giving = registry.giving(&give)?;
+    // after the give is in hand: a removal that ends before this has dropped the record, one that
+    // begins after it finds the give
+    if store::find(&data_dir, to.host_id)?.is_none() {
+        return Err("the server is no longer configured".to_string());
+    }
     store::add_pending_give(&data_dir, give.clone())?;
     let written = (|| {
         // a chat with no owner cannot be handed off: this desktop claims it, as its next save
@@ -333,7 +326,7 @@ pub(crate) fn desktop_handoff_to_host<R: Runtime>(
             let Some(claimed) = &claimed else { return };
             if let Err(e) = chat_store::put_back(&root, chat_id, claimed, &before, writes.as_ref())
             {
-                log::warn!(target: "server", "a chat that did not move stays claimed: {e:?}");
+                log::warn!(target: "server", "a chat that did not move stays claimed ({})", e.save_reason());
             }
         })
     })();
@@ -362,25 +355,55 @@ fn emit_chat_moved<R: Runtime>(app: &AppHandle<R>, chat_id: &str) {
     );
 }
 
-/// Tells the open pane that its chat is this desktop's again (its owner keys changed), and why.
-fn emit_chat_returned<R: Runtime>(app: &AppHandle<R>, chat_id: &str, message: &str) {
-    let _ = app.emit(
-        CHAT_RETURNED,
-        serde_json::json!({ "chatId": chat_id, "message": message }),
-    );
+/// Tells the windows that have the chat's vault open that it is this desktop's again (its owner
+/// keys changed). One of them says why: the one that `asked` for what brought it back, else the one
+/// the user is in, else the first. The others only read the note again (`quiet`). A window on
+/// another vault has no such chat.
+fn emit_chat_returned<R: Runtime>(
+    app: &AppHandle<R>,
+    give: &PendingGive,
+    message: &str,
+    asked: Option<&str>,
+) {
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let mut labels = state.labels();
+    labels.retain(|label| {
+        let open = state.get(label);
+        open.is_some_and(|w| w.workspace_root.read().as_deref() == Some(&*give.vault))
+    });
+    labels.sort();
+    let focused = |label: &&String| {
+        let window = app.get_webview_window(label);
+        window.is_some_and(|w| w.is_focused().unwrap_or(false))
+    };
+    let says = labels
+        .iter()
+        .find(|label| Some(label.as_str()) == asked)
+        .or_else(|| labels.iter().find(focused))
+        .or(labels.first());
+    for label in &labels {
+        let quiet = Some(label) != says;
+        let payload =
+            serde_json::json!({ "chatId": give.chat_id, "message": message, "quiet": quiet });
+        let _ = app.emit_to(label.as_str(), CHAT_RETURNED, payload);
+    }
 }
 
 const STAYS_HERE: &str = "The chat stays here.";
 
 /// Move to server: the host answers first, then the note names it as owner, then it gets the
-/// note. A host that declines gives the chat back; one that gives no clear answer gets the note
-/// again ([`ConnectionRegistry::deliver_pending`]), and the error says so.
+/// note. A host that has no such chat and declines it gives it back, one that may have it keeps it
+/// ([`comes_back`]), and one that gives no clear answer gets the note
+/// again ([`ConnectionRegistry::deliver_pending`]), and the error says so. `window` asked.
 pub(crate) fn move_chat_to_host<R: Runtime>(
     app: &AppHandle<R>,
     registry: &Arc<ConnectionRegistry>,
     client: &PersistentClient,
     host: &HostRecord,
     chat_id: &str,
+    window: &str,
 ) -> Result<handoff::HandoffOutcome, String> {
     // on the connection that will carry the note: a one-shot probe can succeed while this one
     // still waits to reconnect
@@ -415,18 +438,7 @@ pub(crate) fn move_chat_to_host<R: Runtime>(
             handed.close_session();
             Ok(handed.outcome)
         }
-        // a run of `deliver_pending` had the answer first, or the note went on from there
-        Delivery::Gone => {
-            handed.close_session();
-            let owner = chat_store::load(&handed.give.vault, chat_id)
-                .ok()
-                .and_then(|(summary, _)| summary.owner);
-            if owner.as_deref() == Some(host.device_id.as_str()) {
-                Ok(handed.outcome)
-            } else {
-                Err("The chat did not move to the server.".to_string())
-            }
-        }
+        Delivery::Gone => settled_elsewhere(handed, host),
         // the answer never came: the host may have the chat, so it is the host's from here on
         Delivery::Later(e) if may_have_arrived(&e) => {
             handed.close_session();
@@ -434,23 +446,61 @@ pub(crate) fn move_chat_to_host<R: Runtime>(
             registry.deliver_pending(app, &host.id);
             Err("The server did not take the chat yet. Writer keeps trying.".to_string())
         }
+        Delivery::Declined(reason) if !comes_back(reason) => {
+            handed.close_session();
+            leave_with_host(&data, &handed.give, reason);
+            emit_chat_moved(app, chat_id);
+            Err(match reason {
+                Some(GiveRefusal::MovedOn) => "The server already has this chat.",
+                _ => "The server did not say why it refused the chat. It may already have it.",
+            }
+            .to_string())
+        }
         Delivery::Declined(_) | Delivery::Later(_) => {
             // the pane and the session know the old owner epoch: both start again from the note
             handed.close_session();
-            if let Err(e) = handed.undo() {
-                log::warn!(target: "server", "a declined chat could not be taken back: {e:?}");
-                emit_chat_moved(app, chat_id);
-                registry.deliver_pending(app, &host.id);
-                return Err(
-                    "The server did not take the chat, and its note could not be written. Writer keeps trying."
-                        .to_string(),
-                );
+            match registry.undo_move(&data, &handed) {
+                Undone::Yes => {
+                    let message = format!("The server did not take the chat. {STAYS_HERE}");
+                    emit_chat_returned(app, &handed.give, &message, Some(window));
+                    Err(message)
+                }
+                Undone::Settled => settled_elsewhere(handed, host),
+                Undone::No => {
+                    emit_chat_moved(app, chat_id);
+                    registry.deliver_pending(app, &host.id);
+                    Err("The server did not take the chat, and its note could not be written. Writer keeps trying.".to_string())
+                }
             }
-            settle(&data, &handed.give);
-            let message = format!("The server did not take the chat. {STAYS_HERE}");
-            emit_chat_returned(app, chat_id, &message);
-            Err(message)
         }
+    }
+}
+
+/// How the undo of a declined move ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Undone {
+    /// The chat is this desktop's again.
+    Yes,
+    /// Another delivery ended the give first: the note is not touched.
+    Settled,
+    /// The note, or whether the give still waits, could not be read or written.
+    No,
+}
+
+/// The end of a move whose give another delivery settled first, or whose note went on from there:
+/// the note says whose the chat is.
+fn settled_elsewhere(
+    handed: HandedOff,
+    host: &HostRecord,
+) -> Result<handoff::HandoffOutcome, String> {
+    handed.close_session();
+    let owner = chat_store::load(&handed.give.vault, &handed.give.chat_id)
+        .ok()
+        .and_then(|(summary, _)| summary.owner);
+    if owner.as_deref() == Some(host.device_id.as_str()) {
+        Ok(handed.outcome)
+    } else {
+        Err("The chat did not move to the server.".to_string())
     }
 }
 
@@ -480,6 +530,26 @@ fn never_taken(error: &ControlError) -> bool {
     )
 }
 
+/// Whether a chat the host refused is this desktop's again, for a move and for every retry: only
+/// when the host says that it has no such chat. After any other answer it may have it, and taking it
+/// back could leave two owners.
+fn comes_back(reason: Option<GiveRefusal>) -> bool {
+    match reason {
+        Some(GiveRefusal::NotTaken) => true,
+        Some(GiveRefusal::MovedOn | GiveRefusal::Other) | None => false,
+    }
+}
+
+/// The other half of [`comes_back`]: the chat stays the host's, and is not sent again.
+fn leave_with_host(data: &Path, give: &PendingGive, reason: Option<GiveRefusal>) {
+    if reason == Some(GiveRefusal::MovedOn) {
+        log::info!(target: "server", "the server already went on with a given chat");
+    } else {
+        log::warn!(target: "server", "the server refused a given chat and did not say why");
+    }
+    settle(data, give);
+}
+
 /// How long after a handoff a refusal still says nothing. A chat the phone took travels twice, in
 /// the reply to the host's question and as a give, and the host adopts the reply on its own time:
 /// a chat taken back before that would have two owners.
@@ -489,6 +559,25 @@ fn settle(data: &Path, give: &PendingGive) {
     if let Err(e) = store::settle_give(data, give) {
         log::warn!(target: "server", "a delivered chat could not be recorded: {e}");
     }
+}
+
+/// Whether `give` still waits for its host; `None` when the record cannot be read. Asked under the
+/// host's delivery lock.
+fn is_pending(data: &Path, give: &PendingGive) -> Option<bool> {
+    store::pending_gives(data, &give.host)
+        .map_err(|e| log::warn!(target: "server", "the chats to deliver are unreadable: {e}"))
+        .ok()
+        .map(|pending| pending.contains(give))
+}
+
+/// Whether `error` says that the note of `give` is gone for good (`chat_store::is_gone`). One that
+/// is missing with its vault (a disk pulled after the vault was seen) is only away, and stays
+/// recorded.
+fn note_is_gone(give: &PendingGive, error: &chat_store::ChatStoreError) -> bool {
+    matches!(
+        chat_store::confirm_gone(&give.vault, &give.chat_id, error.clone()),
+        chat_store::ChatStoreError::NotFound(_)
+    )
 }
 
 /// What became of one [`PendingGive`]. The first two are settled, the others are still pending.
@@ -503,34 +592,58 @@ pub(crate) enum Delivery {
     Later(ControlError),
 }
 
+/// The first window whose open vault is one `is_it` accepts, and that vault.
+fn window_where<R: Runtime>(
+    app: &AppHandle<R>,
+    is_it: impl Fn(&Path) -> bool,
+) -> Option<(String, std::path::PathBuf)> {
+    let state = app.try_state::<crate::state::AppState>()?;
+    state.labels().into_iter().find_map(|label| {
+        let root = state.get(&label)?.workspace_root.read().clone()?;
+        is_it(&root).then_some((label, root))
+    })
+}
+
+fn holds_chat(root: &Path, chat_id: &str) -> bool {
+    chat_store::find(root, chat_id).ok().flatten().is_some()
+}
+
+/// The own-write marks of the window `label`.
+fn writes_of<R: Runtime>(app: &AppHandle<R>, label: &str) -> Arc<dyn Writes + Send + Sync> {
+    let window = app
+        .try_state::<crate::state::AppState>()
+        .and_then(|state| state.get(label));
+    Arc::new(WindowWrites::for_state(label.to_string(), window))
+}
+
 /// The own-write marks of the window that has `root` open; none when no window has.
 fn writes_for<R: Runtime>(app: &AppHandle<R>, root: &Path) -> Arc<dyn Writes + Send + Sync> {
-    let window = app.try_state::<crate::state::AppState>().and_then(|state| {
-        state.labels().into_iter().find_map(|label| {
-            let window = state.get(&label)?;
-            let open = window.workspace_root.read().as_deref() == Some(root);
-            open.then_some((label, window))
-        })
-    });
-    match window {
-        Some((label, window)) => Arc::new(WindowWrites::for_state(label, Some(window))),
+    match window_where(app, |open| open == root) {
+        Some((label, _)) => writes_of(app, &label),
         None => Arc::new(chat_store::Quiet),
     }
 }
 
-/// The desktop's notes are written by the pane, half a second after a turn ends. Wait for that
-/// write once a turn was stopped, for a short time: a pane that has nothing to add writes nothing.
-fn await_pane_save(root: &std::path::Path, chat_id: &str, before: &str) {
+/// The desktop's notes are written by the pane, half a second after a turn ends. Once a turn was
+/// stopped, wait for the write that follows: one still under way from before the stop can land
+/// first, so the note must also stay as it is for longer than the pane waits. For a short time
+/// only: a pane that has nothing to add writes nothing.
+fn await_pane_save(root: &std::path::Path, chat_id: &str) {
+    let note = || chat_store::load(root, chat_id).map(|(_, now)| now).ok();
     let until = Instant::now() + PANE_SAVE_WAIT;
-    while Instant::now() < until {
+    let mut last = note();
+    let mut changed: Option<Instant> = None;
+    while Instant::now() < until && changed.is_none_or(|at| at.elapsed() < PANE_SETTLES) {
         std::thread::sleep(Duration::from_millis(50));
-        if chat_store::load(root, chat_id).is_ok_and(|(_, now)| now != before) {
-            return;
+        let now = note();
+        if now.is_some() && now != last {
+            (last, changed) = (now, Some(Instant::now()));
         }
     }
 }
 
 const PANE_SAVE_WAIT: Duration = Duration::from_secs(2);
+const PANE_SETTLES: Duration = Duration::from_millis(600);
 
 /// Adopt the exact note a host handoff returned (`ownership.take`): writes the local note in
 /// the open window holding the chat with that window's own-write marks and closes the local
@@ -547,30 +660,12 @@ pub(crate) fn desktop_adopt_handoff<R: Runtime>(
         .map_err(|_| "the desktop data directory is unavailable".to_string())?;
     let device_id = crate::device::desktop_id(&data_dir)
         .ok_or_else(|| "the desktop identity is unavailable".to_string())?;
-    let state = app
-        .try_state::<crate::state::AppState>()
-        .ok_or_else(|| OwnershipRefusal::VaultNotOpen.text().to_string())?;
-    let mut found: Option<(String, std::path::PathBuf)> = None;
-    let mut open_vault: Option<(String, std::path::PathBuf)> = None;
-    for label in state.labels() {
-        let Some(window) = state.get(&label) else {
-            continue;
-        };
-        let Some(root) = window.workspace_root.read().clone() else {
-            continue;
-        };
-        if open_vault.is_none() {
-            open_vault = Some((label.clone(), root.clone()));
-        }
-        if chat_store::find(&root, chat_id).ok().flatten().is_some() {
-            found = Some((label, root));
-            break;
-        }
-    }
     // a closed chat tab still adopts into the open vault root (the adopt creates the note when
     // the host handed off a chat this vault did not have yet); with no open vault the note is
     // adopted later by the next open/Git sync, so the take still succeeds
-    let Some((label, root)) = found.or(open_vault) else {
+    let Some((label, root)) =
+        window_where(app, |root| holds_chat(root, chat_id)).or_else(|| window_where(app, |_| true))
+    else {
         return Ok(());
     };
     if let Some(features) = app.try_state::<Arc<crate::features::runtime::Features>>() {
@@ -578,8 +673,7 @@ pub(crate) fn desktop_adopt_handoff<R: Runtime>(
             let _ = sessions.close(&label, chat_id);
         }
     }
-    let workspace = state.get(&label);
-    let writes: Arc<dyn Writes + Send + Sync> = Arc::new(WindowWrites::for_state(label, workspace));
+    let writes = writes_of(app, &label);
     chat_store::adopt_owned_handoff(&root, chat_id, &device_id, markdown, epoch, writes.as_ref())
         .map(|_| ())
         .map_err(|e| match e {
@@ -667,6 +761,8 @@ impl<R: Runtime> AskHandler for DesktopAsk<R> {
 #[derive(Default)]
 struct Clients {
     open: HashMap<String, Arc<PersistentClient>>,
+    /// How often a connection was closed because its host changed or went.
+    changes: u64,
     /// The feature stopped: a host connected late (the launch thread) starts nothing.
     stopped: bool,
 }
@@ -676,16 +772,245 @@ struct Clients {
 /// through it (Matrix `/take`).
 pub struct ConnectionRegistry {
     clients: Mutex<Clients>,
-    /// One give at a time: the pending record is read, sent and settled under it, so a chat is
-    /// never sent again after the host took it and went on with it.
-    delivery: Mutex<()>,
+    /// One give at a time per host: the pending record is read, sent and settled under it, so a
+    /// chat is never sent again after the host took it and went on with it.
+    delivery: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The newest delivery run per host; an older one ends when it sees a newer.
     runs: Mutex<HashMap<String, u64>>,
     /// The gives that are recorded and whose note is being written ([`Self::giving`]).
     in_hand: Mutex<Vec<PendingGive>>,
     /// The takes in flight by request id; `true` once the host acknowledged a cancel.
     takes: Mutex<HashMap<String, bool>>,
+    /// What runs on which server now ([`Self::operate`]).
+    running: Arc<Running>,
     spawner: Spawner,
+}
+
+/// What is done to a server that nothing else may be done beside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operation {
+    Start,
+    /// The start of a server that has no record yet.
+    SetUp,
+    /// Its container is replaced with one of a newer version.
+    Update,
+    Stop,
+    Remove,
+    Forget,
+    /// The user is asked about it in a native dialog ([`OperationKey::Question`]).
+    Ask,
+}
+
+impl Operation {
+    /// What another operation on the same server is refused with while this one runs.
+    pub(crate) fn running(self) -> &'static str {
+        match self {
+            Operation::Start | Operation::SetUp => "this server is already starting",
+            Operation::Update => "this server is being updated",
+            Operation::Stop => "this server is being stopped",
+            Operation::Remove => "this server is being removed",
+            Operation::Forget => "this server is being forgotten",
+            Operation::Ask => "Writer is already asking about this server",
+        }
+    }
+
+    /// What the server list shows of it.
+    fn shown(self) -> Option<HostOperation> {
+        match self {
+            Operation::Start => Some(HostOperation::Starting),
+            Operation::Update => Some(HostOperation::Updating),
+            Operation::Stop => Some(HostOperation::Stopping),
+            Operation::Remove | Operation::Forget => Some(HostOperation::Removing),
+            Operation::SetUp | Operation::Ask => None,
+        }
+    }
+
+    /// A start, or an update, which ends in one: a Stop ends it.
+    fn is_start(self) -> bool {
+        matches!(
+            self,
+            Operation::Start | Operation::SetUp | Operation::Update
+        )
+    }
+}
+
+/// What an operation holds: a setup knows only its container, a removal the host and its container.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum OperationKey {
+    Host(String),
+    Container {
+        context: String,
+        name: String,
+    },
+    /// The dialog about a server, by its record's id and by its host id: one at a time. It is a key
+    /// of its own, so a dialog nobody answers keeps the server from nothing.
+    Question(String),
+}
+
+/// How a Stop ends a start that runs: every wait of the start ends when it fires, and a Stop that
+/// comes after [`Self::keep`] changes nothing of the start any more. (An update has one part it does
+/// not end: between the old container and the new one, `update.rs`.)
+#[derive(Clone, Default)]
+pub(crate) struct StopSignal {
+    token: CancelToken,
+    kept: Arc<Mutex<bool>>,
+}
+
+impl StopSignal {
+    pub(crate) fn token(&self) -> &CancelToken {
+        &self.token
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// The start did what it is for: from here on no Stop undoes it. False: a Stop came first.
+    pub(crate) fn keep(&self) -> bool {
+        let mut kept = self.kept.lock();
+        *kept = *kept || !self.token.is_cancelled();
+        *kept
+    }
+
+    fn stop(&self) {
+        let kept = self.kept.lock();
+        if !*kept {
+            self.token.cancel();
+        }
+    }
+}
+
+type RunningByKey = HashMap<OperationKey, (Operation, StopSignal)>;
+
+/// What runs on which server now. The app's, not the feature's: an operation that did not end in time
+/// goes on when the feature is switched off, and must still be the only one when it is on again.
+#[derive(Default)]
+pub(crate) struct Running {
+    by_key: Mutex<RunningByKey>,
+    /// An operation ended.
+    over: Condvar,
+    /// Called when an operation the user can see began or ended ([`ConnectionRegistry::on_operation`]).
+    changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Running {
+    /// Never under `by_key`: what it tells reads the operations.
+    fn tell(&self, what: Operation) {
+        if let Some(changed) = self.changed.get().filter(|_| what != Operation::Ask) {
+            changed();
+        }
+    }
+}
+
+/// How long a Stop waits for the start it ended to let go of the server: a stopped setup first stops
+/// and removes its container, which Docker is given two minutes for.
+const START_LETS_GO: Duration = Duration::from_secs(150);
+
+/// One operation on a server, until it is dropped.
+pub(crate) struct Operating {
+    running: Arc<Running>,
+    what: Operation,
+    keys: Vec<OperationKey>,
+    /// Fired by a Stop; only a start looks at it.
+    pub(crate) stop: StopSignal,
+}
+
+impl Drop for Operating {
+    fn drop(&mut self) {
+        let mut running = self.running.by_key.lock();
+        for key in &self.keys {
+            running.remove(key);
+        }
+        self.running.over.notify_all();
+        drop(running);
+        self.running.tell(self.what);
+    }
+}
+
+/// The note of `give` names this desktop as owner again, and the open pane is told with `message`
+/// (`asked`: [`emit_chat_returned`]). Returns whether the give is settled. The caller holds the
+/// host's delivery lock.
+fn take_back_from<R: Runtime>(
+    app: &AppHandle<R>,
+    data: &Path,
+    host: &HostRecord,
+    give: &PendingGive,
+    message: &str,
+    asked: Option<&str>,
+) -> bool {
+    let Some(device_id) = crate::device::desktop_id(data) else {
+        return false;
+    };
+    match chat_store::take_back(
+        &give.vault,
+        &give.chat_id,
+        &host.device_id,
+        give.epoch,
+        &device_id,
+        crate::features::recovery::now_ms() as i64,
+        writes_for(app, &give.vault).as_ref(),
+    ) {
+        Ok(()) => {
+            log::warn!(target: "server", "the server did not take a given chat: it is back here");
+            settle(data, give);
+            emit_chat_returned(app, give, message, asked);
+            true
+        }
+        Err(chat_store::ChatStoreError::Io(_)) => {
+            log::warn!(target: "server", "a chat the server did not take could not be written");
+            false
+        }
+        Err(e @ chat_store::ChatStoreError::NotFound(_)) if !note_is_gone(give, &e) => false,
+        // the note went on meanwhile, or is gone
+        Err(_) => {
+            settle(data, give);
+            true
+        }
+    }
+}
+
+/// The start that runs on any of `keys`.
+fn running_start(running: &RunningByKey, keys: &[OperationKey]) -> Option<StopSignal> {
+    keys.iter().find_map(|key| match running.get(key) {
+        Some((what, stop)) if what.is_start() => Some(stop.clone()),
+        _ => None,
+    })
+}
+
+fn any_start(running: &RunningByKey) -> bool {
+    running.values().any(|(what, _)| what.is_start())
+}
+
+/// The operation that runs on any of `keys`.
+fn running_on(running: &RunningByKey, keys: &[OperationKey]) -> Option<Operation> {
+    keys.iter()
+        .find_map(|key| running.get(key))
+        .map(|(what, _)| *what)
+}
+
+/// What `ask` answers on a thread of `spawner`, unless it is `over` before.
+fn answer_until<T: Send + 'static>(
+    spawner: &Spawner,
+    over: impl Fn() -> bool,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    spawner
+        .spawn("server-ask", move |_| {
+            let _ = tx.send(ask());
+        })
+        .ok()?;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(answer) => return Some(answer),
+            Err(RecvTimeoutError::Timeout) if !over() => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn not_running() -> AppError {
+    AppError::Refused("the server feature is not running".into())
 }
 
 /// Marks a give whose note is being written, until it is dropped.
@@ -704,30 +1029,187 @@ impl Drop for Giving<'_> {
 }
 
 /// The whole time of a Take over, repeats included: the host's own deadline and an answer.
-const TAKE_BUDGET: Duration = Duration::from_secs(205);
+const TAKE_BUDGET: Duration =
+    crate::control::commands::OWNERSHIP_TAKE_TIMEOUT.saturating_add(Duration::from_secs(5));
 /// Between two tries while the host still runs the take whose answer was lost.
 const TAKE_RETRY: Duration = Duration::from_millis(500);
 
 impl ConnectionRegistry {
+    #[cfg(test)]
     pub fn new(spawner: Spawner) -> Self {
+        Self::with_running(spawner, Arc::default())
+    }
+
+    /// `running`: what ran before the feature was switched off and on.
+    pub(crate) fn with_running(spawner: Spawner, running: Arc<Running>) -> Self {
         Self {
             clients: Mutex::default(),
             delivery: Mutex::default(),
             runs: Mutex::default(),
             in_hand: Mutex::default(),
             takes: Mutex::default(),
+            running,
             spawner,
         }
     }
 
     /// Taken before `give` is recorded and held until the note names the host: a recorded give
-    /// with an older note is dropped otherwise, as what a crash left ([`Self::deliver`]).
-    pub(crate) fn giving(&self, give: &PendingGive) -> Giving<'_> {
+    /// with an older note is dropped otherwise, as what a crash left ([`Self::deliver`]). Refused
+    /// while the host is being removed. The give is in hand before that is asked, and a removal
+    /// holds its operation before it looks at what is in hand ([`Self::leave_none_waiting`]): one
+    /// of the two always sees the other.
+    pub(crate) fn giving(&self, give: &PendingGive) -> Result<Giving<'_>, String> {
         self.in_hand.lock().push(give.clone());
-        Giving {
+        let giving = Giving {
             registry: self,
             give: give.clone(),
+        };
+        let running = self.running.by_key.lock();
+        match running.get(&OperationKey::Host(give.host.clone())) {
+            Some((leaving @ (Operation::Remove | Operation::Forget), _)) => {
+                Err(leaving.running().to_string())
+            }
+            _ => Ok(giving),
         }
+    }
+
+    /// The one operation on what `keys` name; while another one runs on any of it, the refusal
+    /// says which. A Stop is never refused for a start: it ends the start first.
+    pub(crate) fn operate(
+        &self,
+        what: Operation,
+        keys: Vec<OperationKey>,
+    ) -> Result<Operating, AppError> {
+        self.begin(what, keys)?
+            .map_err(|other| AppError::Refused(other.running().into()))
+    }
+
+    /// The one question about the server `keys` name ([`OperationKey::Question`]). `None`: one about
+    /// it is open already, which is no error: whoever asks again gets nothing, and the open one is
+    /// answered.
+    pub(crate) fn begin_question(
+        &self,
+        keys: Vec<OperationKey>,
+    ) -> Result<Option<Operating>, AppError> {
+        Ok(self.begin(Operation::Ask, keys)?.ok())
+    }
+
+    /// The operation, or the one that runs on any of `keys` already.
+    fn begin(
+        &self,
+        what: Operation,
+        keys: Vec<OperationKey>,
+    ) -> Result<Result<Operating, Operation>, AppError> {
+        let mut running = self.running.by_key.lock();
+        if what == Operation::Stop {
+            self.end_start(&mut running, &keys);
+        }
+        // read under `by_key`, which [`Self::stop_all`] takes after it is set: what begins is ended
+        if self.clients.lock().stopped {
+            return Err(not_running());
+        }
+        if let Some(other) = running_on(&running, &keys) {
+            return Ok(Err(other));
+        }
+        let stop = StopSignal::default();
+        running.extend(keys.iter().map(|key| (key.clone(), (what, stop.clone()))));
+        drop(running);
+        self.running.tell(what);
+        Ok(Ok(Operating {
+            running: Arc::clone(&self.running),
+            what,
+            keys,
+            stop,
+        }))
+    }
+
+    /// Whether an operation on `keys` could begin now: asked before the user is, so a question that
+    /// a yes could not act on is not put.
+    pub(crate) fn check_free(&self, keys: &[OperationKey]) -> Result<(), AppError> {
+        match running_on(&self.running.by_key.lock(), keys) {
+            Some(other) => Err(AppError::Refused(other.running().into())),
+            None => Ok(()),
+        }
+    }
+
+    /// `told` is called whenever an operation on a server began or ended, however it ended. Once.
+    pub(crate) fn on_operation(&self, told: impl Fn() + Send + Sync + 'static) {
+        let _ = self.running.changed.set(Box::new(told));
+    }
+
+    /// What is done to the server of this record now.
+    pub(crate) fn operation_on(&self, host_id: &str) -> Option<HostOperation> {
+        let running = self.running.by_key.lock();
+        let (what, _) = running.get(&OperationKey::Host(host_id.to_string()))?;
+        what.shown()
+    }
+
+    /// The Docker contexts a new server is being set up in: it has no row to show that on.
+    pub(crate) fn setups(&self) -> Vec<String> {
+        let running = self.running.by_key.lock();
+        let mut contexts: Vec<String> = running
+            .iter()
+            .filter(|(_, (what, _))| *what == Operation::SetUp)
+            .filter_map(|(key, _)| match key {
+                OperationKey::Container { context, .. } => Some(context.clone()),
+                _ => None,
+            })
+            .collect();
+        contexts.sort();
+        contexts
+    }
+
+    /// Whether a server is being started or updated: turning the feature off would end it.
+    pub(crate) fn is_starting(&self) -> bool {
+        any_start(&self.running.by_key.lock())
+    }
+
+    /// Ends the start that runs on what `keys` name and waits until it let go of the server. With
+    /// none running there is nothing to do.
+    pub(crate) fn stop_start(&self, keys: &[OperationKey]) -> Result<(), AppError> {
+        let mut running = self.running.by_key.lock();
+        self.end_start(&mut running, keys);
+        match running_on(&running, keys).filter(|what| what.is_start()) {
+            Some(what) => Err(AppError::Refused(what.running().into())),
+            None => Ok(()),
+        }
+    }
+
+    fn end_start(&self, running: &mut MutexGuard<'_, RunningByKey>, keys: &[OperationKey]) {
+        let deadline = Instant::now() + START_LETS_GO;
+        while let Some(start) = running_start(running, keys) {
+            start.stop();
+            if self.running.over.wait_until(running, deadline).timed_out() {
+                return;
+            }
+        }
+    }
+
+    /// Asks the server on a thread of its own and waits for its answer, or until `stop` fires: an
+    /// address that is not there holds up no Stop. `None`: there is no answer.
+    pub(crate) fn ask_until_stopped<T: Send + 'static>(
+        &self,
+        stop: &StopSignal,
+        ask: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        answer_until(&self.spawner, || stop.is_stopped(), ask)
+    }
+
+    /// Asks the user in a dialog, which may stay unanswered for ever: the wait ends with `stop`, and
+    /// with the feature. Nothing can close the dialog, so its thread is not one the feature waits
+    /// for when it stops; what it answers later is not read.
+    pub(crate) fn ask_user_until_stopped<T: Send + 'static>(
+        &self,
+        stop: &StopSignal,
+        ask: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let over = || stop.is_stopped() || self.spawner.token().is_cancelled();
+        answer_until(&Spawner::detached(), over, ask)
+    }
+
+    pub(crate) fn delivery_of(&self, host_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.delivery.lock();
+        Arc::clone(locks.entry(host_id.to_string()).or_default())
     }
 
     pub fn get(&self, host_id: &str) -> Option<Arc<PersistentClient>> {
@@ -735,23 +1217,34 @@ impl ConnectionRegistry {
     }
 
     /// The client of `host_id`, for what `stored` says now: one that runs for another address,
-    /// token, pin or device is replaced. `stored` is read under the lock, so a call that began
+    /// token, pin or device is replaced. `stored` reads the keychain, which can wait on the user, so
+    /// it is not read under the lock but again when a host changed meanwhile: a call that began
     /// before a change never brings the old target back.
     pub fn get_or_start<R: Runtime>(
         self: &Arc<Self>,
         app: &AppHandle<R>,
         host_id: &str,
-        stored: impl FnOnce() -> Result<PersistentConfig, AppError>,
+        stored: impl Fn() -> Result<PersistentConfig, AppError>,
     ) -> Result<Arc<PersistentClient>, AppError> {
-        // held until the client is stored: one client per host, and what its `connected` starts
-        // finds it here
-        let mut clients = self.clients.lock();
-        if clients.stopped {
-            return Err(AppError::Refused(
-                "the server feature is not running".into(),
-            ));
-        }
-        let config = stored()?;
+        // the lock is held until the client is stored: one client per host, and what its
+        // `connected` starts finds it here
+        let (mut clients, config) = loop {
+            let before = {
+                let clients = self.clients.lock();
+                if clients.stopped {
+                    return Err(not_running());
+                }
+                clients.changes
+            };
+            let config = stored()?;
+            let clients = self.clients.lock();
+            if clients.stopped {
+                return Err(not_running());
+            }
+            if clients.changes == before {
+                break (clients, config);
+            }
+        };
         let host_id = host_id.to_string();
         if let Some(client) = clients.open.get(&host_id) {
             if client.serves(&config) {
@@ -783,26 +1276,24 @@ impl ConnectionRegistry {
         host_device_id: &str,
         give: &PendingGive,
     ) -> Delivery {
-        let _one = self.delivery.lock();
-        let pending = store::pending_gives(data, &give.host)
-            .map_err(|e| log::warn!(target: "server", "the chats to deliver are unreadable: {e}"));
-        if pending.is_ok_and(|p| !p.contains(give)) {
+        let one = self.delivery_of(&give.host);
+        let _one = one.lock();
+        if is_pending(data, give) == Some(false) {
             return Delivery::Gone;
         }
         // asked before the note is read: once it is not in hand, the note says what was written
         let in_hand = self.in_hand.lock().contains(give);
-        if !give.vault.is_dir() {
-            // an unplugged disk: the chat is given when the vault is back
-            return Delivery::Later(ControlError::unavailable("the vault is not available"));
-        }
         let note = match chat_store::load(&give.vault, &give.chat_id) {
             Ok((_, note)) => note,
-            Err(chat_store::ChatStoreError::NotFound(_)) => {
+            Err(e) if note_is_gone(give, &e) => {
                 settle(data, give);
                 return Delivery::Gone;
             }
+            // an unplugged disk among them: the chat is given when the vault is back
             Err(_) => {
-                return Delivery::Later(ControlError::internal("the chat note could not be read"))
+                return Delivery::Later(ControlError::unavailable(
+                    "the chat note could not be read",
+                ))
             }
         };
         let (owner, epoch) = chat_store::meta_from_text(&note)
@@ -842,16 +1333,92 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Before the server `host_id` is removed: no chat may still wait to be delivered to it, or it
+    /// would be nobody's to go on with. They are taken back, which only the user can decide (a server
+    /// that did not answer may have one): the question they said yes to named them. A chat whose
+    /// vault cannot be read in full (an unplugged disk) stays recorded, and is delivered if the same
+    /// server is paired again. The caller holds the removal's [`Operation`], so no move
+    /// begins while this looks and after. `window` asked for the removal.
+    pub(crate) fn leave_none_waiting<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        data: &Path,
+        host_id: &str,
+        window: &str,
+    ) -> Result<(), AppError> {
+        // before anything is recorded for it, a move is only in hand
+        if self.in_hand.lock().iter().any(|give| give.host == host_id) {
+            return Err(AppError::Refused(
+                "A chat is being moved to this server: try again in a moment.".into(),
+            ));
+        }
+        // ends the delivery run
+        *self.runs.lock().entry(host_id.to_string()).or_insert(0) += 1;
+        let one = self.delivery_of(host_id);
+        let _one = one.lock();
+        let waiting = store::pending_gives(data, host_id).map_err(AppError::Io)?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let Some(host) = store::find(data, host_id).map_err(AppError::Io)? else {
+            return Ok(());
+        };
+        let away = store::away(&waiting.iter().collect::<Vec<_>>());
+        for give in &waiting {
+            if away.contains(&give) {
+                log::warn!(target: "server", "a chat of a vault that cannot be read in full still waits for a removed server");
+            } else if !take_back_from(
+                app,
+                data,
+                &host,
+                give,
+                "The chat is on this computer again.",
+                Some(window),
+            ) {
+                return Err(AppError::Refused(
+                    "A chat could not be taken back: its note could not be written.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The host declined the move `handed`. The give may have been sent again since that answer (a
+    /// new connection): the note is written back only while it still waits, or the chat would have
+    /// two owners.
+    pub(crate) fn undo_move(&self, data: &Path, handed: &HandedOff) -> Undone {
+        let one = self.delivery_of(&handed.give.host);
+        let _one = one.lock();
+        match is_pending(data, &handed.give) {
+            Some(true) => {}
+            Some(false) => return Undone::Settled,
+            None => return Undone::No,
+        }
+        if let Err(e) = handed.undo() {
+            log::warn!(target: "server", "a declined chat could not be taken back ({})", e.save_reason());
+            return Undone::No;
+        }
+        settle(data, &handed.give);
+        Undone::Yes
+    }
+
     /// A chat the host does not take and does not have is this desktop's again. Returns whether
     /// the give is settled.
-    fn bring_back<R: Runtime>(
+    pub(crate) fn bring_back<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         data: &Path,
         host: &HostRecord,
         give: &PendingGive,
     ) -> bool {
-        let _one = self.delivery.lock();
+        let one = self.delivery_of(&host.id);
+        let _one = one.lock();
+        // another delivery may have ended it since the refusal: the host took it after all
+        match is_pending(data, give) {
+            Some(true) => {}
+            Some(false) => return true,
+            None => return false,
+        }
         let handed_at = chat_store::load(&give.vault, &give.chat_id)
             .ok()
             .and_then(|(_, note)| chat_store::meta_from_text(&note).ok().flatten())
@@ -860,38 +1427,14 @@ impl ConnectionRegistry {
         if handed_at.is_some_and(|at| u128::from(now.abs_diff(at)) < REPLY_LANDS.as_millis()) {
             return false;
         }
-        let Some(device_id) = crate::device::desktop_id(data) else {
-            return false;
-        };
-        match chat_store::take_back(
-            &give.vault,
-            &give.chat_id,
-            &host.device_id,
-            give.epoch,
-            &device_id,
-            now,
-            writes_for(app, &give.vault).as_ref(),
-        ) {
-            Ok(()) => {
-                log::warn!(target: "server", "the server did not take a given chat: it is back here");
-                settle(data, give);
-                emit_chat_returned(
-                    app,
-                    &give.chat_id,
-                    "The server did not take the chat. It is on this computer again.",
-                );
-                true
-            }
-            Err(chat_store::ChatStoreError::Io(_)) => {
-                log::warn!(target: "server", "a chat the server did not take could not be written");
-                false
-            }
-            // the note went on meanwhile, or is gone
-            Err(_) => {
-                settle(data, give);
-                true
-            }
-        }
+        take_back_from(
+            app,
+            data,
+            host,
+            give,
+            "The server did not take the chat. It is on this computer again.",
+            None,
+        )
     }
 
     /// Hands `host_id` every chat it was given and has not confirmed, on a thread of its own, and
@@ -940,18 +1483,10 @@ impl ConnectionRegistry {
                 }
                 match self.deliver(&data, &client, &host.device_id, give) {
                     Delivery::Taken | Delivery::Gone => {}
-                    Delivery::Declined(Some(GiveRefusal::MovedOn)) => {
-                        log::info!(target: "server", "the server already went on with a given chat");
-                        settle(&data, give);
-                    }
-                    Delivery::Declined(Some(GiveRefusal::NotTaken)) => {
+                    Delivery::Declined(reason) if comes_back(reason) => {
                         left |= !self.bring_back(app, &data, &host, give);
                     }
-                    // it may have the chat: taking it back could leave two owners
-                    Delivery::Declined(_) => {
-                        log::warn!(target: "server", "the server refused a given chat and did not say why");
-                        settle(&data, give);
-                    }
+                    Delivery::Declined(reason) => leave_with_host(&data, give, reason),
                     Delivery::Later(_) => left = true,
                 }
             }
@@ -1050,13 +1585,19 @@ impl ConnectionRegistry {
     }
 
     pub fn remove(&self, host_id: &str) {
-        let client = self.clients.lock().open.remove(host_id);
+        let client = {
+            let mut clients = self.clients.lock();
+            clients.changes += 1;
+            clients.open.remove(host_id)
+        };
         if let Some(client) = client {
             client.shutdown();
         }
     }
 
-    /// Feature stop / app exit: close every connection thread.
+    /// Feature stop / app exit: close every connection thread and end every start that runs, which
+    /// then removes what it made. All of it within one limit: a container that takes longer to stop
+    /// is recognized by the next setup.
     pub fn stop_all(&self) {
         let clients: Vec<Arc<PersistentClient>> = {
             let mut clients = self.clients.lock();
@@ -1066,7 +1607,23 @@ impl ConnectionRegistry {
         for client in &clients {
             client.signal_shutdown();
         }
+        let mut running = self.running.by_key.lock();
+        for (_, stop) in running.values().filter(|(what, _)| what.is_start()) {
+            stop.stop();
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
+        while any_start(&running) {
+            if self
+                .running
+                .over
+                .wait_until(&mut running, deadline)
+                .timed_out()
+            {
+                log::warn!(target: "server", "a start of a server had not ended when the feature stopped");
+                break;
+            }
+        }
+        drop(running);
         for client in &clients {
             client.wait_shutdown_until(deadline);
         }
@@ -1076,8 +1633,149 @@ impl ConnectionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_that_is_missing_with_its_vault_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let give = |vault: std::path::PathBuf| PendingGive {
+            host: "host-1".into(),
+            vault,
+            chat_id: "4b0f8a53-1c1e-4a53-9f0c-0d5a3f1c2b7e".into(),
+            epoch: 2,
+        };
+        let empty = root.join("mount point");
+        std::fs::create_dir(&empty).unwrap();
+        for (vault, gone) in [
+            (root.clone(), true),
+            (root.join("unplugged"), false),
+            (empty, false),
+        ] {
+            let give = give(vault);
+            let error = chat_store::load(&give.vault, &give.chat_id).unwrap_err();
+            assert_eq!(note_is_gone(&give, &error), gone, "{error:?}");
+        }
+    }
+
+    /// A save under way when the turn was stopped is not the save that follows the stop.
+    #[test]
+    fn the_wait_for_the_pane_goes_past_a_save_from_before_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        let note = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/agent-chat-notes/basic.md"),
+        )
+        .unwrap();
+        let id = chat_store::meta_from_text(&note).unwrap().unwrap().chat_id;
+        chat_store::save(&root, &id, &note, None).unwrap();
+        let (at, chat) = (root.clone(), id.clone());
+        let pane = std::thread::spawn(move || {
+            for (after, text) in [(100, "in flight"), (400, "after the stop")] {
+                std::thread::sleep(Duration::from_millis(after));
+                chat_store::save(&at, &chat, &format!("{note}\n{text}\n"), None).unwrap();
+            }
+        });
+        await_pane_save(&root, &id);
+        let (_, seen) = chat_store::load(&root, &id).unwrap();
+        pane.join().unwrap();
+        assert!(seen.contains("after the stop"), "{seen}");
+    }
     use crate::control::protocol::{ControlError, ControlErrorCode};
     use std::time::{Duration, Instant};
+
+    fn keys() -> Vec<OperationKey> {
+        vec![OperationKey::Host("host-1".into())]
+    }
+
+    /// A Stop ends the start and holds the server only once the start let go of it; an end of the
+    /// start never releases what the Stop holds.
+    #[test]
+    fn a_stop_takes_the_server_after_the_start_let_go_of_it() {
+        let registry = ConnectionRegistry::new(Spawner::detached());
+        let start = registry.operate(Operation::Start, keys()).unwrap();
+        let let_go = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let stop = s.spawn(|| {
+                let stop = registry.operate(Operation::Stop, keys()).unwrap();
+                assert!(let_go.load(std::sync::atomic::Ordering::SeqCst));
+                stop
+            });
+            assert!(!start.stop.token().sleep(Duration::from_secs(20)), "told");
+            std::thread::sleep(Duration::from_millis(100));
+            let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(start);
+            let _stop = stop.join().unwrap();
+            let refused = registry.operate(Operation::Start, keys()).err().unwrap();
+            assert!(refused.to_string().contains("being stopped"), "{refused}");
+        });
+        registry.operate(Operation::Start, keys()).unwrap();
+    }
+
+    /// What a start finished is not undone by a Stop that comes after it.
+    #[test]
+    fn a_stop_after_a_start_is_done_does_not_undo_it() {
+        let done = StopSignal::default();
+        assert!(done.keep());
+        done.stop();
+        assert!(!done.is_stopped() && done.keep());
+        let stopped = StopSignal::default();
+        stopped.stop();
+        assert!(stopped.is_stopped() && !stopped.keep());
+    }
+
+    /// A question that is never answered (a dialog, an address that is not there) holds up no Stop.
+    #[test]
+    fn a_question_nobody_answers_ends_with_the_stop() {
+        let registry = ConnectionRegistry::new(Spawner::detached());
+        let stop = StopSignal::default();
+        assert_eq!(registry.ask_until_stopped(&stop, || 7), Some(7));
+        let (answer, waits) = mpsc::channel::<()>();
+        let (asked, is_asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            let asking = s.spawn(|| {
+                registry.ask_until_stopped(&stop, move || {
+                    asked.send(()).unwrap();
+                    waits.recv()
+                })
+            });
+            is_asked.recv().unwrap();
+            stop.stop();
+            assert!(asking.join().unwrap().is_none());
+        });
+        drop(answer);
+    }
+
+    /// A dialog left open when the feature stops: the command answers at once, and the feature does
+    /// not wait for the dialog's thread.
+    #[test]
+    fn a_dialog_left_open_does_not_outlive_the_feature() {
+        let scope = crate::features::scope::FeatureScope::new("server", None);
+        let registry = ConnectionRegistry::new(scope.spawner());
+        let (answer, waits) = mpsc::channel::<()>();
+        let (asked, is_asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            let asking = s.spawn(|| {
+                registry.ask_user_until_stopped(&StopSignal::default(), move || {
+                    asked.send(()).unwrap();
+                    waits.recv()
+                })
+            });
+            is_asked.recv().unwrap();
+            let left = scope.shutdown(Duration::from_millis(200));
+            let end = Instant::now() + Duration::from_secs(5);
+            while !asking.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ended = asking.is_finished();
+            // whatever happened, the dialog is answered now: a failure is not a test that hangs
+            drop(answer);
+            assert!(ended, "the command still waits for the dialog");
+            assert!(left.is_empty(), "{left:?}");
+            assert!(asking.join().unwrap().is_none());
+        });
+    }
 
     struct NoopObserver;
 

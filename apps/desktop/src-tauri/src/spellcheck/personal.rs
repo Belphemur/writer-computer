@@ -3,11 +3,12 @@
 //! every device the vault syncs to (ADR 2026-11-18, point 7).
 //!
 //! One write path: [`add`] and [`remove`] read the file, change the set and replace the file
-//! atomically (`plugins::write_atomic`), confined to the vault by `property_types::writer_dir`
+//! atomically (`vault_ops::write_settings`), confined to the vault by `property_types::writer_dir`
 //! (a symlinked `.writer` is refused). Reading creates nothing. The file is plain text a person
 //! may edit by hand; blank lines are ignored and order is sorted on write.
 
 use crate::property_types::{writer_dir, PropertyTypeError};
+use crate::vault_ops;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -70,24 +71,15 @@ impl Personal {
     }
 }
 
-fn path(root: &Path) -> PathBuf {
-    root.join(".writer").join(FILE)
+fn rel() -> String {
+    format!(".writer/{FILE}")
 }
 
-/// The vault's personal dictionary; empty when there is no file. Reads nothing outside the vault.
+/// The vault's personal dictionary; empty when there is no file.
 pub fn load(root: &Path) -> Result<Personal, PersonalError> {
-    let file = path(root);
-    match std::fs::metadata(&file) {
-        Ok(m) if m.len() > MAX_BYTES => Err(PersonalError::Invalid(format!(
-            ".writer/{FILE} is larger than {} KB",
-            MAX_BYTES / 1024
-        ))),
-        Ok(_) => std::fs::read_to_string(&file)
-            .map(|t| Personal::parse(&t))
-            .map_err(|e| PersonalError::Io(e.to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Personal::default()),
-        Err(e) => Err(PersonalError::Io(e.to_string())),
-    }
+    let text =
+        vault_ops::read_settings(root, &rel(), MAX_BYTES).map_err(PropertyTypeError::from)?;
+    Ok(text.map(|t| Personal::parse(&t)).unwrap_or_default())
 }
 
 /// A word is one token: no whitespace, no control characters, not empty, not absurdly long.
@@ -108,12 +100,15 @@ pub fn validate(word: &str) -> Result<String, PersonalError> {
 }
 
 fn write(root: &Path, words: &BTreeSet<String>) -> Result<(), PersonalError> {
-    let dir = writer_dir(root)?;
+    writer_dir(root)?;
     let mut body = words.iter().cloned().collect::<Vec<_>>().join("\n");
     if !body.is_empty() {
         body.push('\n');
     }
-    crate::plugins::write_atomic(&dir, FILE, body.as_bytes()).map_err(PersonalError::Io)
+    Ok(
+        vault_ops::write_settings(root, &rel(), body.as_bytes())
+            .map_err(PropertyTypeError::from)?,
+    )
 }
 
 /// Adds `word` (a word already there in another case stays as it was). Returns the dictionary.
@@ -157,7 +152,7 @@ pub struct Loader {
 
 impl Loader {
     pub fn get(&self, root: &Path) -> Result<Arc<Personal>, PersonalError> {
-        let stamp = std::fs::metadata(path(root))
+        let stamp = std::fs::metadata(root.join(rel()))
             .ok()
             .and_then(|m| Some((m.modified().ok()?, m.len())));
         let mut cached = self.cached.lock();
@@ -264,6 +259,26 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(load(vault.path()), Err(PersonalError::Invalid(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dictionary_that_links_out_of_the_vault_is_the_users_on_the_desktop_and_refused_on_a_host()
+    {
+        let (vault, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = out.path().join("words");
+        std::fs::write(&theirs, "secret\n").unwrap();
+        std::fs::create_dir(vault.path().join(".writer")).unwrap();
+        std::os::unix::fs::symlink(&theirs, vault.path().join(rel())).unwrap();
+        {
+            let _host = crate::features::HostGuard::host();
+            assert!(matches!(load(vault.path()), Err(PersonalError::Invalid(_))));
+            assert!(add(vault.path(), "word").is_err());
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "secret\n");
+        }
+        assert_eq!(load(vault.path()).unwrap().words(), vec!["secret"]);
+        add(vault.path(), "word").unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "secret\nword\n");
     }
 
     #[cfg(unix)]

@@ -394,7 +394,7 @@ impl OwnershipRefusal {
             Self::Busy => "a handoff is already in progress for this chat",
             Self::VaultNotOpen => "the vault is not open",
             Self::ChatNotOpen => "the chat is not open in this window",
-            Self::NotOwner => "the chat is not owned by this device",
+            Self::NotOwner => crate::agent::handoff::NOT_OWNER,
             Self::Expired => "the ownership request expired",
         }
     }

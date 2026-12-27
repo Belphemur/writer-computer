@@ -518,22 +518,24 @@ mod tests {
     }
 
     /// A fake `claude` that answers the one `initialize` line it reads with a canned answer, and
-    /// logs its argv, its folder and what it read.
+    /// logs its argv, its folder and what it read. The shell does all of it itself: each program it
+    /// started would eat up to half a second of the call's fixed time limit.
     fn fake_models_program(dir: &Path, answer: &str, hang: bool) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::env::set_var("SHELL", "/bin/sh");
         std::fs::write(dir.join("answer.json"), answer).unwrap();
         let program = dir.join("claude");
         let tail = if hang {
-            "cat \"$d/answer.json\"\necho $$ > \"$d/pid\"\nexec sleep 30\n"
+            "echo $$ > \"$d/pid\"\nexec sleep 30\n"
         } else {
-            "cat \"$d/answer.json\"\n"
+            ""
         };
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" > \"$d/argv\"\n\
-                 pwd > \"$d/cwd\"\nread line\nprintf '%s\\n' \"$line\" > \"$d/stdin\"\n{tail}"
+                "#!/bin/sh\nd=\"${{0%/*}}\"\nprintf '%s\\n' \"$*\" > \"$d/argv\"\n\
+                 pwd > \"$d/cwd\"\nread line\nprintf '%s\\n' \"$line\" > \"$d/stdin\"\n\
+                 read -r answer < \"$d/answer.json\"\nprintf '%s\\n' \"$answer\"\n{tail}"
             ),
         )
         .unwrap();
@@ -636,6 +638,8 @@ mod tests {
     #[test]
     fn a_wrapper_that_leaves_a_background_process_still_gives_its_list() {
         use std::os::unix::fs::PermissionsExt;
+        // the first run of a process asks the login shell for its PATH: not the user's own shell
+        std::env::set_var("SHELL", "/bin/sh");
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         std::fs::write(dir.path().join("answer.json"), answer_line(rows)).unwrap();

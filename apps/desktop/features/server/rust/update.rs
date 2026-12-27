@@ -1,110 +1,28 @@
 //! Update in place (`SPECs/server-mode-spec.md` §5.1 "Upgrade", ADR
 //! 2026-12-26-guide-remote-docker-setup-...): the desktop replaces the container of a server it set
 //! up with one of this app's own image, made from the run shape in the host's record, on the same
-//! volumes, port and context, so the pairing stays. A server the user set up is theirs to update.
-//! Whatever fails after the old container was stopped, the old image is started again.
+//! volumes, port and context and with the same setup label, so the pairing and the record stay. A
+//! server the user set up is theirs to update. Whatever fails after the old container was stopped,
+//! the old image is started again. A Stop ends an update as it ends a start, except between the two
+//! containers: it leaves the old one or the new one.
 
 use super::commands::{
     self, app_data, connections_of, container_step, container_stopped, docker_failure,
-    docker_remove_args, docker_run, docker_run_args, docker_step_ok, docker_stop_args, has_context,
-    hosts_changed, image_ready, inspect_state, io_err, normalized_context, output_is_name_conflict,
-    restart_host_connection, stored_connection, when_up, AskFailed, StartPhase, StartProgress,
+    docker_remove_args, docker_run_args, docker_step_ok, docker_stop_args, has_context,
+    image_ready, inspect_state, io_err, is_not_anothers, keep_failed_reason,
+    output_is_name_conflict, restart_host_connection, stored_connection, stored_host, AskFailed,
+    Docker, Made, Start, StartPhase, NO_CONTAINER,
 };
+use super::connections::Operation;
 use super::control::{self, HostInfo, HOST_INFO};
 use super::store::{self, HostRecord, RunShape};
 use crate::commands::blocking;
 use crate::control::protocol::ControlError;
 use crate::error::AppError;
-use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Emitter, Manager, Runtime};
-
-/// What is being set up, started, stopped, updated or removed now: one of these at a time for each
-/// server and for each container, which a server that is only being set up has already.
-#[derive(Default)]
-pub(crate) struct HostOperations(Mutex<HashSet<Subject>>);
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Subject {
-    Host(String),
-    Container {
-        context: Option<String>,
-        name: String,
-    },
-}
-
-impl Subject {
-    fn container(context: Option<&str>, name: &str) -> Self {
-        Subject::Container {
-            context: normalized_context(context).map(str::to_string),
-            name: name.trim().to_string(),
-        }
-    }
-}
-
-/// Held for the length of one operation.
-pub(crate) struct Operation {
-    operations: Arc<HostOperations>,
-    subjects: Vec<Subject>,
-}
-
-impl Drop for Operation {
-    fn drop(&mut self) {
-        let mut running = self.operations.0.lock();
-        for subject in &self.subjects {
-            running.remove(subject);
-        }
-    }
-}
-
-fn begin<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    subjects: Vec<Subject>,
-) -> Result<Operation, AppError> {
-    connections_of(app)?;
-    let operations = Arc::clone(&app.state::<Arc<HostOperations>>());
-    {
-        let mut running = operations.0.lock();
-        if subjects.iter().any(|s| running.contains(s)) {
-            return Err(AppError::Refused(
-                "This server is already being started, stopped, updated or removed".into(),
-            ));
-        }
-        running.extend(subjects.iter().cloned());
-    }
-    Ok(Operation {
-        operations,
-        subjects,
-    })
-}
-
-pub(crate) fn begin_operation<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    id: &str,
-) -> Result<Operation, AppError> {
-    let id = id.trim().to_string();
-    let host = store::find(&app_data(app)?, &id).map_err(io_err)?;
-    let mut subjects = vec![Subject::Host(id)];
-    if let Some(host) = &host {
-        if let Some(name) = host.container.as_deref().filter(|c| !c.trim().is_empty()) {
-            subjects.push(Subject::container(host.context.as_deref(), name));
-        }
-    }
-    begin(app, subjects)
-}
-
-/// [`begin_operation`] for a server that has no record yet, only its container's name.
-pub(crate) fn begin_setup<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    context: Option<&str>,
-    container: &str,
-) -> Result<Operation, AppError> {
-    begin(app, vec![Subject::container(context, container)])
-}
+use tauri::Runtime;
 
 /// What the row of a server says about updates.
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
@@ -117,22 +35,27 @@ pub struct UpdateInfo {
 }
 
 /// The container this desktop made, with how: `None` for a server the user set up.
-fn managed(host: &HostRecord) -> Option<Made<'_>> {
+fn managed(host: &HostRecord) -> Option<Recipe<'_>> {
     let named = |v: &'_ Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
     let shape = host.run_shape.as_ref()?;
-    (has_context(host) && named(&host.container) && named(&host.data_volume)).then(|| Made {
+    (has_context(host) && named(&host.data_volume) && named(&host.setup)).then_some(())?;
+    Some(Recipe {
+        host,
         shape,
-        context: host.context.as_deref(),
-        container: host.container.as_deref().unwrap_or_default(),
-        data_volume: host.data_volume.as_deref().unwrap_or_default(),
+        container: host.container_name()?,
+        data_volume: host.data_volume.as_deref()?,
+        setup: host.setup.as_deref()?,
     })
 }
 
-struct Made<'a> {
+/// How the container of `host` is made again.
+struct Recipe<'a> {
+    host: &'a HostRecord,
     shape: &'a RunShape,
-    context: Option<&'a str>,
     container: &'a str,
     data_volume: &'a str,
+    /// The id its containers are labelled with, every one of them: by it the record knows its own.
+    setup: &'a str,
 }
 
 fn this_version() -> &'static str {
@@ -152,21 +75,21 @@ fn is_ahead(version: &str) -> bool {
 
 /// From the record alone, so a stopped server has its answer too.
 pub(crate) fn update_info(host: &HostRecord) -> UpdateInfo {
-    let made = managed(host);
+    let recipe = managed(host);
     let ahead = host.version.as_deref().is_some_and(is_ahead);
-    let runs = match &made {
-        Some(made) => release_of(&made.shape.image),
+    let runs = match &recipe {
+        Some(recipe) => release_of(&recipe.shape.image),
         None => host.version.as_deref(),
     };
     UpdateInfo {
-        managed: made.is_some(),
+        managed: recipe.is_some(),
         available: runs
             .filter(|v| !ahead && crate::version::is_older(v, this_version()))
             .map(|_| this_version().to_string()),
     }
 }
 
-impl Made<'_> {
+impl Recipe<'_> {
     /// The record is a file: what it says is checked as the setup checks what the user typed.
     fn check(&self) -> Result<(), String> {
         let shape = self.shape;
@@ -187,66 +110,87 @@ impl Made<'_> {
         {
             return Err("how this server was set up cannot be read: set it up again".into());
         }
-        if is_path && self.context.is_some_and(commands::context_is_local) {
+        if is_path
+            && self
+                .host
+                .context
+                .as_deref()
+                .is_some_and(commands::context_is_local)
+        {
             commands::check_local_vault(&checked)?;
         }
         Ok(())
     }
 
-    fn run_args(&self, image: &str) -> Vec<String> {
-        docker_run_args(
+    /// Runs the container of `image`. Never cut by a Stop: until it answers there may be no
+    /// container at all.
+    fn run(&self, image: &str) -> Result<(), RunFailed> {
+        let args = docker_run_args(
             self.container,
+            self.setup,
             self.data_volume,
             &self.shape.vault_source,
             &self.shape.bind,
             self.shape.port,
             commands::this_zone().as_deref(),
             image,
-        )
-    }
-
-    /// Runs the container of `image`. `Ok(false)`: another container took the name meanwhile.
-    fn run(&self, image: &str) -> Result<bool, AppError> {
-        let out = docker_run(self.context, &self.run_args(image), Duration::from_secs(60))?;
+        );
+        let out = Docker::of(self.host)
+            .run(&args, Duration::from_secs(60))
+            .map_err(|why| RunFailed {
+                why,
+                made: Made::Cut,
+            })?;
         if out.ok() {
-            Ok(true)
-        } else if output_is_name_conflict(&out) {
-            Ok(false)
-        } else {
-            let what = "the server container could not start";
-            Err(docker_failure(what, &out))
+            return Ok(());
         }
+        let why = if output_is_name_conflict(&out) {
+            AppError::Refused(commands::docker_name_conflict(self.container))
+        } else {
+            docker_failure("the server container could not start", &out)
+        };
+        Err(RunFailed {
+            why,
+            made: Made::Answered,
+        })
     }
 
     /// The container again, of the recorded image.
     fn run_again(&self) -> Result<(), AppError> {
-        if self.run(&self.shape.image)? {
-            return Ok(());
-        }
-        let taken = commands::docker_name_conflict(self.container);
-        Err(AppError::Refused(taken))
+        self.run(&self.shape.image).map_err(|failed| failed.why)
     }
+}
+
+/// Why a `docker run` did not work, and whether it may still leave a container.
+struct RunFailed {
+    why: AppError,
+    made: Made,
 }
 
 /// Starts the server's container and answers how often Docker restarted it before. One that is gone
 /// (the app ended between the two containers of an update) is made again, for a server this desktop
 /// set up.
-pub(super) fn start_container(host: &HostRecord, container: &str) -> Result<u32, AppError> {
-    let context = host.context.as_deref();
-    let start = ["start".to_string(), container.to_string()];
-    let out = docker_run(context, &start, Duration::from_secs(60))?;
+pub(super) fn start_container<R: Runtime>(
+    start: &Start<'_, R>,
+    docker: &Docker,
+    host: &HostRecord,
+) -> Result<u32, AppError> {
+    let container = start.container;
+    let args = ["start".to_string(), container.to_string()];
+    let out = docker.run(&args, Duration::from_secs(60))?;
     if out.ok() {
-        let state = inspect_state(context, container);
+        let state = inspect_state(docker, container);
         return Ok(state.map_or(0, |out| commands::restart_count(&out)));
     }
-    let gone = docker_step_ok(&out, &["no such container"]);
-    let Some(made) = managed(host).filter(|_| gone) else {
-        return Err(docker_failure("the server could not be started", &out));
+    let gone = docker_step_ok(&out, NO_CONTAINER);
+    let Some(recipe) = managed(host).filter(|_| gone) else {
+        return Err(commands::not_in_guessed_context(host, container, &out)
+            .unwrap_or_else(|| docker_failure("the server could not be started", &out)));
     };
-    made.check().map_err(AppError::Refused)?;
+    recipe.check().map_err(AppError::Refused)?;
     // an image no container uses may have been cleaned up
-    image_ready(context, &made.shape.image, &|_| {})?;
-    made.run_again()?;
+    image_ready(start, docker, &recipe.shape.image)?;
+    recipe.run_again()?;
     Ok(0)
 }
 
@@ -271,116 +215,149 @@ fn ask_host<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<HostInfo,
     Ok(info)
 }
 
-/// Refuses to replace a server that works, or that is ahead of this app. A stopped one has no turn
-/// to lose; one that runs must say that it has none.
-fn may_replace<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    host: &HostRecord,
-    made: &Made<'_>,
-) -> Result<(), AppError> {
-    let state = inspect_state(made.context, made.container)?;
-    if container_stopped(&state, u32::MAX) {
-        return Ok(());
+/// One update that runs.
+struct Update<'a, R: Runtime> {
+    start: &'a Start<'a, R>,
+    recipe: &'a Recipe<'a>,
+    data: &'a Path,
+}
+
+impl<R: Runtime> Update<'_, R> {
+    fn asks(&self) -> impl Fn() -> Result<HostInfo, AskFailed> + Send + Sync + 'static {
+        let (app, id) = (self.start.app.clone(), self.recipe.host.id.clone());
+        move || ask_host(&app, &id)
     }
-    let why = match ask_host(app, &host.id) {
-        Ok(info) if is_ahead(&info.version) => {
-            "This server runs a newer Writer than this app: update this app".to_string()
+
+    /// The user stopped it, or the feature was switched off.
+    fn is_over(&self) -> bool {
+        self.start.only.stop.is_stopped() || connections_of(self.start.app).is_err()
+    }
+
+    /// Refuses to replace another server's container, a server that works, or one that is ahead of
+    /// this app. A stopped one has no turn to lose; one that runs must say that it has none.
+    fn may_replace(&self) -> Result<(), AppError> {
+        is_not_anothers(&self.start.docker, self.recipe.host)?;
+        let state = inspect_state(&self.start.docker, self.recipe.container)?;
+        if container_stopped(&state, u32::MAX) {
+            return Ok(());
         }
-        Ok(info) => match info.turn_running {
-            Some(false) => return Ok(()),
-            Some(true) => "An agent is working on this server: wait for it or stop it, then update",
-            None => {
-                "This server is too old to say whether an agent is working: stop it, then update"
+        let why = match self.start.ask(self.asks()) {
+            Ok(info) if is_ahead(&info.version) => {
+                "This server runs a newer Writer than this app: update this app".to_string()
             }
+            Ok(info) => match info.turn_running {
+                Some(false) => return Ok(()),
+                Some(true) => {
+                    "An agent is working on this server: wait for it or stop it, then update"
+                }
+                None => {
+                    "This server is too old to say whether an agent is working: stop it, then update"
+                }
+            }
+            .to_string(),
+            Err(AskFailed::Refused(e)) => cannot_tell(&e.to_string()),
+            Err(AskFailed::Again(why)) => cannot_tell(&why),
+        };
+        Err(AppError::Refused(why))
+    }
+
+    /// The new container in the place of the old one. A Stop that comes meanwhile waits for it.
+    fn replace(&self, image: &str) -> Result<(), Failed> {
+        let Recipe {
+            host, container, ..
+        } = *self.recipe;
+        let kept = |why| Failed {
+            why,
+            left: Left::Old,
+        };
+        self.start.progress.at(StartPhase::Stop);
+        // stopped first, for the host's own time to close
+        for (args, failed) in [
+            (
+                docker_stop_args(container),
+                "the server could not be stopped",
+            ),
+            (
+                docker_remove_args(container),
+                "the old container could not be removed",
+            ),
+        ] {
+            container_step(host, container, &args, failed).map_err(kept)?;
         }
-        .to_string(),
-        Err(AskFailed::Refused(e)) => cannot_tell(&e.to_string()),
-        Err(AskFailed::Again(why)) => cannot_tell(&why),
-    };
-    Err(AppError::Refused(why))
+        self.start.progress.at(StartPhase::Start);
+        self.recipe.run(image).map_err(|failed| Failed {
+            why: failed.why,
+            left: Left::New(failed.made),
+        })
+    }
+
+    /// The server of the new container; `None` when the update is over while it waits for it. The new
+    /// container then stays: it is the server's, and the record names the version before until one
+    /// answers, so the next update tries again.
+    fn run(&self, image: &str) -> Result<Option<HostInfo>, Failed> {
+        self.replace(image)?;
+        match self.start.wait(StartPhase::OpenVault, 0, self.asks()) {
+            Ok(info) => Ok(Some(info)),
+            Err(_) if self.is_over() => Ok(None),
+            Err(why) => Err(Failed {
+                why,
+                left: Left::New(Made::Answered),
+            }),
+        }
+    }
+
+    /// The old server again, from the same run shape. What the user is told; `None` when a Stop ended
+    /// the wait for a server that is there again.
+    fn roll_back(&self, failed: Failed) -> Option<AppError> {
+        log::warn!(target: "server", "a server update failed: the old version is started again");
+        let Failed { why, left } = failed;
+        let progress = &self.start.progress;
+        progress.at(StartPhase::Restore);
+        let there = match left {
+            Left::Old => {
+                let docker = Docker::of(self.recipe.host);
+                // it may be why the old one was not stopped
+                is_not_anothers(&docker, self.recipe.host)
+                    .and_then(|()| start_container(self.start, &docker, self.recipe.host))
+            }
+            Left::New(made) => {
+                let setup = self.recipe.setup;
+                self.start
+                    .clean_up(self.data, setup, &why, made, keep_failed_reason);
+                // never a start: a new container that could not be removed still has the name
+                self.recipe.run_again().map(|()| 0)
+            }
+        };
+        let back = there.and_then(|restarts| {
+            match self.start.wait(StartPhase::Restore, restarts, self.asks()) {
+                Err(_) if self.is_over() => Ok(None),
+                other => other.map(Some),
+            }
+        });
+        Some(AppError::Refused(match back {
+            Ok(None) => return None,
+            Ok(Some(_)) => format!("The update failed and the old version runs again: {why}"),
+            Err(e) => {
+                format!("The update failed: {why}. The old version did not come back: {e}")
+            }
+        }))
+    }
 }
 
 fn cannot_tell(why: &str) -> String {
     format!("The server did not say whether an agent is working ({why}): stop it, then update")
 }
 
-/// Which container has the server's name while it is replaced.
-#[derive(Clone, Copy, PartialEq)]
-enum There {
+/// Why the old container was not replaced, and which one may have its name.
+struct Failed {
+    why: AppError,
+    left: Left,
+}
+
+enum Left {
     Old,
-    None,
-    New,
-}
-
-fn replace<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    host: &HostRecord,
-    made: &Made<'_>,
-    image: &str,
-    at: &dyn Fn(StartPhase),
-    there: &mut There,
-) -> Result<HostInfo, AppError> {
-    at(StartPhase::Stop);
-    // stopped first, for the host's own time to close
-    container_step(
-        host,
-        made.container,
-        &docker_stop_args(made.container),
-        "the server could not be stopped",
-    )?;
-    container_step(
-        host,
-        made.container,
-        &docker_remove_args(made.container),
-        "the old container could not be removed",
-    )?;
-    *there = There::None;
-    at(StartPhase::Start);
-    let ran = made.run(image);
-    if matches!(ran, Ok(false)) {
-        return Err(AppError::Refused(commands::docker_name_conflict(
-            made.container,
-        )));
-    }
-    // also a `docker run` that failed can leave its container
-    *there = There::New;
-    ran?;
-    at(StartPhase::OpenVault);
-    when_up(app, made.context, made.container, 0, || {
-        ask_host(app, &host.id)
-    })
-}
-
-/// The old server again, from the same run shape; there is a container when this fails only if
-/// Docker could make it.
-fn restore<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    host: &HostRecord,
-    made: &Made<'_>,
-    there: There,
-) -> Result<(), AppError> {
-    let restarts = if there == There::Old {
-        start_container(host, made.container)?
-    } else {
-        // never a start: a new container that could not be removed still has the name
-        made.run_again()?;
-        0
-    };
-    when_up(app, made.context, made.container, restarts, || {
-        ask_host(app, &host.id)
-    })
-    .map(|_| ())
-}
-
-/// The new container goes, with its log kept for "Show logs". Its volumes are the server's.
-fn discard_new(data: &Path, made: &Made<'_>, reason: &AppError) {
-    let stop = docker_stop_args(made.container);
-    if let Err(e) = docker_run(made.context, &stop, Duration::from_secs(60)) {
-        log::warn!(target: "server", "the new server container was not stopped: {e}");
-    }
-    if !commands::cleanup_failed_start(data, made.context, made.container) {
-        commands::keep_failed_reason(data, made.context, made.container, &reason.to_string());
-    }
+    /// The new one, or none: also a `docker run` that failed can leave its container.
+    New(Made),
 }
 
 #[tauri::command]
@@ -388,83 +365,80 @@ pub async fn server_update_info<R: Runtime>(
     id: String,
     app: tauri::AppHandle<R>,
 ) -> Result<UpdateInfo, AppError> {
-    blocking(move || {
-        let host = store::find(&app_data(&app)?, &id)
-            .map_err(io_err)?
-            .ok_or_else(|| AppError::NotFound("host".into()))?;
-        Ok(update_info(&host))
-    })
-    .await
+    blocking(move || Ok(update_info(&stored_host(&app_data(&app)?, &id)?))).await
 }
 
-/// Replace the container of a server this desktop set up with one of this app's image.
+/// Replace the container of a server this desktop set up with one of this app's image. `None`: the
+/// user stopped it meanwhile; the server has its old container or its new one.
 #[tauri::command]
 pub async fn server_update_host<R: Runtime>(
     id: String,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<(), AppError> {
+) -> Result<Option<HostRecord>, AppError> {
     let window = webview.label().to_string();
     blocking(move || {
-        let _operation = begin_operation(&app, &id)?;
         let data = app_data(&app)?;
-        let host = store::find(&data, &id)
-            .map_err(io_err)?
-            .ok_or_else(|| AppError::NotFound("host".into()))?;
-        let at = |phase| {
-            let host = Some(host.id.clone());
-            let _ = app.emit_to(
-                window.as_str(),
-                commands::START_PROGRESS,
-                StartProgress { phase, host },
-            );
-        };
-        let made = managed(&host).ok_or_else(|| {
+        let host = stored_host(&data, &id)?;
+        let not_ours = || {
             AppError::Refused(format!(
                 "Writer did not set up {}: update it on its machine",
                 host.name
             ))
-        })?;
-        made.check().map_err(AppError::Refused)?;
+        };
+        let container = managed(&host).ok_or_else(not_ours)?.container;
+        let context = host.context.as_deref();
+        let start = Start::begin(
+            &app,
+            &window,
+            Operation::Update,
+            context,
+            container,
+            Some(&host),
+        )?;
+        // as it is now that nothing else changes it
+        let host = stored_host(&data, &id)?;
+        let recipe = managed(&host).ok_or_else(not_ours)?;
+        recipe.check().map_err(AppError::Refused)?;
         if update_info(&host).available.is_none() {
             return Err(AppError::Refused("There is no newer version".into()));
         }
+        let update = Update {
+            start: &start,
+            recipe: &recipe,
+            data: &data,
+        };
         let image = commands::server_image_for(this_version());
-        may_replace(&app, &host, &made)?;
-        image_ready(made.context, &image, &at)?;
-        // the download can take minutes: a turn may have started, or the feature was switched off
-        may_replace(&app, &host, &made)?;
-        connections_of(&app)?;
+        let ready = || {
+            update.may_replace()?;
+            image_ready(&start, &start.docker, &image)?;
+            // the download can take minutes: a turn may have started, or the name changed hands
+            update.may_replace()?;
+            connections_of(&app).map(|_| ())
+        };
+        if let Err(e) = ready() {
+            return start.end(Err(e));
+        }
+        if update.is_over() {
+            return Ok(None);
+        }
 
         let _ = store::set_failed_logs(&data, None);
-        let mut there = There::Old;
-        let outcome = match replace(&app, &host, &made, &image, &at, &mut there) {
-            Ok(info) => store::update_host(&data, &host.id, |h| {
+        let outcome = match update.run(&image) {
+            Ok(None) => Ok(None),
+            Ok(Some(info)) => store::update_host(&data, &host.id, |h| {
                 if let Some(shape) = &mut h.run_shape {
                     shape.image = image.clone();
                 }
                 h.version = Some(info.version.clone());
                 h.last_seen = Some(crate::features::recovery::now_ms() as f64);
             })
-            .map(|_| ())
-            .map_err(io_err),
-            Err(reason) => {
-                log::warn!(target: "server", "a server update failed: the old version is started again");
-                at(StartPhase::Restore);
-                if there == There::New {
-                    discard_new(&data, &made, &reason);
-                }
-                Err(AppError::Refused(match restore(&app, &host, &made, there) {
-                    Ok(()) => format!("The update failed and the old version runs again: {reason}"),
-                    Err(e) => format!(
-                        "The update failed: {reason}. The old version did not come back: {e}"
-                    ),
-                }))
-            }
+            .map_err(io_err)
+            .map(|host| host.filter(|_| start.only.stop.keep())),
+            Err(failed) => update.roll_back(failed).map_or(Ok(None), Err),
         };
         // the running client may be in a long pause between two tries
         restart_host_connection(&app, &host.id);
-        hosts_changed(&app);
         outcome
     })
     .await

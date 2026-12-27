@@ -17,6 +17,7 @@
 //! `git lfs track`); lines of files that are gone are dropped the next time the block is written.
 
 use super::ignore;
+use crate::open_folder::{self, Folder};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -26,6 +27,8 @@ use std::path::{Path, PathBuf};
 pub const VERSION_LINE: &str = "version https://git-lfs.github.com/spec/v1";
 /// A pointer file is never bigger than this (git-lfs's own limit is 1024 bytes).
 const MAX_POINTER_BYTES: u64 = 1024;
+/// The file whose managed block names what goes to LFS.
+pub const ATTRIBUTES_FILE: &str = ".gitattributes";
 /// What the attributes line says for a tracked file.
 const ATTRIBUTES: &str = "filter=lfs diff=lfs merge=lfs -text";
 
@@ -119,13 +122,14 @@ pub fn is_pointer(bytes: &[u8]) -> bool {
 
 /// Is the file on disk itself a pointer (a checkout that was never smudged)?
 pub fn file_is_pointer(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() > MAX_POINTER_BYTES {
+    // most files are larger than a pointer: told by one look, without opening them
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_POINTER_BYTES) {
         return false;
     }
-    std::fs::read(path).is_ok_and(|b| is_pointer(&b))
+    let mut bytes = Vec::new();
+    open_folder::open(path)
+        .and_then(|f| f.take(MAX_POINTER_BYTES + 1).read_to_end(&mut bytes))
+        .is_ok_and(|_| is_pointer(&bytes))
 }
 
 #[cfg(test)]
@@ -160,7 +164,7 @@ fn stream(src: &mut impl Read, mut sink: Option<&mut dyn Write>) -> io::Result<P
 
 /// The pointer of a file, hashed in chunks.
 pub fn pointer_of_file(path: &Path) -> io::Result<Pointer> {
-    stream(&mut File::open(path)?, None)
+    stream(&mut open_folder::open(path)?, None)
 }
 
 pub fn pointer_of_bytes(bytes: &[u8]) -> Pointer {
@@ -173,19 +177,43 @@ pub fn pointer_of_bytes(bytes: &[u8]) -> Pointer {
 // ---- the local object store ----------------------------------------------------------------------
 //
 // Every function takes the repository's *common* git directory (`Repo::common_dir`: `.git`, or the
-// main repository's for a linked worktree), where git-lfs keeps `lfs/`.
+// main repository's for a linked worktree), where git-lfs keeps `lfs/`. The store is below the
+// vault, where on a headless host the agent can put a link at any name: every file of it is opened,
+// made and moved in its opened folder (`open_folder`), and what an object holds is checked against
+// its pointer whenever its bytes are used.
 
-fn store_dir(common: &Path) -> PathBuf {
-    common.join("lfs")
+/// The folder `name` of the store. On the desktop its links are the user's (a store kept on
+/// another disk) and are resolved here; on a headless host none is, and one there is refused.
+fn store_dir(common: &Path, name: &str) -> PathBuf {
+    let dir = common.join("lfs").join(name);
+    if crate::vault_ops::follows_own_links() {
+        crate::vault_ops::resolve_lenient(&dir).unwrap_or(dir)
+    } else {
+        dir
+    }
 }
 
 /// `<common>/lfs/objects/<aa>/<bb>/<oid>`
 pub fn object_path(common: &Path, p: &Pointer) -> PathBuf {
-    store_dir(common)
-        .join("objects")
+    store_dir(common, "objects")
         .join(&p.oid[..2])
         .join(&p.oid[2..4])
         .join(&p.oid)
+}
+
+/// The object of `p`, open for reading: `None` when no file of its size is there.
+fn open_object(common: &Path, p: &Pointer) -> Option<File> {
+    let file = open_folder::open(&object_path(common, p)).ok()?;
+    file.metadata()
+        .is_ok_and(|m| m.len() == p.size)
+        .then_some(file)
+}
+
+fn damaged() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "a stored large file does not match its version",
+    )
 }
 
 /// Did `git lfs install --local` run in this repository (its config has the `lfs` filter)?
@@ -196,13 +224,13 @@ pub fn installed_in(common: &Path) -> bool {
 
 /// Does this repository's local store hold any object (it ever had a large file committed)?
 pub fn has_store(common: &Path) -> bool {
-    std::fs::read_dir(store_dir(common).join("objects")).is_ok_and(|mut d| d.next().is_some())
+    std::fs::read_dir(store_dir(common, "objects")).is_ok_and(|mut d| d.next().is_some())
 }
 
 /// Is the content of `p` in the local store (by name and size; objects are written whole under
-/// their hash name by rename, and never rewritten)?
+/// their hash name by rename, and never rewritten)? What it holds is checked when it is used.
 pub fn has_object(common: &Path, p: &Pointer) -> bool {
-    std::fs::metadata(object_path(common, p)).is_ok_and(|m| m.is_file() && m.len() == p.size)
+    open_object(common, p).is_some()
 }
 
 /// Copies the file into the store and returns its pointer. An object already there is not
@@ -214,42 +242,59 @@ pub fn store_file(common: &Path, file: &Path) -> io::Result<Pointer> {
     if has_object(common, &known) {
         return Ok(known);
     }
-    let tmp = temp_in(common)?;
-    let result = (|| {
-        let mut dst = File::create(&tmp)?;
-        let p = stream(&mut File::open(file)?, Some(&mut dst))?;
-        dst.sync_all()?;
-        if p != known {
-            return Err(io::Error::other("the file changed while it was saved"));
-        }
-        let target = object_path(common, &p);
-        if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::rename(&tmp, target)?;
-        Ok(p)
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result
-}
-
-/// A fresh temp path under `<common>/lfs/tmp` (never inside the vault).
-fn temp_in(common: &Path) -> io::Result<PathBuf> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = store_dir(common).join("tmp");
-    std::fs::create_dir_all(&dir)?;
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(dir.join(format!("writer-{}-{n}", std::process::id())))
-}
-
-/// The content of `p` from the store, `None` when it is not there (not fetched yet).
-pub fn read_object(common: &Path, p: &Pointer) -> Option<Vec<u8>> {
-    if !has_object(common, p) {
-        return None;
+    let tmp = Temp::new(common)?;
+    let mut dst = tmp.folder.create_file(&tmp.name)?;
+    let p = stream(&mut open_folder::open(file)?, Some(&mut dst))?;
+    dst.sync_all()?;
+    if p != known {
+        return Err(io::Error::other("the file changed while it was saved"));
     }
+    let target = object_path(common, &p);
+    open_folder::make_parent(&target)?;
+    let (folder, name) = Folder::of(&target)?;
+    tmp.folder.rename(&tmp.name, &folder, name)?;
+    Ok(p)
+}
+
+/// A name nobody can guess in `<common>/lfs/tmp`, held as the opened folder; whatever is there is
+/// removed when it is dropped.
+struct Temp {
+    dir: PathBuf,
+    folder: Folder,
+    name: std::ffi::OsString,
+}
+
+impl Temp {
+    fn new(common: &Path) -> io::Result<Temp> {
+        let dir = store_dir(common, "tmp");
+        Ok(Temp {
+            folder: Folder::make(&dir)?,
+            dir,
+            name: crate::vault_ops::temp_name(),
+        })
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = self.folder.remove(&self.name);
+    }
+}
+
+/// The content of `p` from the store, `None` when it is not there (not fetched yet) or is not what
+/// the pointer says.
+pub fn read_object(common: &Path, p: &Pointer) -> Option<Vec<u8>> {
+    let file = open_object(common, p)?;
     #[cfg(test)]
     OBJECT_READS.with(|h| h.set(h.get() + 1));
-    std::fs::read(object_path(common, p)).ok()
+    let mut bytes = Vec::new();
+    // no more than the size that was agreed on, however the file grows meanwhile
+    file.take(p.size).read_to_end(&mut bytes).ok()?;
+    if pointer_of_bytes(&bytes) == *p {
+        return Some(bytes);
+    }
+    log::warn!("git: {}", damaged());
+    None
 }
 
 /// `blob` as the content a reader wants: a pointer whose object is in the store becomes that
@@ -263,37 +308,39 @@ pub fn resolve(common: &Path, blob: Vec<u8>) -> Vec<u8> {
 
 /// Writes the content of `p` over `target` (an absolute path the caller confined to the vault),
 /// streamed through a temp file under `<common>/lfs/tmp` and renamed into place; the temp file
-/// is removed when anything fails. `false` when the store does not hold the object.
+/// is removed when anything fails. `false` when the store does not hold the object; an object that
+/// is not what the pointer says is an error and `target` stays as it was. A link at `target` is
+/// replaced, one in a folder above it is an error.
 pub fn materialize(common: &Path, target: &Path, p: &Pointer) -> io::Result<bool> {
-    let placed = place_object(common, target, p, |tmp| {
-        #[cfg(unix)]
-        if let Ok(m) = std::fs::metadata(target) {
-            let _ = std::fs::set_permissions(tmp, m.permissions());
+    let placed = place_object(common, target, p, |tmp, file| {
+        let (into, name) = Folder::of(target)?;
+        if let Some(permissions) = into.permissions(name) {
+            let _ = file.set_permissions(permissions);
         }
-        std::fs::rename(tmp, target).map(|()| true)
+        tmp.folder.rename(&tmp.name, &into, name).map(|()| true)
     })?;
     Ok(placed.is_some())
 }
 
-/// The content of `p` streamed to a temp file under `<common>/lfs/tmp` that `commit` puts at
-/// `target` (its folder made when missing); the temp file is gone whatever happened. `None` when
+/// The content of `p` streamed to a temp file under `<common>/lfs/tmp`, checked, that `commit` puts
+/// at `target` (its folder made when missing); the temp file is gone whatever happened. `None` when
 /// the store does not hold the object.
 fn place_object(
     common: &Path,
     target: &Path,
     p: &Pointer,
-    commit: impl FnOnce(&Path) -> io::Result<bool>,
+    commit: impl FnOnce(&Temp, &File) -> io::Result<bool>,
 ) -> io::Result<Option<bool>> {
-    if !has_object(common, p) {
+    let Some(object) = open_object(common, p) else {
         return Ok(None);
+    };
+    open_folder::make_parent(target)?;
+    let tmp = Temp::new(common)?;
+    let mut copy = tmp.folder.create_file(&tmp.name)?;
+    if stream(&mut object.take(p.size), Some(&mut copy))? != *p {
+        return Err(damaged());
     }
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = temp_in(common)?;
-    let placed = std::fs::copy(object_path(common, p), &tmp).and_then(|_| commit(&tmp));
-    let _ = std::fs::remove_file(&tmp);
-    placed.map(Some)
+    commit(&tmp, &copy).map(Some)
 }
 
 /// The largest object [`materialize_note`] reads to record an exemption (a note is text).
@@ -326,8 +373,8 @@ pub fn create_note(
 ) -> io::Result<bool> {
     let text = note_text(rel, common, p);
     crate::vault_ops::exempting_create(root, rel, target, text.as_deref(), || {
-        place_object(common, target, p, |tmp| {
-            crate::vault_ops::commit_new(tmp, target)
+        place_object(common, target, p, |tmp, _| {
+            crate::vault_ops::commit_new(&tmp.dir.join(&tmp.name), target)
         })?
         .ok_or_else(|| io::ErrorKind::NotFound.into())
     })
@@ -645,7 +692,155 @@ mod tests {
         assert_eq!(std::fs::read(root.join("raced.bin")).unwrap(), b"theirs");
         let missing = pointer_of_bytes(b"other");
         assert!(create_note(root, "x", root, &root.join("x"), &missing).is_err());
-        let left = std::fs::read_dir(store_dir(root).join("tmp")).unwrap();
+        let left = std::fs::read_dir(store_dir(root, "tmp")).unwrap();
         assert_eq!(left.count(), 0, "no temporary file");
+    }
+
+    /// A vault with one stored object, and a file outside it that only Writer may read.
+    #[cfg(unix)]
+    struct Planted {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        common: PathBuf,
+        outside: PathBuf,
+        p: Pointer,
+    }
+
+    #[cfg(unix)]
+    impl Planted {
+        /// `secret` as long as the object, so its size gives nothing away.
+        fn new() -> Planted {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let (root, outside) = (base.join("vault"), base.join("private"));
+            let common = root.join(".git");
+            std::fs::create_dir_all(&common).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("key"), b"SECRET-KEY").unwrap();
+            std::fs::write(root.join("big.bin"), b"0123456789").unwrap();
+            let p = store_file(&common, &root.join("big.bin")).unwrap();
+            Planted {
+                _dir: dir,
+                root,
+                common,
+                outside,
+                p,
+            }
+        }
+
+        fn untouched(&self) {
+            assert_eq!(
+                std::fs::read(self.outside.join("key")).unwrap(),
+                b"SECRET-KEY"
+            );
+            assert_eq!(std::fs::read_dir(&self.outside).unwrap().count(), 1);
+        }
+    }
+
+    /// Security review R2: a link in place of an object is no object, and neither is a file that is
+    /// not what its name says, whatever its size.
+    #[cfg(unix)]
+    #[test]
+    fn an_object_that_is_a_link_or_holds_something_else_is_never_returned() {
+        use std::os::unix::fs::symlink;
+        let _host = crate::features::HostGuard::host();
+        let t = Planted::new();
+        let object = object_path(&t.common, &t.p);
+        std::fs::remove_file(&object).unwrap();
+        symlink(t.outside.join("key"), &object).unwrap();
+        let pointer = t.p.text().into_bytes();
+        let refused = |why: &str| {
+            assert_eq!(read_object(&t.common, &t.p), None, "{why}");
+            assert_eq!(resolve(&t.common, pointer.clone()), pointer, "{why}");
+            std::fs::write(t.root.join("note.bin"), "kept").unwrap();
+            let placed = materialize(&t.common, &t.root.join("note.bin"), &t.p);
+            assert!(!placed.unwrap_or(false), "{why}");
+            assert_eq!(std::fs::read(t.root.join("note.bin")).unwrap(), b"kept");
+            let created = create_note(&t.root, "n.bin", &t.common, &t.root.join("n.bin"), &t.p);
+            assert!(created.is_err() && !t.root.join("n.bin").exists(), "{why}");
+        };
+        refused("a link");
+        // the same through a hard link or a copy: a regular file of the right size
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(&object, b"SECRET-KEY").unwrap();
+        refused("another content");
+        // and through a link in a folder of the store
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(t.outside.join(&t.p.oid), b"0123456789").unwrap();
+        std::fs::remove_dir(object.parent().unwrap()).unwrap();
+        symlink(&t.outside, object.parent().unwrap()).unwrap();
+        refused("a linked folder");
+        std::fs::remove_file(t.outside.join(&t.p.oid)).unwrap();
+        t.untouched();
+    }
+
+    /// Security review R3: nothing is written through a link in the store, at a name that could be
+    /// guessed before or in its folders.
+    #[cfg(unix)]
+    #[test]
+    fn storing_a_file_never_writes_through_a_link_in_the_store() {
+        use std::os::unix::fs::symlink;
+        let _host = crate::features::HostGuard::host();
+        let t = Planted::new();
+        let tmp = t.common.join("lfs/tmp");
+        for n in 0..200 {
+            let name = format!("writer-{}-{n}", std::process::id());
+            symlink(t.outside.join("key"), tmp.join(name)).unwrap();
+        }
+        std::fs::write(t.root.join("two.bin"), b"second").unwrap();
+        store_file(&t.common, &t.root.join("two.bin")).unwrap();
+        assert!(materialize(&t.common, &t.root.join("two.bin"), &t.p).unwrap());
+        t.untouched();
+        for name in ["tmp", "objects"] {
+            let dir = t.common.join("lfs").join(name);
+            std::fs::rename(&dir, t.root.join(name)).unwrap();
+            symlink(&t.outside, &dir).unwrap();
+            std::fs::write(t.root.join("three.bin"), name).unwrap();
+            assert!(store_file(&t.common, &t.root.join("three.bin")).is_err());
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(t.root.join(name), &dir).unwrap();
+            t.untouched();
+        }
+    }
+
+    /// Security review R6: a restored file replaces what has its name, a link included, and nothing
+    /// is written where a folder above it became a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_file_never_lands_behind_a_link() {
+        use std::os::unix::fs::symlink;
+        let t = Planted::new();
+        symlink(t.outside.join("key"), t.root.join("link.bin")).unwrap();
+        assert!(materialize(&t.common, &t.root.join("link.bin"), &t.p).unwrap());
+        assert!(std::fs::symlink_metadata(t.root.join("link.bin"))
+            .unwrap()
+            .is_file());
+        symlink(&t.outside, t.root.join("sub")).unwrap();
+        for target in ["sub/key", "sub/new.bin", "sub/deep/new.bin"] {
+            assert!(
+                materialize(&t.common, &t.root.join(target), &t.p).is_err(),
+                "{target}"
+            );
+        }
+        t.untouched();
+    }
+
+    /// The desktop: a store the user keeps on another disk still works.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_the_user_linked_elsewhere_is_used_on_the_desktop() {
+        let t = Planted::new();
+        let (store, moved) = (t.common.join("lfs"), t.outside.join("lfs"));
+        std::fs::rename(&store, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &store).unwrap();
+        assert_eq!(
+            read_object(&t.common, &t.p).as_deref(),
+            Some(&b"0123456789"[..])
+        );
+        std::fs::write(t.root.join("two.bin"), b"second").unwrap();
+        let two = store_file(&t.common, &t.root.join("two.bin")).unwrap();
+        assert!(has_object(&t.common, &two));
+        let _host = crate::features::HostGuard::host();
+        assert!(!has_object(&t.common, &two), "and never on a host");
     }
 }

@@ -61,10 +61,7 @@ fn target_for(
         Some(root) => {
             let root = root.canonicalize()?;
             let note_dir = attachments::note_dir_rel(&root, &note)?;
-            let effective = attachments::effective_setting(
-                setting,
-                attachments::read_obsidian_setting(&root).as_deref(),
-            );
+            let effective = attachments::setting_in(&root, setting)?;
             Ok(Target {
                 folder: attachments::resolve_folder(&effective, &note_dir),
                 root,

@@ -17,6 +17,7 @@ use crate::index::kinds;
 use crate::index::link_rewrite::{LinkSource, Moves};
 use crate::index::resolve::PathIndex;
 use crate::index::Index;
+use crate::open_folder;
 use crate::vault_ops::{self, VaultOpError};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -532,7 +533,7 @@ fn named_referrers(
                 let t = crate::index::resolve::lower(t);
                 names.iter().any(|n| t.contains(n.as_str()))
             };
-            let Ok(bytes) = std::fs::read(&c.abs) else {
+            let Ok(bytes) = open_folder::read(&c.abs) else {
                 return false;
             };
             // the text names it, or the links the kind's own reader finds do (a link inside an
@@ -594,18 +595,27 @@ fn temp_beside(target: &Path) -> PathBuf {
         .join(format!(".~{}", uuid::Uuid::new_v4()))
 }
 
+/// Renames by the folders that hold both names (`open_folder`): the paths come with their links
+/// resolved, and one put on the way since is an error.
 fn rename_atomic(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()> {
     if case_only {
         let tmp = temp_beside(from);
-        std::fs::rename(from, &tmp)?;
-        if let Err(e) = std::fs::rename(&tmp, to) {
-            let _ = std::fs::rename(&tmp, from);
+        open_folder::rename(from, &tmp)?;
+        if let Err(e) = open_folder::rename(&tmp, to) {
+            let _ = open_folder::rename(&tmp, from);
             return Err(e);
         }
         Ok(())
     } else {
-        std::fs::rename(from, to)
+        open_folder::rename(from, to)
     }
+}
+
+/// Writes `text` as the new file `temp`, with the permissions of the file `like` beside it.
+fn stage(temp: &Path, text: &str, like: &Path) -> std::io::Result<()> {
+    let (folder, name) = open_folder::Folder::of(temp)?;
+    let permissions = like.file_name().and_then(|n| folder.permissions(n));
+    vault_ops::write_new(&folder, name, &mut text.as_bytes(), permissions).map(|_| ())
 }
 
 /// Apply a plan: verify nothing changed since planning, stage the new text of every rewritten
@@ -613,7 +623,7 @@ fn rename_atomic(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()>
 /// an I/O error everything already done is undone (a committed rewrite gets its old text back);
 /// whatever could not be undone is listed in the error.
 pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
-    apply_with(plan, &|temp, target| std::fs::rename(temp, target))
+    apply_with(plan, &open_folder::rename)
 }
 
 /// [`apply`] with the commit of one staged file injectable (a test makes it fail).
@@ -630,8 +640,7 @@ fn apply_with(
     let _held = vault_ops::hold_note_writes(&plan.root);
     // 1. Verify: a referrer edited since planning would be overwritten.
     for e in &plan.edits {
-        let abs = actual_abs(plan, &e.rel);
-        match std::fs::read_to_string(&abs) {
+        match actual_abs(plan, &e.rel).and_then(|abs| vault_ops::read_text(&abs)) {
             Ok(t) if t == e.before => {}
             Ok(_) => {
                 return Err(fail(
@@ -648,12 +657,31 @@ fn apply_with(
     let mut staged: Vec<Staged> = Vec::new();
     let cleanup = |staged: &[Staged]| {
         for s in staged {
-            let _ = std::fs::remove_file(&s.temp);
-            let _ = std::fs::remove_file(&s.temp_after);
+            let _ = open_folder::remove(&s.temp);
+            let _ = open_folder::remove(&s.temp_after);
         }
     };
     for e in &plan.edits {
-        let here = actual_abs(plan, &e.rel);
+        let placed = actual_abs(plan, &e.rel).and_then(|here| {
+            Ok(match plan.moved.get(&e.rel) {
+                Some(new_rel) => (
+                    here,
+                    vault_ops::settle(&plan.root, &plan.root.join(new_rel))?,
+                ),
+                None => (here.clone(), here),
+            })
+        });
+        let (here, target) = match placed {
+            Ok(placed) => placed,
+            Err(err) => {
+                cleanup(&staged);
+                return Err(fail(
+                    format!("cannot stage {}: {err}", e.rel),
+                    vec![],
+                    false,
+                ));
+            }
+        };
         // a link rewrite is not an edit of the note: the stamper is told, for the note's final
         // name, before anything is written (`vault_ops::exempt_note`)
         vault_ops::exempt_note(
@@ -661,31 +689,21 @@ fn apply_with(
             plan.moved.get(&e.rel).unwrap_or(&e.rel),
             &e.after,
         );
-        let (target, temp_after) = match plan.moved.get(&e.rel) {
-            Some(new_rel) => (plan.root.join(new_rel), None),
-            None => (here.clone(), None::<PathBuf>),
-        };
         let temp = temp_beside(&here);
         // after the move a temp inside a moved folder is at the same place under the new folder
-        let temp_after = temp_after.unwrap_or_else(|| {
-            if plan.is_dir && moves {
-                temp.strip_prefix(&plan.from_abs)
-                    .map_or_else(|_| temp.clone(), |rest| plan.to_abs.join(rest))
-            } else {
-                temp.clone()
-            }
-        });
-        if let Err(err) = std::fs::write(&temp, &e.after) {
+        let temp_after = if plan.is_dir && moves {
+            temp.strip_prefix(&plan.from_abs)
+                .map_or_else(|_| temp.clone(), |rest| plan.to_abs.join(rest))
+        } else {
+            temp.clone()
+        };
+        if let Err(err) = stage(&temp, &e.after, &here) {
             cleanup(&staged);
-            let _ = std::fs::remove_file(&temp);
             return Err(fail(
                 format!("cannot stage {}: {err}", e.rel),
                 vec![],
                 false,
             ));
-        }
-        if let Ok(meta) = std::fs::metadata(&here) {
-            let _ = std::fs::set_permissions(&temp, meta.permissions());
         }
         staged.push(Staged {
             rel: e.rel.clone(),
@@ -699,7 +717,7 @@ fn apply_with(
     let mut created_dir: Option<PathBuf> = None;
     if let Some(parent) = plan.to_abs.parent().filter(|_| moves) {
         if !parent.exists() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
+            if let Err(err) = open_folder::make_parent(&plan.to_abs) {
                 cleanup(&staged);
                 return Err(fail(
                     format!("cannot create {}: {err}", parent.display()),
@@ -718,7 +736,7 @@ fn apply_with(
     if let Err(err) = moved {
         cleanup(&staged);
         if let Some(d) = &created_dir {
-            let _ = std::fs::remove_dir(d);
+            let _ = open_folder::remove_dir(d);
         }
         return Err(fail(
             format!("cannot move {} to {}: {err}", plan.from, plan.to),
@@ -756,14 +774,14 @@ fn apply_with(
             plan.moved.get(&s.rel).unwrap_or(&s.rel),
             &s.before,
         );
-        if std::fs::write(&s.target, &s.before).is_err() {
+        if vault_ops::write_text(&s.target, &s.before).is_err() {
             still_changed.push(s.rel.clone());
         }
     }
     let moved_back = !moves || rename_atomic(&plan.to_abs, &plan.from_abs, plan.case_only).is_ok();
     if moved_back {
         if let Some(d) = &created_dir {
-            let _ = std::fs::remove_dir(d);
+            let _ = open_folder::remove_dir(d);
         }
     }
     Err(fail(message, still_changed, !moved_back))
@@ -860,12 +878,12 @@ pub fn move_path_filtered(
     })
 }
 
-/// Absolute path of a planned referrer (the moved note: before the move).
-fn actual_abs(plan: &Plan, rel: &str) -> PathBuf {
+/// Absolute path of a planned referrer (the moved note: before the move), its links resolved.
+fn actual_abs(plan: &Plan, rel: &str) -> Result<PathBuf, VaultOpError> {
     if rel == plan.from {
-        plan.from_abs.clone()
+        Ok(plan.from_abs.clone())
     } else {
-        plan.root.join(rel)
+        vault_ops::settle(&plan.root, &plan.root.join(rel))
     }
 }
 

@@ -11,6 +11,7 @@ pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
 mod login;
+mod questions;
 mod remote_setup;
 pub(crate) mod store;
 mod terminal;
@@ -40,7 +41,11 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
             logins.kill_all();
         }
     });
-    let connections = scope.manage(connections::ConnectionRegistry::new(scope.spawner()));
+    // a second `manage` keeps the first
+    app.manage(std::sync::Arc::new(connections::Running::default()));
+    let running = std::sync::Arc::clone(&app.state::<std::sync::Arc<connections::Running>>());
+    let registry = connections::ConnectionRegistry::with_running(scope.spawner(), running);
+    let connections = scope.manage(registry);
     let weak_connections = std::sync::Arc::downgrade(&connections);
     scope.on_stop(move || {
         if let Some(registry) = weak_connections.upgrade() {
@@ -48,9 +53,13 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
         }
     });
     scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
-    // the app's, not the scope's: an operation goes on when the feature is switched off, and must
-    // still be the only one when it is on again (a second `manage` keeps the first)
-    app.manage(std::sync::Arc::new(update::HostOperations::default()));
+    let told = app.clone();
+    connections.on_operation(move || commands::hosts_changed(&told));
+    let weak_connections = std::sync::Arc::downgrade(&connections);
+    scope.busy_probe(move || {
+        let starting = weak_connections.upgrade()?.is_starting();
+        starting.then(|| "a server that is starting or being updated".to_string())
+    });
     // off the main thread: the host list and the keychain are read there
     let app = app.clone();
     let spawned = scope.spawn("server-connect", move |token| {

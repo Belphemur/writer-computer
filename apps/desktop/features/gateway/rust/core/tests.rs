@@ -218,14 +218,26 @@ impl super::config::SettingsWriter for FileSettings {
             .map_err(|e| e.to_string())
     }
 
-    fn set_list(&self, key: &str, values: &[String]) -> Result<(), String> {
+    fn allow_user(&self, user: &str, listed: bool) -> Result<bool, String> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("settings write failed".into());
         }
-        self.settings
-            .lock()
-            .set_global(key, crate::config::ConfigValue::List(values.to_vec()))
-            .map_err(|e| e.to_string())
+        let key = super::config::keys::ALLOWLIST;
+        let mut settings = self.settings.lock();
+        let (allowed, list) =
+            super::config::with_user(settings.get_global_or_default(key), user, listed);
+        if let Some(list) = list {
+            settings.set_global(key, list).map_err(|e| e.to_string())?;
+        }
+        Ok(allowed)
+    }
+
+    fn allows(&self, user: &str) -> bool {
+        let settings = self.settings.lock();
+        super::config::lists(
+            settings.get_global_or_default(super::config::keys::ALLOWLIST),
+            user,
+        )
     }
 }
 
@@ -690,13 +702,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
     assert_eq!(h.transport.allowlist(), vec![ALICE]);
     assert_eq!(h.transport.mode(), ConnectionMode::Full);
     assert!(h.engine.state().control_room_of(ALICE) == Some("!ctrl"));
-    {
-        let lists = h.settings.lists.lock();
-        assert_eq!(
-            lists.last().map(|(k, v)| (k.as_str(), v.as_slice())),
-            Some(("gateway.allowlist", [ALICE.to_string()].as_slice()))
-        );
-    }
+    assert_eq!(h.settings.listed(), vec![ALICE]);
     assert!(!h.engine.gateway_dir().join("pairing.json").exists());
     // a second /pair in the now-control room is never answered "Paired." again
     h.push(
@@ -2539,6 +2545,54 @@ fn a_typing_notice_leaves_only_for_an_allowed_user_while_a_room_can_be_reached()
     remove_alice(&mut h, T + 10_002);
     h.run_for(T + 10_002, 5);
     assert!(h.transport.take_typing().is_empty());
+}
+
+/// The turn a message waited for ends, and the agent takes the message up right after.
+#[test]
+fn a_message_that_waited_shows_typing_for_its_own_turn() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "go"), T + 1);
+    h.notify(&chat, turn_ended(TurnFinishReason::Completed), T + 2);
+    h.transport.take_typing();
+    h.run_for(T + 3, 1);
+    assert!(h.transport.take_typing().iter().all(|(_, on)| !on));
+    h.notify(&chat, AgentNotification::Received, T + 10);
+    h.run_for(T + 10, 1);
+    assert!(h.transport.take_typing().contains(&(room, true)));
+}
+
+/// A take-over ends the turn a message waited for, and is then cancelled: the chat stays, and its
+/// room learns that nobody will answer the message. A take-over that goes on says it only once.
+#[test]
+fn a_message_given_back_is_told_when_the_chat_stays() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "go"), T + 1);
+    h.agent.give_back(&chat);
+    h.notify(&chat, AgentNotification::GivenBack, T + 2);
+    h.notify(&chat, turn_ended(TurnFinishReason::Interrupted), T + 3);
+    h.run_for(T + 1_000, 2);
+    let told = |h: &Harness| {
+        sent_in(h, &room)
+            .iter()
+            .filter(|line| line.contains("not run"))
+            .count()
+    };
+    assert_eq!(told(&h), 1, "{:?}", sent_in(&h, &room));
+    h.engine.forget_chat(&chat);
+    h.run_for(T + 2_000, 2);
+    assert_eq!(told(&h), 1, "{:?}", sent_in(&h, &room));
+}
+
+fn turn_ended(reason: TurnFinishReason) -> AgentNotification {
+    AgentNotification::TurnFinished {
+        reason,
+        is_error: false,
+        errors: Vec::new(),
+        result: None,
+        turn_id: None,
+    }
 }
 
 #[test]
@@ -6572,6 +6626,78 @@ fn remove_alice(h: &mut Harness, now: u64) {
     h.engine.set_config(config, now);
 }
 
+/// `gateway.config.set` of the allowlist: the host's settings first, then the engine's copy.
+fn set_allowlist(h: &mut Harness, users: &[&str], now: u64) {
+    let users: Vec<String> = users.iter().map(|u| u.to_string()).collect();
+    h.settings.set_allowlist(&users);
+    let mut config = h.engine.config().clone();
+    config.allowlist = users;
+    h.engine.set_config(config, now);
+}
+
+/// Bob is on the list (and Alice, when `alice`), and Alice's valid `/pair` is read: the write of
+/// the allowlist is the next action.
+fn pairing_under_way(alice: bool) -> Harness {
+    let mut h = Harness::configured();
+    h.login();
+    set_allowlist(&mut h, &[BOB], T);
+    let issued = h.engine.issue_pairing_code(T).unwrap();
+    h.push(Harness::invite("!pair", ALICE, true), T + 1);
+    if alice {
+        set_allowlist(&mut h, &[BOB, ALICE], T + 1);
+        h.pump(T + 1);
+    }
+    let said = Harness::bound_message("!pair", ALICE, &format!("/pair {}", issued.code));
+    h.engine.handle_transport_event(said, T + 1);
+    h
+}
+
+/// Run `between` before the allowlist write (`before`), or after it and before its result is known.
+fn during_the_pairing_write(h: &mut Harness, before: bool, between: impl FnOnce(&mut Harness)) {
+    if before {
+        between(h);
+    } else {
+        act_during(h, T + 2, between);
+    }
+    h.pump(T + 3);
+}
+
+#[test]
+fn a_user_removed_while_someone_pairs_stays_removed() {
+    for before in [true, false] {
+        let mut h = pairing_under_way(false);
+        during_the_pairing_write(&mut h, before, |h| {
+            // the admin's list is the host's list without Bob
+            let mut left = h.settings.listed();
+            left.retain(|u| u != BOB);
+            let left: Vec<&str> = left.iter().map(String::as_str).collect();
+            set_allowlist(h, &left, T + 2);
+        });
+        assert_eq!(h.settings.listed(), vec![ALICE], "before: {before}");
+        assert_eq!(h.engine.config().allowlist, vec![ALICE]);
+        assert_eq!(h.transport.allowlist(), vec![ALICE]);
+        assert_eq!(sent_in(&h, "!pair"), vec!["Paired.".to_string()]);
+    }
+}
+
+#[test]
+fn a_user_removed_while_they_pair_is_not_paired() {
+    for (listed, before) in [(true, true), (true, false), (false, false)] {
+        let mut h = pairing_under_way(listed);
+        during_the_pairing_write(&mut h, before, |h| set_allowlist(h, &[BOB], T + 2));
+        let what = format!("listed: {listed}, before: {before}");
+        assert_eq!(h.settings.listed(), vec![BOB], "{what}");
+        assert_eq!(h.engine.config().allowlist, vec![BOB], "{what}");
+        assert_eq!(h.transport.allowlist(), vec![BOB], "{what}");
+        assert!(sent_in(&h, "!pair").is_empty(), "{what}");
+        assert!(h.engine.state().paired_devices.is_empty(), "{what}");
+        assert_eq!(h.engine.state().control_room_of(ALICE), None, "{what}");
+        // the code is spent and the bot is out of the room
+        assert!(!h.engine.gateway_dir().join("pairing.json").exists());
+        assert_eq!(h.transport.left(), vec!["!pair"], "{what}");
+    }
+}
+
 /// Alice opens a chat that the desktop `desk-9` owns. The desktop hands it over once the returned
 /// gate is released; until then it is being asked.
 fn open_from_desktop(h: &mut Harness, chat: &str, now: u64) -> std::sync::Arc<SyncGate> {
@@ -6892,6 +7018,71 @@ fn a_login_that_began_a_new_store_trusts_the_paired_device_again() {
     assert!(status.contains("pair again"), "{status}");
     h.tick(T + 60_000);
     assert!(h.engine.status(T + 60_000).last_error.is_some());
+}
+
+/// A login stopped between its store swap and its end: the record says the device has the keys, the
+/// new store trusts nobody.
+#[test]
+fn a_start_trusts_every_paired_device_again() {
+    let mut h = pair_and_ready();
+    assert_eq!(h.transport.trusted().len(), 1);
+    h.transport.set_new_store(true);
+    h.restart();
+    h.tick(T + 1);
+    assert_eq!(h.transport.trusted().len(), 2);
+    assert_eq!(h.engine.status(T + 1).last_error, None);
+}
+
+/// A trust that is tried again holds every room of its user, not only the control room: what is
+/// sent before it could not be read. Other users' rooms go on.
+#[test]
+fn nothing_goes_to_a_user_before_their_device_is_trusted() {
+    let mut h = pair_and_ready();
+    set_allowlist(&mut h, &[ALICE, BOB], T);
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::invite("!bob", BOB, true), T);
+    let before = sent_in(&h, &room).len();
+    h.transport.fail_next_trusts(3);
+    login_again(&mut h, true);
+    h.notify(&chat, rf_text("the answer"), T + 1);
+    h.notify(&chat, rf_finished(false), T + 2);
+    h.push(Harness::bound_message("!bob", BOB, "!help"), T + 3);
+    h.tick(T + 1_000);
+    assert_eq!(sent_in(&h, &room).len(), before);
+    assert_eq!(sent_in(&h, "!bob").len(), 1);
+    h.run_for(T + 1_000, 120);
+    assert_eq!(h.transport.trusted().len(), 2);
+    assert_eq!(sent_in(&h, &room).len(), before + 1);
+}
+
+#[test]
+fn pairing_again_leaves_the_old_control_room() {
+    let mut h = pair_and_ready();
+    remove_alice(&mut h, T + 1);
+    h.pump(T + 1);
+    let code = h.engine.issue_pairing_code(T + 2).unwrap().code;
+    h.transport
+        .set_join_messages("!dm2", vec![pair_message("!dm2", &code)]);
+    h.push(Harness::invite("!dm2", ALICE, true), T + 3);
+    assert_eq!(h.engine.state().control_room_of(ALICE), Some("!dm2"));
+    assert_eq!(h.transport.left(), vec!["!ctrl"]);
+}
+
+#[test]
+fn a_model_chosen_by_a_user_who_is_then_removed_is_not_written() {
+    let mut h = pair_and_ready();
+    h.agent.set_fetched_models(&["opus"]);
+    h.engine
+        .handle_transport_event(Harness::bound_message("!ctrl", ALICE, "!model opus"), T + 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.agent.model_fetches().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    remove_alice(&mut h, T + 2);
+    h.drain(T + 3);
+    assert_eq!(h.engine.config().default_model, "");
+    assert!(h.settings.strings.lock().is_empty());
 }
 
 #[test]
@@ -7336,4 +7527,213 @@ fn a_removed_users_device_is_forgotten_however_often_it_takes() {
     assert_eq!(h.transport.trusted().len(), 2);
     assert!(h.transport.forgotten().is_empty());
     assert!(h.engine.state().forget_devices.is_empty());
+}
+
+// ---- a vault that is away -----------------------------------------------------------------
+
+/// The vault goes away in every way it can and comes back: nothing is posted, left or dropped, and
+/// a question about chats says why there is no answer.
+#[test]
+fn a_vault_that_is_away_deletes_no_chat() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let before = sent_in(&h, &room);
+    let away = h.root.with_extension("unplugged");
+    let root = h.root.clone();
+    let mode = |mode: u32| {
+        let chats = root.join(chat_store::VAULT_CHATS_DIR);
+        std::fs::set_permissions(&chats, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::read_dir(&chats).is_err()
+    };
+    let mut now = T + 1_000;
+    for case in ["missing", "empty mount point", "unreadable chats folder"] {
+        match case {
+            "missing" => std::fs::rename(&root, &away).unwrap(),
+            "empty mount point" => {
+                std::fs::rename(&root, &away).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            }
+            _ => {
+                if !mode(0o000) {
+                    mode(0o755);
+                    continue; // root reads everything
+                }
+            }
+        }
+        chat_store::forget_location(&root, &chat);
+        // two reconciles and the retries between them
+        now = h.run_for(now, 70);
+        let said = sent_in(&h, &room);
+        let left = h.transport.left();
+        let bound = h.engine.state().active_room_of(&chat).map(str::to_string);
+        for command in ["/chats", &format!("/open {}", &chat[..8])] {
+            h.push(Harness::bound_message("!ctrl", ALICE, command), now + 1);
+        }
+        let answers = sent_in(&h, "!ctrl");
+        match case {
+            "missing" => std::fs::rename(&away, &root).unwrap(),
+            "empty mount point" => {
+                std::fs::remove_dir_all(&root).unwrap();
+                std::fs::rename(&away, &root).unwrap();
+            }
+            _ => {
+                mode(0o755);
+            }
+        }
+        assert_eq!(said, before, "{case}");
+        assert!(left.is_empty(), "{case}: {left:?}");
+        assert_eq!(bound.as_deref(), Some(room.as_str()), "{case}");
+        assert_eq!(
+            answers[answers.len() - 2..],
+            [
+                "The vault could not be read.",
+                "The vault could not be read."
+            ],
+            "{case}"
+        );
+        // back: the next reconcile finds the chat as it was
+        now = h.run_for(now, 70);
+        assert_eq!(sent_in(&h, &room), before, "{case}");
+        assert_eq!(
+            h.engine.state().active_room_of(&chat),
+            Some(room.as_str()),
+            "{case}"
+        );
+    }
+    // and a deletion is still one
+    std::fs::remove_file(chat_store::find(&root, &chat).unwrap().unwrap()).unwrap();
+    h.run_for(now, 70);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), "Deleted.");
+    assert!(h.engine.state().active_room_of(&chat).is_none());
+}
+
+/// A reconcile runs every minute for as long as a vault cannot be read: one walk for all the chats
+/// that are missing, and one line in the log for a vault too large to walk.
+#[test]
+fn a_reconcile_walks_the_vault_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = pair_and_ready();
+    let root = h.root.clone();
+    let mut chats = Vec::new();
+    for i in 0..3 {
+        let (chat, room) = new_chat(&mut h, T + i, "");
+        std::fs::remove_file(chat_store::find(&root, &chat).unwrap().unwrap()).unwrap();
+        chats.push((chat, room));
+    }
+    let locked = root.join("Locked");
+    std::fs::create_dir(&locked).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let root_user = std::fs::read_dir(&locked).is_ok();
+    let stopped = || {
+        let lines = crate::logging::test_records();
+        let line = "directory walk stopped at 1 folders";
+        lines.iter().filter(|l| l.contains(line)).count()
+    };
+    chat_store::WALKS.set(0);
+    if !root_user {
+        h.engine.reconcile_chats(T + 1_000);
+        assert_eq!(chat_store::WALKS.get(), 1);
+    }
+    chat_store::WALK_LIMIT.set(Some(1));
+    let before = stopped();
+    for i in 0..10 {
+        h.engine.reconcile_chats(T + 2_000 + i);
+    }
+    let after = stopped();
+    chat_store::WALK_LIMIT.set(None);
+    assert_eq!(after - before, 1);
+    for (chat, room) in &chats {
+        assert_eq!(h.engine.state().active_room_of(chat), Some(room.as_str()));
+    }
+    // readable again: they are deleted, all found so in one walk
+    mode(0o755);
+    chat_store::WALKS.set(0);
+    h.engine.reconcile_chats(T + 3_000);
+    assert_eq!(chat_store::WALKS.get(), 1);
+    h.run_for(T + 3_001, 70);
+    for (chat, room) in &chats {
+        assert_eq!(sent_in(&h, room).last().unwrap(), "Deleted.");
+        assert!(h.engine.state().active_room_of(chat).is_none());
+    }
+}
+
+/// With no chat to ask about, the vault's folder itself is: one that is missing, or a link that took
+/// its place, is not the vault, and "No chats." would be an answer about something else.
+#[test]
+fn no_chats_is_only_said_of_the_vault_itself() {
+    let mut h = pair_and_ready();
+    let root = h.root.clone();
+    let away = root.with_extension("moved");
+    let mut now = T;
+    let mut asked = |h: &mut Harness| {
+        now += 1_000;
+        h.push(Harness::bound_message("!ctrl", ALICE, "/chats"), now);
+        sent_in(h, "!ctrl").last().unwrap().clone()
+    };
+    assert_eq!(asked(&mut h), "No chats.");
+    std::fs::rename(&root, &away).unwrap();
+    assert_eq!(asked(&mut h), "The vault could not be read.");
+    std::os::unix::fs::symlink(&away, &root).unwrap();
+    assert_eq!(asked(&mut h), "The vault could not be read.");
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    assert_eq!(asked(&mut h), "No chats.");
+}
+
+/// A message that waits for its reader's device keeps its place: the leave queued behind it would
+/// take the bot out before its last line. Other rooms, and the trust it waits for, go on.
+#[test]
+fn a_message_that_waits_for_trust_holds_its_room() {
+    use super::engine::{DeliverHook, EngineAction, LeaveHook, Reader};
+    use super::outbox::Outbox;
+    let leave = |room: &str| EngineAction::LeaveRoom {
+        room: room.into(),
+        attempts: 0,
+        hook: LeaveHook::Plain,
+    };
+    let mut outbox = Outbox::default();
+    outbox.push(EngineAction::Deliver {
+        room: "!chat".into(),
+        to: Reader::User(ALICE.into()),
+        parts: ["Archived.".to_string()].into(),
+        txn: "t1".into(),
+        attempts: 0,
+        hook: DeliverHook::Plain,
+    });
+    outbox.push(leave("!chat"));
+    outbox.push(leave("!other"));
+    outbox.push(EngineAction::TrustPairingDevice {
+        user: ALICE.into(),
+        device: "PHONE".into(),
+        key: "key".into(),
+        room: "!chat".into(),
+        attempts: 0,
+    });
+    let order: Vec<_> = std::iter::from_fn(|| outbox.pop())
+        .map(|action| match action {
+            EngineAction::LeaveRoom { room, .. } => format!("leave {room}"),
+            EngineAction::Deliver { .. } => "deliver".into(),
+            EngineAction::TrustPairingDevice { .. } => "trust".into(),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(order, ["leave !other", "trust", "deliver", "leave !chat"]);
+}
+
+/// The deadline of a change of owner is one number for the host, its question and the desktop.
+#[test]
+fn a_take_and_its_question_have_the_same_deadline() {
+    let one = crate::control::commands::OWNERSHIP_TAKE_TIMEOUT;
+    assert_eq!(super::agent::OWNERSHIP_ASK_TIMEOUT, one);
+    let source = [
+        include_str!("agent.rs"),
+        include_str!("../../../server/rust/connections.rs"),
+        include_str!("../../../server/rust/commands.rs"),
+    ];
+    let secs = format!("from_secs({})", one.as_secs());
+    assert!(source.iter().all(|text| !text.contains(&secs)));
 }

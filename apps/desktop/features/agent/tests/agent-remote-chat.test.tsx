@@ -37,7 +37,7 @@ import {
   flushAgentChats,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
-import { noteStateFromDoc } from "@features/agent/web/lib/chat-persist";
+import { newNoteState, noteStateFromDoc } from "@features/agent/web/lib/chat-persist";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { CHAT_OWNERSHIP_REFUSED } from "@features/agent/web/stores/agent-store";
@@ -132,6 +132,7 @@ const snapshot = (
   ownerEpoch: 2,
   state: "running",
   afterSeq: 0,
+  stream: "run-1",
   events: [],
   resync: false,
   ...over,
@@ -261,8 +262,7 @@ describe("agent remote chats: resolution and follow", () => {
     await host.unregister("fixture-remote");
     const made = makeTarget();
     register({ remoteChat: ({ ownerDeviceId }) => (ownerDeviceId === OWNER ? made.target : null) });
-    const target = await resolveRemoteTarget(RID, OWNER);
-    expect(target?.ownerDeviceId).toBe(OWNER);
+    expect(await resolveRemoteTarget(RID, OWNER)).toMatchObject({ ownerDeviceId: OWNER });
   });
 
   it("follow snapshot/events fold into the transcript read-only and never write the note", async () => {
@@ -410,7 +410,7 @@ The final answer.
     // seq 4 skips 3: the follow starts again after the last event seen
     act(() => made.emitEvent(4, delta("three")));
     expect(made.target.follow).toHaveBeenLastCalledWith(
-      { chatId: RID, afterSeq: 2 },
+      { chatId: RID, afterSeq: 2, stream: "run-1" },
       expect.anything(),
     );
     act(() =>
@@ -701,7 +701,7 @@ The final answer.
     seedChat();
     await attachRemoteChat(RID, OWNER);
     act(() => made.emitSnapshot({ afterSeq: 3 }));
-    act(() => startFollow(RID, made.target, 5));
+    act(() => startFollow(RID, made.target, { afterSeq: 5 }));
     await act(async () => reject(new Error("old read failed")));
     await settle();
     expect(current().remoteError ?? null).toBeNull();
@@ -914,6 +914,55 @@ The final answer.
     expect(stop).toHaveBeenCalledTimes(1);
   });
 
+  it("an owner that cannot be looked up now changes nothing and is not acted on here", async () => {
+    const made = makeTarget();
+    let unreadable = false;
+    register({
+      remoteChat: () =>
+        unreadable ? { unavailable: "The servers could not be read." } : made.target,
+    });
+    seedChat();
+    await act(async () => void (await attachRemoteChat(RID, OWNER)));
+    act(() => made.emitSnapshot());
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    unreadable = true;
+    const before = current();
+    const failures = () => useFeatureHealth.getState().failures["fixture-remote"]?.count;
+    const failed = failures();
+    notifyRemoteHostsChanged();
+    await settle();
+    expect(current()).toBe(before);
+    expect(made.stops[0]).not.toHaveBeenCalled();
+    // not this device's chat, so the caller must not go on as for a local one
+    expect(await routeRemoteChatAction({ chatId: RID, owner: OWNER }, "delete")).toEqual({
+      handled: true,
+      reason: "The servers could not be read.",
+    });
+    expect(failures()).toBe(failed);
+  });
+
+  it("a chat whose owner could not be looked up when it opened is followed once it can", async () => {
+    const made = makeTarget();
+    let unreadable = true;
+    register({
+      remoteChat: () =>
+        unreadable ? { unavailable: "The servers could not be read." } : made.target,
+    });
+    seedChat();
+    const note = newNoteState(RID, null, 0);
+    useAgentStore.setState({
+      notes: { [RID]: { ...note, meta: { ...note.meta, owner: OWNER, ownerEpoch: 1 } } },
+    });
+    await attachRemoteChat(RID, OWNER);
+    expect(current().remoteInfo).toBeUndefined();
+    unreadable = false;
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current().remoteInfo?.state).toBe("remote-online");
+    expect(made.target.follow).toHaveBeenCalledTimes(1);
+  });
+
   it("a failing contributor is recorded and the next one is asked", async () => {
     const made = makeTarget();
     register({
@@ -933,7 +982,7 @@ The final answer.
     );
     seedChat();
     const before = JSON.stringify(useFeatureHealth.getState());
-    expect((await resolveRemoteTarget(RID, OWNER))?.ownerDeviceId).toBe(OWNER);
+    expect(await resolveRemoteTarget(RID, OWNER)).toMatchObject({ ownerDeviceId: OWNER });
     expect(JSON.stringify(useFeatureHealth.getState())).not.toBe(before);
   });
 
@@ -1371,6 +1420,29 @@ describe("agent remote chats: handoff and action routing", () => {
     expect(useAgentStore.getState().movingToServer).toEqual({});
   });
 
+  it("a declined move says why once in the pane, whichever of its two answers lands first", async () => {
+    const note = NOTE.replace(OWNER, "this-device").replace("owner-epoch: 2", "owner-epoch: 3");
+    const load = vi.fn(async () => ({ markdown: note, summary: {}, readOnly: false }));
+    configureChatPersistenceForTests({ history: { load } as unknown as ChatHistoryClient });
+    const why = "The server did not take the chat. It stays on this computer.";
+    let eventFirst = true;
+    const moveToServer = vi.fn(async () => {
+      if (eventFirst) notifyChatReturned(RID, why);
+      throw new Error(why);
+    });
+    const made = makeTarget({ moveToServer });
+    register({ remoteChat: () => made.target, moveTarget: () => made.target });
+    for (eventFirst of [true, false]) {
+      seedChat({ ownershipRefused: false, state: "idle" });
+      expect(await moveRemoteChatToServer(RID)).toEqual({ ok: false, error: why });
+      if (!eventFirst) notifyChatReturned(RID, why);
+      await vi.waitFor(() => expect(current().localNotice).toBe(why));
+      act(() => root.render(<RemoteChatBar chat={current()} />));
+      expect(container.textContent).toBe("");
+    }
+    configureChatPersistenceForTests({});
+  });
+
   it("a move that cannot run says why", async () => {
     seedChat({ ownershipRefused: false, state: "idle" });
     const none = { ok: false, error: "No server is configured." };
@@ -1470,7 +1542,7 @@ describe("agent remote chats: handoff and action routing", () => {
     seedChat();
     await attachRemoteChat(RID, OWNER);
     // re-attaching stops the previous subscription
-    startFollow(RID, made.target, 3);
+    startFollow(RID, made.target, { afterSeq: 3 });
     await act(async () => {
       await Promise.resolve();
     });

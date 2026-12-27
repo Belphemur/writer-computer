@@ -2,10 +2,10 @@
 //! imports `matrix-sdk`. It implements the core's `GatewayTransport` seam; the pure gate and SAS
 //! shaping helpers keep the SDK-specific predicates testable without network.
 
+#[cfg(test)]
+mod api_tests;
 pub mod gate;
 pub mod matrix_transport;
 pub mod sas;
-#[cfg(test)]
-mod test_api;
 
 pub use matrix_transport::MatrixTransport;

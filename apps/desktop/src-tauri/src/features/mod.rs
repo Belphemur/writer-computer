@@ -95,7 +95,9 @@ pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
-pub use host::{Host, HostKind, TauriHost};
+#[cfg(test)]
+pub(crate) use host::HostGuard;
+pub use host::{Host, HostKind, TauriHost, HOST_ENV};
 #[allow(unused_imports)]
 pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 #[allow(unused_imports)]
@@ -683,6 +685,8 @@ pub enum Off {
     Itself,
     /// Its parent's switch (the parent's name, for "turned off with Agent").
     WithParent(String),
+    /// No switch: this host does not run the feature ([`HostKind::runs_feature`]).
+    NotHere(HostKind),
 }
 
 /// The manifests of `features` (the unreadable are skipped).
@@ -1555,19 +1559,34 @@ pub fn fail_ipc_command_host(host: &dyn Host, id: &str) {
     }
 }
 
-/// Why feature `id` is off, for a process that has no settings layer (the `writer` CLI): reads
-/// the global `config` file in `data_dir`, like [`is_enabled`] over [`Settings`] (the setting,
-/// else the manifest default), through [`off_reason`]. `None` when it is on, and for an id that
-/// is not a registered feature (the CLI never gates what is not a feature).
-pub fn cli_off(data_dir: &Path, id: &str) -> Option<Off> {
+/// Why feature `id` serves nothing on a `host`, for code that has no settings layer (the `writer`
+/// CLI and every tool, in the app or not): the host does not run it
+/// ([`HostKind::runs_feature`]), or it is switched off in the global `config` file in `data_dir`
+/// ([`is_enabled`]'s rule over [`off_reason`]). `None` when it is on, and for an id that is not a
+/// registered feature (the CLI never gates what is not a feature). The one gate of a feature's
+/// commands and tools, whatever route asks (`cli::feature_off`). With no data folder there is no
+/// switch to read: the manifest's default.
+pub fn cli_off(data_dir: Option<&Path>, id: &str, host: HostKind) -> Option<Off> {
     let all = manifests_of(registry());
-    let own = |m: &Manifest| {
-        switch_bool(
-            crate::config::read_global_bool(data_dir, &m.enabled_key()),
-            m,
-        )
-    };
-    off_reason(all.iter().find(|m| m.id == id)?, &all, own)
+    let manifest = all.iter().find(|m| m.id == id)?;
+    if !host.runs_feature(manifest, &all) {
+        return Some(Off::NotHere(host));
+    }
+    off_reason(manifest, &all, |m| cli_switch(data_dir, m))
+}
+
+fn cli_switch(data_dir: Option<&Path>, manifest: &Manifest) -> bool {
+    switch_bool(
+        data_dir.and_then(|d| crate::config::read_global_bool(d, &manifest.enabled_key())),
+        manifest,
+    )
+}
+
+/// The features whose switch is off in the global `config` file, whatever this host runs: the
+/// file kinds a switch gates, which the app reads from its settings the same way, so the app and
+/// the `writer` commands beside it agree on the one index they share.
+pub fn cli_switched_off(data_dir: &Path) -> std::collections::HashSet<String> {
+    switched_off(|m| cli_switch(Some(data_dir), m))
 }
 
 /// The `writer` process has no feature lifecycle: each feature that keeps a piece of state the CLI
@@ -1579,9 +1598,9 @@ pub fn apply_for_cli(data_dir: &Path) {
     git::apply_for_cli(data_dir);
 }
 
-/// [`cli_off`] is `None`.
+/// [`cli_off`] is `None` on the host this process is ([`HostKind::running`]).
 pub fn cli_enabled(data_dir: &Path, id: &str) -> bool {
-    cli_off(data_dir, id).is_none()
+    cli_off(Some(data_dir), id, HostKind::running()).is_none()
 }
 
 /// The bundled skills whose feature is switched off, by name: the sync neither installs nor

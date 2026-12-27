@@ -1,6 +1,7 @@
 // Terse one-line host summaries shared by the setup Done step and the Settings > Server row
 // (SPECs/server-mode-spec.md §5.2): vault, agents and gateway state.
-import type { HostAgent, HostInfo } from "../ipc";
+import { FEATURE_MANIFESTS } from "@/lib/features/manifests";
+import type { HostAgent, HostCheck, HostInfo, HostSummary } from "../ipc";
 
 const BACKEND_LABELS: Record<string, string> = {
   claude: "Claude Code",
@@ -29,6 +30,41 @@ export function agentSummary(agents: readonly HostAgent[] | undefined): string {
     })
     .join(" · ");
 }
+
+/** The address is not the one the server was paired at: what it was and what it is, or null. */
+export const changedAddressText = ({
+  address,
+  addressWas,
+}: Pick<HostSummary, "address" | "addressWas">): string | null =>
+  addressWas ? `Address changed: ${addressWas} → ${address}` : null;
+
+const featureName = (id: string) => FEATURE_MANIFESTS.find((m) => m.id === id)?.name ?? id;
+
+export type HostTrouble = { tone: "warning" | "danger"; text: string };
+
+/** What keeps a connected host from working as its settings say, the gravest first: one line, or null
+ *  when nothing does. */
+export function hostTrouble(
+  host: Partial<Pick<HostCheck, "safeMode" | "crashDisabled" | "gateway">>,
+): HostTrouble | null {
+  if (host.safeMode) return { tone: "danger", text: "Safe mode: restart the server" };
+  const off = host.crashDisabled ?? [];
+  if (off.length > 0) {
+    const names = off.map(featureName).join(", ");
+    return {
+      tone: "warning",
+      text: `${names} ${off.length === 1 ? "is" : "are"} off after a crash`,
+    };
+  }
+  const { state, lastError } = host.gateway ?? {};
+  if (!lastError) return null;
+  return { tone: state === "failed" ? "danger" : "warning", text: `Gateway: ${lastError}` };
+}
+
+export const TONE_CLASS: Record<HostTrouble["tone"], string> = {
+  warning: "text-[var(--warning)]",
+  danger: "text-[var(--danger)]",
+};
 
 /** `Gateway: not configured` for `unconfigured`/absent, else `Gateway: <state>` (spec §6.10). */
 export function gatewaySummary(gateway: { state?: string | null } | undefined): string {

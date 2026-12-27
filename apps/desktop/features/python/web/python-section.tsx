@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { SettingRows } from "@/components/settings-panel/setting-rows";
 import { BUTTON, ROW } from "@/components/settings-panel/secret-form";
 import { appliesHere, FEATURE_SETTINGS } from "@/lib/settings-schema";
-import { type SecretApproval, tauriSecretsClient } from "@/lib/secrets-client";
+import { secretErrorText, type SecretApproval, tauriSecretsClient } from "@/lib/secrets-client";
 import manifest from "../feature.json";
 import { Folders } from "./folders-section";
 
@@ -18,7 +18,7 @@ function Approvals() {
       setRows(await tauriSecretsClient.approvals());
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(secretErrorText(e));
     }
   }, []);
   useEffect(() => {
@@ -26,12 +26,15 @@ function Approvals() {
   }, [load]);
 
   async function revoke(r: SecretApproval) {
+    let failed: string | null = null;
     try {
       await tauriSecretsClient.revokeApproval(r.secret, r.project);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      failed = secretErrorText(e);
     }
     await load();
+    // after the read, which clears the error of the last one
+    if (failed) setError(failed);
   }
 
   return (

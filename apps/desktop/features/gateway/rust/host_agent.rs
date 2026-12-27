@@ -595,6 +595,10 @@ impl AgentPort for HostAgent {
         }
     }
 
+    fn told_unsent(&self, chat_id: &str) {
+        self.unsent.lock().remove(chat_id);
+    }
+
     fn request_ownership(
         &self,
         chat_id: &str,

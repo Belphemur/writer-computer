@@ -82,6 +82,11 @@ pub enum AgentNotification {
     Saving {
         problem: Option<String>,
     },
+    /// The agent took up a message: its turn runs from here, also when it waited for another one.
+    Received,
+    /// A message that waited for a turn will never be run (the turn was ended for a take-over, or
+    /// the agent is gone).
+    GivenBack,
     /// The off-pump answer to a `/take` ownership request (the thread that ran
     /// [`AgentPort::request_ownership`] posts it back through the engine's notification queue).
     OwnershipAnswered {
@@ -175,9 +180,8 @@ pub fn notification_from_event(
         AgentEvent::Error { message, .. } => Some(AgentNotification::Error {
             message: message.clone(),
         }),
-        AgentEvent::SteerUndelivered { .. } => Some(AgentNotification::Error {
-            message: "The agent did not receive the message.".into(),
-        }),
+        AgentEvent::SteerUndelivered { .. } => Some(AgentNotification::GivenBack),
+        AgentEvent::MessageReceived { .. } => Some(AgentNotification::Received),
         _ => None,
     }
 }
@@ -303,12 +307,15 @@ pub enum OwnershipRequestResult {
 }
 
 /// How long the owner has to answer a `/take`: it writes a summary of the chat first.
-pub const OWNERSHIP_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(200);
+pub const OWNERSHIP_ASK_TIMEOUT: std::time::Duration =
+    crate::control::commands::OWNERSHIP_TAKE_TIMEOUT;
 
 /// One `/model` waiting for a backend's model list: where to answer, and what for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelAsk {
     pub room_id: String,
+    /// Who asked: a choice counts only while they are on the allowlist.
+    pub user: String,
     pub backend: String,
     /// The chat whose model is asked about; `None` is the default for new chats.
     pub chat_id: Option<String>,
@@ -345,6 +352,9 @@ pub trait AgentPort: Send + Sync {
     fn turn_state(&self, _chat_id: &str) -> TurnState {
         TurnState::default()
     }
+
+    /// The room was told that its last message was not run ([`TurnState::unsent`]).
+    fn told_unsent(&self, _chat_id: &str) {}
 
     /// Ask the paired desktop `owner_device_id` to hand the chat to this host
     /// (`ownership.request`, SPECs/server-mode-spec.md §4.5). The default has no control path

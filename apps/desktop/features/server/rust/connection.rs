@@ -159,6 +159,7 @@ enum Command {
     Subscribe {
         chat_id: String,
         after_seq: Option<u64>,
+        stream: Option<String>,
         created: Instant,
         reply: SyncSender<Result<(u64, rmpv::Value), ControlError>>,
     },
@@ -357,16 +358,19 @@ impl PersistentClient {
     }
 
     /// Subscribe to a chat's live follow: returns the local subscription id and the snapshot.
+    /// `stream` is the one `after_seq` counts in, as the last snapshot named it.
     pub fn subscribe(
         &self,
         chat_id: &str,
         after_seq: Option<u64>,
+        stream: Option<String>,
     ) -> Result<(u64, FollowSnapshot), ControlError> {
         let (tx, rx) = sync_channel(1);
         self.tx
             .send(Command::Subscribe {
                 chat_id: chat_id.to_string(),
                 after_seq,
+                stream,
                 created: Instant::now(),
                 reply: tx,
             })
@@ -929,6 +933,7 @@ async fn connected_loop(
             Command::Subscribe {
                 chat_id,
                 after_seq,
+                stream,
                 created,
                 reply,
             } => {
@@ -945,7 +950,7 @@ async fn connected_loop(
                 let args = match to_wire(&FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
                     after_seq,
-                    stream: None,
+                    stream: stream.clone(),
                 }) {
                     Ok(a) => a,
                     Err(e) => {
@@ -958,7 +963,7 @@ async fn connected_loop(
                     Subscription {
                         chat_id,
                         after_seq,
-                        stream: None,
+                        stream,
                         wire_id: Some(wire_id),
                     },
                 );
@@ -1515,7 +1520,7 @@ mod tests {
         assert_eq!(read["markdown"], "read:chat-1");
 
         // subscribe: snapshot, pushed event and Ask reply; then reconnect resubscribes from last seq
-        let (sub_id, snapshot) = client.subscribe("chat-1", None).unwrap();
+        let (sub_id, snapshot) = client.subscribe("chat-1", None, None).unwrap();
         assert_eq!(snapshot.chat_id, "chat-1");
         assert!(!snapshot.resync);
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -1731,7 +1736,7 @@ mod tests {
         let client =
             PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
                 .unwrap();
-        let (_sub_id, snapshot) = client.subscribe("chat-1", None).unwrap();
+        let (_sub_id, snapshot) = client.subscribe("chat-1", None, None).unwrap();
         assert!(!snapshot.resync);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1791,7 +1796,7 @@ mod tests {
             PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
                 .unwrap();
         // offline: the subscription waiter times out while the command is still queued
-        let err = client.subscribe("chat-1", None).unwrap_err();
+        let err = client.subscribe("chat-1", None, None).unwrap_err();
         assert_eq!(err.code, ControlErrorCode::Timeout, "{err:?}");
 
         let listener = std::net::TcpListener::bind(addr).unwrap();
@@ -2221,7 +2226,7 @@ mod tests {
         let client =
             PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
                 .unwrap();
-        let err = client.subscribe("chat-1", None).unwrap_err();
+        let err = client.subscribe("chat-1", None, None).unwrap_err();
         assert_eq!(err.code, ControlErrorCode::Unavailable, "{err:?}");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while *connections.lock().unwrap() < 2 && std::time::Instant::now() < deadline {
@@ -2361,7 +2366,7 @@ mod tests {
         let client =
             PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
                 .unwrap();
-        let err = client.subscribe("chat-1", None).unwrap_err();
+        let err = client.subscribe("chat-1", None, None).unwrap_err();
         assert_eq!(err.code, ControlErrorCode::Unavailable, "{err:?}");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while *connections.lock().unwrap() < 2 && std::time::Instant::now() < deadline {
@@ -2591,7 +2596,7 @@ mod tests {
     async fn expect_subscribe(
         reader: &mut TestReader,
         writer: &mut TestWriter,
-        seen: &StdMutex<Vec<Option<u64>>>,
+        seen: &StdMutex<Vec<(Option<u64>, Option<String>)>>,
     ) -> u64 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -2600,7 +2605,7 @@ mod tests {
             {
                 assert_eq!(topic, "follow");
                 let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
-                seen.lock().unwrap().push(parsed.after_seq);
+                seen.lock().unwrap().push((parsed.after_seq, parsed.stream));
                 return id;
             }
             assert!(
@@ -2613,7 +2618,7 @@ mod tests {
     async fn drain_control(
         reader: &mut TestReader,
         writer: &mut TestWriter,
-        seen: &StdMutex<Vec<Option<u64>>>,
+        seen: &StdMutex<Vec<(Option<u64>, Option<String>)>>,
         window: Duration,
     ) {
         let deadline = tokio::time::Instant::now() + window;
@@ -2622,7 +2627,7 @@ mod tests {
                 next_frame_or_ping(reader, writer).await
             {
                 let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
-                seen.lock().unwrap().push(parsed.after_seq);
+                seen.lock().unwrap().push((parsed.after_seq, parsed.stream));
             }
         }
     }
@@ -2670,7 +2675,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let server_host_id = host_id.clone();
-        let subscribes = Arc::new(StdMutex::new(Vec::<Option<u64>>::new()));
+        let subscribes = Arc::new(StdMutex::new(Vec::new()));
         let seen = Arc::clone(&subscribes);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2828,7 +2833,8 @@ mod tests {
         let client =
             PersistentClient::start(config, observer, Arc::new(EchoAsk), Spawner::detached())
                 .unwrap();
-        let (sub_id, snapshot) = client.subscribe("chat-1", None).unwrap();
+        let first = client.subscribe("chat-1", None, Some("s1".into()));
+        let (sub_id, snapshot) = first.unwrap();
         assert!(!snapshot.resync);
         if matches!(mode, ResubscribeFailure::Reconnect) {
             let _ = go_tx.send(());
@@ -2848,10 +2854,12 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(4))
             .expect("the host finished watching the reconnects");
-        let expected = match mode {
-            ResubscribeFailure::Gap => vec![None, Some(1)],
-            ResubscribeFailure::Reconnect => vec![None, Some(0)],
+        let again = match mode {
+            ResubscribeFailure::Gap => Some(1),
+            ResubscribeFailure::Reconnect => Some(0),
         };
+        // the first names the stream its caller counts in, the second the one of the snapshot
+        let expected = vec![(None, Some("s1".to_string())), (again, None)];
         assert_eq!(
             *subscribes.lock().unwrap(),
             expected,
@@ -2884,6 +2892,7 @@ mod tests {
         queue.push_back(Command::Subscribe {
             chat_id: "chat-1".into(),
             after_seq: None,
+            stream: None,
             created: Instant::now() - Duration::from_secs(5),
             reply: tx,
         });

@@ -35,6 +35,7 @@ import type {
   ToolPermission,
   Turn,
   TurnStatus,
+  UserMessage,
 } from "./transcript";
 
 export function createChat(
@@ -1118,6 +1119,15 @@ export function takeBackMessage(chat: Chat, messageId: MessageId): Chat {
   return { ...chat, turns };
 }
 
+/** The message of a steer card that says "not delivered". */
+export function undeliveredSteer(chat: Chat, messageId: MessageId): UserMessage | undefined {
+  for (const turn of chat.turns)
+    for (const b of turn.blocks)
+      if (b.kind === "steer" && b.undelivered && b.message.messageId === messageId)
+        return b.message;
+  return undefined;
+}
+
 /** A chat read from its note showed this message as not sent, and the backend took it after all:
  *  its card says so no more. Only `chatFromNote` sets `unsent` on a card, so a turn a Stop settled
  *  here is left for `reopenStopped`. */
@@ -1182,13 +1192,18 @@ export const isWorking = (state: Chat["state"]): boolean =>
 /** Error kinds for which sending again cannot work until the user fixes something. */
 export const BLOCKING_ERROR_KINDS = ["binary-not-found", "spawn-denied", "auth"] as const;
 
-export const isComposerDisabled = (chat: Chat): boolean =>
+/** The chat takes no message from here now, a new one or one sent again: it is another device's or
+ *  on its way there, its note is gone or being read, or its turn is being stopped. */
+export const takesNoMessage = (chat: Chat): boolean =>
   chat.ownershipRefused === true ||
   chat.noteMissing === true ||
   chat.remotePending !== undefined ||
   chat.opening === true ||
   chat.state === "cancelling" ||
-  chat.state === "reconnecting" ||
+  chat.state === "reconnecting";
+
+export const isComposerDisabled = (chat: Chat): boolean =>
+  takesNoMessage(chat) ||
   (chat.state === "error" &&
     chat.error !== null &&
     (BLOCKING_ERROR_KINDS as readonly string[]).includes(chat.error.kind));

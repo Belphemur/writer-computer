@@ -34,7 +34,7 @@ import { useSettingsStore } from "@/stores/settings-store";
 import type { AgentBackendDescriptor } from "@features/agent/web/lib/backends";
 import { CLAUDE_ROWS } from "./helpers/claude-models";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
-import MODEL_VECTORS from "../../../shared/agent-model-vectors.json";
+import MODEL_VECTORS from "@shared/agent-model-vectors.json";
 
 describe("backend registry", () => {
   it("has Claude as the only available backend without a contribution; Codex is coming soon", () => {

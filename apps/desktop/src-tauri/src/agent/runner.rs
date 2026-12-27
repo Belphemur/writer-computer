@@ -1234,6 +1234,9 @@ impl Session {
         let mut mine: Option<(Arc<Session>, u64)> = None;
         let mut gate = shared.gate.lock();
         loop {
+            // (a process exits without the gate: read before the count, so one that exits between
+            // the two is never counted as held and then taken for gone)
+            let mine_runs = mine.as_ref().is_some_and(|(s, gen)| s.runs(*gen));
             if shared.live_in_window(&self.label) < limit {
                 self.live.store(true, Ordering::SeqCst);
                 return Ok(());
@@ -1241,7 +1244,7 @@ impl Session {
             if !for_message {
                 return Err(SpawnError::Busy { limit });
             }
-            if !mine.as_ref().is_some_and(|(s, gen)| s.runs(*gen)) {
+            if !mine_runs {
                 mine = shared.end_least_active_idle(Some(&self.label));
                 self.trace(format_args!(
                     "start needs room (limit {limit}): ended another chat = {}, one closing = {}",
@@ -1253,6 +1256,9 @@ impl Session {
                     // each chat ended has its own time to exit (a lowered limit ends several)
                     deadline = Instant::now() + self.exit_wait();
                 } else if !shared.any_closing(Some(&self.label)) {
+                    if shared.live_in_window(&self.label) < limit {
+                        continue; // the one that was closing has exited since the count
+                    }
                     return Err(SpawnError::Busy { limit });
                 }
             }
@@ -1549,7 +1555,7 @@ impl Session {
     /// waiting for room counts again. Called with the chat's lock released (the gate is never
     /// taken under it); the gate is taken first, so a waiter between its count and its wait
     /// cannot miss the notice.
-    fn place_freed(&self) {
+    pub(super) fn place_freed(&self) {
         #[cfg(test)]
         assert!(
             !self.lock_is_held(),
@@ -3656,6 +3662,11 @@ impl Session {
     fn receipt_overdue(&self, gen: Option<u64>, uuid: &str) {
         let mut g = self.inner.lock();
         if g.live_gen != gen {
+            return;
+        }
+        if g.closing.is_some() {
+            // its exit settles every line: a restart sends it to the new process, any other end
+            // reports it (`settle_exit`)
             return;
         }
         let Some(i) = g.unechoed.iter().position(|u| u.uuid == uuid) else {

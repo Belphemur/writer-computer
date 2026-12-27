@@ -22,7 +22,7 @@ fn settings(ctx: &Ctx) -> Result<TaskSettings, CliError> {
         Ok(dir) => Overrides::from_global_dir(&dir),
         Err(_) => Overrides::default(),
     };
-    Ok(TaskSettings::load(ctx.root()?, &o))
+    TaskSettings::load(ctx.root()?, &o).map_err(|e| CliError::fail(e.to_string()))
 }
 
 fn today(ctx: &Ctx) -> Result<Day, CliError> {

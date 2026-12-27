@@ -103,17 +103,38 @@ pub fn default_kept() -> bool {
 /// and size) decides whether the cached answer still holds, and the settings write drops the entry
 /// ([`forget_switch`]). The cache holds no second copy of the setting's truth: the file is read
 /// again whenever it is not the one the answer came from.
+///
+/// A config that is there and cannot be read answers no: a stamp is written into the user's notes,
+/// so it is never written on a guess.
 pub fn keeps(root: &Path) -> bool {
+    switch(root).unwrap_or(false)
+}
+
+/// The switch of [`keeps`], `None` while the vault's config is there and cannot be read (asked again
+/// at every call, said once in the log).
+fn switch(root: &Path) -> Option<bool> {
     let print = std::fs::metadata(crate::config::workspace_config_path(root))
         .ok()
         .map(|m| (m.modified().ok(), m.len()));
     let mut cache = SWITCH_CACHE.lock();
     if let Some(e) = cache.get(root).filter(|e| e.print == print) {
-        return e.kept;
+        return Some(e.kept);
     }
-    let kept = crate::config::read_workspace_bool(root, SETTING_KEY).unwrap_or_else(default_kept);
-    cache.insert(root.to_path_buf(), SwitchEntry { print, kept });
-    kept
+    match crate::config::read_workspace_bool(root, SETTING_KEY) {
+        Ok(kept) => {
+            let kept = kept.unwrap_or_else(default_kept);
+            cache.insert(root.to_path_buf(), SwitchEntry { print, kept });
+            Some(kept)
+        }
+        Err(_) => {
+            cache.remove(root);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!("the vault's config cannot be read: its notes are not stamped")
+            });
+            None
+        }
+    }
 }
 
 /// Does the vault's index read `updated_at` from the note's property (`index_updated_at`)? Only
@@ -122,8 +143,9 @@ pub fn keeps(root: &Path) -> bool {
 /// else a note edited by another program would sink in recents behind its old stamp. `None`: this
 /// process has no stamper (the `writer` CLI, a vault whose git feature is off) and the switch is on, so
 /// it cannot tell and leaves the stored answer to the app (only the `writer` CLI, [`set_headless`]) (`index::Shared::sync_kept`).
+/// `None` too while the vault's config cannot be read: the stored answer stands.
 pub fn index_kept(root: &Path) -> Option<bool> {
-    if !keeps(root) {
+    if !switch(root)? {
         return Some(false);
     }
     match stamper::of(root) {
@@ -156,11 +178,11 @@ pub fn forget_switch(root: &Path) {
     SWITCH_CACHE.lock().remove(root);
 }
 
-/// Which notes of a vault a sync could not settle (`.writer/git/conflicts.json`): a provider the
+/// Is a note of a vault one a sync could not settle (`.writer/git/conflicts.json`): a provider the
 /// Git feature answers, so the stamp keys' owner never reads its module. The feature installs it
 /// from its `start` and the `writer` CLI from its own setup (`features::git::apply_for_cli`); while
 /// none is installed no note is conflicted.
-pub type ConflictSource = fn(&Path) -> Vec<String>;
+pub type ConflictSource = fn(&Path, &str) -> bool;
 
 static CONFLICTS: parking_lot::RwLock<Option<ConflictSource>> = parking_lot::RwLock::new(None);
 
@@ -173,7 +195,7 @@ pub fn provide_conflicts(source: Option<ConflictSource>) {
 /// conflict is resolved)?
 pub fn is_conflicted(root: &Path, rel: &str) -> bool {
     let source = *CONFLICTS.read();
-    source.is_some_and(|paths| paths(root).iter().any(|p| p == rel))
+    source.is_some_and(|in_conflict| in_conflict(root, rel))
 }
 
 /// Folders that hold no notes of the vault's own, at the vault root or at any depth.

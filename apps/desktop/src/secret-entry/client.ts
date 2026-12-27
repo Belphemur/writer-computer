@@ -15,6 +15,10 @@ export interface EntryInfo {
   folder: string | null;
   /** The value is a built-in feature's own secret: the feature's id. */
   feature: string | null;
+  /** The value goes to this server (its name) and is stored there, for the server's agent. */
+  server: string | null;
+  /** Where that server is: the value goes to this address and nowhere else. */
+  serverAddress: string | null;
   /** A secret of this name is stored: saving replaces it. */
   replaces: boolean;
 }

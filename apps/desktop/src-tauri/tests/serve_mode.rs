@@ -399,6 +399,9 @@ fn writer_serve_killed_right_after_two_starts_runs_the_third_in_safe_mode() {
             .unwrap();
         wait_health_open(&fx, &mut child);
         assert_eq!(log_text(&fx.data).contains("safe mode"), round == 2);
+        let record = std::fs::read(fx.data.join("control/health.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["safeMode"], round == 2);
         child.kill().unwrap();
         child.wait().unwrap();
     }

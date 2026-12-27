@@ -2,7 +2,7 @@ import { formatRelativeTime } from "@/lib/relative-time";
 import { contextRefLabel, selectionLabel } from "@features/agent/web/lib/context-text";
 import type { ChatId, ContextRef, SelectionRef } from "@features/agent/web/lib/events";
 import type { UserMessage } from "@features/agent/web/lib/transcript";
-import { sendAgentNow } from "@features/agent/web/hooks/agent-api";
+import { retryAgent } from "@features/agent/web/hooks/agent-api";
 import { Pdf02Icon } from "@hugeicons/core-free-icons";
 import { Ico } from "./agent-icon";
 import { isQuoteRef, splitQuotes } from "@features/agent/web/lib/inline-quote";
@@ -131,7 +131,7 @@ export function UserTurnCard({
           not delivered
           <button
             type="button"
-            onClick={() => void sendAgentNow(message.text)}
+            onClick={() => void retryAgent(message.messageId)}
             className="rounded px-1.5 py-0.5 font-medium text-text-secondary hover:bg-[var(--surface-selected)] hover:text-text-primary"
           >
             Retry

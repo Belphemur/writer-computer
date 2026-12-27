@@ -43,10 +43,13 @@ fn reap_later(child: Child) {
 const SETTLE: Duration = Duration::from_millis(250);
 
 /// Start `commands` in order, each in its own process group with the user's environment, and
-/// stop at the first that does not exit with an error within [`SETTLE`]; one still running then
-/// is handed to the shared reaper. A failure after [`SETTLE`] counts as started, as the `open`
-/// crate's `that_detached` does: an opener that dies later is not reported.
-fn launch_first(commands: impl IntoIterator<Item = Command>) -> Result<(), String> {
+/// stop at the first that does not exit with an error within `settle` ([`SETTLE`]); one still
+/// running then is handed to the shared reaper. A failure after that counts as started, as the
+/// `open` crate's `that_detached` does: an opener that dies later is not reported.
+fn launch_first(
+    commands: impl IntoIterator<Item = Command>,
+    settle: Duration,
+) -> Result<(), String> {
     let mut last = "no program to open it with".to_string();
     for mut cmd in commands {
         crate::host_env::apply(&mut cmd);
@@ -62,7 +65,7 @@ fn launch_first(commands: impl IntoIterator<Item = Command>) -> Result<(), Strin
                 continue;
             }
         };
-        let deadline = Instant::now() + SETTLE;
+        let deadline = Instant::now() + settle;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
@@ -86,7 +89,7 @@ fn launch_first(commands: impl IntoIterator<Item = Command>) -> Result<(), Strin
 /// `target` is a path or a URL. The `open` crate lists the openers of this system in order
 /// (`xdg-open`, `gio open`, `gnome-open`, ...).
 fn open_clean(target: &OsStr) -> Result<(), String> {
-    launch_first(open::commands(target))
+    launch_first(open::commands(target), SETTLE)
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
@@ -113,26 +116,30 @@ pub fn open_url(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// For openers that end: starting one can take longer than [`SETTLE`] on a loaded machine.
+    const ENDS: Duration = Duration::from_secs(20);
+
     #[test]
     fn a_failing_opener_hands_over_to_the_next() {
-        assert!(launch_first([Command::new("false"), Command::new("true")]).is_ok());
+        assert!(launch_first([Command::new("false"), Command::new("true")], ENDS).is_ok());
     }
 
     #[test]
     fn a_missing_opener_is_skipped_too() {
-        assert!(launch_first([Command::new("/nonexistent/opener"), Command::new("true")]).is_ok());
+        let missing = Command::new("/nonexistent/opener");
+        assert!(launch_first([missing, Command::new("true")], ENDS).is_ok());
     }
 
     #[test]
     fn the_only_opener_failing_is_an_error() {
-        assert!(launch_first([Command::new("false")]).is_err());
-        assert!(launch_first(Vec::<Command>::new()).is_err());
+        assert!(launch_first([Command::new("false")], ENDS).is_err());
+        assert!(launch_first(Vec::<Command>::new(), ENDS).is_err());
     }
 
     #[test]
     fn an_opener_that_stays_running_counts_as_started() {
         let mut stays = Command::new("sleep");
         stays.arg("2");
-        assert!(launch_first([stays, Command::new("false")]).is_ok());
+        assert!(launch_first([stays, Command::new("false")], SETTLE).is_ok());
     }
 }

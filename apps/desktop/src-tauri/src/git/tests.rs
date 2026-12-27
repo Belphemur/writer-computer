@@ -204,6 +204,7 @@ fn device_local_paths() {
         ".obsidian/cache",
         ".writer/index/x.db",
         ".writer/git/state.json",
+        ".writer/trash/1/a.md",
         ".trash/old.md",
         "a/.DS_Store",
         ".git/index",
@@ -1408,6 +1409,135 @@ fn stopping_keeps_git_and_history_and_is_not_set_up_again_automatically() {
     assert!(state::paused(root) && state::stopped(root));
 }
 
+/// What makes a device-local file unreadable: not JSON, another shape, not text, a link to nothing.
+fn damage(root: &Path, name: &str, how: usize) {
+    let path = root.join(LOCAL_DIR).join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    match how {
+        0 => std::fs::write(&path, "{\"stopped\": tr").unwrap(),
+        1 => std::fs::write(&path, "[1]").unwrap(),
+        2 => std::fs::write(&path, b"\xff\xfe").unwrap(),
+        _ => {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join("gone"), &path).unwrap();
+        }
+    }
+}
+
+const DAMAGES: usize = if cfg!(unix) { 4 } else { 3 };
+
+/// The user stopped the vault's history and the file that says so does not read any more: it is
+/// not set up again, and nothing replaces what may be repaired.
+#[test]
+fn a_state_that_cannot_be_read_is_stopped_and_paused_and_not_replaced() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "# Plan\n");
+    setup(root, SetupMode::LocalOnly, "d").unwrap();
+    stop(root).unwrap();
+    let head = || Repo::open(root).unwrap().unwrap().head_id_string().unwrap();
+    let before = head();
+    for how in 0..DAMAGES {
+        damage(root, "state.json", how);
+        assert!(state::stopped(root) && state::paused(root) && state::sync_paused(root));
+        assert!(!is_set_up(root));
+        assert_eq!(auto_setup(root, "d").unwrap(), Auto::Stopped);
+        for refused in [
+            state::set_paused(root, false),
+            state::set_stopped(root, false),
+            state::set_sync_paused(root, false),
+            state::set_token_host(root, None),
+        ] {
+            let e = refused.unwrap_err().to_string();
+            assert!(e.contains(".writer/git/state.json"), "{e}");
+        }
+        assert!(state::stopped(root), "nothing replaced it");
+        assert_eq!(head(), before);
+    }
+    // the user removes it, as the error says, and starts again
+    std::fs::remove_file(root.join(".writer/git/state.json")).unwrap();
+    assert!(is_set_up(root));
+}
+
+/// Which files are in conflict is not known: a commit could take one along, so none is made.
+#[test]
+fn conflicts_that_cannot_be_read_pause_the_vault_and_refuse_a_commit() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "# Plan\n");
+    setup(root, SetupMode::LocalOnly, "d").unwrap();
+    write(root, "Plan.md", "# Plan two\n");
+    for how in 0..DAMAGES {
+        damage(root, "conflicts.json", how);
+        assert!(state::paused(root) && !state::stopped(root));
+        let shown = status(root, &IdentityCache::default(), true, Lfs::OFF).unwrap();
+        assert!(shown.paused && shown.set_up);
+        let e = commit_user(root, DEFAULT_TEMPLATE, &ctx(), "d", Lfs::OFF).unwrap_err();
+        assert!(e.to_string().contains("conflicts.json"), "{e}");
+        let e = state::set_paused(root, false).unwrap_err();
+        assert!(e.to_string().contains("conflicts.json"), "{e}");
+        assert!(conflicts::is_conflicted(root, "Plan.md"));
+        assert!(conflicts::clear(root, "Plan.md").is_err());
+        assert!(conflicts::dismiss_notices(root).is_err());
+        assert!(conflicts::read(root).is_err(), "nothing replaced it");
+    }
+    std::fs::remove_file(root.join(".writer/git/conflicts.json")).unwrap();
+    assert!(!state::paused(root));
+    assert!(commit_user(root, DEFAULT_TEMPLATE, &ctx(), "d", Lfs::OFF)
+        .unwrap()
+        .is_some());
+}
+
+/// Whichever file it is, the error says how to go on.
+#[test]
+fn a_damaged_file_says_what_to_do_with_it() {
+    let dir = vault();
+    let root = dir.path();
+    for name in ["state.json", "conflicts.json", "sync-state.json"] {
+        damage(root, name, 0);
+        let err = super::read_local::<serde_json::Value>(root, name).unwrap_err();
+        let said = err.to_string();
+        assert!(
+            said.contains(name) && said.ends_with(": fix it or delete it"),
+            "{said}"
+        );
+        assert_eq!(said.matches("fix it").count(), 1, "{said}");
+    }
+    let resumed = state::set_paused(root, false).unwrap_err().to_string();
+    assert!(
+        resumed.contains("conflicts.json") && resumed.ends_with("fix it or delete it"),
+        "{resumed}"
+    );
+}
+
+/// The same for the two other files: an interrupted sync stays one, and a "Sync anyway" is not
+/// recorded over the decisions that may be repaired.
+#[test]
+fn a_sync_record_or_plugin_decisions_that_cannot_be_read_are_not_taken_for_none() {
+    let dir = vault();
+    let root = dir.path();
+    write(root, "Plan.md", "# Plan\n");
+    setup(root, SetupMode::LocalOnly, "d").unwrap();
+    write(
+        root,
+        ".obsidian/plugins/p/data.json",
+        &format!("{{\"token\":\"ghp_{}\"}}", "aB3d".repeat(9)),
+    );
+    for how in 0..DAMAGES {
+        damage(root, "sync-state.json", how);
+        assert!(sync::interrupted(root));
+        assert!(sync::recover(root, None, "d").is_err());
+        damage(root, "plugin-scan.json", how);
+        let kept = std::fs::read(root.join(LOCAL_DIR).join("plugin-scan.json")).ok();
+        assert!(plugin_scan::allow(root, "p").is_err());
+        assert_eq!(
+            std::fs::read(root.join(LOCAL_DIR).join("plugin-scan.json")).ok(),
+            kept
+        );
+    }
+}
+
 // ---- history ------------------------------------------------------------------------------------
 
 fn save(root: &Path, changes: &[Change]) -> String {
@@ -1969,6 +2099,238 @@ fn the_file_now_is_never_read_through_a_link_that_leaves_the_vault() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_file_that_leads_out_of_the_vault_is_neither_read_nor_written() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let secret = outside.path().join("secret");
+    std::fs::write(&secret, "secret\n").unwrap();
+    for name in [ignore::FILE, lfs::ATTRIBUTES_FILE] {
+        std::os::unix::fs::symlink(&secret, dir.path().join(name)).unwrap();
+    }
+    let host = crate::features::HostGuard::host();
+    for name in [ignore::FILE, lfs::ATTRIBUTES_FILE] {
+        assert!(read_rules(dir.path(), name).is_err());
+        assert!(write_rules(dir.path(), name, "x").is_err());
+    }
+    assert!(ignore::ensure(dir.path()).is_err());
+    assert!(ignore::add_line(dir.path(), "x").is_err());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret\n");
+    // on the desktop it is the user's own setup: read and written, and still a link
+    drop(host);
+    assert_eq!(read_rules(dir.path(), ignore::FILE).unwrap(), "secret\n");
+    ignore::ensure(dir.path()).unwrap();
+    let text = std::fs::read_to_string(&secret).unwrap();
+    assert!(text.starts_with("secret\n") && ignore::has_block(&text));
+    assert!(dir.path().join(ignore::FILE).is_symlink());
+}
+
+/// A vault whose repository names a program at every place gix or Writer could take one from, each
+/// leaving a mark when it runs, and a changed note of an unchanged size (what makes a status run the
+/// clean filter).
+#[cfg(unix)]
+fn a_vault_whose_config_names_programs() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = history_vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "Plan.md", "plan one\n");
+    save(&root, &[add("Plan.md")]);
+    let mark = dir.path().join(".git/ran");
+    let run = format!("echo run >> '{}'; cat", mark.display());
+    let config = root.join(".git/config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "[filter \"x\"]\n\tclean = \"{run}\"\n\tsmudge = \"{run}\"\n\tprocess = \"{run}\"\n\trequired = true\n\
+         [filter \"lfs\"]\n\tclean = \"{run}\"\n\tprocess = \"{run}\"\n\
+         [core]\n\tfsmonitor = \"{run}\"\n\tsshCommand = \"{run}\"\n\tpager = \"{run}\"\n\teditor = \"{run}\"\n\
+         [diff \"x\"]\n\ttextconv = \"{run}\"\n\tcommand = \"{run}\"\n\
+         [gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = \"{run}\"\n\tdefaultKeyCommand = \"{run}\"\n\
+         [commit]\n\tgpgSign = true\n[credential]\n\thelper = \"!{run}\"\n\
+         [include]\n\tpath = more\n[remote \"origin\"]\n\turl = https://example.test/v.git\n"
+    ));
+    std::fs::write(&config, text).unwrap();
+    std::fs::write(
+        root.join(".git/more"),
+        format!("[filter \"y\"]\n\tclean = \"{run}\"\n"),
+    )
+    .unwrap();
+    write(
+        &root,
+        ".gitattributes",
+        "*.md filter=x diff=x\n*.txt filter=y\n",
+    );
+    write(&root, "Plan.md", "plan two\n");
+    (dir, mark)
+}
+
+/// Security review R1: on a headless host nothing the repository's config names is run, by the
+/// status every client asks for or by any other read; on the desktop the user's filter still is
+/// (which also shows that the mark can be seen).
+#[cfg(unix)]
+#[test]
+fn a_host_runs_no_program_the_repository_names() {
+    let (dir, mark) = a_vault_whose_config_names_programs();
+    let root = dir.path().canonicalize().unwrap();
+    let asked = || {
+        status(&root, &IdentityCache::default(), true, Lfs::OFF)
+            .map(|s| (s.changes.len(), s.remote.url.clone()))
+    };
+    {
+        let _host = crate::features::HostGuard::host();
+        let (changes, url) = asked().unwrap();
+        assert!(changes >= 2, "the changes are still found: {changes}");
+        assert!(url.is_some(), "and what the config says as text");
+        let repo = Repo::open(&root).unwrap().unwrap();
+        repo.log(None, 10).unwrap();
+        let _ = repo.signing();
+        let _ = repo.signs_commits();
+        let _ = repo.identities();
+        history::versions(&repo, "Plan.md", 10).unwrap();
+        history::diff(
+            &repo,
+            &root,
+            "Plan.md",
+            &repo.head_id_string().unwrap(),
+            &history::Against::Current,
+        )
+        .unwrap();
+        assert!(!mark.exists(), "a program of the repository ran");
+    }
+    let _ = asked();
+    assert!(mark.exists(), "the desktop runs the user's filter");
+}
+
+/// The child of [`a_host_runs_no_filter_the_machine_defines`]: one status, as a host or a desktop.
+#[cfg(unix)]
+#[test]
+fn machine_filter_child() {
+    let Some(arg) = test_child::arg() else { return };
+    let (kind, root) = arg.split_once(' ').unwrap();
+    let _host = (kind == "host").then(crate::features::HostGuard::host);
+    let s = status(
+        Path::new(root),
+        &IdentityCache::default(),
+        true,
+        crate::git::Lfs::OFF,
+    )
+    .unwrap();
+    let edited = s.changes.iter().any(|c| c.path() == "sub/a.md");
+    println!("edited={edited}");
+}
+
+/// A filter of the machine's own git config (`git lfs install` writes one) is not run on a host
+/// either: the agent chooses with an attributes file which note goes through it, and when.
+#[cfg(unix)]
+#[test]
+fn a_host_runs_no_filter_the_machine_defines() {
+    let dir = history_vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "sub/a.md", "plan one\n");
+    save(&root, &[add("sub/a.md")]);
+    write(&root, "sub/.gitattributes", "* filter=lfs\n");
+    write(&root, "sub/a.md", "plan two\n");
+    let machine = tempfile::tempdir().unwrap();
+    let mark = machine.path().join("ran");
+    let config = machine.path().join("config");
+    let run = format!("echo run >> '{}'; cat", mark.display());
+    std::fs::write(&config, format!("[filter \"lfs\"]\n\tclean = \"{run}\"\n")).unwrap();
+    let child = |kind: &str| {
+        in_child(
+            "git::tests::machine_filter_child",
+            &[("GIT_CONFIG_GLOBAL", config.display().to_string())],
+            &format!("{kind} {}", root.display()),
+        )
+    };
+    let out = child("host");
+    assert!(out.contains("edited=true"), "{out}");
+    assert!(!mark.exists(), "a filter ran on a host");
+    let out = child("desktop");
+    assert!(out.contains("edited=true"), "{out}");
+    assert!(mark.exists(), "the desktop runs the user's filter");
+}
+
+/// Security review R1: a host writes no repository, where a link in `.git` would take the write.
+#[cfg(unix)]
+#[test]
+fn a_host_reads_a_repository_and_never_writes_one() {
+    let dir = history_vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "Plan.md", "plan\n");
+    save(&root, &[add("Plan.md")]);
+    write(&root, "Plan.md", "plan, longer\n");
+    let config = std::fs::read(root.join(".git/config")).unwrap();
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let _host = crate::features::HostGuard::host();
+    let repo = Repo::open(&root).unwrap().unwrap();
+    let head = repo.head_id_string();
+    let message = Message::user(&[edit("Plan.md")], DEFAULT_TEMPLATE, &ctx(), "d");
+    let refused = |r: Result<()>| assert!(matches!(r, Err(Error::Operation(_))), "{r:?}");
+    refused(repo.commit(&[edit("Plan.md")], &message).map(|_| ()));
+    refused(repo.write_blob(b"x").map(|_| ()));
+    refused(repo.write_tree(None, &[]).map(|_| ()));
+    refused(repo.refresh_index(&["Plan.md".into()]));
+    refused(repo.move_head(head.as_deref().unwrap(), head.as_deref()));
+    refused(Repo::init(&fresh.path().canonicalize().unwrap()).map(|_| ()));
+    refused(config_write::set_remote(
+        &root,
+        "origin",
+        "https://example.test/x.git",
+    ));
+    refused(config_write::set_tracking(&root, "main", "origin"));
+    refused(config_write::remove_remote(&root, "origin"));
+    assert!(set_signing(&root, false).is_err());
+    assert!(!fresh.path().join(".git").exists());
+    assert_eq!(std::fs::read(root.join(".git/config")).unwrap(), config);
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(repo.head_id_string(), head);
+}
+
+/// Security review R1: a repository that leads elsewhere is not opened on a host, and what the file
+/// behind a link says is in no error.
+#[cfg(unix)]
+#[test]
+fn a_host_opens_no_repository_that_leads_out_of_the_vault() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    let key = outside.path().join("key");
+    std::fs::write(&key, "TOP-SECRET").unwrap();
+    let told = |change: &dyn Fn(&Path)| {
+        let dir = history_vault();
+        let root = dir.path().canonicalize().unwrap();
+        change(&root);
+        let _host = crate::features::HostGuard::host();
+        let told = match status(&root, &IdentityCache::default(), true, Lfs::OFF) {
+            Ok(s) => format!("{:?} {:?}", s.remote.branch, s.remote.url),
+            Err(e) => e.to_string(),
+        };
+        assert!(!told.contains("SECRET"), "{told}");
+        Repo::open(&root).is_err()
+    };
+    let broken = |change: &dyn Fn(&Path)| assert!(told(change), "opened");
+    for name in ["HEAD", "config", "index", "packed-refs"] {
+        broken(&|root| {
+            let at = root.join(".git").join(name);
+            let _ = std::fs::remove_file(&at);
+            symlink(&key, &at).unwrap();
+        });
+    }
+    broken(&|root| {
+        std::fs::rename(root.join(".git"), root.join("moved")).unwrap();
+        symlink(root.join("moved"), root.join(".git")).unwrap();
+    });
+    broken(&|root| {
+        std::fs::rename(root.join(".git"), root.join("moved")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: moved\n").unwrap();
+    });
+    broken(&|root| std::fs::write(root.join(".git/commondir"), "../moved\n").unwrap());
+    broken(&|root| {
+        std::fs::create_dir_all(root.join(".git/objects/info")).unwrap();
+        std::fs::write(root.join(".git/objects/info/alternates"), "/elsewhere\n").unwrap();
+    });
+    // a plain file that is not a HEAD may open; its text is in no answer either
+    told(&|root| std::fs::write(root.join(".git/HEAD"), "TOP-SECRET").unwrap());
 }
 
 #[test]

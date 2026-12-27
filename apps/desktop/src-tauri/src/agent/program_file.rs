@@ -18,10 +18,11 @@ pub const LOOK_WAIT: Duration = Duration::from_secs(3);
 /// Prints the position of the first argument that is a file this account may run.
 const FIRST_RUNNABLE: &str = r#"i=0; for p do if [ -f "$p" ] && [ -x "$p" ]; then echo "$i"; exit 0; fi; i=$((i+1)); done; exit 1"#;
 
-/// Prints `size seconds.fraction device inode` of the file a path leads to (GNU `stat`, else the
-/// BSD one of a developer's Mac).
+/// Prints the size, modification time, device and inode of the file a path leads to. The time is
+/// `seconds date HH:MM:SS.nnnnnnnnn zone` with GNU `stat` (its `%.9Y` goes through a floating point
+/// number and rounds the last digits), `seconds.fraction` with the BSD one of a developer's Mac.
 const FILE_FACTS: &str =
-    r#"stat -L -c '%s %.9Y %d %i' "$1" 2>/dev/null || stat -L -f '%z %Fm %d %i' "$1""#;
+    r#"stat -L -c '%s %Y %y %d %i' "$1" 2>/dev/null || stat -L -f '%z %Fm %d %i' "$1""#;
 
 fn wait() -> Duration {
     if cfg!(test) {
@@ -117,15 +118,23 @@ impl ProgramFile {
     }
 
     fn parse(facts: &str) -> Option<Self> {
-        let mut parts = facts.split_whitespace();
-        let size = parts.next()?.parse().ok()?;
-        let (secs, fraction) = parts.next()?.split_once(['.', ','])?;
+        let fields: Vec<&str> = facts.split_whitespace().collect();
+        let (size, secs, fraction, dev, ino) = match fields[..] {
+            [size, secs, _date, time, _zone, dev, ino] => {
+                (size, secs, time.split_once(['.', ','])?.1, dev, ino)
+            }
+            [size, time, dev, ino] => {
+                let (secs, fraction) = time.split_once(['.', ','])?;
+                (size, secs, fraction, dev, ino)
+            }
+            _ => return None,
+        };
         let nanos = format!("{fraction:0<9}").get(..9)?.parse().ok()?;
         Some(Self {
-            size,
+            size: size.parse().ok()?,
             mtime: (secs.parse().ok()?, nanos),
-            dev: parts.next()?.parse().ok()?,
-            ino: parts.next()?.parse().ok()?,
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
         })
     }
 }
@@ -148,6 +157,23 @@ mod tests {
         let dirs = [dir.path().join("missing"), dir.path().to_path_buf()];
         assert_eq!(which_in(Some(&id), "tool", &dirs), Some(tool.clone()));
         assert!(ProgramFile::of(Some(&id), &tool).is_some());
+    }
+
+    /// What each `stat` prints, read to the last digit of the time.
+    #[test]
+    fn both_shapes_of_the_file_facts_are_read() {
+        let facts = ProgramFile {
+            size: 10,
+            mtime: (1_766_746_563, 123_456_789),
+            dev: 66_306,
+            ino: 4_242,
+        };
+        let gnu = "10 1766746563 2025-12-26 10:56:03.123456789 +0000 66306 4242\n";
+        assert_eq!(ProgramFile::parse(gnu), Some(facts));
+        let bsd = "10 1766746563.123456789 66306 4242\n";
+        assert_eq!(ProgramFile::parse(bsd), Some(facts));
+        assert_eq!(ProgramFile::parse("10 1766746563 66306 4242\n"), None);
+        assert_eq!(ProgramFile::parse(""), None);
     }
 
     /// The helper and the plain look agree on every fact, and on which candidate can run (a

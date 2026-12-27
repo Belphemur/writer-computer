@@ -1871,6 +1871,9 @@ fn signing_vault(script: &str) -> (tempfile::TempDir, std::path::PathBuf, std::p
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    // every program gets the login shell's PATH, read once per process and for up to ten seconds:
+    // that is no part of the time a test gives a signer
+    crate::plugin_env::login_path();
     let tools = tempfile::tempdir().unwrap().keep();
     let calls = tools.join("calls");
     let program = tools.join("sign");

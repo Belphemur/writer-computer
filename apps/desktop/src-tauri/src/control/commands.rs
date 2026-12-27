@@ -248,6 +248,8 @@ fn vault_name(root: &Path) -> String {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
+    #[cfg(test)]
+    let f = crate::features::host::HostGuard::carried(f);
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| IpcError::new(ErrorCode::Internal, "the command did not finish"))?
@@ -690,11 +692,22 @@ fn secret_write_error(error: String) -> IpcError {
     }
 }
 
+/// One entry of `secrets.list`: a name and its state, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedSecret {
+    pub name: String,
+    /// The host has a value for it.
+    pub set: bool,
+    /// A chat on the host asked for it and waits.
+    pub waiting: bool,
+}
+
 pub struct SecretsListCmd;
 
 impl Rpc for SecretsListCmd {
     type Args = NoArgs;
-    type Reply = Vec<String>;
+    type Reply = Vec<ListedSecret>;
 
     fn name(&self) -> &'static str {
         "secrets.list"
@@ -707,18 +720,27 @@ impl Rpc for SecretsListCmd {
             let host = ctx.host.clone();
             blocking(move || {
                 let secrets = host.secrets().ok_or_else(store_unavailable)?;
-                let mut keys = secrets
+                let mut names = secrets
                     .feature_keys_set(&declared)
                     .map_err(|_| secret_store_error())?;
-                keys.extend(pending);
-                keys.extend(
+                names.extend(
                     secrets
                         .agent_granted_keys()
                         .map_err(|_| secret_store_error())?,
                 );
-                keys.sort();
-                keys.dedup();
-                Ok(keys)
+                // an asked name can hold a value that no project of the agent has yet
+                let stored = secrets.list_ids().map_err(|_| secret_store_error())?;
+                names.extend(pending.iter().filter(|n| stored.contains(n)).cloned());
+                let set: std::collections::BTreeSet<String> = names.into_iter().collect();
+                let waiting: std::collections::BTreeSet<String> = pending.into_iter().collect();
+                Ok(set
+                    .union(&waiting)
+                    .map(|name| ListedSecret {
+                        name: name.clone(),
+                        set: set.contains(name),
+                        waiting: waiting.contains(name),
+                    })
+                    .collect())
             })
             .await
         })
@@ -1015,7 +1037,7 @@ static CREDENTIALS_STATUS: Adapted<CredentialsStatusCmd> =
 
 /// The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
 /// to do on the server itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialsDeleteReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1466,18 +1488,25 @@ fn host_device_id(data_dir: &Path) -> Result<String, IpcError> {
 
 fn map_chat_error(error: crate::agent::chat_store::ChatStoreError) -> IpcError {
     use crate::agent::chat_store::ChatStoreError;
-    match error {
+    match &error {
         ChatStoreError::NotFound(_) => {
             IpcError::new(ErrorCode::NotFound, "the chat note was not found")
         }
         ChatStoreError::OwnershipChanged { .. } => {
             IpcError::new(ErrorCode::BadRequest, "the chat is not owned by this host")
         }
-        ChatStoreError::Invalid(message) => IpcError::invalid_args(message),
-        ChatStoreError::Io(_) => {
-            IpcError::new(ErrorCode::Internal, "the chat note could not be written")
-        }
+        ChatStoreError::Invalid(message) => IpcError::invalid_args(message.clone()),
+        ChatStoreError::Io(_) => IpcError::new(ErrorCode::Internal, error.save_reason()),
     }
+}
+
+/// [`map_chat_error`] for a chat that exists: `not_found` only when its note is gone, so a client
+/// never takes a vault that is away for a deleted chat.
+fn map_existing_chat<'a>(
+    root: &'a Path,
+    chat_id: &'a str,
+) -> impl Fn(crate::agent::chat_store::ChatStoreError) -> IpcError + 'a {
+    move |e| map_chat_error(crate::agent::chat_store::confirm_gone(root, chat_id, e))
 }
 
 /// Load a chat note the host must own: a missing note is `not_found`, a note whose owner is
@@ -1488,7 +1517,7 @@ fn load_host_owned_chat(
     host_device: &str,
 ) -> Result<(crate::agent::events::ChatSummary, String), IpcError> {
     let (summary, markdown) =
-        crate::agent::chat_store::load(root, chat_id).map_err(map_chat_error)?;
+        crate::agent::chat_store::load(root, chat_id).map_err(map_existing_chat(root, chat_id))?;
     if summary.owner.as_deref() != Some(host_device) {
         return Err(IpcError::new(
             ErrorCode::BadRequest,
@@ -1607,12 +1636,8 @@ impl Rpc for FollowSubscribeCmd {
                     ),
                     None => crate::agent::session::FollowTail::none(after),
                 };
-                let lagged = sessions
-                    .as_ref()
-                    .is_some_and(|s| s.follow_hub().take_lagged(&chat_id));
-                // a from-now subscribe pins the shape events [], afterSeq head, resync false:
-                // the lagged mark is still consumed so it cannot leak into a later subscribe
-                let resync = !from_head && (gap || lagged);
+                // a from-now subscribe pins the shape events [], afterSeq head, resync false
+                let resync = !from_head && gap;
                 // a resync reports the host's head (0 on a fresh/absent log), never the
                 // client's stale `after`, so a follower restarts at the host's sequence. An
                 // absent `after_seq` means "subscribe from now on": the note on disk is the
@@ -1791,12 +1816,13 @@ impl Rpc for ChatActionCmd {
                     &chat_id,
                     action,
                     title.as_deref(),
-                    true,
+                    // to the trash of the vault, like every delete on a host
+                    false,
                     &expected,
                     Some(&host_device),
                     &writes,
                 )
-                .map_err(map_chat_error)?;
+                .map_err(map_existing_chat(&root, &chat_id))?;
                 // archive/delete marks its own write, so the watcher observer skips it; tell the
                 // owning feature directly so the Matrix mirror and leave do not wait for the tick
                 if matches!(action, ChatAction::Archive | ChatAction::Delete) {
@@ -1821,7 +1847,10 @@ static CHAT_ACTION: Adapted<ChatActionCmd> = Adapted::new(
     },
 );
 
-/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3).
+/// The long handoff deadline: the branch-summary budget (180 s) plus margin (spec §4.3). The one
+/// number of every side: the host's own take, its question to a desktop
+/// (`gateway::core::agent::OWNERSHIP_ASK_TIMEOUT`) and a desktop's whole Take over, which adds its
+/// margin.
 pub const OWNERSHIP_TAKE_TIMEOUT: Duration = Duration::from_secs(200);
 
 pub struct OwnershipTakeCmd;
@@ -1894,7 +1923,9 @@ impl Rpc for OwnershipTakeCmd {
                     crate::agent::handoff::TakeOverError::SummaryFailed(_) => {
                         IpcError::new(ErrorCode::Internal, "the handoff summary failed")
                     }
-                    crate::agent::handoff::TakeOverError::Store(e) => map_chat_error(e),
+                    crate::agent::handoff::TakeOverError::Store(e) => {
+                        map_existing_chat(&root, &chat_id)(e)
+                    }
                 })?;
                 Ok(OwnershipTakeReply {
                     markdown: outcome.markdown,

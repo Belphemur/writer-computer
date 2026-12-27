@@ -12,7 +12,7 @@
   "rust": {
     "commands": [
       "server_hosts_list",
-      "server_host_add",
+      "server_setups",
       "server_host_update",
       "server_host_remove",
       "server_test_connection",
@@ -26,6 +26,9 @@
       "server_credentials_status",
       "server_credentials_put",
       "server_credentials_delete",
+      "server_secrets_list",
+      "server_secret_enter",
+      "server_secrets_delete",
       "server_forward_login",
       "server_login_stop",
       "server_login_input",
@@ -34,6 +37,7 @@
       "server_remote_check",
       "server_remote_cancel",
       "server_start_and_pair",
+      "server_stop_setup",
       "server_start_host",
       "server_stop_host",
       "server_remove_host",

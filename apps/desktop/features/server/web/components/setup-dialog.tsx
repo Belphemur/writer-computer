@@ -5,17 +5,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
+import { errorMessage } from "@/lib/error-message";
 import { logger } from "@/lib/logger";
+import { confirmAction } from "@/lib/tauri";
 import { newestQuestion } from "@/lib/newest";
+import { sentSecretErrorText } from "@/lib/secrets-client";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
-import { agentSummary, backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
-import { PHASES } from "../lib/progress";
-import { BUTTON, INPUT, MUTED, message } from "../lib/ui";
+import {
+  agentSummary,
+  backendLabel,
+  gatewaySummary,
+  hostTrouble,
+  runnableBackends,
+  TONE_CLASS,
+} from "../lib/host-summary";
+import { phaseLabel, withStartProgress, type StartPhase } from "../lib/start-progress";
+import { useIsOpen } from "../lib/state";
+import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
 import { RemoteTarget } from "./remote-target";
+import { StartFailure } from "./start-failure";
 import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
 
 const STEPS = [
@@ -30,12 +42,14 @@ const STEPS = [
 export const AGENTS_STEP = 2;
 export const GATEWAY_STEP = 4;
 
+type LoginJob = "send" | "token" | `sign-out:${string}`;
+
 /** The last address a login printed: the page the user has to open. */
 const loginUrl = (output: string) => output.match(/https:\/\/[!-~]+/g)?.slice(-1)[0] ?? null;
 
 type BufferedLoginEvent =
-  | { kind: "output"; payload: ipc.LoginOutputPayload }
-  | { kind: "finished"; payload: ipc.LoginFinishedPayload };
+  | { kind: "output"; payload: ipc.LoginOutput }
+  | { kind: "finished"; payload: ipc.LoginFinished };
 
 const MAX_BUFFERED_LOGIN_EVENTS = 64;
 
@@ -50,6 +64,8 @@ const localAddress = (port: string) => `127.0.0.1:${port || "8443"}`;
 /** Where a new server is reached: here, on the machine that was checked, or for the user to say. */
 const defaultAddress = (local: boolean, machine: string | undefined, port: string) =>
   local ? localAddress(port) : machine ? `${machine}:${port || "8443"}` : "";
+/** The Docker context a field names: what Docker, the app and the progress events know it by. */
+const contextName = (typed: string) => typed.trim() || "default";
 
 export function ServerSetupDialog({
   host: existing,
@@ -57,6 +73,7 @@ export function ServerSetupDialog({
   onClose,
   onDone,
   onHostsChanged,
+  onFailedLate,
 }: {
   /** A server that is already paired: opens at `step`, and nothing is started. */
   host?: ipc.HostRecord;
@@ -64,12 +81,16 @@ export function ServerSetupDialog({
   onClose: () => void;
   onDone: (host: ipc.HostRecord) => void;
   onHostsChanged?: () => void;
+  /** The start failed after this dialog was closed. */
+  onFailedLate?: (text: string, context: string) => void;
 }) {
+  const isOpen = useIsOpen();
   const [step, setStep] = useState(existing ? firstStep : 0);
   const [docker, setDocker] = useState<ipc.DockerInfo | null>(null);
   const [dockerError, setDockerError] = useState<string | null>(null);
   const [name, setName] = useState("Writer server");
   const [context, setContext] = useState("");
+  const target = contextName(context);
   const [vaultPath, setVaultPath] = useState("");
   const [vaultVolume, setVaultVolume] = useState<string>(ipc.vaultVolume);
   const [port, setPort] = useState("8443");
@@ -79,23 +100,31 @@ export function ServerSetupDialog({
   const [addressEdited, setAddressEdited] = useState(false);
   const [image, setImage] = useState("");
   const [startBusy, setStartBusy] = useState(false);
-  const [phase, setPhase] = useState<ipc.StartPhase | null>(null);
   /** "Another machine" asks for its address. */
   const [adding, setAdding] = useState(false);
   /** The machines reached from here, by the context that was made for each. */
   const [machines, setMachines] = useState<Record<string, string>>({});
   const unusedContexts = useUnusedContexts();
   const [machineWarning, setMachineWarning] = useState<string | null>(null);
+  const [stopBusy, setStopBusy] = useState(false);
+  /** Why the last Stop did not end the start. */
+  const [stopError, setStopError] = useState<string | null>(null);
+  /** The last start ended because the user stopped it. */
+  const [stopped, setStopped] = useState(false);
+  const [phase, setPhase] = useState<StartPhase | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
-  const [logs, setLogs] = useState<string | null>(null);
-  const [logsBusy, setLogsBusy] = useState(false);
   const [host, setHost] = useState<ipc.HostRecord | null>(existing ?? null);
   const [info, setInfo] = useState<ipc.HostInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const [skipped, setSkipped] = useState<Record<string, boolean>>({});
   const [agentBusy, setAgentBusy] = useState<string | null>(null);
-  const [loginBusy, setLoginBusy] = useState<string | null>(null);
+  /** The one thing being done to a login; the ref is the truth, for a click that comes before the
+   *  render. */
+  const [loginBusy, setLoginBusy] = useState<LoginJob | null>(null);
+  const loginBusyRef = useRef(false);
+  /** What a sign-out left for the user to do on the server. */
+  const [signOutNote, setSignOutNote] = useState<{ backend: string; text: string } | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [claudeLogin, setClaudeLogin] = useState<{
     id: string | null;
@@ -130,7 +159,7 @@ export function ServerSetupDialog({
         setHostAddress(local ? localAddress("8443") : "");
         setBind(local ? LOCAL_BIND : REMOTE_BIND);
       })
-      .catch((e) => live && setDockerError(message(e)));
+      .catch((e) => live && setDockerError(errorMessage(e)));
     return () => {
       live = false;
     };
@@ -138,7 +167,7 @@ export function ServerSetupDialog({
 
   /** Locality comes from the Rust-computed endpoint flag on the listed context (B10). */
   const contextLocal = (value: string) => {
-    const name = value.trim() || "default";
+    const name = contextName(value);
     const hit = docker?.contexts.find((c) => c.name === name);
     return hit ? hit.local : name === "default";
   };
@@ -160,7 +189,7 @@ export function ServerSetupDialog({
       } catch (e) {
         if (!isNewest()) return;
         setInfo(null);
-        setInfoError(message(e));
+        setInfoError(errorMessage(e));
       }
     },
     [newestInfo],
@@ -170,7 +199,7 @@ export function ServerSetupDialog({
     if (existing) void refreshInfo(existing.id);
   }, [existing, refreshInfo]);
 
-  const applyLoginOutput = useCallback((p: ipc.LoginOutputPayload) => {
+  const applyLoginOutput = useCallback((p: ipc.LoginOutput) => {
     setClaudeLogin((s) => {
       if (!s || !s.running || s.id !== p.loginId) return s;
       const output = s.output + p.text;
@@ -182,7 +211,7 @@ export function ServerSetupDialog({
   }, []);
 
   const applyLoginFinished = useCallback(
-    (p: ipc.LoginFinishedPayload, hostId: string) => {
+    (p: ipc.LoginFinished, hostId: string) => {
       claudeRef.current = { id: null, running: false };
       if (p.backend !== "claude") return;
       if (p.ok) {
@@ -192,7 +221,8 @@ export function ServerSetupDialog({
         void refreshInfo(hostId);
       } else {
         setClaudeLogin((s) => (s ? { ...s, running: false, id: p.loginId } : s));
-        setLoginError(p.error ?? "the login failed");
+        // the login made a token here and sent it to the server
+        setLoginError(p.error ? sentSecretErrorText(p.error) : "the login failed");
       }
     },
     [refreshInfo],
@@ -201,7 +231,6 @@ export function ServerSetupDialog({
   const start = async () => {
     if (startBusy) return;
     const portNumber = Number(port) || 8443;
-    const trimmedContext = context.trim();
     const local = contextLocal(context);
     const address = hostAddress.trim() || (local ? localAddress(port) : "");
     if (!address) {
@@ -209,54 +238,54 @@ export function ServerSetupDialog({
       return;
     }
     setStartBusy(true);
+    setStopped(false);
     setStartError(null);
-    setLogs(null);
-    // listening before the start is asked for, or its first phase is missed; a start that cannot be
-    // followed still runs
-    const stopListening = await ipc
-      .listenStartProgress((p) => !p.host && setPhase(p.phase))
-      .catch(() => () => {});
     try {
-      const record = await ipc.startAndPair({
-        name: name.trim() || "Writer server",
-        context: trimmedContext || "default",
-        vaultPath: vaultPath.trim() || null,
-        vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
-        dataVolume: null,
-        port: portNumber,
-        bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
-        address,
-        image: image.trim() || null,
-      });
-      contextSettled(trimmedContext);
+      const record = await withStartProgress({ context: target }, setPhase, () =>
+        ipc.startAndPair({
+          name: name.trim() || "Writer server",
+          context: target,
+          vaultPath: vaultPath.trim() || null,
+          vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
+          dataVolume: null,
+          port: portNumber,
+          bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
+          address,
+          image: image.trim() || null,
+        }),
+      );
+      if (!record) {
+        setStopped(true);
+        return;
+      }
+      contextSettled(target);
       setHost(record);
       setStep(AGENTS_STEP);
       onHostsChanged?.();
       await refreshInfo(record.id);
     } catch (e) {
       logger.warn("server", "starting the server failed");
-      setStartError(message(e));
+      if (isOpen()) setStartError(errorMessage(e));
+      else onFailedLate?.(errorMessage(e), target);
       onHostsChanged?.();
     } finally {
-      stopListening();
-      setPhase(null);
       setStartBusy(false);
+      setStopError(null);
     }
   };
 
-  const showLogs = async () => {
-    if (logsBusy) return;
-    if (logs !== null) {
-      setLogs(null);
-      return;
-    }
-    setLogsBusy(true);
+  /** Ends the start under way, whatever it waits for; `start` then says that it was stopped. */
+  const stopStart = async () => {
+    if (stopBusy) return;
+    setStopBusy(true);
+    setStopError(null);
     try {
-      setLogs(await ipc.containerLogs("writer-server", context.trim() || null, 80));
+      await ipc.stopSetup(target);
     } catch (e) {
-      setLogs(message(e));
+      logger.warn("server", "stopping the setup failed");
+      setStopError(errorMessage(e));
     } finally {
-      setLogsBusy(false);
+      setStopBusy(false);
     }
   };
 
@@ -304,31 +333,71 @@ export function ServerSetupDialog({
       await ipc.agentsInstall(host.id, backend, update);
       await refreshInfo(host.id);
     } catch (e) {
-      setInstallError(message(e));
+      setInstallError(errorMessage(e));
     } finally {
       setAgentBusy(null);
     }
   };
 
-  const forward = async (backend: string) => {
-    if (!host || loginBusy || claudeRef.current.running || backend !== "opencode") return;
-    setLoginBusy(backend);
+  /** A login is being changed or signed in to: nothing else may touch one. */
+  const loginHeld = () => loginBusyRef.current || claudeRef.current.running;
+
+  /** One change of a login at a time (a repeated click does nothing), then every login is read
+   *  again. False: another one is under way, and nothing was done. */
+  const changeLogin = async (job: LoginJob, change: (hostId: string) => Promise<void>) => {
+    if (!host || loginHeld()) return false;
+    loginBusyRef.current = true;
+    setLoginBusy(job);
     setLoginError(null);
+    setSignOutNote(null);
     try {
-      await ipc.forwardLogin(host.id, backend);
-      const ok = await ipc.credentialsStatus(host.id, backend).catch(() => false);
-      setConfigured((c) => ({ ...c, [backend]: ok }));
+      await change(host.id);
       await refreshInfo(host.id);
     } catch (e) {
-      logger.warn("server", "forwarding the login failed");
-      setLoginError(message(e));
+      logger.warn("server", "changing an agent login failed");
+      setLoginError(sentSecretErrorText(e));
     } finally {
+      loginBusyRef.current = false;
       setLoginBusy(null);
     }
+    return true;
+  };
+
+  const forward = () =>
+    changeLogin("send", async (id) => {
+      await ipc.forwardLogin(id, "opencode");
+    });
+
+  /** False: a login is under way, and the token was not taken. */
+  const saveClaudeToken = (token: string) => {
+    if (loginHeld()) return false;
+    void changeLogin("token", async (id) => {
+      await ipc.credentialsPut(id, "claude", "oauth-token", token);
+      setClaudeLogin(null);
+    });
+    return true;
+  };
+
+  const signOut = async (backend: string) => {
+    if (!host) return;
+    const yes = await confirmAction(
+      `Sign ${backendLabel(backend)} out of ${host.name}?`,
+      "Sign out",
+      `sign-out-server:${host.id}:${backend}`,
+    );
+    if (yes !== true) return;
+    const ran = await changeLogin(`sign-out:${backend}`, async (id) => {
+      const note = (await ipc.credentialsDelete(id, backend))?.note;
+      setConfigured((c) => ({ ...c, [backend]: false }));
+      if (note) setSignOutNote({ backend, text: note });
+    });
+    // a login began while the question was open: the yes was not applied
+    if (!ran) setLoginError(ANOTHER_ACTION);
   };
 
   const startClaude = async () => {
-    if (!host || loginBusy || claudeRef.current.running) return;
+    if (!host || loginHeld()) return;
+    setSignOutNote(null);
     loginBufferRef.current = [];
     const mine: typeof claudeRef.current = { id: null, running: true };
     claudeRef.current = mine;
@@ -379,7 +448,7 @@ export function ServerSetupDialog({
             }
           : s,
       );
-      setLoginError(message(e));
+      setLoginError(errorMessage(e));
     }
   };
 
@@ -400,7 +469,7 @@ export function ServerSetupDialog({
     try {
       await ipc.loginInput(current.id, line);
     } catch (e) {
-      setLoginError(message(e));
+      setLoginError(errorMessage(e));
     }
   };
 
@@ -456,6 +525,7 @@ export function ServerSetupDialog({
 
   const agent = (backend: string) => info?.agents?.find((a) => a.backend === backend);
   const backends = runnableBackends(info);
+  const trouble = info && hostTrouble(info);
   const signInUrl = claudeLogin ? loginUrl(claudeLogin.output) : null;
   return (
     <ModalShell
@@ -650,46 +720,37 @@ export function ServerSetupDialog({
           </p>
           {startBusy ? (
             <p className={MUTED} data-test="server-starting">
-              {phase ? PHASES[phase] : "Starting…"}
+              {phaseLabel(phase)}
             </p>
           ) : (
-            startError && (
-              <p role="alert" className="flex items-baseline gap-2 text-[13px]">
-                <span>{startError}</span>
-                <button
-                  type="button"
-                  className="underline"
-                  disabled={logsBusy}
-                  data-test="server-show-logs"
-                  onClick={() => void showLogs()}
-                >
-                  {logsBusy ? "Loading…" : logs === null ? "Show logs" : "Hide logs"}
-                </button>
-              </p>
-            )
+            startError && <StartFailure text={startError} context={target} />
           )}
-          {logsBusy && (
-            <p className={MUTED} data-test="server-logs-loading">
-              Loading logs…
+          {stopError && startBusy && (
+            <p role="alert" className="text-[13px]" data-test="server-stop-error">
+              {stopError}
             </p>
           )}
-          {logs !== null && !logsBusy && (
-            <pre
-              data-test="server-container-logs"
-              className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] p-2 text-[11px] text-[var(--text-muted)]"
-            >
-              {logs || "(no logs)"}
-            </pre>
+          {stopped && !startBusy && (
+            <p role="status" className={MUTED} data-test="server-start-stopped">
+              Stopped by you.
+            </p>
           )}
           <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              className={BUTTON}
-              disabled={startBusy}
-              onClick={() => setStep(0)}
-            >
-              Back
-            </button>
+            {startBusy ? (
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={stopBusy}
+                data-test="server-start-stop"
+                onClick={() => void stopStart()}
+              >
+                {stopBusy ? "Stopping…" : "Stop"}
+              </button>
+            ) : (
+              <button type="button" className={BUTTON} onClick={() => setStep(0)}>
+                Back
+              </button>
+            )}
             <button
               type="button"
               className={BUTTON}
@@ -782,28 +843,50 @@ export function ServerSetupDialog({
             .map((id) => (
               <div
                 key={id}
-                className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
+                className="space-y-1 rounded-lg border border-[var(--border-subtle)] px-3 py-2"
                 data-test={`server-login-${id}`}
               >
-                <div className="text-[13px] text-[var(--text-primary)]">
-                  {backendLabel(id)}{" "}
-                  <span className={MUTED}>{configured[id] ? "Configured" : "Not configured"}</span>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="text-[13px] text-[var(--text-primary)]">
+                    {backendLabel(id)}{" "}
+                    <span className={MUTED}>
+                      {configured[id] ? "Configured" : "Not configured"}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {configured[id] && (
+                      <button
+                        type="button"
+                        className={BUTTON}
+                        disabled={loginBusy !== null || claudeRunning}
+                        data-test={`server-login-sign-out-${id}`}
+                        onClick={() => void signOut(id)}
+                      >
+                        {loginBusy === `sign-out:${id}` ? "Signing out…" : "Sign out"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={BUTTON}
+                      disabled={loginBusy !== null || claudeRunning}
+                      data-test={`server-login-forward-${id}`}
+                      onClick={() => (id === "claude" ? void startClaude() : void forward())}
+                    >
+                      {id === "claude"
+                        ? claudeRunning
+                          ? "Signing in…"
+                          : "Sign in to Claude Code"
+                        : loginBusy === "send"
+                          ? "Signing in…"
+                          : "Send OpenCode login"}
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  className={BUTTON}
-                  disabled={loginBusy !== null || claudeRunning}
-                  data-test={`server-login-forward-${id}`}
-                  onClick={() => (id === "claude" ? void startClaude() : void forward(id))}
-                >
-                  {id === "claude"
-                    ? claudeRunning
-                      ? "Signing in…"
-                      : "Sign in to Claude Code"
-                    : loginBusy === id
-                      ? "Signing in…"
-                      : "Send OpenCode login"}
-                </button>
+                {signOutNote?.backend === id && (
+                  <p className={MUTED} data-test="server-login-note">
+                    {signOutNote.text}
+                  </p>
+                )}
               </div>
             ))}
           {claudeLogin && (
@@ -867,6 +950,9 @@ export function ServerSetupDialog({
               {loginError}
             </p>
           )}
+          {!skipped.claude && !claudeRunning && (!configured.claude || claudeLogin !== null) && (
+            <ClaudeToken busy={loginBusy} onSave={saveClaudeToken} />
+          )}
           <div className="flex items-center justify-between gap-2">
             <button type="button" className={BUTTON} onClick={() => setStep(AGENTS_STEP)}>
               Back
@@ -918,6 +1004,15 @@ export function ServerSetupDialog({
                 <p className={MUTED} data-test="server-done-gateway">
                   {gatewaySummary(info.gateway)}
                 </p>
+                {trouble && (
+                  <p
+                    role="status"
+                    className={`text-[13px] ${TONE_CLASS[trouble.tone]}`}
+                    data-test="server-done-trouble"
+                  >
+                    {trouble.text}
+                  </p>
+                )}
               </>
             )
           )}
@@ -937,5 +1032,52 @@ export function ServerSetupDialog({
         <UnusedContext key={name} name={name} onDismiss={() => contextSettled(name)} />
       ))}
     </ModalShell>
+  );
+}
+
+/** The Claude token typed here: sent once and cleared, never stored or logged. It lives in this field
+ *  alone, so it is gone as soon as the field is: another step, a login that starts, one that is
+ *  configured. */
+function ClaudeToken({
+  busy,
+  onSave,
+}: {
+  busy: LoginJob | null;
+  /** False: it was not taken, and stays in the field. */
+  onSave: (token: string) => boolean;
+}) {
+  const [token, setToken] = useState("");
+  const save = () => {
+    const typed = token.trim();
+    if (typed && onSave(typed)) setToken("");
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        type="password"
+        autoComplete="off"
+        className={INPUT}
+        value={token}
+        placeholder="or a token from claude setup-token"
+        aria-label="Claude Code token"
+        onChange={(e) => setToken(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            save();
+          }
+        }}
+        data-test="server-login-token"
+      />
+      <button
+        type="button"
+        className={BUTTON}
+        disabled={busy !== null || token.trim() === ""}
+        data-test="server-login-token-save"
+        onClick={save}
+      >
+        {busy === "token" ? "Saving…" : "Save"}
+      </button>
+    </div>
   );
 }

@@ -236,6 +236,42 @@ fn a_link_in_the_memory_folder_is_removed_never_followed() {
     );
 }
 
+/// Security review R9: the memory folder (or one above it) became a link after its path was
+/// confined: nothing is made or removed behind it.
+#[cfg(unix)]
+#[test]
+fn a_memory_folder_swapped_for_a_link_costs_nothing_behind_it() {
+    use std::os::unix::fs::symlink;
+    let swapped = |act: &dyn Fn(&Path)| {
+        let f = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("memory/keep.md"), "keep");
+        write(&f.root.join(".writer/memory/keep.md"), "mine");
+        let (own, to) = (f.root.join(".writer"), outside.path().to_path_buf());
+        crate::commands::fs::before_rename_hook(Some(Box::new(move |_| {
+            if !own.is_symlink() {
+                fs::rename(&own, own.with_file_name("moved")).unwrap();
+                symlink(&to, &own).unwrap();
+            }
+        })));
+        act(&f.root);
+        crate::commands::fs::before_rename_hook(None);
+        assert!(f.root.join(".writer").is_symlink(), "the swap happened");
+        assert_eq!(
+            fs::read_to_string(outside.path().join("memory/keep.md")).unwrap(),
+            "keep"
+        );
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(outside.path().join("memory")).unwrap().count(),
+            1
+        );
+    };
+    swapped(&|root| assert!(delete(root, MemoryScope::Vault, None, "keep.md").is_err()));
+    swapped(&|root| assert!(forget_all(root, MemoryScope::Vault, None).is_err()));
+    swapped(&|root| assert!(prepare_dir(root, None).is_err()));
+}
+
 #[test]
 fn import_copies_only_the_matching_keys_and_never_overwrites() {
     let f = fixture();

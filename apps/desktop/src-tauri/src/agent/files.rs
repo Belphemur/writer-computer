@@ -243,12 +243,14 @@ pub fn load_parts(root: &Path, refs: &[ContextRef]) -> Result<Vec<FilePart>, Str
             FileKind::Image => attachments::max_bytes(),
             FileKind::Document => document_max_bytes(),
         };
-        let meta = std::fs::metadata(&confined.abs)
+        // one open file is measured and read, and no link is followed to it (`open_folder`)
+        let mut file = crate::open_folder::open(&confined.abs)
             .map_err(|_| format!("the file {path} is no longer there"))?;
-        if !meta.is_file() || meta.len() > cap {
+        if file.metadata().map_or(true, |m| m.len() > cap) {
             return Err(format!("the file {path} is missing or too large"));
         }
-        let bytes = std::fs::read(&confined.abs).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
         parts.push(FilePart {
             kind,
             media_type: media,

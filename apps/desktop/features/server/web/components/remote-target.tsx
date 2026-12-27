@@ -4,19 +4,29 @@
 import { useEffect, useRef, useState } from "react";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
 import { copyText } from "@/lib/copy-text";
+import { errorMessage } from "@/lib/error-message";
 import { openExternal } from "@/lib/link-activation";
 import * as ipc from "../ipc";
-import { REMOTE_STEPS } from "../lib/progress";
-import { BUTTON, DANGER, INPUT, LINK, MUTED, message } from "../lib/ui";
+import { BUTTON, DANGER, INPUT, LINK, MUTED } from "../lib/ui";
 
 /** The website's page with the same steps by hand (`apps/website/src/docs/pages.ts`). */
 const BY_HAND = "https://writer.computer/docs/server-on-another-machine/";
 
-/** How far the last run came: the check it is at, or stopped at. */
+/** The checks of another machine, in the order they run. */
+const REMOTE_STEPS: readonly { step: ipc.RemoteStep; label: string }[] = [
+  { step: "docker", label: "Docker on this computer" },
+  { step: "ssh", label: "SSH to the machine" },
+  { step: "remote-docker", label: "Docker on the machine" },
+  { step: "context", label: "Docker context" },
+  { step: "verify", label: "Docker through the context" },
+];
+
+/** How far the last run came: the check it is at, or stopped at. `refused`: it did not begin. */
 interface Checked {
   running: boolean;
   step: ipc.RemoteStep | null;
   failure: ipc.RemoteFailure | null;
+  refused?: string;
 }
 
 export function RemoteTarget({
@@ -37,7 +47,6 @@ export function RemoteTarget({
   /** `null`: the host's own name. */
   const [name, setName] = useState<string | null>(null);
   const [checked, setChecked] = useState<Checked | null>(null);
-  const [error, setError] = useState<string | null>(null);
   /** The run that is going on; a stopped one is known by not being it. */
   const runRef = useRef<string | null>(null);
   const contextName = name ?? host.trim();
@@ -63,7 +72,6 @@ export function RemoteTarget({
     const run = crypto.randomUUID();
     runRef.current = run;
     const mine = () => runRef.current === run;
-    setError(null);
     setChecked({ running: true, step: null, failure: null });
     // a run that cannot be followed still ends with its reply
     const stopListening = await ipc
@@ -92,8 +100,7 @@ export function RemoteTarget({
     } catch (e) {
       if (!mine()) return;
       runRef.current = null;
-      setChecked(null);
-      setError(message(e));
+      setChecked({ running: false, step: null, failure: null, refused: errorMessage(e) });
     } finally {
       stopListening();
     }
@@ -180,12 +187,13 @@ export function RemoteTarget({
           )}
         </div>
       </form>
-      {error && (
+      {checked?.refused ? (
         <p role="alert" className={DANGER} data-test="server-remote-error">
-          {error}
+          {checked.refused}
         </p>
+      ) : (
+        checked && <Steps checked={checked} />
       )}
-      {checked && <Steps checked={checked} />}
     </div>
   );
 }

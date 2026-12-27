@@ -54,12 +54,15 @@
 use super::events::{
     ChatSummary, FileChangeSummary, TitleSource, TurnChangesSummary, TurnFinishReason,
 };
+use super::vault_identity;
 use crate::index::patch::{self, NoteProperty, PatchError};
+use crate::open_folder::Folder;
+use crate::told_once::ToldOnce;
 use crate::vault_ops::{self, VaultOpError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -166,6 +169,9 @@ pub const PROP_BRANCHED_FROM: &str = "branched-from";
 /// overwrites them, so a stale pane cannot undo a rename or a pin made from the history list.
 const ACTION_OWNED: [&str; 5] = [K_RENAMED, K_TITLE_AUTO, K_PINNED, K_ARCHIVED_AT, K_TITLE];
 
+/// How every [`cannot_tell`] error starts, and all of it that may be logged or shown.
+pub const VAULT_UNREADABLE: &str = "the vault could not be read";
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ChatStoreError {
     #[error("{0}")]
@@ -186,6 +192,7 @@ impl ChatStoreError {
     /// the note. The store keeps only the text of an io error, so its `(os error N)` is the kind.
     pub fn save_reason(&self) -> &'static str {
         match self {
+            ChatStoreError::Io(m) if m.starts_with(VAULT_UNREADABLE) => VAULT_UNREADABLE,
             ChatStoreError::Io(m) if m.contains("(os error 28)") => "no space left",
             ChatStoreError::Io(m) if m.contains("(os error 30)") => "the disk is read-only",
             ChatStoreError::Io(m) if m.contains("(os error 13)") => "no permission to write",
@@ -1275,12 +1282,11 @@ pub fn slugify(title: &str) -> String {
 
 /// `YYYY-MM-DD-HHmm-<slug>-<id8>.md`.
 pub fn file_name(created_ms: i64, title: &str, chat_id: &str) -> String {
-    format!(
-        "{}-{}-{}.md",
-        file_stamp(created_ms),
-        slugify(title),
-        id8(chat_id)
-    )
+    name_with_slug(created_ms, &slugify(title), chat_id)
+}
+
+fn name_with_slug(created_ms: i64, slug: &str, chat_id: &str) -> String {
+    format!("{}-{slug}-{}.md", file_stamp(created_ms), id8(chat_id))
 }
 
 fn rel_string(root: &Path, abs: &Path) -> Option<String> {
@@ -1379,38 +1385,126 @@ pub fn is_chat_shaped_path(rel: &str) -> bool {
 /// other than `.chats` and `node_modules` are not entered, symlinks are not followed, and the
 /// walk is bounded.
 pub fn all_chat_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(own) = confine_chat(root, VAULT_CHATS_DIR) {
-        if own.is_dir() {
-            out.push(own);
+    walk_chat_dirs(root, &mut Problem::default())
+}
+
+/// The first thing a look through the vault could not read. A lookup that found the note, or that
+/// only wants what is readable, ignores it; [`is_gone`] does not.
+#[derive(Default)]
+struct Problem {
+    first: Option<ChatStoreError>,
+    /// It was in a chats folder or in what may be the note itself, not in a folder on the way.
+    in_chats: bool,
+}
+
+impl Problem {
+    fn note(&mut self, detail: impl std::fmt::Display) {
+        self.first.get_or_insert_with(|| cannot_tell(detail));
+    }
+
+    fn note_in_chats(&mut self, detail: impl std::fmt::Display) {
+        self.note(detail);
+        self.in_chats = true;
+    }
+
+    /// What was met on the way concerns every chat that was looked for on it.
+    fn add(&mut self, way: &Problem) {
+        if self.first.is_none() {
+            self.first.clone_from(&way.first);
         }
+        self.in_chats |= way.in_chats;
+    }
+}
+
+/// The answer when the vault cannot say whether a note exists: never `NotFound`.
+fn cannot_tell(detail: impl std::fmt::Display) -> ChatStoreError {
+    ChatStoreError::Io(format!("{VAULT_UNREADABLE}: {detail}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread walked a vault for its chats folders.
+    pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`MAX_WALK_DIRS`] for this thread's walks.
+    pub(crate) static WALK_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The folder a file system makes at the root of a disk: nobody's note, and only root may read it.
+const LOST_AND_FOUND: &str = "lost+found";
+
+/// [`all_chat_dirs`], noting in `problem` every folder it could not list. A subfolder that
+/// vanished during the walk is no problem; the vault's own folder is.
+fn walk_chat_dirs(root: &Path, problem: &mut Problem) -> Vec<PathBuf> {
+    let limit = MAX_WALK_DIRS;
+    #[cfg(test)]
+    let limit = {
+        WALKS.set(WALKS.get() + 1);
+        WALK_LIMIT.get().unwrap_or(limit)
+    };
+    let mut out = Vec::new();
+    match confine_chat(root, VAULT_CHATS_DIR) {
+        Ok(own) => {
+            if own.is_dir() {
+                out.push(own);
+            }
+        }
+        Err(e) => problem.note_in_chats(e),
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
         visited += 1;
-        if visited > MAX_WALK_DIRS {
-            log::warn!("agent chats: directory walk stopped at {MAX_WALK_DIRS} folders");
+        if visited > limit {
+            static TOLD: ToldOnce = ToldOnce::new();
+            if TOLD.first(root) {
+                log::warn!("agent chats: directory walk stopped at {limit} folders");
+            }
+            problem.note("too many folders");
             break;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                if depth == 0 || e.kind() != std::io::ErrorKind::NotFound {
+                    problem.note(e);
+                }
+                continue;
+            }
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    problem.note(e);
+                    continue;
+                }
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    problem.note(e);
+                    continue;
+                }
+            };
             if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
             let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let shown = name.to_string_lossy();
             if name == PROJECT_CHATS_DIR {
-                if let Ok(chats) = confine_chat_abs(root, &entry.path()) {
-                    out.push(chats);
+                match confine_chat_abs(root, &entry.path()) {
+                    Ok(chats) => out.push(chats),
+                    Err(e) => problem.note_in_chats(e),
                 }
-            } else if crate::vault_ops::is_hidden_name(name) {
+            } else if crate::vault_ops::is_hidden_name(&shown) || name == LOST_AND_FOUND {
                 continue;
+            } else if name.to_str().is_none() {
+                problem.note("a folder whose name is not UTF-8");
             } else if depth < MAX_WALK_DEPTH {
                 stack.push((entry.path(), depth + 1));
+            } else {
+                problem.note("folders too deep");
             }
         }
     }
@@ -1426,7 +1520,32 @@ fn cache() -> &'static Mutex<HashMap<(PathBuf, String), PathBuf>> {
     CACHE.get_or_init(Default::default)
 }
 
+/// The chats this process deleted itself: proof for [`is_gone`] whatever the vault looks like now.
+fn deleted_here() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static DELETED: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    DELETED.get_or_init(Default::default)
+}
+
 fn remember(root: &Path, id: &str, abs: &Path) {
+    seen_in(root, &[id]);
+    remember_location(root, id, abs);
+}
+
+/// The notes of `ids` were seen in the vault: its folder is the one the chats are in.
+fn seen_in(root: &Path, ids: &[&str]) {
+    vault_identity::saw(root, ids, || shows_entries(root).is_ok_and(|shown| shown));
+}
+
+/// The chats a server is bound to, told before any note is read: a folder that shows nothing of the
+/// user's and none of these is not taken for the vault (`vault_identity`).
+pub fn expect_chats<'a>(root: &Path, ids: impl Iterator<Item = &'a str>) {
+    vault_identity::expect(root, ids);
+}
+
+fn remember_location(root: &Path, id: &str, abs: &Path) {
+    deleted_here()
+        .lock()
+        .remove(&(root.to_path_buf(), id.to_string()));
     if let Some(map) = MISSING_HINTS.lock().as_mut() {
         map.remove(&(root.to_path_buf(), id.to_string()));
     }
@@ -1457,7 +1576,7 @@ fn write_lock() -> &'static Mutex<()> {
 
 fn read_head(path: &Path, max: usize) -> std::io::Result<String> {
     let mut buf = Vec::with_capacity(max.min(4096));
-    std::fs::File::open(path)?
+    crate::open_folder::open(path)?
         .take(max as u64)
         .read_to_end(&mut buf)?;
     // A cut can land inside a multi-byte character: drop the partial tail.
@@ -1563,6 +1682,7 @@ pub fn list(root: &Path, opts: &ListOptions) -> Result<Vec<ChatSummary>> {
         .map(str::to_lowercase)
         .collect();
     let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut skipped = 0usize;
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1581,7 +1701,8 @@ pub fn list(root: &Path, opts: &ListOptions) -> Result<Vec<ChatSummary>> {
                         skipped += 1;
                         continue;
                     }
-                    remember(root, &meta.chat_id, &path);
+                    remember_location(root, &meta.chat_id, &path);
+                    seen.push(meta.chat_id.clone());
                     if (opts.include_archived || meta.archived_at.is_none())
                         && matches_query(&meta, &words)
                     {
@@ -1591,6 +1712,10 @@ pub fn list(root: &Path, opts: &ListOptions) -> Result<Vec<ChatSummary>> {
                 _ => skipped += 1,
             }
         }
+    }
+    if !seen.is_empty() {
+        // once for the list, not once for each note
+        seen_in(root, &seen.iter().map(String::as_str).collect::<Vec<_>>());
     }
     if skipped > 0 {
         log::warn!("agent chats: skipped {skipped} unreadable notes while listing");
@@ -1643,80 +1768,248 @@ fn take_missing_hint(root: &Path, chat_id: &str) -> bool {
         .is_some_and(|at| at.elapsed() < MISSING_HINT_TTL)
 }
 
-/// The note of `chat_id`, or `None`. Uses the location cache, then the vault's own chats folder,
-/// then a walk; candidates are matched by the `-<id8>.md` suffix and confirmed by the id in the
-/// frontmatter.
+/// The note of `chat_id`, or `None` when none is readable here: a new chat, a deleted one, or a
+/// vault that cannot be read. Whoever acts on a chat being deleted asks [`is_gone`].
 pub fn find(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
-    check_id(chat_id)?;
-    let cached = cache()
-        .lock()
-        .get(&(root.to_path_buf(), chat_id.to_string()))
-        .cloned();
-    if let Some(p) = cached {
-        if let Ok(safe) = confine_chat_abs(root, &p) {
-            if safe.is_file() {
-                log::debug!(target: "agent", "agent: chat {} found in the location cache", id8(chat_id));
-                return Ok(Some(safe));
-            }
-        }
-        forget(root, chat_id);
+    Ok(look_up(root, chat_id)?.at)
+}
+
+/// [`find`] for who would write a note where none is: an error when a chats folder, or a note that
+/// may be this chat's, cannot be read, so a copy that is there is never taken for none.
+pub fn find_readable(root: &Path, chat_id: &str) -> Result<Option<PathBuf>> {
+    let Sought { at, problem, .. } = look_up(root, chat_id)?;
+    match problem.first {
+        Some(e) if at.is_none() && problem.in_chats => Err(e),
+        _ => Ok(at),
     }
+}
+
+/// Whether the vault's folder shows at least one entry that is not hidden. Writer's own folders
+/// (`.writer`, `.agents`) prove nothing, because a running host makes them again in the empty
+/// folder an unmounted disk leaves behind. A link in the vault's place is not read through.
+fn shows_entries(root: &Path) -> Result<bool> {
+    let names = Folder::open(root)
+        .and_then(|folder| folder.names())
+        .map_err(cannot_tell)?;
+    Ok(names.iter().any(|name| {
+        let name = name.to_string_lossy();
+        !crate::vault_ops::is_hidden_name(&name) && name != LOST_AND_FOUND
+    }))
+}
+
+/// Whether the vault can be told from an empty mount point: its folder is listed, and shows an
+/// entry that is not hidden or is the very folder chats were seen in ([`vault_identity`]: a fresh
+/// vault holds nothing but chats).
+pub fn vault_is_readable(root: &Path) -> Result<()> {
+    if shows_entries(root)? || vault_identity::is_known(root) {
+        return Ok(());
+    }
+    Err(cannot_tell("the folder is empty"))
+}
+
+/// What one look through the vault says about a chat.
+#[derive(Debug, Clone)]
+pub enum Whereabouts {
+    At(PathBuf),
+    /// It was deleted.
+    Gone,
+    /// Nobody knows: the vault, or a part of it, could not be read.
+    Unknown(ChatStoreError),
+}
+
+/// Where the notes of `chat_ids` are, in their order, from one look through the vault however many
+/// are missing. The one rule for "this chat was deleted": only when the vault and every chats folder
+/// in it were read and the note is in none of them, or when Writer deleted it itself. A missing
+/// vault folder, an empty one that is not the vault's ([`vault_is_readable`]), a folder that cannot
+/// be listed and a note that may be the chat's but cannot be read say nothing, so nothing may be
+/// announced, left or dropped.
+pub fn whereabouts(root: &Path, chat_ids: &[&str]) -> Vec<Whereabouts> {
+    let sought = look_up_all(root, chat_ids);
+    // after the look, so a disk that went away during it is seen; only when a chat is missing
+    let mut readable: Option<Result<()>> = None;
+    sought
+        .into_iter()
+        .map(|s| {
+            if let Some(path) = s.at {
+                return Whereabouts::At(path);
+            }
+            if deleted_here()
+                .lock()
+                .contains(&(root.to_path_buf(), s.id.to_string()))
+            {
+                return Whereabouts::Gone;
+            }
+            if let Some(problem) = s.problem.first {
+                return Whereabouts::Unknown(problem);
+            }
+            match readable.get_or_insert_with(|| vault_is_readable(root)) {
+                Ok(()) => Whereabouts::Gone,
+                Err(e) => Whereabouts::Unknown(e.clone()),
+            }
+        })
+        .collect()
+}
+
+/// Whether the chat was deleted ([`whereabouts`]); an error when nobody knows.
+pub fn is_gone(root: &Path, chat_id: &str) -> Result<bool> {
+    match whereabouts(root, &[chat_id]).remove(0) {
+        Whereabouts::At(_) => Ok(false),
+        Whereabouts::Gone => Ok(true),
+        Whereabouts::Unknown(e) => Err(e),
+    }
+}
+
+/// `error` of a read or a write of an existing chat, with `NotFound` kept only when the note
+/// [`is_gone`]; otherwise the vault could not be read, which is worth another try.
+pub fn confirm_gone(root: &Path, chat_id: &str, error: ChatStoreError) -> ChatStoreError {
+    if !matches!(error, ChatStoreError::NotFound(_)) {
+        return error;
+    }
+    match is_gone(root, chat_id) {
+        Ok(true) => error,
+        Ok(false) => cannot_tell("the note is there again"),
+        Err(e) => e,
+    }
+}
+
+/// A chat being looked for.
+struct Sought<'a> {
+    id: &'a str,
+    /// The end of its note's file name.
+    suffix: String,
+    at: Option<PathBuf>,
+    /// What could not be read while it was looked for. Says something only when it was not found.
+    problem: Problem,
+}
+
+/// [`find`] with what could not be read.
+fn look_up<'a>(root: &Path, chat_id: &'a str) -> Result<Sought<'a>> {
+    check_id(chat_id)?;
+    Ok(look_up_all(root, &[chat_id]).remove(0))
+}
+
+/// Looks for the notes of `chat_ids` in one pass: the location cache, then the vault's own chats
+/// folder, then one walk for all that are left; candidates are matched by the `-<id8>.md` suffix
+/// and confirmed by the id in the frontmatter.
+fn look_up_all<'a>(root: &Path, chat_ids: &[&'a str]) -> Vec<Sought<'a>> {
+    let mut sought: Vec<Sought<'a>> = chat_ids
+        .iter()
+        .map(|id| {
+            let mut s = Sought {
+                id,
+                suffix: format!("-{}.md", id8(id)),
+                at: None,
+                problem: Problem::default(),
+            };
+            match check_id(id) {
+                Ok(()) => s.at = cached_note(root, id),
+                Err(e) => s.problem.first = Some(e),
+            }
+            s
+        })
+        .collect();
     let began = std::time::Instant::now();
-    let suffix = format!("-{}.md", id8(chat_id));
+    let mut way = Problem::default();
+    let left = |sought: &[Sought]| sought.iter().any(Sought::is_open);
     // The vault's own chats folder first (cheap; a vault-root chat lives only there), then the
     // project chats folders found by the walk (C8: no full vault walk for the common case).
     // A symlinked or unreadable vault chats folder is refused, not an error for the lookup:
     // find keeps to the vault's own folder and the project folders the walk reaches safely.
     let own = chats_dir(root, None).ok();
-    log::debug!(target: "agent", "agent: chat {} not cached, trying the vault chats folder", id8(chat_id));
-    let scan = |dir: &Path| -> Option<PathBuf> {
-        let entries = std::fs::read_dir(dir).ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_str().is_some_and(|n| n.ends_with(&suffix)) {
+    if let Some(own) = own.as_ref().filter(|_| left(&sought)) {
+        scan_chats(root, own, &mut sought, &mut way);
+    }
+    if left(&sought) {
+        let dirs = walk_chat_dirs(root, &mut way);
+        for dir in dirs.iter().filter(|d| Some(*d) != own.as_ref()) {
+            if !left(&sought) {
+                break;
+            }
+            scan_chats(root, dir, &mut sought, &mut way);
+        }
+        log::debug!(
+            target: "agent",
+            "agent: looked for {} chat(s) in {} chats folder(s) in {}ms",
+            chat_ids.len(),
+            dirs.len(),
+            began.elapsed().as_millis()
+        );
+    }
+    for s in &mut sought {
+        s.problem.add(&way);
+    }
+    sought
+}
+
+impl Sought<'_> {
+    /// Still to be looked for (an id that is none is not).
+    fn is_open(&self) -> bool {
+        self.at.is_none() && is_valid_chat_id(self.id)
+    }
+}
+
+/// The note's place from the location cache, when it is still there.
+fn cached_note(root: &Path, chat_id: &str) -> Option<PathBuf> {
+    let path = cache()
+        .lock()
+        .get(&(root.to_path_buf(), chat_id.to_string()))
+        .cloned()?;
+    let safe = confine_chat_abs(root, &path).ok().filter(|p| p.is_file());
+    if safe.is_none() {
+        forget(root, chat_id);
+    }
+    safe
+}
+
+/// One chats folder for [`look_up_all`]: what keeps it from being listed is noted in `way`, what
+/// keeps a note from being read in the chat it may be of.
+fn scan_chats(root: &Path, dir: &Path, sought: &mut [Sought<'_>], way: &mut Problem) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                way.note_in_chats(e);
+            }
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                way.note_in_chats(e);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        for s in sought.iter_mut().filter(|s| s.is_open()) {
+            if !name.ends_with(&s.suffix) {
                 continue;
             }
             if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                s.problem.note_in_chats("the note is not a file");
                 continue;
             }
-            let path = entry.path();
-            let Ok(path) = confine_chat_abs(root, &path) else {
-                continue;
-            };
-            if let Ok(Some(meta)) = read_meta(&path) {
-                if meta.chat_id.eq_ignore_ascii_case(chat_id) {
-                    return Some(path);
+            let path = match confine_chat_abs(root, &entry.path()) {
+                Ok(path) => path,
+                Err(e) => {
+                    s.problem.note_in_chats(e);
+                    continue;
                 }
+            };
+            match read_meta(&path) {
+                Ok(Some(meta)) if meta.chat_id.eq_ignore_ascii_case(s.id) => {
+                    remember(root, s.id, &path);
+                    s.at = Some(path);
+                }
+                // another chat whose id starts the same
+                Ok(Some(_)) => {}
+                Ok(None) => s.problem.note_in_chats("a note with no chat id"),
+                Err(e) => s.problem.note_in_chats(e),
             }
         }
-        None
-    };
-    if let Some(own) = &own {
-        if let Some(path) = scan(own) {
-            remember(root, chat_id, &path);
-            log::debug!(target: "agent", "agent: chat {} found in the vault chats folder in {}ms", id8(chat_id), began.elapsed().as_millis());
-            return Ok(Some(path));
-        }
     }
-    let dirs: Vec<PathBuf> = all_chat_dirs(root)
-        .into_iter()
-        .filter(|d| Some(d) != own.as_ref())
-        .collect();
-    log::debug!(
-        target: "agent",
-        "agent: chat {} not in the vault folder, looking in {} project folder(s) ({}ms so far)",
-        id8(chat_id),
-        dirs.len(),
-        began.elapsed().as_millis()
-    );
-    for dir in dirs {
-        if let Some(path) = scan(&dir) {
-            remember(root, chat_id, &path);
-            log::debug!(target: "agent", "agent: chat {} found by the walk in {}ms", id8(chat_id), began.elapsed().as_millis());
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
 }
 
 fn require(root: &Path, chat_id: &str) -> Result<PathBuf> {
@@ -2068,7 +2361,8 @@ pub fn adopt_owned_handoff(
         ));
     }
     let _guard = write_lock().lock();
-    let abs = match find(root, chat_id)? {
+    let existing = find(root, chat_id)?;
+    let abs = match existing {
         Some(a) => {
             let disk = read_whole(&a)?;
             let disk_meta = meta_from_text(&disk)?
@@ -2104,19 +2398,18 @@ pub fn adopt_owned_handoff(
                     return Err(ownership_changed(&disk_meta));
                 }
             }
+            let a = confine_chat_abs(root, &a)?;
+            write_exact(root, &a, markdown, on_write)?;
             a
         }
-        None => {
-            let props = chat_properties(markdown)?;
-            let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-            if let Some(dir) = abs.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            abs
-        }
+        None => create_chat_note(
+            root,
+            &meta,
+            markdown,
+            vault_ops::Origin::Mechanical,
+            on_write,
+        )?,
     };
-    let abs = confine_chat_abs(root, &abs)?;
-    write_exact(root, &abs, markdown, on_write)?;
     remember(root, chat_id, &abs);
     finish(root, &abs)
 }
@@ -2463,16 +2756,75 @@ fn cut_body_front(text: &str, body_start: usize, head: &str, max: usize) -> Stri
     format!("{}{}{TRUNCATED_TAIL}", head, &text[start..])
 }
 
-fn target_path(
+/// Whether a new note may be put into the folder at `root`: not when the vault is not there now (its
+/// folder is gone, or the empty mount point of an unplugged disk is in its place). A note written
+/// there is hidden when the disk comes back, and its chat then reads as deleted.
+fn vault_is_here(root: &Path) -> Result<()> {
+    Folder::open(root).map_err(cannot_tell)?;
+    if vault_identity::is_stranger(root) && !shows_entries(root)? {
+        return Err(cannot_tell("another folder is in its place"));
+    }
+    Ok(())
+}
+
+/// Makes the note of a chat that has none, its chats folder with it when missing, and answers where.
+/// Never over another file: a name that is taken (by another chat with the same start of its id, or
+/// by a note that lost the front matter naming its chat) gets a number after the slug, before the id
+/// a lookup finds the note by. The path is confined with its links resolved; one that appears on the
+/// way since is an error, never followed. An error while the vault is away ([`vault_is_here`]).
+fn create_chat_note(
     root: &Path,
-    props: &[NoteProperty],
-    meta_created: i64,
-    title: &str,
-    id: &str,
+    meta: &ChatMeta,
+    text: &str,
+    origin: vault_ops::Origin,
+    on_write: OnWrite,
 ) -> Result<PathBuf> {
-    let project = prop_str(props, K_PROJECT_PATH);
+    vault_is_here(root)?;
+    let project = prop_str(&chat_properties(text)?, K_PROJECT_PATH);
     let dir = chats_dir(root, project.as_deref())?;
-    Ok(dir.join(file_name(meta_created, title, id)))
+    let slug = slugify(&meta.title);
+    vault_ops::first_free(&slug, vault_ops::Numbering::FromTwo, |slug| {
+        let slug = slug.replace(' ', "-");
+        let abs = dir.join(name_with_slug(meta.created_at, &slug, &meta.chat_id));
+        #[cfg(test)]
+        crate::commands::fs::run_before_rename(&abs);
+        if vault_ops::taken(&abs) {
+            let there = read_meta(&abs).ok().flatten();
+            if there.is_some_and(|m| m.chat_id.eq_ignore_ascii_case(&meta.chat_id)) {
+                // it came since the chat was looked for: the next try finds it
+                return Err(cannot_tell("the note is there again"));
+            }
+            return Ok(None);
+        }
+        let abs = confine_chat_abs(root, &abs)?;
+        let rel = rel_string(root, &abs)
+            .ok_or_else(|| ChatStoreError::Invalid("a chat path is outside the vault".into()))?;
+        let made = match origin {
+            vault_ops::Origin::Edit => {
+                let mut bound = |stamped: String| bounded_write(&abs, &stamped, on_write);
+                vault_ops::create_note_shaped(root, &rel, &abs, text, Some(&mut bound))?.is_some()
+            }
+            vault_ops::Origin::Mechanical => {
+                on_write.wrote(&abs);
+                vault_ops::create_bytes_mechanical(root, &rel, &abs, text.as_bytes())?
+            }
+        };
+        Ok(made.then_some(abs))
+    })
+}
+
+/// The text a note's write commits, bounded after the stamp added its keys. The own-write marker is
+/// recorded only once the bound accepts the text (a refusal writes nothing), still before the file
+/// changes.
+fn bounded_write(
+    abs: &Path,
+    stamped: &str,
+    on_write: OnWrite,
+) -> std::result::Result<String, VaultOpError> {
+    let bounded =
+        bound_note(stamped, MAX_NOTE_BYTES).map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+    on_write.wrote(abs);
+    Ok(bounded)
 }
 
 /// Write the pane's note. `markdown` is a full note (frontmatter and body) produced by
@@ -2764,29 +3116,18 @@ pub fn save_with_device(
     let text = finish_newline(&text);
     let meta =
         meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+    let edit = vault_ops::Origin::Edit;
     let abs = match existing {
-        Some(a) => a,
-        None => {
-            let props = chat_properties(&text)?;
-            let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-            if let Some(dir) = abs.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
+        Some(a) => {
+            let abs = confine_chat_abs(root, &a)?;
+            let mut bound = |stamped: String| {
+                bounded_write(&abs, &stamped, on_write).map(|b| keep_unchanged_stamp(&abs, b))
+            };
+            vault_ops::write_note_at_shaped(root, &abs, &text, edit, &mut bound)?;
             abs
         }
+        None => create_chat_note(root, &meta, &text, edit, on_write)?,
     };
-    let abs = confine_chat_abs(root, &abs)?;
-    // bound after the stamp added its keys, so the saved note (front matter included) fits;
-    // the own-write marker is recorded only once the bound accepts the text (a refusal writes
-    // nothing), still before the file mutation itself
-    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
-        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
-            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
-        let bounded = keep_unchanged_stamp(&abs, bounded);
-        on_write.wrote(&abs);
-        Ok(bounded)
-    };
-    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
     remember(root, chat_id, &abs);
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));
@@ -2874,22 +3215,9 @@ pub fn create_owned(
             "the new chat note is not owned by this device".into(),
         ));
     }
-    let props = chat_properties(&text)?;
-    let abs = target_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-    if let Some(dir) = abs.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let abs = confine_chat_abs(root, &abs)?;
-    let window = on_write.window();
-    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
-        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
-            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
-        on_write.wrote(&abs);
-        Ok(bounded)
-    };
-    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
+    let abs = create_chat_note(root, &meta, &text, vault_ops::Origin::Edit, on_write)?;
     remember(root, chat_id, &abs);
-    set_baseline(root, chat_id, window, body_of(&markdown));
+    set_baseline(root, chat_id, on_write.window(), body_of(&markdown));
     Ok(meta)
 }
 
@@ -2907,7 +3235,7 @@ fn timestamp_free(text: &str) -> Option<String> {
 /// keys differ, so re-saving the same oversized chat that retains exactly the same content does
 /// not advance `updated_at`; `bounded` itself when the retained content changed.
 fn keep_unchanged_stamp(abs: &Path, bounded: String) -> String {
-    let Ok(disk) = std::fs::read_to_string(abs) else {
+    let Ok(disk) = vault_ops::read_text(abs) else {
         return bounded;
     };
     let same = timestamp_free(&bounded)
@@ -3109,7 +3437,7 @@ pub enum ChatAction {
 }
 
 /// Apply an action. Returns the updated summary, `None` after a delete. `permanent` skips the
-/// system Trash (tests, and callers that must not play the Finder trash sound).
+/// trash (`open_folder::trash`); only tests ask for it.
 #[cfg(test)]
 pub fn action(
     root: &Path,
@@ -3182,13 +3510,12 @@ fn apply_action(
     match action {
         ChatAction::Delete => {
             on_write.wrote(&abs);
-            crate::commands::fs::delete_entry_with(
-                abs.to_str()
-                    .ok_or_else(|| ChatStoreError::Invalid("path is not valid UTF-8".into()))?,
-                permanent,
-            )
-            .map_err(|e| ChatStoreError::Io(e.to_string()))?;
+            crate::commands::fs::delete_resolved(&abs, permanent)
+                .map_err(|e| ChatStoreError::Io(e.to_string()))?;
             forget(root, chat_id);
+            deleted_here()
+                .lock()
+                .insert((root.to_path_buf(), chat_id.to_string()));
             Ok(None)
         }
         ChatAction::Rename => set_title(

@@ -38,7 +38,7 @@ const REDACTED: &str = "[redacted]";
 /// no desktop keychain copy is kept, only `features.server.host-tokens` is stored locally).
 pub(crate) type TokenHandler = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginOutput {
     pub login_id: String,
@@ -46,7 +46,7 @@ pub struct LoginOutput {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginFinished {
     pub login_id: String,

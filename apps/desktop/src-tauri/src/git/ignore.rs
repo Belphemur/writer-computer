@@ -6,6 +6,7 @@
 use std::io;
 use std::path::Path;
 
+pub const FILE: &str = ".gitignore";
 pub const BEGIN: &str = "# writer:begin";
 pub const END: &str = "# writer:end";
 
@@ -16,6 +17,7 @@ pub const LINES: &[&str] = &[
     ".writer/index/",
     ".writer/cache/",
     ".writer/git/",
+    ".writer/trash/",
     ".trash/",
     "node_modules/",
     ".DS_Store",
@@ -122,14 +124,13 @@ pub(super) fn block_lines(text: &str) -> Vec<&str> {
 
 /// Adds `line` to the managed block (once). The block is written first when the file has none.
 pub fn add_line(root: &Path, line: &str) -> io::Result<()> {
-    let path = root.join(".gitignore");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = super::read_rules(root, FILE)?;
     let current = apply(&existing);
     if extras(&current).iter().any(|l| l == line) {
         return if current == existing {
             Ok(())
         } else {
-            std::fs::write(&path, current)
+            super::write_rules(root, FILE, &current)
         };
     }
     let lines: Vec<&str> = current.split_inclusive('\n').collect();
@@ -141,7 +142,7 @@ pub fn add_line(root: &Path, line: &str) -> io::Result<()> {
     out.push_str(line);
     out.push('\n');
     out.push_str(&lines[end..].concat());
-    std::fs::write(path, out)
+    super::write_rules(root, FILE, &out)
 }
 
 /// Can `line` be a `.gitignore` line that means exactly this path? A control character, a leading
@@ -161,12 +162,7 @@ pub fn is_literal_line(line: &str) -> bool {
 /// ([`crate::git::api::IGNORE_LINES`]); it never creates the block, and writes nothing when there
 /// are no lines and none of ours to drop. Returns whether the file changed.
 pub fn set_skill_links(root: &Path, lines: &[String]) -> io::Result<bool> {
-    let path = root.join(".gitignore");
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    let existing = super::read_rules(root, FILE)?;
     // never creates the block: with nothing to add and no line of ours to drop, the file is
     // not touched, and without a block there is nothing to extend
     if !has_block(&existing)
@@ -193,7 +189,7 @@ pub fn set_skill_links(root: &Path, lines: &[String]) -> io::Result<bool> {
     if updated == existing {
         return Ok(false);
     }
-    std::fs::write(&path, updated)?;
+    super::write_rules(root, FILE, &updated)?;
     Ok(true)
 }
 
@@ -204,17 +200,12 @@ pub fn has_block(text: &str) -> bool {
 
 /// Writes the block into `<root>/.gitignore`; returns whether the file changed.
 pub fn ensure(root: &Path) -> io::Result<bool> {
-    let path = root.join(".gitignore");
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    let existing = super::read_rules(root, FILE)?;
     let updated = apply(&existing);
     if updated == existing {
         return Ok(false);
     }
-    std::fs::write(&path, updated)?;
+    super::write_rules(root, FILE, &updated)?;
     Ok(true)
 }
 

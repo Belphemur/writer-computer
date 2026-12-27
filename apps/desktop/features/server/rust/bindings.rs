@@ -1,5 +1,5 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
-use super::{commands, remote_setup, update};
+use super::{commands, connections, login, remote_setup, update};
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
 
@@ -8,13 +8,19 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .plugin_name("server")
         .dangerously_cast_bigints_to_number()
         .disable_serde_phases()
-        .typ::<commands::StartProgress>()
-        .typ::<remote_setup::RemoteProgress>()
         .constant("dataVolume", commands::DATA_VOLUME)
         .constant("vaultVolume", commands::VAULT_VOLUME)
+        // the payloads of the feature's events
+        .typ::<commands::StartProgress>()
+        .typ::<remote_setup::RemoteProgress>()
+        .typ::<login::LoginOutput>()
+        .typ::<login::LoginFinished>()
+        .typ::<connections::FollowEventPayload>()
+        .typ::<connections::FollowResyncPayload>()
+        .typ::<connections::ConnectionStatusPayload>()
         .commands(collect_commands![
             commands::server_hosts_list::<Wry>,
-            commands::server_host_add::<Wry>,
+            commands::server_setups::<Wry>,
             commands::server_host_update::<Wry>,
             commands::server_host_remove::<Wry>,
             commands::server_test_connection::<Wry>,
@@ -28,6 +34,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_credentials_status::<Wry>,
             commands::server_credentials_put::<Wry>,
             commands::server_credentials_delete::<Wry>,
+            commands::server_secrets_list::<Wry>,
+            commands::server_secret_enter::<Wry>,
+            commands::server_secrets_delete::<Wry>,
             commands::server_forward_login::<Wry>,
             commands::server_login_start::<Wry>,
             commands::server_login_input::<Wry>,
@@ -36,6 +45,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             remote_setup::server_remote_check::<Wry>,
             remote_setup::server_remote_cancel::<Wry>,
             commands::server_start_and_pair::<Wry>,
+            commands::server_stop_setup::<Wry>,
             commands::server_start_host::<Wry>,
             commands::server_stop_host::<Wry>,
             commands::server_remove_host::<Wry>,

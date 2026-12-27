@@ -8,7 +8,9 @@ import { commands } from "./bindings";
 
 /** The volumes of a server that is set up here: its data, and its vault when no folder is given. */
 export { dataVolume, vaultVolume } from "./bindings";
+
 export type HostRecord = wire.HostRecord;
+export type HostSummary = wire.HostSummary;
 export type HostPatch = wire.HostPatch;
 export type HostCheck = wire.HostCheck;
 export type HostInfo = wire.HostInfo;
@@ -39,15 +41,14 @@ export type GatewayLoginReply = wire.GatewayLoginReply;
 export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
+export type ListedSecret = wire.ListedSecret;
 
 export const hostsList = () => commands.serverHostsList();
-export const hostAdd = (
-  host: wire.HostRecord,
-  token: string | null = null,
-  pin: string | null = null,
-) => commands.serverHostAdd(host, token, pin);
+/** The Docker contexts a new server is being set up in, which has no row in `hostsList` yet. */
+export const setups = () => commands.serverSetups();
 export const hostUpdate = (id: string, patch: wire.HostPatch) =>
   commands.serverHostUpdate(id, patch);
+/** Forgets the host here and leaves the server alone; the app asks, as for `removeHost`. */
 export const hostRemove = (id: string) => commands.serverHostRemove(id);
 export const testConnection = (id: string) => commands.serverTestConnection(id);
 export const hostInfo = (id: string) => commands.serverInfo(id);
@@ -71,37 +72,31 @@ export const credentialsPut = (id: string, backend: string, kind: string, value:
   commands.serverCredentialsPut(id, backend, kind, value);
 export const credentialsDelete = (id: string, backend: string) =>
   commands.serverCredentialsDelete(id, backend);
+export const secretsList = (id: string) => commands.serverSecretsList(id);
+/** Opens the secret-entry window for a name the host lists; the window sends the value to the host
+ *  and tells `secret-entry:done`. */
+export const secretEnter = (id: string, name: string) => commands.serverSecretEnter(id, name);
+export const secretsDelete = (id: string, name: string) => commands.serverSecretsDelete(id, name);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
 export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);
 export const loginInput = (loginId: string, line: string) =>
   commands.serverLoginInput(loginId, line);
 export const loginStop = (loginId: string) => commands.serverLoginStop(loginId);
-export interface LoginOutputPayload {
-  loginId: string;
-  stream: "stdout" | "stderr";
-  text: string;
-}
-export interface LoginFinishedPayload {
-  loginId: string;
-  backend: string;
-  ok: boolean;
-  error: string | null;
-}
+export type LoginOutput = wire.LoginOutput;
+export type LoginFinished = wire.LoginFinished;
+export type StartOf = wire.StartOf;
 const setupEvents = featureEvents<{
-  "login-output": LoginOutputPayload;
-  "login-finished": LoginFinishedPayload;
+  "login-output": wire.LoginOutput;
+  "login-finished": wire.LoginFinished;
   "start-progress": wire.StartProgress;
   "remote-progress": wire.RemoteProgress;
+  "hosts-changed": null;
 }>(manifest.id);
-export const listenLoginOutput = (fn: (p: LoginOutputPayload) => void) =>
+export const listenLoginOutput = (fn: (p: wire.LoginOutput) => void) =>
   setupEvents.listen("login-output", fn);
-export const listenLoginFinished = (fn: (p: LoginFinishedPayload) => void) =>
+export const listenLoginFinished = (fn: (p: wire.LoginFinished) => void) =>
   setupEvents.listen("login-finished", fn);
-/** What "Start and pair" (no `host`) or the update of `host` is doing now. Starting a stopped
- *  server (`startHost`) sends none. */
-export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
-  setupEvents.listen("start-progress", fn);
 export const listenRemoteProgress = (fn: (p: wire.RemoteProgress) => void) =>
   setupEvents.listen("remote-progress", fn);
 export const remoteCheck = (run: string, input: wire.RemoteInput) =>
@@ -109,15 +104,33 @@ export const remoteCheck = (run: string, input: wire.RemoteInput) =>
 export const remoteCancel = (run: string) => commands.serverRemoteCancel(run);
 export const updateInfo = (id: string) => commands.serverUpdateInfo(id);
 export const updateHost = (id: string) => commands.serverUpdateHost(id);
+export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
+  setupEvents.listen("start-progress", fn);
+/** The stored servers changed, or an operation on one began or ended (`HostSummary.operation`). */
+export const listenHostsChanged = (fn: () => void) => setupEvents.listen("hosts-changed", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
+/** Null: the user stopped it (`stopSetup`). */
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);
+/** Ends the setup that runs in this Docker context; its container goes with it. */
+export const stopSetup = (context: string | null) => commands.serverStopSetup(context);
+/** Null: the user stopped it meanwhile (`stopHost`). */
 export const startHost = (id: string) => commands.serverStartHost(id);
+/** Also ends a start of it that runs. */
 export const stopHost = (id: string) => commands.serverStopHost(id);
+/** The app asks first, then says how it ended: `removed`, `kept` (the user said no) or `failed` (it
+ *  began, and what it names may be half gone). Null: the user is being asked about it already. A
+ *  rejection is a refusal: nothing was removed. The question says what happens to the chats that wait
+ *  to be delivered to it: they are this computer's again, except those of a vault that cannot be read
+ *  in full, which stay as they are. */
 export const removeHost = (id: string, deleteVolumes: boolean) =>
   commands.serverRemoveHost(id, deleteVolumes);
 
-export const followSubscribe = (hostId: string, chatId: string, afterSeq: number | null = null) =>
-  commands.serverFollowSubscribe(hostId, chatId, afterSeq);
+export const followSubscribe = (
+  hostId: string,
+  chatId: string,
+  afterSeq: number | null = null,
+  stream: string | null = null,
+) => commands.serverFollowSubscribe(hostId, chatId, afterSeq, stream);
 export const followUnsubscribe = (hostId: string, subscriptionId: number) =>
   commands.serverFollowUnsubscribe(hostId, subscriptionId);
 export const chatRead = (hostId: string, chatId: string) => commands.serverChatRead(hostId, chatId);
@@ -152,33 +165,13 @@ export const gatewayVerificationAccept = (hostId: string, flowId: string) =>
 export const gatewayVerificationReject = (hostId: string, flowId: string) =>
   commands.serverGatewayVerificationReject(hostId, flowId);
 
-export interface FollowEventPayload {
-  hostId: string;
-  subscriptionId: number;
-  seq: number;
-  event: wire.AgentEvent;
-}
-export interface FollowResyncPayload {
-  hostId: string;
-  subscriptionId: number;
-  snapshot: wire.FollowSnapshot;
-  resync: boolean;
-}
-export interface ConnectionStatusPayload {
-  hostId: string;
-  connected: boolean;
-  hostName?: string | null;
-}
+export type FollowEventPayload = wire.FollowEventPayload;
+export type FollowResyncPayload = wire.FollowResyncPayload;
 const followEvents = featureEvents<{
   "follow-event": FollowEventPayload;
   "follow-resync": FollowResyncPayload;
-  "connection-status": ConnectionStatusPayload;
-  "hosts-changed": null;
 }>(manifest.id);
 export const listenFollowEvent = (fn: (p: FollowEventPayload) => void) =>
   followEvents.listen("follow-event", fn);
 export const listenFollowResync = (fn: (p: FollowResyncPayload) => void) =>
   followEvents.listen("follow-resync", fn);
-export const listenConnectionStatus = (fn: (p: ConnectionStatusPayload) => void) =>
-  followEvents.listen("connection-status", fn);
-export const listenHostsChanged = (fn: () => void) => followEvents.listen("hosts-changed", fn);

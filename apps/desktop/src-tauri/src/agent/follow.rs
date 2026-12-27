@@ -2,12 +2,12 @@
 //! from the session pump to control followers. The session sink stays the single ordered source
 //! (the [`super::session::EventLog`] pump merges consecutive text deltas and numbers `seq`); the
 //! hub only clones each envelope to the subscribers of that chat. A slow follower is bounded by
-//! [`FollowQueue`] and marked lagged so its next subscribe answers `resync: true`.
+//! [`FollowQueue`] and told once that it has to read the note again.
 
 use super::events::AgentEventEnvelope;
 use super::session::Sink;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ pub const FOLLOW_QUEUE_CAP: usize = 256;
 
 /// One follower's bounded in-flight count: the server sink pushes an event only while the
 /// connection has fewer than [`FOLLOW_QUEUE_CAP`] events waiting to be written. A full queue
-/// drops the subscription and marks the chat lagged, so the pump thread never blocks.
+/// drops the subscription and tells the connection, so the pump thread never blocks.
 #[derive(Debug, Default)]
 pub struct FollowQueue {
     pending: AtomicU64,
@@ -70,7 +70,6 @@ impl FollowQueue {
 struct HubInner {
     next: u64,
     subs: HashMap<u64, Follower>,
-    lagged: HashSet<String>,
     /// The last seq published of each chat: one that does not go up is a new log's.
     last_seq: HashMap<String, u64>,
 }
@@ -165,17 +164,6 @@ impl FollowHub {
         }
     }
 
-    /// A follower of `chat_id` was dropped (slow or write failure): its next subscribe answers
-    /// `resync: true`.
-    pub fn mark_lagged(&self, chat_id: &str) {
-        self.inner.lock().lagged.insert(chat_id.to_string());
-    }
-
-    /// Consume the lagged mark of `chat_id` (one resync per lagging gap).
-    pub fn take_lagged(&self, chat_id: &str) -> bool {
-        self.inner.lock().lagged.remove(chat_id)
-    }
-
     pub fn subscriber_count(&self, chat_id: &str) -> usize {
         self.inner
             .lock()
@@ -251,63 +239,38 @@ mod tests {
     }
 
     #[test]
-    fn a_lagged_mark_is_consumed_once_by_the_next_subscribe() {
-        let hub = FollowHub::new();
-        assert!(!hub.take_lagged("chat-a"));
-        hub.mark_lagged("chat-a");
-        assert!(hub.take_lagged("chat-a"));
-        assert!(!hub.take_lagged("chat-a"));
-        hub.mark_lagged("chat-b");
-        assert!(!hub.take_lagged("chat-a"));
-        assert!(hub.take_lagged("chat-b"));
-    }
-
-    #[test]
     fn the_event_log_merges_deltas_and_numbers_in_order() {
-        use crate::agent::session::EventLog;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let log = EventLog::new(
-            "chat-a".into(),
-            Arc::new(move |e| {
-                let _ = tx.send(e);
-            }),
-            &crate::features::scope::Spawner::detached(),
-        )
-        .unwrap();
-        log.push(AgentEvent::TextDelta {
+        use crate::agent::session::HeldLog;
+        let delta = |text: &str| AgentEvent::TextDelta {
             message_id: "m1".into(),
             block_index: 0,
-            text: "a".into(),
-        });
-        log.push(AgentEvent::TextDelta {
-            message_id: "m1".into(),
-            block_index: 0,
-            text: "b".into(),
-        });
-        log.push(AgentEvent::Notice {
-            text: "n".into(),
+            text: text.into(),
+        };
+        let notice = |text: &str| AgentEvent::Notice {
+            text: text.into(),
             lasting: false,
-        });
-        let first = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        let second = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        assert_eq!(first.seq, 1);
-        assert_eq!(second.seq, 2);
-        match first.event {
+        };
+        // only deltas that wait together are merged: the pump is held while they are pushed
+        let held = HeldLog::new("chat-a", notice("first"));
+        let log = &held.log;
+        log.push(delta("a"));
+        log.push(delta("b"));
+        log.push(notice("n"));
+        held.release();
+        let sent = [held.next(), held.next(), held.next()];
+        assert_eq!(sent.each_ref().map(|e| e.seq), [1, 2, 3]);
+        match &sent[1].event {
             AgentEvent::TextDelta { text, .. } => assert_eq!(text, "ab"),
             other => panic!("expected merged delta, got {other:?}"),
         }
-        let (events, gap) = log.snapshot_with_gap(0);
-        assert!(!gap);
-        assert_eq!(events.len(), 2);
-        assert_eq!((events[0].seq, events[1].seq), (1, 2));
-        let (events, gap) = log.snapshot_with_gap(1);
-        assert!(!gap);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].seq, 2);
-        let (events, gap) = log.snapshot_with_gap(2);
-        assert!(!gap && events.is_empty());
-        let (_, gap) = log.snapshot_with_gap(3);
-        assert!(gap, "a follower ahead of the host needs a resync");
+        let after = |seq: u64| {
+            let (events, gap) = log.snapshot_with_gap(seq);
+            (events.iter().map(|e| e.seq).collect::<Vec<_>>(), gap)
+        };
+        assert_eq!(after(0), (vec![1, 2, 3], false));
+        assert_eq!(after(2), (vec![3], false));
+        assert_eq!(after(3), (vec![], false));
+        assert!(after(4).1, "a follower ahead of the host needs a resync");
         log.close();
     }
 

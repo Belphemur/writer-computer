@@ -11,9 +11,12 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), e
 
 const ipc = vi.hoisted(() => ({
   hostsList: vi.fn(),
-  hostAdd: vi.fn(),
+  setups: vi.fn(),
   hostUpdate: vi.fn(),
   hostRemove: vi.fn(),
+  secretsList: vi.fn(),
+  secretEnter: vi.fn(),
+  secretsDelete: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
   pair: vi.fn(),
@@ -24,6 +27,7 @@ const ipc = vi.hoisted(() => ({
   agentsInstall: vi.fn(),
   credentialsStatus: vi.fn(),
   credentialsPut: vi.fn(),
+  credentialsDelete: vi.fn(),
   forwardLogin: vi.fn(),
   loginStart: vi.fn(),
   loginInput: vi.fn(),
@@ -32,10 +36,13 @@ const ipc = vi.hoisted(() => ({
   listenLoginFinished: vi.fn(),
   listenStartProgress: vi.fn(),
   updateInfo: vi.fn(),
+  listenHostsChanged: vi.fn(),
+  updateHost: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
   startHost: vi.fn(),
   stopHost: vi.fn(),
+  stopSetup: vi.fn(),
   removeHost: vi.fn(),
   followSubscribe: vi.fn(),
   followUnsubscribe: vi.fn(),
@@ -48,7 +55,6 @@ const ipc = vi.hoisted(() => ({
   canMoveChat: vi.fn(),
   listenFollowEvent: vi.fn(),
   listenFollowResync: vi.fn(),
-  listenConnectionStatus: vi.fn(),
   gatewayConfigGet: vi.fn(),
   gatewayConfigSet: vi.fn(),
   gatewayLogin: vi.fn(),
@@ -60,7 +66,7 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
-const confirmAction = vi.hoisted(() => vi.fn(async () => true));
+const confirmAction = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => true));
 vi.mock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
   confirmAction,
@@ -70,14 +76,20 @@ import { createFeatureHost } from "@/lib/features/registry";
 import { settingsSectionContributions } from "@/lib/features/settings-sections";
 import { syncBuiltinFeatures } from "@/lib/features/builtin";
 import { useFeatureHealth } from "@/stores/feature-health-store";
+import { useFeatureSections } from "@/hooks/use-feature-sections";
+import { FeatureSectionContent } from "@/components/settings-panel/feature-section-content";
 import { useSettingsStore } from "@/stores/settings-store";
 import schema from "@shared/settings.schema.json";
+import { FEATURE_MANIFESTS } from "@/lib/features/manifests";
+import { tauriSecretsClient } from "@/lib/secrets-client";
+import { setSecretsClient } from "@/stores/secrets-store";
 import manifest from "../feature.json";
 import server from "../web";
+import { gatewayQueue } from "../web/components/gateway-step";
 import { ServerSection } from "../web/components/server-section";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { gatewaySummary } from "../web/lib/host-summary";
-import { useServerWork } from "../web/stores/server-work-store";
+import { serverFailures, serverPhases, useServerWork } from "../web/stores/server-work-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const host = createFeatureHost({ onError: () => {} });
@@ -96,12 +108,28 @@ let emitLoginFinished: (p: {
   ok: boolean;
   error: string | null;
 }) => void = () => {};
-let emitStartProgress: (p: { phase: string }) => void = () => {};
+let emitStartProgress: (p: { phase: string; hostId?: string; context?: string }) => void = () => {};
+/** The stored servers changed, or an operation on one began or ended. */
+let hostsChanged: () => void = () => {};
+/** The secret-entry window stored a value. */
+let entryDone: () => void = () => {};
 beforeEach(() => {
   useFeatureHealth.setState({ sessionOff: {}, safeMode: false });
-  useServerWork.setState({ updates: {}, unusedContexts: [] });
-  Object.values(ipc).forEach((f) => f.mockReset());
+  useServerWork.setState({ unusedContexts: [] });
+  serverFailures.keepOnly([]);
+  serverPhases.keepOnly([]);
+  setSecretsClient({
+    ...tauriSecretsClient,
+    onEntryDone: async (cb) => {
+      entryDone = cb;
+      return () => {};
+    },
+  });
+  for (const f of Object.values(ipc)) if (vi.isMockFunction(f)) f.mockReset();
+  confirmAction.mockReset().mockResolvedValue(true);
+  gatewayQueue.clear();
   ipc.hostsList.mockResolvedValue([]);
+  ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
   ipc.updateInfo.mockResolvedValue({ managed: false, available: null });
   ipc.loginStart.mockResolvedValue("login-1");
@@ -143,6 +171,10 @@ beforeEach(() => {
   ipc.gatewayVerificationReject.mockResolvedValue({ ok: true });
   ipc.listenStartProgress.mockImplementation(async (fn: typeof emitStartProgress) => {
     emitStartProgress = fn;
+    return () => {};
+  });
+  ipc.listenHostsChanged.mockImplementation(async (fn: () => void) => {
+    hostsChanged = fn;
     return () => {};
   });
   ipc.listenLoginOutput.mockImplementation(async (fn: typeof emitLoginOutput) => {
@@ -1598,7 +1630,7 @@ describe("server feature", () => {
 
   it("a login that replaced the bot's device asks to verify it again, until that is done", async () => {
     const sas = { emojis: [], decimals: [1, 2, 3], flowId: "flow-1" };
-    await openGateway({}, { ...IDLE, sas });
+    await openGateway({}, { ...IDLE, sas, allowlist: ["@a:x"] });
     const login = async (reply: object) => {
       ipc.gatewayLogin.mockResolvedValue({ ok: true, ...reply });
       setInput(at("[data-test=server-gateway-token]") as HTMLInputElement, "SECRET");
@@ -1610,6 +1642,11 @@ describe("server feature", () => {
     await login({ verifyAgain: true });
     expect(line()).toContain("Verify the bot again");
     await click("[data-test=server-gateway-verify-accept]");
+    expect(line()).toBeUndefined();
+    // nobody is paired: nobody verified it before
+    act(() => root.render(<></>));
+    await openGateway({}, IDLE);
+    await login({ verifyAgain: true });
     expect(line()).toBeUndefined();
   });
 
@@ -1643,10 +1680,14 @@ describe("server feature", () => {
     expect(pending()).toBe("Starting…");
     const seen: (string | null)[] = [];
     for (const phase of ["pull", "start", "open-vault", "pair"]) {
-      act(() => emitStartProgress({ phase }));
+      act(() => emitStartProgress({ phase, context: "default" }));
       seen.push(pending());
     }
     expect(seen).toEqual(["Downloading image…", "Starting…", "Opening vault…", "Pairing…"]);
+    // another server that starts, or is set up elsewhere, says nothing about this one
+    act(() => emitStartProgress({ phase: "pull", hostId: "h1" }));
+    act(() => emitStartProgress({ phase: "pull", context: "remote" }));
+    expect(pending()).toBe("Pairing…");
   });
 
   it("opens the sign-in page a login printed", async () => {
@@ -1676,11 +1717,15 @@ describe("server feature", () => {
       start.click();
     });
     expect(start.textContent).toBe("Starting…");
+    await flush();
+    act(() => emitStartProgress({ phase: "open-vault", hostId: "h1" }));
+    const phase = start.textContent;
     ipc.testConnection.mockResolvedValue({ status: "connected" });
     await act(async () => started(null));
     await flush();
     expect(ipc.startHost).toHaveBeenCalledTimes(1);
     expect(ipc.startHost).toHaveBeenCalledWith("h1");
+    expect(phase).toBe("Opening vault…");
     expect(at("[data-server-stop=h1]")).not.toBeNull();
   });
 
@@ -1736,10 +1781,13 @@ describe("server feature", () => {
   });
 
   describe("a connection that answers after its dialog closed", () => {
-    const closeWhilePairing = async () => {
+    const closeWhilePairing = async (fails?: Error) => {
       let answer: () => void = () => {};
       ipc.pair.mockImplementation(
-        () => new Promise((resolve) => (answer = () => resolve({ ...STUDIO, id: "h2" }))),
+        () =>
+          new Promise((resolve, reject) => {
+            answer = () => (fails ? reject(fails) : resolve({ ...STUDIO, id: "h2" }));
+          }),
       );
       await showHost();
       await click("[data-server-connect]");
@@ -1762,6 +1810,12 @@ describe("server feature", () => {
       expect(at("[data-server-row=h2]")).not.toBeNull();
     });
 
+    it("says on the page that it failed", async () => {
+      const answer = await closeWhilePairing(new Error("the code is wrong"));
+      await answer();
+      expect(at("[data-server-failed-late]")!.textContent).toBe("the code is wrong");
+    });
+
     it("leaves the dialog the user opened meanwhile alone", async () => {
       const answer = await closeWhilePairing();
       await click("[data-server-setup]");
@@ -1777,19 +1831,724 @@ describe("server feature", () => {
     await click("[data-server-remove-menu=h1]");
     expect(at("[data-server-remove-panel=h1]")!.textContent).toContain("Delete volumes");
     act(() => root.render(<></>));
-    ipc.removeHost.mockResolvedValue(null);
     await showHost({}, { ...STUDIO, container: null });
     expect(at("[data-server-stop=h1]")).toBeNull();
     await click("[data-server-remove-menu=h1]");
     expect(at("[data-server-remove-panel=h1]")!.textContent).not.toContain("Delete volumes");
-    confirmAction.mockClear();
-    await click("[data-server-remove=h1]");
-    expect(confirmAction).toHaveBeenCalledWith(
-      "Remove Studio? The server itself keeps running.",
-      "Remove host",
-      "remove-server-host:h1",
+  });
+
+  it("the app asks about a removal: a repeat says nothing, and a no changes nothing", async () => {
+    let answer: (end: object) => void = () => {};
+    const asks = () =>
+      ipc.removeHost.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    asks();
+    // the app answers a repeat: it is asking already
+    ipc.removeHost.mockResolvedValueOnce(null);
+    await showHost();
+    await click("[data-server-remove-menu=h1]");
+    const remove = "[data-server-remove=h1]";
+    await click(remove);
+    await click(remove);
+    expect(ipc.removeHost).toHaveBeenCalledTimes(2);
+    expect(at("[data-server-settings] [role=alert]")).toBeNull();
+    // nothing is under way while the question is open, and the click shows
+    expect(at(remove)!.textContent).toBe("Asking…");
+    expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => answer({ end: "kept" }));
+    expect(at(remove)!.textContent).toBe("Remove");
+    expect(at("[data-server-row=h1]")).not.toBeNull();
+    expect(at("[data-server-settings] [role=alert]")).toBeNull();
+    // it can be asked again, and after a yes the row says what runs, then goes
+    asks();
+    await click(remove);
+    ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: "removing" }]);
+    await act(async () => hostsChanged());
+    expect(at(remove)!.textContent).toBe("Removing…");
+    ipc.hostsList.mockResolvedValue([]);
+    await act(async () => answer({ end: "removed" }));
+    await flush();
+    expect(at("[data-server-row=h1]")).toBeNull();
+    expect(confirmAction).not.toHaveBeenCalled();
+  });
+
+  it("a removal that was refused says why and offers no Forget", async () => {
+    ipc.removeHost.mockRejectedValue(
+      "A chat is being moved to this server: try again in a moment.",
     );
-    expect(ipc.removeHost).toHaveBeenCalledWith("h1", false);
+    await showHost();
+    await click("[data-server-remove-menu=h1]");
+    await click("[data-server-remove=h1]");
+    expect(at("[data-server-failure=h1]")!.textContent).toBe(
+      "A chat is being moved to this server: try again in a moment.",
+    );
+    expect(at("[data-server-forget=h1]")).toBeNull();
+  });
+
+  describe("why an action failed", () => {
+    const ATTIC = { ...STUDIO, id: "h2", name: "Attic" };
+    const showBoth = async () => {
+      await showHost({ status: "offline" });
+      act(() => root.render(<></>));
+      ipc.hostsList.mockResolvedValue([STUDIO, ATTIC]);
+      render(<ServerSection />);
+      await flush();
+    };
+    const said = (id: string) => at(`[data-server-failure=${id}]`)?.textContent;
+
+    it("stays on its row when an operation on another server ends", async () => {
+      await showBoth();
+      ipc.startHost.mockImplementation(async (id: string) => {
+        throw new Error(`${id} did not start`);
+      });
+      await click("[data-server-start=h1]");
+      ipc.hostsList.mockResolvedValue([STUDIO, { ...ATTIC, operation: "stopping" }]);
+      await act(async () => hostsChanged());
+      ipc.hostsList.mockResolvedValue([STUDIO, ATTIC]);
+      await act(async () => hostsChanged());
+      await flush();
+      expect(said("h1")).toBe("h1 did not start");
+      expect(said("h2")).toBeUndefined();
+      await click("[data-server-start=h2]");
+      expect([said("h1"), said("h2")]).toEqual(["h1 did not start", "h2 did not start"]);
+      // another try takes away its own
+      ipc.startHost.mockResolvedValue(null);
+      await click("[data-server-start=h1]");
+      expect([said("h1"), said("h2")]).toEqual([undefined, "h2 did not start"]);
+    });
+
+    it("stays when the end of its own operation is told after it", async () => {
+      await showBoth();
+      let fail: (e: Error) => void = () => {};
+      ipc.startHost.mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+      await click("[data-server-start=h1]");
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: "starting" }, ATTIC]);
+      await act(async () => hostsChanged());
+      await act(async () => fail(new Error("it did not start")));
+      ipc.hostsList.mockResolvedValue([STUDIO, ATTIC]);
+      await act(async () => hostsChanged());
+      await flush();
+      expect(said("h1")).toBe("it did not start");
+    });
+
+    it("a removal that failed keeps Forget for each server, and is looked at again", async () => {
+      await showBoth();
+      ipc.removeHost.mockResolvedValue({
+        end: "failed",
+        error: "volume is in use",
+        containerGone: true,
+      });
+      for (const id of ["h1", "h2"]) {
+        await click(`[data-server-remove-menu=${id}]`);
+        ipc.testConnection.mockClear();
+        await click(`[data-server-remove=${id}]`);
+        expect(ipc.testConnection).toHaveBeenCalledWith(id);
+      }
+      expect(at("[data-server-forget=h1]")).not.toBeNull();
+      expect(at("[data-server-forget=h2]")).not.toBeNull();
+      // a refusal of the next try does not take it away: the first did half
+      ipc.removeHost.mockRejectedValue("try again");
+      await click("[data-server-remove=h1]");
+      expect(said("h1")).toContain("try again");
+      expect(at("[data-server-forget=h1]")).not.toBeNull();
+    });
+
+    it("the server is looked at again after any failed action", async () => {
+      await showBoth();
+      ipc.startHost.mockRejectedValue(new Error("it did not start"));
+      ipc.testConnection.mockClear();
+      await click("[data-server-start=h1]");
+      expect(ipc.testConnection).toHaveBeenCalledWith("h1");
+    });
+  });
+
+  it("an operation that ends before the page listens is not left on its row", async () => {
+    let listens: () => void = () => {};
+    ipc.listenHostsChanged.mockImplementation(
+      () => new Promise((resolve) => (listens = () => resolve(() => {}))),
+    );
+    await showHost({}, { ...STUDIO, operation: "removing" });
+    ipc.hostsList.mockResolvedValue([STUDIO]);
+    await act(async () => listens());
+    await flush();
+    expect(at("[data-server-remove-menu=h1]")!.textContent).toBe("Remove");
+    expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("a server paired by hand in another window is asked how it is, once", async () => {
+    await showHost();
+    ipc.testConnection.mockClear();
+    // it takes its time to answer
+    ipc.testConnection.mockImplementation(() => new Promise(() => {}));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    await act(async () => hostsChanged());
+    await flush();
+    expect(ipc.testConnection).toHaveBeenCalledWith("h2");
+    ipc.testConnection.mockClear();
+    await act(async () => hostsChanged());
+    await flush();
+    expect(ipc.testConnection).not.toHaveBeenCalled();
+  });
+
+  it("the servers are shown when their changes cannot be followed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    ipc.listenHostsChanged.mockRejectedValue(new Error("no events"));
+    await showHost();
+    expect(at("[data-server-row=h1]")).not.toBeNull();
+  });
+
+  it("a read that fails says so, keeps the rows and leaves nothing pending", async () => {
+    await showHost();
+    ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: "removing" }]);
+    await act(async () => hostsChanged());
+    expect(at("[data-server-remove-menu=h1]")!.textContent).toBe("Removing…");
+    ipc.hostsList.mockRejectedValueOnce(new Error("servers.json cannot be read"));
+    await act(async () => hostsChanged());
+    await flush();
+    expect(at("[data-server-load-error]")!.textContent).toBe("servers.json cannot be read");
+    expect(at("[data-server-remove-menu=h1]")!.textContent).toBe("Remove");
+    expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+    // the next one that works takes the error away and looks at the server
+    ipc.hostsList.mockResolvedValue([STUDIO]);
+    ipc.testConnection.mockClear();
+    await act(async () => hostsChanged());
+    await flush();
+    expect(at("[data-server-load-error]")).toBeNull();
+    expect(ipc.testConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it("servers that could not be read are not called none", async () => {
+    ipc.hostsList.mockRejectedValue(new Error("servers.json cannot be read"));
+    render(<ServerSection />);
+    await flush();
+    expect(at("[data-server-settings] > [role=alert]")!.textContent).toBe(
+      "servers.json cannot be read",
+    );
+    expect(container.textContent).not.toContain("No server configured.");
+    expect(container.textContent).not.toContain("Loading…");
+  });
+
+  it("a setup that fails after its dialog was closed says why, with its logs", async () => {
+    setLoginsMocks();
+    let fail: (e: unknown) => void = () => {};
+    ipc.startAndPair.mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+    ipc.containerLogs.mockResolvedValue("port is already allocated");
+    render(<ServerSection />);
+    await flush();
+    await click("[data-server-setup]");
+    await click("[data-test=server-next]");
+    await click("[data-test=server-start]");
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await flush();
+    expect(at("[data-test=server-setup-step]")).toBeNull();
+    await act(async () => fail(new Error("the server did not start")));
+    await flush();
+    const said = "[data-server-failed-late]";
+    expect(at(`${said} [role=alert] span`)!.textContent).toBe("the server did not start");
+    await click(`${said} [data-test=server-show-logs]`);
+    expect(at(`${said} [data-test=server-container-logs]`)!.textContent).toBe(
+      "port is already allocated",
+    );
+    expect(ipc.containerLogs).toHaveBeenCalledWith("writer-server", "default", 80);
+    await click("[data-server-setup]");
+    expect(at(said)).toBeNull();
+  });
+
+  it("each setup is stopped by itself, and says why its Stop failed", async () => {
+    ipc.setups.mockResolvedValue(["desk", "remote"]);
+    ipc.stopSetup.mockImplementation((context: string) =>
+      context === "desk" ? new Promise(() => {}) : Promise.reject(new Error("no answer")),
+    );
+    render(<ServerSection />);
+    await flush();
+    const row = (context: string) => at(`[data-server-setting-up=${context}]`)!;
+    await click("[data-server-setting-up=desk] button");
+    await click("[data-server-setting-up=remote] button");
+    expect(ipc.stopSetup.mock.calls).toEqual([["desk"], ["remote"]]);
+    expect(row("desk").textContent).toContain("Stopping…");
+    expect(row("remote").querySelector("[role=alert]")!.textContent).toBe("no answer");
+  });
+
+  it("a setup whose dialog is closed is shown, can be stopped, and its server is listed", async () => {
+    ipc.setups.mockResolvedValue(["remote"]);
+    render(<ServerSection />);
+    await flush();
+    const row = "[data-server-setting-up=remote]";
+    expect(at(row)!.textContent).toBe("Setting up a server in remote…Stop");
+    await click(`${row} button`);
+    expect(ipc.stopSetup.mock.calls).toEqual([["remote"]]);
+    // it ended by itself: the new server is read and checked
+    ipc.setups.mockResolvedValue([]);
+    ipc.hostsList.mockResolvedValue([STUDIO]);
+    ipc.testConnection.mockResolvedValue({ status: "connected" });
+    await act(async () => hostsChanged());
+    await flush();
+    expect(at(row)).toBeNull();
+    expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
+  });
+
+  it("the row and Done say what keeps a server from working, the gravest first", async () => {
+    const failed = { state: "failed", lastError: "the store is locked" };
+    const cases: [Record<string, unknown>, string | undefined, string][] = [
+      [{}, undefined, ""],
+      [{ gateway: failed }, "Gateway: the store is locked", "danger"],
+      [{ gateway: { state: "connecting", lastError: "no route" } }, "Gateway: no route", "warning"],
+      [
+        { gateway: failed, crashDisabled: ["gateway"] },
+        `${FEATURE_MANIFESTS.find((m) => m.id === "gateway")!.name} is off after a crash`,
+        "warning",
+      ],
+      [{ crashDisabled: ["gateway"], safeMode: true }, "Safe mode: restart the server", "danger"],
+    ];
+    for (const [facts, text, tone] of cases) {
+      await openGateway();
+      act(() => root.render(<></>));
+      await showHost(facts);
+      const row = at("[data-server-trouble=h1]");
+      expect(row?.textContent).toBe(text);
+      if (text) expect(row!.className).toContain(`--${tone}`);
+      // Show logs is there to find out more
+      expect(at("[data-server-logs=h1]")).not.toBeNull();
+      ipc.hostInfo.mockResolvedValue({ ...INFO, ...facts });
+      await click("[data-server-matrix=h1]");
+      await click("[data-test=server-gateway-next]");
+      expect(at("[data-test=server-done-trouble]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
+  it("a server whose address changed since it was paired says what it was and what it is", async () => {
+    for (const status of ["connected", "offline"]) {
+      await showHost({ status }, { ...STUDIO, addressWas: "old.example:8443" });
+      expect(at("[data-server-address-changed=h1]")!.textContent).toBe(
+        `Address changed: old.example:8443 → ${STUDIO.address}`,
+      );
+      act(() => root.render(<></>));
+      for (const addressWas of [undefined, null]) {
+        await showHost({ status }, { ...STUDIO, addressWas });
+        expect(at("[data-server-address-changed=h1]")).toBeNull();
+        act(() => root.render(<></>));
+      }
+    }
+  });
+
+  it("Stop on the row of a server that starts ends the start, once, and waits for nothing else", async () => {
+    await showHost({ status: "offline" });
+    expect(at("[data-server-stop=h1]")).toBeNull();
+    let started: (v: unknown) => void = () => {};
+    let stopped: (v: unknown) => void = () => {};
+    ipc.startHost.mockImplementation(() => new Promise((r) => (started = r)));
+    ipc.stopHost.mockImplementation(() => new Promise((r) => (stopped = r)));
+    await click("[data-server-start=h1]");
+    const stop = at("[data-server-stop=h1]") as HTMLButtonElement;
+    expect(stop.disabled).toBe(false);
+    act(() => {
+      stop.click();
+      stop.click();
+    });
+    await flush();
+    expect(ipc.stopHost.mock.calls).toEqual([["h1"]]);
+    expect(at("[data-server-stop=h1]")!.textContent).toBe("Stopping…");
+    // the start ended first: the row is still the Stop's
+    await act(async () => started(null));
+    await flush();
+    expect(at("[data-server-stop=h1]")!.textContent).toBe("Stopping…");
+    expect(at("[data-server-start=h1]")).toBeNull();
+    await act(async () => stopped(null));
+    await flush();
+    expect((at("[data-server-start=h1]") as HTMLButtonElement).disabled).toBe(false);
+    expect(at("[data-server-stop=h1]")).toBeNull();
+    expect(at("[data-server-settings] > [role=alert]")).toBeNull();
+  });
+
+  it("a server the app is starting shows Stop on a page opened meanwhile, in every phase", async () => {
+    const operation = (o: string | null) =>
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: o }]);
+    await showHost({ status: "offline" });
+    ipc.startHost.mockImplementation(() => new Promise(() => {}));
+    await click("[data-server-start=h1]");
+    act(() => root.render(<></>));
+    // how it is has not answered yet either
+    for (const check of [new Promise(() => {}), Promise.resolve({ status: "offline" })]) {
+      operation("starting");
+      ipc.testConnection.mockReturnValue(check);
+      render(<ServerSection />);
+      await flush();
+      const start = at("[data-server-start=h1]") as HTMLButtonElement;
+      expect([start.textContent, start.disabled]).toEqual(["Starting…", true]);
+      expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+      act(() => root.render(<></>));
+    }
+    render(<ServerSection />);
+    await flush();
+    ipc.stopHost.mockResolvedValue(null);
+    operation(null);
+    await click("[data-server-stop=h1]");
+    expect(ipc.stopHost.mock.calls).toEqual([["h1"]]);
+    expect(at("[data-server-start=h1]")!.textContent).toBe("Start");
+  });
+
+  it("an operation asked for elsewhere shows on the row while it runs, and the server is looked at when it ends", async () => {
+    await showHost();
+    for (const [operation, selector, text] of [
+      ["stopping", "[data-server-stop=h1]", "Stopping…"],
+      ["removing", "[data-server-remove-menu=h1]", "Removing…"],
+    ] as const) {
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation }]);
+      ipc.testConnection.mockClear();
+      await act(async () => hostsChanged());
+      const button = at(selector) as HTMLButtonElement;
+      expect([button.textContent, button.disabled]).toEqual([text, true]);
+      expect(ipc.testConnection).not.toHaveBeenCalled();
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, operation: null }]);
+      await act(async () => hostsChanged());
+      await flush();
+      expect(ipc.testConnection).toHaveBeenCalledTimes(1);
+      expect((at("[data-server-stop=h1]") as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
+
+  it("a start of one server holds no other server, and Cancel in Remove always works", async () => {
+    await showHost({ status: "offline" });
+    act(() => root.render(<></>));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    ipc.testConnection.mockImplementation(async (id: string) => ({
+      status: id === "h1" ? "offline" : "connected",
+    }));
+    render(<ServerSection />);
+    await flush();
+    ipc.startHost.mockImplementation(() => new Promise(() => {}));
+    ipc.stopHost.mockResolvedValue(null);
+    await click("[data-server-remove-menu=h1]");
+    await click("[data-server-start=h1]");
+    const cancel = [...at("[data-server-remove-panel=h1]")!.querySelectorAll("button")].at(-1)!;
+    act(() => cancel.click());
+    expect(at("[data-server-remove-panel=h1]")).toBeNull();
+    await click("[data-server-stop=h2]");
+    expect(ipc.stopHost.mock.calls).toEqual([["h2"]]);
+    // and the start goes on as it was
+    expect(at("[data-server-start=h1]")!.textContent).toBe("Starting…");
+  });
+
+  it("a Stop in setup that failed says why while the start goes on", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [{ name: "desk", current: true, endpoint: "unix:///x", local: true }],
+    });
+    let started: (v: unknown) => void = () => {};
+    ipc.startAndPair.mockImplementation(() => new Promise((r) => (started = r)));
+    ipc.stopSetup.mockRejectedValueOnce(new Error("Docker did not answer in time"));
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await click("[data-test=server-next]");
+    await click("[data-test=server-start]");
+    await click("[data-test=server-start-stop]");
+    expect(at("[role=alert]")!.textContent).toBe("Docker did not answer in time");
+    expect(at("[data-test=server-starting]")).not.toBeNull();
+    // another try takes it away, and so does the end of the start
+    let stopped: (v: unknown) => void = () => {};
+    ipc.stopSetup.mockImplementation(() => new Promise((r) => (stopped = r)));
+    await click("[data-test=server-start-stop]");
+    expect(at("[role=alert]")).toBeNull();
+    await act(async () => (stopped(null), started(null)));
+    await flush();
+    expect(at("[role=alert]")).toBeNull();
+    expect(at("[data-test=server-start-stopped]")).not.toBeNull();
+  });
+
+  it("Stop in setup ends the start, says so without an error, and another start can follow", async () => {
+    ipc.dockerInfo.mockResolvedValue({
+      found: true,
+      contexts: [{ name: "desk", current: true, endpoint: "unix:///x", local: true }],
+    });
+    let started: (v: unknown) => void = () => {};
+    ipc.startAndPair.mockImplementation(() => new Promise((r) => (started = r)));
+    ipc.stopSetup.mockResolvedValue(null);
+    render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
+    await flush();
+    await click("[data-test=server-next]");
+    expect(at("[data-test=server-start-stop]")).toBeNull();
+    await click("[data-test=server-start]");
+    await click("[data-test=server-start-stop]");
+    expect(ipc.stopSetup.mock.calls).toEqual([["desk"]]);
+    await act(async () => started(null));
+    await flush();
+    expect(at("[data-test=server-start-stopped]")!.textContent).toBe("Stopped by you.");
+    expect(at("[role=alert]")).toBeNull();
+    expect(at("[data-test=server-step-start]")).not.toBeNull();
+    await click("[data-test=server-start]");
+    expect(ipc.startAndPair).toHaveBeenCalledTimes(2);
+    expect(at("[data-test=server-start-stopped]")).toBeNull();
+  });
+
+  it("with the feature off Settings shows no server, sign-out, token field, secrets or trouble", async () => {
+    // the pages of the features that are on, as Settings mounts them
+    const Pages = () =>
+      useFeatureSections()
+        .filter((s) => s.featureId === "server" || s.id === "server")
+        .map((s) => <FeatureSectionContent key={s.id} section={s} />);
+    const before = useSettingsStore.getState().settings;
+    const shown = async (enabled: boolean) => {
+      const settings = { ...before, "features.server.enabled": enabled };
+      act(() => useSettingsStore.setState({ settings }));
+      syncBuiltinFeatures(host, [{ manifest, definition: server }], settings);
+      setLoginsMocks();
+      ipc.hostsList.mockResolvedValue([{ ...STUDIO, addressWas: "old.example:8443" }]);
+      ipc.testConnection.mockResolvedValue({ status: "connected", safeMode: true });
+      render(<Pages />);
+      await act(() => vi.dynamicImportSettled());
+      await flush();
+      return container.querySelectorAll(
+        "[data-server-settings], [data-server-secrets], [data-server-configure], [data-server-trouble], [data-server-address-changed]",
+      ).length;
+    };
+    try {
+      expect(await shown(true)).toBe(5);
+      ipc.hostsList.mockClear();
+      expect(await shown(false)).toBe(0);
+      expect(container.textContent).toBe("");
+      expect(ipc.hostsList).not.toHaveBeenCalled();
+    } finally {
+      act(() => useSettingsStore.setState({ settings: before }));
+      await host.unregister("server");
+    }
+  });
+
+  describe("the login of a server's agent", () => {
+    const openLogins = async (configured: boolean) => {
+      await showHost();
+      ipc.hostInfo.mockResolvedValue({ ...INFO, features: ["opencode"], agents: BOTH });
+      ipc.credentialsStatus.mockResolvedValue(configured);
+      await click("[data-server-configure=h1]");
+      await click("[data-test=server-agents-next]");
+    };
+    const OUT = "[data-test=server-login-sign-out-opencode]";
+
+    it("is taken back by Sign out, asked once, and what is left to do is said in the row", async () => {
+      await openLogins(true);
+      ipc.credentialsStatus.mockResolvedValue(false);
+      ipc.credentialsDelete.mockResolvedValue({ note: "Run `opencode auth logout` there." });
+      await click(OUT);
+      expect(confirmAction.mock.calls).toEqual([
+        ["Sign OpenCode out of Studio?", "Sign out", "sign-out-server:h1:opencode"],
+      ]);
+      expect(ipc.credentialsDelete.mock.calls).toEqual([["h1", "opencode"]]);
+      const row = at("[data-test=server-login-opencode]")!;
+      expect(row.textContent).toContain("Not configured");
+      expect(row.textContent).toContain("Run `opencode auth logout` there.");
+      expect(at(OUT)).toBeNull();
+      // the note is for this once
+      await click("[data-test=server-login-forward-opencode]");
+      expect(at("[data-test=server-login-note]")).toBeNull();
+    });
+
+    it("stays without a yes, and a second click while it goes does nothing", async () => {
+      await openLogins(true);
+      confirmAction.mockResolvedValueOnce(null);
+      await click(OUT);
+      expect(ipc.credentialsDelete).not.toHaveBeenCalled();
+      let answer: (v: unknown) => void = () => {};
+      ipc.credentialsDelete.mockImplementation(() => new Promise((r) => (answer = r)));
+      const button = at(OUT)!;
+      act(() => {
+        button.click();
+        button.click();
+      });
+      await flush();
+      expect(button.textContent).toBe("Signing out…");
+      expect(ipc.credentialsDelete).toHaveBeenCalledTimes(1);
+      await act(async () => answer({}));
+      await flush();
+      expect(ipc.credentialsDelete).toHaveBeenCalledTimes(1);
+      expect(at("[data-test=server-login-note]")).toBeNull();
+    });
+
+    it("a sign-out that failed says why and leaves the login shown", async () => {
+      await openLogins(true);
+      ipc.credentialsDelete.mockRejectedValue(new Error("the server is away"));
+      await click(OUT);
+      expect(at("[data-test=server-step-logins]")!.textContent).toContain("the server is away");
+      expect(at(OUT)!.textContent).toBe("Sign out");
+    });
+
+    it("a pasted Claude token is sent once and leaves the page, also when it is refused", async () => {
+      const field = () => at("[data-test=server-login-token]") as HTMLInputElement | null;
+      await openLogins(false);
+      for (const refused of [true, false]) {
+        ipc.credentialsPut.mockClear();
+        if (refused) ipc.credentialsPut.mockRejectedValueOnce(new Error("not a token"));
+        else ipc.credentialsPut.mockResolvedValueOnce(null);
+        setInput(field()!, " SECRET-TOKEN ");
+        ipc.credentialsStatus.mockResolvedValue(!refused);
+        await click("[data-test=server-login-token-save]");
+        expect(ipc.credentialsPut.mock.calls).toEqual([
+          ["h1", "claude", "oauth-token", "SECRET-TOKEN"],
+        ]);
+        expect(field()?.value ?? "").toBe("");
+        expect(container.innerHTML).not.toContain("SECRET-TOKEN");
+        expect(container.textContent!.includes("not a token")).toBe(refused);
+      }
+      // signed in: nothing to paste
+      expect(field()).toBeNull();
+    });
+
+    it("a token entered while another login is under way stays in the field", async () => {
+      const field = () => at("[data-test=server-login-token]") as HTMLInputElement;
+      await openLogins(false);
+      let sent: () => void = () => {};
+      ipc.forwardLogin.mockImplementation(() => new Promise<void>((r) => (sent = r)));
+      await click("[data-test=server-login-forward-opencode]");
+      setInput(field(), "SECRET-TOKEN");
+      const enter = () =>
+        act(async () => {
+          field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        });
+      await enter();
+      expect(ipc.credentialsPut).not.toHaveBeenCalled();
+      expect(field().value).toBe("SECRET-TOKEN");
+      await act(async () => sent());
+      await flush();
+      await enter();
+      expect(ipc.credentialsPut).toHaveBeenCalledTimes(1);
+      expect(field().value).toBe("");
+    });
+
+    it("a typed token is gone once its field is: another step, a login that starts", async () => {
+      const field = () => at("[data-test=server-login-token]") as HTMLInputElement | null;
+      await openLogins(false);
+      setInput(field()!, "SECRET-TOKEN");
+      const back = [...at("[data-test=server-step-logins]")!.querySelectorAll("button")].find(
+        (b) => b.textContent === "Back",
+      )!;
+      await act(async () => back.click());
+      await click("[data-test=server-agents-next]");
+      expect(field()!.value).toBe("");
+      setInput(field()!, "SECRET-TOKEN");
+      await click("[data-test=server-login-forward-claude]");
+      expect(field()).toBeNull();
+      await click("[data-test=server-login-stop]");
+      expect(field()!.value).toBe("");
+    });
+
+    it("a yes to Sign out that another login overtook is not applied, and says so", async () => {
+      await openLogins(true);
+      let answer: (yes: boolean) => void = () => {};
+      confirmAction.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+      ipc.forwardLogin.mockImplementation(() => new Promise(() => {}));
+      await click(OUT);
+      await click("[data-test=server-login-forward-opencode]");
+      await act(async () => answer(true));
+      expect(ipc.credentialsDelete).not.toHaveBeenCalled();
+      expect(at("[data-test=server-step-logins] [role=alert]")!.textContent).toBe(
+        "Another action is running. Try again when it ends.",
+      );
+    });
+  });
+
+  describe("Secrets of a server", () => {
+    const openSecrets = async (list: object[]) => {
+      ipc.secretsList.mockResolvedValue(list);
+      await showHost();
+      await click("[data-server-secrets=h1]");
+    };
+    const row = (name: string) => at(`[data-server-secret=${name}]`)!;
+    const press = (label: string) => click(`[aria-label="${label}"]`);
+
+    it("lists the names with their state, and closes again", async () => {
+      await openSecrets([
+        { name: "ASKED", set: false, waiting: true },
+        { name: "JIRA_TOKEN", set: true, waiting: false },
+      ]);
+      expect(ipc.secretsList).toHaveBeenCalledWith("h1");
+      // no chat on a server asks for a secret: nothing there runs the tool that would
+      expect(row("ASKED").textContent).toBe("ASKEDNot setSet…");
+      expect(row("JIRA_TOKEN").textContent).toBe("JIRA_TOKENSetReplace…Remove");
+      await click("[data-server-secrets=h1]");
+      expect(at("[data-server-secrets-panel=h1]")).toBeNull();
+    });
+
+    it("a value is typed in the entry window: this page only opens it, once, for a listed name", async () => {
+      let opened: () => void = () => {};
+      ipc.secretEnter.mockImplementation(() => new Promise<void>((r) => (opened = r)));
+      await openSecrets([{ name: "ASKED", set: false, waiting: true }]);
+      const button = at('[aria-label="Set ASKED"]')!;
+      act(() => button.click());
+      expect(button.textContent).toBe("Opening…");
+      act(() => button.click());
+      await act(async () => opened());
+      expect(button.textContent).toBe("Set…");
+      expect(ipc.secretEnter.mock.calls).toEqual([["h1", "ASKED"]]);
+      // no value here, and no new name until it is decided who gets it
+      expect(at("[data-server-secrets-panel=h1] input")).toBeNull();
+      // the window stored it
+      ipc.secretsList.mockResolvedValue([{ name: "ASKED", set: true, waiting: false }]);
+      await act(async () => entryDone());
+      expect(row("ASKED").textContent).toBe("ASKEDSetReplace…Remove");
+    });
+
+    it("says why the entry window did not open", async () => {
+      ipc.secretEnter.mockRejectedValue(new Error("the server is away"));
+      await openSecrets([{ name: "ASKED", set: false, waiting: true }]);
+      await press("Set ASKED");
+      expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
+      expect(at('[aria-label="Set ASKED"]')!.textContent).toBe("Set…");
+    });
+
+    it("says an error in words, also of a login that was sent", async () => {
+      ipc.secretEnter.mockRejectedValue(new Error("EINVAL: not a name"));
+      await openSecrets([{ name: "ASKED", set: false, waiting: false }]);
+      await press("Set ASKED");
+      expect(at("[data-server-secrets-error]")!.textContent).toBe("not a name");
+      act(() => root.render(<></>));
+      await showHost();
+      ipc.hostInfo.mockResolvedValue({ ...INFO, features: ["opencode"], agents: BOTH });
+      ipc.credentialsStatus.mockResolvedValue(false);
+      await click("[data-server-configure=h1]");
+      await click("[data-test=server-agents-next]");
+      ipc.credentialsPut.mockRejectedValueOnce("ETIMEDOUT: the host did not answer in time");
+      setInput(at("[data-test=server-login-token]") as HTMLInputElement, "SECRET-TOKEN");
+      await click("[data-test=server-login-token-save]");
+      expect(at("[data-test=server-step-logins] [role=alert]")!.textContent).toBe(
+        "It may have been saved: check the server.",
+      );
+      // and of the token a login made here
+      await click("[data-test=server-login-forward-claude]");
+      await act(async () =>
+        emitLoginFinished({
+          loginId: "login-1",
+          backend: "claude",
+          ok: false,
+          error: "ETIMEDOUT: the host did not answer in time",
+        }),
+      );
+      expect(at("[data-test=server-step-logins] [role=alert]")!.textContent).toBe(
+        "It may have been saved: check the server.",
+      );
+    });
+
+    it("Remove asks once and says when it failed", async () => {
+      await openSecrets([{ name: "JIRA_TOKEN", set: true, waiting: false }]);
+      confirmAction.mockResolvedValueOnce(false);
+      await press("Remove JIRA_TOKEN");
+      expect(ipc.secretsDelete).not.toHaveBeenCalled();
+      ipc.secretsDelete.mockRejectedValueOnce(new Error("the server is away"));
+      await press("Remove JIRA_TOKEN");
+      expect(confirmAction).toHaveBeenLastCalledWith(
+        'Remove the secret "JIRA_TOKEN" from Studio?',
+        "Remove secret",
+        "remove-server-secret:h1:JIRA_TOKEN",
+      );
+      expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
+      ipc.secretsDelete.mockResolvedValue(null);
+      ipc.secretsList.mockResolvedValue([]);
+      await press("Remove JIRA_TOKEN");
+      expect(ipc.secretsDelete).toHaveBeenLastCalledWith("h1", "JIRA_TOKEN");
+      expect(at("[data-server-secrets-panel=h1]")!.textContent).toContain("No secrets yet.");
+    });
+
+    it("is not offered for a server that is away", async () => {
+      await showHost({ status: "offline" });
+      expect(at("[data-server-secrets=h1]")).toBeNull();
+    });
   });
 
   describe("gateway settings that overlap", () => {
@@ -1846,6 +2605,44 @@ describe("server feature", () => {
       await answer(new Error("the server is busy"));
       expect(sent()).toHaveLength(2);
       expect(at("[data-test=server-gateway-error]")!.textContent).toContain("the server is busy");
+    });
+
+    it("closing and opening the step again waits for what the closed one still sends", async () => {
+      await openGateway({ allowlist: ["@a:x"] }, { ...IDLE, allowlist: ["@a:x"] });
+      const answer = holdSave();
+      const reads = () => ipc.gatewayConfigGet.mock.calls.length;
+      await typeTimeout("600");
+      await click('[aria-label="Remove @a:x"]');
+      act(() => root.render(<></>));
+      const before = reads();
+      render(<ServerSection />);
+      await flush();
+      await click("[data-server-matrix=h1]");
+      expect(reads()).toBe(before);
+      await answer();
+      await flush();
+      expect(sent()).toEqual([{ approvalTimeout: 600 }, { allowlist: [] }]);
+      const field = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
+      expect(field.value).toBe("600");
+      // the account is gone from the settings this step works on
+      await click(APPROVALS);
+      expect((await ipc.gatewayConfigGet("h1")).allowlist).toEqual([]);
+    });
+
+    it("an older status answer never replaces a newer one", async () => {
+      await openGateway();
+      act(() => root.render(<></>));
+      const answers: ((v: unknown) => void)[] = [];
+      ipc.gatewayStatus.mockImplementation(() => new Promise((r) => answers.push(r)));
+      render(<ServerSection />);
+      await flush();
+      await click("[data-server-matrix=h1]");
+      // the step's own read is still out when a saved setting reads again
+      await click(APPROVALS);
+      expect(answers).toHaveLength(2);
+      await act(async () => answers[1]!({ ...IDLE, state: "failed" }));
+      await act(async () => answers[0]!({ ...IDLE, state: "connecting" }));
+      expect(at("[data-test=server-gateway-state]")!.textContent).toBe("Gateway: failed");
     });
 
     it("removing an account keeps the ones paired since", async () => {
@@ -1919,7 +2716,7 @@ describe("server feature", () => {
   it("the first phase of a start is not missed, and a start needs no progress to run", async () => {
     setLoginsMocks();
     ipc.startAndPair.mockImplementation(() => {
-      emitStartProgress({ phase: "pull" });
+      emitStartProgress({ phase: "pull", context: "default" });
       return new Promise(() => {});
     });
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -1937,18 +2734,47 @@ describe("server feature", () => {
   });
 
   it("a host whose Remove fails can be forgotten", async () => {
-    ipc.removeHost.mockRejectedValue(new Error("Docker did not answer in time"));
-    ipc.hostRemove.mockResolvedValue(null);
+    ipc.removeHost.mockResolvedValue({
+      end: "failed",
+      error: "Docker did not answer in time",
+      containerGone: false,
+    });
+    ipc.hostRemove.mockResolvedValue({ end: "removed" });
     await showHost();
     expect(at("[data-server-forget=h1]")).toBeNull();
     await click("[data-server-remove-menu=h1]");
     await click("[data-server-remove=h1]");
     expect(container.textContent).toContain("Docker did not answer in time");
-    expect(at("[data-server-stuck=h1]")!.textContent).toContain("may still be running");
+    expect(at("[data-server-failure=h1]")!.textContent).toContain("may still be running");
     ipc.hostsList.mockResolvedValue([]);
     await click("[data-server-forget=h1]");
-    expect(ipc.hostRemove).toHaveBeenCalledWith("h1");
+    expect(ipc.hostRemove.mock.calls).toEqual([["h1"]]);
     expect(at("[data-server-row=h1]")).toBeNull();
     expect(container.textContent).not.toContain("Docker did not answer in time");
+    // paired again, it has the same id and nothing to forget
+    ipc.hostsList.mockResolvedValue([STUDIO]);
+    await act(async () => hostsChanged());
+    expect(at("[data-server-row=h1]")).not.toBeNull();
+    expect(at("[data-server-failure=h1]")).toBeNull();
+  });
+
+  it("a server whose container is known to be gone is not said to run", async () => {
+    ipc.removeHost.mockResolvedValue({
+      end: "failed",
+      error: "writer-vault could not be deleted",
+      containerGone: true,
+    });
+    await showHost();
+    await click("[data-server-remove-menu=h1]");
+    await click("[data-server-remove=h1]");
+    expect(at("[data-server-failure=h1]")!.textContent).toContain("could not be deleted");
+    expect(at("[data-server-failure=h1]")!.textContent).not.toContain("running");
+  });
+
+  it("setups that could not be read are said, and the servers still show", async () => {
+    ipc.setups.mockRejectedValue(new Error("the setups cannot be read"));
+    await showHost();
+    expect(at("[data-server-load-error]")!.textContent).toBe("the setups cannot be read");
+    expect(at("[data-server-row=h1]")).not.toBeNull();
   });
 });

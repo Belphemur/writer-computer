@@ -2330,7 +2330,7 @@ impl GatewayTransport for MatrixTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_api::{self, TestApi};
+    use super::super::api_tests::{self, TestApi};
     use super::*;
 
     #[test]
@@ -2482,7 +2482,7 @@ mod tests {
         let (bot_dir, phones) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let t = MatrixTransport::new(bot_dir.path(), "writer-server".into()).unwrap();
         let room = "!dm:m.example";
-        let members = vec![test_api::member(BOT), test_api::member(ALICE)];
+        let members = vec![api_tests::member(BOT), api_tests::member(ALICE)];
         api.set_members(members.clone());
         let [key, _] = ["PHONE", "OTHER"]
             .map(|device| publish_device(&t, &api, &phones.path().join(device), device));
@@ -2494,7 +2494,7 @@ mod tests {
             // the new store knows no room yet: that is no refusal of the room
             let early = t.send_message(room, "early", "t0").unwrap_err();
             assert_eq!(early.kind, TransportErrorKind::Network);
-            api.queue_sync(test_api::joined_room(room, ALICE, &members));
+            api.queue_sync(api_tests::joined_room(room, ALICE, &members));
             t.sync_once().unwrap();
             let unknown = t.send_message("!nowhere:m.example", "x", "t0").unwrap_err();
             assert_eq!(unknown.kind, TransportErrorKind::Refused);
@@ -2532,9 +2532,9 @@ mod tests {
         let [key, _] = ["PHONE", "OTHER"]
             .map(|device| publish_device(&t, &api, &phone_dir.path().join(device), device));
         let room = "!dm:m.example";
-        let members = vec![test_api::member(BOT), test_api::member(ALICE)];
+        let members = vec![api_tests::member(BOT), api_tests::member(ALICE)];
         api.set_members(members.clone());
-        api.queue_sync(test_api::joined_room(room, ALICE, &members));
+        api.queue_sync(api_tests::joined_room(room, ALICE, &members));
         t.sync_once().unwrap();
         let private =
             t.rt.block_on(async { is_private_with(&t.require_room(room).await?, ALICE).await });
@@ -2579,13 +2579,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = logged_in(&api, dir.path());
         let room = "!dm:m.example";
-        let members = [test_api::member(BOT), test_api::member(ALICE)];
+        let members = [api_tests::member(BOT), api_tests::member(ALICE)];
         api.set_members(members.to_vec());
-        api.queue_sync(test_api::invited_room(room, ALICE, BOT));
+        api.queue_sync(api_tests::invited_room(room, ALICE, BOT));
         assert_eq!(t.sync_once().unwrap().len(), 1);
         // a homeserver that answers late, with the invitation to another room in the answer
         api.slow_syncs(Duration::from_millis(1_800));
-        api.queue_sync(test_api::invited_room("!next:m.example", ALICE, BOT));
+        api.queue_sync(api_tests::invited_room("!next:m.example", ALICE, BOT));
         let joined = t.join_room(room, Some(ALICE)).unwrap();
         assert!(joined.is_direct);
         api.slow_syncs(Duration::ZERO);
@@ -2638,31 +2638,31 @@ mod tests {
         let api = TestApi::start();
         let dir = tempfile::tempdir().unwrap();
         let t = logged_in(&api, dir.path());
-        api.queue_sync(test_api::joined_room(
+        api.queue_sync(api_tests::joined_room(
             "!before:m.example",
             BOT,
-            &[test_api::member(BOT)],
+            &[api_tests::member(BOT)],
         ));
         t.sync_once().unwrap();
         api.lose_create_answers();
         let named = |name: &str| {
-            test_api::state_event("m.room.name", "", BOT, serde_json::json!({"name": name}))
+            api_tests::state_event("m.room.name", "", BOT, serde_json::json!({"name": name}))
         };
         let lost = t.create_encrypted_room("chat", ALICE);
         assert_eq!(lost.unwrap_err().kind, TransportErrorKind::Network);
         for (room, creator) in [("!lost:m.example", BOT), ("!theirs:m.example", ALICE)] {
-            api.queue_sync(test_api::joined_room(
+            api.queue_sync(api_tests::joined_room(
                 room,
                 creator,
-                &[test_api::member(BOT), named("chat")],
+                &[api_tests::member(BOT), named("chat")],
             ));
             t.sync_once().unwrap();
         }
         // the bot account made it, under a name no lost answer had
-        api.queue_sync(test_api::joined_room(
+        api.queue_sync(api_tests::joined_room(
             "!own:m.example",
             BOT,
-            &[test_api::member(BOT), named("notes")],
+            &[api_tests::member(BOT), named("notes")],
         ));
         t.sync_once().unwrap();
         let left = |room: &str| api.count(&format!("{room}/leave"));
@@ -3086,9 +3086,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = logged_in(&api, dir.path());
         let room = "!dm:m.example";
-        let members = vec![test_api::member(BOT)];
+        let members = vec![api_tests::member(BOT)];
         api.set_members(members.clone());
-        api.queue_sync(test_api::joined_room(room, BOT, &members));
+        api.queue_sync(api_tests::joined_room(room, BOT, &members));
         t.sync_once().unwrap();
         let html = "<html>not here</html>";
         for (status, body, kind) in [

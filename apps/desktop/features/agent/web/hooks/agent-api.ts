@@ -74,7 +74,8 @@ export const sendAgentMessage = (text: string) => useAgentStore.getState().sendM
 export const sendAgentNow = (text: string) => useAgentStore.getState().sendNow(text);
 export const stopAgent = () => useAgentStore.getState().stop();
 export const removeQueuedMessage = (id: ChatId) => useAgentStore.getState().removeQueued(id);
-export const retryAgent = () => useAgentStore.getState().retry();
+/** Sends the last message again, or the undelivered steer `steerId`. */
+export const retryAgent = (steerId?: string) => useAgentStore.getState().retry(steerId);
 export const detectAgentBinary = (backendId: string, override?: string | null) =>
   useAgentStore.getState().detectBinary(backendId, override);
 export const setAgentChatBackend = (chatId: ChatId, backendId: string) =>

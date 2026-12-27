@@ -1,17 +1,23 @@
 //! Update in place over a fake `docker` that keeps one container, and a stub server behind it.
 use super::commands;
+use super::connections::Operation;
+use super::questions::Behind;
 use super::store::{self, HostRecord, RunShape};
 use super::tests::{
     app_lock, call, fake_docker_in, record_with, server_app, server_registry, stub_identity,
-    ControlStub, DockerOverrideGuard,
+    wait_for, ControlStub, DockerOverrideGuard,
 };
-use super::update::{begin_operation, begin_setup, update_info, UpdateInfo};
+use super::update::{update_info, UpdateInfo};
 use serde_json::json;
 use std::path::PathBuf;
 use tauri::test::MockRuntime;
 use tauri::{Listener, Manager};
 
 const OLD: &str = "0.0.1";
+/// The setup that made the server of these tests: no other test's record or fake has this one.
+const MADE_BY: &str = "setup-of-this-server";
+/// For the fakes that are held until a test lets go of them.
+const HOLDS: &str = "at() { : > at; }\nhang() { while [ ! -e go ]; do sleep 0.1; done; }";
 
 fn image(version: &str) -> String {
     commands::server_image_for(version)
@@ -40,6 +46,7 @@ fn made_here(id: &str, image: &str) -> HostRecord {
     let mut host = record_with(id, Some("writer-server"), Some("writer-data"));
     host.context = Some("home".into());
     host.version = Some(OLD.into());
+    host.setup = Some(MADE_BY.into());
     host.run_shape = Some(RunShape {
         vault_source: "/srv/notes".into(),
         bind: "0.0.0.0".into(),
@@ -49,8 +56,8 @@ fn made_here(id: &str, image: &str) -> HostRecord {
     host
 }
 
-/// A server this desktop set up: its container (the image in `image`, running while `up` is
-/// there), its record, and what answers at its address.
+/// A server this desktop set up: its container (the image in `image`, its label in `label`, running
+/// while `up` is there), its record, and what answers at its address.
 struct Setup {
     app: tauri::App<MockRuntime>,
     stub: ControlStub,
@@ -74,9 +81,11 @@ cd '{at}'
 echo "$*" >> log
 if [ "$1" = context ]; then echo ssh://me@homeserver; exit 0; fi
 shift 2
-for image; do :; done
-{rules}
+label=
+for image; do case "$image" in computer.writer.setup=*) label=${{image#*=}};; esac; done
 gone() {{ [ -e image ] || {{ echo 'Error: No such container: writer-server' >&2; exit 1; }}; }}
+case "$*" in *Labels*) gone; cat label; exit 0;; esac
+{rules}
 case "$1 $2" in
   "image inspect") exit 1;;
   "ps -a") [ -e image ] && echo abc; exit 0;;
@@ -84,7 +93,7 @@ case "$1 $2" in
   "start writer-server") gone; touch up; exit 0;;
   "stop -t") gone; rm -f up; exit 0;;
   "rm -f") rm -f image up; exit 0;;
-  "run -d") echo "$image" > image; touch up; exit 0;;
+  "run -d") echo "$label" > label; echo "$image" > image; touch up; exit 0;;
   "logs --tail") gone; echo "writer-server: log of $(cat image)"; exit 0;;
 esac
 exit 0
@@ -92,6 +101,7 @@ exit 0
             ),
         );
         std::fs::write(dir.path().join("image"), format!("{}\n", image(OLD))).unwrap();
+        std::fs::write(dir.path().join("label"), format!("{MADE_BY}\n")).unwrap();
         std::fs::write(dir.path().join("up"), "").unwrap();
         let docker = DockerOverrideGuard::new(&docker);
         let lock = app_lock();
@@ -157,6 +167,39 @@ exit 0
         call(&self.app, "server_update_host", json!({"id": "host-1"}))
     }
 
+    /// An update on its way, held by the fake: nothing of Docker ends by a timeout here.
+    fn held_update(&self) -> tauri::async_runtime::JoinHandle<Ended> {
+        commands::set_docker_timeout_cap_for_tests(Some(std::time::Duration::from_secs(120)));
+        let window = self.app.get_webview_window("main").unwrap();
+        let update = tauri::async_runtime::spawn(super::update::server_update_host(
+            "host-1".into(),
+            window.as_ref().clone(),
+            self.app.handle().clone(),
+        ));
+        let at = self.dir.path().join("at");
+        assert!(
+            wait_for(std::time::Duration::from_secs(30), || at.exists()),
+            "{}",
+            self.log()
+        );
+        update
+    }
+
+    fn let_go(&self) {
+        std::fs::write(self.dir.path().join("go"), "").unwrap();
+    }
+
+    fn registry(&self) -> std::sync::Arc<super::connections::ConnectionRegistry> {
+        server_registry(&self.app).unwrap()
+    }
+
+    /// The container there is belongs to the record, by its label.
+    fn assert_own_container(&self) {
+        let label = std::fs::read_to_string(self.dir.path().join("label")).unwrap();
+        assert_eq!(label.trim(), MADE_BY);
+        assert_eq!(commands::behind(&self.host()).unwrap(), Behind::Own);
+    }
+
     /// The image of the container there is, and whether it runs.
     fn container(&self) -> (String, bool) {
         let image = std::fs::read_to_string(self.dir.path().join("image")).unwrap_or_default();
@@ -184,6 +227,13 @@ exit 0
     }
 }
 
+/// What `server_update_host` answers.
+type Ended = Result<Option<HostRecord>, crate::error::AppError>;
+
+fn ended(update: tauri::async_runtime::JoinHandle<Ended>) -> Ended {
+    tauri::async_runtime::block_on(update).unwrap()
+}
+
 impl Drop for Setup {
     fn drop(&mut self) {
         if let Some(registry) = server_registry(&self.app) {
@@ -201,7 +251,7 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
     let window = s.app.get_webview_window("main").unwrap();
     window.listen("server:start-progress", move |e| {
         let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
-        assert_eq!(v["host"], "host-1");
+        assert_eq!(v["hostId"], "host-1");
         sink.lock()
             .unwrap()
             .push(v["phase"].as_str().unwrap().to_string());
@@ -209,20 +259,22 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
     s.update().unwrap();
     assert_eq!(s.container(), (image(&ours()), true));
 
+    // the record is the one before, its name and its setup too, with another version
     let after = s.host();
-    assert_eq!(after.run_shape.as_ref().unwrap().image, image(&ours()));
-    assert_eq!(after.version, Some(ours()));
-    assert_eq!(after.host_id, before.host_id);
-    assert_eq!(
-        after.run_shape.as_ref().unwrap().vault_source,
-        before.run_shape.as_ref().unwrap().vault_source
-    );
+    let mut expected = before.clone();
+    expected.version = Some(ours());
+    expected.last_seen = after.last_seen;
+    expected.run_shape.as_mut().unwrap().image = image(&ours());
+    assert_eq!(after, expected);
+    assert!(after.last_seen.is_some());
+    s.assert_own_container();
 
     let log = s.log();
     let run = log.lines().find(|l| l.contains(" run -d ")).unwrap();
     for part in [
         "--context home ",
         "--name writer-server",
+        &format!("--label computer.writer.setup={MADE_BY} "),
         "--hostname writer-server",
         "-p 0.0.0.0:9443:8443",
         "-v writer-data:/data",
@@ -460,18 +512,164 @@ fn a_server_that_is_ahead_of_this_app_is_left_alone() {
     assert_eq!(info, json!({"managed": true, "available": null}));
 }
 
-/// Switched off during the download: the server is not touched after that.
+/// Switched off during the download: the server is not touched after that. Switched off while the new
+/// container opens the vault: that one stays, and runs.
 #[test]
-fn an_update_ends_before_the_stop_when_the_feature_is_switched_off() {
-    let s = Setup::new("");
-    let app = s.app.handle().clone();
-    s.on_phase("pull", move || {
-        crate::features::stop_feature(&app, "server", true);
-    });
-    let err = s.update().unwrap_err();
-    assert!(err.contains("not running"), "{err}");
-    assert!(s.log().contains("pull "), "{}", s.log());
+fn an_update_ends_with_the_feature() {
+    let s = Setup::new(&format!("{HOLDS}\nif [ \"$1\" = pull ]; then at; hang; fi"));
+    let update = s.held_update();
+    crate::features::stop_feature(s.app.handle(), "server", true);
+    assert_eq!(ended(update).unwrap(), None);
     s.assert_untouched();
+    drop(s);
+
+    let s = Setup::new(&format!(
+        "{HOLDS}\ncase \"$*\" in *'serve health'*) at; exit 1;; esac"
+    ));
+    let before = s.host();
+    let update = s.held_update();
+    crate::features::stop_feature(s.app.handle(), "server", true);
+    assert_eq!(ended(update).unwrap(), None);
+    assert_eq!(s.container(), (image(&ours()), true), "{}", s.log());
+    assert_eq!(s.host(), before);
+}
+
+/// Stop in every phase of an update: it ends with no error, the server has its old container or its
+/// new one, stopped, and never none. The record still says the version that is known to work, so the
+/// next update finishes the work.
+#[test]
+fn a_stop_during_an_update_leaves_one_container() {
+    let new = image(&ours());
+    for (phase, rule, left) in [
+        (
+            "the download",
+            "if [ \"$1\" = pull ]; then at; hang; fi".to_string(),
+            image(OLD),
+        ),
+        // these two are not cut: the Stop waits
+        (
+            "the stop of the old one",
+            "if [ \"$1\" = stop ]; then at; sleep 1; fi".to_string(),
+            new.clone(),
+        ),
+        (
+            "the start of the new one",
+            "if [ \"$1\" = run ]; then at; sleep 1; fi".to_string(),
+            new.clone(),
+        ),
+        (
+            "the wait for the new one",
+            "case \"$*\" in *'serve health'*) if [ ! -e go ]; then at; exit 1; fi;; esac"
+                .to_string(),
+            new.clone(),
+        ),
+        // removed after all, though Docker said it failed: the old one is made again
+        (
+            "the removal of the old one",
+            "if [ \"$1\" = rm ] && [ ! -e go ]; then rm -f image up; at; sleep 1; echo busy >&2; exit 1; fi"
+                .to_string(),
+            image(OLD),
+        ),
+        // the new one failed: the old one is back, and only its wait ends
+        (
+            "the wait for the old one",
+            format!(
+                "case \"$*\" in
+  *State.Running*) if [ ! -e go ] && [ \"$(cat image)\" = '{new}' ]; then echo false false 0; exit 0; fi;;
+  *'serve health'*) if [ ! -e go ]; then at; exit 1; fi;;
+esac"
+            ),
+            image(OLD),
+        ),
+    ] {
+        let s = Setup::new(&format!("{HOLDS}\n{rule}"));
+        let before = s.host();
+        let update = s.held_update();
+        call(&s.app, "server_stop_host", json!({"id": "host-1"})).unwrap();
+        assert_eq!(ended(update).unwrap(), None, "{phase}: stopped is no error");
+        assert_eq!(s.container(), (left, false), "{phase}: {}", s.log());
+        s.assert_own_container();
+        assert_eq!(s.host(), before, "{phase}");
+        s.let_go();
+        s.update().unwrap();
+        assert_eq!(s.container(), (new.clone(), true), "{phase}");
+        assert_eq!(s.host().version, Some(ours()), "{phase}");
+    }
+}
+
+/// The container of an update, of one that failed and of a repaired start is the record's own:
+/// nothing done to the row takes it for another server's, and Remove takes it with its volumes.
+#[test]
+fn every_container_this_desktop_makes_again_is_the_servers_own() {
+    let new = image(&ours());
+    let no_run = format!(
+        "if [ \"$1\" = run ] && [ \"$image\" = '{new}' ]; then echo 'no luck' >&2; exit 125; fi"
+    );
+    for (what, rules) in [("update", ""), ("rollback", no_run.as_str()), ("start", "")] {
+        let s = Setup::new(rules);
+        match what {
+            "update" => drop(s.update().unwrap()),
+            "rollback" => drop(s.update().unwrap_err()),
+            _ => {
+                s.lose_container();
+                call(&s.app, "server_start_host", json!({"id": "host-1"})).unwrap();
+            }
+        }
+        assert_eq!(
+            s.log().matches(" run -d ").count(),
+            if what == "rollback" { 2 } else { 1 }
+        );
+        s.assert_own_container();
+        call(&s.app, "server_stop_host", json!({"id": "host-1"})).unwrap();
+        assert!(!s.container().1, "{what}");
+        let gone = call(
+            &s.app,
+            "server_remove_host",
+            json!({"id": "host-1", "deleteVolumes": true}),
+        );
+        assert_eq!(gone.unwrap(), json!({"end": "removed"}), "{what}");
+        assert_eq!(s.container().0, "", "{what}");
+        assert!(s.log().contains("volume rm writer-data"), "{what}");
+    }
+}
+
+/// A container of that name with another label is another server's, however well the record fits.
+#[test]
+fn another_servers_container_is_not_updated() {
+    let refused = |s: &Setup| {
+        let before = s.host();
+        let err = s.update().unwrap_err();
+        assert!(err.contains("belongs to another server"), "{err}");
+        s.assert_untouched();
+        assert!(!s.log().contains("start writer-server"), "{}", s.log());
+        assert_eq!(s.host(), before);
+    };
+    // it took the name while the update ran
+    for phase in ["pull", "stop"] {
+        let s = Setup::new("");
+        let label = s.dir.path().join("label");
+        s.on_phase(phase, move || {
+            std::fs::write(&label, "another-setup\n").unwrap();
+        });
+        refused(&s);
+        assert!(s.log().contains("pull "), "{phase}: {}", s.log());
+    }
+
+    // it has it; one without a label was not made by Writer
+    let s = Setup::new("");
+    for theirs in ["\n", "another-setup\n"] {
+        std::fs::write(s.dir.path().join("label"), theirs).unwrap();
+        refused(&s);
+    }
+    assert!(!s.log().contains("pull"), "{}", s.log());
+
+    // once that server has a record too, this one no longer says how its container was made
+    let mut other = made_here("host-2", &image(OLD));
+    other.name = "Attic".into();
+    other.setup = Some("another-setup".into());
+    store::upsert(&s.data(), other).unwrap();
+    let info = call(&s.app, "server_update_info", json!({"id": "host-1"})).unwrap();
+    assert_eq!(info["managed"], false);
 }
 
 /// Nothing of the guided setup or of the update answers while the feature is off.
@@ -494,11 +692,14 @@ fn the_setup_checks_and_the_update_are_off_with_the_feature() {
 #[test]
 fn one_operation_at_a_time_for_each_server() {
     let s = Setup::new("");
-    let held = begin_operation(s.app.handle(), "host-1").unwrap();
+    let begin = |what, keys| s.registry().operate(what, keys);
+    let this = commands::operation_keys(&s.host());
+    let held = begin(Operation::Update, this.clone()).unwrap();
+    let rows = call(&s.app, "server_hosts_list", json!({})).unwrap();
+    assert_eq!(rows[0]["operation"], "updating");
     for (cmd, args) in [
         ("server_update_host", json!({"id": "host-1"})),
-        ("server_start_host", json!({"id": " host-1 "})),
-        ("server_stop_host", json!({"id": "host-1"})),
+        ("server_start_host", json!({"id": "host-1"})),
         (
             "server_remove_host",
             json!({"id": "host-1", "deleteVolumes": true}),
@@ -506,10 +707,11 @@ fn one_operation_at_a_time_for_each_server() {
         ("server_host_remove", json!({"id": "host-1"})),
     ] {
         let err = call(&s.app, cmd, args).unwrap_err();
-        assert!(err.contains("already being"), "{cmd}: {err}");
+        assert!(err.contains("is being updated"), "{cmd}: {err}");
     }
     assert_eq!(s.log(), "", "Docker was asked nothing");
-    assert!(begin_operation(s.app.handle(), "host-2").is_ok());
+    let elsewhere = vec![commands::container_key(Some("other"), "writer-server")];
+    assert!(begin(Operation::SetUp, elsewhere).is_ok());
 
     // a new server cannot take the name of one that is between its two containers
     let setup = json!({"input": {
@@ -519,20 +721,21 @@ fn one_operation_at_a_time_for_each_server() {
     }});
     s.lose_container();
     let err = call(&s.app, "server_start_and_pair", setup).unwrap_err();
-    assert!(err.contains("already being"), "{err}");
+    assert!(err.contains("is being updated"), "{err}");
     assert!(!s.log().contains("run -d"), "{}", s.log());
-    let elsewhere = begin_setup(s.app.handle(), Some("other"), "writer-server");
-    assert!(elsewhere.is_ok());
 
-    // the work goes on when the feature is switched off, so it still counts once it is on again
+    // what the feature could not end in time goes on when it is switched off, so it still counts
+    // once it is on again
     crate::features::stop_feature(s.app.handle(), "server", true);
     crate::features::start_feature(s.app.handle(), &super::Server).unwrap();
-    assert!(begin_operation(s.app.handle(), "host-1").is_err());
+    assert!(begin(Operation::Start, this.clone()).is_err());
     drop(held);
-    assert!(begin_operation(s.app.handle(), "host-1").is_ok());
+    assert!(begin(Operation::Start, this).is_ok());
 
-    let setting_up = begin_setup(s.app.handle(), Some("home"), "writer-server").unwrap();
-    assert!(s.update().unwrap_err().contains("already being"));
+    let here = vec![commands::container_key(Some("home"), "writer-server")];
+    let setting_up = begin(Operation::SetUp, here).unwrap();
+    let err = s.update().unwrap_err();
+    assert!(err.contains("already starting"), "{err}");
     drop(setting_up);
 }
 
@@ -592,43 +795,6 @@ fn an_update_is_offered_by_version_and_by_who_set_the_server_up() {
     assert_eq!(update_info(&by_hand), info(false, false));
 }
 
-/// How the container was made is the setup's to say: a caller neither gives it nor loses it.
-#[test]
-fn adding_a_host_keeps_the_run_shape_the_setup_wrote() {
-    let s = Setup::new("");
-    let known = s.host();
-    let mut given = known.clone();
-    given.name = "Renamed".into();
-    given.run_shape = Some(RunShape {
-        image: "example.test/other:1".into(),
-        ..known.run_shape.clone().unwrap()
-    });
-    let added = call(&s.app, "server_host_add", json!({"host": given})).unwrap();
-    assert_eq!(added["name"], "Renamed");
-    assert_eq!(s.host().run_shape, known.run_shape);
-
-    // the same container is one in the same place, with the same data
-    type Change = fn(&mut HostRecord);
-    let elsewhere: [Change; 3] = [
-        |h| h.context = Some("other".into()),
-        |h| h.container = Some("other".into()),
-        |h| h.data_volume = Some("other".into()),
-    ];
-    for (n, change) in elsewhere.iter().enumerate() {
-        let mut moved = known.clone();
-        change(&mut moved);
-        let moved = call(&s.app, "server_host_add", json!({"host": moved})).unwrap();
-        assert!(moved.get("runShape").is_none(), "change {n}: {moved}");
-        store::upsert(&s.data(), known.clone()).unwrap();
-    }
-
-    let mut new = given.clone();
-    new.id = "host-2".into();
-    call(&s.app, "server_host_add", json!({"host": new})).unwrap();
-    let new = store::find(&s.data(), "host-2").unwrap().unwrap();
-    assert_eq!(new.run_shape, None);
-}
-
 /// The record of a new server says how it was made from its first write on: one without it is the
 /// user's to update.
 #[test]
@@ -640,17 +806,21 @@ fn a_paired_server_is_stored_with_its_run_shape() {
         &super::control::Paired {
             token: "tok".into(),
             host_device_id: "host-device".into(),
-            host_id: known.host_id.clone(),
+            host_id: "another".into(),
             host_version: Some(OLD.into()),
         },
-        "Studio".into(),
+        "Attic".into(),
         s.stub.addr.to_string(),
         "pin".into(),
-        known.context.clone(),
-        known.container.clone(),
-        known.data_volume.clone(),
+        store::Place {
+            context: known.context.clone(),
+            container: known.container.clone(),
+            data_volume: known.data_volume.clone(),
+            vault_volume: None,
+            setup: Some("another-setup".into()),
+            run_shape: known.run_shape.clone(),
+        },
         None,
-        known.run_shape.clone(),
     )
     .unwrap();
     let stored = store::find(&s.data(), &saved.id).unwrap().unwrap();

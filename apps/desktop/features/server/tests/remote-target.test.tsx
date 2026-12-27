@@ -10,6 +10,8 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: st
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 const ipc = vi.hoisted(() => ({
   hostsList: vi.fn(),
+  setups: vi.fn(),
+  listenHostsChanged: vi.fn(),
   dockerInfo: vi.fn(),
   startAndPair: vi.fn(),
   hostInfo: vi.fn(),
@@ -85,7 +87,9 @@ const check = () => click("[data-test=server-remote-check]");
 
 beforeEach(() => {
   Object.values(ipc).forEach((f) => f.mockReset());
-  useServerWork.setState({ updates: {}, unusedContexts: [] });
+  useServerWork.setState({ unusedContexts: [] });
+  ipc.setups.mockResolvedValue([]);
+  ipc.listenHostsChanged.mockResolvedValue(() => {});
   stopListening.mockReset();
   onClose.mockReset();
   copyText.mockClear();
@@ -190,6 +194,10 @@ describe("a machine that is checked", () => {
     expect(at("[data-test=server-remote-error]")!.textContent).toContain("1 to 65535");
     expect(at("[data-test=server-remote-steps]")).toBeNull();
     expect(at("[data-test=server-remote-check]")).not.toBeNull();
+    // the next try is not beside the last refusal
+    await check();
+    expect(at("[data-test=server-remote-error]")).toBeNull();
+    expect(at("[data-test=server-remote-steps]")).not.toBeNull();
   });
 
   it("has a line per check, moved by its own run only", async () => {

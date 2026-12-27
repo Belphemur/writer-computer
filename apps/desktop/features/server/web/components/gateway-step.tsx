@@ -5,11 +5,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DROPDOWN_SETTINGS_CLASS, Dropdown } from "@/components/dropdown/dropdown";
 import { BooleanControl, NumberControl } from "@/components/settings-panel/setting-control";
 import { SelectControl } from "@/components/settings-panel/select-control";
+import { errorMessage } from "@/lib/error-message";
+import { keyedQueue } from "@/lib/keyed-queue";
+import { newestQuestion } from "@/lib/newest";
 import { ALL_FEATURE_SETTINGS } from "@/lib/settings-schema";
 import { useSettingsStore } from "@/stores/settings-store";
 import * as ipc from "../ipc";
 import { backendLabel, gatewaySummary, runnableBackends } from "../lib/host-summary";
-import { BUTTON, INPUT, LINK, MUTED, message } from "../lib/ui";
+import { BUTTON, INPUT, LINK, MUTED } from "../lib/ui";
 
 /** How often the status is read while the step shows: the verification emoji and the paired account
  *  come from the user's phone, so nothing on this side says when. */
@@ -20,6 +23,10 @@ const LOGGED_IN_STATES = new Set(["pairing", "connecting", "connected"]);
 const PERMISSION_MODE = "agent.permission-mode";
 const settingOf = (feature: string, key: string) =>
   ALL_FEATURE_SETTINGS[feature]?.find((def) => def.key === key);
+
+/** Everything that reads or writes a gateway's settings, one after the other per server: also what a
+ *  closed step still sends when the step is opened again. */
+export const gatewayQueue = keyedQueue<string>();
 
 /** What the user does with the bot: while one runs, nothing else can be pressed. */
 const ACTIONS = ["login", "pair", "verify-accept", "verify-reject"] as const;
@@ -52,7 +59,6 @@ export function GatewayStep({
   /** The jobs that wait or run, in order; the ref is the truth, the state is for the render. */
   const [jobs, setJobs] = useState<readonly Job[]>([]);
   const jobsRef = useRef<readonly Job[]>([]);
-  const lastJob = useRef<Promise<void>>(Promise.resolve());
   const [error, setError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -74,19 +80,19 @@ export function GatewayStep({
   /** The code to send, and who was paired when it was made (someone new means it was used). */
   const [pairing, setPairing] = useState<{ code: string; before: string[] } | null>(null);
 
-  const statusRead = useRef(0);
+  const [newestStatus] = useState(() => newestQuestion());
   /** Reads the status only, never the typed fields. A newer read wins over a slower older one. */
   const readStatus = useCallback(async () => {
-    const mine = ++statusRead.current;
+    const isNewest = newestStatus();
     try {
       const next = await ipc.gatewayStatus(host.id);
-      if (mine !== statusRead.current) return;
+      if (!isNewest()) return;
       setStatus(next);
       setStatusError(null);
     } catch (e) {
-      if (mine === statusRead.current) setStatusError(message(e));
+      if (isNewest()) setStatusError(errorMessage(e));
     }
-  }, [host.id]);
+  }, [host.id, newestStatus]);
 
   useEffect(() => {
     let live = true;
@@ -100,13 +106,13 @@ export function GatewayStep({
     // Nothing here works without the settings, so a read that failed is tried again.
     const loadConfig = async () => {
       try {
-        const loaded = await ipc.gatewayConfigGet(host.id);
+        const loaded = await gatewayQueue.run(host.id, () => ipc.gatewayConfigGet(host.id));
         if (!live) return;
         adoptConfig(loaded);
         setConfigError(null);
       } catch (e) {
         if (!live) return;
-        setConfigError(message(e));
+        setConfigError(errorMessage(e));
         retry = setTimeout(() => void loadConfig(), STATUS_INTERVAL_MS);
       }
     };
@@ -116,9 +122,10 @@ export function GatewayStep({
       live = false;
       clearTimeout(timer);
       clearTimeout(retry);
-      statusRead.current++;
+      // no answer that comes later counts
+      newestStatus();
     };
-  }, [host.id, readStatus, adoptConfig]);
+  }, [host.id, readStatus, adoptConfig, newestStatus]);
 
   /** Everything that writes to the gateway goes one after the other, so no answer overwrites a newer
    *  one and nothing the user did is dropped; the status is read again after each. A job still runs
@@ -127,12 +134,12 @@ export function GatewayStep({
     jobsRef.current = [...jobsRef.current, job];
     setJobs(jobsRef.current);
     setError(null);
-    lastJob.current = lastJob.current.then(async () => {
+    void gatewayQueue.run(host.id, async () => {
       try {
         await work();
         await readStatus();
       } catch (e) {
-        setError(message(e));
+        setError(errorMessage(e));
       } finally {
         const at = jobsRef.current.indexOf(job);
         jobsRef.current = jobsRef.current.filter((_, i) => i !== at);
@@ -322,7 +329,7 @@ export function GatewayStep({
           {jobs.includes("pair") ? "Pairing…" : "Pair my account"}
         </button>
       </div>
-      {verifyAgain && !paired && (
+      {verifyAgain && accounts.length > 0 && !paired && (
         <p className={MUTED} data-test="server-gateway-verify-again">
           Verify the bot again in your Matrix app.
         </p>

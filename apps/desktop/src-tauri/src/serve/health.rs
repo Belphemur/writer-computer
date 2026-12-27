@@ -8,6 +8,7 @@
 //! `0.0.0.0` → `127.0.0.1`, `::` → `::1`) as a liveness check only, never TLS or a token.
 
 use crate::features::recovery::now_ms;
+use crate::features::runtime::Recovery;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -59,6 +60,12 @@ pub struct HealthRecord {
     /// The bound control listener address (`server.local_addr()`), used by `probe_listener`.
     pub addr: String,
     pub started_at: u64,
+    /// What this start turned off by itself, under the names of `host.info`. The host is up
+    /// either way, so the check does not fail for it.
+    #[serde(default)]
+    pub safe_mode: bool,
+    #[serde(default)]
+    pub crash_disabled: Vec<String>,
 }
 
 impl HealthRecord {
@@ -227,8 +234,14 @@ impl HealthHandle {
 }
 
 impl HealthReporter {
-    pub fn new(data_dir: PathBuf, vault: String, addr: String) -> Self {
-        Self::with_tick(data_dir, vault, addr, TICK)
+    pub fn new(data_dir: PathBuf, vault: String, addr: String, recovery: Recovery) -> Self {
+        let reporter = Self::with_tick(data_dir, vault, addr, TICK);
+        {
+            let mut record = reporter.record.lock();
+            record.safe_mode = recovery.safe_mode;
+            record.crash_disabled = recovery.crash_disabled;
+        }
+        reporter
     }
 
     pub fn with_tick(data_dir: PathBuf, vault: String, addr: String, tick: Duration) -> Self {
@@ -243,6 +256,8 @@ impl HealthReporter {
                 last_tick_ms: now,
                 addr,
                 started_at: now,
+                safe_mode: false,
+                crash_disabled: Vec::new(),
             })),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -349,6 +364,8 @@ mod tests {
             last_tick_ms: now,
             addr: "127.0.0.1:8443".into(),
             started_at: now - 1000,
+            safe_mode: false,
+            crash_disabled: Vec::new(),
         }
     }
 
@@ -508,6 +525,30 @@ mod tests {
     }
 
     #[test]
+    fn a_start_in_safe_mode_says_so_in_the_record_and_is_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let recovery = Recovery {
+            safe_mode: true,
+            crash_disabled: vec!["gateway".into()],
+        };
+        let mut reporter = HealthReporter::new(
+            dir.path().into(),
+            dir.path().to_string_lossy().into_owned(),
+            listener.local_addr().unwrap().to_string(),
+            recovery,
+        );
+        reporter.start();
+        reporter.handle().set_vault(Vault::Open);
+        let raw = std::fs::read(health_path(dir.path())).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["safeMode"], true);
+        assert_eq!(json["crashDisabled"][0], "gateway");
+        assert!(check_data_dir(dir.path()).is_ok());
+        reporter.close();
+    }
+
+    #[test]
     fn check_data_dir_rejects_a_stale_record_and_accepts_a_fresh_one() {
         let dir = tempfile::tempdir().unwrap();
         let now = now_ms();
@@ -519,6 +560,8 @@ mod tests {
             last_tick_ms: now.saturating_sub(FRESH_MS + 1_000),
             addr: "127.0.0.1:8443".into(),
             started_at: now.saturating_sub(10_000),
+            safe_mode: false,
+            crash_disabled: Vec::new(),
         };
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).unwrap_err().contains("stale"));

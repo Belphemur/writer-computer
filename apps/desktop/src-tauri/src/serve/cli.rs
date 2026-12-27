@@ -528,6 +528,8 @@ fn run_host(options: &ServeOptions) -> ExitCode {
             Ok(host) => host,
             Err(e) => return refuse(options, None, &e.to_string()),
         };
+    // before a vault opens; a start that was refused above changes nothing in this process
+    crate::agent::vault_identity::use_data_dir(&options.data_dir);
     let features = Arc::new(Features::new(
         boot,
         crate::features::registry().to_vec(),
@@ -613,6 +615,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         options.data_dir.clone(),
         vault.to_string_lossy().into_owned(),
         listen_addr.to_string(),
+        features.containment.recovery(),
     );
     reporter.start();
     let line = listening_line(listen_addr);

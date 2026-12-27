@@ -48,6 +48,17 @@ fi
 printf '%s\n' "$ro_out" | grep -q '^writer-server: the vault folder is not writable by the server' ||
   { echo "FAIL: a read-only vault was not explained: $ro_out" >&2; exit 1; }
 
+# The same with an empty folder that root owns, which is taken for a new volume (a new network
+# mount with root squash): the change it refuses does not end the start without a word.
+mkdir "$tmp/empty"
+docker run --rm --entrypoint chown -v "$tmp/empty:/empty" "$image" 0:0 /empty >/dev/null
+if empty_out=$(docker run --rm -v "$tmp/empty:/data/vault:ro" "$image" 2>&1); then
+  echo "FAIL: the server started on an empty read-only vault" >&2
+  exit 1
+fi
+printf '%s\n' "$empty_out" | grep -q '^writer-server: the vault folder is not writable by the server' ||
+  { echo "FAIL: an empty read-only vault was not explained: $empty_out" >&2; exit 1; }
+
 # Start the real entrypoint; the health record may take a moment but the uid split and vault
 # modes are applied before `writer serve` starts.
 container=$(docker run -d \

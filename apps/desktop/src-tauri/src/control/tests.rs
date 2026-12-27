@@ -2152,7 +2152,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert_eq!(to_json(put), serde_json::json!({}));
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["features.test.token"])
+            serde_json::json!([{"name": "features.test.token", "set": true, "waiting": false}])
         );
         let raw = std::fs::read_to_string(setup.data_dir.join(crate::serve::secrets::SECRETS_FILE))
             .unwrap();
@@ -2320,10 +2320,10 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             .test_host
             .spawn_identity()
             .unwrap()
-            .opencode_dir
-            .join("data");
-        std::fs::create_dir_all(opencode_data.join("opencode")).unwrap();
-        std::fs::write(opencode_data.join("opencode/auth.json"), "imported").unwrap();
+            .agents_data_home()
+            .join("opencode");
+        std::fs::create_dir_all(&opencode_data).unwrap();
+        std::fs::write(opencode_data.join("auth.json"), "imported").unwrap();
         for backend in ["claude", "opencode", "claude", "opencode"] {
             let backend = || map_args(vec![("backend", rmpv::Value::String(backend.into()))]);
             client.call("credentials.delete", backend()).await.unwrap();
@@ -2352,7 +2352,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             .set_pending_secret("github-token", "/vault/A");
         assert_eq!(
             to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["github-token"])
+            serde_json::json!([{"name": "github-token", "set": false, "waiting": true}])
         );
         // a non-env name is refused as invalid_args with nothing stored or answered
         let err = client
@@ -2450,11 +2450,23 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
                 .map(String::as_str),
             Some(sentinel)
         );
-        // the resolved agent secret stays listed and replaceable without widening its project
-        assert_eq!(
-            to_json(client.call_empty("secrets.list").await.unwrap()),
-            serde_json::json!(["GITHUB_TOKEN"])
-        );
+        // the resolved agent secret stays listed and replaceable without widening its project; a
+        // chat of another project that asks for it again waits although it has a value
+        for waiting in [true, false] {
+            if waiting {
+                setup
+                    .test_host
+                    .set_pending_secret("GITHUB_TOKEN", "/vault/B");
+            } else {
+                setup.test_host.clear_pending_secret("GITHUB_TOKEN");
+            }
+            let listed = to_json(client.call_empty("secrets.list").await.unwrap());
+            assert_eq!(
+                listed,
+                serde_json::json!([{"name": "GITHUB_TOKEN", "set": true, "waiting": waiting}])
+            );
+            assert!(!listed.to_string().contains(sentinel));
+        }
         let second = "sentinel-second-Zq93-value";
         client
             .call(
@@ -2736,28 +2748,6 @@ fn an_invalid_pair_device_id_is_unauthorized_and_leaves_the_code_active() {
         .unwrap() else {
             panic!("expected PairIssued");
         };
-        setup.shutdown().await;
-    });
-}
-
-#[test]
-fn a_device_store_read_failure_during_auth_is_unauthorized() {
-    rt().block_on(async {
-        let setup = setup().await;
-        let control = setup.data_dir.join("control");
-        std::fs::create_dir_all(&control).unwrap();
-        std::fs::write(control.join(devices::DEVICES_FILE), b"{not json").unwrap();
-        let error = ControlClient::connect(
-            setup.addr,
-            &setup.identity.pin,
-            &setup.identity.host_id,
-            Hello::with_token("desk-1", "Desk", devices::new_token()),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, ControlErrorCode::Unauthorized);
-        assert_eq!(error.message, "unauthorized");
         setup.shutdown().await;
     });
 }
@@ -3458,29 +3448,27 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         )
         .unwrap();
         std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // each command has the time it has on a server: a scanned Mac takes a second and more for
+        // every program one of them starts, and they start several
+        let call = |cmd: &'static str, args: Vec<(&'static str, rmpv::Value)>| {
+            let command = commands::find(cmd).unwrap();
+            let limit = command.descriptor().timeout;
+            dispatch_endpoint(command, &setup.host, "desk-42", map_args(args), limit)
+        };
+        let backend = || ("backend", rmpv::Value::String("opencode".into()));
         let put = || {
-            dispatch_endpoint(
-                commands::find("credentials.put").unwrap(),
-                &setup.host,
-                "desk-42",
-                map_args(vec![
-                    ("backend", rmpv::Value::String("opencode".into())),
+            call(
+                "credentials.put",
+                vec![
+                    backend(),
                     ("kind", rmpv::Value::String("auth-export".into())),
                     ("value", rmpv::Value::String("{\"providers\":{}}".into())),
-                ]),
-                Duration::from_secs(5),
+                ],
             )
         };
+        let update = || call("agents.update", vec![backend()]);
         let status = || async {
-            let reply = dispatch_endpoint(
-                commands::find("credentials.status").unwrap(),
-                &setup.host,
-                "desk-42",
-                map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
+            let reply = call("credentials.status", vec![backend()]).await.unwrap();
             to_json(reply)["configured"].as_bool().unwrap()
         };
         let err = put().await.unwrap_err();
@@ -3493,29 +3481,13 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         assert!(status().await, "a successful import is configured");
 
         std::fs::write(&flag, b"fail").unwrap();
-        let err = dispatch_endpoint(
-            commands::find("agents.update").unwrap(),
-            &setup.host,
-            "desk-42",
-            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+        let err = update().await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
         assert!(err.message.contains("could not be imported"), "{}", err.message);
         assert!(!status().await, "a failed re-import clears configured");
 
         std::fs::remove_file(&flag).unwrap();
-        let reply = dispatch_endpoint(
-            commands::find("agents.update").unwrap(),
-            &setup.host,
-            "desk-42",
-            map_args(vec![("backend", rmpv::Value::String("opencode".into()))]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
+        let reply = update().await.unwrap();
         assert_eq!(to_json(reply)["version"], OPENCODE_MIN);
         assert!(status().await);
         setup.shutdown().await;
@@ -3847,6 +3819,38 @@ fn follow_snapshot_shape_and_non_owner_refusals() {
         .await
         .unwrap_err();
         assert_eq!(missing.code, crate::ipc::protocol::ErrorCode::NotFound);
+
+        // a vault that is away is no deleted chat, and the answer names no path
+        let away = setup._vault.with_extension("unplugged");
+        std::fs::rename(&setup._vault, &away).unwrap();
+        std::fs::create_dir(&setup._vault).unwrap();
+        let read = wire(&super::protocol::ChatReadArgs {
+            chat_id: chat_id.clone(),
+        });
+        let action = wire(&super::protocol::ChatActionArgs {
+            chat_id: chat_id.clone(),
+            action: "archive".into(),
+            title: None,
+        });
+        let mut answers = Vec::new();
+        for (cmd, args) in [("chat.read", read), ("chat.action", action)] {
+            answers.push((
+                cmd,
+                call_cmd(&setup, cmd, "desk-1", args).await.unwrap_err(),
+            ));
+        }
+        std::fs::remove_dir_all(&setup._vault).unwrap();
+        std::fs::rename(&away, &setup._vault).unwrap();
+        for (cmd, err) in answers {
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (
+                    crate::ipc::protocol::ErrorCode::Internal,
+                    crate::agent::chat_store::VAULT_UNREADABLE
+                ),
+                "{cmd}"
+            );
+        }
         setup.shutdown().await;
     });
 }
@@ -3951,8 +3955,10 @@ fn host_info_says_whether_a_turn_is_running() {
 
 #[test]
 fn chat_read_and_actions_on_a_host_owned_chat() {
+    let _host = crate::features::HostGuard::host();
     rt().block_on(async {
         let setup = setup().await;
+        std::fs::create_dir(setup._vault.join(".writer")).unwrap();
         let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
         let chat_id = host_owned_note(&setup, &host_device);
 
@@ -4003,6 +4009,10 @@ fn chat_read_and_actions_on_a_host_owned_chat() {
                 assert_eq!(json["summary"]["archived"], false);
             }
         }
+        let note = crate::agent::chat_store::find(&setup._vault, &chat_id)
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read(&note).unwrap();
         let deleted = call_cmd(
             &setup,
             "chat.action",
@@ -4017,6 +4027,16 @@ fn chat_read_and_actions_on_a_host_owned_chat() {
         .unwrap();
         assert!(to_json(deleted).get("summary").is_none());
         assert!(crate::agent::chat_store::load(&setup._vault, &chat_id).is_err());
+        // it is in the vault's trash, like every other delete on a host, and no chat any more there
+        let trash = setup._vault.join(crate::open_folder::OWN_TRASH);
+        let kept: Vec<_> = std::fs::read_dir(trash)
+            .unwrap()
+            .map(|run| run.unwrap().path().join(note.file_name().unwrap()))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), text);
+        crate::agent::chat_store::forget_location(&setup._vault, &chat_id);
+        assert!(crate::agent::chat_store::is_gone(&setup._vault, &chat_id).unwrap());
         let unknown = call_cmd(
             &setup,
             "chat.action",
@@ -4731,9 +4751,7 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         }
         assert!(gone, "the server removed the hub subscriber");
 
-        // a slow follower is marked lagged; a from-now subscribe still keeps the pinned shape
-        // (events [], afterSeq head, resync false) and consumes the lagged mark
-        hub.mark_lagged(&chat_id);
+        // a from-now subscribe: events [], afterSeq head, resync false
         let (_id2, snapshot2) = client
             .subscribe(
                 "follow",
@@ -4749,33 +4767,6 @@ fn follow_subscription_pushes_events_in_order_and_unsubscribe_stops_them() {
         assert_eq!(snapshot2["resync"], false, "{snapshot2}");
         assert_eq!(snapshot2["events"].as_array().unwrap().len(), 0);
         assert_eq!(snapshot2["afterSeq"], 0);
-        // the lagged mark was consumed: a following explicit subscribe is not a resync
-        let (_id3, snapshot3) = client
-            .subscribe(
-                "follow",
-                wire(&super::protocol::FollowSubscribeArgs {
-                    chat_id: chat_id.clone(),
-                    after_seq: Some(0),
-                    stream: None,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(to_json(snapshot3)["resync"], false);
-        // an explicit subscriber behind a fresh lagged mark asks for a resync
-        hub.mark_lagged(&chat_id);
-        let (_id4, snapshot4) = client
-            .subscribe(
-                "follow",
-                wire(&super::protocol::FollowSubscribeArgs {
-                    chat_id,
-                    after_seq: Some(0),
-                    stream: None,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(to_json(snapshot4)["resync"], true);
         setup.shutdown().await;
     });
 }
@@ -5811,15 +5802,46 @@ fn a_pairing_whose_code_is_verified_is_never_cut_by_other_connections() {
                 .unwrap()
                 .is_some()
         };
+        assert!(opens(&issued.token) && opens(&old));
+        drop(welcomed(&setup, Hello::with_token("desk-1", "Desk", &issued.token)).await);
         assert!(opens(&issued.token) && !opens(&old));
         setup.shutdown().await;
     });
 }
 
-// ----- CTL-N11: pairing again ends the sessions of the old token -----
+/// The answer with the new token is lost on its way: the desktop goes on with the one it has, and
+/// needs no third pairing. One that did get the answer uses it, and the old token is over.
+#[test]
+fn a_desktop_whose_new_token_was_lost_goes_on_with_the_old_one() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let old = paired_token(&setup, "desk-1");
+        let hello = |token: &str| Hello::with_token("desk-1", "Desk", token);
+        let mut open = welcomed(&setup, hello(&old)).await;
+        let pair = async || {
+            let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
+            match pair_again(&setup, &code).await.unwrap().unwrap() {
+                Connected::PairIssued { issued, .. } => issued.token,
+                other => panic!("expected PairIssued: {other:?}"),
+            }
+        };
+        let _lost = pair().await;
+        open.call_empty("devices.list").await.unwrap();
+        drop(welcomed(&setup, hello(&old)).await);
+        let arrived = pair().await;
+        let mut again = welcomed(&setup, hello(&arrived)).await;
+        assert!(open.call_empty("devices.list").await.is_err());
+        let refused = connect_hello(&setup, hello(&old)).await.unwrap_err();
+        assert_eq!(refused.code, ControlErrorCode::Unauthorized);
+        again.call_empty("devices.list").await.unwrap();
+        setup.shutdown().await;
+    });
+}
+
+// ----- CTL-N11: using a new token ends the sessions of the old one -----
 
 #[test]
-fn pairing_again_ends_a_silent_session_of_the_replaced_token() {
+fn using_a_new_token_ends_a_silent_session_of_the_replaced_one() {
     rt().block_on(async {
         let setup = setup().await;
         let host_device = crate::device::existing_id(&setup.data_dir).unwrap();
@@ -5832,7 +5854,9 @@ fn pairing_again_ends_a_silent_session_of_the_replaced_token() {
             .await
             .unwrap();
         let mut reader = client.into_io().reader;
-        devices::add(&setup.data_dir, "desk-1", "Desk", &devices::new_token(), 2).unwrap();
+        let fresh = devices::new_token();
+        devices::add(&setup.data_dir, "desk-1", "Desk", &fresh, 2).unwrap();
+        drop(welcomed(&setup, Hello::with_token("desk-1", "Desk", &fresh)).await);
         tokio::time::sleep(Duration::from_millis(300)).await;
         for seq in 1..=3u64 {
             sessions.follow_hub().publish(&notice_env(&chat_id, seq));
@@ -6021,10 +6045,50 @@ fn a_follower_is_resynced_when_its_chat_gets_a_new_session() {
             after_seq: None,
             stream: None,
         });
+        // or goes on from the snapshot: it gets what came since, and no second resync
+        let from_there = wire(&super::protocol::FollowSubscribeArgs {
+            chat_id: chat_id.clone(),
+            after_seq: resyncs[0]["afterSeq"].as_u64(),
+            stream: resyncs[0]["stream"].as_str().map(str::to_string),
+        });
+        let on = call_cmd(&setup, "follow.subscribe", "desk-1", from_there).await;
+        let on = to_json(on.unwrap());
+        assert_eq!(on["resync"], false, "{on}");
+        let since = resyncs[0]["afterSeq"].as_u64().unwrap() + 1..=3;
+        let got: Vec<u64> = on["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, since.collect::<Vec<_>>());
         let again = call_cmd(&setup, "follow.subscribe", "desk-1", from_now).await;
         let again = to_json(again.unwrap());
         assert_eq!(again["resync"], false);
         assert_eq!(again["afterSeq"], 3);
+        setup.shutdown().await;
+    });
+}
+
+/// A desktop that is told `unauthorized` stops connecting and asks to be paired again: that is not
+/// the answer to a device store that cannot be read for a moment.
+#[test]
+fn an_unreadable_device_store_is_no_refusal_of_the_device() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let token = paired_token(&setup, "desk-1");
+        let hello = || Hello::with_token("desk-1", "Desk", &token);
+        let path = devices::devices_path(&setup.data_dir);
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let error = connect_hello(&setup, hello()).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            protocol::ControlErrorCode::Unavailable,
+            "{error:?}"
+        );
+        std::fs::write(&path, good).unwrap();
+        welcomed(&setup, hello()).await;
         setup.shutdown().await;
     });
 }

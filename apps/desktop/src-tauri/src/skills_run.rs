@@ -100,7 +100,7 @@ pub fn resolve_script(skill_dir: &Path, rel: &str) -> Result<Script, String> {
     if len > MAX_SCRIPT_BYTES {
         return Err(format!("{rel} is over {} KB", MAX_SCRIPT_BYTES / 1024));
     }
-    let text = fs::read_to_string(&abs).map_err(|_| format!("{rel} is not UTF-8 text"))?;
+    let text = crate::vault_ops::read_text(&abs).map_err(|_| format!("{rel} is not UTF-8 text"))?;
     Ok(Script {
         rel: rel.to_string(),
         text,

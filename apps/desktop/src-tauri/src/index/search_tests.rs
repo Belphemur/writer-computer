@@ -307,6 +307,40 @@ fn stays_in_sync_on_edit_rename_and_delete() {
         .unwrap();
 }
 
+/// On a host the agent runs as its own user and can swap an indexed note for a link into what only
+/// Writer may read, before the watcher drops the row: the search reads nothing through it.
+#[cfg(unix)]
+#[test]
+fn an_indexed_note_that_became_a_link_shows_nothing_of_its_target() {
+    let v = fixture();
+    let outside = TempDir::new().unwrap();
+    v.write("Sub/Token.md", "the token of this note\n");
+    let index = v.index();
+    fs::write(outside.path().join("Token.md"), "token: host secret\n").unwrap();
+    let at = |rel: &str| v.vault.path().join(rel);
+    let hit = || {
+        let page = index
+            .search(
+                "token",
+                &SearchOptions {
+                    max_snippets: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let hit = page.hits.iter().find(|h| h.path == "Sub/Token.md").unwrap();
+        (hit.snippets.len(), hit.stale)
+    };
+    assert_eq!(hit(), (1, false));
+    // the note itself, then the folder above it
+    fs::remove_file(at("Sub/Token.md")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("Token.md"), at("Sub/Token.md")).unwrap();
+    assert_eq!(hit(), (0, true));
+    fs::remove_dir_all(at("Sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), at("Sub")).unwrap();
+    assert_eq!(hit(), (0, true));
+}
+
 #[test]
 fn stale_hits_are_flagged_not_trusted() {
     let v = fixture();

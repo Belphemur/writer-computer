@@ -629,6 +629,26 @@ fn sets_dot_globs(command: &str) -> bool {
         .any(|w| flat.contains(w))
 }
 
+/// Can the shell read a path segment as the parent folder: `..`, or a pattern that matches it
+/// (`.?`, `.[.]`, `.*`)?
+fn may_be_parent(segment: &str) -> bool {
+    segment == ".."
+        || (segment.starts_with('.')
+            && !segment.contains(['$', '`'])
+            && glob_segment_matches(segment, ".."))
+}
+
+/// Can a word hold a segment that is [`may_be_parent`] once its braces are expanded? For a list too
+/// long to expand: a dot at the start of a part or an alternative, with no name after it.
+fn may_build_parent(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    (0..chars.len()).filter(|&i| chars[i] == '.').any(|i| {
+        let starts = i == 0 || matches!(chars[i - 1], '/' | '{' | '}' | ',' | '=' | '.');
+        let after = chars.get(i + 1);
+        starts && after.is_none_or(|c| "./{},*?[".contains(*c))
+    })
+}
+
 /// Does the shell glob `pattern` match `name` (`*`, `?`, `[...]` character classes)?
 fn glob_segment_matches(pattern: &str, name: &str) -> bool {
     fn in_class(set: &[char], c: char) -> bool {
@@ -648,6 +668,31 @@ fn glob_segment_matches(pattern: &str, name: &str) -> bool {
         }
         false
     }
+    /// Where the set that opens `p` closes, and whether it holds a named class (`[:alpha:]`), an
+    /// equivalence class or a collating symbol: those depend on the locale, so such a set is taken
+    /// to match any character.
+    fn set_end(p: &[char]) -> Option<(usize, bool)> {
+        let (mut i, mut named) = (1, false);
+        i += usize::from(matches!(p.get(i), Some('!' | '^')));
+        // a `]` that comes first is one of the characters
+        i += usize::from(p.get(i) == Some(&']'));
+        while i < p.len() {
+            let kind = p.get(i + 1).filter(|c| matches!(c, ':' | '=' | '.'));
+            let inner = kind.filter(|_| p[i] == '[').and_then(|kind| {
+                let rest = &p[i + 2..];
+                rest.windows(2).position(|w| w[0] == *kind && w[1] == ']')
+            });
+            if let Some(len) = inner {
+                named = true;
+                i += len + 4;
+            } else if p[i] == ']' {
+                return Some((i, named));
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
     fn rec(p: &[char], n: &[char]) -> bool {
         if p.is_empty() {
             return n.is_empty();
@@ -656,11 +701,14 @@ fn glob_segment_matches(pattern: &str, name: &str) -> bool {
             '*' => (0..=n.len()).any(|i| rec(&p[1..], &n[i..])),
             '?' => !n.is_empty() && rec(&p[1..], &n[1..]),
             '[' => {
-                let Some(close) = p[1..].iter().position(|&c| c == ']').map(|i| i + 1) else {
+                let Some((close, named)) = set_end(p) else {
                     return !n.is_empty() && n[0] == '[' && rec(&p[1..], &n[1..]);
                 };
                 if n.is_empty() {
                     return false;
+                }
+                if named {
+                    return rec(&p[close + 1..], &n[1..]);
                 }
                 let set = &p[1..close];
                 let (negated, set) = match set.first() {
@@ -2364,13 +2412,19 @@ fn glob_reaches_data_dir(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     let value = word.split_once('=').map_or(word, |(_, v)| v);
     [word, value].iter().any(|w| {
         let mut budget = 64;
-        // more alternatives than are worth reading: refused, as a word nobody writes by hand
+        // more alternatives than are worth reading: refused where one could lead out of the vault
         let Some(alternatives) = brace_expansions(w, &mut budget) else {
-            return w.starts_with('/');
+            return w.starts_with('/') || may_build_parent(w);
+        };
+        let parents = |alt: &str| -> String {
+            let parts = alt.split('/');
+            let read = parts.map(|part| if may_be_parent(part) { ".." } else { part });
+            read.collect::<Vec<_>>().join("/")
         };
         alternatives
             .iter()
-            .filter_map(|alt| resolve(alt, cwd, ctx))
+            .flat_map(|alt| [alt.clone(), parents(alt)])
+            .filter_map(|alt| resolve(&alt, cwd, ctx))
             .any(|path| {
                 let path = fold(&path.to_string_lossy());
                 let mut parts = path.split('/');
@@ -2392,7 +2446,7 @@ fn starts_inside_vault(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     let fixed = &word[..fixed];
     !fixed.is_empty()
         && !fixed.starts_with(['/', '~'])
-        && !word.split('/').any(|part| part == "..")
+        && !word.split('/').any(may_be_parent)
         && resolve(fixed, cwd, ctx).is_some_and(|p| p.starts_with(&ctx.root))
 }
 

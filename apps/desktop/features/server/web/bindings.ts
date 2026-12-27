@@ -10,10 +10,18 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	serverHostsList: (options?: InvokeOptions) => __TAURI_INVOKE<HostRecord[]>("plugin:server|server_hosts_list", undefined, options),
-	serverHostAdd: (host: HostRecord, token: string | null, pin: string | null, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_add", { host, token, pin }, options),
+	serverHostsList: (options?: InvokeOptions) => __TAURI_INVOKE<HostSummary[]>("plugin:server|server_hosts_list", undefined, options),
+	/**
+	 * The Docker contexts a new server is being set up in now, whichever window asked for it: it has
+	 * no row in the list yet.
+	 */
+	serverSetups: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:server|server_setups", undefined, options),
 	serverHostUpdate: (id: string, patch: HostPatch, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_host_update", { id, patch }, options),
-	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_host_remove", { id }, options),
+	/**
+	 * Drops the host from this computer and leaves the server itself alone. `None`: the user is being
+	 * asked about it already.
+	 */
+	serverHostRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemovalEnd | null>("plugin:server|server_host_remove", { id }, options),
 	serverTestConnection: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostCheck>("plugin:server|server_test_connection", { id }, options),
 	serverInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostInfo>("plugin:server|server_info", { id }, options),
 	serverPair: (name: string, address: string, pin: string, hostId: string, code: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_pair", { name, address, pin, hostId, code }, options),
@@ -25,8 +33,20 @@ export const commands = {
 	serverAgentsInstall: (id: string, backend: string, update: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AgentsInstallReply>("plugin:server|server_agents_install", { id, backend, update }, options),
 	serverCredentialsStatus: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_credentials_status", { id, backend }, options),
 	serverCredentialsPut: (id: string, backend: string, kind: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_put", { id, backend, kind, value }, options),
-	/** Takes a login sent to the host back off it (`credentials.delete`). */
-	serverCredentialsDelete: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_credentials_delete", { id, backend }, options),
+	/**
+	 * Takes a login sent to the host back off it (`credentials.delete`); the answer says what is left
+	 * for the user to do on the server.
+	 */
+	serverCredentialsDelete: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<CredentialsDeleteReply>("plugin:server|server_credentials_delete", { id, backend }, options),
+	/** The names of the host's secrets and their state, never a value. */
+	serverSecretsList: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<ListedSecret[]>("plugin:server|server_secrets_list", { id }, options),
+	/**
+	 * Opens the secret-entry window for `name` on the host. The value is typed there and goes to the
+	 * host from there; this command takes and returns none.
+	 */
+	serverSecretEnter: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secret_enter", { id, name }, options),
+	/** Takes a secret off the host. */
+	serverSecretsDelete: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_delete", { id, name }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -35,11 +55,11 @@ export const commands = {
 	 */
 	serverForwardLogin: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_forward_login", { id, backend }, options),
 	/**
-	 * Start the interactive Claude Code login (`claude setup-token` with piped stdin/stdout/stderr);
+	 * Start the interactive Claude Code login (`claude setup-token` in a pseudo-terminal);
 	 * output streams to the dialog and the token is forwarded on exit, redacted from every event.
 	 */
 	serverLoginStart: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:server|server_login_start", { id, backend }, options),
-	/** Write one line to the running login child's stdin (a pasted code or confirmation). */
+	/** Write one line to the running login's terminal (a pasted code or confirmation). */
 	serverLoginInput: (loginId: string, line: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_input", { loginId, line }, options),
 	/** Stop a running login at once (the dialog also calls this on close/unmount). */
 	serverLoginStop: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_login_stop", { loginId }, options),
@@ -51,18 +71,37 @@ export const commands = {
 	serverRemoteCheck: (run: string, input: RemoteInput, options?: InvokeOptions) => __TAURI_INVOKE<RemoteCheck>("plugin:server|server_remote_check", { run, input }, options),
 	/** Stop a run: its program ends at once, and a context it made stays. */
 	serverRemoteCancel: (run: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remote_cancel", { run }, options),
-	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord>("plugin:server|server_start_and_pair", { input }, options),
+	/** Sets a new server up; `None`: the user stopped it ([`server_stop_setup`]). */
+	serverStartAndPair: (input: StartServerInput, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_start_and_pair", { input }, options),
+	/**
+	 * Ends the setup that runs in `context`: its container is stopped and removed, and
+	 * [`server_start_and_pair`] answers `None`. With no setup running there is nothing to do.
+	 */
+	serverStopSetup: (context: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_setup", { context }, options),
 	/**
 	 * Start the stored host's container ([`start_container`]) and wait until its server answers. A
-	 * failed start leaves the container: it is the user's, with its logs.
+	 * failed start leaves the container: it is the user's, with its logs. `None`: the user stopped it
+	 * meanwhile.
 	 */
-	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_start_host", { id }, options),
+	serverStartHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_start_host", { id }, options),
+	/**
+	 * Stops the stored host's container. A start of it that runs ends first ([`server_start_host`]
+	 * answers `None`), so this never waits for a server to come up. An update does too, and what is
+	 * stopped is then the container it left.
+	 */
 	serverStopHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_stop_host", { id }, options),
-	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
+	/**
+	 * Removes the server: its container, its volumes when `delete_volumes`, and its record here. `None`:
+	 * the user is being asked about it already.
+	 */
+	serverRemoveHost: (id: string, deleteVolumes: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RemovalEnd | null>("plugin:server|server_remove_host", { id, deleteVolumes }, options),
 	serverUpdateInfo: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<UpdateInfo>("plugin:server|server_update_info", { id }, options),
-	/** Replace the container of a server this desktop set up with one of this app's image. */
-	serverUpdateHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_update_host", { id }, options),
-	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq }, options),
+	/**
+	 * Replace the container of a server this desktop set up with one of this app's image. `None`: the
+	 * user stopped it meanwhile; the server has its old container or its new one.
+	 */
+	serverUpdateHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<HostRecord | null>("plugin:server|server_update_host", { id }, options),
+	serverFollowSubscribe: (hostId: string, chatId: string, afterSeq: number | null, stream: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowSubscribeReply>("plugin:server|server_follow_subscribe", { hostId, chatId, afterSeq, stream }, options),
 	serverFollowUnsubscribe: (hostId: string, subscriptionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_follow_unsubscribe", { hostId, subscriptionId }, options),
 	serverChatRead: (hostId: string, chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatReadReply>("plugin:server|server_chat_read", { hostId, chatId }, options),
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
@@ -490,6 +529,25 @@ export type ConfigView = {
 	permissionMode?: string | null,
 };
 
+export type ConnectionStatusPayload = {
+	hostId: string,
+	connected: boolean,
+	hostName?: string | null,
+	/**
+	 *  Why there is no connection, when waiting does not help: `not-paired` (the status word of
+	 *  `HostCheck`), the host no longer knows this desktop.
+	 */
+	reason?: string | null,
+};
+
+/**
+ *  The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
+ *  to do on the server itself.
+ */
+export type CredentialsDeleteReply = {
+	note?: string | null,
+};
+
 export type DockerContext = {
 	name: string,
 	current: boolean,
@@ -582,6 +640,20 @@ export type Folder = {
 	loginTokens: string[],
 };
 
+export type FollowEventPayload = {
+	hostId: string,
+	subscriptionId: number,
+	seq: number,
+	event: AgentEvent,
+};
+
+export type FollowResyncPayload = {
+	hostId: string,
+	subscriptionId: number,
+	snapshot: FollowSnapshot,
+	resync: boolean,
+};
+
 /**
  *  One live-follow snapshot (`SPECs/server-mode-spec.md` §4.4): the note identity and owner, the
  *  host session state and ring tail after `after_seq`, and whether the asked seq was trimmed (or
@@ -671,6 +743,9 @@ export type HostCheck = {
 	error?: string | null,
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,
+	/**  As [`HostInfo`] has them. */
+	safeMode: boolean,
+	crashDisabled: string[],
 };
 
 /**
@@ -702,6 +777,9 @@ export type HostInfo = {
 	 */
 	turnRunning?: boolean | null,
 };
+
+/**  An operation on a server as its row shows it. */
+export type HostOperation = "starting" | "updating" | "stopping" | "removing";
 
 export type HostPatch = {
 	name?: string | null,
@@ -735,6 +813,28 @@ export type HostRecord = {
 	vaultVolume?: string | null,
 	/**  How this desktop made the container; absent for a server the user set up. */
 	runShape?: RunShape | null,
+	/**
+	 *  The id of the setup that made the container, which its label names too: a container of that
+	 *  name with another label is another server's. Absent on a record from before the label.
+	 */
+	setup?: string | null,
+};
+
+/**  A configured host as its row shows it. */
+export type HostSummary = {
+	/**  The address the server had when it was paired, while the record names another one. */
+	addressWas?: string | null,
+	/**  What is being done to the server now, whichever window asked for it. */
+	operation?: HostOperation | null,
+} & HostRecord;
+
+/**  One entry of `secrets.list`: a name and its state, never a value. */
+export type ListedSecret = {
+	name: string,
+	/**  The host has a value for it. */
+	set: boolean,
+	/**  A chat on the host asked for it and waits. */
+	waiting: boolean,
 };
 
 /**
@@ -754,6 +854,19 @@ export type LogLine = {
 	 *  `unknown` in the generated TypeScript.
 	 */
 	fields?: unknown | null,
+};
+
+export type LoginFinished = {
+	loginId: string,
+	backend: string,
+	ok: boolean,
+	error?: string | null,
+};
+
+export type LoginOutput = {
+	loginId: string,
+	stream: string,
+	text: string,
 };
 
 /**  One entry of `init.mcp_servers` (or of a backend's own list): the server name and its state. */
@@ -873,12 +986,24 @@ export type RemoteProgress = {
 
 export type RemoteStep = "docker" | "ssh" | "remote-docker" | "context" | "verify";
 
+/**
+ *  How a removal the user was asked about ended. A refusal is an error of the command instead: the
+ *  removal did not begin, and nothing was removed.
+ */
+export type RemovalEnd = { end: "removed" } | 
+/**  The user said no. */
+{ end: "kept" } | 
+/**  It began and failed: the entry is still there, and what it names may be half gone. */
+{ end: "failed"; error: string; 
+/**  Its container is known to be gone: the server does not run. */
+containerGone: boolean };
+
 /**  Why the backend is retrying a request, as a class (never the provider's own text). */
 export type RetryCause = "rate-limit" | "overloaded" | "network" | "provider";
 
 /**
  *  What it takes to make a container again, beside what the record says anyway (its context, its
- *  name and its data volume): written once, by the setup.
+ *  name, its data volume and its setup): written once, by the setup.
  */
 export type RunShape = {
 	/**  The vault folder on the Docker machine, or the vault volume's name. */
@@ -947,17 +1072,22 @@ export type SessionChangesSummary = {
 
 export type SessionEndReason = "exit" | "killed" | "closed" | "vault-switched";
 
+/**
+ *  The server a start is about: one with a record, or a new one, by the Docker context it is set up
+ *  in.
+ */
+export type StartOf = ({ hostId: string }) & { context?: never } | ({ context: string }) & { hostId?: never };
+
 export type StartPhase = "pull" | 
 /**  Of an update: the old container stops. */
 "stop" | "start" | "open-vault" | "pair" | 
 /**  An update failed: the old version is started again. */
 "restore";
 
+/**  The payload of [`START_PROGRESS`]. */
 export type StartProgress = {
 	phase: StartPhase,
-	/**  The server an update is about; `None` while a new one is set up. */
-	host?: string | null,
-};
+} & StartOf;
 
 export type StartServerInput = {
 	name: string,
