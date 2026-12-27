@@ -740,7 +740,7 @@ The CLI reads skills, MCP servers, settings and CLAUDE.md/AGENTS.md **once, when
 
 (ADR: hidden markdown notes.) Chat notes are markdown files under the project: `<project>/.chats/`, and `<vault>/.writer/chats/` for chats without a project. The folders are hidden: the sidebar tree, Quick Open, recents, Bases, the default search and `rg`-style greps by the agent never see them. Since 2026-12-01 the index reads them as the scoped file kind `chat` (a hidden-folder exception in `code_files`, like `.agents/skills`): their links feed the graph and backlinks and their text the Chats search scope; no other dot folder is indexed. The pane lists chats through `agent_list_chats`; "Reveal chat note" opens the file in an editor tab (the editor opens a path under a dot folder when the pane asks for it by absolute vault path; implementation must verify `fs` commands and the tab system accept it, else add an explicit allow in the open-file command for `.chats/`).
 
-**File name.** `YYYY-MM-DD-HHmm-<slug>-<id8>.md` (slug from the title, ASCII, max 40 chars; `id8` = first 8 chars of the chat id so names are unique and sortable). Renames change only the title and (best effort) the slug, through `relocate` so links to the note follow; identity is the frontmatter id.
+**File name.** `YYYY-MM-DD-HHmm-<slug>-<id8>.md` (slug from the title, ASCII, max 40 chars; `id8` = first 8 chars of the chat id so names are unique and sortable). A new note never replaces a file: where the name is taken, a number goes after the slug (`...-<slug>-2-<id8>.md`; notes are found by the `-<id8>.md` end). Renames change only the title and (best effort) the slug, through `relocate` so links to the note follow; identity is the frontmatter id.
 
 **Frontmatter.**
 
@@ -833,7 +833,9 @@ ADR [start a chat from a project welcome page](../docs/decisions/2026-12-01-star
 
 ### Restoring open chats
 
-The pane's chat strip survives a relaunch and a close and reopen of the pane (setting `agent.restore-chats`, default on). Pane open or closed is unchanged (the store keeps its chats while the pane is closed; only a relaunch needs the restore).
+The pane's chat strip survives a relaunch and a close and reopen of the pane (setting `agent.restore-chats`, default on). Pane open or closed is unchanged (the store keeps its chats while the pane is closed; a relaunch, and turning the feature off and on, need the restore).
+
+**Turning the feature off keeps what the user wrote** (maintainer, 2026-12-27). Every chat's note is saved. An unsent text, a stopped steer and a composer draft are in no note: they wait in memory (`lib/unsaved-text.ts`, per vault) and are in the composer again when the chat is back in a tab, restored or opened from History. A chat with such a text and no note (a new one with only a draft, or one whose note is gone) comes back as a tab, whatever `agent.restore-chats` says. Quitting Writer meanwhile loses them, as it loses a draft.
 
 - **Where it is saved.** In the vault's entry of `sessions.json`, beside the editor tabs (the same file, lock and key as the editor session): `agent_chats: { chats: [{ chat_id, session_id }], active_chat_id }`. `save_session` keeps `agent_chats`, `save_agent_chats` keeps the tabs; an older file without the field is read as no chats. TS: `saveAgentChats` / `loadAgentChats` in `src/lib/session.ts`, which skip all I/O with the setting off.
 - **What is saved.** The chats of the tab strip that have a message (so a note exists), in tab order, with the CLI session id (`session.sessionId`, else `resumeSessionId`, else the note's), and the active chat (null when the active tab is an empty one). Saved by a store subscription 500 ms after any change to the strip, the active chat or a transcript, and on `beforeunload`; skipped when the list is unchanged. Nothing is saved until the restore of that vault has finished, so the fresh empty chat cannot overwrite the saved list.

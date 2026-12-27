@@ -1627,6 +1627,80 @@ fn create_owned_folds_one_owned_note_in_one_write() {
     assert_eq!(writes.0.load(Ordering::SeqCst), 1);
 }
 
+/// The three ways a chat gets its first note, where another file has the name it would get: that
+/// file stays, and the chat is found by its id after a restart too.
+#[test]
+fn a_first_note_never_replaces_the_file_that_has_its_name() {
+    // the same first 8 characters, minute and title
+    let twin = "5328964b-0000-4000-8000-000000000009";
+    // a title as long as a slug gets, so a number has no room in it
+    let long = "A title that is longer than the forty characters of a slug";
+    let owned = |id: &str| {
+        let t = note(id, None, long, 1);
+        let t = patch::set_property(&t, K_OWNER, &json!("dev-a"), None).unwrap();
+        patch::set_property(&t, K_OWNER_EPOCH, &json!(1), None).unwrap()
+    };
+    type First<'a> = &'a dyn Fn(&Path, &str);
+    let ways: [(&str, First); 3] = [
+        ("save", &|root, id| {
+            save(root, id, &note(id, None, long, 1), None).unwrap();
+        }),
+        ("adopt", &|root, id| {
+            adopt_owned_handoff(root, id, "dev-a", &owned(id), 1, &Quiet).unwrap();
+        }),
+        ("create", &|root, id| {
+            create_owned(root, id, None, None, None, None, "dev-a", 1_000, &Quiet).unwrap();
+        }),
+    ];
+    for (way, first) in ways {
+        let (_d, root) = vault();
+        let at = |id: &str| {
+            forget(&root, id);
+            find(&root, id).unwrap()
+        };
+        first(&root, ID);
+        let one = at(ID).unwrap();
+        let text = std::fs::read(&one).unwrap();
+        first(&root, twin);
+        let two = at(twin).unwrap_or_else(|| panic!("{way}: the second chat is found"));
+        assert_ne!(one, two, "{way}");
+        assert_eq!(std::fs::read(&one).unwrap(), text, "{way}");
+        assert_eq!(at(ID).as_deref(), Some(one.as_path()), "{way}");
+
+        // the front matter that says whose note it is was damaged: "Save as new note" makes another
+        let damaged = String::from_utf8(text)
+            .unwrap()
+            .replace("writer-chat-id:", "<<<<<<< ours\nwriter-chat-id:");
+        std::fs::write(&one, &damaged).unwrap();
+        std::fs::remove_file(&two).unwrap();
+        assert!(at(ID).is_none(), "{way}");
+        first(&root, ID);
+        assert_ne!(at(ID).unwrap(), one, "{way}");
+        assert_eq!(std::fs::read_to_string(&one).unwrap(), damaged, "{way}");
+    }
+}
+
+/// A note that came since its chat was looked for is that chat's: nothing is written over it, and no
+/// second note is made.
+#[test]
+fn a_note_that_came_meanwhile_is_neither_replaced_nor_doubled() {
+    let (_d, root) = vault();
+    let s = save(&root, ID, &note(ID, None, "T", 1), None).unwrap();
+    let before = std::fs::read(root.join(&s.path)).unwrap();
+    forget(&root, ID);
+    note_missing_hint(&root, ID);
+    let again = |text: &str| save_with(&root, ID, text, None, &ExpectedWriter::none(), &Quiet);
+    let newer = note(ID, None, "T", 2);
+    assert!(matches!(again(&newer), Err(ChatStoreError::Io(_))));
+    assert_eq!(std::fs::read(root.join(&s.path)).unwrap(), before);
+    assert_eq!(
+        again(&newer).unwrap().path,
+        s.path,
+        "the next save finds it"
+    );
+    assert_eq!(all(&root).len(), 1);
+}
+
 #[test]
 fn window_writes_marks_paths_and_reports_its_label() {
     use std::sync::atomic::{AtomicUsize, Ordering};

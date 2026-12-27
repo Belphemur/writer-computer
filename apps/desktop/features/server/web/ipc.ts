@@ -124,8 +124,8 @@ export const startHost = (id: string) => commands.serverStartHost(id);
 /** Also ends a start of it that runs. */
 export const stopHost = (id: string) => commands.serverStopHost(id);
 /** The app asks first; false: the user said no. The question says what happens to the chats that wait
- *  to be delivered to it: they are this computer's again, except those of a vault that is not there
- *  (`waitingAway`), which stay as they are. */
+ *  to be delivered to it: they are this computer's again, except those of a vault that is not there,
+ *  which stay as they are. */
 export const removeHost = (id: string, deleteVolumes: boolean) =>
   commands.serverRemoveHost(id, deleteVolumes);
 

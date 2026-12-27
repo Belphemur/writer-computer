@@ -3052,7 +3052,7 @@ pub async fn server_remove_host<R: Runtime>(
     blocking(move || {
         let removal = Removal {
             what: Operation::Remove,
-            question: &|host| questions::remove(host, delete_volumes),
+            question: &|host, chats| questions::remove(host, chats, delete_volumes),
             window: &window,
         };
         remove_on_yes(&app, &id, removal, |data, secrets| {
@@ -3094,7 +3094,7 @@ fn restart_host_connection<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
 /// One way to take a server off this computer.
 struct Removal<'a> {
     what: Operation,
-    question: &'a dyn Fn(&HostSummary) -> Question,
+    question: &'a dyn Fn(&HostRecord, &store::WaitingChats) -> Question,
     /// The window that asked for it.
     window: &'a str,
 }
@@ -3113,28 +3113,24 @@ fn remove_on_yes<R: Runtime>(
 ) -> Result<bool, AppError> {
     let (data, registry) = (app_data(app)?, connections_of(app)?);
     let id = id.trim();
-    let stored = || -> Result<Option<HostSummary>, AppError> {
-        let mut hosts = store::summaries(&data, |_| None).map_err(io_err)?;
-        hosts.retain(|h| h.host.id == id);
-        Ok(hosts.pop())
-    };
+    let stored = || store::find_with_waiting(&data, id).map_err(io_err);
     // what the user is asked about, and what the removal then works on
-    let subject = |host: &HostSummary| {
+    let subject = |(host, chats): &(HostRecord, store::WaitingChats)| {
         (
-            (removal.question)(host),
-            host.host.host_id.clone(),
-            operation_keys(&host.host),
+            (removal.question)(host, chats),
+            host.host_id.clone(),
+            operation_keys(host),
         )
     };
     // gone already: there is nothing to ask about
-    let Some(host) = stored()? else {
+    let Some(found) = stored()? else {
         return Ok(true);
     };
-    let asked = subject(&host);
+    let asked = subject(&found);
     let keys = asked.2.clone();
     // nothing a yes could not act on is asked
     registry.check_free(&keys)?;
-    if !ask_user(app, &host.host, asked.0.clone(), &StopSignal::default())? {
+    if !ask_user(app, &found.0, asked.0.clone(), &StopSignal::default())? {
         return Ok(false);
     }
     let _only = registry.operate(removal.what, keys)?;

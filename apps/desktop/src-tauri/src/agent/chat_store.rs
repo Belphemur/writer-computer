@@ -1282,12 +1282,11 @@ pub fn slugify(title: &str) -> String {
 
 /// `YYYY-MM-DD-HHmm-<slug>-<id8>.md`.
 pub fn file_name(created_ms: i64, title: &str, chat_id: &str) -> String {
-    format!(
-        "{}-{}-{}.md",
-        file_stamp(created_ms),
-        slugify(title),
-        id8(chat_id)
-    )
+    name_with_slug(created_ms, &slugify(title), chat_id)
+}
+
+fn name_with_slug(created_ms: i64, slug: &str, chat_id: &str) -> String {
+    format!("{}-{slug}-{}.md", file_stamp(created_ms), id8(chat_id))
 }
 
 fn rel_string(root: &Path, abs: &Path) -> Option<String> {
@@ -2362,7 +2361,8 @@ pub fn adopt_owned_handoff(
         ));
     }
     let _guard = write_lock().lock();
-    let abs = match find(root, chat_id)? {
+    let existing = find(root, chat_id)?;
+    let abs = match existing {
         Some(a) => {
             let disk = read_whole(&a)?;
             let disk_meta = meta_from_text(&disk)?
@@ -2398,15 +2398,18 @@ pub fn adopt_owned_handoff(
                     return Err(ownership_changed(&disk_meta));
                 }
             }
+            let a = confine_chat_abs(root, &a)?;
+            write_exact(root, &a, markdown, on_write)?;
             a
         }
-        None => {
-            let props = chat_properties(markdown)?;
-            new_note_path(root, &props, meta.created_at, &meta.title, chat_id)?
-        }
+        None => create_chat_note(
+            root,
+            &meta,
+            markdown,
+            vault_ops::Origin::Mechanical,
+            on_write,
+        )?,
     };
-    let abs = confine_chat_abs(root, &abs)?;
-    write_exact(root, &abs, markdown, on_write)?;
     remember(root, chat_id, &abs);
     finish(root, &abs)
 }
@@ -2764,24 +2767,64 @@ fn vault_is_here(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Where a chat with no note yet gets one, its chats folder made when missing. The path is confined
-/// with its links resolved; one that appears on the way since is an error, never followed. An error
-/// while the vault is away ([`vault_is_here`]).
-fn new_note_path(
+/// Makes the note of a chat that has none, its chats folder with it when missing, and answers where.
+/// Never over another file: a name that is taken (by another chat with the same start of its id, or
+/// by a note that lost the front matter naming its chat) gets a number after the slug, before the id
+/// a lookup finds the note by. The path is confined with its links resolved; one that appears on the
+/// way since is an error, never followed. An error while the vault is away ([`vault_is_here`]).
+fn create_chat_note(
     root: &Path,
-    props: &[NoteProperty],
-    meta_created: i64,
-    title: &str,
-    id: &str,
+    meta: &ChatMeta,
+    text: &str,
+    origin: vault_ops::Origin,
+    on_write: OnWrite,
 ) -> Result<PathBuf> {
     vault_is_here(root)?;
-    let project = prop_str(props, K_PROJECT_PATH);
+    let project = prop_str(&chat_properties(text)?, K_PROJECT_PATH);
     let dir = chats_dir(root, project.as_deref())?;
-    let abs = dir.join(file_name(meta_created, title, id));
-    #[cfg(test)]
-    crate::commands::fs::run_before_rename(&abs);
-    vault_ops::create_parent(&abs)?;
-    Ok(abs)
+    let slug = slugify(&meta.title);
+    vault_ops::first_free(&slug, vault_ops::Numbering::FromTwo, |slug| {
+        let slug = slug.replace(' ', "-");
+        let abs = dir.join(name_with_slug(meta.created_at, &slug, &meta.chat_id));
+        #[cfg(test)]
+        crate::commands::fs::run_before_rename(&abs);
+        if vault_ops::taken(&abs) {
+            let there = read_meta(&abs).ok().flatten();
+            if there.is_some_and(|m| m.chat_id.eq_ignore_ascii_case(&meta.chat_id)) {
+                // it came since the chat was looked for: the next try finds it
+                return Err(cannot_tell("the note is there again"));
+            }
+            return Ok(None);
+        }
+        let abs = confine_chat_abs(root, &abs)?;
+        let rel = rel_string(root, &abs)
+            .ok_or_else(|| ChatStoreError::Invalid("a chat path is outside the vault".into()))?;
+        let made = match origin {
+            vault_ops::Origin::Edit => {
+                let mut bound = |stamped: String| bounded_write(&abs, &stamped, on_write);
+                vault_ops::create_note_shaped(root, &rel, &abs, text, Some(&mut bound))?.is_some()
+            }
+            vault_ops::Origin::Mechanical => {
+                on_write.wrote(&abs);
+                vault_ops::create_bytes_mechanical(root, &rel, &abs, text.as_bytes())?
+            }
+        };
+        Ok(made.then_some(abs))
+    })
+}
+
+/// The text a note's write commits, bounded after the stamp added its keys. The own-write marker is
+/// recorded only once the bound accepts the text (a refusal writes nothing), still before the file
+/// changes.
+fn bounded_write(
+    abs: &Path,
+    stamped: &str,
+    on_write: OnWrite,
+) -> std::result::Result<String, VaultOpError> {
+    let bounded =
+        bound_note(stamped, MAX_NOTE_BYTES).map_err(|e| VaultOpError::Invalid(e.to_string()))?;
+    on_write.wrote(abs);
+    Ok(bounded)
 }
 
 /// Write the pane's note. `markdown` is a full note (frontmatter and body) produced by
@@ -3073,25 +3116,18 @@ pub fn save_with_device(
     let text = finish_newline(&text);
     let meta =
         meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
+    let edit = vault_ops::Origin::Edit;
     let abs = match existing {
-        Some(a) => a,
-        None => {
-            let props = chat_properties(&text)?;
-            new_note_path(root, &props, meta.created_at, &meta.title, chat_id)?
+        Some(a) => {
+            let abs = confine_chat_abs(root, &a)?;
+            let mut bound = |stamped: String| {
+                bounded_write(&abs, &stamped, on_write).map(|b| keep_unchanged_stamp(&abs, b))
+            };
+            vault_ops::write_note_at_shaped(root, &abs, &text, edit, &mut bound)?;
+            abs
         }
+        None => create_chat_note(root, &meta, &text, edit, on_write)?,
     };
-    let abs = confine_chat_abs(root, &abs)?;
-    // bound after the stamp added its keys, so the saved note (front matter included) fits;
-    // the own-write marker is recorded only once the bound accepts the text (a refusal writes
-    // nothing), still before the file mutation itself
-    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
-        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
-            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
-        let bounded = keep_unchanged_stamp(&abs, bounded);
-        on_write.wrote(&abs);
-        Ok(bounded)
-    };
-    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
     remember(root, chat_id, &abs);
     // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
     set_baseline(root, chat_id, window, body_of(&markdown));
@@ -3179,19 +3215,9 @@ pub fn create_owned(
             "the new chat note is not owned by this device".into(),
         ));
     }
-    let props = chat_properties(&text)?;
-    let abs = new_note_path(root, &props, meta.created_at, &meta.title, chat_id)?;
-    let abs = confine_chat_abs(root, &abs)?;
-    let window = on_write.window();
-    let mut bound = |stamped: String| -> std::result::Result<String, VaultOpError> {
-        let bounded = bound_note(&stamped, MAX_NOTE_BYTES)
-            .map_err(|e| VaultOpError::Invalid(e.to_string()))?;
-        on_write.wrote(&abs);
-        Ok(bounded)
-    };
-    vault_ops::write_note_at_shaped(root, &abs, &text, vault_ops::Origin::Edit, &mut bound)?;
+    let abs = create_chat_note(root, &meta, &text, vault_ops::Origin::Edit, on_write)?;
     remember(root, chat_id, &abs);
-    set_baseline(root, chat_id, window, body_of(&markdown));
+    set_baseline(root, chat_id, on_write.window(), body_of(&markdown));
     Ok(meta)
 }
 
@@ -3411,7 +3437,7 @@ pub enum ChatAction {
 }
 
 /// Apply an action. Returns the updated summary, `None` after a delete. `permanent` skips the
-/// system Trash (tests, and callers that must not play the Finder trash sound).
+/// trash (`open_folder::trash`); only tests ask for it.
 #[cfg(test)]
 pub fn action(
     root: &Path,

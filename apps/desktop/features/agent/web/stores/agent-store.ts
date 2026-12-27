@@ -703,13 +703,17 @@ export function hasChatStarted(chat: Chat): boolean {
   return chat.turns.length > 0 || !!chat.session || !!chat.resumeSessionId || chat.state !== "idle";
 }
 
+/** Something is typed or attached. */
+function holdsDraft(draft: Draft | undefined): draft is Draft {
+  return !!draft && (draft.text.trim() !== "" || draft.mentions.length > 0);
+}
+
 /** A chat nothing happened in: no turns, no CLI session, nothing typed or attached. */
 function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
   return (
     !hasChatStarted(chat) &&
     !chat.opening &&
-    !draft?.text.trim() &&
-    !(draft?.mentions.length ?? 0) &&
+    !holdsDraft(draft) &&
     // a branch waiting for its summary is not an empty tab
     !useBranchLoadStore.getState().loads[chat.chatId]
   );
@@ -882,6 +886,28 @@ function recallWaiting(chatId: ChatId) {
     ),
   }));
 }
+
+/** The chat's tab goes: what waits behind its turn and what its composer holds are unsent texts, until
+ *  the chat is in a tab again (`takeUpTexts`). */
+function putTextsAside(chatId: ChatId) {
+  recallWaiting(chatId);
+  const draft = useAgentStore.getState().drafts[chatId];
+  if (holdsDraft(draft)) unsaved.add(chatId, null, draft);
+}
+
+/** The tabs with unsent text and no note to come back from (nothing was sent yet, or the note is
+ *  gone), while the feature is off. The text itself is in `unsaved`. */
+type AsideTab = {
+  root: string | null;
+  chat: Chat;
+  note: NoteState;
+  choice: ChatModelChoice | null;
+};
+let asideTabs: AsideTab[] = [];
+
+/** The saves that turning the feature off began. Whoever reads a note after it is on again waits for
+ *  them, or the chat would come back without its latest messages and save over them. */
+let lastSaves: Promise<unknown> = Promise.resolve();
 
 /** The texts the note will not get are in the composer again, in the order they were written, before
  *  what it holds. One that a save under way holds waits for that save's answer; those of a chat
@@ -1278,6 +1304,8 @@ export function configureChatPersistenceForTests(opts: {
   sending.clear();
   closed.clear();
   unsaved.clear();
+  asideTabs = [];
+  lastSaves = Promise.resolve();
   persistence.history = opts.history ?? chatHistoryClient;
   persistence.delayMs = opts.delayMs ?? 500;
   persistence.reload = opts.reload ?? reloadChatNoteIfOpen;
@@ -2449,11 +2477,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       runtime?.pump.forget(chatId);
       useCardAnswers.getState().forgetChat(chatId);
       void persistence.saver().flush(chatId);
-      // what is in no note waits for the tab to be opened again
-      recallWaiting(chatId);
-      const draft = get().drafts[chatId];
-      if (draft && hasChatStarted(chat) && (draft.text.trim() || draft.mentions.length > 0))
-        unsaved.add(chatId, null, draft);
+      // what is in no note waits for the tab to be opened again (a chat that never started is in no
+      // list to open it from: the user closed its draft with it)
+      if (hasChatStarted(chat)) putTextsAside(chatId);
       set((s) => {
         const order = s.order.filter((id) => id !== chatId);
         const { [chatId]: _c, ...chats } = s.chats;
@@ -3118,9 +3144,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
       await loadLastProject(root);
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
       const saved = await chatRestore.io.load(root);
+      await lastSaves;
       const restored: {
         chat: Chat;
         note: NoteState;
+        /** The note as it was read; null for a tab that has none on disk. */
+        markdown: string | null;
         choice: ChatModelChoice | null;
         owner: string | null;
       }[] = [];
@@ -3135,6 +3164,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           restored.push({
             chat,
             note: noteStateFromDoc(doc),
+            markdown,
             choice: savedModelChoice(doc.meta, chat.backendId),
             owner: summary.owner ?? null,
           });
@@ -3145,6 +3175,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
       }
       // the vault changed while the notes loaded: this restore is stale
       if (chatRestore.root !== root || useWorkspaceStore.getState().root !== root) return;
+      const aside = asideTabs.filter((t) => t.root === root);
+      asideTabs = asideTabs.filter((t) => t.root !== root);
+      for (const { chat, note, choice } of aside)
+        restored.push({ chat, note, markdown: null, choice, owner: null });
       if (restored.length > 0) {
         let installedIds: ChatId[] = [];
         set((s) => {
@@ -3180,6 +3214,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
         });
         // a restored chat is opened again on this device: no old refusal's sticky cancel stays
         for (const id of installedIds) persistence.saver().reopen(id);
+        for (const { chat, note, markdown } of restored) {
+          if (!installedIds.includes(chat.chatId)) continue;
+          if (markdown !== null) takeUpTexts(chat.chatId, markdown);
+          else giveBack(chat.chatId, (t) => !holdsMessage(note, t.messageId));
+        }
         attachToOwners(
           installedIds.flatMap((chatId) => {
             const owner = restored.find((r) => r.chat.chatId === chatId)?.owner;
@@ -3420,6 +3459,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       // closed a moment ago: the note is read once the save that closing started has landed, or
       // the chat would come back without its latest messages and save over them
       await persistence.saver().flush(chatId);
+      await lastSaves;
       const { summary, markdown, readOnly } = await traceIpc(
         "load chat",
         persistence.history.load(chatId),
@@ -3599,15 +3639,35 @@ function wireAgentStore(ctx: FeatureContext) {
   });
 }
 
-/** The agent feature turns off: what the chats hold is saved (no word is lost, they come back
- *  when it is turned on), the `agent:event` listener and the pump go, the pending timers are
- *  cleared and the store is empty again. Rust has already killed every chat's process. */
+/** The agent feature turns off: what the chats hold is saved, and what the user wrote that no note
+ *  holds (an unsent text, a stopped steer, a draft) waits in `unsaved` for the chats to come back
+ *  when it is turned on (`restoreChats`, `loadOpeningChat`). The `agent:event` listener and the pump
+ *  go, the pending timers are cleared and the store is empty again. Rust has already killed every
+ *  chat's process. */
 function resetAgentStore() {
   flushOpenChats();
-  for (const id of Object.keys(useAgentStore.getState().chats)) void persistence.saver().flush(id);
+  const { order, chats, notes, chatModels } = useAgentStore.getState();
+  // a send under way would go out once its chat is in a tab again
+  for (const id of order) endSends(id, "left");
+  lastSaves = Promise.all([lastSaves, ...order.map((id) => persistence.saver().flush(id))]);
+  const { root } = useWorkspaceStore.getState();
+  for (const id of order) {
+    putTextsAside(id);
+    const [chat, note] = [chats[id], notes[id]];
+    // (one that is still opening has its note on disk)
+    if (!chat || !note || chat.opening || unsaved.of(id).length === 0) continue;
+    if (!chat.noteMissing && savedMessages(note).length > 0) continue;
+    const { projectPath, backendId } = chat;
+    asideTabs.push({
+      root,
+      // the transcript of a missing note is nowhere else; what else has no message is a new chat
+      chat: chat.noteMissing ? chat : createChat(id, { projectPath, backendId }),
+      note,
+      choice: chatModels[id] ?? null,
+    });
+  }
   // the off/on cycle starts clean: no sticky cancel from a refusal outlives the feature
   persistence.instance?.reset();
-  unsaved.clear();
   teardownRuntime();
   runtimeStarting = null;
   chatRestore.reset(chatRestore.io, chatRestore.delayMs);
