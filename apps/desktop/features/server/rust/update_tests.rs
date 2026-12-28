@@ -332,6 +332,104 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
     assert_eq!(info, json!({"managed": true, "available": null}));
 }
 
+/// `image inspect` succeeds while Docker already has a cached copy of the image.
+const CACHED: &str = r#"if [ "$1 $2" = "image inspect" ] && [ -e cached ]; then exit 0; fi"#;
+
+/// Finding A: a mutable `:dev` tag names whatever the registry holds now, so an update pulls it
+/// again even when Docker already has a cached copy; a cached copy must not skip the pull.
+#[test]
+fn an_update_pulls_a_cached_dev_tag_again() {
+    let dev = commands::default_server_image();
+    assert!(dev.ends_with(":dev"), "a dev test build pulls :dev: {dev}");
+    let s = Setup::new(CACHED);
+    std::fs::write(s.dir.path().join("cached"), "").unwrap();
+    let host_id = s.host().host_id.clone();
+    store::update_host(&s.data(), "host-1", |h| {
+        h.run_shape.as_mut().unwrap().image = dev.clone();
+    })
+    .unwrap();
+    std::fs::write(s.dir.path().join("image"), format!("{dev}\n")).unwrap();
+    s.server_says(&host_id, false);
+    s.update().unwrap();
+    let log = s.log();
+    assert!(log.contains(&format!("pull {dev}")), "{log}");
+    let log = s.log();
+    let pull = log.find(&format!("pull {dev}")).unwrap();
+    assert!(pull < log.find("stop -t").unwrap(), "{log}");
+    assert_eq!(s.container(), (dev.clone(), true));
+    let after = s.host();
+    assert_eq!(after.version, Some(ours()));
+    assert_eq!(after.run_shape.unwrap().image, dev);
+}
+
+/// A plain Start never pulls a cached image, even a mutable `:dev` tag: only an update does.
+#[test]
+fn a_plain_start_does_not_pull_a_cached_dev_tag() {
+    let dev = commands::default_server_image();
+    let s = Setup::new(CACHED);
+    std::fs::write(s.dir.path().join("cached"), "").unwrap();
+    let host_id = s.host().host_id.clone();
+    store::update_host(&s.data(), "host-1", |h| {
+        h.run_shape.as_mut().unwrap().image = dev.clone();
+    })
+    .unwrap();
+    std::fs::write(s.dir.path().join("image"), format!("{dev}\n")).unwrap();
+    s.server_says(&host_id, false);
+    s.lose_container();
+    call(&s.app, "server_start_host", json!({"id": "host-1"})).unwrap();
+    let log = s.log();
+    assert!(!log.contains("pull "), "{log}");
+    assert_eq!(s.container(), (dev, true));
+}
+
+/// A cached release-tagged image is not pulled when the pull is not forced; `force_pull` pulls it.
+#[test]
+fn a_cached_release_image_is_not_pulled_when_the_pull_is_not_forced() {
+    let s = Setup::new(CACHED);
+    std::fs::write(s.dir.path().join("cached"), "").unwrap();
+    let host = s.host();
+    let window = s.app.get_webview_window("main").unwrap();
+    let start = commands::Start::begin(
+        s.app.handle(),
+        window.label(),
+        Operation::Start,
+        Some("home"),
+        "writer-server",
+        Some(&host),
+    )
+    .unwrap();
+    let release = image(OLD);
+    assert_ne!(release, commands::default_server_image());
+    commands::image_ready(&start, &start.docker, &release, false).unwrap();
+    assert!(!s.log().contains("pull "), "{}", s.log());
+    commands::image_ready(&start, &start.docker, &release, true).unwrap();
+    assert!(s.log().contains(&format!("pull {release}")), "{}", s.log());
+}
+
+/// A forced dev pull still rides the ARM guard before the pull, even with the image cached.
+#[test]
+fn a_forced_dev_pull_still_refuses_an_arm_machine_before_the_pull() {
+    let dev = commands::default_server_image();
+    let s = Setup::new(&format!(
+        "{CACHED}\nif [ \"$1\" = info ]; then echo 'Ubuntu 24.04|aarch64'; exit 0; fi"
+    ));
+    std::fs::write(s.dir.path().join("cached"), "").unwrap();
+    let host_id = s.host().host_id.clone();
+    store::update_host(&s.data(), "host-1", |h| {
+        h.run_shape.as_mut().unwrap().image = dev.clone();
+    })
+    .unwrap();
+    std::fs::write(s.dir.path().join("image"), format!("{dev}\n")).unwrap();
+    s.server_says(&host_id, false);
+    let before = s.host();
+    let err = s.update().unwrap_err();
+    assert!(err.contains("is for x86_64"), "{err}");
+    let log = s.log();
+    assert!(!log.contains("pull "), "{log}");
+    s.assert_untouched();
+    assert_eq!(s.host(), before);
+}
+
 #[test]
 fn a_failed_download_touches_nothing() {
     let s = Setup::new("if [ \"$1\" = pull ]; then echo 'manifest unknown' >&2; exit 1; fi");

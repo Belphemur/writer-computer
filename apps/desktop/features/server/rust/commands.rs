@@ -2668,7 +2668,7 @@ fn ready_to_run<R: Runtime>(
         log::info!(target: "server", "the container of a setup that was cut off is replaced");
         forget_setup(data, &left);
     }
-    image_ready(start, docker, image)
+    image_ready(start, docker, image, false)
 }
 
 /// How long a pull may print nothing before it is cut. Without a terminal Docker prints a line when
@@ -2676,21 +2676,25 @@ fn ready_to_run<R: Runtime>(
 /// long, since Stop ends a pull at any time.
 const PULL_QUIET: Duration = Duration::from_secs(30 * 60);
 
-/// The image is on the Docker machine, pulled when it was not. `docker` says whether a Stop cuts it.
+/// The image is on the Docker machine, pulled when it was not. `force_pull` pulls it even when it
+/// is already there (a mutable dev tag names whatever the registry holds now). `docker` says
+/// whether a Stop cuts it.
 pub(super) fn image_ready<R: Runtime>(
     start: &Start<'_, R>,
     docker: &Docker,
     image: &str,
+    force_pull: bool,
 ) -> Result<(), AppError> {
     let inspect = docker.run(
         &["image".into(), "inspect".into(), image.to_string()],
         Duration::from_secs(30),
     )?;
-    if inspect.ok() {
+    if inspect.ok() && !force_pull {
         return Ok(());
     }
     // An ARM Linux machine cannot run the published image: said before the pull. An image already
-    // there (pulled or built by hand) is the user's own choice and is not asked.
+    // there (pulled or built by hand) is the user's own choice and is not asked, unless it is
+    // pulled again (a forced pull).
     if image == default_server_image() {
         let info = docker.run(&docker_info_args(), Duration::from_secs(15));
         if let Some(message) = info

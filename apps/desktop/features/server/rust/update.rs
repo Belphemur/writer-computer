@@ -230,7 +230,7 @@ pub(super) fn start_container<R: Runtime>(
         recipe.check().map_err(AppError::Refused)?;
         recipe.may_make_again(start)?;
         // an image no container uses may have been cleaned up
-        image_ready(start, docker, &recipe.shape.image)
+        image_ready(start, docker, &recipe.shape.image, false)
     })
 }
 
@@ -584,7 +584,13 @@ pub async fn server_update_host<R: Runtime>(
         let image = commands::default_server_image();
         let ready = || {
             update.may_replace()?;
-            image_ready(&start, &start.docker, &image)?;
+            // a dev tag is mutable: the update pulls it again even when it is cached
+            image_ready(
+                &start,
+                &start.docker,
+                &image,
+                release_of(&image) == Some(DEV_IMAGE),
+            )?;
             // the download can take minutes: a turn may have started, or the name changed hands
             update.may_replace()?;
             connections_of(&app).map(|_| ())
