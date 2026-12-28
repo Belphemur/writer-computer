@@ -1,0 +1,41 @@
+# PR CI and Code scanning on the server-mode PR
+
+How the lane's PR CI is read, what fails there, and the CodeQL alerts class. Use when a PR check is red, or
+when the owner steers to look at CI/CodeQL comments.
+
+## Reading the checks
+
+- `gh pr checks <N> --repo <owner>/<repo>` gives the rollup; a failed GitHub Actions job is read with
+  `gh run view <job-id> --log-failed | sed 's/\x1b\[[0-9;]*m//g'`.
+- **CodeQL runs are not Actions runs.** `gh run view <id>` returns HTTP 404 for their ids and the CodeQL
+  check row carries no usable log. Read the alerts instead:
+  `gh api 'repos/<owner>/<repo>/code-scanning/alerts?state=open&per_page=100'` and filter by
+  `most_recent_instance.ref` / `location.path` / `rule.id`. Querying with `?ref=refs/pull/<N>/head` returns
+  nothing even while the PR check is red — do not conclude from the empty answer that the PR has no alerts.
+- **A red CodeQL check is only a warning for most repos:** the repository ruleset can block on `critical`
+  only, so `high` alerts leave `mergeStateStatus: UNSTABLE` with `mergeable: MERGEABLE` and every blocking
+  check green. Say that plainly, and still track them.
+- Compare against the base before attributing: alerts already open on the default branch (same path/rule,
+  not touched by the PR) and alerts dismissed earlier with the reason "used in tests" are not new findings.
+  A dismissal reason set by the owner is the owner's call; never re-raise a dismissed alert without new code.
+
+- A failed `CodeQL` check row carries its findings as check-run annotations, readable without a log:
+  `gh api repos/<o>/<r>/commits/<sha>/check-runs -q '.check_runs[] | select(.conclusion=="failure") | .id'` then
+  `gh api repos/<o>/<r>/check-runs/<id>/annotations` (each: `annotation_level  path  start_line  message`). When every
+  annotation points at a file already alerting on the default branch (e.g. `src/lib/attachments.ts` incomplete-sanitization),
+  the red check is base-branch noise, not this branch's finding — say so and check the open-alert list against the base.
+  In the same `check-runs` list a leg with `conclusion: null` (`Analyze (rust)`, `Linux bundles`) is still pending, not passing.
+
+## The `rust/cleartext-logging` class
+
+- The rule flags a `log::`/`tracing` field whose value can carry a secret or a credential: a certificate
+  pin, a token, a pairing code, a bearer string, an MCP stdio line, a URL with embedded credentials.
+- Sinks include test files and TypeScript (the rule fires on `console.*` in a `.ts` too), so a fix round
+  covers the production sites and the test helpers that print the value.
+- **Fix direction:** either log a redacted form (`crate::logging::redact`, a fingerprint/length/prefix, never
+  the value), or drop the field. Do not widen the log to avoid the rule and never add an allowlist comment
+  to hide a real secret. Where a value is genuinely needed for diagnosis, log its existence and a short
+  derived tag (a hash prefix), not the bytes.
+- A work item created by a steer ("make the CodeQL comment a task in the current run") is a normal board row:
+  it takes the next `T<n>`, is verified like any other task (signed commit, clean tree, gates, per-alert
+  grep of the changed line), and the closing summary names each alert id → what changed.

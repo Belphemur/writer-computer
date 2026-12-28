@@ -107,3 +107,25 @@ Ask the questions the fix needs in one dialog before the lanes start, and put th
 policies. Decisions made while the owner is away go in the ADR marked "decided in auto mode, review" and in `TODOS.md`.
 A feature that grows out of the review (here: guided remote setup and update in place) is a new phase with its own ADR,
 never a residual of the fix round.
+
+## When another machine advanced the branch
+
+The owner may pull a branch that a session elsewhere moved on (a review round, the lanes, a new phase). Recover the facts
+from the branch itself before acting, not from memory:
+
+- `git fetch origin`; compare `HEAD` with `origin/<branch>`; `git log --oneline <last-verified-sha>..HEAD`; list new
+  ADRs (`git diff --name-only <base>..HEAD -- docs/decisions/`), the spec's §9.2 as-built lines, `TODOS.md` and
+  `CHANGELOG.md`. Those, plus the PR's review comments, are the only record — there are no local reports/briefs for those
+  rounds and the lane worktrees are gone.
+- Backfill the ledger through `state.py` (never hand-edit): an `add-row` for the new phase and one for the review round,
+  `append-verified --from <file>` for the recovered facts, `set-next-action --from <file>` rewritten for the new head,
+  then `check` and read the rows back. A row number is one past the last existing row.
+- A commit signed on the other machine reads `%G? = E` locally (its public key is not in this keyring). Check the signature
+  on GitHub (`gh api repos/<owner>/<repo>/commits/<sha> --jq .commit.verification.verified`) before judging it. A foreign
+  commit may also carry a `Co-Authored-By` trailer against the campaign rule: record the breach on the ledger, never
+  rewrite pushed history, and keep new commits signed with no trailer.
+- Sync the campaign skill from the branch copy first (the repo copy is canonical and may have bumped its version or added
+  a reference): mirror it to the assistant profile, `diff -rq` both copies, re-run its `test_state.py`.
+- The next review round is a narrow one: range `<last-reviewed-sha>..HEAD`, the "Outside the range does not decide the
+  verdict" rule, brief built from the new ADRs (one focus question per real shipped name) — never copied focus questions
+  from an older brief.

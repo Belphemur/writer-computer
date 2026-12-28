@@ -96,6 +96,8 @@ Rules for `apps/desktop/src-tauri/src/control/*` (`protocol`, `tls`, `identity`,
   second block, a foreign label after `END`, an unclosed block, bad base64 and both labels
   (`CERTIFICATE`, `PRIVATE KEY`).
 
+- **A client-local "the host answered" flag set per call site drifts — put it in one decoder-level helper.** A `ControlError.answered`-style flag set in the one-shot `ControlClient` only (five spots) while the persistent connection's `Reply { to: Call }` handler (call reply and initial-subscribe reply) forwarded the outcome unmarked made a host-replied `unavailable` read as "unreachable" through the follow-up classifier, so a second container could start beside a live server. Add `ControlError::answered(self) -> Self` (or one outcome decoder helper in `control/protocol.rs`) and call it wherever a `Reply` is decoded — one-shot client, persistent connection, both reply kinds — leaving the classifier one rule. The flag is client-local: `#[serde(skip)]` and default `false`, never on the wire (a JSON and a MessagePack round-trip omit it and decode `false`), and only an authenticated pinned-TLS `Reply` can set it. The doc must say `Reply { to: Call }` — host-side `Ask` replies have no consumer of the flag — and tests must pin wire absence plus both clients' classification (host Reply error → `answered == true` → `Answered`; dropped/closed connection → `false` → `Again`).
+
 ## Filesystem discipline
 
 - Read/verify paths must check the PARENT dirs are plain: `Path::is_dir()` follows symlinks, so use
