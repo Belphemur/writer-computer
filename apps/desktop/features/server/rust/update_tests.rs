@@ -142,6 +142,17 @@ exit 0
         setup
     }
 
+    /// Makes the record and its running container use `image` (the server still answers this app).
+    fn host_image(&self, image: &str) {
+        store::update_host(&self.data(), "host-1", |h| {
+            h.run_shape.as_mut().unwrap().image = image.into();
+        })
+        .unwrap();
+        std::fs::write(self.dir.path().join("image"), format!("{image}\n")).unwrap();
+        let host_id = self.host().host_id;
+        self.server_says(&host_id, false);
+    }
+
     fn server_says(&self, host_id: &str, turn_running: bool) {
         *self.stub.info.lock().unwrap() = Some(info(host_id, &ours(), Some(turn_running)));
     }
@@ -705,6 +716,8 @@ fn a_rollback_that_fails_says_both_reasons() {
 #[test]
 fn a_dev_image_server_answering_a_newer_core_is_accepted_and_recorded() {
     let s = Setup::new("");
+    let dev = commands::default_server_image();
+    s.host_image(&dev);
     let host_id = s.host().host_id.clone();
     let answers = s.stub.info.clone();
     s.on_phase("open-vault", move || {
@@ -713,9 +726,48 @@ fn a_dev_image_server_answering_a_newer_core_is_accepted_and_recorded() {
     s.update().unwrap();
     let after = s.host();
     assert_eq!(after.version.as_deref(), Some("999.0.0+abc"));
-    let dev = commands::default_server_image();
     assert_eq!(after.run_shape.unwrap().image, dev);
     assert_eq!(s.container(), (dev, true));
+}
+
+/// Finding B: a `:dev` record whose old container was never replaced keeps the old-version wording;
+/// a `:dev` record whose old container was replaced says the updated `:dev` tag was started again;
+/// a pinned `:dev-<sha>` record keeps the old-version wording (the pull did not move its tag).
+#[test]
+fn rollback_wording_only_names_a_mutated_dev_tag_when_the_old_container_was_replaced() {
+    let dev = commands::default_server_image();
+    assert!(dev.ends_with(":dev"), "a dev test build pulls :dev: {dev}");
+    let fail_new = "if [ \"$1\" = run ] && [ ! -e image ] && [ -e fail-new ]; then rm -f fail-new; echo 'no luck' >&2; exit 125; fi";
+
+    // Left::Old: the stop fails, so the old container keeps its image
+    let s = Setup::new("if [ \"$1\" = stop ]; then rm -f up; echo 'no answer' >&2; exit 1; fi");
+    s.host_image(&dev);
+    let err = s.update().unwrap_err();
+    assert!(err.contains("old version runs again"), "{err}");
+    assert!(!err.contains("updated `:dev` tag"), "{err}");
+    assert_eq!(s.container(), (dev.clone(), true));
+    drop(s);
+
+    // Left::New: the old container was replaced and the new one fails; the tag moved
+    let s = Setup::new(fail_new);
+    s.host_image(&dev);
+    std::fs::write(s.dir.path().join("fail-new"), "").unwrap();
+    let err = s.update().unwrap_err();
+    assert!(
+        err.contains("started again from the updated `:dev` tag"),
+        "{err}"
+    );
+    assert!(s.log().contains(&format!("pull {dev}")), "{}", s.log());
+    drop(s);
+
+    // Left::New on a pinned `:dev-<sha>` record: the pull did not move that tag
+    let pinned = format!("{dev}-1a2b3c4");
+    let s = Setup::new(fail_new);
+    s.host_image(&pinned);
+    std::fs::write(s.dir.path().join("fail-new"), "").unwrap();
+    let err = s.update().unwrap_err();
+    assert!(err.contains("old version runs again"), "{err}");
+    assert!(!err.contains("updated `:dev` tag"), "{err}");
 }
 
 /// The answer rule: a dev tag accepts a newer core, a release tag keeps the same-release check.
@@ -728,6 +780,10 @@ fn the_answered_version_rule_depends_on_the_image_tag() {
     assert!(answered_is_ours(dev, "0.16.0+abc", "0.16.0+abc"));
     assert!(!answered_is_ours(dev, "0.15.0+abc", "0.16.0+abc"));
     assert!(!answered_is_ours(dev, "0.16.0+aaa", "0.16.0+abc"));
+    // an unparseable dev answer is refused, never recorded
+    assert!(!answered_is_ours(dev, "unknown", "0.16.0+abc"));
+    assert!(!answered_is_ours(dev, "dev", "0.16.0+abc"));
+    assert!(!answered_is_ours(dev, "", "0.16.0+abc"));
     let release = format!("{base}:0.16.0");
     assert!(answered_is_ours(&release, "0.16.0", "0.16.0+abc"));
     assert!(!answered_is_ours(&release, "0.17.0", "0.16.0+abc"));

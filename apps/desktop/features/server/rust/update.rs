@@ -88,7 +88,8 @@ fn is_ahead(version: &str) -> bool {
 /// one); a release tag must name this app's release.
 pub(super) fn answered_is_ours(image: &str, answered: &str, this: &str) -> bool {
     if release_of(image) == Some(DEV_IMAGE) {
-        !crate::version::is_older(answered, this)
+        crate::version::compare(answered, this)
+            .is_some_and(|order| order != std::cmp::Ordering::Less)
     } else {
         crate::version::is_same_release(answered, this)
     }
@@ -395,10 +396,15 @@ impl<R: Runtime> Update<'_, R> {
     /// The old server again, from the same run shape. What the user is told; `None` when a Stop ended
     /// the wait for a server that is there again.
     fn roll_back(&self, failed: Failed, image: &str) -> Option<AppError> {
-        // A `:dev` tag names a build, not a release: pulling it again mutated the tag this record
-        // names, so restarting the recorded image is not the old version.
-        let mutated_dev_tag =
-            release_of(image) == Some(DEV_IMAGE) && self.recipe.shape.image == image;
+        let Failed { why, left } = failed;
+        // The mutable `:dev` tag names a build, not a release: when the old container was replaced
+        // and the pull moved that tag, restarting the recorded image is not the old version. A
+        // pinned `:dev-<sha>` tag did not move, and an old container that was never replaced keeps
+        // its image.
+        let mutated_dev_tag = matches!(&left, Left::New(_))
+            && self.recipe.shape.image == image
+            && release_of(image) == Some(DEV_IMAGE)
+            && image.ends_with(":dev");
         if mutated_dev_tag {
             log::warn!(
                 target: "server",
@@ -407,7 +413,6 @@ impl<R: Runtime> Update<'_, R> {
         } else {
             log::warn!(target: "server", "a server update failed: the old version is started again");
         }
-        let Failed { why, left } = failed;
         let progress = &self.start.progress;
         progress.at(StartPhase::Restore);
         let there = match left {
