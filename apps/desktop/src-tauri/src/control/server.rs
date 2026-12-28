@@ -21,7 +21,7 @@ use super::protocol::{
     PairIssued, Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
-use crate::agent::follow::FollowQueue;
+use crate::agent::follow::{FollowQueue, FOLLOW_QUEUE_CAP};
 use crate::agent::session::Sink;
 use crate::ipc::host::Host as IpcHost;
 use crate::ipc::protocol::IpcError;
@@ -1025,18 +1025,28 @@ struct FollowGate {
     /// The stream was replaced while the snapshot was under way, so the snapshot may be the old
     /// one's and its `afterSeq` says nothing about what is buffered.
     restarted: bool,
+    /// More than [`FOLLOW_QUEUE_CAP`] events came before the snapshot did: they were dropped, so
+    /// this stream does not go on for the follower.
+    overflowed: bool,
 }
 
 impl FollowGate {
-    /// Buffer an event until the snapshot's `afterSeq` is known; once known, drop the events the
-    /// snapshot already carries and let later ones through.
+    /// Buffer an event until the snapshot's `afterSeq` is known (at most [`FOLLOW_QUEUE_CAP`], as
+    /// for a slow follower); once known, drop the events the snapshot already carries and let later
+    /// ones through.
     fn admit(
         &mut self,
         env: crate::agent::events::AgentEventEnvelope,
     ) -> Option<crate::agent::events::AgentEventEnvelope> {
         match self.after {
             None => {
-                self.buffered.push(env);
+                if self.buffered.len() >= FOLLOW_QUEUE_CAP {
+                    self.overflowed = true;
+                    self.buffered = Vec::new();
+                }
+                if !self.overflowed {
+                    self.buffered.push(env);
+                }
                 None
             }
             Some(after) if env.seq <= after => None,
@@ -1052,17 +1062,20 @@ impl FollowGate {
     /// [`Self::activate`] will say so.
     fn restart(&mut self) -> bool {
         self.buffered.clear();
+        self.overflowed = false;
         self.restarted = self.after.is_none();
         self.after.is_some_and(|after| after > 0)
     }
 
     /// The snapshot's `afterSeq` is known: keep only the buffered events after it, in order.
-    /// `None`: the follower got events of a stream that was replaced meanwhile, as when
-    /// [`Self::restart`] answers `true`.
+    /// `None`: the follower must read the note and subscribe again, as when [`Self::restart`]
+    /// answers `true`: it got events of a stream that was replaced meanwhile, or the buffer
+    /// overflowed.
     fn activate(&mut self, after: u64) -> Option<Vec<crate::agent::events::AgentEventEnvelope>> {
         let buffered = std::mem::take(&mut self.buffered);
         self.after = Some(after);
-        if std::mem::take(&mut self.restarted) && after > 0 {
+        let replaced = std::mem::take(&mut self.restarted) && after > 0;
+        if std::mem::take(&mut self.overflowed) || replaced {
             return None;
         }
         let kept: Vec<_> = buffered.into_iter().filter(|env| env.seq > after).collect();
@@ -1800,6 +1813,40 @@ mod subscribe_gate_tests {
         assert_eq!(flushed(5), (true, vec![]));
         // a snapshot with nothing in it: the new stream is followed from its start
         assert_eq!(flushed(0), (false, (1..=8).collect()));
+    }
+
+    /// A snapshot that takes long never makes the host keep a whole turn in memory: at the cap the
+    /// buffer goes and the follower is told to read the note, whatever its snapshot carried.
+    #[test]
+    fn a_buffer_at_its_cap_is_dropped_and_the_follower_is_told() {
+        use super::{flush_follow_gate, FOLLOW_QUEUE_CAP};
+        use parking_lot::Mutex;
+        let cap = FOLLOW_QUEUE_CAP as u64;
+        let filled = |events: u64| {
+            let gate = Mutex::new(FollowGate::default());
+            for seq in 1..=events {
+                assert!(gate.lock().admit(env(seq)).is_none());
+                assert!(gate.lock().buffered.len() <= FOLLOW_QUEUE_CAP);
+            }
+            gate
+        };
+        let flushed = |gate: &Mutex<FollowGate>, after: u64| {
+            let (mut told, mut sent) = (false, Vec::new());
+            flush_follow_gate(gate, after, || told = true, |e| sent.push(e.seq));
+            (told, sent)
+        };
+        // as many as the cap are kept, and one more drops them all
+        assert_eq!(flushed(&filled(cap), 0), (false, (1..=cap).collect()));
+        for after in [0, 5] {
+            let gate = filled(cap + 40);
+            assert!(gate.lock().buffered.is_empty());
+            assert_eq!(flushed(&gate, after), (true, vec![]), "after {after}");
+        }
+        // a new stream starts with an empty buffer, so it is followed from its start
+        let gate = filled(cap + 1);
+        assert!(!gate.lock().restart());
+        assert!(gate.lock().admit(env(1)).is_none());
+        assert_eq!(flushed(&gate, 0), (false, vec![1]));
     }
 
     #[test]

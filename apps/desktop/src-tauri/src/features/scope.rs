@@ -285,9 +285,14 @@ const KILL_WAIT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 fn kill_group(pid: u32, identity: Option<&SpawnIdentity>) {
     // The group id is the child's pid (`process_group(0)`); the helper signals the whole group
-    // as the agent uid on the host.
-    if let Err(e) = send_signal(identity, -(pid as i32), libc::SIGKILL) {
+    // as the agent uid on the host. A group that cannot be signalled still leaves the child, which
+    // is killed itself: nobody waits for one that was told nothing.
+    let pid = pid as i32;
+    if let Err(e) = send_signal(identity, -pid, libc::SIGKILL) {
         log::warn!("could not kill the process group of child {pid}: {e}");
+        if let Err(e) = send_signal(identity, pid, libc::SIGKILL) {
+            log::warn!("could not kill child {pid}: {e}");
+        }
     }
 }
 
@@ -951,6 +956,31 @@ mod tests {
         assert!(s2.live_counts().is_empty());
         // SAFETY: signal 0 only checks that the process exists
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child is reaped");
+    }
+
+    /// A group that cannot be signalled is no reason to leave the child: it is killed itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_whose_group_cannot_be_signalled_is_killed_itself() {
+        use std::os::unix::process::CommandExt;
+        let s = scope();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("20");
+        // SAFETY: getpgrp has no precondition, and the hook only calls setpgid, which is
+        // async-signal-safe. It runs after the child got its own group and takes it back to the
+        // one of this process, so no group has the child's id.
+        unsafe {
+            let ours = libc::getpgrp();
+            cmd.pre_exec(move || match libc::setpgid(0, ours) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            });
+        }
+        let mut child = s.process(&mut cmd).unwrap();
+        // SAFETY: signal 0 only checks that the group exists
+        assert_ne!(unsafe { libc::kill(-(child.id() as i32), 0) }, 0);
+        child.kill();
+        assert!(child.try_wait().unwrap().is_some(), "the child lives on");
     }
 
     #[test]

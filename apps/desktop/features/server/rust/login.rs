@@ -6,8 +6,9 @@
 //! token to the caller's callback (the host `credentials.put` + keychain path) and emits
 //! `server:login-finished`. No token ever reaches an event, a log or the error text.
 
-use super::terminal::{self, PlainText};
+use super::terminal;
 use crate::features::scope::{CancelToken, ScopedChild, Spawner};
+use crate::plain_text::{self, PlainText};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -390,7 +391,7 @@ fn token_char(c: char) -> bool {
 }
 
 fn is_break(c: char) -> bool {
-    c.is_whitespace() || matches!(c, terminal::RIGHT | terminal::BACK | terminal::MOVED)
+    c.is_whitespace() || matches!(c, plain_text::RIGHT | plain_text::BACK | plain_text::MOVED)
 }
 
 /// Nothing to read: a break, or the border of a box.
@@ -530,9 +531,9 @@ impl LoginStreamScanner {
     }
 
     fn after(&mut self, mut after: After, c: char, out: &mut String) {
-        let line_end = matches!(c, '\n' | terminal::MOVED | terminal::BACK);
+        let line_end = matches!(c, '\n' | plain_text::MOVED | plain_text::BACK);
         if after.run.is_empty() && is_gap(c) {
-            after.broke |= line_end || c == terminal::RIGHT;
+            after.broke |= line_end || c == plain_text::RIGHT;
             after.lines += u8::from(c == '\n');
             self.show(c.encode_utf8(&mut [0; 4]), out);
             if after.lines < 2 {
@@ -581,7 +582,7 @@ impl LoginStreamScanner {
     }
 
     fn show(&mut self, text: &str, out: &mut String) {
-        out.extend(text.chars().filter_map(terminal::shown));
+        out.extend(text.chars().filter_map(plain_text::shown));
         self.before = text.chars().last().or(self.before);
     }
 }

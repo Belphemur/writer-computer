@@ -194,8 +194,8 @@ export async function canMoveChatToServer(
   return can ?? false;
 }
 
-/** Subscribe to anything that can change `hasMoveHost()`: a remote-chat contribution being
- *  registered/unregistered, or the configured host list changing. */
+/** Subscribe to anything that can change `hasMoveHost()` or who serves a followed chat: a
+ *  remote-chat contribution being registered/unregistered, or the configured host list changing. */
 export function onMoveAvailabilityChanged(fn: () => void): () => void {
   const offRegistry = agentRemoteChatContributions.subscribe(fn);
   const offHosts = onRemoteHostsChanged(fn);
@@ -497,10 +497,11 @@ export function stopFollow(chatId: string, keepPending = false): void {
   }
 }
 
-/** Follow the hosts' connections: one subscription for the store's lifetime, torn down in tests. */
+/** Follow the hosts' connections and who offers hosts (the Server feature going off, or on again):
+ *  one subscription for the store's lifetime, torn down in tests. */
 function watchRemoteAvailability() {
   if (availabilityWatch) return;
-  const offChanged = onRemoteHostsChanged(() => {
+  const offChanged = onMoveAvailabilityChanged(() => {
     void reattachRemoteChats();
   });
   const offLost = onRemoteHostDisconnected(markHostOffline);
@@ -531,10 +532,12 @@ function markOffline(chatId: string) {
   );
 }
 
-/** Nobody serves the chat's owner any more (the server was forgotten). */
+/** Nobody serves the chat's owner any more (the server was forgotten, the Server feature is off):
+ *  what its last follow failed with says nothing now. */
 function notServed(chatId: string) {
   stopFollow(chatId);
   markOffline(chatId);
+  setChat(chatId, (chat) => (chat.remoteError ? { ...chat, remoteError: null } : chat));
 }
 
 /** The host list or a connection changed: the hosts of the open chats are asked for again, also one
@@ -560,10 +563,12 @@ async function reattachRemoteChats() {
       const { target } = answer;
       if (!target) notServed(chatId);
       else if (target.state === "remote-online") {
+        // (a subscription the host has not answered yet says itself when it is live)
+        const live = !session.failed && session.early === null;
         setChat(chatId, (chat) =>
           chat.remoteInfo?.state === "remote-online"
             ? chat
-            : { ...chat, remoteInfo: infoOf(target), remoteFollowing: !session.failed },
+            : { ...chat, remoteInfo: infoOf(target), remoteFollowing: live },
         );
       }
     }),

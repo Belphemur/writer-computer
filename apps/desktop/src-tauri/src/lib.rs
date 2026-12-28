@@ -45,6 +45,7 @@ mod open_folder;
 pub mod open_target;
 #[cfg(test)]
 mod path_inventory_tests;
+mod plain_text;
 pub mod platform;
 mod plugin_consent;
 mod plugin_env;

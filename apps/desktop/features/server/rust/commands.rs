@@ -2105,14 +2105,14 @@ impl Docker {
     pub(super) fn run(
         &self,
         args: &[String],
-        timeout: Duration,
+        limit: impl Into<crate::process_run::RunOptions>,
     ) -> Result<crate::process_run::Output, AppError> {
         let mut pinned = vec![
             "--context".to_string(),
             pinned_context(self.context.as_deref()),
         ];
         pinned.extend_from_slice(args);
-        docker_run_until(&pinned, timeout, &self.stop)
+        docker_run_until(&pinned, limit, &self.stop)
     }
 }
 
@@ -2128,11 +2128,11 @@ fn docker_run_raw(
 /// it directly: `--context` would win over the selected context they ask for.
 fn docker_run_until(
     args: &[String],
-    timeout: Duration,
+    limit: impl Into<crate::process_run::RunOptions>,
     stop: &CancelToken,
 ) -> Result<crate::process_run::Output, AppError> {
     let spawner = crate::features::scope::Spawner::detached().with_token(stop.clone());
-    run_bounded(&docker_program()?, &spawner, args, timeout).map_err(|e| match e {
+    run_bounded(&docker_program()?, &spawner, args, limit).map_err(|e| match e {
         crate::process_run::RunError::Absent => AppError::Refused("Docker not found".into()),
         crate::process_run::RunError::Timeout => {
             AppError::Refused("Docker did not answer in time".into())
@@ -2151,24 +2151,21 @@ pub(super) fn cli_command(program: &Path, args: &[String]) -> std::process::Comm
     cmd
 }
 
-/// The one runner of the `docker` and `ssh` CLIs, with a time and a size limit.
+/// The one runner of the `docker` and `ssh` CLIs, with a time limit (a [`Duration`] for the whole
+/// run) and a size limit.
 pub(super) fn run_bounded(
     program: &Path,
     spawner: &crate::features::scope::Spawner,
     args: &[String],
-    timeout: Duration,
+    limit: impl Into<crate::process_run::RunOptions>,
 ) -> Result<crate::process_run::Output, crate::process_run::RunError> {
     let mut cmd = cli_command(program, args);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let opts = crate::process_run::RunOptions::new(docker_timeout(timeout)).max_out(256 * 1024);
-    let keep = crate::process_run::Keep::Ends;
-    let finished = crate::process_run::run_to_end(spawner, cmd, &opts, keep)?;
-    if finished.timed_out {
-        return Err(crate::process_run::RunError::Timeout);
-    }
-    Ok(finished.output)
+    let mut opts = limit.into().max_out(256 * 1024);
+    opts.timeout = docker_timeout(opts.timeout);
+    crate::process_run::run_keeping(spawner, cmd, &opts, crate::process_run::Keep::Ends)
 }
 
 #[tauri::command]
@@ -2728,6 +2725,11 @@ fn ready_to_run<R: Runtime>(
     image_ready(start, docker, image)
 }
 
+/// How long a pull may print nothing before it is cut. Without a terminal Docker prints a line when
+/// a layer changes state and nothing while it downloads, so this is the longest one layer may take:
+/// long, since Stop ends a pull at any time.
+const PULL_QUIET: Duration = Duration::from_secs(30 * 60);
+
 /// The image is on the Docker machine, pulled when it was not. `docker` says whether a Stop cuts it.
 pub(super) fn image_ready<R: Runtime>(
     start: &Start<'_, R>,
@@ -2754,10 +2756,8 @@ pub(super) fn image_ready<R: Runtime>(
         }
     }
     start.progress.at(StartPhase::Pull);
-    let pulled = docker.run(
-        &["pull".into(), image.to_string()],
-        Duration::from_secs(600),
-    )?;
+    let limit = crate::process_run::RunOptions::new(PULL_QUIET).while_printing();
+    let pulled = docker.run(&["pull".into(), image.to_string()], limit)?;
     if !pulled.ok() {
         return Err(docker_failure(
             "the server image could not be pulled",

@@ -787,6 +787,79 @@ The final answer.
     expect(made.target.follow).toHaveBeenCalledTimes(2);
   });
 
+  it("a live follow ends when the Server feature goes off, and a new one starts when it is back", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    await act(() => host.unregister("fixture-remote"));
+    await settle();
+    expect(current()).toMatchObject({
+      remoteInfo: { state: "remote-offline" },
+      remoteFollowing: false,
+    });
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(container.querySelector("[data-agent-live-dot]")).toBeNull();
+    expect(made.stops[0]).toHaveBeenCalledTimes(1);
+    act(() => register({ remoteChat: () => made.target }));
+    await settle();
+    expect(made.target.follow).toHaveBeenCalledTimes(2);
+    // live only once the host has answered the new subscription
+    expect(current().remoteFollowing).toBe(false);
+    act(() => made.emitSnapshot({ afterSeq: 4 }));
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    act(() => made.emitEvent(5, delta("after the switch")));
+    expect(shown()).toContain("after the switch");
+  });
+
+  it("a follow whose client was replaced is live again only once the host answers the new one", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 4 }));
+    await settle();
+    // the server was paired again, or its address changed: the client ended with its follows
+    act(() => made.emitResync({ resync: true, afterSeq: 4 }));
+    expect(made.target.follow).toHaveBeenCalledTimes(2);
+    act(() => notifyRemoteHostDisconnected(OWNER));
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current().remoteInfo?.state).toBe("remote-online");
+    expect(current().remoteFollowing).toBe(false);
+    act(() => made.emitSnapshot({ afterSeq: 4 }));
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    act(() => made.emitEvent(5, delta("on the new client")));
+    expect(shown()).toContain("on the new client");
+  });
+
+  it("a forgotten server leaves no error of the follow that ended with it", async () => {
+    const made = makeTarget();
+    let known = true;
+    register({ remoteChat: () => (known ? made.target : null) });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    known = false;
+    vi.mocked(made.target.follow).mockRejectedValueOnce(new Error("not found"));
+    act(() => made.emitResync({ resync: true }));
+    await settle();
+    expect(current().remoteError).toBe("not found");
+    act(() => notifyRemoteHostsChanged());
+    await settle();
+    expect(current()).toMatchObject({
+      remoteInfo: { state: "remote-offline" },
+      remoteFollowing: false,
+      remoteError: null,
+    });
+  });
+
   it("the open chats of one server ask for it once when the servers change", async () => {
     const made = makeTarget({ state: "remote-offline" });
     const remoteChat = vi.fn(() => made.target);

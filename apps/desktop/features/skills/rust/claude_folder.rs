@@ -25,6 +25,7 @@ use crate::skills_state;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -224,8 +225,6 @@ struct Shared {
 /// The gate every refresh passes, and what it remembers between them.
 #[derive(Default)]
 struct Gate {
-    /// The feature is running: a refresh after a stop does nothing.
-    live: bool,
     /// The bases that held a marker at the last refresh, per vault.
     known: BTreeMap<PathBuf, Vec<String>>,
 }
@@ -235,6 +234,9 @@ struct Gate {
 #[derive(Default)]
 pub struct Queue {
     tx: Mutex<Option<Sender<PathBuf>>>,
+    /// The feature is running: a refresh that passes the gate after a stop does nothing. Outside
+    /// the gate, so that [`Self::close`] never waits for a refresh.
+    live: AtomicBool,
     gate: Mutex<Gate>,
     shared: Mutex<Shared>,
 }
@@ -246,16 +248,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Queue {
     /// The feature started: refreshes run and `ask` reaches the thread at `tx`.
     pub fn start(&self, tx: Sender<PathBuf>) {
-        lock(&self.gate).live = true;
+        self.live.store(true, Ordering::SeqCst);
         *lock(&self.tx) = Some(tx);
     }
 
-    /// The feature stops: no refresh runs after this returns (one running is waited for), and
-    /// what Writer made in `roots` goes, whatever the setting says.
-    pub fn stop(&self, roots: &[PathBuf], data_dir: &Path) {
+    /// The feature ended, whichever way (the switch, a failure, the app's exit): no new refresh
+    /// starts. Never waits, and the links stay.
+    pub fn close(&self) {
         *lock(&self.tx) = None;
+        self.live.store(false, Ordering::SeqCst);
+    }
+
+    /// The feature is switched off: no refresh runs after this returns (one running is waited
+    /// for), and what Writer made in `roots` goes, whatever the setting says.
+    pub fn stop(&self, roots: &[PathBuf], data_dir: &Path) {
+        self.close();
         let mut gate = lock(&self.gate);
-        gate.live = false;
         for root in roots {
             let known = gate.known.remove(root);
             refresh_vault(root, data_dir, Want::Off, &[], true, known.as_deref());
@@ -286,7 +294,7 @@ impl Queue {
     ) -> Option<Pending> {
         let root = root.canonicalize().ok()?;
         let mut gate = lock(&self.gate);
-        if !gate.live {
+        if !self.live.load(Ordering::SeqCst) {
             return None;
         }
         let known = gate.known.get(&root).cloned();
