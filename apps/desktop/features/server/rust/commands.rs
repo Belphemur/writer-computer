@@ -1848,17 +1848,26 @@ fn server_image_tag(version: &str, release_build: bool) -> &str {
     }
 }
 
-/// The server image for an explicit release version string ([`server_image_tag`]).
-pub fn server_image_for(version: &str) -> String {
-    server_image_for_build(version, true)
+/// The repository of the published server image.
+pub const SERVER_IMAGE_PREFIX: &str = "ghcr.io/belphemur/writer-server";
+
+fn image_with_tag(tag: &str) -> String {
+    format!("{SERVER_IMAGE_PREFIX}:{tag}")
+}
+
+/// The server image for an explicit release version string ([`server_image_tag`]): release-only,
+/// never for a dev build ([`default_server_image`] is the build's own image).
+pub fn server_image_for_release(version: &str) -> String {
+    image_with_tag(server_image_tag(version, true))
 }
 
 /// The server image for a version and its build identity ([`crate::version::is_release_build`]).
 pub fn server_image_for_build(version: &str, release_build: bool) -> String {
-    format!(
-        "ghcr.io/belphemur/writer-server:{}",
-        server_image_tag(version, release_build)
-    )
+    if release_build {
+        server_image_for_release(version)
+    } else {
+        image_with_tag(server_image_tag(version, release_build))
+    }
 }
 
 /// This build's default server image, from the one build identity.

@@ -26,7 +26,7 @@ fn image(version: &str) -> String {
     if version == crate::version::build_version() {
         commands::default_server_image()
     } else {
-        commands::server_image_for(version)
+        commands::server_image_for_release(version)
     }
 }
 

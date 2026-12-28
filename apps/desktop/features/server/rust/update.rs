@@ -69,7 +69,9 @@ pub(super) const DEV_IMAGE: &str = "dev";
 /// The release of a published image; `None` for one the user chose, whose tag says nothing.
 /// A dev tag answers [`DEV_IMAGE`].
 pub(super) fn release_of(image: &str) -> Option<&str> {
-    let tag = image.strip_prefix(&commands::server_image_for(""))?;
+    let tag = image
+        .strip_prefix(commands::SERVER_IMAGE_PREFIX)?
+        .strip_prefix(':')?;
     Some(if tag == DEV_IMAGE || tag.starts_with("dev-") {
         DEV_IMAGE
     } else {

@@ -285,15 +285,15 @@ fn control_address_parse_handles_hosts_default_port_and_ipv6() {
 #[test]
 fn server_image_tag_follows_the_release_ref_including_prerelease() {
     assert_eq!(
-        commands::server_image_for("v0.16.0-rc.1"),
+        commands::server_image_for_release("v0.16.0-rc.1"),
         "ghcr.io/belphemur/writer-server:0.16.0-rc.1"
     );
     assert_eq!(
-        commands::server_image_for("v0.16.0"),
+        commands::server_image_for_release("v0.16.0"),
         "ghcr.io/belphemur/writer-server:0.16.0"
     );
     assert_eq!(
-        commands::server_image_for("0.16.0"),
+        commands::server_image_for_release("0.16.0"),
         "ghcr.io/belphemur/writer-server:0.16.0"
     );
     // the release-ness comes from the build identity, never from the version string's shape
@@ -307,7 +307,7 @@ fn server_image_tag_follows_the_release_ref_including_prerelease() {
     ] {
         assert_eq!(
             commands::server_image_for_build(version, release),
-            format!("ghcr.io/belphemur/writer-server:{expected}"),
+            format!("{}:{expected}", commands::SERVER_IMAGE_PREFIX),
             "{version} release={release}"
         );
     }

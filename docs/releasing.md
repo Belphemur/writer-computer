@@ -15,7 +15,7 @@ The version lives in four places that must agree (the workflow refuses a tag tha
 
 Patch bump for fixes, minor for new user-visible features, major for breaking changes or 1.0. Commit it alone (`Bump version to <version>`) so it reviews in isolation.
 
-At build time the version a build reports (`writer --version`, the server's `host.info`, logs, telemetry, User-Agent) is the tag ref with its `v` stripped (`v0.16.0-rc.1` -> `0.16.0-rc.1`) in the release workflow, which sets `WRITER_BUILD_VERSION`; every dev build (CI, `scripts/rebuild.sh`, `scripts/distribute.sh` leave it unset) is `<version>+<short sha>` (e.g. `0.16.0+1a2b3c4`), which also selects its server image tag (`:dev`) and is what the update check compares.
+At build time the version a build reports (`writer --version`, the server's `host.info`, logs, telemetry, User-Agent) is the tag ref with its `v` stripped (`v0.16.0-rc.1` -> `0.16.0-rc.1`) in the release workflow, which sets `WRITER_BUILD_VERSION`; a dev build (`WRITER_BUILD_VERSION` unset: CI, `scripts/rebuild.sh`, `scripts/distribute.sh`) states `<version>+<short sha>` (e.g. `0.16.0+1a2b3c4`) and selects the `:dev` server image tag, while a release build keeps its release tag. That version is what the update check compares.
 
 ## 2. Changelog
 

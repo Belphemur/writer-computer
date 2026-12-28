@@ -26,14 +26,14 @@ jobs:
   image:
     name: Build dev server image
     if: >-
-      github.repository == 'Belphemur/writer-computer'
-      && ((github.event_name == 'workflow_run'
-            && github.event.workflow_run.event == 'push'
-            && github.event.workflow_run.head_repository.full_name == github.repository
-            && github.event.workflow_run.conclusion == 'success'
-            && github.event.workflow_run.head_branch == 'writer-computer-agents')
-          || (github.event_name == 'workflow_dispatch'
-            && github.ref == 'refs/heads/writer-computer-agents'))
+      (github.repository == 'Belphemur/writer-computer'
+        && github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_repository.full_name == github.repository
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.head_branch == 'writer-computer-agents')
+      || (github.event_name == 'workflow_dispatch'
+        && github.ref == 'refs/heads/writer-computer-agents')
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     # A job-level permissions block replaces the workflow's `contents: read`, so checkout needs

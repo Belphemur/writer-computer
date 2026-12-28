@@ -25,6 +25,77 @@ const carriesLatestTag = (value: unknown): boolean => {
   return false;
 };
 
+const normalizedCondition = (expr: string) => expr.replace(/\s+/g, " ").trim();
+
+/** Whether the first `(` of `s` matches its last `)`, so the pair wraps the whole expression. */
+const hasEnclosingParens = (s: string): boolean => {
+  if (!s.startsWith("(") || !s.endsWith(")")) return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === "(") depth += 1;
+    else if (s[i] === ")") {
+      depth -= 1;
+      if (depth === 0 && i < s.length - 1) return false;
+    }
+  }
+  return depth === 0;
+};
+
+const stripOuterParens = (expr: string): string => {
+  let s = normalizedCondition(expr);
+  while (hasEnclosingParens(s)) s = s.slice(1, -1).trim();
+  return s;
+};
+
+/** Splits a boolean condition at `operator` where parenthesis depth is zero. */
+const splitTopLevel = (expr: string, operator: "&&" | "||"): string[] => {
+  const s = normalizedCondition(expr);
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    else if (depth === 0 && s.startsWith(operator, i)) {
+      parts.push(stripOuterParens(s.slice(start, i)));
+      start = i + operator.length;
+      i += operator.length - 1;
+    }
+  }
+  parts.push(stripOuterParens(s.slice(start)));
+  return parts;
+};
+
+/**
+ * Structural check of `dev-image.yml`'s job guard: two top-level `||` arms; the workflow_run arm is
+ * the exact `&&` conjunction of its required terms (no `||`, no negation or extra term); the
+ * dispatch arm is the guarded dispatch condition. Returns a reason on mismatch, `null` when valid.
+ */
+const devImageGuardProblem = (expr: string, branch: string): string | null => {
+  const arms = splitTopLevel(expr, "||");
+  if (arms.length !== 2) return `expected two top-level || arms, got ${arms.length}: ${expr}`;
+  const [workflowRunArm, dispatchArm] = arms;
+  if (workflowRunArm.includes("||")) return `workflow_run arm has a ||: ${workflowRunArm}`;
+  const terms = splitTopLevel(workflowRunArm, "&&");
+  const expected = [
+    "github.repository == 'Belphemur/writer-computer'",
+    "github.event_name == 'workflow_run'",
+    "github.event.workflow_run.event == 'push'",
+    "github.event.workflow_run.head_repository.full_name == github.repository",
+    "github.event.workflow_run.conclusion == 'success'",
+    `github.event.workflow_run.head_branch == '${branch}'`,
+  ];
+  const sameTerms =
+    terms.length === expected.length &&
+    new Set(terms).size === expected.length &&
+    expected.every((term) => terms.includes(term));
+  if (!sameTerms) return `workflow_run terms differ: ${JSON.stringify(terms)}`;
+  const dispatch = `github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/${branch}'`;
+  if (dispatchArm !== dispatch) return `dispatch arm differs: ${dispatchArm}`;
+  return null;
+};
+
 const files = (version: string) => ({
   tauriConf: JSON.stringify({ version }),
   cargoToml: `[package]\nname = "desktop"\nversion = "${version}"\nedition = "2021"\n\n[dependencies]\nserde = { version = "1" }\n`,
@@ -597,16 +668,7 @@ describe("server image container verification", () => {
     expect(workflow.on.workflow_run.branches).toEqual([release.RELEASE.branch]);
     expect(workflow.on).toHaveProperty("workflow_dispatch");
     const job = workflow.jobs.image;
-    expect(job.if).toContain("github.repository == 'Belphemur/writer-computer'");
-    expect(job.if).toContain("github.event.workflow_run.event == 'push'");
-    expect(job.if).toContain(
-      "github.event.workflow_run.head_repository.full_name == github.repository",
-    );
-    expect(job.if).toContain("github.event.workflow_run.conclusion == 'success'");
-    expect(job.if).toContain(
-      `github.event.workflow_run.head_branch == '${release.RELEASE.branch}'`,
-    );
-    expect(job.if).toContain(`github.ref == 'refs/heads/${release.RELEASE.branch}'`);
+    expect(devImageGuardProblem(job.if, release.RELEASE.branch)).toBeNull();
     expect(job.permissions).toEqual({ contents: "read", packages: "write" });
     const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout"));
     expect(checkout?.with?.ref).toContain("github.event.workflow_run.head_sha");
@@ -620,6 +682,34 @@ describe("server image container verification", () => {
     expect(parsedTags(tags)).toEqual(["dev", "dev-${{ steps.sha.outputs.short }}"]);
     expect(latestTagLine.test(tags)).toBe(false);
     expect(carriesLatestTag(job)).toBe(false);
+  });
+
+  test("the dev-image guard pins reject a weakened or negated term", () => {
+    const branch = release.RELEASE.branch;
+    const good = `(github.repository == 'Belphemur/writer-computer'
+      && github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == '${branch}')
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/${branch}')`;
+    expect(devImageGuardProblem(good, branch)).toBeNull();
+    // a weakened && -> || in the workflow_run arm fails even when every term is still present
+    const weakened = good.replace(
+      "&& github.event.workflow_run.event == 'push'",
+      "|| github.event.workflow_run.event == 'push'",
+    );
+    expect(devImageGuardProblem(weakened, branch)).not.toBeNull();
+    const negated = good.replace(
+      "github.event.workflow_run.conclusion == 'success'",
+      "!(github.event.workflow_run.conclusion == 'success')",
+    );
+    expect(devImageGuardProblem(negated, branch)).not.toBeNull();
+    const missing = good.replace(
+      " && github.event.workflow_run.head_repository.full_name == github.repository",
+      "",
+    );
+    expect(devImageGuardProblem(missing, branch)).not.toBeNull();
   });
 
   test("only the release build sets the build version ref; dev builds leave it unset", () => {
