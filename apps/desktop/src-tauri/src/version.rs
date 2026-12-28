@@ -33,7 +33,8 @@ fn compose(cargo: &str, build_version: Option<&str>, sha: Option<&str>) -> Strin
     }
 }
 
-/// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
+/// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are dropped
+/// here ([`compare`] reads the build suffix on its own).
 pub fn parse(v: &str) -> Option<([u64; 3], bool)> {
     let v = v.trim().trim_start_matches('v');
     let v = v.split('+').next()?;
@@ -66,15 +67,45 @@ fn pre_release_order(a: &str, b: &str) -> Ordering {
     suffix(a).map(parts).cmp(&suffix(b).map(parts))
 }
 
-/// The one ordering of two versions: a pre-release comes before its release, then parts compare
-/// naturally (`rc.2` before `rc.10`), and a `+build` suffix is ignored. `None` when either cannot
-/// be read.
-pub fn compare(a: &str, b: &str) -> Option<Ordering> {
+/// The `+build` suffix of a version, without the plus; `None` when it carries none.
+fn build_suffix(v: &str) -> Option<&str> {
+    v.trim()
+        .trim_start_matches('v')
+        .split_once('+')
+        .map(|(_, build)| build)
+        .filter(|build| !build.is_empty())
+}
+
+/// The order of two `+build` suffixes: a dev build at an earlier commit is older (lexical),
+/// and a release (no suffix) is newer than a dev build of the same core.
+fn build_order(a: &str, b: &str) -> Ordering {
+    match (build_suffix(a), build_suffix(b)) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// The ordering of two versions by core and pre-release, ignoring `+build` metadata: a
+/// pre-release comes before its release, then parts compare naturally (`rc.2` before `rc.10`).
+/// `None` when either cannot be read.
+pub fn compare_without_build(a: &str, b: &str) -> Option<Ordering> {
     let (Some((a_core, a_pre)), Some((b_core, b_pre))) = (parse(a), parse(b)) else {
         return None;
     };
     Some(match a_core.cmp(&b_core).then(b_pre.cmp(&a_pre)) {
         Ordering::Equal => pre_release_order(a, b),
+        order => order,
+    })
+}
+
+/// The one ordering of two versions: [`compare_without_build`], then a `+build` suffix orders dev
+/// builds (`+aaa` before `+bbb`) with a release above a dev build of the same core. `None` when
+/// either cannot be read.
+pub fn compare(a: &str, b: &str) -> Option<Ordering> {
+    Some(match compare_without_build(a, b)? {
+        Ordering::Equal => build_order(a, b),
         order => order,
     })
 }
@@ -175,7 +206,7 @@ mod tests {
 
     /// The one shared table of orderings: pre-release, build metadata and plain releases. The
     /// callers (agent version probes, project instructions, OpenCode's minimum) all compare
-    /// through these functions.
+    /// through these functions; `compare_without_build` is the semantic-version precedence.
     #[test]
     fn the_one_ordering_covers_pre_release_and_build_tags() {
         for (a, b, full, release) in [
@@ -192,9 +223,12 @@ mod tests {
             (
                 "2.0.0+build.1",
                 "2.0.0+build.2",
-                Ordering::Equal,
+                Ordering::Less,
                 Ordering::Equal,
             ),
+            ("0.16.0+aaa", "0.16.0+bbb", Ordering::Less, Ordering::Equal),
+            ("0.16.0", "0.16.0+bbb", Ordering::Greater, Ordering::Equal),
+            ("0.16.0+bbb", "0.16.1", Ordering::Less, Ordering::Less),
             ("v2.0.0", "2.0.0-rc.1", Ordering::Greater, Ordering::Equal),
             ("2.0.0-rc.1", "2.0.1-rc.1", Ordering::Less, Ordering::Less),
         ] {
@@ -207,5 +241,31 @@ mod tests {
         }
         assert_eq!(compare("dev", "1.0.0"), None);
         assert_eq!(compare_release("dev", "1.0.0"), None);
+    }
+
+    #[test]
+    fn a_build_suffix_orders_dev_commits_and_sorts_below_a_release() {
+        assert_eq!(compare("0.16.0+aaa", "0.16.0+bbb"), Some(Ordering::Less));
+        assert_eq!(compare("0.16.0+bbb", "0.16.0+aaa"), Some(Ordering::Greater));
+        assert_eq!(compare("0.16.0", "0.16.0+bbb"), Some(Ordering::Greater));
+        assert_eq!(compare("0.16.0+bbb", "0.16.0"), Some(Ordering::Less));
+        assert_eq!(compare("0.16.0+bbb", "0.16.1"), Some(Ordering::Less));
+        assert_eq!(compare("0.16.0+bbb", "v0.16.0+bbb"), Some(Ordering::Equal));
+        // semantic-version precedence ignores build metadata (OpenCode's minimum accepts it)
+        assert_eq!(
+            compare_without_build("0.16.0+aaa", "0.16.0+bbb"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_without_build("2.6.4+build.7", "2.6.4"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_without_build("2.6.4-beta.1", "2.6.4"),
+            Some(Ordering::Less)
+        );
+        // a release is never said to be older than a dev build of the same core
+        assert!(!is_older("0.16.0", "0.16.0+bbb"));
+        assert!(is_older("0.16.0+aaa", "0.16.0+bbb"));
     }
 }

@@ -449,10 +449,12 @@ pub fn version_issue(found: &str) -> Option<VersionIssue> {
     match have[0].cmp(&min[0]) {
         std::cmp::Ordering::Less => Some(VersionIssue::TooOld),
         std::cmp::Ordering::Greater => Some(VersionIssue::NewerMajor),
-        std::cmp::Ordering::Equal => match crate::version::compare(found, MIN_VERSION) {
-            Some(std::cmp::Ordering::Less) => Some(VersionIssue::TooOld),
-            _ => None,
-        },
+        std::cmp::Ordering::Equal => {
+            match crate::version::compare_without_build(found, MIN_VERSION) {
+                Some(std::cmp::Ordering::Less) => Some(VersionIssue::TooOld),
+                _ => None,
+            }
+        }
     }
 }
 

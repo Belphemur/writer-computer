@@ -7,7 +7,7 @@ use super::tests::{
     app_lock, call, fake_docker_in, record_with, server_app, server_registry, stub_identity,
     wait_for, ControlStub, DockerOverrideGuard,
 };
-use super::update::{update_info, UpdateInfo};
+use super::update::{release_of, update_info, UpdateInfo};
 use serde_json::json;
 use std::path::PathBuf;
 use tauri::test::MockRuntime;
@@ -907,6 +907,46 @@ fn an_update_is_offered_by_version_and_by_who_set_the_server_up() {
     assert_eq!(update_info(&by_hand), info(false, true));
     by_hand.version = Some(ours());
     assert_eq!(update_info(&by_hand), info(false, false));
+}
+
+#[test]
+fn a_dev_image_is_compared_by_the_version_its_server_reports() {
+    let ours = ours();
+    let core = ours.split('+').next().unwrap();
+    let dev = "ghcr.io/belphemur/writer-server:dev";
+    let with_version = |version: Option<String>| {
+        let mut host = made_here("a", dev);
+        host.version = version;
+        update_info(&host)
+    };
+    let available = UpdateInfo {
+        managed: true,
+        available: Some(ours.clone()),
+    };
+    let none = UpdateInfo {
+        managed: true,
+        available: None,
+    };
+    // an older dev commit of the same core is an update
+    assert_eq!(with_version(Some(format!("{core}+0"))), available);
+    // this build's own commit is up to date
+    assert_eq!(with_version(Some(ours.clone())), none);
+    // a stable release of that core is ahead of a dev build, never a downgrade
+    assert_eq!(with_version(Some(core.to_string())), none);
+    // a server that never reported its version has nothing to compare
+    assert_eq!(with_version(None), none);
+}
+
+#[test]
+fn a_dev_image_tag_is_a_dev_release_and_a_user_image_has_none() {
+    let base = "ghcr.io/belphemur/writer-server";
+    assert_eq!(release_of(&format!("{base}:dev")), Some("dev"));
+    assert_eq!(release_of(&format!("{base}:dev-1a2b3c4")), Some("dev"));
+    assert_eq!(
+        release_of(&format!("{base}:0.16.0-rc.1")),
+        Some("0.16.0-rc.1")
+    );
+    assert_eq!(release_of("example.test/writer:0.16.0"), None);
 }
 
 /// The record of a new server says how it was made from its first write on: one without it is the

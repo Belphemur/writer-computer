@@ -62,9 +62,19 @@ fn this_version() -> &'static str {
     crate::version::build_version().trim_start_matches('v')
 }
 
+/// What [`release_of`] answers for a dev image tag (`:dev`, `:dev-<sha>`): its tag names the
+/// build's commit, not a release, so the running server's own version is compared instead.
+pub(super) const DEV_IMAGE: &str = "dev";
+
 /// The release of a published image; `None` for one the user chose, whose tag says nothing.
-fn release_of(image: &str) -> Option<&str> {
-    image.strip_prefix(&commands::server_image_for(""))
+/// A dev tag answers [`DEV_IMAGE`].
+pub(super) fn release_of(image: &str) -> Option<&str> {
+    let tag = image.strip_prefix(&commands::server_image_for(""))?;
+    Some(if tag == DEV_IMAGE || tag.starts_with("dev-") {
+        DEV_IMAGE
+    } else {
+        tag
+    })
 }
 
 /// The server's container was replaced by hand with a release this app does not know: putting this
@@ -78,7 +88,11 @@ pub(crate) fn update_info(host: &HostRecord) -> UpdateInfo {
     let recipe = managed(host);
     let ahead = host.version.as_deref().is_some_and(is_ahead);
     let runs = match &recipe {
-        Some(recipe) => release_of(&recipe.shape.image),
+        // A dev tag names a commit, not a release: the server says which build it runs.
+        Some(recipe) => match release_of(&recipe.shape.image) {
+            Some(DEV_IMAGE) => host.version.as_deref(),
+            release => release,
+        },
         None => host.version.as_deref(),
     };
     UpdateInfo {
