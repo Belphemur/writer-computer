@@ -531,10 +531,12 @@ function markOffline(chatId: string) {
   );
 }
 
-/** Nobody serves the chat's owner any more (the server was forgotten). */
+/** Nobody serves the chat's owner any more (the server was forgotten): what its last follow failed
+ *  with says nothing now. */
 function notServed(chatId: string) {
   stopFollow(chatId);
   markOffline(chatId);
+  setChat(chatId, (chat) => (chat.remoteError ? { ...chat, remoteError: null } : chat));
 }
 
 /** The host list or a connection changed: the hosts of the open chats are asked for again, also one
@@ -560,10 +562,12 @@ async function reattachRemoteChats() {
       const { target } = answer;
       if (!target) notServed(chatId);
       else if (target.state === "remote-online") {
+        // (a subscription the host has not answered yet says itself when it is live)
+        const live = !session.failed && session.early === null;
         setChat(chatId, (chat) =>
           chat.remoteInfo?.state === "remote-online"
             ? chat
-            : { ...chat, remoteInfo: infoOf(target), remoteFollowing: !session.failed },
+            : { ...chat, remoteInfo: infoOf(target), remoteFollowing: live },
         );
       }
     }),

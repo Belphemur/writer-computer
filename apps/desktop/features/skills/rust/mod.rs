@@ -128,7 +128,8 @@ impl Feature for Skills {
 
     /// The feature switches off: what Writer made in `.claude/skills` goes, whatever the setting
     /// says (nothing hands skills over while Skills is off), and no queued refresh runs after.
-    /// Not called at app exit.
+    /// Not called at app exit, where the links stay: they are for Claude Code outside Writer. What
+    /// every end needs (the queues close) is the scope's, registered where each queue starts.
     fn stop(&self, host: &dyn Host) {
         crate::features::with_tauri_app!("stop", host, "skills", app => stop_in(app))
     }
@@ -202,9 +203,6 @@ fn on_open_in<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path) {
 }
 
 fn stop_in<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(jobs) = app.try_state::<trust::Jobs>() {
-        jobs.stop();
-    }
     let (Ok(data_dir), Some(q)) = (
         app.path().app_data_dir(),
         app.try_state::<claude_folder::Queue>(),
@@ -233,6 +231,8 @@ fn start_trust<R: Runtime>(
     }
     let (tx, rx) = std::sync::mpsc::channel();
     app.state::<trust::Jobs>().start(tx);
+    let handle = app.clone();
+    scope.on_stop(move || handle.state::<trust::Jobs>().stop());
     let allow = secrets::allowances_of(app);
     scope
         .spawn("skills-trust", move |token| {
@@ -284,6 +284,8 @@ fn start_claude_folder<R: Runtime>(
     }
     let (tx, rx) = std::sync::mpsc::channel();
     app.state::<claude_folder::Queue>().start(tx.clone());
+    let handle = app.clone();
+    scope.on_stop(move || handle.state::<claude_folder::Queue>().close());
     {
         let handle = app.clone();
         scope

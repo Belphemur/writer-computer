@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -533,8 +533,8 @@ fn snapshot_json(snapshot: &rmpv::Value) -> serde_json::Value {
     value_to_json(snapshot).unwrap_or(serde_json::Value::Null)
 }
 
-/// A host-shaped resync snapshot for a resubscribe the host refused: there is no fresh host
-/// snapshot, so the observer reads the note and subscribes again (or surfaces the read error)
+/// A host-shaped resync snapshot for a resubscribe the host refused, or for a follow whose client
+/// ended: there is no fresh host snapshot, so the observer reads the note and subscribes again (or surfaces the read error)
 /// from the last applied seq.
 fn refused_resubscribe_snapshot(
     chat_id: &str,
@@ -556,6 +556,10 @@ fn refused_resubscribe_snapshot(
     .map(|v| snapshot_json(&v))
     .unwrap_or(serde_json::Value::Null)
 }
+
+/// The next subscription id, one count for every client of this run: a window may end a follow after
+/// its client was replaced, and that id must never be a follow of the next one.
+static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
 
 enum Ended {
     Lost,
@@ -599,7 +603,6 @@ async fn connected_loop(
     rx: &mut UnboundedReceiver<Command>,
     queued: &mut VecDeque<Command>,
     subs: &mut HashMap<u64, Subscription>,
-    next_local: &mut u64,
     spawner: &Spawner,
 ) -> Ended {
     let host_id = config.host_id.clone();
@@ -944,8 +947,7 @@ async fn connected_loop(
                     )));
                     continue;
                 }
-                *next_local = next_local.wrapping_add(1).max(1);
-                let local_id = *next_local;
+                let local_id = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
                 let wire_id = conn.alloc_id();
                 let args = match to_wire(&FollowSubscribeArgs {
                     chat_id: chat_id.clone(),
@@ -1110,7 +1112,6 @@ async fn run_connection(
     let host_id = config.host_id.clone();
     let mut subs: HashMap<u64, Subscription> = HashMap::new();
     let mut queue: VecDeque<Command> = VecDeque::new();
-    let mut next_local: u64 = 0;
     let mut backoff = config.backoff_base;
     // when the last attempt or connection ended, and how long an idle retry waits after it
     let mut pause: Option<(tokio::time::Instant, Duration)> = None;
@@ -1152,15 +1153,7 @@ async fn run_connection(
                 connected.store(true, Ordering::Release);
                 observer.connected(&host_id, &welcome.host_name);
                 let ended = connected_loop(
-                    conn,
-                    &config,
-                    &observer,
-                    &asker,
-                    &mut rx,
-                    &mut queue,
-                    &mut subs,
-                    &mut next_local,
-                    &spawner,
+                    conn, &config, &observer, &asker, &mut rx, &mut queue, &mut subs, &spawner,
                 )
                 .await;
                 connected.store(false, Ordering::Release);
@@ -1203,6 +1196,23 @@ async fn run_connection(
     let closed = ControlError::unavailable("the control connection is closed");
     for cmd in queue.drain(..) {
         fail_command(cmd, &closed);
+    }
+    // The follows end with this client (the desktop was paired again, the address changed): each is
+    // told to start over, which it does on the client that replaces this one. The feature that
+    // stops, or the app that quits, has nobody to tell.
+    if !spawner.token().is_cancelled() {
+        for (subscription_id, sub) in subs {
+            observer.resync(FollowResyncNotice {
+                host_id: host_id.clone(),
+                subscription_id,
+                snapshot: refused_resubscribe_snapshot(
+                    &sub.chat_id,
+                    &config.host_device_id,
+                    sub.after_seq,
+                ),
+                resync: true,
+            });
+        }
     }
     connected.store(false, Ordering::Release);
     observer.disconnected(&host_id);

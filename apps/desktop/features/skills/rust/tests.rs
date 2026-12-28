@@ -101,6 +101,76 @@ fn user_skills_are_asked_of_the_feature_and_nothing_answers_while_it_is_off() {
         .is_none());
 }
 
+/// Every way the feature ends closes its two queues, the ones that never call `Feature::stop` (a
+/// failure, the app's exit) included; the links in `.claude/skills` are for Claude Code outside
+/// Writer, so only the switch takes them away.
+#[cfg(unix)]
+#[test]
+fn every_end_of_the_feature_closes_its_queues_and_only_the_switch_removes_the_links() {
+    use crate::managed_skills::claude_folder as links;
+    use std::sync::mpsc::{channel, TryRecvError};
+    type End = fn(&tauri::App<MockRuntime>);
+    let ends: [(&str, End, bool); 3] = [
+        (
+            "a failure",
+            |a| crate::features::stop_feature(a.handle(), "skills", false),
+            true,
+        ),
+        (
+            "the exit",
+            |a| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                crate::features::exit_until(a.handle(), until)
+            },
+            true,
+        ),
+        (
+            "the switch",
+            |a| crate::features::stop_feature(a.handle(), "skills", true),
+            false,
+        ),
+    ];
+    for (name, end, links_stay) in ends {
+        let (app, _dir) = app_with(&[]);
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".agents/skills/a")).unwrap();
+        links::sync(&root, "", &["a".to_string()], false).unwrap();
+        app.state::<crate::state::AppState>()
+            .get_or_create("main")
+            .replace_workspace_root(root.clone());
+        // this test's own threads in place of the feature's: what a queue still reaches is seen
+        let (jobs_tx, jobs) = channel();
+        app.state::<trust::Jobs>().start(jobs_tx);
+        let (asks_tx, asks) = channel();
+        let queue = app.state::<claude_folder::Queue>();
+        queue.start(asks_tx);
+        end(&app);
+        assert_eq!(jobs.try_recv().err(), Some(TryRecvError::Disconnected));
+        assert_eq!(asks.try_recv(), Err(TryRecvError::Disconnected), "{name}");
+        let data = tempfile::tempdir().unwrap();
+        assert!(
+            queue.refresh(&root, data.path(), &[], false).is_none(),
+            "{name}"
+        );
+        assert_eq!(links::has_marker(&root, ""), links_stay, "{name}");
+    }
+}
+
+/// A feature that was stopped and starts again has both queues open again.
+#[test]
+fn a_restarted_feature_has_its_queues_open_again() {
+    let (app, _dir) = app_with(&[]);
+    crate::features::stop_feature(app.handle(), "skills", true);
+    crate::features::start_feature(app.handle(), &Skills).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    assert!(app
+        .state::<claude_folder::Queue>()
+        .refresh(vault.path(), data.path(), &[], false)
+        .is_some());
+}
+
 /// A `run_python` call that is a skill's script is asked of the feature through the agent's point;
 /// the answer goes when the feature stops and is never there while it is off, so `run_python` runs
 /// as it always did.

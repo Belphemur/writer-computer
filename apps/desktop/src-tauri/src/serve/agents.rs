@@ -469,6 +469,24 @@ fn agent_command(
     cmd
 }
 
+/// The most of an installer's last line that is shown.
+const LAST_LINE_BYTES: usize = 512;
+
+/// The last line a failed program printed with words in it (a progress bar has none), as it is
+/// shown on a screen, redacted and bounded: its error stream's, else its output's.
+fn last_line(out: &crate::process_run::Output) -> Option<String> {
+    [&out.stderr, &out.stdout].into_iter().find_map(|text| {
+        let shown = crate::plain_text::plain(text);
+        let line = shown
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.contains(char::is_alphabetic))?;
+        let line = crate::logging::redact(&line.replace('\t', " "));
+        Some(crate::logging::truncated(&line, LAST_LINE_BYTES))
+    })
+}
+
 pub fn install_or_update(
     identity: Option<&SpawnIdentity>,
     secrets: Option<&PluginSecrets>,
@@ -489,7 +507,14 @@ pub fn install_or_update(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let opts = crate::process_run::RunOptions::new(INSTALL_TIMEOUT).max_out(64 * 1024);
-    let out = crate::process_run::run(&spawner, cmd, &opts).map_err(|e| match e {
+    // both ends of the output: what went wrong is said last
+    let keep = crate::process_run::Keep::Ends;
+    let out = match crate::process_run::run_to_end(&spawner, cmd, &opts, keep) {
+        Ok(run) if run.timed_out => Err(crate::process_run::RunError::Timeout),
+        Ok(run) => Ok(run.output),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| match e {
         crate::process_run::RunError::Absent => "the installer program was not found".to_string(),
         crate::process_run::RunError::Timeout => "the installer timed out".to_string(),
         crate::process_run::RunError::Cancelled => "the installer was stopped".to_string(),
@@ -501,7 +526,10 @@ pub fn install_or_update(
             "agent install failed for {backend} (exit {})",
             out.code.map_or("none".to_string(), |c| c.to_string())
         );
-        return Err("the installer failed".into());
+        return Err(match last_line(&out) {
+            Some(line) => format!("the installer failed: {line}"),
+            None => "the installer failed".into(),
+        });
     }
     let found = find_program(identity, backend);
     let Some(found) = found else {
@@ -1291,6 +1319,45 @@ SCRIPT
             let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
             assert_eq!(err, "the installer failed", "{backend}");
             assert_eq!(find_program(Some(&id), backend), None, "{backend}");
+        }
+    }
+
+    /// P5-N5: what the installer said last reaches the user as one plain, redacted, bounded line:
+    /// its error stream first, a progress bar and an empty line never.
+    #[test]
+    fn a_failed_installer_is_reported_with_its_last_line() {
+        let long = "x".repeat(4000);
+        for (prints, want) in [
+            (
+                "echo 'fetching'; echo 'curl: (6) Could not resolve host: claude.ai' >&2; echo >&2",
+                "curl: (6) Could not resolve host: claude.ai",
+            ),
+            // nothing on the error stream but a progress bar
+            (
+                r"printf '\033[0;31mUnsupported OS/Arch\033[0m\n' >&1; printf '####   50%%\r######## 100%%\n' >&2",
+                "Unsupported OS/Arch",
+            ),
+            (
+                "echo 'refused: Authorization: Bearer abcdef0123456789abcdef' >&2",
+                "refused: Authorization: [redacted]",
+            ),
+            (&format!("echo 'no: {long}' >&2"), "no: xxxx"),
+        ] {
+            let tmp = host_test_tempdir();
+            let id = current_identity_in(tmp.path());
+            let fake_curl = id.bin_dir.join("curl");
+            // on this script's own streams: what curl writes to stdout is the script bash runs
+            std::fs::write(
+                &fake_curl,
+                format!("#!/bin/sh\ncat <<'INSTALL'\n{prints}\nexit 3\nINSTALL\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = install_or_update(Some(&id), None, "claude", false).unwrap_err();
+            let said = err.strip_prefix("the installer failed: ").unwrap_or(&err);
+            assert!(said.starts_with(want), "{said:?} is not {want:?}");
+            assert!(said.len() < 600 && !said.contains("abcdef"), "{said:?}");
+            assert!(!said.contains(|c: char| c.is_control()), "{said:?}");
         }
     }
 

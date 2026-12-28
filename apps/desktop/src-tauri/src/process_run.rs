@@ -11,7 +11,8 @@ mod sweep;
 use crate::features::scope::{ScopedChild, Spawner};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Per-stream output cap when the caller names none.
@@ -44,6 +45,9 @@ pub enum RunError {
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub timeout: Duration,
+    /// `timeout` bounds the silence, not the run: it counts from the last byte read of a piped
+    /// stream ([`Self::while_printing`]).
+    pub while_printing: bool,
     /// Written to stdin, then stdin is closed.
     pub stdin: Option<Vec<u8>>,
     /// At most this many bytes are kept of each of stdout and stderr.
@@ -166,12 +170,30 @@ impl RunOptions {
     pub fn new(timeout: Duration) -> Self {
         Self {
             timeout,
+            while_printing: false,
             stdin: None,
             max_out: DEFAULT_MAX_OUT,
             kill_group_on_exit: false,
             on_spawn: None,
             on_unswept: None,
         }
+    }
+
+    /// The run goes on for as long as it prints, and ends once it has printed nothing for the
+    /// timeout. For a run whose length nobody can know (a download) and that the user can stop.
+    pub fn while_printing(mut self) -> Self {
+        self.while_printing = true;
+        self
+    }
+
+    /// Is a run that began `elapsed` ago, and last printed `printed` after it began, over its limit?
+    fn is_over(&self, elapsed: Duration, printed: Duration) -> bool {
+        let since = if self.while_printing {
+            printed
+        } else {
+            Duration::ZERO
+        };
+        elapsed > since + self.timeout
     }
 
     pub fn stdin(mut self, text: impl Into<String>) -> Self {
@@ -205,6 +227,12 @@ impl RunOptions {
     pub fn on_spawn(mut self, hook: std::sync::Arc<dyn Fn(u32) + Send + Sync>) -> Self {
         self.on_spawn = Some(SpawnHook(hook));
         self
+    }
+}
+
+impl From<Duration> for RunOptions {
+    fn from(timeout: Duration) -> Self {
+        Self::new(timeout)
     }
 }
 
@@ -273,6 +301,24 @@ fn exited_unreaped(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn exited_unreaped(_: u32) -> bool {
     false
+}
+
+/// A pipe that notes when it last gave something, in milliseconds since `start`.
+struct Noted<R> {
+    pipe: R,
+    start: Instant,
+    last: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Noted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.pipe.read(buf)?;
+        if n > 0 {
+            let now = self.start.elapsed().as_millis() as u64;
+            self.last.fetch_max(now, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
 }
 
 /// One stream's reader: the kept bytes and the number of bytes left out.
@@ -354,8 +400,15 @@ pub fn run_to_end(
     }
     let (tx, rx) = mpsc::channel::<(bool, Kept)>();
     let cap = opts.max_out;
-    let drain = |is_err: bool, mut pipe: Box<dyn Read + Send>| {
+    let start = Instant::now();
+    let printed = Arc::new(AtomicU64::new(0));
+    let drain = |is_err: bool, pipe: Box<dyn Read + Send>| {
         let tx = tx.clone();
+        let mut pipe = Noted {
+            pipe,
+            start,
+            last: Arc::clone(&printed),
+        };
         spawner.spawn("run-io", move |_| {
             let _ = tx.send((is_err, read_kept(&mut pipe, keep, cap)));
         })
@@ -376,7 +429,6 @@ pub fn run_to_end(
         pending += 1;
     }
     drop(tx);
-    let start = Instant::now();
     // only where something is polled (macOS, a run that is swept) the wait is short
     let sweeping = cfg!(target_os = "macos") && opts.kill_group_on_exit;
     let mut timed_out = false;
@@ -401,7 +453,8 @@ pub fn run_to_end(
             child.kill();
             return Err(RunError::Cancelled);
         }
-        if start.elapsed() > opts.timeout {
+        let printed = Duration::from_millis(printed.load(Ordering::Relaxed));
+        if opts.is_over(start.elapsed(), printed) {
             child.kill();
             timed_out = true;
             break None;
@@ -509,6 +562,40 @@ mod tests {
         let r = run(&Spawner::detached(), sh("sleep 30"), &opts(200));
         assert_eq!(r.unwrap_err(), RunError::Timeout);
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The time limit is the whole run's, or with `while_printing` the silence's: what the run
+    /// printed is noted as it is read, on whichever stream.
+    #[test]
+    fn a_limit_is_the_whole_runs_or_its_silences() {
+        let secs = Duration::from_secs;
+        let whole = opts(10_000);
+        let silence = opts(10_000).while_printing();
+        for (elapsed, printed, over_whole, over_silence) in [
+            (9, 0, false, false),
+            (11, 0, true, true),
+            (11, 5, true, false),
+            (3600, 3595, true, false),
+            (3600, 3580, true, true),
+        ] {
+            let (elapsed, printed) = (secs(elapsed), secs(printed));
+            assert_eq!(whole.is_over(elapsed, printed), over_whole, "{elapsed:?}");
+            assert_eq!(
+                silence.is_over(elapsed, printed),
+                over_silence,
+                "{elapsed:?}"
+            );
+        }
+        let start = Instant::now() - secs(7);
+        let last = Arc::new(AtomicU64::new(0));
+        let noted = |pipe: &'static [u8]| {
+            let last = Arc::clone(&last);
+            let mut noted = Noted { pipe, start, last };
+            read_kept(&mut noted, Keep::Ends, 64);
+            noted.last.load(Ordering::Relaxed)
+        };
+        assert_eq!(noted(b""), 0, "the end of a stream is no output");
+        assert!(noted(b"layer 1\n") >= 7000);
     }
 
     #[test]

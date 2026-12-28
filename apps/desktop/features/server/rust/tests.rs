@@ -4965,6 +4965,56 @@ fn repairing_or_updating_a_host_invalidates_the_persistent_client() {
     registry.stop_all();
 }
 
+/// P8R-N12: a client that ends with a followed chat says so once, under the id its window knows, so
+/// the pane follows again on the next client; and an id is one subscription's for good, so the pane's
+/// late unsubscribe never ends another's. Nothing is said when the feature stops.
+#[test]
+fn a_followed_chat_is_told_when_its_client_ends_and_ids_are_never_used_again() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let app = server_app();
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = told.clone();
+    app.listen_any(connections::FOLLOW_RESYNC, move |event| {
+        let said: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+        assert_eq!(said["hostId"], "host-1");
+        assert_eq!(said["snapshot"]["resync"], true);
+        sink.lock()
+            .unwrap()
+            .push(said["subscriptionId"].as_u64().unwrap());
+    });
+    let host_dir = tempfile::tempdir().unwrap();
+    let identity = stub_identity(host_dir.path());
+    let old = ControlStub::start(&identity, None);
+    add_host(&app, &identity, &old.addr.to_string());
+    let follow = || {
+        let args = json!({"hostId": "host-1", "chatId": "chat-x", "afterSeq": null});
+        let reply = call(&app, "server_follow_subscribe", args).unwrap();
+        reply["subscriptionId"].as_u64().unwrap()
+    };
+    let move_to = |stub: &ControlStub| {
+        let patch = json!({"id": "host-1", "patch": {"address": stub.addr.to_string()}});
+        call(&app, "server_host_update", patch).unwrap();
+    };
+    let first = follow();
+    assert!(told.lock().unwrap().is_empty());
+    let new = ControlStub::start(&identity, None);
+    move_to(&new);
+    assert_eq!(*told.lock().unwrap(), [first]);
+
+    let second = follow();
+    assert_ne!(first, second);
+    // what the pane does with its old subscription, after it has a new one
+    let stale = json!({"hostId": "host-1", "subscriptionId": first});
+    call(&app, "server_follow_unsubscribe", stale).unwrap();
+    move_to(&old);
+    assert_eq!(*told.lock().unwrap(), [first, second], "still followed");
+
+    follow();
+    crate::features::stop_feature(app.handle(), "server", true);
+    assert_eq!(told.lock().unwrap().len(), 2, "the feature is off");
+}
+
 #[test]
 fn ownership_take_with_no_open_chat_tab_adopts_into_the_open_vault() {
     let _g = app_lock();
@@ -6144,7 +6194,7 @@ fn a_chat_that_changed_hands_during_the_summary_is_not_handed_off() {
 /// What the scanner makes of terminal output, in one piece and split after each character.
 fn scan_login(text: &str) -> (String, Option<String>) {
     let run = |pieces: &[&str]| {
-        let mut plain = terminal::PlainText::default();
+        let mut plain = crate::plain_text::PlainText::default();
         let mut scanner = login::LoginStreamScanner::default();
         let mut shown: String = pieces
             .iter()
@@ -7206,6 +7256,39 @@ fn a_stop_ends_a_setup_in_every_phase() {
             input
         });
         assert!(next.unwrap_err().contains("the port"), "{phase}");
+    }
+}
+
+/// P5-N5: a pull is cut for its silence, never for its length: a large image on a slow line prints
+/// a line per layer for as long as it takes.
+#[test]
+fn a_pull_goes_on_while_docker_prints_and_is_cut_when_it_says_nothing() {
+    let quiet = std::time::Duration::from_secs(6);
+    for (rule, cut) in [
+        // 9 s in all and never silent; one process, so that a machine that starts programs slowly
+        // adds no silence
+        (
+            r#"pull*) exec perl -e '$| = 1; for (1..36) { print "layer $_\n"; select(undef, undef, undef, 0.25); } print STDERR "no space left on device\n"; exit 1;';;"#,
+            false,
+        ),
+        ("pull*) echo 'layer 1'; exec sleep 60;;", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("docker.log");
+        let rules = format!("case \"$*\" in 'image inspect'*) exit 1;; {rule} esac");
+        let docker = fake_docker_running(dir.path(), &log, &rules);
+        let _guard = DockerOverrideGuard::with_timeout_cap(&docker, quiet);
+        let _app_guard = app_lock();
+        let began = std::time::Instant::now();
+        let err = call(
+            &app(),
+            "server_start_and_pair",
+            start_input(&closed_address()),
+        )
+        .unwrap_err();
+        assert_eq!(err.contains("did not answer in time"), cut, "{err}");
+        assert_eq!(err.contains("no space left on device"), !cut, "{err}");
+        assert!(began.elapsed() < std::time::Duration::from_secs(40));
     }
 }
 
