@@ -960,7 +960,7 @@ export type RemoteFailure = {
 	fix: string,
 	/**  A command that goes with `fix`, to copy into a terminal. */
 	command?: string | null,
-	/**  What SSH or Docker said, redacted and bounded. */
+	/**  What SSH or Docker said, redacted, bounded and made plain text for display. */
 	said: string,
 };
 
