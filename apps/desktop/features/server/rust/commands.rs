@@ -1844,15 +1844,6 @@ pub fn server_image_for(version: &str) -> String {
     format!("ghcr.io/belphemur/writer-server:{version}")
 }
 
-/// The version of this build: `WRITER_BUILD_VERSION` set by the release workflow (the tag ref),
-/// else the Cargo package version (base `X.Y.Z`).
-pub(super) fn build_version() -> &'static str {
-    option_env!("WRITER_BUILD_VERSION")
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-}
-
 /// The argv whose output [`image_unsupported_on`] reads.
 pub(super) fn docker_info_args() -> Vec<String> {
     ["info", "--format", "{{.OperatingSystem}}|{{.Architecture}}"]
@@ -2675,7 +2666,7 @@ pub(super) fn image_ready<R: Runtime>(
     }
     // An ARM Linux machine cannot run the published image: said before the pull. An image already
     // there (pulled or built by hand) is the user's own choice and is not asked.
-    if image == server_image_for(build_version()) {
+    if image == server_image_for(crate::version::build_version()) {
         let info = docker.run(&docker_info_args(), Duration::from_secs(15));
         if let Some(message) = info
             .ok()
@@ -2919,7 +2910,7 @@ pub async fn server_start_and_pair<R: Runtime>(
             .image
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| server_image_for(build_version()));
+            .unwrap_or_else(|| server_image_for(crate::version::build_version()));
         validate_image(&image).map_err(AppError::Refused)?;
         let _ = docker_program()?;
         let container = SETUP_CONTAINER.to_string();

@@ -193,7 +193,7 @@ fn help_and_version() {
     assert_eq!(t.ok(&["help", "files"]), t.ok(&["files", "--help"]));
     assert_eq!(
         t.ok(&["version"]),
-        format!("writer {}\n", crate::writer_cli::VERSION)
+        format!("writer {}\n", crate::version::build_version())
     );
     // no vault needed
     let nowhere = TempDir::new().unwrap();

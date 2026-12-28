@@ -237,7 +237,7 @@ pub fn start_check(app: AppHandle, manual: bool) {
             Ok(None) => {
                 manager(&app).set_state(UpdaterState::UpToDate);
                 if manual {
-                    let current = app.package_info().version.to_string();
+                    let current = crate::version::build_version();
                     let parent = dialog_parent(&app);
                     with_parent(
                         app.dialog()

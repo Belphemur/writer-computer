@@ -2,6 +2,36 @@
 //! them (the OpenCode minimum, the server image against this app).
 
 use std::cmp::Ordering;
+use std::sync::OnceLock;
+
+/// The version this build states everywhere (`writer --version`, `host.info`, logs, telemetry,
+/// User-Agent, the image tag): the release workflow's tag ref with any leading `v` stripped
+/// (`v0.16.0-rc.1` -> `0.16.0-rc.1`), else the Cargo package version with the commit stamp of a
+/// dev build (`0.16.0+<short sha>`), else the plain package version when the build has no git.
+pub fn build_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            compose(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("WRITER_BUILD_VERSION"),
+                option_env!("WRITER_BUILD_COMMIT"),
+            )
+        })
+        .as_str()
+}
+
+/// [`build_version`] over its three inputs: the release ref wins, then a git commit stamp, then the
+/// plain package version.
+fn compose(cargo: &str, build_version: Option<&str>, sha: Option<&str>) -> String {
+    if let Some(release) = build_version.map(str::trim).filter(|v| !v.is_empty()) {
+        return release.trim_start_matches('v').to_string();
+    }
+    match sha.map(str::trim).filter(|sha| !sha.is_empty()) {
+        Some(sha) => format!("{cargo}+{sha}"),
+        None => cargo.to_string(),
+    }
+}
 
 /// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
 pub fn parse(v: &str) -> Option<([u64; 3], bool)> {
@@ -77,6 +107,35 @@ pub fn is_same_release(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dev_build_stamps_its_commit_and_a_release_keeps_its_tag_ref() {
+        assert_eq!(compose("0.16.0", None, Some("abc1234")), "0.16.0+abc1234");
+        assert_eq!(
+            compose("0.16.0", Some(" v0.16.0-rc.1 "), Some("abc1234")),
+            "0.16.0-rc.1"
+        );
+        assert_eq!(
+            compose("0.16.0", Some("v0.16.0"), Some("abc1234")),
+            "0.16.0"
+        );
+        assert_eq!(compose("0.16.0", Some("  "), None), "0.16.0");
+        assert_eq!(compose("0.16.0", Some(""), Some(" ")), "0.16.0");
+    }
+
+    #[test]
+    fn the_built_version_is_the_composed_value_and_is_read_once() {
+        let version = build_version();
+        assert_eq!(
+            version,
+            compose(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("WRITER_BUILD_VERSION"),
+                option_env!("WRITER_BUILD_COMMIT"),
+            )
+        );
+        assert_eq!(build_version(), version, "one value for the whole run");
+    }
 
     #[test]
     fn older_is_by_number_with_pre_releases_first() {

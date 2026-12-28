@@ -183,10 +183,9 @@ impl HttpClient {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .dns_resolver(GuardedResolver)
-            .user_agent(concat!(
-                "writer/",
-                env!("CARGO_PKG_VERSION"),
-                " plugin-host"
+            .user_agent(format!(
+                "writer/{} plugin-host",
+                crate::version::build_version()
             ));
         if !use_system_proxy {
             b = b.no_proxy();

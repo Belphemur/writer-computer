@@ -1916,7 +1916,7 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
         assert_eq!(json["hostId"], identity.host_id);
         assert_ne!(json["deviceId"], json["hostId"]);
         assert_eq!(json["vault"], "vault");
-        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(json["version"], crate::version::build_version());
     });
 }
 

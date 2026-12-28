@@ -36,9 +36,6 @@ Environment:
                     binary (Linux/Windows). Useful for development builds.
 ";
 
-/// Version embedded at compile time from the Cargo package.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 /// What the parser pulled out of argv.
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedArgs {
@@ -251,7 +248,7 @@ pub fn run<L: Launcher>(argv: Vec<OsString>, cwd: &Path, launcher: &L) -> ExitCo
             ExitCode::from(EXIT_SUCCESS)
         }
         Ok(ParsedArgs::Version) => {
-            println!("writer {VERSION}");
+            println!("writer {}", crate::version::build_version());
             ExitCode::from(EXIT_SUCCESS)
         }
         Ok(ParsedArgs::Open { path }) => run_open(path, cwd, launcher),

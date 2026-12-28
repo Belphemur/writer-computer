@@ -306,7 +306,7 @@ impl<R: Runtime> Host for TauriHost<R> {
     }
 
     fn app_version(&self) -> String {
-        self.app.package_info().version.to_string()
+        crate::version::build_version().to_string()
     }
 
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {

@@ -27,7 +27,9 @@ fn image(version: &str) -> String {
 }
 
 fn ours() -> String {
-    commands::build_version().trim_start_matches('v').into()
+    crate::version::build_version()
+        .trim_start_matches('v')
+        .into()
 }
 
 /// What `host.info` answers; `turn_running: None` is a server that does not send the field.

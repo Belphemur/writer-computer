@@ -59,8 +59,8 @@ fn report_panic(feature: Option<&'static str>, fail: impl FnOnce(&'static str)) 
 
 // The four app-state reads of the IPC host, generic over the runtime so the test runtime can
 // exercise them.
-fn app_version_of<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
-    app.package_info().version.to_string()
+fn app_version_of<R: tauri::Runtime>(_app: &AppHandle<R>) -> String {
+    crate::version::build_version().to_string()
 }
 
 fn data_dir_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {

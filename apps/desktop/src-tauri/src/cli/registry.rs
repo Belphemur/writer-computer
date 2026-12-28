@@ -1830,5 +1830,5 @@ fn help(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
 }
 
 fn version(_: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    Ok(format!("writer {}\n", crate::writer_cli::VERSION))
+    Ok(format!("writer {}\n", crate::version::build_version()))
 }

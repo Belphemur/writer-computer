@@ -579,7 +579,7 @@ pub fn init_app() {
     if let Some(dir) = install(None, APP_PREFIX, true) {
         tracing::info!(
             target: "app",
-            version = env!("CARGO_PKG_VERSION"),
+            version = crate::version::build_version(),
             dir = %dir.display(),
             "writer started"
         );

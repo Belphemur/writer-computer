@@ -528,7 +528,7 @@ fn http_client(use_system_proxy: bool) -> Result<reqwest::Client, AttachmentErro
         .redirect(policy)
         .timeout(DOWNLOAD_TIMEOUT)
         .dns_resolver(crate::plugin_http::GuardedResolver)
-        .user_agent(concat!("writer/", env!("CARGO_PKG_VERSION")));
+        .user_agent(format!("writer/{}", crate::version::build_version()));
     if !use_system_proxy {
         builder = builder.no_proxy();
     }

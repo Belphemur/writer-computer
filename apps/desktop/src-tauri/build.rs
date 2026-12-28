@@ -93,6 +93,35 @@ fn features(attrs: tauri_build::Attributes) -> tauri_build::Attributes {
     })
 }
 
+/// Emits `WRITER_BUILD_COMMIT` (`git rev-parse --short=7 HEAD`) for `version::build_version`, which
+/// stamps a dev build as `<package version>+<sha>`. A checkout without git (a tarball) emits
+/// nothing and the build states the plain package version.
+fn emit_git_sha() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(manifest)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|out| !out.is_empty())
+    };
+    // A commit moves the branch ref; the build script reruns when HEAD or a ref changes.
+    for spec in ["HEAD", "refs/heads", "packed-refs"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", spec]) {
+            let path = manifest.join(path);
+            if path.exists() {
+                println!("cargo::rerun-if-changed={}", path.display());
+            }
+        }
+    }
+    if let Some(sha) = git(&["rev-parse", "--short=7", "HEAD"]) {
+        println!("cargo::rustc-env=WRITER_BUILD_COMMIT={sha}");
+    }
+}
+
 fn main() {
     // `telemetry.rs` reads these with `option_env!`. Cargo tracks that through
     // dep-info for the crate itself; declaring them here as well makes the
@@ -101,6 +130,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=WRITER_POSTHOG_HOST");
     println!("cargo::rerun-if-env-changed=WRITER_BUILD_VERSION");
 
+    emit_git_sha();
     check_nesting();
     write_manifest_list();
     // The secret-entry window's commands are a plugin of their own, so that only its capability

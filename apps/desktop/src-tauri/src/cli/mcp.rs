@@ -534,7 +534,7 @@ fn initialize_result(params: Option<&Value>, instructions: Option<String>) -> Va
     let mut result = json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
-        "serverInfo": { "name": SERVER_NAME, "version": crate::writer_cli::VERSION },
+        "serverInfo": { "name": SERVER_NAME, "version": crate::version::build_version() },
     });
     if let Some(text) = instructions {
         result["instructions"] = json!(text);

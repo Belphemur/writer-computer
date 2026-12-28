@@ -59,7 +59,7 @@ struct Recipe<'a> {
 }
 
 fn this_version() -> &'static str {
-    commands::build_version().trim_start_matches('v')
+    crate::version::build_version().trim_start_matches('v')
 }
 
 /// The release of a published image; `None` for one the user chose, whose tag says nothing.

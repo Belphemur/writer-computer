@@ -227,7 +227,7 @@ impl ServeLinkHost {
 
 impl IpcHost for ServeLinkHost {
     fn app_version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_string()
+        crate::version::build_version().to_string()
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
@@ -349,7 +349,7 @@ impl Host for ServeHost {
     }
 
     fn app_version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_string()
+        crate::version::build_version().to_string()
     }
 
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
@@ -518,7 +518,7 @@ impl ServeHost {
 
 impl IpcHost for ServeHost {
     fn app_version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_string()
+        crate::version::build_version().to_string()
     }
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {

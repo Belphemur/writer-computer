@@ -405,7 +405,7 @@ fn serve(mut options: ServeOptions) -> ExitCode {
     log::info!(
         target: "serve",
         "writer serve {} starting on {}",
-        env!("CARGO_PKG_VERSION"),
+        crate::version::build_version(),
         options.listen
     );
     let code = run_host(&options);
@@ -419,7 +419,7 @@ fn serve(mut options: ServeOptions) -> ExitCode {
 fn listening_line(addr: SocketAddr) -> String {
     format!(
         "writer serve {} listening on {addr} (pair a desktop: writer serve pair --data-dir <dir>)",
-        env!("CARGO_PKG_VERSION")
+        crate::version::build_version()
     )
 }
 
@@ -747,7 +747,7 @@ mod tests {
             line.contains("writer serve pair --data-dir <dir>"),
             "{line}"
         );
-        assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+        assert!(line.contains(crate::version::build_version()), "{line}");
     }
 
     /// P12-N7: a failed open keeps its reason in the record, and a vault whose folder went away is
