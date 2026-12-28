@@ -449,10 +449,10 @@ fn begin_shutdown(host: &dyn crate::features::host::Host) {
 }
 
 /// Tells how each open of the vault ended, in the health record, the log and on stderr, and opens
-/// it again when its folder went away and is back ([`VAULT_MISSING`]). Vault open means the whole
-/// workspace bootstrap succeeded (watcher, index open/scan and the name mirror), never merely "the
-/// open was started" (B14). Runs on its own thread: a look at a network mount that dropped may
-/// hang. Ends when `stop` answers true.
+/// it again when its folder went away and is back ([`VAULT_MISSING`]). Vault open means the
+/// workspace bootstrap finished (index open/scan and the name mirror), never merely "the open was
+/// started" (B14); a watcher that could not start still leaves the vault open (spec §2.2). Runs on
+/// its own thread: a look at a network mount that dropped may hang. Ends when `stop` answers true.
 fn keep_vault_open(
     mut opening: Receiver<Result<(), String>>,
     root: &Path,
@@ -813,5 +813,68 @@ mod tests {
             assert_eq!(opens.load(Ordering::SeqCst), reopened);
             reporter.close();
         }
+    }
+    /// A watcher that could not start (e.g. the inotify watch limit) leaves the vault open: the
+    /// bootstrap returns `Ok(())` and health reports `vaultOpen: true` without a `vaultError`.
+    #[test]
+    fn a_watcher_that_cannot_start_leaves_the_vault_open() {
+        use crate::features::host::fake_host::TestHost;
+        use crate::features::host::Host as _;
+        use crate::features::runtime::{Boot, Features};
+        use crate::features::HostKind;
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let root = vault.canonicalize().unwrap();
+        let features = Arc::new(Features::new(Boot::none(), Vec::new(), HostKind::Host));
+        let host = TestHost::new(features).with_data_dir(data.path().to_path_buf());
+        let state = host.ensure_workspace_state("serve").unwrap();
+        let (epoch, cancel, old) = state.transition_to_workspace(root.clone());
+        crate::workspace::drop_workspace_runtime_off_thread(old);
+        let outcome = crate::workspace::bootstrap(&host, "serve", &root, epoch, cancel, || {
+            Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+        });
+        assert_eq!(outcome, Ok(()), "a watcher failure is not a failed vault");
+        let tick = Duration::from_millis(30);
+        let mut reporter = HealthReporter::with_tick(
+            data.path().to_path_buf(),
+            root.to_string_lossy().into_owned(),
+            "127.0.0.1:8443".into(),
+            tick,
+        );
+        reporter.start();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(outcome).unwrap();
+        let stop = AtomicBool::new(false);
+        let health = reporter.handle();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                keep_vault_open(
+                    rx,
+                    &root,
+                    &health,
+                    tick,
+                    || stop.load(Ordering::SeqCst),
+                    || None,
+                )
+            });
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let raw = std::fs::read(health::health_path(data.path())).unwrap();
+                let record: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                if record["vaultOpen"] == true {
+                    assert!(record["vaultError"].is_null(), "{record}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "timed out waiting for the vault to open"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        reporter.close();
     }
 }

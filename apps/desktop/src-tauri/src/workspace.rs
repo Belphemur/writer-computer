@@ -141,9 +141,10 @@ pub fn close_host(host: &dyn Host, label: &str, root: &Path, limit: crate::close
 
 /// The background half of [`open_host`]: starts the watcher, loads the full gitignore matcher,
 /// opens the vault index and waits for its scan — each step guarded by `epoch`. A watcher that
-/// cannot start (an inotify limit) stops nothing else: the vault is still indexed and the
-/// `index:*` event still ends the web's "indexing" state; the result says the watcher failed.
-fn bootstrap(
+/// cannot start (an inotify limit) is not a failed vault: its failure is logged and emitted as
+/// `fs:watch-failed`, and the bootstrap finishes with `Ok(())` once the index and name mirror are
+/// done; only outside changes go unseen (spec §2.2).
+pub(crate) fn bootstrap(
     host: &dyn Host,
     label: &str,
     root: &Path,
@@ -157,7 +158,6 @@ fn bootstrap(
     if !epoch_is_current(&state, epoch) {
         return Ok(());
     }
-    let mut watching: Result<(), String> = Ok(());
     match start_watcher() {
         Ok(watcher) => {
             let mut watcher = Some(watcher);
@@ -174,7 +174,6 @@ fn bootstrap(
             let message = crate::watcher::watch_failure_message(&e);
             log::error!("Failed to start file watcher: {e}");
             crate::watcher::emit_watch_failed(host, label, root, epoch, message);
-            watching = Err("the file watcher could not start".into());
         }
     }
 
@@ -243,7 +242,7 @@ fn bootstrap(
         "index:complete",
         serde_json::to_value(complete).unwrap_or_default(),
     );
-    watching
+    Ok(())
 }
 
 /// What the label's workspace state holds while its bootstrap runs (tests wait on an event or
@@ -268,9 +267,9 @@ mod tests {
         }
     }
 
-    /// A watcher that cannot start (the inotify limit) still ends the "indexing" state: the scan
-    /// runs and says `index:complete`, or `index:failed` when the folder is gone too. The result
-    /// keeps the watcher's failure for the host's health.
+    /// A watcher that cannot start (the inotify limit) is not a failed vault (spec §2.2): the scan
+    /// runs and says `index:complete` (or `index:failed` when the folder is gone too), and the
+    /// bootstrap returns `Ok(())` so health and setup see the vault as open.
     #[test]
     fn a_watcher_that_cannot_start_still_ends_the_indexing_state() {
         for (folder, event) in [(".", Some("index:complete")), ("gone", None)] {
@@ -285,7 +284,11 @@ mod tests {
             let result = bootstrap(&host, "serve", &root, epoch, cancel, || {
                 Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
             });
-            assert!(result.is_err(), "health still learns about it");
+            if folder == "." {
+                assert_eq!(result, Ok(()), "a watcher failure is not a failed vault");
+            } else {
+                assert!(result.is_err(), "the missing folder still fails the index");
+            }
             let events: Vec<String> = host.emitted().into_iter().map(|(_, e, _)| e).collect();
             assert!(events.iter().any(|e| e == "fs:watch-failed"), "{events:?}");
             assert!(
