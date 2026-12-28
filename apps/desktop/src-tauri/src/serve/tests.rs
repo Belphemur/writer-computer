@@ -624,7 +624,7 @@ fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes()
     assert!(pin
         .chars()
         .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
-    assert_eq!(code.len(), 17, "{code}");
+    assert_eq!(code.len(), 17, "the pairing code has the grouped length");
     assert_eq!(&code[8..9], "-");
     assert!(code
         .chars()
@@ -650,7 +650,7 @@ fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes()
     )
     .unwrap();
     let obj = raw.as_object().unwrap();
-    assert_eq!(obj.len(), 2, "pairing.json holds only hash + expiry: {raw}");
+    assert_eq!(obj.len(), 2, "pairing.json holds only hash + expiry");
     assert_eq!(
         obj["hash"].as_str().unwrap(),
         crate::control::pairing::hash_code(code).unwrap()

@@ -347,7 +347,7 @@ fn content_uses(code: &str) -> usize {
     uses(
         code,
         CONTENT_FNS,
-        r"\bfs::\*|\bFile::(?:open|create|create_new|options)\b|\b(?:OpenOptions|DirBuilder)::new\b|\blibc::(?:open|openat|creat|clonefile|truncate|chmod|fchmodat|chown|fchownat|lchown|lchownat|rename|renameat|renameat2|unlink|unlinkat|mkdir|mkdirat|link|linkat|symlink|symlinkat|rmdir|mknodat)\b|\bplugins::write_atomic\w*",
+        r"\bfs::\*|\bFile::(?:open|create|create_new|options)\b|\b(?:OpenOptions|DirBuilder)::new\b|\blibc::(?:open|open64|openat|openat2|creat|clonefile|truncate|chmod|fchmodat|chown|fchownat|lchown|lchownat|utimensat|rename|renameat|renameat2|unlink|unlinkat|mkdir|mkdirat|link|linkat|symlink|symlinkat|rmdir|mknod|mknodat)\b|\bplugins::write_atomic\w*",
     )
 }
 
@@ -355,7 +355,7 @@ fn look_uses(code: &str) -> usize {
     uses(
         code,
         LOOK_FNS,
-        r"\blibc::(?:stat|lstat|fstatat|newfstatat|statx|access|faccessat|realpath|readlink|readlinkat|opendir)\(|\.(?:metadata|symlink_metadata|read_dir|read_link|canonicalize|exists|try_exists|is_file|is_dir|is_symlink)\(\)",
+        r"\blibc::(?:stat|stat64|lstat|lstat64|fstatat|newfstatat|fstatat64|statx|statfs|access|faccessat|realpath|readlink|readlinkat|opendir)\(|\.(?:metadata|symlink_metadata|read_dir|read_link|canonicalize|exists|try_exists|is_file|is_dir|is_symlink)\(\)",
     )
 }
 
@@ -494,11 +494,16 @@ fn the_inventory_sees_every_kind_of_use() {
         "OpenOptions::new().append(true).open(p)",
         "DirBuilder::new().create(p)",
         "libc::open(p, 0)",
+        "libc::open64(p, 0)",
         "libc::openat(d, p, 0)",
+        "libc::openat2(d, p, 0, 0)",
         "libc::unlink(p)",
         "libc::unlinkat(d, p, 0)",
         "libc::rename(p, q)",
         "libc::renameat(d, p, e, q)",
+        "libc::mkdirat(d, p, 0o777)",
+        "libc::mknod(p, 0, 0)",
+        "libc::utimensat(d, p, q, 0)",
         "crate::plugins::write_atomic(d, n, b)",
         "crate::plugins::write_atomic_private(d, n, b, 0o600)",
         "std::os::unix::fs::symlink(p, q)",
@@ -510,6 +515,9 @@ fn the_inventory_sees_every_kind_of_use() {
         "p.is_dir()",
         "p.is_symlink()",
         "p.try_exists()",
+        "libc::fstatat(d, p, &mut st, 0)",
+        "libc::lstat64(p, &mut st)",
+        "libc::statfs(p, &mut buf)",
     ] {
         assert_eq!(look_uses(one), 1, "{one}");
     }

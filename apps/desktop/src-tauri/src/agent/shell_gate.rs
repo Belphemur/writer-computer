@@ -3991,10 +3991,13 @@ mod tests {
             "const r = await tools.shell({command: \"python3 -c 'print(1)'\"}); return r;",
         ) {
             CodemodeDecision::Rewrite { code } => {
-                assert!(code.contains("writer run_python"), "{code}");
-                assert!(!code.contains("python3 -c"), "{code}");
+                assert!(
+                    code.contains("writer run_python"),
+                    "python call is rewritten"
+                );
+                assert!(!code.contains("python3 -c"), "the literal is gone");
             }
-            other => panic!("{other:?}"),
+            _ => panic!("a literal python call is rewritten"),
         }
         // a denied literal is not refused whole-script: it reaches the runtime gate as written
         assert_eq!(
@@ -4052,18 +4055,22 @@ mod tests {
         // a JS line continuation inside the literal joins the digits, adds no newline
         match g.codemode_decide("await tools.shell({command: \"python3 -c 'print(1\\\n2)'\"});") {
             CodemodeDecision::Rewrite { code } => {
-                assert!(code.contains("print(12)"), "{code}");
+                assert!(code.contains("print(12)"), "the continuation is joined");
             }
-            other => panic!("{other:?}"),
+            _ => panic!("a literal python call is rewritten"),
         }
         // a nested shell call attributes its literal once, not twice
         match g.codemode_decide(
             "await tools.shell(withCommand(await tools.shell({command: \"python3 -c 'print(1)'\"})));",
         ) {
             CodemodeDecision::Rewrite { code } => {
-                assert_eq!(code.matches("writer run_python").count(), 1, "{code}");
+                assert_eq!(
+                    code.matches("writer run_python").count(),
+                    1,
+                    "the nested call is attributed once"
+                );
             }
-            other => panic!("{other:?}"),
+            _ => panic!("a literal python call is rewritten"),
         }
         // with Python routing off (`agent.python.shell=allowed`) a dynamic python command
         // is the ordinary permission flow's, not the gate's

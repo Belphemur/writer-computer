@@ -229,7 +229,7 @@ impl ConsentRequest {
     pub fn log_full(&self) {
         let redact = crate::logging::redact;
         log::info!(
-            "plugin spawn consent requested: plugin={} program={:?} args={:?} cwd={:?} env_names={:?} inherit_env={}",
+            "plugin spawn consent requested: plugin={} program={:?} args={:?} cwd={:?} env_names={} inherit_env={}",
             redact(&self.plugin_id),
             redact(&self.program.to_string_lossy()),
             redact(&format!(
@@ -237,7 +237,7 @@ impl ConsentRequest {
                 crate::agent::stdio_transport::redact_prompt(&self.args)
             )),
             redact(&self.cwd.to_string_lossy()),
-            self.env_keys,
+            redact(&format!("{:?}", self.env_keys)),
             self.inherit_env
         );
     }
@@ -1502,6 +1502,38 @@ mod tests {
         assert!(m.contains("\"-n\"") && m.contains("\"hello world\""));
         assert!(m.contains("1 variables passed on: \"FOO\""));
         assert!(!m.contains("more"));
+    }
+
+    #[test]
+    fn the_full_consent_log_redacts_every_field_and_keeps_env_name_shape() {
+        crate::logging::test_logger();
+        let r = ConsentRequest {
+            plugin_id: "ghp_PLUGINSENTINEL1234567890".into(),
+            vault: PathBuf::from("/v"),
+            program: PathBuf::from("/usr/local/bin/ghp_PROGRAMSENTINEL1234567890"),
+            args: vec!["--token=ARGSENTINEL-Zq93".into()],
+            cwd: PathBuf::from("/srv/ghp_CWDSENTINEL1234567890"),
+            env_keys: vec!["sk-ENVSENTINEL12345678".into(), "PLAIN_KEY".into()],
+            inherit_env: true,
+        };
+        r.log_full();
+        let line = crate::logging::test_records()
+            .into_iter()
+            .rev()
+            .find(|l| l.contains("plugin spawn consent requested"))
+            .expect("the consent line was logged");
+        for sentinel in [
+            "PLUGINSENTINEL",
+            "PROGRAMSENTINEL",
+            "ARGSENTINEL",
+            "CWDSENTINEL",
+            "ENVSENTINEL",
+        ] {
+            assert!(!line.contains(sentinel), "unredacted {sentinel}");
+        }
+        assert!(line.contains("env_names=["));
+        assert!(line.contains("PLAIN_KEY"));
+        assert!(line.contains("inherit_env=true"));
     }
 
     #[test]

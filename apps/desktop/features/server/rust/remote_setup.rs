@@ -36,8 +36,6 @@ pub(crate) struct RemoteSetupSpec {
 #[derive(Debug, Deserialize)]
 pub(crate) struct RemoteSetupStep {
     pub(crate) step: RemoteStep,
-    #[allow(dead_code)]
-    pub(crate) label: String,
 }
 
 pub(crate) fn setup_spec() -> &'static RemoteSetupSpec {
@@ -116,7 +114,7 @@ pub struct RemoteFailure {
     pub fix: String,
     /// A command that goes with `fix`, to copy into a terminal.
     pub command: Option<String>,
-    /// What SSH or Docker said, redacted and bounded.
+    /// What SSH or Docker said, redacted, bounded and made plain text for display.
     pub said: String,
 }
 

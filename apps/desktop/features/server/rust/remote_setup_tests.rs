@@ -99,7 +99,6 @@ fn the_shared_spec_pins_the_check_order_labels_and_default_port() {
             RemoteStep::Verify,
         ]
     );
-    assert!(spec.steps.iter().all(|s| !s.label.trim().is_empty()));
     let _fakes = Fakes::new("", NO_CONTEXT);
     let (done, heard) = run(&homeserver(spec.default_port));
     assert!(done.failure.is_none(), "{:?}", done.failure);
