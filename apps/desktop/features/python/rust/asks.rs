@@ -7,6 +7,7 @@
 //! (one it is already granted in this chat's project): per item in `secrets` (`"update": true`),
 //! or the flag on the call for the one-secret form and as the default for items that do not say.
 
+use crate::plain_text::is_invisible;
 use serde::Deserialize;
 
 /// The most secrets one card asks for: a card must not become a flood.
@@ -38,21 +39,6 @@ struct Item {
     /// Per-item intent; `None` takes the call's `update` flag.
     #[serde(default)]
     update: Option<bool>,
-}
-
-/// Characters that change how text reads without showing: zero-width spaces and joiners, the
-/// left-to-right and right-to-left marks, the embeddings and overrides, the isolates and the byte
-/// order mark. An agent's words on a card must read as they are written (a bidi override can make
-/// one address look like another).
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 fn plain(text: &str, max: usize) -> String {

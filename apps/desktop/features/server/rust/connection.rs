@@ -1198,8 +1198,9 @@ async fn run_connection(
         fail_command(cmd, &closed);
     }
     // The follows end with this client (the desktop was paired again, the address changed): each is
-    // told to start over, which it does on the client that replaces this one. The feature that
-    // stops, or the app that quits, has nobody to tell.
+    // told to start over, which it does on the client that replaces this one. None replaces it when
+    // this feature stops or the app quits; the pane, of the Agent feature that is still on, ends
+    // its follow when the `agentRemoteChats` entry goes.
     if !spawner.token().is_cancelled() {
         for (subscription_id, sub) in subs {
             observer.resync(FollowResyncNotice {

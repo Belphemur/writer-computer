@@ -787,6 +787,35 @@ The final answer.
     expect(made.target.follow).toHaveBeenCalledTimes(2);
   });
 
+  it("a live follow ends when the Server feature goes off, and a new one starts when it is back", async () => {
+    const made = makeTarget();
+    register({ remoteChat: () => made.target });
+    seedChat();
+    await attachRemoteChat(RID, OWNER);
+    act(() => made.emitSnapshot({ afterSeq: 1 }));
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    await act(() => host.unregister("fixture-remote"));
+    await settle();
+    expect(current()).toMatchObject({
+      remoteInfo: { state: "remote-offline" },
+      remoteFollowing: false,
+    });
+    act(() => root.render(<RemoteChatBar chat={current()} />));
+    expect(container.querySelector("[data-agent-live-dot]")).toBeNull();
+    expect(made.stops[0]).toHaveBeenCalledTimes(1);
+    act(() => register({ remoteChat: () => made.target }));
+    await settle();
+    expect(made.target.follow).toHaveBeenCalledTimes(2);
+    // live only once the host has answered the new subscription
+    expect(current().remoteFollowing).toBe(false);
+    act(() => made.emitSnapshot({ afterSeq: 4 }));
+    await settle();
+    expect(current().remoteFollowing).toBe(true);
+    act(() => made.emitEvent(5, delta("after the switch")));
+    expect(shown()).toContain("after the switch");
+  });
+
   it("a follow whose client was replaced is live again only once the host answers the new one", async () => {
     const made = makeTarget();
     register({ remoteChat: () => made.target });

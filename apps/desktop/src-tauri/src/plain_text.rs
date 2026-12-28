@@ -43,8 +43,25 @@ pub(crate) fn plain(text: &str) -> String {
     marked.chars().filter_map(shown).collect()
 }
 
-/// Turns terminal output into plain text, in pieces of any size: escape sequences and control
-/// characters go, a move of the cursor and a lone carriage return leave a mark ([`shown`]).
+/// Characters that change how text reads without showing: zero-width spaces and joiners, the
+/// left-to-right and right-to-left marks, the embeddings and overrides, the isolates and the byte
+/// order mark. Text a person decides on must read as it is written (a bidi override can make one
+/// address look like another): a program's output here, an agent's words on a card.
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Turns terminal output into plain text, in pieces of any size: escape sequences, control and
+/// invisible characters ([`is_invisible`]) go, a move of the cursor and a lone carriage return
+/// leave a mark ([`shown`]).
 #[derive(Default)]
 pub(crate) struct PlainText {
     at: At,
@@ -105,7 +122,7 @@ impl PlainText {
             '\u{8}' => out.push(BACK),
             '\u{b}' | '\u{c}' => out.push(MOVED),
             '\n' | '\t' => out.push(c),
-            c if !c.is_control() => out.push(c),
+            c if !c.is_control() && !is_invisible(c) => out.push(c),
             _ => {}
         }
     }
@@ -141,6 +158,8 @@ mod tests {
             ("\u{1b}]never closed\nnext", "\nnext"),
             ("\u{1b}[?25l\u{1b}[2Kline\u{8}", "line"),
             ("caf\u{e9}\ttab", "caf\u{e9}\ttab"),
+            // a right-to-left override and a zero-width joiner: the line reads as it is written
+            ("run \u{202e}moc.evil\u{200d} now", "run moc.evil now"),
         ] {
             assert_eq!(plain(given), want, "{given:?}");
         }

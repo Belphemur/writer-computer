@@ -507,7 +507,18 @@ pub fn run_to_end(
 /// Runs `cmd` to its end, to `opts.timeout`, or until the scope stops (the whole process group is
 /// killed then). Pipes the caller left as `Stdio::piped()` are drained; the others are ignored.
 pub fn run(spawner: &Spawner, cmd: Command, opts: &RunOptions) -> Result<Output, RunError> {
-    match run_to_end(spawner, cmd, opts, Keep::Head)? {
+    run_keeping(spawner, cmd, opts, Keep::Head)
+}
+
+/// [`run`] with the choice of what to keep: a run the timeout ended is [`RunError::Timeout`],
+/// whatever it printed.
+pub fn run_keeping(
+    spawner: &Spawner,
+    cmd: Command,
+    opts: &RunOptions,
+    keep: Keep,
+) -> Result<Output, RunError> {
+    match run_to_end(spawner, cmd, opts, keep)? {
         f if f.timed_out => Err(RunError::Timeout),
         f => Ok(f.output),
     }
@@ -634,6 +645,10 @@ mod tests {
         assert!(f.timed_out && f.output.code.is_none());
         assert_eq!(f.output.stdout, "begun\n");
         assert!(t.elapsed() < Duration::from_secs(8));
+        // `run_keeping` calls that a timeout, whatever it printed
+        let script = "echo begun; sleep 30";
+        let r = run_keeping(&Spawner::detached(), sh(script), &opts(300), Keep::Ends);
+        assert_eq!(r.unwrap_err(), RunError::Timeout);
         // `run` keeps its old answer, at once
         let t = Instant::now();
         let r = run(

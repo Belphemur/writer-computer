@@ -2165,12 +2165,7 @@ pub(super) fn run_bounded(
         .stderr(std::process::Stdio::piped());
     let mut opts = limit.into().max_out(256 * 1024);
     opts.timeout = docker_timeout(opts.timeout);
-    let keep = crate::process_run::Keep::Ends;
-    let finished = crate::process_run::run_to_end(spawner, cmd, &opts, keep)?;
-    if finished.timed_out {
-        return Err(crate::process_run::RunError::Timeout);
-    }
-    Ok(finished.output)
+    crate::process_run::run_keeping(spawner, cmd, &opts, crate::process_run::Keep::Ends)
 }
 
 #[tauri::command]

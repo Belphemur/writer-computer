@@ -509,12 +509,7 @@ pub fn install_or_update(
     let opts = crate::process_run::RunOptions::new(INSTALL_TIMEOUT).max_out(64 * 1024);
     // both ends of the output: what went wrong is said last
     let keep = crate::process_run::Keep::Ends;
-    let out = match crate::process_run::run_to_end(&spawner, cmd, &opts, keep) {
-        Ok(run) if run.timed_out => Err(crate::process_run::RunError::Timeout),
-        Ok(run) => Ok(run.output),
-        Err(e) => Err(e),
-    }
-    .map_err(|e| match e {
+    let out = crate::process_run::run_keeping(&spawner, cmd, &opts, keep).map_err(|e| match e {
         crate::process_run::RunError::Absent => "the installer program was not found".to_string(),
         crate::process_run::RunError::Timeout => "the installer timed out".to_string(),
         crate::process_run::RunError::Cancelled => "the installer was stopped".to_string(),
@@ -1340,6 +1335,11 @@ SCRIPT
             (
                 "echo 'refused: Authorization: Bearer abcdef0123456789abcdef' >&2",
                 "refused: Authorization: [redacted]",
+            ),
+            // a right-to-left override and a zero-width joiner
+            (
+                r"printf 'no host \342\200\256moc.evil\342\200\215 here\n' >&2",
+                "no host moc.evil here",
             ),
             (&format!("echo 'no: {long}' >&2"), "no: xxxx"),
         ] {

@@ -194,8 +194,8 @@ export async function canMoveChatToServer(
   return can ?? false;
 }
 
-/** Subscribe to anything that can change `hasMoveHost()`: a remote-chat contribution being
- *  registered/unregistered, or the configured host list changing. */
+/** Subscribe to anything that can change `hasMoveHost()` or who serves a followed chat: a
+ *  remote-chat contribution being registered/unregistered, or the configured host list changing. */
 export function onMoveAvailabilityChanged(fn: () => void): () => void {
   const offRegistry = agentRemoteChatContributions.subscribe(fn);
   const offHosts = onRemoteHostsChanged(fn);
@@ -497,10 +497,11 @@ export function stopFollow(chatId: string, keepPending = false): void {
   }
 }
 
-/** Follow the hosts' connections: one subscription for the store's lifetime, torn down in tests. */
+/** Follow the hosts' connections and who offers hosts (the Server feature going off, or on again):
+ *  one subscription for the store's lifetime, torn down in tests. */
 function watchRemoteAvailability() {
   if (availabilityWatch) return;
-  const offChanged = onRemoteHostsChanged(() => {
+  const offChanged = onMoveAvailabilityChanged(() => {
     void reattachRemoteChats();
   });
   const offLost = onRemoteHostDisconnected(markHostOffline);
@@ -531,8 +532,8 @@ function markOffline(chatId: string) {
   );
 }
 
-/** Nobody serves the chat's owner any more (the server was forgotten): what its last follow failed
- *  with says nothing now. */
+/** Nobody serves the chat's owner any more (the server was forgotten, the Server feature is off):
+ *  what its last follow failed with says nothing now. */
 function notServed(chatId: string) {
   stopFollow(chatId);
   markOffline(chatId);
