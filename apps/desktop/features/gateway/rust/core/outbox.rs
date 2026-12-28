@@ -7,6 +7,12 @@
 use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook, Reader};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// The most actions the outbox keeps. A newer one is dropped on overflow; the room's requester is
+/// answered once while the outbox stays full.
+pub(crate) const OUTBOX_MAX: usize = 1024;
+/// The one line telling a requester a message was dropped because too many are pending.
+pub(crate) const OUTBOX_FULL_LINE: &str =
+    "Too many messages are pending; that one could not be sent.";
 /// Attempts of one round of a message, made without a pause between them.
 const SEND_BURST: u32 = 3;
 /// Rounds of a message, an edit or a leave before it is given up.
@@ -35,6 +41,10 @@ pub(crate) struct Outbox {
     /// `room -> when its next attempt may run`.
     holds: HashMap<String, u64>,
     paused: bool,
+    /// Rooms told that the outbox was full in this overflow episode (cleared once it drains).
+    told_full: HashSet<String>,
+    /// Actions dropped since the outbox last drained, for the logged count.
+    dropped: u64,
 }
 
 /// The room, attempts made, attempts per round and rounds of a retried action.
@@ -98,8 +108,44 @@ fn reader_of(action: &EngineAction) -> Option<&str> {
     }
 }
 
+/// Who a dropped action would have answered, when it was a message to a room.
+fn overflow_reader(action: &EngineAction) -> Option<(String, Reader)> {
+    match action {
+        EngineAction::Deliver { room, to, .. } if !matches!(to, Reader::Nobody) => {
+            Some((room.clone(), to.clone()))
+        }
+        _ => None,
+    }
+}
+
 impl Outbox {
     pub fn push(&mut self, action: EngineAction) {
+        if self.queue.len() >= OUTBOX_MAX {
+            self.dropped += 1;
+            if self.dropped == 1 || self.dropped.is_multiple_of(256) {
+                log::warn!(
+                    target: "gateway",
+                    "gateway: outbox is full ({}), {} action(s) dropped",
+                    OUTBOX_MAX,
+                    self.dropped
+                );
+            }
+            if let Some((room, to)) = overflow_reader(&action) {
+                if self.told_full.insert(room.clone()) {
+                    // keep the cap: the newest queued action makes room for the one failure line
+                    self.queue.pop_back();
+                    self.queue.push_back(EngineAction::Deliver {
+                        room,
+                        to,
+                        parts: [OUTBOX_FULL_LINE.to_string()].into(),
+                        txn: uuid::Uuid::new_v4().to_string(),
+                        attempts: 0,
+                        hook: DeliverHook::GivenUp,
+                    });
+                }
+            }
+            return;
+        }
         self.queue.push_back(action);
     }
 
@@ -153,7 +199,12 @@ impl Outbox {
     /// The next action that may run now, in order inside each room.
     pub fn pop(&mut self) -> Option<EngineAction> {
         let at = self.first_ready()?;
-        self.queue.remove(at)
+        let action = self.queue.remove(at);
+        if self.queue.is_empty() {
+            self.told_full.clear();
+            self.dropped = 0;
+        }
+        action
     }
 
     /// The one retry rule: count the failed attempt and put the action back, holding its room
@@ -192,6 +243,10 @@ impl Outbox {
             if !self.queue.iter().any(|a| room_of(a) == Some(room)) {
                 self.holds.remove(room);
             }
+        }
+        if self.queue.is_empty() {
+            self.told_full.clear();
+            self.dropped = 0;
         }
         taken
     }
@@ -278,5 +333,15 @@ impl Outbox {
             } => Some(*expires_at),
             _ => None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped
     }
 }

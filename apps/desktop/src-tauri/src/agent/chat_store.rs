@@ -1453,14 +1453,15 @@ fn walk_chat_dirs(root: &Path, problem: &mut Problem) -> Vec<PathBuf> {
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
+    let mut stopped_at_limit = false;
     while let Some((dir, depth)) = stack.pop() {
         visited += 1;
         if visited > limit {
-            static TOLD: ToldOnce = ToldOnce::new();
-            if TOLD.first(root) {
+            if WALK_TOLD.first(root) {
                 log::warn!("agent chats: directory walk stopped at {limit} folders");
             }
             problem.note("too many folders");
+            stopped_at_limit = true;
             break;
         }
         let entries = match std::fs::read_dir(&dir) {
@@ -1508,9 +1509,15 @@ fn walk_chat_dirs(root: &Path, problem: &mut Problem) -> Vec<PathBuf> {
             }
         }
     }
+    if !stopped_at_limit {
+        WALK_TOLD.over(root);
+    }
     out.sort();
     out
 }
+
+/// The walk-limit warning is one line per vault until a walk fits inside the limit again.
+static WALK_TOLD: ToldOnce = ToldOnce::new();
 
 // ---------------------------------------------------------------------------------------------
 // Location cache and write lock

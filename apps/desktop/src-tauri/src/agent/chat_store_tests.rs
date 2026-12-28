@@ -1885,6 +1885,28 @@ fn one_walk_answers_for_every_chat() {
     );
 }
 
+/// The walk-limit warning is told once until a walk fits again, and then told again on a new stop.
+#[test]
+fn a_walk_that_stops_being_too_large_is_told_again_after_succeeding() {
+    let (_d, root) = vault();
+    // a walk that hits the limit records the warning
+    WALK_LIMIT.set(Some(1));
+    let _ = all_chat_dirs(&root);
+    assert!(WALK_TOLD.has(&root), "the stop is told");
+    assert!(!WALK_TOLD.first(&root), "once while it keeps stopping");
+    // a walk that finishes clears it, so a later stop is told again
+    WALK_LIMIT.set(Some(usize::MAX));
+    let _ = all_chat_dirs(&root);
+    assert!(
+        !WALK_TOLD.has(&root),
+        "a successful walk clears the warning"
+    );
+    WALK_LIMIT.set(Some(1));
+    assert!(WALK_TOLD.first(&root), "a later stop is told again");
+    WALK_LIMIT.set(None);
+    WALK_TOLD.over(&root);
+}
+
 /// A fresh vault holds nothing but chats. It is still the folder they were seen in, so a deletion
 /// is one, whoever made it; the mount point of an unplugged disk is another folder.
 #[test]

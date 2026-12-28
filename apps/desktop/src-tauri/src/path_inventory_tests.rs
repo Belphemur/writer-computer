@@ -73,13 +73,14 @@ const CONTENT: Table = &[
         "a run's own folder under the app data, made by Writer; a vault file is read into it through `open_folder`",
         &[
             ("pysandbox/chat_tmp.rs", 1),
+            ("pysandbox/chat_tmp_files.rs", 2),
             ("pysandbox/engine.rs", 1),
             ("pysandbox/envs.rs", 4),
             ("pysandbox/layer.rs", 2),
             ("pysandbox/policy.rs", 2),
             ("pysandbox/run.rs", 10),
             ("pysandbox/skill.rs", 2),
-            ("pysandbox/stage.rs", 38),
+            ("pysandbox/stage.rs", 39),
         ],
     ),
     (
@@ -131,9 +132,9 @@ const CONTENT: Table = &[
     (
         "the opened folder itself: its form off Unix, and its walk from `/`",
         &[
-            ("open_folder.rs", 10),
-            ("pysandbox/nofollow.rs", 1),
-            ("pysandbox/tree_walk.rs", 1),
+            ("open_folder.rs", 17),
+            ("pysandbox/nofollow.rs", 3),
+            ("pysandbox/tree_walk.rs", 4),
         ],
     ),
     (
@@ -229,6 +230,7 @@ const LOOKS: Table = &[
         &[
             ("features/python/rust/cli.rs", 3),
             ("pysandbox/chat_tmp.rs", 10),
+            ("pysandbox/chat_tmp_files.rs", 1),
             ("pysandbox/engine.rs", 1),
             ("pysandbox/envs.rs", 9),
             ("pysandbox/grants.rs", 19),
@@ -238,7 +240,7 @@ const LOOKS: Table = &[
             ("pysandbox/skill.rs", 10),
             ("pysandbox/stage.rs", 36),
             ("pysandbox/toolchain.rs", 7),
-            ("pysandbox/tree_walk.rs", 2),
+            ("pysandbox/tree_walk.rs", 4),
             ("pysandbox/writeback.rs", 23),
         ],
     ),
@@ -247,7 +249,7 @@ const LOOKS: Table = &[
         &[
             ("code_files.rs", 1),
             ("fs_entry.rs", 14),
-            ("open_folder.rs", 10),
+            ("open_folder.rs", 11),
             ("skills_run.rs", 17),
             ("vault_ops.rs", 15),
         ],
@@ -345,7 +347,7 @@ fn content_uses(code: &str) -> usize {
     uses(
         code,
         CONTENT_FNS,
-        r"\bfs::\*|\bFile::(?:open|create|create_new|options)\b|\b(?:OpenOptions|DirBuilder)::new\b|\blibc::(?:open|creat|clonefile|truncate|chmod|chown|lchown|rename|unlink|mkdir|link|symlink|rmdir)\b|\bplugins::write_atomic\w*",
+        r"\bfs::\*|\bFile::(?:open|create|create_new|options)\b|\b(?:OpenOptions|DirBuilder)::new\b|\blibc::(?:open|openat|creat|clonefile|truncate|chmod|fchmodat|chown|fchownat|lchown|lchownat|rename|renameat|renameat2|unlink|unlinkat|mkdir|mkdirat|link|linkat|symlink|symlinkat|rmdir|mknodat)\b|\bplugins::write_atomic\w*",
     )
 }
 
@@ -353,7 +355,7 @@ fn look_uses(code: &str) -> usize {
     uses(
         code,
         LOOK_FNS,
-        r"\blibc::(?:stat|lstat|access|realpath|readlink|opendir)\(|\.(?:metadata|symlink_metadata|read_dir|read_link|canonicalize|exists|try_exists|is_file|is_dir|is_symlink)\(\)",
+        r"\blibc::(?:stat|lstat|fstatat|newfstatat|statx|access|faccessat|realpath|readlink|readlinkat|opendir)\(|\.(?:metadata|symlink_metadata|read_dir|read_link|canonicalize|exists|try_exists|is_file|is_dir|is_symlink)\(\)",
     )
 }
 
@@ -492,8 +494,11 @@ fn the_inventory_sees_every_kind_of_use() {
         "OpenOptions::new().append(true).open(p)",
         "DirBuilder::new().create(p)",
         "libc::open(p, 0)",
+        "libc::openat(d, p, 0)",
         "libc::unlink(p)",
+        "libc::unlinkat(d, p, 0)",
         "libc::rename(p, q)",
+        "libc::renameat(d, p, e, q)",
         "crate::plugins::write_atomic(d, n, b)",
         "crate::plugins::write_atomic_private(d, n, b, 0o600)",
         "std::os::unix::fs::symlink(p, q)",

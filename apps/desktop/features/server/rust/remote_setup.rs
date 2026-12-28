@@ -371,7 +371,7 @@ fn explain(remote: &Remote, step: RemoteStep, said: &str, shown: String) -> Remo
 /// changes addresses.
 pub(crate) fn failure_of(remote: &Remote, step: RemoteStep, out: &Output) -> RemoteFailure {
     let said = format!("{}\n{}", out.stderr, out.stdout);
-    let shown = commands::bounded_tail(&docker_reason(out), 512).to_string();
+    let shown = crate::plain_text::plain(commands::bounded_tail(&docker_reason(out), 512));
     explain(remote, step, &said, shown)
 }
 

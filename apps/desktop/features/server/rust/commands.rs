@@ -1958,7 +1958,9 @@ pub(crate) fn start_reason(logs: &str) -> Option<String> {
         let said = line
             .strip_prefix("writer-server: ")
             .or_else(|| line.strip_prefix("writer serve: "))?;
-        (said != "the vault is open").then(|| crate::logging::redact(bounded_tail(said, 512)))
+        (said != "the vault is open")
+            .then(|| crate::plain_text::plain(&crate::logging::redact(bounded_tail(said, 512))))
+            .filter(|shown| !shown.is_empty())
     })
 }
 
@@ -2846,6 +2848,7 @@ fn when_up<R: Runtime, T>(
         match answer {
             Some(Ok(answer)) => return Ok(answer),
             Some(Err(AskFailed::Refused(e))) => return Err(e),
+            Some(Err(AskFailed::Answered(e))) => return Err(control_err(e)),
             Some(Err(AskFailed::Again(why))) => {
                 tries += 1;
                 if tries >= REACH_TRIES {
@@ -2872,15 +2875,19 @@ pub(super) enum AskFailed {
     Refused(AppError),
     /// It could not be asked: worth another try.
     Again(String),
+    /// It answered with a refusal that still proves the server is there (an unavailable reply):
+    /// a caller that asks whether it runs treats this like an answer, never like silence.
+    Answered(ControlError),
 }
 
 impl From<ControlError> for AskFailed {
     fn from(e: ControlError) -> Self {
         match e.code {
-            ControlErrorCode::Timeout | ControlErrorCode::Unavailable => AskFailed::Again(format!(
+            ControlErrorCode::Timeout => AskFailed::Again(format!(
                 "the server is running but could not be reached at its address: {}",
                 e.message
             )),
+            ControlErrorCode::Unavailable => AskFailed::Answered(e),
             _ => AskFailed::Refused(control_err(e)),
         }
     }
@@ -3349,9 +3356,8 @@ fn remove_on_yes<R: Runtime>(
     let Some(held) = question_about(app, &host)? else {
         return Ok(None);
     };
-    // Docker did not answer: the most the removal can do is what the user is asked about, and the
-    // removal itself then says why it failed
-    let told = (removal.behind)(&host).unwrap_or(Behind::Own);
+    // Docker did not answer: nothing is asked about a removal that cannot happen
+    let told = (removal.behind)(&host)?;
     let asked = subject(&host, &chats, &told);
     if !ask_user(app, &held, asked.0.clone(), &StopSignal::default())? {
         return Ok(Some(RemovalEnd::Kept));

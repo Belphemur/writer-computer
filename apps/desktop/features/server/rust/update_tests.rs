@@ -142,6 +142,10 @@ exit 0
         *self.stub.info.lock().unwrap() = Some(info(host_id, &ours(), Some(turn_running)));
     }
 
+    fn server_says_unavailable(&self, why: &'static str) {
+        *self.stub.info_error.lock().unwrap() = Some(why);
+    }
+
     /// Runs `then` as the update begins `phase`, before it does anything of it.
     fn on_phase(&self, phase: &'static str, then: impl Fn() + Send + 'static) {
         let window = self.app.get_webview_window("main").unwrap();
@@ -424,6 +428,16 @@ fn an_update_is_refused_while_a_turn_runs_or_nobody_can_tell() {
     call(&s.app, "server_stop_host", json!({"id": "host-1"})).unwrap();
     s.update().unwrap();
     assert_eq!(s.container(), (image(&ours()), true));
+}
+
+/// A host that answers `unavailable` is still there: Start and Update refuse instead of making
+/// another container beside the server that answers at the stored address.
+#[test]
+fn a_server_that_answers_unavailable_is_not_made_again() {
+    let s = Setup::new("");
+    s.lose_container();
+    s.server_says_unavailable("too many calls are running");
+    s.assert_not_made_again("This server still runs");
 }
 
 /// An update cut short by the app's end left no container: the next one makes it.

@@ -2264,6 +2264,15 @@ fn a_failed_start_shows_the_line_the_container_printed() {
         None
     );
     assert_eq!(commands::start_reason("some other line\n"), None);
+    let marked = "writer-server: bad \u{1b}[31mred\u{1b}[0m \u{202e}moc\u{200d}\n";
+    let reason = commands::start_reason(marked).unwrap();
+    assert_eq!(reason, "bad red moc");
+    assert!(
+        !reason
+            .chars()
+            .any(|c| c.is_control() || crate::plain_text::is_invisible(c)),
+        "{reason:?}"
+    );
 }
 
 /// P5-O3: the published image is x86_64 only: an ARM Linux Docker machine is told so before the
@@ -4402,6 +4411,8 @@ pub(super) struct ControlStub {
     give: std::sync::Arc<std::sync::Mutex<GiveReply>>,
     /// The command it takes and never answers.
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    /// When set, `host.info` answers `unavailable` with this message.
+    pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
@@ -4444,6 +4455,8 @@ impl ControlStub {
         let up_with_thread = std::sync::Arc::clone(&up_with);
         let unanswered = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
+        let info_error = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+        let info_error_thread = std::sync::Arc::clone(&info_error);
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
@@ -4479,6 +4492,7 @@ impl ControlStub {
                     let give_thread = std::sync::Arc::clone(&give_thread);
                     let info_thread = std::sync::Arc::clone(&info_thread);
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
+                    let info_error_thread = std::sync::Arc::clone(&info_error_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
@@ -4599,7 +4613,12 @@ impl ControlStub {
                                     {
                                         return;
                                     }
-                                    let outcome = if cmd == "ownership.give" {
+                                    let info_error = *info_error_thread.lock().unwrap();
+                                    let outcome = if cmd == "host.info" && info_error.is_some() {
+                                        Err(crate::control::protocol::ControlError::unavailable(
+                                            info_error.unwrap(),
+                                        ))
+                                    } else if cmd == "ownership.give" {
                                         give.wire()
                                     } else if cmd == "ownership.take" {
                                         match &take_reply {
@@ -4671,6 +4690,7 @@ impl ControlStub {
             up_with,
             give,
             unanswered,
+            info_error,
             subscribes,
             calls,
             call_args,
@@ -8197,16 +8217,24 @@ fn a_removal_that_docker_fails_says_so_and_keeps_the_entry() {
     let data = app.path().app_data_dir().unwrap();
     store::upsert(&data, in_place("host-1", "Studio", "ssh://builder", SETUP)).unwrap();
     let asked = ask_in(&app, true, || {});
-    let ended = remove_in(&app, "host-1").unwrap();
-    assert_eq!(ended["end"], "failed", "{ended}");
-    assert_eq!(ended["containerGone"], false, "{ended}");
-    let why = ended["error"].as_str().unwrap();
-    assert!(why.contains("no such host"), "{why}");
+    // Docker did not answer: nothing is asked about a removal that cannot happen
+    let err = remove_in(&app, "host-1").unwrap_err();
+    assert!(err.contains("no such host"), "{err}");
+    assert!(
+        asked.messages.lock().unwrap().is_empty(),
+        "no question claims a deletion Docker did not answer for: {:?}",
+        asked.messages.lock().unwrap()
+    );
     assert!(store::find(&data, "host-1").unwrap().is_some());
-    // asked as what it can do at most
-    let last = || asked.messages.lock().unwrap().last().unwrap().clone();
-    let most = "This deletes the volumes writer-data and writer-vault for good";
-    assert!(last().contains(most), "{}", last());
+    let last = || {
+        asked
+            .messages
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    };
 
     let label = dir.path().join("label");
     let mut rules = SAYS_LABEL.to_string();
@@ -8228,10 +8256,8 @@ esac"#,
         "{why}"
     );
     std::fs::remove_file(&log).unwrap();
-    assert_eq!(
-        remove_in(&app, "host-1").unwrap(),
-        json!({"end": "removed"})
-    );
+    let ended = remove_in(&app, "host-1").unwrap();
+    assert_eq!(ended, json!({"end": "removed"}));
     assert!(last().contains("not there any more"), "{}", last());
     assert_eq!(changes(&log), [""; 0]);
     drop(guard);

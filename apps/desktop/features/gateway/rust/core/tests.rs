@@ -7724,6 +7724,52 @@ fn a_message_that_waits_for_trust_holds_its_room() {
     assert_eq!(order, ["leave !other", "trust", "deliver", "leave !chat"]);
 }
 
+/// The outbox is bounded: a held room's flood stays at the cap, the newest is dropped once, and the
+/// requester is answered with one failure line per overflow episode.
+#[test]
+fn a_full_outbox_drops_the_newest_and_answers_once() {
+    use super::engine::{DeliverHook, EngineAction, Reader};
+    use super::outbox::{Outbox, OUTBOX_FULL_LINE, OUTBOX_MAX};
+    let message = |n: usize| EngineAction::Deliver {
+        room: "!chat".into(),
+        to: Reader::User(ALICE.into()),
+        parts: [format!("message {n}")].into(),
+        txn: format!("t{n}"),
+        attempts: 0,
+        hook: DeliverHook::Plain,
+    };
+    let mut outbox = Outbox::default();
+    outbox.set_paused(true);
+    for n in 0..=OUTBOX_MAX {
+        outbox.push(message(n));
+    }
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    assert_eq!(outbox.dropped(), 1);
+    outbox.set_paused(false);
+    let mut parts = Vec::new();
+    while let Some(action) = outbox.pop() {
+        if let EngineAction::Deliver { parts: queued, .. } = action {
+            parts.extend(queued);
+        }
+    }
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|p| p.as_str() == OUTBOX_FULL_LINE)
+            .count(),
+        1
+    );
+    assert!(!parts.iter().any(|p| p == &format!("message {OUTBOX_MAX}")));
+
+    // a later flood after the outbox drained is answered once again
+    outbox.set_paused(true);
+    for n in 0..=OUTBOX_MAX {
+        outbox.push(message(n));
+    }
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    assert_eq!(outbox.dropped(), 1);
+}
+
 /// The deadline of a change of owner is one number for the host, its question and the desktop.
 #[test]
 fn a_take_and_its_question_have_the_same_deadline() {

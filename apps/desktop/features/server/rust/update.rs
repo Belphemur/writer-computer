@@ -178,7 +178,7 @@ impl Recipe<'_> {
         let (app, id) = (start.app.clone(), self.host.id.clone());
         let why = match start.ask(move || ask_host(&app, &id)) {
             Err(AskFailed::Again(_)) => return Ok(()),
-            Ok(_) => "This server still runs, but not where its Docker context points now. Nothing was started.".to_string(),
+            Ok(_) | Err(AskFailed::Answered(_)) => "This server still runs, but not where its Docker context points now. Nothing was started.".to_string(),
             Err(AskFailed::Refused(e)) => {
                 format!("Writer cannot tell whether this server still runs ({e}). Nothing was started.")
             }
@@ -308,6 +308,7 @@ impl<R: Runtime> Update<'_, R> {
             }
             .to_string(),
             Err(AskFailed::Refused(e)) => cannot_tell(&e.to_string()),
+            Err(AskFailed::Answered(e)) => cannot_tell(&e.to_string()),
             Err(AskFailed::Again(why)) => cannot_tell(&why),
         };
         Err(AppError::Refused(why))

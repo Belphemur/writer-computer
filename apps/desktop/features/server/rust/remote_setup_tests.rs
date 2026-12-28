@@ -416,6 +416,24 @@ fn stops_of_no_run_do_not_pile_up() {
 }
 
 #[test]
+fn what_ssh_said_is_shown_plain() {
+    let failure = failure_of(
+        &homeserver(22),
+        RemoteStep::Ssh,
+        &said("bad \u{1b}[31mred\u{1b}[0m \u{202e}moc.evil\u{200d}"),
+    );
+    assert_eq!(failure.said, "bad red moc.evil");
+    assert!(
+        !failure
+            .said
+            .chars()
+            .any(|c| c.is_control() || crate::plain_text::is_invisible(c)),
+        "{:?}",
+        failure.said
+    );
+}
+
+#[test]
 fn what_ssh_said_is_redacted() {
     let failure = failure_of(
         &homeserver(22),
