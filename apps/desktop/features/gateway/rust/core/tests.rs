@@ -7724,10 +7724,140 @@ fn a_message_that_waits_for_trust_holds_its_room() {
     assert_eq!(order, ["leave !other", "trust", "deliver", "leave !chat"]);
 }
 
-/// The outbox is bounded: a held room's flood stays at the cap, the newest is dropped once, and the
-/// requester is answered with one failure line per overflow episode.
+/// The outbox is bounded: a held room's flood stays at the cap; the newest answerable queued
+/// message makes room for one failure line to its own reader, and only it is lost.
 #[test]
-fn a_full_outbox_drops_the_newest_and_answers_once() {
+fn a_full_outbox_evicts_the_newest_answerable_message_and_tells_its_reader() {
+    use super::engine::{DeliverHook, EngineAction, Reader};
+    use super::outbox::{Outbox, OUTBOX_FULL_LINE, OUTBOX_MAX};
+    let message = |n: usize| EngineAction::Deliver {
+        room: "!chat".into(),
+        to: Reader::User(format!("u{n}")),
+        parts: [format!("message {n}")].into(),
+        txn: format!("t{n}"),
+        attempts: 0,
+        hook: DeliverHook::Plain,
+    };
+    let mut outbox = Outbox::default();
+    outbox.set_paused(true);
+    for n in 0..OUTBOX_MAX {
+        outbox.push(message(n));
+    }
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    assert_eq!(outbox.dropped(), 0);
+    outbox.push(message(OUTBOX_MAX));
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    assert_eq!(outbox.dropped(), 1);
+    outbox.set_paused(false);
+    let mut normal = Vec::new();
+    let mut failures = Vec::new();
+    while let Some(action) = outbox.pop() {
+        let EngineAction::Deliver { to, parts, .. } = action else {
+            panic!("only messages were queued");
+        };
+        if parts.iter().any(|p| p.as_str() == OUTBOX_FULL_LINE) {
+            failures.push(to);
+        } else {
+            normal.extend(parts);
+        }
+    }
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0], Reader::User(format!("u{}", OUTBOX_MAX - 1)));
+    assert!(!normal
+        .iter()
+        .any(|p| p == &format!("message {}", OUTBOX_MAX - 1)));
+    assert!(!normal.iter().any(|p| p == &format!("message {OUTBOX_MAX}")));
+    assert!(normal
+        .iter()
+        .any(|p| p == &format!("message {}", OUTBOX_MAX - 2)));
+
+    // after the outbox drains a later flood is answered once again
+    outbox.set_paused(true);
+    for n in 0..OUTBOX_MAX {
+        outbox.push(message(n));
+    }
+    outbox.push(message(OUTBOX_MAX));
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    assert_eq!(outbox.dropped(), 1);
+}
+
+/// A structural action at the tail is never popped for room: the newest answerable message is
+/// the one replaced, and an incoming structural action or quiet message is only itself dropped.
+#[test]
+fn a_full_outbox_never_evicts_a_structural_action() {
+    use super::engine::{DeliverHook, EngineAction, LeaveHook, Reader};
+    use super::outbox::{Outbox, OUTBOX_FULL_LINE, OUTBOX_MAX};
+    let message = |n: usize| EngineAction::Deliver {
+        room: "!chat".into(),
+        to: Reader::User(format!("u{n}")),
+        parts: [format!("message {n}")].into(),
+        txn: format!("t{n}"),
+        attempts: 0,
+        hook: DeliverHook::Plain,
+    };
+    let leave = |room: &str| EngineAction::LeaveRoom {
+        room: room.into(),
+        attempts: 0,
+        hook: LeaveHook::Plain,
+    };
+    let mut outbox = Outbox::default();
+    outbox.set_paused(true);
+    for n in 0..OUTBOX_MAX - 1 {
+        outbox.push(message(n));
+    }
+    outbox.push(leave("!chat"));
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    outbox.push(message(OUTBOX_MAX));
+    assert_eq!(outbox.len(), OUTBOX_MAX);
+    assert_eq!(outbox.dropped(), 1);
+    outbox.set_paused(false);
+    let mut leaves = Vec::new();
+    let mut normal = Vec::new();
+    let mut failures = Vec::new();
+    while let Some(action) = outbox.pop() {
+        match action {
+            EngineAction::LeaveRoom { room, .. } => leaves.push(room),
+            EngineAction::Deliver { to, parts, .. } => {
+                if parts.iter().any(|p| p.as_str() == OUTBOX_FULL_LINE) {
+                    failures.push(to);
+                } else {
+                    normal.extend(parts);
+                }
+            }
+            _ => panic!("unexpected action"),
+        }
+    }
+    assert_eq!(leaves, ["!chat"]);
+    assert_eq!(failures, [Reader::User(format!("u{}", OUTBOX_MAX - 2))]);
+    assert!(!normal
+        .iter()
+        .any(|p| p == &format!("message {}", OUTBOX_MAX - 2)));
+    assert!(normal
+        .iter()
+        .any(|p| p == &format!("message {}", OUTBOX_MAX - 3)));
+
+    // overflow by a structural action or a quiet message drops only that arrival
+    outbox.set_paused(true);
+    for n in 0..OUTBOX_MAX {
+        outbox.push(message(n));
+    }
+    let before = outbox.len();
+    outbox.push(leave("!other"));
+    outbox.push(EngineAction::Deliver {
+        room: "!chat".into(),
+        to: Reader::Nobody,
+        parts: ["quiet".to_string()].into(),
+        txn: "tq".into(),
+        attempts: 0,
+        hook: DeliverHook::Plain,
+    });
+    assert_eq!(outbox.len(), before);
+    assert_eq!(outbox.dropped(), 2);
+}
+
+/// One failure line per room per overflow episode; the previous line itself is never told again.
+#[test]
+fn a_full_outbox_answers_a_room_once_per_episode() {
     use super::engine::{DeliverHook, EngineAction, Reader};
     use super::outbox::{Outbox, OUTBOX_FULL_LINE, OUTBOX_MAX};
     let message = |n: usize| EngineAction::Deliver {
@@ -7740,34 +7870,24 @@ fn a_full_outbox_drops_the_newest_and_answers_once() {
     };
     let mut outbox = Outbox::default();
     outbox.set_paused(true);
-    for n in 0..=OUTBOX_MAX {
+    for n in 0..OUTBOX_MAX {
         outbox.push(message(n));
     }
+    outbox.push(message(OUTBOX_MAX));
+    outbox.push(message(OUTBOX_MAX + 1));
     assert_eq!(outbox.len(), OUTBOX_MAX);
-    assert_eq!(outbox.dropped(), 1);
+    assert_eq!(outbox.dropped(), 2);
     outbox.set_paused(false);
-    let mut parts = Vec::new();
+    let mut lines = 0;
     while let Some(action) = outbox.pop() {
-        if let EngineAction::Deliver { parts: queued, .. } = action {
-            parts.extend(queued);
+        if let EngineAction::Deliver { parts, .. } = action {
+            lines += parts
+                .iter()
+                .filter(|p| p.as_str() == OUTBOX_FULL_LINE)
+                .count();
         }
     }
-    assert_eq!(
-        parts
-            .iter()
-            .filter(|p| p.as_str() == OUTBOX_FULL_LINE)
-            .count(),
-        1
-    );
-    assert!(!parts.iter().any(|p| p == &format!("message {OUTBOX_MAX}")));
-
-    // a later flood after the outbox drained is answered once again
-    outbox.set_paused(true);
-    for n in 0..=OUTBOX_MAX {
-        outbox.push(message(n));
-    }
-    assert_eq!(outbox.len(), OUTBOX_MAX);
-    assert_eq!(outbox.dropped(), 1);
+    assert_eq!(lines, 1);
 }
 
 /// The deadline of a change of owner is one number for the host, its question and the desktop.

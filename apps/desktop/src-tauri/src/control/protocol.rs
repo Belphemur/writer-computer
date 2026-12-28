@@ -25,13 +25,21 @@ pub use crate::ipc::protocol::ErrorCode as ControlErrorCode;
 pub struct ControlError {
     pub code: ControlErrorCode,
     pub message: String,
-    /// Whether this error was an answer from the host (true), rather than a failure to reach
-    /// it (false). Never on the wire; the client sets it when a `Reply` carries it.
+    /// Whether this error was an answer from the host (`true`), rather than a failure to reach
+    /// it (`false`). Never on the wire: `answered()` is the one marker set wherever a `Reply`
+    /// frame's error is decoded.
     #[serde(skip)]
     pub answered: bool,
 }
 
 impl ControlError {
+    /// The one marker for an error a `Reply` frame carried from the host, as opposed to a
+    /// failure to reach it. Every `Reply` decode calls this; the wire never carries the flag.
+    pub fn answered(mut self) -> Self {
+        self.answered = true;
+        self
+    }
+
     pub fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -1326,6 +1334,41 @@ mod tests {
         };
         entries.push((rmpv::Value::String("nope".into()), rmpv::Value::Nil));
         assert!(ControlFrame::from_value(rmpv::Value::Map(entries)).is_err());
+    }
+
+    #[test]
+    fn answered_is_local_only_and_decodes_false_over_json_and_msgpack() {
+        let host = ControlError::unavailable("too many calls are running").answered();
+        assert!(host.answered);
+        let json = serde_json::to_value(&host).unwrap();
+        assert!(json.get("answered").is_none(), "{json}");
+        assert_eq!(json.as_object().unwrap().len(), 2);
+        let from_json: ControlError = serde_json::from_value(json).unwrap();
+        assert!(!from_json.answered);
+        assert_eq!(from_json.code, ControlErrorCode::Unavailable);
+        assert_eq!(from_json.message, host.message);
+
+        let reply = ControlFrame::Reply(Reply {
+            id: 7,
+            to: ReplyTo::Call,
+            outcome: Err(host),
+        });
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        let raw = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        assert!(
+            !format!("{raw:?}").contains("answered"),
+            "the wire carries no answered field: {raw:?}"
+        );
+        let back: ControlFrame = rmp_serde::from_slice(&bytes).unwrap();
+        let ControlFrame::Reply(Reply {
+            outcome: Err(error),
+            ..
+        }) = back
+        else {
+            panic!("a Reply frame decoded as something else");
+        };
+        assert!(!error.answered);
+        assert_eq!(error.code, ControlErrorCode::Unavailable);
     }
 
     #[test]

@@ -7,8 +7,9 @@
 use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook, Reader};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// The most actions the outbox keeps. A newer one is dropped on overflow; the room's requester is
-/// answered once while the outbox stays full.
+/// The most actions the outbox keeps. A newer one is dropped on overflow; the newest answerable
+/// message already queued makes room for one failure line to its own room/reader, once per room
+/// while the outbox stays full. Structural actions are never evicted.
 pub(crate) const OUTBOX_MAX: usize = 1024;
 /// The one line telling a requester a message was dropped because too many are pending.
 pub(crate) const OUTBOX_FULL_LINE: &str =
@@ -130,20 +131,38 @@ impl Outbox {
                     self.dropped
                 );
             }
-            if let Some((room, to)) = overflow_reader(&action) {
-                if self.told_full.insert(room.clone()) {
-                    // keep the cap: the newest queued action makes room for the one failure line
-                    self.queue.pop_back();
-                    self.queue.push_back(EngineAction::Deliver {
-                        room,
-                        to,
-                        parts: [OUTBOX_FULL_LINE.to_string()].into(),
-                        txn: uuid::Uuid::new_v4().to_string(),
-                        attempts: 0,
-                        hook: DeliverHook::GivenUp,
-                    });
-                }
+            // A structural action or a silent message is only itself dropped; nothing queued is
+            // touched for a line nobody can read.
+            if overflow_reader(&action).is_none() {
+                return;
             }
+            // Only an answerable message ever makes room for the failure line, and it is the
+            // newest one: the leave, card, join or pairing action behind it always survives.
+            let Some(at) = self.queue.iter().rposition(|queued| {
+                matches!(
+                    queued,
+                    EngineAction::Deliver { to, .. } if !matches!(to, Reader::Nobody)
+                )
+            }) else {
+                return;
+            };
+            let (room, to) = match &self.queue[at] {
+                EngineAction::Deliver { room, to, .. } => (room.clone(), to.clone()),
+                _ => unreachable!("picked a Deliver above"),
+            };
+            if !self.told_full.insert(room.clone()) {
+                return;
+            }
+            // Tell the evicted message's own room/reader, replacing it in place so the queue
+            // stays at the cap without popping an arbitrary action.
+            self.queue[at] = EngineAction::Deliver {
+                room,
+                to,
+                parts: [OUTBOX_FULL_LINE.to_string()].into(),
+                txn: uuid::Uuid::new_v4().to_string(),
+                attempts: 0,
+                hook: DeliverHook::GivenUp,
+            };
             return;
         }
         self.queue.push_back(action);

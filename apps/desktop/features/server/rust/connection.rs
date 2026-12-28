@@ -709,6 +709,7 @@ async fn connected_loop(
                         };
                         match frame {
                             ControlFrame::Reply(Reply { id, to: ReplyTo::Call, outcome }) => {
+                                let outcome = outcome.map_err(ControlError::answered);
                                 if let Some(p) = conn.pending_calls.remove(&id) {
                                     let _ = p.reply.send(outcome);
                                 } else if let Some(pending) = conn.pending_subscribes.remove(&id) {
@@ -1375,27 +1376,32 @@ mod tests {
                         };
                         match frame {
                             ControlFrame::Call(Call { id, cmd, args }) => {
-                                let reply = match cmd.as_str() {
-                                    "chat.read" => to_wire(&serde_json::json!({
-                                        "markdown": format!(
-                                            "read:{}",
-                                            crate::ipc::protocol::value_to_json(&args)
-                                                .and_then(|j| j
-                                                    .get("chatId")
-                                                    .and_then(|v| v.as_str())
-                                                    .map(str::to_string))
-                                                .unwrap_or_default()
-                                        )
-                                    }))
-                                    .unwrap(),
-                                    _ => rmpv::Value::Map(vec![]),
+                                let outcome = if cmd == "host.info" {
+                                    Err(ControlError::unavailable("too many calls are running"))
+                                } else {
+                                    let reply = match cmd.as_str() {
+                                        "chat.read" => to_wire(&serde_json::json!({
+                                            "markdown": format!(
+                                                "read:{}",
+                                                crate::ipc::protocol::value_to_json(&args)
+                                                    .and_then(|j| j
+                                                        .get("chatId")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(str::to_string))
+                                                    .unwrap_or_default()
+                                            )
+                                        }))
+                                        .unwrap(),
+                                        _ => rmpv::Value::Map(vec![]),
+                                    };
+                                    Ok(reply)
                                 };
                                 protocol::write_frame(
                                     &mut writer,
                                     &ControlFrame::Reply(Reply {
                                         id,
                                         to: ReplyTo::Call,
-                                        outcome: Ok(reply),
+                                        outcome,
                                     }),
                                 )
                                 .await
@@ -1530,6 +1536,17 @@ mod tests {
             .unwrap();
         assert_eq!(read["markdown"], "read:chat-1");
 
+        // a host Reply error is marked host-answered: AskFailed sees an answer, never silence
+        let refused = client
+            .call_typed::<serde_json::Value, serde_json::Value>("host.info", None, None)
+            .unwrap_err();
+        assert_eq!(refused.code, ControlErrorCode::Unavailable);
+        assert!(refused.answered, "the persistent client marks Reply errors");
+        match super::super::commands::AskFailed::from(refused) {
+            super::super::commands::AskFailed::Answered(error) => assert!(error.answered),
+            _ => panic!("a host-answered unavailable must be Answered, not Again"),
+        }
+
         // subscribe: snapshot, pushed event and Ask reply; then reconnect resubscribes from last seq
         let (sub_id, snapshot) = client.subscribe("chat-1", None, None).unwrap();
         assert_eq!(snapshot.chat_id, "chat-1");
@@ -1562,6 +1579,19 @@ mod tests {
         let _ = shutdown_tx.send(());
         client.shutdown();
         let _ = server.join();
+        // a closed connection is unreachable, not a host answer
+        let closed = client
+            .call_typed::<serde_json::Value, serde_json::Value>(
+                "host.info",
+                None,
+                Some(Duration::from_millis(100)),
+            )
+            .unwrap_err();
+        assert!(!closed.answered);
+        match super::super::commands::AskFailed::from(closed) {
+            super::super::commands::AskFailed::Again(_) => {}
+            _ => panic!("a closed connection must map to Again"),
+        }
     }
 
     #[test]
