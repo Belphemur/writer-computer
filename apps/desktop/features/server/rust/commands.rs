@@ -741,6 +741,7 @@ fn paired_record(host_id: &str, name: &str, address: &str) -> HostRecord {
         data_volume: None,
         setup: None,
         run_shape: None,
+        legacy_vault_volume: None,
     }
 }
 

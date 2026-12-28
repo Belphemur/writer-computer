@@ -41,6 +41,12 @@ pub struct HostRecord {
     /// How this desktop made the container; absent for a server the user set up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_shape: Option<RunShape>,
+    /// The old-only `vaultVolume` key: accepted from a `servers.json` written before the vault
+    /// volume moved into `RunShape`, never written again. Not a second live source: `vault_volume()`
+    /// reads it only when no `run_shape` names the placement.
+    #[serde(default, rename = "vaultVolume", skip_serializing)]
+    #[specta(skip)]
+    pub legacy_vault_volume: Option<String>,
     /// The id of the setup that made the container, which its label names too: a container of that
     /// name with another label is another server's. Absent on a record from before the label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +82,7 @@ impl HostRecord {
         self.data_volume = place.data_volume;
         self.setup = place.setup;
         self.run_shape = place.run_shape;
+        self.legacy_vault_volume = None;
     }
 
     /// The container Writer started for this server; `None` for a server added by hand.
@@ -89,10 +96,12 @@ impl HostRecord {
     /// The vault volume of the record: derived from the one source, `RunShape.vault_source`,
     /// when that names a volume rather than an absolute folder path.
     pub fn vault_volume(&self) -> Option<&str> {
-        self.run_shape
-            .as_ref()
-            .map(|shape| shape.vault_source.trim())
-            .filter(|source| !source.is_empty() && !source.starts_with('/'))
+        let source = match self.run_shape.as_ref() {
+            Some(shape) => shape.vault_source.as_str(),
+            None => self.legacy_vault_volume.as_deref()?,
+        };
+        let source = source.trim();
+        (!source.is_empty() && !source.starts_with('/')).then_some(source)
     }
 
     /// The volumes its setup named, each once: the data, then the vault when it is no folder.
@@ -770,6 +779,7 @@ mod tests {
             container: None,
             data_volume: None,
             run_shape: None,
+            legacy_vault_volume: None,
             setup: None,
         }
     }
@@ -819,6 +829,61 @@ mod tests {
         assert_eq!(load(data).unwrap(), vec![elsewhere, a, b]);
         assert!(!is_unfinished_setup(data, "s-b").unwrap());
         assert!(is_unfinished_setup(data, "s-c").unwrap());
+    }
+
+    #[test]
+    fn an_old_servers_json_with_a_vault_volume_still_loads_and_never_writes_it_again() {
+        use super::super::questions::{self, Behind};
+        let dir = tempfile::tempdir().unwrap();
+        let old = serde_json::json!({
+            "hosts": [{
+                "id": "host-1",
+                "name": "Studio",
+                "address": "127.0.0.1:8443",
+                "hostId": "h1",
+                "deviceId": "d1",
+                "dataVolume": "writer-data",
+                "vaultVolume": "writer-vault",
+                "container": "writer-server",
+                "setup": "s-1"
+            }]
+        });
+        std::fs::write(path(dir.path()), serde_json::to_vec(&old).unwrap()).unwrap();
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].vault_volume(), Some("writer-vault"));
+        assert!(loaded[0].volumes().contains(&"writer-vault"));
+        let question = questions::remove(&loaded[0], &WaitingChats::default(), true, &Behind::Own);
+        assert!(
+            question
+                .message
+                .contains("the volumes writer-data and writer-vault")
+                && question.message.contains("the notes in its vault"),
+            "{}",
+            question.message
+        );
+
+        // a phase-10 record carries both keys: the run shape stays the one source
+        let mut both = old.clone();
+        both["hosts"][0]["vaultVolume"] = "stale-volume".into();
+        both["hosts"][0]["runShape"] = serde_json::json!({
+            "vaultSource": "writer-vault",
+            "bind": "127.0.0.1",
+            "port": 8443,
+            "image": "example.test/writer:1"
+        });
+        std::fs::write(path(dir.path()), serde_json::to_vec(&both).unwrap()).unwrap();
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded[0].vault_volume(), Some("writer-vault"));
+        assert!(loaded[0].volumes().contains(&"writer-vault"));
+        assert!(!loaded[0].volumes().contains(&"stale-volume"));
+
+        // saving writes only the new shape: the old key is gone
+        upsert(dir.path(), loaded[0].clone()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path(dir.path())).unwrap()).unwrap();
+        assert!(raw["hosts"][0].get("vaultVolume").is_none());
+        assert_eq!(raw["hosts"][0]["runShape"]["vaultSource"], "writer-vault");
     }
 
     #[test]

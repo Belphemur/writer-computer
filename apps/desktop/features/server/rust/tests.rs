@@ -445,6 +445,7 @@ pub(super) fn record_with(
         container: container.map(str::to_string),
         data_volume: data_volume.map(str::to_string),
         run_shape: None,
+        legacy_vault_volume: None,
         setup: container.map(|_| SETUP.to_string()),
     }
 }
