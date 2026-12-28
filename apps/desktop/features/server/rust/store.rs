@@ -38,10 +38,6 @@ pub struct HostRecord {
     /// Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_volume: Option<String>,
-    /// Named vault volume (absent when the vault is a bind-mounted host folder), for "Remove
-    /// host" with volume deletion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_volume: Option<String>,
     /// How this desktop made the container; absent for a server the user set up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_shape: Option<RunShape>,
@@ -69,7 +65,6 @@ pub struct Place {
     pub context: Option<String>,
     pub container: Option<String>,
     pub data_volume: Option<String>,
-    pub vault_volume: Option<String>,
     pub setup: Option<String>,
     pub run_shape: Option<RunShape>,
 }
@@ -79,7 +74,6 @@ impl HostRecord {
         self.context = place.context;
         self.container = place.container;
         self.data_volume = place.data_volume;
-        self.vault_volume = place.vault_volume;
         self.setup = place.setup;
         self.run_shape = place.run_shape;
     }
@@ -92,11 +86,23 @@ impl HostRecord {
             .filter(|c| !c.is_empty())
     }
 
+    /// The vault volume of the record: derived from the one source, `RunShape.vault_source`,
+    /// when that names a volume rather than an absolute folder path.
+    pub fn vault_volume(&self) -> Option<&str> {
+        self.run_shape
+            .as_ref()
+            .map(|shape| shape.vault_source.trim())
+            .filter(|source| !source.is_empty() && !source.starts_with('/'))
+    }
+
     /// The volumes its setup named, each once: the data, then the vault when it is no folder.
     pub fn volumes(&self) -> Vec<&str> {
-        let named = [&self.data_volume, &self.vault_volume];
         let mut volumes: Vec<&str> = Vec::new();
-        for volume in named.into_iter().flatten().map(|v| v.trim()) {
+        for volume in [self.data_volume.as_deref(), self.vault_volume()]
+            .into_iter()
+            .flatten()
+            .map(|v| v.trim())
+        {
             if !volume.is_empty() && !volumes.contains(&volume) {
                 volumes.push(volume);
             }
@@ -763,7 +769,6 @@ mod tests {
             context: None,
             container: None,
             data_volume: None,
-            vault_volume: None,
             run_shape: None,
             setup: None,
         }
@@ -777,7 +782,6 @@ mod tests {
             context: context.map(str::to_string),
             container: Some("writer-server".into()),
             data_volume: Some("writer-data".into()),
-            vault_volume: Some("writer-vault".into()),
             setup: Some(setup.into()),
             run_shape: Some(RunShape {
                 vault_source: "writer-vault".into(),

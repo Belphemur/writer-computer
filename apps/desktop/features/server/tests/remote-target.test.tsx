@@ -29,7 +29,9 @@ vi.mock("@/lib/link-activation", () => ({ openExternal }));
 const copyText = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("@/lib/copy-text", () => ({ copyText }));
 
+import sharedSetup from "@shared/remote-setup-vectors.json";
 import { ServerSection } from "../web/components/server-section";
+import { DEFAULT_SSH_PORT, REMOTE_STEPS } from "../web/components/remote-target";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { vaultPlace } from "../web/components/target-facts";
 import type { RemoteCheck, RemoteProgress } from "../web/ipc";
@@ -118,6 +120,13 @@ afterEach(() => {
 });
 
 describe("where the server runs", () => {
+  it("uses the shared remote-setup steps and default SSH port", async () => {
+    expect(REMOTE_STEPS).toEqual(sharedSetup.steps);
+    expect(DEFAULT_SSH_PORT).toBe(sharedSetup.defaultPort);
+    await open();
+    expect(value("[data-test=server-remote-port]")).toBe(String(sharedSetup.defaultPort));
+  });
+
   it("names the volume, or the folder that was typed, on the right machine", () => {
     for (const [folder, volume, local, text] of [
       ["", "writer-vault", true, "The Docker volume writer-vault on this computer."],

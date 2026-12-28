@@ -10,7 +10,6 @@ use super::control::{
 };
 use super::questions::{self, Behind, Question};
 use super::store::{self, normalized_context, HostRecord, HostSummary};
-use super::update::start_container;
 use crate::commands::blocking;
 use crate::control::commands::{
     CredentialsDeleteReply, ListedSecret, SecretsDeleteArgs, SecretsPutArgs,
@@ -96,31 +95,29 @@ fn text_field(value: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// A short plain name used as a key, an argument or a Docker name: trimmed, 1 to `max` bytes, a
+/// letter or digit first, then letters, digits or `extra`. Never an option, a path, a list
+/// separator or anything a shell reads.
+pub(super) fn plain_name(value: &str, max: usize, extra: &[char]) -> Option<String> {
+    let value = value.trim();
+    let mut chars = value.chars();
+    let first = chars.next()?;
+    (value.len() <= max
+        && first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || extra.contains(&c)))
+    .then(|| value.to_string())
+}
+
 fn validate_key_field(value: &str, what: &str) -> Result<(), String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
-        || trimmed.starts_with('-')
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(format!("{what} is invalid"));
-    }
-    Ok(())
+    plain_name(value, 64, &['-', '_', '.'])
+        .map(|_| ())
+        .ok_or_else(|| format!("{what} is invalid"))
 }
 
 pub(super) fn validate_container_name(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    let mut chars = trimmed.chars();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    {
-        return Err("the container name is invalid".into());
-    }
-    Ok(())
+    plain_name(name, 128, &['-', '_', '.'])
+        .map(|_| ())
+        .ok_or_else(|| "the container name is invalid".into())
 }
 
 pub(super) fn validate_volume_name(name: &str) -> Result<(), String> {
@@ -174,7 +171,7 @@ fn validate_host_record(record: &HostRecord) -> Result<(), String> {
     if let Some(volume) = &record.data_volume {
         validate_volume_name(volume)?;
     }
-    if let Some(volume) = &record.vault_volume {
+    if let Some(volume) = record.vault_volume() {
         validate_volume_name(volume)?;
     }
     Ok(())
@@ -192,7 +189,6 @@ pub(crate) fn trim_record(host: &mut HostRecord) {
         &mut host.version,
         &mut host.container,
         &mut host.data_volume,
-        &mut host.vault_volume,
     ]
     .into_iter()
     .flatten()
@@ -726,21 +722,8 @@ pub async fn server_info<R: Runtime>(
     id: String,
     app: tauri::AppHandle<R>,
 ) -> Result<HostInfo, AppError> {
-    blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        control::call::<HostInfo, ()>(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
-            HOST_INFO,
-            "host.info",
-            None,
-        )
-        .map_err(AppError::Refused)
-    })
-    .await
+    blocking(move || Target::of(&app, &id)?.call::<HostInfo, ()>(HOST_INFO, "host.info", None))
+        .await
 }
 
 /// The record a pairing makes, before the host said more than its id.
@@ -756,7 +739,6 @@ fn paired_record(host_id: &str, name: &str, address: &str) -> HostRecord {
         context: None,
         container: None,
         data_volume: None,
-        vault_volume: None,
         setup: None,
         run_shape: None,
     }
@@ -865,17 +847,8 @@ fn pair_and_store<R: Runtime>(
             return Err(ControlError::internal(e));
         }
     };
-    if let Ok((host, token, pin, device_id, device_name)) = stored_connection(app, &saved.id) {
-        if let Ok(info) = control::call::<HostInfo, ()>(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
-            HOST_INFO,
-            "host.info",
-            None,
-        ) {
+    if let Ok(target) = Target::of(app, &saved.id) {
+        if let Ok(info) = target.call_typed::<HostInfo, ()>(HOST_INFO, "host.info", None) {
             let now = crate::features::recovery::now_ms() as f64;
             if let Ok(Some(updated)) = store::update_host(&data, &saved.id, |h| {
                 h.version = Some(info.version.clone());
@@ -931,18 +904,11 @@ pub async fn server_logs_tail<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<LogLine>, AppError> {
     blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        control::call::<Vec<LogLine>, LogsTailArgs>(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
+        Target::of(&app, &id)?.call::<Vec<LogLine>, LogsTailArgs>(
             SHORT,
             "logs.tail",
             Some(&LogsTailArgs { target, limit }),
         )
-        .map_err(AppError::Refused)
     })
     .await
 }
@@ -1106,18 +1072,7 @@ pub async fn server_devices_list<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<ServerDevice>, AppError> {
     blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        control::call::<Vec<ServerDevice>, ()>(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
-            SHORT,
-            "devices.list",
-            None,
-        )
-        .map_err(AppError::Refused)
+        Target::of(&app, &id)?.call::<Vec<ServerDevice>, ()>(SHORT, "devices.list", None)
     })
     .await
 }
@@ -1129,18 +1084,11 @@ pub async fn server_devices_revoke<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     blocking(move || {
-        let (host, token, pin, device, device_name) = stored_connection(&app, &id)?;
-        let _: serde_json::Value = control::call(
-            &host.address,
-            &pin,
-            &token,
-            &device,
-            &device_name,
+        let _: serde_json::Value = Target::of(&app, &id)?.call(
             SHORT,
             "devices.revoke",
             Some(&DeviceArgs { device_id }),
-        )
-        .map_err(AppError::Refused)?;
+        )?;
         Ok(())
     })
     .await
@@ -1154,23 +1102,16 @@ pub async fn server_agents_install<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<AgentsInstallReply, AppError> {
     blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
         let cmd = if update {
             "agents.update"
         } else {
             "agents.install"
         };
-        control::call::<AgentsInstallReply, BackendArgs>(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
+        Target::of(&app, &id)?.call::<AgentsInstallReply, BackendArgs>(
             INSTALL,
             cmd,
             Some(&BackendArgs { backend }),
         )
-        .map_err(AppError::Refused)
     })
     .await
 }
@@ -1182,18 +1123,11 @@ pub async fn server_credentials_status<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<bool, AppError> {
     blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        let reply: CredentialsStatusReply = control::call(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
+        let reply: CredentialsStatusReply = Target::of(&app, &id)?.call(
             SHORT,
             "credentials.status",
             Some(&BackendArgs { backend }),
-        )
-        .map_err(AppError::Refused)?;
+        )?;
         Ok(reply.configured)
     })
     .await
@@ -1208,18 +1142,11 @@ pub async fn server_credentials_delete<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<CredentialsDeleteReply, AppError> {
     blocking(move || {
-        let (host, token, pin, device_id, device_name) = stored_connection(&app, &id)?;
-        control::call(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
+        Target::of(&app, &id)?.call::<CredentialsDeleteReply, BackendArgs>(
             CREDENTIALS_PUT,
             "credentials.delete",
             Some(&BackendArgs { backend }),
         )
-        .map_err(AppError::Refused)
     })
     .await
 }
@@ -2882,12 +2809,17 @@ pub(super) enum AskFailed {
 
 impl From<ControlError> for AskFailed {
     fn from(e: ControlError) -> Self {
+        if e.answered {
+            return match e.code {
+                ControlErrorCode::Unavailable => AskFailed::Answered(e),
+                _ => AskFailed::Refused(control_err(e)),
+            };
+        }
         match e.code {
-            ControlErrorCode::Timeout => AskFailed::Again(format!(
+            ControlErrorCode::Timeout | ControlErrorCode::Unavailable => AskFailed::Again(format!(
                 "the server is running but could not be reached at its address: {}",
                 e.message
             )),
-            ControlErrorCode::Unavailable => AskFailed::Answered(e),
             _ => AskFailed::Refused(control_err(e)),
         }
     }
@@ -3044,7 +2976,6 @@ pub async fn server_start_and_pair<R: Runtime>(
             context,
             container: Some(container.clone()),
             data_volume: Some(data_volume),
-            vault_volume,
             setup: Some(setup.clone()),
             // in the same write as the record: a server without it is the user's to update
             run_shape: Some(store::RunShape {
@@ -3135,71 +3066,6 @@ pub async fn server_stop_host<R: Runtime>(
         stop_host_in(&data, &secrets, &id)
     })
     .await
-}
-
-/// Start the stored host's container ([`start_container`]) and wait until its server answers. A
-/// failed start leaves the container: it is the user's, with its logs. `None`: the user stopped it
-/// meanwhile.
-#[tauri::command]
-pub async fn server_start_host<R: Runtime>(
-    id: String,
-    webview: tauri::Webview<R>,
-    app: tauri::AppHandle<R>,
-) -> Result<Option<HostRecord>, AppError> {
-    let window = webview.label().to_string();
-    blocking(move || {
-        let data = app_data(&app)?;
-        let host = stored_host(&data, &id)?;
-        let container = host.container_name().ok_or_else(|| {
-            AppError::Refused("Writer did not set up this server: start it on its machine".into())
-        })?;
-        let context = host.context.as_deref();
-        let start = Start::begin(
-            &app,
-            &window,
-            Operation::Start,
-            context,
-            container,
-            Some(&host),
-        )?;
-        // as it is now that nothing else changes it: an update may just have ended
-        let host = stored_host(&data, &id)?;
-        let up = start_stored(&start, &host);
-        let done = start.end(up.map(|()| host.clone()))?;
-        if done.is_some() {
-            // it runs: an update that failed before is history
-            let _ = store::set_failed_logs(&data, None);
-            // the running client may be in a long pause between two tries
-            restart_host_connection(&app, &id);
-        }
-        Ok(done)
-    })
-    .await
-}
-
-/// The container is started, until the server answers.
-fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(), AppError> {
-    is_not_anothers(&start.docker, host)?;
-    start.progress.at(StartPhase::Start);
-    let restarts = start_container(start, host)?;
-    let (app, id) = (start.app.clone(), host.id.clone());
-    start.wait(StartPhase::OpenVault, restarts, move || {
-        let (host, token, pin, device_id, device_name) =
-            stored_connection(&app, &id).map_err(AskFailed::Refused)?;
-        // any answer will do
-        control::call_typed::<serde_json::Value, ()>(
-            &host.address,
-            &pin,
-            &token,
-            &device_id,
-            &device_name,
-            HOST_INFO,
-            "host.info",
-            None,
-        )
-        .map(|_| ())
-        .map_err(AskFailed::from)
-    })
 }
 
 /// Takes the entry off this computer, and before it what is shown to be the server's own: the

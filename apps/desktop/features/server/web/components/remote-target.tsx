@@ -6,20 +6,17 @@ import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdow
 import { copyText } from "@/lib/copy-text";
 import { errorMessage } from "@/lib/error-message";
 import { openExternal } from "@/lib/link-activation";
+import shared from "@shared/remote-setup-vectors.json";
 import * as ipc from "../ipc";
 import { BUTTON, DANGER, INPUT, LINK, MUTED } from "../lib/ui";
 
 /** The website's page with the same steps by hand (`apps/website/src/docs/pages.ts`). */
 const BY_HAND = "https://writer.computer/docs/server-on-another-machine/";
 
-/** The checks of another machine, in the order they run. */
-const REMOTE_STEPS: readonly { step: ipc.RemoteStep; label: string }[] = [
-  { step: "docker", label: "Docker on this computer" },
-  { step: "ssh", label: "SSH to the machine" },
-  { step: "remote-docker", label: "Docker on the machine" },
-  { step: "context", label: "Docker context" },
-  { step: "verify", label: "Docker through the context" },
-];
+/** The checks of another machine, in the order they run (`shared/remote-setup-vectors.json`). */
+export const REMOTE_STEPS = shared.steps as readonly { step: ipc.RemoteStep; label: string }[];
+/** SSH's own port: the shared default the form starts with. */
+export const DEFAULT_SSH_PORT = shared.defaultPort;
 
 /** How far the last run came: the check it is at, or stopped at. `refused`: it did not begin. */
 interface Checked {
@@ -43,7 +40,7 @@ export function RemoteTarget({
 }) {
   const [host, setHost] = useState("");
   const [user, setUser] = useState("");
-  const [port, setPort] = useState("22");
+  const [port, setPort] = useState(String(DEFAULT_SSH_PORT));
   /** `null`: the host's own name. */
   const [name, setName] = useState<string | null>(null);
   const [checked, setChecked] = useState<Checked | null>(null);
@@ -83,7 +80,7 @@ export function RemoteTarget({
       .catch(() => () => {});
     try {
       if (!mine()) return;
-      const typed = port.trim() === "" ? 22 : Number(port);
+      const typed = port.trim() === "" ? DEFAULT_SSH_PORT : Number(port);
       const done = await ipc.remoteCheck(run, {
         host,
         user,

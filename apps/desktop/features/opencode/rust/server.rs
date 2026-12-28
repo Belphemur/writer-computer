@@ -442,17 +442,17 @@ pub fn min_major() -> u64 {
 /// What is wrong with `found` against `MIN_VERSION`, or `None` when it is supported. A pre-release
 /// of the minimum itself is older than it; a pre-release of a later version is fine.
 pub fn version_issue(found: &str) -> Option<VersionIssue> {
-    let (Some((have, pre)), Some((min, _))) = (parse_version(found), parse_version(MIN_VERSION))
+    let (Some((have, _)), Some((min, _))) = (parse_version(found), parse_version(MIN_VERSION))
     else {
         return Some(VersionIssue::TooOld);
     };
     match have[0].cmp(&min[0]) {
         std::cmp::Ordering::Less => Some(VersionIssue::TooOld),
         std::cmp::Ordering::Greater => Some(VersionIssue::NewerMajor),
-        std::cmp::Ordering::Equal if have < min || (have == min && pre) => {
-            Some(VersionIssue::TooOld)
-        }
-        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Equal => match crate::version::compare(found, MIN_VERSION) {
+            Some(std::cmp::Ordering::Less) => Some(VersionIssue::TooOld),
+            _ => None,
+        },
     }
 }
 

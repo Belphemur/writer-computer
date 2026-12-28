@@ -426,6 +426,71 @@ enum Left {
     New(Made),
 }
 
+/// Start the stored host's container ([`start_container`]) and wait until its server answers. A
+/// failed start leaves the container: it is the user's, with its logs. `None`: the user stopped it
+/// meanwhile.
+#[tauri::command]
+pub async fn server_start_host<R: Runtime>(
+    id: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<Option<HostRecord>, AppError> {
+    let window = webview.label().to_string();
+    blocking(move || {
+        let data = app_data(&app)?;
+        let host = stored_host(&data, &id)?;
+        let container = host.container_name().ok_or_else(|| {
+            AppError::Refused("Writer did not set up this server: start it on its machine".into())
+        })?;
+        let context = host.context.as_deref();
+        let start = Start::begin(
+            &app,
+            &window,
+            Operation::Start,
+            context,
+            container,
+            Some(&host),
+        )?;
+        // as it is now that nothing else changes it: an update may just have ended
+        let host = stored_host(&data, &id)?;
+        let up = start_stored(&start, &host);
+        let done = start.end(up.map(|()| host.clone()))?;
+        if done.is_some() {
+            // it runs: an update that failed before is history
+            let _ = store::set_failed_logs(&data, None);
+            // the running client may be in a long pause between two tries
+            restart_host_connection(&app, &id);
+        }
+        Ok(done)
+    })
+    .await
+}
+
+/// The container is started, until the server answers.
+fn start_stored<R: Runtime>(start: &Start<'_, R>, host: &HostRecord) -> Result<(), AppError> {
+    is_not_anothers(&start.docker, host)?;
+    start.progress.at(StartPhase::Start);
+    let restarts = start_container(start, host)?;
+    let (app, id) = (start.app.clone(), host.id.clone());
+    start.wait(StartPhase::OpenVault, restarts, move || {
+        let (host, token, pin, device_id, device_name) =
+            stored_connection(&app, &id).map_err(AskFailed::Refused)?;
+        // any answer will do
+        control::call_typed::<serde_json::Value, ()>(
+            &host.address,
+            &pin,
+            &token,
+            &device_id,
+            &device_name,
+            HOST_INFO,
+            "host.info",
+            None,
+        )
+        .map(|_| ())
+        .map_err(AskFailed::from)
+    })
+}
+
 #[tauri::command]
 pub async fn server_update_info<R: Runtime>(
     id: String,

@@ -806,11 +806,6 @@ export type HostRecord = {
 	container?: string | null,
 	/**  Named data volume (defaults to `writer-data`), for "Remove host" with volume deletion. */
 	dataVolume?: string | null,
-	/**
-	 *  Named vault volume (absent when the vault is a bind-mounted host folder), for "Remove
-	 *  host" with volume deletion.
-	 */
-	vaultVolume?: string | null,
 	/**  How this desktop made the container; absent for a server the user set up. */
 	runShape?: RunShape | null,
 	/**

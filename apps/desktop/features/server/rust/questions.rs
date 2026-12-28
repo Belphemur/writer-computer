@@ -93,7 +93,7 @@ fn what_goes(host: &HostRecord, delete_volumes: bool, behind: &Behind) -> String
 /// That `volumes` go, and what is lost with them. A setup takes a volume that is there already, and
 /// nothing records that it was: the question says that this goes too.
 fn deleted(host: &HostRecord, volumes: &str) -> String {
-    if host.vault_volume.is_some() {
+    if host.vault_volume().is_some() {
         format!("This deletes {volumes} for good, with the notes in its vault and the agent logins, and with everything they held before this server was set up.")
     } else {
         format!("This deletes {volumes} for good, with the agent logins and everything it held before this server was set up. The folder of its vault is kept.")
@@ -154,7 +154,7 @@ fn waiting(chats: &WaitingChats) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::store::AwayChats;
+    use super::super::store::{AwayChats, RunShape};
     use super::*;
 
     fn host(container: bool) -> HostRecord {
@@ -219,7 +219,12 @@ mod tests {
         let none = chats(0, &[]);
         let mut with_vault = with_folder;
         // a volume the user already had
-        with_vault.vault_volume = Some("notes-archive".into());
+        with_vault.run_shape = Some(RunShape {
+            vault_source: "notes-archive".into(),
+            bind: "127.0.0.1".into(),
+            port: 8443,
+            image: "example.test/writer:1".into(),
+        });
         let notes = says(
             remove(&with_vault, &none, true, &Behind::Own),
             &["This deletes the volumes writer-data and notes-archive for good, with the notes in its vault and the agent logins, and with everything they held before this server was set up."],

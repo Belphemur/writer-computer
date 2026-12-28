@@ -119,9 +119,12 @@ impl ControlClient {
             }
             ControlFrame::PairIssued(issued) => Ok(Connected::PairIssued { client, issued }),
             ControlFrame::Reply(Reply {
-                outcome: Err(error),
+                outcome: Err(mut error),
                 ..
-            }) => Err(error),
+            }) => {
+                error.answered = true;
+                Err(error)
+            }
             _ => Err(ControlError::bad_request("unexpected answer to Hello")),
         }
     }
@@ -178,7 +181,12 @@ impl ControlClient {
                         id: rid,
                         to: ReplyTo::Call,
                         outcome,
-                    }) if rid == id => return outcome,
+                    }) if rid == id => {
+                        return outcome.map_err(|mut error| {
+                            error.answered = true;
+                            error
+                        })
+                    }
                     ControlFrame::Ping(Ping { nonce }) => {
                         self.write(ControlFrame::Pong(Pong { nonce })).await?;
                     }
@@ -186,8 +194,11 @@ impl ControlClient {
                     ControlFrame::Reply(Reply {
                         id: 0,
                         to: ReplyTo::Call,
-                        outcome: Err(error),
-                    }) => return Err(error),
+                        outcome: Err(mut error),
+                    }) => {
+                        error.answered = true;
+                        return Err(error);
+                    }
                     ControlFrame::Reply(_)
                     | ControlFrame::Subscribed(_)
                     | ControlFrame::Event(_) => {}
@@ -238,8 +249,11 @@ impl ControlClient {
                     ControlFrame::Reply(Reply {
                         id: 0,
                         to: ReplyTo::Call,
-                        outcome: Err(error),
-                    }) => return Err(error),
+                        outcome: Err(mut error),
+                    }) => {
+                        error.answered = true;
+                        return Err(error);
+                    }
                     ControlFrame::Reply(_)
                     | ControlFrame::Subscribed(_)
                     | ControlFrame::Event(_) => {}
@@ -297,8 +311,11 @@ impl ControlClient {
                     ControlFrame::Reply(Reply {
                         id: 0,
                         to: ReplyTo::Call,
-                        outcome: Err(error),
-                    }) => return Err(error),
+                        outcome: Err(mut error),
+                    }) => {
+                        error.answered = true;
+                        return Err(error);
+                    }
                     ControlFrame::Reply(_)
                     | ControlFrame::Subscribed(_)
                     | ControlFrame::Event(_) => {}

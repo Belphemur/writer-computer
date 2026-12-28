@@ -25,6 +25,10 @@ pub use crate::ipc::protocol::ErrorCode as ControlErrorCode;
 pub struct ControlError {
     pub code: ControlErrorCode,
     pub message: String,
+    /// Whether this error was an answer from the host (true), rather than a failure to reach
+    /// it (false). Never on the wire; the client sets it when a `Reply` carries it.
+    #[serde(skip)]
+    pub answered: bool,
 }
 
 impl ControlError {
@@ -32,6 +36,7 @@ impl ControlError {
         Self {
             code,
             message: message.into(),
+            answered: false,
         }
     }
 
@@ -76,6 +81,7 @@ impl From<IpcError> for ControlError {
         Self {
             code: error.code,
             message: error.message,
+            answered: false,
         }
     }
 }

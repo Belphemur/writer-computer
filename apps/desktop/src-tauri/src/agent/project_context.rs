@@ -39,7 +39,7 @@ const FETCH_ROWS_WIDE: usize = 5_000;
 /// Rows fetched for a note source (matches of one file name).
 const NOTE_ROWS: usize = 200;
 /// The first CLI version where the `AGENTS.md` fallback was verified (spec A.6).
-pub const VERIFIED_CLI: (u32, u32, u32) = (2, 1, 325);
+pub const VERIFIED_CLI: &str = "2.1.325";
 
 // -------------------------------------------------------------------------------------------
 // Index port
@@ -823,14 +823,7 @@ pub enum InjectMode {
 pub fn cli_is_older(version: Option<&str>) -> bool {
     let Some(v) = version else { return false };
     let first = v.split_whitespace().next().unwrap_or("");
-    let nums: Vec<u32> = first
-        .split('.')
-        .map_while(|p| p.parse::<u32>().ok())
-        .collect();
-    if nums.len() < 3 {
-        return false;
-    }
-    (nums[0], nums[1], nums[2]) < VERIFIED_CLI
+    crate::version::compare_release(first, VERIFIED_CLI) == Some(std::cmp::Ordering::Less)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]

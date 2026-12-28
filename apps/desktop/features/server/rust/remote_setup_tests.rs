@@ -83,6 +83,29 @@ fn run(remote: &Remote) -> (RemoteCheck, Vec<RemoteStep>) {
     (done, steps.into_inner().unwrap())
 }
 
+/// The shared remote-setup data (`shared/remote-setup-vectors.json`) is the one source of the
+/// checks' order and SSH's default port for both Rust and the dialog.
+#[test]
+fn the_shared_spec_pins_the_check_order_labels_and_default_port() {
+    let spec = super::remote_setup::setup_spec();
+    assert_eq!(spec.default_port, 22);
+    assert_eq!(
+        spec.steps.iter().map(|s| s.step).collect::<Vec<_>>(),
+        [
+            RemoteStep::Docker,
+            RemoteStep::Ssh,
+            RemoteStep::RemoteDocker,
+            RemoteStep::Context,
+            RemoteStep::Verify,
+        ]
+    );
+    assert!(spec.steps.iter().all(|s| !s.label.trim().is_empty()));
+    let _fakes = Fakes::new("", NO_CONTEXT);
+    let (done, heard) = run(&homeserver(spec.default_port));
+    assert!(done.failure.is_none(), "{:?}", done.failure);
+    assert_eq!(heard, spec.steps.iter().map(|s| s.step).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_machine_that_works_ends_with_a_verified_context() {
     let fakes = Fakes::new("", NO_CONTEXT);

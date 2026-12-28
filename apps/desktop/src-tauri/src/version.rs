@@ -36,27 +36,42 @@ fn pre_release_order(a: &str, b: &str) -> Ordering {
     suffix(a).map(parts).cmp(&suffix(b).map(parts))
 }
 
+/// The one ordering of two versions: a pre-release comes before its release, then parts compare
+/// naturally (`rc.2` before `rc.10`), and a `+build` suffix is ignored. `None` when either cannot
+/// be read.
+pub fn compare(a: &str, b: &str) -> Option<Ordering> {
+    let (Some((a_core, a_pre)), Some((b_core, b_pre))) = (parse(a), parse(b)) else {
+        return None;
+    };
+    Some(match a_core.cmp(&b_core).then(b_pre.cmp(&a_pre)) {
+        Ordering::Equal => pre_release_order(a, b),
+        order => order,
+    })
+}
+
+/// The ordering of two releases only: pre-release and build suffixes are ignored (a server says
+/// its release without the `-rc.1` its image is tagged with). `None` when either cannot be read.
+pub fn compare_release(a: &str, b: &str) -> Option<Ordering> {
+    let (Some((a_core, _)), Some((b_core, _))) = (parse(a), parse(b)) else {
+        return None;
+    };
+    Some(a_core.cmp(&b_core))
+}
+
 /// Whether `found` is an older version than `other`. One that cannot be read is not said to be.
 pub fn is_older(found: &str, other: &str) -> bool {
-    let (Some((a, a_pre)), Some((b, b_pre))) = (parse(found), parse(other)) else {
-        return false;
-    };
-    // a pre-release comes before its release
-    match a.cmp(&b).then(b_pre.cmp(&a_pre)) {
-        Ordering::Equal => pre_release_order(found, other) == Ordering::Less,
-        order => order == Ordering::Less,
-    }
+    compare(found, other) == Some(Ordering::Less)
 }
 
 /// Whether `found` is of a later release than `other`, whatever pre-release either is: a server
 /// says its release without the `-rc.1` its image is tagged with.
 pub fn is_later_release(found: &str, other: &str) -> bool {
-    matches!((parse(found), parse(other)), (Some((a, _)), Some((b, _))) if a > b)
+    compare_release(found, other) == Some(Ordering::Greater)
 }
 
 /// Whether both are of one release, whatever pre-release either is. One that cannot be read is not.
 pub fn is_same_release(a: &str, b: &str) -> bool {
-    matches!((parse(a), parse(b)), (Some((a, _)), Some((b, _))) if a == b)
+    compare_release(a, b) == Some(Ordering::Equal)
 }
 
 #[cfg(test)]
@@ -97,5 +112,41 @@ mod tests {
         for (a, b) in [("0.17.1", "0.17.0"), ("0.16.0", "0.17.0"), ("dev", "dev")] {
             assert!(!is_same_release(a, b), "{a} {b}");
         }
+    }
+
+    /// The one shared table of orderings: pre-release, build metadata and plain releases. The
+    /// callers (agent version probes, project instructions, OpenCode's minimum) all compare
+    /// through these functions.
+    #[test]
+    fn the_one_ordering_covers_pre_release_and_build_tags() {
+        for (a, b, full, release) in [
+            ("1.0.0", "1.0.1", Ordering::Less, Ordering::Less),
+            ("1.10.0", "1.9.0", Ordering::Greater, Ordering::Greater),
+            ("2.0.0-rc.1", "2.0.0", Ordering::Less, Ordering::Equal),
+            ("2.0.0-rc.2", "2.0.0-rc.10", Ordering::Less, Ordering::Equal),
+            (
+                "2.0.0-beta.1",
+                "2.0.0-rc.1",
+                Ordering::Less,
+                Ordering::Equal,
+            ),
+            (
+                "2.0.0+build.1",
+                "2.0.0+build.2",
+                Ordering::Equal,
+                Ordering::Equal,
+            ),
+            ("v2.0.0", "2.0.0-rc.1", Ordering::Greater, Ordering::Equal),
+            ("2.0.0-rc.1", "2.0.1-rc.1", Ordering::Less, Ordering::Less),
+        ] {
+            assert_eq!(compare(a, b), Some(full), "{a} vs {b}");
+            assert_eq!(compare_release(a, b), Some(release), "{a} vs {b}");
+            assert_eq!(is_older(a, b), full == Ordering::Less, "{a} vs {b}");
+            assert_eq!(is_later_release(a, b), release == Ordering::Greater);
+            assert_eq!(is_same_release(a, b), release == Ordering::Equal);
+            assert_eq!(compare(b, a), Some(full.reverse()), "{b} vs {a}");
+        }
+        assert_eq!(compare("dev", "1.0.0"), None);
+        assert_eq!(compare_release("dev", "1.0.0"), None);
     }
 }

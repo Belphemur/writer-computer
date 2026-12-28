@@ -444,10 +444,19 @@ pub(super) fn record_with(
         context: Some("default".into()),
         container: container.map(str::to_string),
         data_volume: data_volume.map(str::to_string),
-        vault_volume: None,
         run_shape: None,
         setup: container.map(|_| SETUP.to_string()),
     }
+}
+
+/// Gives a test record a named vault volume through its one source, `RunShape.vault_source`.
+fn with_vault_volume(rec: &mut store::HostRecord, volume: &str) {
+    rec.run_shape = Some(store::RunShape {
+        vault_source: volume.into(),
+        bind: "127.0.0.1".into(),
+        port: 8443,
+        image: "example.test/writer:1".into(),
+    });
 }
 
 /// MEDIUM 1: Docker's `"default"` context is the same target as no context, folded wherever
@@ -601,7 +610,7 @@ exit 0
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
-    rec.vault_volume = Some("writer-vault".into());
+    with_vault_volume(&mut rec, "writer-vault");
     store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
     store::upsert(data.path(), rec).unwrap();
     commands::stop_host_in(data.path(), &secrets, "host-1").unwrap();
@@ -626,7 +635,7 @@ exit 0
     DockerOverrideGuard::docker_is(&docker2);
     let (data2, secrets2) = temp_hosts();
     let mut rec2 = record_with("host-2", Some("writer-server"), Some("writer-data"));
-    rec2.vault_volume = Some("writer-vault".into());
+    with_vault_volume(&mut rec2, "writer-vault");
     store::store_host_secret(&secrets2, &rec2.host_id, "tok", "pin").unwrap();
     store::upsert(data2.path(), rec2).unwrap();
     let err = remove_now(data2.path(), &secrets2, "host-2", true).unwrap_err();
@@ -1418,7 +1427,6 @@ fn paired_record_validates_host_supplied_fields_before_storing() {
                 context: None,
                 container: Some("writer-server".into()),
                 data_volume: Some("writer-data".into()),
-                vault_volume: Some("writer-vault".into()),
                 setup: Some(SETUP.into()),
                 run_shape: None,
             },
@@ -1543,7 +1551,7 @@ fn remove_with_delete_volumes_removes_both_named_volumes_but_no_bind_path() {
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
-    rec.vault_volume = Some("writer-vault".into());
+    with_vault_volume(&mut rec, "writer-vault");
     store::store_host_secret(&secrets, &rec.host_id, "tok", "pin").unwrap();
     store::upsert(data.path(), rec).unwrap();
     remove_now(data.path(), &secrets, "host-1", true).unwrap();
@@ -4614,9 +4622,11 @@ impl ControlStub {
                                         return;
                                     }
                                     let info_error = *info_error_thread.lock().unwrap();
-                                    let outcome = if cmd == "host.info" && info_error.is_some() {
+                                    let outcome = if let (true, Some(why)) =
+                                        (cmd == "host.info", info_error)
+                                    {
                                         Err(crate::control::protocol::ControlError::unavailable(
-                                            info_error.unwrap(),
+                                            why,
                                         ))
                                     } else if cmd == "ownership.give" {
                                         give.wire()
@@ -6585,7 +6595,7 @@ fn a_start_is_the_only_one_and_says_what_it_is_doing() {
         let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
         sink.lock().unwrap().push(v);
     });
-    let first = tauri::async_runtime::spawn(commands::server_start_host(
+    let first = tauri::async_runtime::spawn(super::update::server_start_host(
         "host-1".into(),
         window.as_ref().clone(),
         m.app.handle().clone(),
@@ -7337,7 +7347,7 @@ fn a_stop_ends_the_start_of_a_stored_server() {
         let m = Moving::new(true);
         m.in_docker();
         let window = m.app.get_webview_window("main").unwrap();
-        let start = tauri::async_runtime::spawn(commands::server_start_host(
+        let start = tauri::async_runtime::spawn(super::update::server_start_host(
             "host-1".into(),
             window.as_ref().clone(),
             m.app.handle().clone(),
@@ -7375,7 +7385,7 @@ fn nothing_else_is_done_to_a_server_that_starts() {
     let m = Moving::new(true);
     m.in_docker();
     let window = m.app.get_webview_window("main").unwrap();
-    let start = tauri::async_runtime::spawn(commands::server_start_host(
+    let start = tauri::async_runtime::spawn(super::update::server_start_host(
         "host-1".into(),
         window.as_ref().clone(),
         m.app.handle().clone(),
@@ -7992,7 +8002,7 @@ esac"#,
             .push(serde_json::to_value(&rows[0]).unwrap()["operation"].clone());
     });
     let handle = m.app.handle().clone();
-    let start = commands::server_start_host("host-1".into(), m.webview(), handle.clone());
+    let start = super::update::server_start_host("host-1".into(), m.webview(), handle.clone());
     let stop = commands::server_stop_host("host-1".into(), handle.clone());
     let remove = commands::server_remove_host("host-1".into(), false, m.webview(), handle.clone());
     let forget = commands::server_host_remove("host-1".into(), m.webview(), handle);
@@ -8074,7 +8084,7 @@ fn in_place(id: &str, name: &str, context: &str, setup: &str) -> store::HostReco
     let mut host = record_with(id, Some("writer-server"), Some("writer-data"));
     host.name = name.into();
     host.context = Some(context.into());
-    host.vault_volume = Some("writer-vault".into());
+    with_vault_volume(&mut host, "writer-vault");
     host.setup = Some(setup.into());
     host
 }
@@ -8140,9 +8150,13 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
                 context: Some(context.into()),
                 container: Some("writer-server".into()),
                 data_volume: Some("writer-data".into()),
-                vault_volume: Some("writer-vault".into()),
                 setup: Some("setup-b".into()),
-                run_shape: None,
+                run_shape: Some(store::RunShape {
+                    vault_source: "writer-vault".into(),
+                    bind: "127.0.0.1".into(),
+                    port: 8443,
+                    image: "example.test/writer:1".into(),
+                }),
             },
             None,
         )

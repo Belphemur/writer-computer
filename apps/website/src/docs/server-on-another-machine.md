@@ -85,7 +85,9 @@ Writer does not encrypt this data. It is as protected as that machine's disk, so
 
 When this computer has a newer Writer, a server that Writer set up shows **Update** in Settings > Server. Writer replaces the container and keeps the volumes and the pairing. If the new version does not start, Writer starts the old one again. If Writer was closed in the middle and the container is gone, **Start** makes it again, unless the server's data is not on that Docker machine or the server still answers from somewhere else.
 
-Writer does not update a server you started yourself. It only tells you that a newer version exists.
+An update is refused while an agent is working on that server: wait for the turn to finish, or stop it, then update.
+
+Writer does not update a server you started yourself. It only tells you that a newer version exists, and a server with an image of your own shows no version line at all.
 
 ## If something fails
 

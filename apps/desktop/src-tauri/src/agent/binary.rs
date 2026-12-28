@@ -246,21 +246,23 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The numbers of a version, a suffix left out (the comparisons below are of releases).
-fn numeric(v: &str) -> Vec<u64> {
-    let core = &v[..v.find(['-', '+']).unwrap_or(v.len())];
-    core.split('.').map(|p| p.parse().unwrap_or(0)).collect()
-}
-
-/// `true` only for a known version older than the verified one.
+/// `true` only for a known version older than the verified one (releases only: a pre-release of
+/// the verified release is not older here).
 pub fn is_older_than_verified(version: Option<&str>) -> bool {
-    version.is_some_and(|v| numeric(v) < numeric(VERIFIED_VERSION))
+    version.is_some_and(|v| {
+        crate::version::compare_release(v, VERIFIED_VERSION) == Some(std::cmp::Ordering::Less)
+    })
 }
 
 /// `true` only for a known version that is not older than [`HOOK_VERIFIED_VERSION`]: the CLI the
 /// hook was verified against, or a newer one. An unknown version is not trusted with it.
 pub fn can_run_hook(version: Option<&str>) -> bool {
-    version.is_some_and(|v| numeric(v) >= numeric(HOOK_VERIFIED_VERSION))
+    version.is_some_and(|v| {
+        matches!(
+            crate::version::compare_release(v, HOOK_VERIFIED_VERSION),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        )
+    })
 }
 
 type ProbeKey = (PathBuf, ProgramFile);

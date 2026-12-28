@@ -435,7 +435,7 @@ fn an_update_is_refused_while_a_turn_runs_or_nobody_can_tell() {
 #[test]
 fn a_server_that_answers_unavailable_is_not_made_again() {
     let s = Setup::new("");
-    s.lose_container();
+    s.runs_elsewhere();
     s.server_says_unavailable("too many calls are running");
     s.assert_not_made_again("This server still runs");
 }
@@ -928,7 +928,6 @@ fn a_paired_server_is_stored_with_its_run_shape() {
             context: known.context.clone(),
             container: known.container.clone(),
             data_volume: known.data_volume.clone(),
-            vault_volume: None,
             setup: Some("another-setup".into()),
             run_shape: known.run_shape.clone(),
         },

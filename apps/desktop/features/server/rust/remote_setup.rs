@@ -17,14 +17,42 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{Emitter, Runtime};
 
 /// Which check runs now, for the window that asked.
 pub(crate) const REMOTE_PROGRESS: &str = "server:remote-progress";
+
+/// The shared description of the checks (same data the dialog reads): their order, labels and
+/// SSH's own default port.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteSetupSpec {
+    pub(crate) default_port: u16,
+    pub(crate) steps: Vec<RemoteSetupStep>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RemoteSetupStep {
+    pub(crate) step: RemoteStep,
+    #[allow(dead_code)]
+    pub(crate) label: String,
+}
+
+pub(crate) fn setup_spec() -> &'static RemoteSetupSpec {
+    static SPEC: OnceLock<RemoteSetupSpec> = OnceLock::new();
+    SPEC.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/remote-setup-vectors.json"))
+            .expect("shared/remote-setup-vectors.json")
+    })
+}
+
 /// SSH's own port: left out of every command and address, so the user's SSH config can name
 /// another one for the machine.
-const SSH_PORT: u16 = 22;
+fn ssh_port() -> u16 {
+    setup_spec().default_port
+}
 /// More than SSH's own `ConnectTimeout`, so its reason comes first.
 const SSH_LIMIT: Duration = Duration::from_secs(30);
 /// Docker's CLI opens an SSH connection of its own.
@@ -45,7 +73,7 @@ pub struct RemoteInput {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteStep {
     Docker,
@@ -114,28 +142,19 @@ pub(crate) struct Remote {
     name: String,
 }
 
-/// Letters, digits and `extra`, with a letter or a digit first: never an option, a path, a list
-/// separator or anything a shell reads.
-fn plain_word(value: &str, max: usize, extra: &[char], what: &str) -> Result<String, String> {
-    let value = value.trim();
-    let word = |c: char| c.is_ascii_alphanumeric();
-    if value.is_empty() {
-        return Err(format!("Enter the {what}"));
-    }
-    if value.len() > max
-        || !value.starts_with(word)
-        || !value.chars().all(|c| word(c) || extra.contains(&c))
-    {
-        return Err(format!("This {what} cannot be used"));
-    }
-    Ok(value.to_string())
-}
-
 impl Remote {
     pub(crate) fn new(input: &RemoteInput) -> Result<Self, String> {
-        let host = plain_word(&input.host, 253, &['.', '-', '_'], "host")?;
-        let user = plain_word(&input.user, 64, &['.', '-', '_'], "user")?;
-        let name = plain_word(&input.name, 64, &['.', '-', '_'], "name")?;
+        let plain = |value: &str, max: usize, what: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(format!("Enter the {what}"));
+            }
+            commands::plain_name(value, max, &['.', '-', '_'])
+                .ok_or_else(|| format!("This {what} cannot be used"))
+        };
+        let host = plain(&input.host, 253, "host")?;
+        let user = plain(&input.user, 64, "user")?;
+        let name = plain(&input.name, 64, "name")?;
         if input.port == 0 {
             return Err("The port must be between 1 and 65535".into());
         }
@@ -156,16 +175,18 @@ impl Remote {
     }
 
     fn port_args(&self) -> Vec<String> {
-        match self.port {
-            SSH_PORT => Vec::new(),
-            port => vec!["-p".into(), port.to_string()],
+        if self.port == ssh_port() {
+            Vec::new()
+        } else {
+            vec!["-p".into(), self.port.to_string()]
         }
     }
 
     pub(crate) fn endpoint(&self) -> String {
-        match self.port {
-            SSH_PORT => format!("ssh://{}", self.login()),
-            port => format!("ssh://{}:{port}", self.login()),
+        if self.port == ssh_port() {
+            format!("ssh://{}", self.login())
+        } else {
+            format!("ssh://{}:{}", self.login(), self.port)
         }
     }
 
@@ -208,9 +229,10 @@ impl Remote {
             .collect::<Vec<_>>()
             .join(" ");
         // as SSH's list of known hosts writes it; the quotes are for the shell the user pastes it in
-        let known = match self.port {
-            SSH_PORT => self.host.clone(),
-            port => format!("\"[{}]:{port}\"", self.host),
+        let known = if self.port == ssh_port() {
+            self.host.clone()
+        } else {
+            format!("\"[{}]:{}\"", self.host, self.port)
         };
         let create = format!("docker {}", self.create_args().join(" "));
         text.replace("{connect}", &connect)
@@ -516,46 +538,56 @@ fn run_checks(
             step,
         })
     };
-    begin(RemoteStep::Docker, None)?.docker()?;
-
-    let run = begin(RemoteStep::Ssh, None)?;
-    run.ok(run.ssh(), &remote.ssh_args("true"), SSH_LIMIT)?;
-
-    let run = begin(RemoteStep::RemoteDocker, None)?;
-    run.ok(run.ssh(), &remote.ssh_args(REMOTE_DOCKER), SSH_LIMIT)?;
-
-    let run = begin(RemoteStep::Context, None)?;
-    let inspect = context_endpoint_args(&remote.name);
-    let found = run.output(run.docker(), &inspect, DOCKER_LIMIT)?;
-    if !found.ok() {
-        // it does not exist, or Docker says why it cannot be made: `create` never replaces one
-        let made = run.output(run.docker(), &remote.create_args(), DOCKER_LIMIT);
-        if made.as_ref().map_or_else(|_| run.made_anyway(), Output::ok) {
-            done.created = Some(remote.name.clone());
+    for step in setup_spec().steps.iter().map(|s| s.step) {
+        match step {
+            RemoteStep::Docker => {
+                begin(RemoteStep::Docker, None)?.docker()?;
+            }
+            RemoteStep::Ssh => {
+                let run = begin(RemoteStep::Ssh, None)?;
+                run.ok(run.ssh(), &remote.ssh_args("true"), SSH_LIMIT)?;
+            }
+            RemoteStep::RemoteDocker => {
+                let run = begin(RemoteStep::RemoteDocker, None)?;
+                run.ok(run.ssh(), &remote.ssh_args(REMOTE_DOCKER), SSH_LIMIT)?;
+            }
+            RemoteStep::Context => {
+                let run = begin(RemoteStep::Context, None)?;
+                let inspect = context_endpoint_args(&remote.name);
+                let found = run.output(run.docker(), &inspect, DOCKER_LIMIT)?;
+                if !found.ok() {
+                    // it does not exist, or Docker says why it cannot be made: `create` never replaces one
+                    let made = run.output(run.docker(), &remote.create_args(), DOCKER_LIMIT);
+                    if made.as_ref().map_or_else(|_| run.made_anyway(), Output::ok) {
+                        done.created = Some(remote.name.clone());
+                    }
+                    let made = made?;
+                    if !made.ok() {
+                        return Err(failure_of(remote, run.step, &made).into());
+                    }
+                } else if !same_endpoint(&found.stdout, &remote.endpoint()) {
+                    return Err(explain(remote, run.step, NAME_TAKEN, String::new()).into());
+                }
+            }
+            RemoteStep::Verify => {
+                let run = begin(RemoteStep::Verify, done.created.as_deref())?;
+                let mut info = vec!["--context".to_string(), remote.name.clone()];
+                info.extend(docker_info_args());
+                let info = run.ok(run.docker(), &info, OVER_SSH_LIMIT)?;
+                // some Docker versions end well with nothing to say when the machine did not answer
+                if info.stdout.trim().trim_matches('|').is_empty() {
+                    return Err(failure_of(remote, run.step, &info).into());
+                }
+                done.warning = image_unsupported_on(&info.stdout);
+                done.context = Some(DockerContext {
+                    name: remote.name.clone(),
+                    current: false,
+                    endpoint: Some(remote.endpoint()),
+                    local: false,
+                });
+            }
         }
-        let made = made?;
-        if !made.ok() {
-            return Err(failure_of(remote, run.step, &made).into());
-        }
-    } else if !same_endpoint(&found.stdout, &remote.endpoint()) {
-        return Err(explain(remote, run.step, NAME_TAKEN, String::new()).into());
     }
-
-    let run = begin(RemoteStep::Verify, done.created.as_deref())?;
-    let mut info = vec!["--context".to_string(), remote.name.clone()];
-    info.extend(docker_info_args());
-    let info = run.ok(run.docker(), &info, OVER_SSH_LIMIT)?;
-    // some Docker versions end well with nothing to say when the machine did not answer
-    if info.stdout.trim().trim_matches('|').is_empty() {
-        return Err(failure_of(remote, run.step, &info).into());
-    }
-    done.warning = image_unsupported_on(&info.stdout);
-    done.context = Some(DockerContext {
-        name: remote.name.clone(),
-        current: false,
-        endpoint: Some(remote.endpoint()),
-        local: false,
-    });
     Ok(())
 }
 
