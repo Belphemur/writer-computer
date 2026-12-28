@@ -636,6 +636,30 @@ fn the_answered_version_rule_depends_on_the_image_tag() {
     assert!(!answered_is_ours(&release, "0.16.1", "0.16.0+abc"));
 }
 
+/// A `:dev` image host whose server reports a later release is refused before any pull, like any
+/// other ahead server: a dev tag is never used to downgrade a newer release.
+#[test]
+fn a_dev_image_host_that_is_ahead_of_this_app_is_left_alone() {
+    let s = Setup::new("");
+    let dev = "ghcr.io/belphemur/writer-server:dev";
+    store::update_host(&s.data(), "host-1", |h| {
+        h.run_shape.as_mut().unwrap().image = dev.into();
+    })
+    .unwrap();
+    std::fs::write(s.dir.path().join("image"), format!("{dev}\n")).unwrap();
+    let before = s.host();
+    *s.stub.info.lock().unwrap() = Some(info(&before.host_id, "999.0.0", Some(false)));
+    let err = s.update().unwrap_err();
+    assert!(err.contains("newer Writer than this app"), "{err}");
+    assert!(!s.log().contains("pull"), "{}", s.log());
+    s.assert_untouched();
+    assert_eq!(s.host(), before);
+    // once the record knows the answered version, nothing is offered either
+    call(&s.app, "server_test_connection", json!({"id": "host-1"})).unwrap();
+    let offered = call(&s.app, "server_update_info", json!({"id": "host-1"})).unwrap();
+    assert_eq!(offered, json!({"managed": true, "available": null}));
+}
+
 #[test]
 fn a_server_that_is_ahead_of_this_app_is_left_alone() {
     let s = Setup::new("");

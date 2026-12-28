@@ -10,6 +10,21 @@ import { parse as parseYaml } from "yaml";
 const ROOT = join(import.meta.dirname, "../../..");
 const release = await import(join(ROOT, "scripts/release.mjs"));
 
+// A tag list as a workflow/action input carries it: one tag per line.
+const parsedTags = (value: string) =>
+  value
+    .split("\n")
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+const latestTagLine = /(^|\n)\s*latest\s*($|\n)/;
+const carriesLatestTag = (value: unknown): boolean => {
+  if (typeof value === "string")
+    return value === "latest" || value.includes(":latest") || latestTagLine.test(value);
+  if (Array.isArray(value)) return value.some(carriesLatestTag);
+  if (value && typeof value === "object") return Object.values(value).some(carriesLatestTag);
+  return false;
+};
+
 const files = (version: string) => ({
   tauriConf: JSON.stringify({ version }),
   cargoToml: `[package]\nname = "desktop"\nversion = "${version}"\nedition = "2021"\n\n[dependencies]\nserde = { version = "1" }\n`,
@@ -509,8 +524,9 @@ describe("server image container verification", () => {
     const buildImage = image.steps.find(
       (step) => step.uses === "./.github/actions/build-server-image",
     );
-    expect(buildImage?.with?.tags).toContain("steps.tag.outputs.version");
-    expect(JSON.stringify(image)).not.toContain(":latest");
+    expect(parsedTags(buildImage?.with?.tags ?? "")).toEqual(["${{ steps.tag.outputs.version }}"]);
+    expect(latestTagLine.test(buildImage?.with?.tags ?? "")).toBe(false);
+    expect(carriesLatestTag(image)).toBe(false);
     expect(JSON.stringify(image)).not.toContain("docker push");
   });
 
@@ -545,7 +561,14 @@ describe("server image container verification", () => {
     const push = steps[pushIndex];
     expect(push?.run).toContain('docker push "${IMAGE}:${tag}"');
     expect(JSON.stringify(steps.slice(0, pushIndex))).not.toContain("docker push");
-    expect(JSON.stringify(action)).not.toContain(":latest");
+    expect(carriesLatestTag(action)).toBe(false);
+  });
+
+  test("the latest tag guard rejects bare and image latest tags", () => {
+    expect(carriesLatestTag("dev\nlatest")).toBe(true);
+    expect(carriesLatestTag("ghcr.io/belphemur/writer-server:latest")).toBe(true);
+    expect(carriesLatestTag(["dev", "latest"])).toBe(true);
+    expect(carriesLatestTag("dev\nlatest-dev")).toBe(false);
   });
 
   test("dev-image.yml runs only after a green default-branch CI push and pushes the dev tags", () => {
@@ -593,9 +616,10 @@ describe("server image container verification", () => {
     const sha = job.steps.find((step) => step.id === "sha");
     expect(sha?.run).toContain("git rev-parse --short=7 HEAD");
     const action = job.steps.find((step) => step.uses === "./.github/actions/build-server-image");
-    expect(action?.with?.tags).toContain("dev");
-    expect(action?.with?.tags).toContain("dev-${{ steps.sha.outputs.short }}");
-    expect(JSON.stringify(job)).not.toContain(":latest");
+    const tags = action?.with?.tags ?? "";
+    expect(parsedTags(tags)).toEqual(["dev", "dev-${{ steps.sha.outputs.short }}"]);
+    expect(latestTagLine.test(tags)).toBe(false);
+    expect(carriesLatestTag(job)).toBe(false);
   });
 
   test("only the release build sets the build version ref; dev builds leave it unset", () => {

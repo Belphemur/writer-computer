@@ -59,10 +59,6 @@ fn report_panic(feature: Option<&'static str>, fail: impl FnOnce(&'static str)) 
 
 // The four app-state reads of the IPC host, generic over the runtime so the test runtime can
 // exercise them.
-fn app_version_of<R: tauri::Runtime>(_app: &AppHandle<R>) -> String {
-    crate::version::build_version().to_string()
-}
-
 fn data_dir_of<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     app.path().app_data_dir().ok()
 }
@@ -106,7 +102,7 @@ impl<R: tauri::Runtime> TauriIpcHost<R> {
 
 impl<R: tauri::Runtime> Host for TauriIpcHost<R> {
     fn app_version(&self) -> String {
-        app_version_of(&self.app)
+        crate::version::build_version().to_string()
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
@@ -333,7 +329,7 @@ mod tests {
     #[test]
     fn the_ipc_host_answers_the_same_with_and_without_features_installed() {
         let app = tauri::test::mock_app();
-        let version = app_version_of(app.handle());
+        let version = crate::version::build_version().to_string();
         let data_dir = data_dir_of(app.handle());
         let secrets_none = secrets_of(app.handle()).is_none();
         assert!(points_of(app.handle()).is_none());
@@ -344,7 +340,7 @@ mod tests {
             crate::features::HostKind::Desktop,
         ));
         app.manage(Arc::clone(&features));
-        assert_eq!(app_version_of(app.handle()), version);
+        assert_eq!(crate::version::build_version().to_string(), version);
         assert_eq!(data_dir_of(app.handle()), data_dir);
         assert_eq!(secrets_of(app.handle()).is_none(), secrets_none);
         assert!(points_of(app.handle()).is_some());
