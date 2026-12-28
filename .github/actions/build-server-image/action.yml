@@ -1,0 +1,95 @@
+name: Build server image
+description: Build the writer-server image from the packaged Linux binary, run the runtime and container gates, and push it to GHCR under the given tags.
+
+inputs:
+  image:
+    description: Image repository.
+    default: ghcr.io/belphemur/writer-server
+    required: false
+  tags:
+    description: One tag per line; the first is the primary checked by every gate.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: linux-binary
+        path: packaging/docker
+    - name: Log in to GHCR
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+    - name: Build the server image
+      # Every tag names the same image; never `latest` from this action.
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+      run: |
+        tags=()
+        while IFS= read -r tag; do
+          if [ -n "$tag" ]; then tags+=(-t "${IMAGE}:${tag}"); fi
+        done <<< "$TAGS"
+        docker build "${tags[@]}" -f packaging/docker/Dockerfile packaging/docker
+    - name: Verify the image's runtime libraries and writer serve health
+      # The apt list in the Dockerfile is checked against the binary's real ldd output, and
+      # the image must start `writer serve` and pass its health check before it is pushed.
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+      run: |
+        primary="${TAGS%%$'\n'*}"
+        image_ref="${IMAGE}:${primary}"
+        # Capture ldd's output and exit status separately: a failing docker run/ldd must fail
+        # the step, never be masked into an empty "missing" list.
+        ldd_out=$(docker run --rm --entrypoint ldd "${image_ref}" /usr/local/bin/writer-desktop)
+        missing=$(printf '%s\n' "$ldd_out" | grep 'not found' || true)
+        if [ -n "$missing" ]; then
+          echo "::error::the server image is missing runtime libraries: $missing"
+          exit 1
+        fi
+        docker run -d --name writer-image-check --hostname writer-server -p 127.0.0.1::8443 "${image_ref}"
+        cleanup() { docker rm -f writer-image-check >/dev/null 2>&1 || true; }
+        trap cleanup EXIT
+        healthy=0
+        for _ in $(seq 1 60); do
+          if docker exec --user writer-host:writer-agent writer-image-check \
+              writer serve health --data-dir /data/writer >/dev/null 2>&1; then
+            healthy=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$healthy" != 1 ]; then
+          echo "::error::writer serve did not become healthy in the built image"
+          docker logs writer-image-check || true
+          exit 1
+        fi
+        echo "Image runtime libraries and writer serve health verified"
+    - name: Verify the container privilege boundary and vault contract
+      # Required gate before the push: the host's uid/capability split, agent spawns with
+      # cleared capabilities and a refused setuid(1001), /data/writer EACCES, pairing-file
+      # ownership/mode, no file capabilities, identity across a container recreate, and the
+      # vault group-write contract (packaging/docker/verify-container.sh).
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+      run: |
+        primary="${TAGS%%$'\n'*}"
+        bash packaging/docker/verify-container.sh "${IMAGE}:${primary}"
+    - name: Push the server image tags
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+      run: |
+        while IFS= read -r tag; do
+          [ -n "$tag" ] || continue
+          docker push "${IMAGE}:${tag}"
+          echo "Pushed ${IMAGE}:${tag}" | tee -a "$GITHUB_STEP_SUMMARY"
+        done <<< "$TAGS"

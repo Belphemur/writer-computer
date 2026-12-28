@@ -296,6 +296,11 @@ fn server_image_tag_follows_the_release_ref_including_prerelease() {
         commands::server_image_for("0.16.0"),
         "ghcr.io/belphemur/writer-server:0.16.0"
     );
+    // a dev build's stamped version pulls the moving dev tag, never a `+` tag
+    assert_eq!(
+        commands::server_image_for("0.16.0+1a2b3c4"),
+        "ghcr.io/belphemur/writer-server:dev"
+    );
 }
 
 #[test]

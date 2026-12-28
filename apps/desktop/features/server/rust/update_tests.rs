@@ -893,7 +893,9 @@ fn an_update_is_offered_by_version_and_by_who_set_the_server_up() {
         available: available.then(ours),
     };
     assert_eq!(update_info(&made_here("a", &image(OLD))), info(true, true));
-    let same = made_here("a", &image(&ours()));
+    // a dev image compares the running server's version, not the `:dev` tag
+    let mut same = made_here("a", &image(&ours()));
+    same.version = Some(ours());
     assert_eq!(update_info(&same), info(true, false));
     let newer = made_here("a", &image("999.0.0"));
     assert_eq!(update_info(&newer), info(true, false));

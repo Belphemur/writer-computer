@@ -1837,11 +1837,24 @@ pub(super) fn docker_program() -> Result<PathBuf, AppError> {
     Ok(found)
 }
 
-/// The default server image for a version string: the release ref with any leading `v` stripped
-/// (`v0.16.0-rc.1` -> `0.16.0-rc.1`), matching the tag the release image job pushes.
-pub fn server_image_for(version: &str) -> String {
+/// The image tag of a version: a dev build (`0.16.0+1a2b3c4`) uses the moving `dev` tag, and a
+/// release version keeps its ref with any leading `v` stripped (`v0.16.0-rc.1` -> `0.16.0-rc.1`),
+/// matching the tags the dev-image and release image jobs push.
+fn server_image_tag(version: &str) -> &str {
     let version = version.trim().trim_start_matches('v');
-    format!("ghcr.io/belphemur/writer-server:{version}")
+    if version.contains('+') {
+        "dev"
+    } else {
+        version
+    }
+}
+
+/// The default server image for a version string ([`server_image_tag`]).
+pub fn server_image_for(version: &str) -> String {
+    format!(
+        "ghcr.io/belphemur/writer-server:{}",
+        server_image_tag(version)
+    )
 }
 
 /// The argv whose output [`image_unsupported_on`] reads.

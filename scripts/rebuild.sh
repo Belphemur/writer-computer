@@ -45,6 +45,11 @@ done
 
 # The Rust toolchain lives in ~/.cargo/bin and the workspace CLIs in node_modules/.bin; neither is
 # guaranteed to be on a non-login shell's PATH.
+# Every local build is a dev build, never the release workflow: no release tag ref, so the app's
+# version carries its commit (`0.16.0+<sha>`) and the server image tag defaults to `:dev`.
+# `unset` keeps a stray value from the caller's shell out of the build.
+unset WRITER_BUILD_VERSION
+
 export PATH="$HOME/.cargo/bin:$ROOT_DIR/node_modules/.bin:$PATH"
 
 command -v vp >/dev/null || {

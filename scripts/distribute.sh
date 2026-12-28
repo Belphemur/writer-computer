@@ -131,6 +131,10 @@ fi
 echo "Pushing $RELEASE_BRANCH to origin..."
 git -C "$ROOT_DIR" push origin "$RELEASE_BRANCH"
 
+# This local fallback is a dev build (the release workflow sets the tag ref): no release tag
+# ref, so the app's version carries its commit (`0.16.0+<sha>`).
+unset WRITER_BUILD_VERSION
+
 echo "Building Writer $TAG..."
 
 # Build signed and notarized DMG + updater artifacts (.app.tar.gz + .sig).

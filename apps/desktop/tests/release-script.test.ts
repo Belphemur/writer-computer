@@ -408,6 +408,7 @@ describe("CI: which pull requests build the Linux bundles", () => {
     "scripts/linux-build-deps.txt",
     "scripts/release.mjs",
     ".github/actions/setup-writer/action.yml",
+    ".github/actions/build-server-image/action.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
   ])("%s builds them", (path) => {
@@ -421,6 +422,7 @@ describe("CI: which pull requests build the Linux bundles", () => {
     "docs/ci.md",
     "CHANGELOG.md",
     ".github/workflows/aur-publish.yml",
+    ".github/workflows/dev-image.yml",
     "apps/website/package.json",
   ])("%s does not", (path) => {
     expect(builds(path)).toBe(false);
@@ -434,17 +436,20 @@ describe("CI: which pull requests build the Linux bundles", () => {
 describe("server image container verification", () => {
   const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
 
-  test("release.yml runs the container verification script before pushing the image", () => {
-    const workflow = read(".github/workflows/release.yml");
-    const verify = workflow.indexOf("packaging/docker/verify-container.sh");
-    const push = workflow.indexOf("docker push");
+  test("the shared server image action runs the container verification script before pushing", () => {
+    const action = read(".github/actions/build-server-image/action.yml");
+    const verify = action.indexOf("packaging/docker/verify-container.sh");
+    const push = action.indexOf("docker push");
     expect(verify).toBeGreaterThan(-1);
     expect(push).toBeGreaterThan(verify);
+    const release = read(".github/workflows/release.yml");
+    expect(release).toContain("uses: ./.github/actions/build-server-image");
+    expect(release).not.toContain("docker push");
   });
 
   test("every docker exec names a non-root --user", () => {
     const files = [
-      ".github/workflows/release.yml",
+      ".github/actions/build-server-image/action.yml",
       "packaging/docker/verify-container.sh",
       "packaging/docker/verify-vault-group-write.sh",
     ];
@@ -458,12 +463,12 @@ describe("server image container verification", () => {
   });
 
   test("the ldd check captures its output so a failed docker run or ldd fails the step", () => {
-    const workflow = read(".github/workflows/release.yml");
-    expect(workflow).toContain(
-      'ldd_out=$(docker run --rm --entrypoint ldd "${image}:${version}" /usr/local/bin/writer-desktop)',
+    const action = read(".github/actions/build-server-image/action.yml");
+    expect(action).toContain(
+      'ldd_out=$(docker run --rm --entrypoint ldd "${image_ref}" /usr/local/bin/writer-desktop)',
     );
-    expect(workflow).not.toMatch(/missing=\$\(docker run[^\n]*\|\| true/);
-    expect(workflow).toMatch(
+    expect(action).not.toMatch(/missing=\$\(docker run[^\n]*\|\| true/);
+    expect(action).toMatch(
       /missing=\$\(printf '%s\\n' "\$ldd_out" \| grep 'not found' \|\| true\)/,
     );
   });
@@ -476,7 +481,13 @@ describe("server image container verification", () => {
         {
           needs: string[];
           permissions: Record<string, string>;
-          steps: { name?: string; run?: string; uses?: string; with?: Record<string, string> }[];
+          steps: {
+            id?: string;
+            name?: string;
+            run?: string;
+            uses?: string;
+            with?: Record<string, string>;
+          }[];
         }
       >;
     };
@@ -486,27 +497,110 @@ describe("server image container verification", () => {
     // no draft without the image a desktop of that version pulls
     expect(workflow.jobs.draft.needs).toContain("image");
     expect(image.permissions).toEqual({ contents: "read", packages: "write" });
-    const download = image.steps.find((step) => step.uses?.startsWith("actions/download-artifact"));
-    expect(download?.with?.name).toBe("linux-binary");
-    const build = image.steps.find((step) => step.name === "Build the version-pinned image");
-    expect(build?.run).toContain('version="${GITHUB_REF_NAME#v}"');
-    expect(build?.run).toContain('image="ghcr.io/belphemur/writer-server"');
-    expect(build?.run).toContain('docker build -t "${image}:${version}"');
-    expect(build?.run).not.toContain("latest");
-    const push = image.steps.find((step) => step.name === "Push the version-pinned image");
-    expect(push?.run).toContain('docker push "${image}:${version}"');
-    expect(push?.run).toContain("ghcr.io/belphemur/writer-server");
-    expect(push?.run).not.toContain("latest");
+    const tag = image.steps.find((step) => step.id === "tag");
+    expect(tag?.run).toContain("version=${GITHUB_REF_NAME#v}");
+    const buildImage = image.steps.find(
+      (step) => step.uses === "./.github/actions/build-server-image",
+    );
+    expect(buildImage?.with?.tags).toContain("steps.tag.outputs.version");
     expect(JSON.stringify(image)).not.toContain(":latest");
-    const verifyIndex = image.steps.findIndex((step) =>
-      step.run?.includes("packaging/docker/verify-container.sh"),
+    expect(JSON.stringify(image)).not.toContain("docker push");
+  });
+
+  test("the shared server image action builds every tag, verifies, then pushes", () => {
+    const action = parseYaml(read(".github/actions/build-server-image/action.yml")) as {
+      inputs: Record<string, { required?: boolean }>;
+      runs: {
+        steps: { name?: string; uses?: string; run?: string; with?: Record<string, string> }[];
+      };
+    };
+    expect(action.inputs.tags.required).toBe(true);
+    const steps = action.runs.steps;
+    const download = steps.find((step) => step.uses?.startsWith("actions/download-artifact"));
+    expect(download?.with?.name).toBe("linux-binary");
+    expect(download?.with?.path).toBe("packaging/docker");
+    const buildIndex = steps.findIndex((step) => step.name === "Build the server image");
+    const build = steps[buildIndex];
+    expect(build?.run).toContain(
+      'docker build "${tags[@]}" -f packaging/docker/Dockerfile packaging/docker',
     );
-    const pushIndex = image.steps.findIndex(
-      (step) => step.name === "Push the version-pinned image",
+    const healthIndex = steps.findIndex(
+      (step) => step.name === "Verify the image's runtime libraries and writer serve health",
     );
-    expect(verifyIndex).toBeGreaterThan(-1);
+    const verifyIndex = steps.findIndex(
+      (step) => step.name === "Verify the container privilege boundary and vault contract",
+    );
+    const pushIndex = steps.findIndex((step) => step.name === "Push the server image tags");
+    expect(buildIndex).toBeGreaterThan(-1);
+    expect(healthIndex).toBeGreaterThan(buildIndex);
+    expect(verifyIndex).toBeGreaterThan(healthIndex);
     expect(pushIndex).toBeGreaterThan(verifyIndex);
-    expect(JSON.stringify(image.steps.slice(0, pushIndex))).not.toContain("docker push");
+    const push = steps[pushIndex];
+    expect(push?.run).toContain('docker push "${IMAGE}:${tag}"');
+    expect(JSON.stringify(steps.slice(0, pushIndex))).not.toContain("docker push");
+    expect(JSON.stringify(action)).not.toContain(":latest");
+  });
+
+  test("dev-image.yml runs only after a green default-branch CI push and pushes the dev tags", () => {
+    const workflow = parseYaml(read(".github/workflows/dev-image.yml")) as {
+      on: {
+        workflow_run: { workflows: string[]; types: string[]; branches: string[] };
+      };
+      jobs: Record<
+        string,
+        {
+          if: string;
+          permissions: Record<string, string>;
+          steps: {
+            id?: string;
+            name?: string;
+            uses?: string;
+            run?: string;
+            env?: Record<string, string>;
+            with?: Record<string, string>;
+          }[];
+        }
+      >;
+    };
+    expect(workflow.on.workflow_run.workflows).toEqual(["CI"]);
+    expect(workflow.on.workflow_run.types).toEqual(["completed"]);
+    expect(workflow.on.workflow_run.branches).toEqual(["writer-computer-agents"]);
+    expect(workflow.on).toHaveProperty("workflow_dispatch");
+    const job = workflow.jobs.image;
+    expect(job.if).toContain("github.repository == 'Belphemur/writer-computer'");
+    expect(job.if).toContain("github.event.workflow_run.conclusion == 'success'");
+    expect(job.if).toContain("github.event.workflow_run.head_branch == 'writer-computer-agents'");
+    expect(job.permissions).toEqual({ contents: "read", packages: "write" });
+    const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout"));
+    expect(checkout?.with?.ref).toContain("github.event.workflow_run.head_sha");
+    const build = job.steps.find((step) => step.name === "Build the Linux binary");
+    expect(build?.run).toContain("tauri build --no-bundle");
+    expect(build?.env?.WRITER_BUILD_VERSION).toBeUndefined();
+    const sha = job.steps.find((step) => step.id === "sha");
+    expect(sha?.run).toContain("git rev-parse --short=7 HEAD");
+    const action = job.steps.find((step) => step.uses === "./.github/actions/build-server-image");
+    expect(action?.with?.tags).toContain("dev");
+    expect(action?.with?.tags).toContain("dev-${{ steps.sha.outputs.short }}");
+    expect(JSON.stringify(job)).not.toContain(":latest");
+  });
+
+  test("only the release build sets the build version ref; dev builds leave it unset", () => {
+    expect(read(".github/workflows/ci.yml")).not.toContain("WRITER_BUILD_VERSION");
+    const dev = parseYaml(read(".github/workflows/dev-image.yml")) as {
+      jobs: { image: { steps: { env?: Record<string, string> }[] } };
+    };
+    for (const step of dev.jobs.image.steps) {
+      expect(step.env?.WRITER_BUILD_VERSION).toBeUndefined();
+    }
+    const release = parseYaml(read(".github/workflows/release.yml")) as {
+      jobs: { build: { steps: { env?: Record<string, string> }[] } };
+    };
+    const builds = release.jobs.build.steps.filter((step) => step.env?.WRITER_BUILD_VERSION);
+    expect(builds).toHaveLength(1);
+    expect(builds[0].env?.WRITER_BUILD_VERSION).toContain("github.ref_name");
+    for (const script of ["scripts/rebuild.sh", "scripts/distribute.sh"]) {
+      expect(read(script)).toContain("unset WRITER_BUILD_VERSION");
+    }
   });
 
   test("image-publish.yml only moves latest for a published stable release or a guarded dispatch", () => {
