@@ -347,11 +347,17 @@ fn identity_tls_and_pairing_debug_redact_secrets() {
         pin: "pin".into(),
     };
     let debug = format!("{identity:?}");
-    assert!(!debug.contains(sentinel), "{debug}");
-    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(
+        !debug.contains(sentinel),
+        "identity Debug leaks the sentinel"
+    );
+    assert!(
+        debug.contains("<redacted>"),
+        "identity Debug redacts secrets"
+    );
     assert!(
         debug.contains("0123456789abcdef0123456789abcdef"),
-        "{debug}"
+        "identity Debug keeps the host id"
     );
     let cert = tls::GeneratedCert {
         cert_pem: "cert".into(),
@@ -360,16 +366,22 @@ fn identity_tls_and_pairing_debug_redact_secrets() {
         key_der: sentinel.as_bytes().to_vec(),
     };
     let debug = format!("{cert:?}");
-    assert!(!debug.contains(sentinel), "{debug}");
-    assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(!debug.contains(sentinel), "cert Debug leaks the sentinel");
+    assert!(debug.contains("<redacted>"), "cert Debug redacts secrets");
     let pairing = pairing::IssuedPairing {
         code: sentinel.into(),
         expires_at: 1234,
     };
     let debug = format!("{pairing:?}");
-    assert!(!debug.contains(sentinel), "{debug}");
-    assert!(debug.contains("<redacted>"), "{debug}");
-    assert!(debug.contains("1234"), "{debug}");
+    assert!(
+        !debug.contains(sentinel),
+        "pairing Debug leaks the sentinel"
+    );
+    assert!(
+        debug.contains("<redacted>"),
+        "pairing Debug redacts the code"
+    );
+    assert!(debug.contains("1234"), "pairing Debug keeps the expiry");
 }
 
 #[test]
@@ -1077,7 +1089,10 @@ fn pair_flow_issues_a_token_and_authenticated_commands_answer() {
             !connected_debug.contains(&pair_issued.token),
             "Connected Debug redacts the issued token"
         );
-        assert!(connected_debug.contains("<redacted>"), "{connected_debug}");
+        assert!(
+            connected_debug.contains("<redacted>"),
+            "Connected Debug redacts"
+        );
         let host_device_id = crate::device::existing_id(&setup.data_dir).unwrap();
         assert_eq!(pair_issued.device_id, host_device_id);
         // pairing is single use
@@ -2283,8 +2298,8 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         ]))
         .unwrap();
         let debug = format!("{put_args:?}");
-        assert!(debug.contains("<redacted>"), "{debug}");
-        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "args Debug redacts");
+        assert!(!debug.contains(sentinel), "args Debug leaks the sentinel");
         let cred_args: commands::CredentialsPutArgs =
             crate::ipc::protocol::from_value(map_args(vec![
                 ("backend", rmpv::Value::String("claude".into())),
@@ -2293,8 +2308,8 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             ]))
             .unwrap();
         let debug = format!("{cred_args:?}");
-        assert!(debug.contains("<redacted>"), "{debug}");
-        assert!(!debug.contains(sentinel), "{debug}");
+        assert!(debug.contains("<redacted>"), "args Debug redacts");
+        assert!(!debug.contains(sentinel), "args Debug leaks the sentinel");
 
         // the values survive in the file for a new store instance (fresh cache)
         let fresh = PluginSecrets::new(Box::new(FileBackend::new(

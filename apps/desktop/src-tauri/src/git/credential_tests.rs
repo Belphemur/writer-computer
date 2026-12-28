@@ -245,7 +245,7 @@ fn a_password_or_username_that_could_inject_a_protocol_line_is_no_answer() {
                 None
             ),
             "",
-            "{password:?}"
+            "a bad password is refused"
         );
         for (source, request, host) in [
             ("gh", GITHUB, None),

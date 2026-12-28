@@ -301,7 +301,7 @@ fn a_signed_commit_logs_the_signer_call_and_never_the_message_or_the_signature()
         "BEGIN SSH SIGNATURE",
         "ZmFrZQ",
     ] {
-        assert!(!all.contains(secret), "{secret}: {all}");
+        assert!(!all.contains(secret), "a secret reaches the git log");
     }
 }
 

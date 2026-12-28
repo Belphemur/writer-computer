@@ -1293,7 +1293,7 @@ fn the_log_has_the_command_name_outcome_and_duration_and_never_args_paths_or_the
         "guess-1234",
         "evil-command-name",
     ] {
-        assert!(!log.contains(secret), "the log leaks {secret:?}: {log}");
+        assert!(!log.contains(secret), "the log must not leak secrets");
     }
 }
 

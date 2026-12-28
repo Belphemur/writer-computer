@@ -224,14 +224,19 @@ impl ConsentRequest {
     }
 
     /// The full, untruncated request for the local log (names only, never env values; the system
-    /// prompt is reduced to its length like the agent spawn log).
+    /// prompt is reduced to its length like the agent spawn log). Every value is passed through
+    /// the one log redactor as well as the log writer's own sanitizing writer.
     pub fn log_full(&self) {
+        let redact = crate::logging::redact;
         log::info!(
             "plugin spawn consent requested: plugin={} program={:?} args={:?} cwd={:?} env_names={:?} inherit_env={}",
-            self.plugin_id,
-            self.program,
-            crate::agent::stdio_transport::redact_prompt(&self.args),
-            self.cwd,
+            redact(&self.plugin_id),
+            redact(&self.program.to_string_lossy()),
+            redact(&format!(
+                "{:?}",
+                crate::agent::stdio_transport::redact_prompt(&self.args)
+            )),
+            redact(&self.cwd.to_string_lossy()),
             self.env_keys,
             self.inherit_env
         );

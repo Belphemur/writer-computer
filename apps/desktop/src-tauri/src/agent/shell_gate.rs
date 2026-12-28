@@ -3953,10 +3953,7 @@ mod tests {
         let Decision::Rewrite { command, .. } = g.decide(typed) else {
             panic!("a rewrite")
         };
-        assert!(
-            command.contains("python3 - <<'EOF'"),
-            "the body is kept: {command}"
-        );
+        assert!(command.contains("python3 - <<'EOF'"), "the body is kept");
         // the unrewritten header appears in the body, and is still not the rewrite
         assert_eq!(
             g.answer_ask(typed, &["python3 - <<'EOF'".to_string()]),
@@ -4343,15 +4340,15 @@ mod tests {
         };
         assert!(
             command.starts_with("writer skill_run skill=aws "),
-            "{command}"
+            "the skill rewrite names its skill"
         );
         assert!(
             !command.contains("files="),
-            "the folders are not an argument: {command}"
+            "the skill's folders are not an argument"
         );
         assert!(
             note.contains("~/.aws") && note.contains("~/.aws/sso/cache rw"),
-            "{note}"
+            "the note names the skill folders"
         );
         // a skill with none says nothing of folders
         let Decision::Rewrite { note, .. } =
@@ -4359,17 +4356,23 @@ mod tests {
         else {
             panic!("a rewrite");
         };
-        assert!(!note.contains("folders"), "{note}");
+        assert!(
+            !note.contains("folders"),
+            "a skill with no folders says none"
+        );
         // Python typed in the shell is run_python with no folder at all
         for line in [
             "python3 -c 'print(1)'",
             "python3 -c 'open(\"/etc/hosts\")' ~/.aws",
         ] {
             if let Decision::Rewrite { command, .. } = run(&v, &case(line)) {
-                assert!(command.starts_with("writer run_python "), "{command}");
+                assert!(
+                    command.starts_with("writer run_python "),
+                    "shell python is rewritten to run_python"
+                );
                 assert!(
                     !command.contains("files=") && !command.contains("~/.aws rw"),
-                    "{command}"
+                    "the rewrite carries no vault folders"
                 );
             }
         }
@@ -4557,7 +4560,7 @@ mod tests {
             for command in ["ls", "cat a.md", "rm a.md"] {
                 assert!(
                     matches!(gate.decide(command), Decision::Deny { .. }),
-                    "{command} must be denied with command approvals off"
+                    "must be denied with command approvals off"
                 );
             }
         }
@@ -4573,7 +4576,7 @@ mod tests {
                 assert_eq!(
                     gate.decide(command),
                     Decision::Ask,
-                    "{command} must ask with command approvals on"
+                    "must ask with command approvals on"
                 );
             }
             let encoded = crate::agent::claude_stream::encode_hook_answer_with(
@@ -4618,7 +4621,7 @@ mod tests {
         ] {
             assert!(
                 matches!(gate.decide(command), Decision::Deny { .. }),
-                "{command} must stay denied under gateway approvals on"
+                "must stay denied under gateway approvals on"
             );
         }
         assert_eq!(gate.decide("ls"), Decision::Ask);
@@ -4638,7 +4641,7 @@ mod tests {
         ] {
             assert!(
                 matches!(gate.decide(command), Decision::Deny { .. }),
-                "{command} must be denied under gateway approvals on"
+                "must be denied under gateway approvals on"
             );
         }
         // a rewrite whose resulting line writes vault config is denied, not offered as a card
@@ -4667,7 +4670,7 @@ mod tests {
             let decision = run(&v, &case(line));
             assert!(
                 matches!(decision, Decision::Rewrite { .. }),
-                "{line} must stay a rewrite card, got {decision:?}"
+                "must stay a rewrite card"
             );
         }
         for line in [
@@ -4693,7 +4696,7 @@ mod tests {
             assert_eq!(
                 run(&v, &case(line)),
                 Decision::Ask,
-                "{line} must ask under gateway approvals"
+                "must ask under gateway approvals"
             );
         }
         for line in [
@@ -4721,7 +4724,7 @@ mod tests {
         ] {
             assert!(
                 matches!(run(&v, &case(line)), Decision::Deny { .. }),
-                "{line} must stay denied"
+                "must stay denied"
             );
         }
     }

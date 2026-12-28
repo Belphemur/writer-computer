@@ -614,7 +614,7 @@ fn serve_pair_prints_identity_pin_and_a_single_use_code_and_replaces_old_codes()
     // pair before the first serve generates the identity idempotently
     let line = crate::serve::cli::pair_line(&data).unwrap();
     let fields: Vec<&str> = line.split(' ').collect();
-    assert_eq!(fields.len(), 3, "{line}");
+    assert_eq!(fields.len(), 3, "the pair line has three fields");
     let (host_id, pin, code) = (fields[0], fields[1], fields[2]);
     assert_eq!(host_id.len(), 32);
     assert!(host_id
@@ -677,7 +677,7 @@ fn serve_pair_applies_host_settings_before_generating_the_identity() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("config"), "workspace.device-name = My Server\n").unwrap();
     let line = crate::serve::cli::pair_line(&data).unwrap();
-    assert_eq!(line.split(' ').count(), 3, "{line}");
+    assert_eq!(line.split(' ').count(), 3, "the pair line has three fields");
     let identity = crate::control::identity::load(&data).unwrap();
     assert_eq!(identity.name, "My Server");
     // Without a configured name the host name fallback still applies.
