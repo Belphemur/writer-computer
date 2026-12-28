@@ -3436,8 +3436,9 @@ pub enum ChatAction {
     Delete,
 }
 
-/// Apply an action. Returns the updated summary, `None` after a delete. `permanent` skips the
-/// trash (`open_folder::trash`); only tests ask for it.
+/// Apply an action. Returns the updated summary, `None` after a delete. On the desktop `permanent`
+/// skips the trash (`open_folder::trash`); only tests ask for it. On a host both ways go to the
+/// vault's `.writer/trash`.
 #[cfg(test)]
 pub fn action(
     root: &Path,
@@ -3510,7 +3511,7 @@ fn apply_action(
     match action {
         ChatAction::Delete => {
             on_write.wrote(&abs);
-            crate::commands::fs::delete_resolved(&abs, permanent)
+            crate::commands::fs::delete_resolved(root, &abs, permanent)
                 .map_err(|e| ChatStoreError::Io(e.to_string()))?;
             forget(root, chat_id);
             deleted_here()

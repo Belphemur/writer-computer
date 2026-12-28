@@ -680,6 +680,7 @@ mod symlinks {
     fn deleting_a_link_permanently_keeps_the_target() {
         let (_d, root) = linked_vault();
         crate::commands::fs::delete_entry_with(
+            &root,
             &root.join(".claude/skills").to_string_lossy(),
             true,
         )

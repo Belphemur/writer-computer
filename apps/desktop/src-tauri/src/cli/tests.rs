@@ -593,6 +593,40 @@ fn delete_permanent_and_missing() {
 }
 
 #[test]
+fn delete_permanent_on_a_host_goes_to_the_vaults_own_trash() {
+    let _host = crate::features::HostGuard::host();
+    let t = T::new();
+    // a vault with no `.writer` folder refuses and keeps the note
+    fs::remove_dir_all(t.vault.path().join(".writer")).unwrap();
+    let (code, err) = t.code(&["delete", "file=Old", "permanent"]);
+    assert_ne!(code, EXIT_OK, "{err}");
+    assert!(t.exists("Archive/Old.md"));
+    let (code, err) = t.code(&["delete", "file=Old"]);
+    assert_ne!(code, EXIT_OK, "{err}");
+    assert!(t.exists("Archive/Old.md"));
+
+    fs::create_dir_all(t.vault.path().join(".writer")).unwrap();
+    assert_eq!(
+        t.ok(&["delete", "file=Old", "permanent"]),
+        "Trashed Archive/Old.md\n"
+    );
+    assert!(!t.exists("Archive/Old.md"));
+    t.write("Archive/New.md", "new");
+    assert_eq!(
+        t.ok(&["delete", "path=Archive/New.md"]),
+        "Trashed Archive/New.md\n"
+    );
+    assert!(!t.exists("Archive/New.md"));
+    let mut kept: Vec<String> = fs::read_dir(t.vault.path().join(".writer/trash"))
+        .unwrap()
+        .flat_map(|run| fs::read_dir(run.unwrap().path()).unwrap())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["New.md", "Old.md"]);
+}
+
+#[test]
 fn search_formats_regex_case_and_limit() {
     let t = T::new();
     assert_eq!(t.ok(&["search", "query=needle"]), "Projects/Beta.md\n");

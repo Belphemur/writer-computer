@@ -295,7 +295,7 @@ pub async fn skills_delete<R: Runtime>(
     skill_folder(&dir)?;
     blocking(move || {
         // the folder's own entry goes to the trash: a skill that is a link costs the link only
-        skills_store::delete(&root, &dir, open_folder::trash)
+        skills_store::delete(&root, &dir, |p| open_folder::trash_in(&root, p))
             .map_err(|e| invalid(e.to_string()))?;
         secrets::drop_chat_allowances(&app, &secrets::under(&root, &dir));
         skills_state::forget_vault(&root, &dir).map_err(AppError::Io)
@@ -315,7 +315,7 @@ pub async fn skills_remove_claude_copy<R: Runtime>(
     let root = root_of(&app, &webview)?;
     skill_folder(&dir)?;
     blocking(move || {
-        skills_store::remove_claude_copy(&root, &dir, open_folder::trash)
+        skills_store::remove_claude_copy(&root, &dir, |p| open_folder::trash_in(&root, p))
             .map_err(|e| invalid(e.to_string()))
     })
     .await

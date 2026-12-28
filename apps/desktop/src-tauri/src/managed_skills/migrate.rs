@@ -166,7 +166,9 @@ pub enum Outcome {
 /// lock, right before acting (`install_on`), so the last setting wins whichever window or thread
 /// got here first, then sync (on) or clean (off). `held` are the skills of features that are off.
 pub fn run_job(data_dir: &Path, root: &Path, held: &[&str], job: Job) -> Result<Outcome, String> {
-    run_job_with(data_dir, root, held, job, &crate::open_folder::trash)
+    run_job_with(data_dir, root, held, job, &|p| {
+        crate::open_folder::trash_in(root, p)
+    })
 }
 
 /// [`run_job`] with the Trash injected.

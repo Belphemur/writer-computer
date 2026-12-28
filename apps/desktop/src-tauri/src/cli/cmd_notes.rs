@@ -493,18 +493,26 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
 
 pub fn delete(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let t = ctx.target(args)?;
-    if args.flag("permanent") {
+    let root = ctx.root()?;
+    let host = crate::features::HostKind::running() == crate::features::HostKind::Host;
+    // a host removes nothing for good: its `permanent` flag keeps the entry in `.writer/trash`
+    if args.flag("permanent") && !host {
         crate::open_folder::remove(&t.abs)?;
-        crate::vault_events::deleted_abs(ctx.root()?, &t.abs);
+        crate::vault_events::deleted_abs(root, &t.abs);
         return Ok(format!("Deleted {}\n", t.rel));
     }
-    crate::open_folder::trash(&t.abs).map_err(|e| {
+    crate::open_folder::trash_in(root, &t.abs).map_err(|e| {
+        let hint = if host {
+            "nothing was deleted".to_string()
+        } else {
+            "nothing was deleted (use the permanent flag to delete for good)".to_string()
+        };
         CliError::fail(format!(
-            "could not move {} to the trash ({e}); nothing was deleted (use the permanent flag to delete for good)",
+            "could not move {} to the trash ({e}); {hint}",
             t.rel
         ))
     })?;
-    crate::vault_events::deleted_abs(ctx.root()?, &t.abs);
+    crate::vault_events::deleted_abs(root, &t.abs);
     Ok(format!("Trashed {}\n", t.rel))
 }
 

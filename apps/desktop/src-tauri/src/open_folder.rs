@@ -94,26 +94,33 @@ pub const OWN_TRASH: &str = ".writer/trash";
 ///
 /// On the desktop that is the system's. Its interface takes a path, so it cannot happen in the
 /// opened folder: the folder is reached with no link followed right before, and a link put on the way
-/// between that and the trash's own use of the path is still followed. On a headless host the agent
-/// can put one, so there the entry is renamed, in the opened folders, into [`OWN_TRASH`] of its
-/// vault.
+/// between that and the trash's own use of the path is still followed. A headless host has no
+/// system trash the agent cannot lead away; its callers pass the vault `root` they know to
+/// [`trash_in`].
 pub fn trash(path: &Path) -> std::result::Result<(), String> {
     if HostKind::running() == HostKind::Host {
-        return trash_in_vault(path).map_err(|e| e.to_string());
+        return Err("a host's trash needs the vault root (open_folder::trash_in)".into());
     }
     trash_by(path, |p| ::trash::delete(p).map_err(|e| e.to_string()))
 }
 
-fn trash_in_vault(path: &Path) -> Result<()> {
+/// Moves the file or folder at `path` to the trash, with the vault `root` the caller knows.
+///
+/// On the desktop that is the system's ([`trash`]). On a headless host the entry is renamed, in the
+/// opened folders, into [`OWN_TRASH`] of `root`; `root` is never guessed from the path: a vault
+/// with no `.writer` folder refuses and keeps the entry, and a `.writer` folder inside another
+/// folder of the vault is not the vault's.
+pub fn trash_in(root: &Path, path: &Path) -> std::result::Result<(), String> {
+    if HostKind::running() == HostKind::Host {
+        return host_trash_in(root, path).map_err(|e| e.to_string());
+    }
+    trash(path)
+}
+
+fn host_trash_in(vault: &Path, path: &Path) -> Result<()> {
     let (folder, name) = Folder::of(path)?;
-    // the vault: the farthest folder above that holds Writer's own (above the vault the agent makes
-    // none, and one it makes below only counts when the vault's is gone)
-    let vault = path
-        .ancestors()
-        .skip(1)
-        .filter(|dir| Folder::open(&dir.join(".writer")).is_ok())
-        .last()
-        .ok_or_else(|| Error::new(ErrorKind::NotFound, "the vault has no .writer folder"))?;
+    // the vault's own folder: no link at `.writer` either, and never a folder below the root
+    Folder::open(&vault.join(".writer"))?;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let own = format!("{}-{}", now.as_millis(), uuid::Uuid::new_v4());
     let into = vault.join(OWN_TRASH).join(own);
@@ -561,13 +568,15 @@ mod tests {
     fn the_trash_of_a_host_is_the_vaults_own_and_is_reached_through_no_link() {
         let _host = crate::features::HostGuard::host();
         let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        std::fs::create_dir_all(at("v/.writer")).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let vault = root.join("v");
+        let at = |name: &str| root.join(name);
+        std::fs::create_dir_all(vault.join(".writer")).unwrap();
         // a folder of the same name below the vault is not taken for the vault's
-        std::fs::create_dir_all(at("v/P/.writer")).unwrap();
+        std::fs::create_dir_all(vault.join("P/.writer")).unwrap();
         std::fs::create_dir_all(at("private/sub")).unwrap();
         let kept = || -> Vec<String> {
-            let Ok(runs) = std::fs::read_dir(at("v").join(OWN_TRASH)) else {
+            let Ok(runs) = std::fs::read_dir(vault.join(OWN_TRASH)) else {
                 return Vec::new();
             };
             let mut out: Vec<String> = runs
@@ -578,26 +587,74 @@ mod tests {
             out
         };
         for text in ["one", "two"] {
-            std::fs::write(at("v/P/a.md"), text).unwrap();
-            trash(&at("v/P/a.md")).unwrap();
-            assert!(!at("v/P/a.md").exists());
+            std::fs::write(vault.join("P/a.md"), text).unwrap();
+            trash_in(&vault, &vault.join("P/a.md")).unwrap();
+            assert!(!vault.join("P/a.md").exists());
         }
-        std::fs::create_dir_all(at("v/P/folder/deep")).unwrap();
-        trash(&at("v/P/folder")).unwrap();
-        symlink(at("private"), at("v/link")).unwrap();
-        assert!(trash(&at("v/link/sub")).is_err());
-        trash(&at("v/link")).unwrap();
+        std::fs::create_dir_all(vault.join("P/folder/deep")).unwrap();
+        trash_in(&vault, &vault.join("P/folder")).unwrap();
+        symlink(at("private"), vault.join("link")).unwrap();
+        assert!(trash_in(&vault, &vault.join("link/sub")).is_err());
+        trash_in(&vault, &vault.join("link")).unwrap();
         assert_eq!(kept(), ["a.md", "a.md", "folder", "link"]);
-        assert!(trash(&at("v/gone")).is_err());
+        assert!(trash_in(&vault, &vault.join("gone")).is_err());
         assert_eq!(kept().len(), 4);
 
         // the trash itself became a link: nothing lands behind it, and the entry stays
-        std::fs::remove_dir_all(at("v/.writer/trash")).unwrap();
-        symlink(at("private"), at("v/.writer/trash")).unwrap();
-        assert!(trash(&at("v/P")).is_err());
-        assert!(at("v/P").is_dir());
+        std::fs::remove_dir_all(vault.join(".writer/trash")).unwrap();
+        symlink(at("private"), vault.join(".writer/trash")).unwrap();
+        assert!(trash_in(&vault, &vault.join("P")).is_err());
+        assert!(vault.join("P").is_dir());
         assert_eq!(std::fs::read_dir(at("private")).unwrap().count(), 1);
         assert!(at("private/sub").is_dir());
+    }
+
+    /// The host trash takes the vault root from its caller and never guesses an ancestor `.writer`.
+    #[test]
+    fn a_host_trash_uses_the_vault_root_it_is_given() {
+        let _host = crate::features::HostGuard::host();
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(outer.join(".writer")).unwrap();
+        // a vault nested under a folder that also has `.writer`: the entry stays in the vault
+        let vault = outer.join("Notes");
+        std::fs::create_dir_all(vault.join(".writer")).unwrap();
+        std::fs::write(vault.join("a.md"), "a").unwrap();
+        trash_in(&vault, &vault.join("a.md")).unwrap();
+        assert!(!vault.join("a.md").exists());
+        let vault_runs: Vec<_> = std::fs::read_dir(vault.join(OWN_TRASH))
+            .unwrap()
+            .map(|r| r.unwrap().path())
+            .collect();
+        assert_eq!(vault_runs.len(), 1);
+        assert!(vault_runs[0].join("a.md").is_file());
+        assert!(std::fs::read_dir(outer.join(".writer"))
+            .unwrap()
+            .next()
+            .is_none());
+
+        // a vault with no `.writer` is refused even when a child folder has one
+        let bare = outer.join("Bare");
+        std::fs::create_dir_all(bare.join("sub/.writer")).unwrap();
+        std::fs::write(bare.join("sub/a.md"), "a").unwrap();
+        assert!(trash_in(&bare, &bare.join("sub/a.md")).is_err());
+        assert!(bare.join("sub/a.md").is_file());
+        assert!(std::fs::read_dir(bare.join("sub/.writer"))
+            .unwrap()
+            .next()
+            .is_none());
+
+        // a link at `.writer` is refused and the entry stays
+        let linked = outer.join("Linked");
+        std::fs::create_dir_all(linked.join("real-writer")).unwrap();
+        std::fs::write(linked.join("a.md"), "a").unwrap();
+        symlink(linked.join("real-writer"), linked.join(".writer")).unwrap();
+        assert!(trash_in(&linked, &linked.join("a.md")).is_err());
+        assert!(linked.join("a.md").is_file());
+        assert!(std::fs::read_dir(linked.join("real-writer"))
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     /// Passing through a folder needs no right to list it (`/home` of a shared machine).

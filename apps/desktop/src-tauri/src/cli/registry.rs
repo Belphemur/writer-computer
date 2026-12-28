@@ -968,7 +968,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Content",
         "Move a file to the trash",
         &[FILE, PATH],
-        &[("permanent", "delete for good instead of using the trash")],
+        &[("permanent", "delete for good on the desktop; a headless host keeps it in .writer/trash")],
         NO_FORMATS,
         None,
         destroys,
