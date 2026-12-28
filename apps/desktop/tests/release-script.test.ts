@@ -366,6 +366,13 @@ describe("the one source of release facts", () => {
     expect(release.REQUIRED_PLATFORMS).toEqual(["darwin-aarch64", "linux-x86_64"]);
     expect(release.PLATFORM_ASSETS["linux-x86_64"].updater).toEqual(["appimage", ".AppImage"]);
     expect(read(".github/workflows/ci.yml")).toContain(`branches: [${release.RELEASE.branch}]`);
+    const devImage = parseYaml(read(".github/workflows/dev-image.yml")) as {
+      on: { workflow_run: { branches: string[] } };
+      jobs: { image: { if: string } };
+    };
+    expect(devImage.on.workflow_run.branches).toEqual([release.RELEASE.branch]);
+    expect(devImage.jobs.image.if).toContain(`head_branch == '${release.RELEASE.branch}'`);
+    expect(devImage.jobs.image.if).toContain(`refs/heads/${release.RELEASE.branch}`);
     expect(read(".github/workflows/release.yml")).not.toContain(release.RELEASE.branch);
     expect(read("scripts/distribute.sh")).not.toContain(release.RELEASE.branch);
     expect(read("scripts/distribute.sh")).not.toContain(release.RELEASE.repo);
@@ -564,12 +571,19 @@ describe("server image container verification", () => {
     };
     expect(workflow.on.workflow_run.workflows).toEqual(["CI"]);
     expect(workflow.on.workflow_run.types).toEqual(["completed"]);
-    expect(workflow.on.workflow_run.branches).toEqual(["writer-computer-agents"]);
+    expect(workflow.on.workflow_run.branches).toEqual([release.RELEASE.branch]);
     expect(workflow.on).toHaveProperty("workflow_dispatch");
     const job = workflow.jobs.image;
     expect(job.if).toContain("github.repository == 'Belphemur/writer-computer'");
+    expect(job.if).toContain("github.event.workflow_run.event == 'push'");
+    expect(job.if).toContain(
+      "github.event.workflow_run.head_repository.full_name == github.repository",
+    );
     expect(job.if).toContain("github.event.workflow_run.conclusion == 'success'");
-    expect(job.if).toContain("github.event.workflow_run.head_branch == 'writer-computer-agents'");
+    expect(job.if).toContain(
+      `github.event.workflow_run.head_branch == '${release.RELEASE.branch}'`,
+    );
+    expect(job.if).toContain(`github.ref == 'refs/heads/${release.RELEASE.branch}'`);
     expect(job.permissions).toEqual({ contents: "read", packages: "write" });
     const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout"));
     expect(checkout?.with?.ref).toContain("github.event.workflow_run.head_sha");
