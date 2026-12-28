@@ -296,10 +296,27 @@ fn server_image_tag_follows_the_release_ref_including_prerelease() {
         commands::server_image_for("0.16.0"),
         "ghcr.io/belphemur/writer-server:0.16.0"
     );
-    // a dev build's stamped version pulls the moving dev tag, never a `+` tag
+    // the release-ness comes from the build identity, never from the version string's shape
+    for (version, release, expected) in [
+        ("v0.16.0-rc.1", true, "0.16.0-rc.1"),
+        ("v0.16.0", true, "0.16.0"),
+        ("0.16.0", true, "0.16.0"),
+        ("0.16.0+abc1234", false, "dev"),
+        // a no-git dev build has no `+sha` and is still a dev build
+        ("0.16.0", false, "dev"),
+    ] {
+        assert_eq!(
+            commands::server_image_for_build(version, release),
+            format!("ghcr.io/belphemur/writer-server:{expected}"),
+            "{version} release={release}"
+        );
+    }
     assert_eq!(
-        commands::server_image_for("0.16.0+1a2b3c4"),
-        "ghcr.io/belphemur/writer-server:dev"
+        commands::default_server_image(),
+        commands::server_image_for_build(
+            crate::version::build_version(),
+            crate::version::is_release_build()
+        )
     );
 }
 

@@ -21,10 +21,24 @@ pub fn build_version() -> &'static str {
         .as_str()
 }
 
+/// The release ref of a build: `WRITER_BUILD_VERSION` when the release workflow set it, trimmed
+/// and non-empty. The one dev-vs-release discriminator.
+fn release_ref(build_version: Option<&str>) -> Option<&str> {
+    build_version.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// Whether this build was made by the release workflow: the one source for a dev/release decision,
+/// never inferred from the rendered version string (a no-git dev build and a release have the same
+/// `0.16.0` shape).
+pub fn is_release_build() -> bool {
+    static RELEASE: OnceLock<bool> = OnceLock::new();
+    *RELEASE.get_or_init(|| release_ref(option_env!("WRITER_BUILD_VERSION")).is_some())
+}
+
 /// [`build_version`] over its three inputs: the release ref wins, then a git commit stamp, then the
 /// plain package version.
 fn compose(cargo: &str, build_version: Option<&str>, sha: Option<&str>) -> String {
-    if let Some(release) = build_version.map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(release) = release_ref(build_version) {
         return release.trim_start_matches('v').to_string();
     }
     match sha.map(str::trim).filter(|sha| !sha.is_empty()) {
@@ -152,6 +166,24 @@ mod tests {
         );
         assert_eq!(compose("0.16.0", Some("  "), None), "0.16.0");
         assert_eq!(compose("0.16.0", Some(""), Some(" ")), "0.16.0");
+    }
+
+    #[test]
+    fn release_build_is_decided_by_writer_build_version_not_the_rendered_string() {
+        for (input, release) in [
+            (Some("v0.16.0-rc.1"), true),
+            (Some("v0.16.0"), true),
+            (Some("  v0.16.0  "), true),
+            (Some(""), false),
+            (Some("  "), false),
+            (None, false),
+        ] {
+            assert_eq!(release_ref(input).is_some(), release, "{input:?}");
+        }
+        assert_eq!(
+            is_release_build(),
+            release_ref(option_env!("WRITER_BUILD_VERSION")).is_some()
+        );
     }
 
     #[test]

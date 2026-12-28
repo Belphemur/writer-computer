@@ -59,7 +59,7 @@ struct Recipe<'a> {
 }
 
 fn this_version() -> &'static str {
-    crate::version::build_version().trim_start_matches('v')
+    crate::version::build_version()
 }
 
 /// What [`release_of`] answers for a dev image tag (`:dev`, `:dev-<sha>`): its tag names the
@@ -81,6 +81,17 @@ pub(super) fn release_of(image: &str) -> Option<&str> {
 /// app's own in its place would be a downgrade.
 fn is_ahead(version: &str) -> bool {
     crate::version::is_later_release(version, this_version())
+}
+
+/// Whether the new container's answer is this app's build: a `:dev` tag names a commit, so the
+/// server may answer a newer build than this app's after a default-branch bump (never an older
+/// one); a release tag must name this app's release.
+pub(super) fn answered_is_ours(image: &str, answered: &str, this: &str) -> bool {
+    if release_of(image) == Some(DEV_IMAGE) {
+        !crate::version::is_older(answered, this)
+    } else {
+        crate::version::is_same_release(answered, this)
+    }
 }
 
 /// From the record alone, so a stopped server has its answer too.
@@ -365,7 +376,7 @@ impl<R: Runtime> Update<'_, R> {
     fn run(&self, image: &str) -> Result<Option<HostInfo>, Failed> {
         self.replace(image)?;
         let why = match self.start.wait(StartPhase::OpenVault, 0, self.asks()) {
-            Ok(info) if crate::version::is_same_release(&info.version, this_version()) => {
+            Ok(info) if answered_is_ours(image, &info.version, this_version()) => {
                 return Ok(Some(info))
             }
             Ok(info) => AppError::Refused(format!(
@@ -383,8 +394,19 @@ impl<R: Runtime> Update<'_, R> {
 
     /// The old server again, from the same run shape. What the user is told; `None` when a Stop ended
     /// the wait for a server that is there again.
-    fn roll_back(&self, failed: Failed) -> Option<AppError> {
-        log::warn!(target: "server", "a server update failed: the old version is started again");
+    fn roll_back(&self, failed: Failed, image: &str) -> Option<AppError> {
+        // A `:dev` tag names a build, not a release: pulling it again mutated the tag this record
+        // names, so restarting the recorded image is not the old version.
+        let mutated_dev_tag =
+            release_of(image) == Some(DEV_IMAGE) && self.recipe.shape.image == image;
+        if mutated_dev_tag {
+            log::warn!(
+                target: "server",
+                "a server update failed: starting the recorded image again"
+            );
+        } else {
+            log::warn!(target: "server", "a server update failed: the old version is started again");
+        }
         let Failed { why, left } = failed;
         let progress = &self.start.progress;
         progress.at(StartPhase::Restore);
@@ -416,7 +438,13 @@ impl<R: Runtime> Update<'_, R> {
         });
         Some(AppError::Refused(match back {
             Ok(None) => return None,
+            Ok(Some(_)) if mutated_dev_tag => format!(
+                "The update failed and the server was started again from the updated `:dev` tag (not the old build): {why}"
+            ),
             Ok(Some(_)) => format!("The update failed and the old version runs again: {why}"),
+            Err(e) if mutated_dev_tag => format!(
+                "The update failed: {why}. Starting the server from the updated `:dev` tag failed: {e}"
+            ),
             Err(e) => {
                 format!("The update failed: {why}. The old version did not come back: {e}")
             }
@@ -553,7 +581,7 @@ pub async fn server_update_host<R: Runtime>(
             recipe: &recipe,
             data: &data,
         };
-        let image = commands::server_image_for(this_version());
+        let image = commands::default_server_image();
         let ready = || {
             update.may_replace()?;
             image_ready(&start, &start.docker, &image)?;
@@ -580,7 +608,7 @@ pub async fn server_update_host<R: Runtime>(
             })
             .map_err(io_err)
             .map(|host| host.filter(|_| start.only.stop.keep())),
-            Err(failed) => update.roll_back(failed).map_or(Ok(None), Err),
+            Err(failed) => update.roll_back(failed, &image).map_or(Ok(None), Err),
         };
         // the running client may be in a long pause between two tries
         restart_host_connection(&app, &host.id);

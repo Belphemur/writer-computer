@@ -7,7 +7,7 @@ use super::tests::{
     app_lock, call, fake_docker_in, record_with, server_app, server_registry, stub_identity,
     wait_for, ControlStub, DockerOverrideGuard,
 };
-use super::update::{release_of, update_info, UpdateInfo};
+use super::update::{answered_is_ours, release_of, update_info, UpdateInfo};
 use serde_json::json;
 use std::path::PathBuf;
 use tauri::test::MockRuntime;
@@ -23,13 +23,15 @@ const HOLDS: &str = "at() { : > at; }\nhang() { while [ ! -e go ]; do sleep 0.1;
 const UNREACHABLE: &str = "error during connect: command [ssh -l r4-user -- r4-machine docker system dial-stdio] has exited: connect to host r4-machine port 22: Connection refused";
 
 fn image(version: &str) -> String {
-    commands::server_image_for(version)
+    if version == crate::version::build_version() {
+        commands::default_server_image()
+    } else {
+        commands::server_image_for(version)
+    }
 }
 
 fn ours() -> String {
-    crate::version::build_version()
-        .trim_start_matches('v')
-        .into()
+    crate::version::build_version().into()
 }
 
 /// What `host.info` answers; `turn_running: None` is a server that does not send the field.
@@ -600,6 +602,40 @@ fn a_rollback_that_fails_says_both_reasons() {
 }
 
 /// A container replaced by hand with a later release than this app's is never downgraded.
+/// A `:dev` server may answer a newer build than this app after the default branch bumped its
+/// version: that is accepted and recorded, not refused as "still says version" or rolled back.
+#[test]
+fn a_dev_image_server_answering_a_newer_core_is_accepted_and_recorded() {
+    let s = Setup::new("");
+    let host_id = s.host().host_id.clone();
+    let answers = s.stub.info.clone();
+    s.on_phase("open-vault", move || {
+        *answers.lock().unwrap() = Some(info(&host_id, "999.0.0+abc", Some(false)));
+    });
+    s.update().unwrap();
+    let after = s.host();
+    assert_eq!(after.version.as_deref(), Some("999.0.0+abc"));
+    let dev = commands::default_server_image();
+    assert_eq!(after.run_shape.unwrap().image, dev);
+    assert_eq!(s.container(), (dev, true));
+}
+
+/// The answer rule: a dev tag accepts a newer core, a release tag keeps the same-release check.
+#[test]
+fn the_answered_version_rule_depends_on_the_image_tag() {
+    let dev = "ghcr.io/belphemur/writer-server:dev";
+    let base = "ghcr.io/belphemur/writer-server";
+    assert!(answered_is_ours(dev, "0.17.0+def", "0.16.0+abc"));
+    assert!(answered_is_ours(dev, "999.0.0+abc", "0.16.0+abc"));
+    assert!(answered_is_ours(dev, "0.16.0+abc", "0.16.0+abc"));
+    assert!(!answered_is_ours(dev, "0.15.0+abc", "0.16.0+abc"));
+    assert!(!answered_is_ours(dev, "0.16.0+aaa", "0.16.0+abc"));
+    let release = format!("{base}:0.16.0");
+    assert!(answered_is_ours(&release, "0.16.0", "0.16.0+abc"));
+    assert!(!answered_is_ours(&release, "0.17.0", "0.16.0+abc"));
+    assert!(!answered_is_ours(&release, "0.16.1", "0.16.0+abc"));
+}
+
 #[test]
 fn a_server_that_is_ahead_of_this_app_is_left_alone() {
     let s = Setup::new("");

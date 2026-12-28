@@ -1837,23 +1837,35 @@ pub(super) fn docker_program() -> Result<PathBuf, AppError> {
     Ok(found)
 }
 
-/// The image tag of a version: a dev build (`0.16.0+1a2b3c4`) uses the moving `dev` tag, and a
-/// release version keeps its ref with any leading `v` stripped (`v0.16.0-rc.1` -> `0.16.0-rc.1`),
-/// matching the tags the dev-image and release image jobs push.
-fn server_image_tag(version: &str) -> &str {
-    let version = version.trim().trim_start_matches('v');
-    if version.contains('+') {
-        "dev"
+/// The image tag of a version and its build identity: a dev build uses the moving `dev` tag (also
+/// when it has no git sha), and a release build keeps its ref with any leading `v` stripped
+/// (`v0.16.0-rc.1` -> `0.16.0-rc.1`), matching the tags the dev-image and release image jobs push.
+fn server_image_tag(version: &str, release_build: bool) -> &str {
+    if release_build {
+        version.trim().trim_start_matches('v')
     } else {
-        version
+        "dev"
     }
 }
 
-/// The default server image for a version string ([`server_image_tag`]).
+/// The server image for an explicit release version string ([`server_image_tag`]).
 pub fn server_image_for(version: &str) -> String {
+    server_image_for_build(version, true)
+}
+
+/// The server image for a version and its build identity ([`crate::version::is_release_build`]).
+pub fn server_image_for_build(version: &str, release_build: bool) -> String {
     format!(
         "ghcr.io/belphemur/writer-server:{}",
-        server_image_tag(version)
+        server_image_tag(version, release_build)
+    )
+}
+
+/// This build's default server image, from the one build identity.
+pub fn default_server_image() -> String {
+    server_image_for_build(
+        crate::version::build_version(),
+        crate::version::is_release_build(),
     )
 }
 
@@ -2679,7 +2691,7 @@ pub(super) fn image_ready<R: Runtime>(
     }
     // An ARM Linux machine cannot run the published image: said before the pull. An image already
     // there (pulled or built by hand) is the user's own choice and is not asked.
-    if image == server_image_for(crate::version::build_version()) {
+    if image == default_server_image() {
         let info = docker.run(&docker_info_args(), Duration::from_secs(15));
         if let Some(message) = info
             .ok()
@@ -2923,7 +2935,7 @@ pub async fn server_start_and_pair<R: Runtime>(
             .image
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| server_image_for(crate::version::build_version()));
+            .unwrap_or_else(default_server_image);
         validate_image(&image).map_err(AppError::Refused)?;
         let _ = docker_program()?;
         let container = SETUP_CONTAINER.to_string();
