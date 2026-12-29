@@ -3,6 +3,8 @@
 // like `secrets-client.ts` (the commands are core's, `commands/plugins.rs`). "Allow" is confirmed
 // in a native dialog (a rejection means it was declined or could not be saved); "forget" never asks.
 import { invoke } from "@tauri-apps/api/core";
+import { errorMessage } from "@/lib/error-message";
+import { secretErrorText } from "@/lib/secrets-client";
 
 export type FolderChoice = "write" | "sockets";
 
@@ -25,11 +27,5 @@ export const folderChoiceForget = (choice: FolderChoice, folder: string): Promis
 /** What a rejected `folderChoiceAllow` says, or null for the user's own decline (nothing changed
  *  and nothing to report). */
 export function folderChoiceProblem(e: unknown): string | null {
-  const m =
-    typeof e === "string"
-      ? e
-      : e && typeof e === "object" && "message" in e
-        ? String((e as { message: unknown }).message)
-        : String(e);
-  return m.startsWith("EPERM") ? null : m;
+  return errorMessage(e).startsWith("EPERM") ? null : secretErrorText(e);
 }

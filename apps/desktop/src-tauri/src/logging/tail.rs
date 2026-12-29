@@ -3,7 +3,9 @@
 //! of the lines that follow ([`Hub`]). Both read what the pipeline already redacted: the tail
 //! parses the file, the feed is fed by the writer thread with the very line it writes, so the view
 //! and the file can never differ. Nothing here names a feature; the targets a view may ask for
-//! are the allowlist [`WATCHABLE_TARGETS`], owned by core.
+//! are the allowlist [`WATCHABLE_TARGETS`], owned by core. A headless host's log is the one that
+//! may be read whole ([`tail_all`]): the lines that explain a broken host carry the target of
+//! whatever broke, and the file holds only that host's lines.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -12,10 +14,12 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// The targets a view may ask for. A feature with logs worth seeing adds its target here.
-pub const WATCHABLE_TARGETS: &[&str] = &["git"];
+/// The targets a view may ask for. A feature with logs worth seeing adds its target here; the
+/// host logs (`serve`, `agent`, `gateway`, `control`) are read from `<data-dir>/logs` through the
+/// same pipeline.
+pub const WATCHABLE_TARGETS: &[&str] = &["git", "serve", "agent", "gateway", "control"];
 /// Most lines one `tail` returns.
 pub const TAIL_MAX_LINES: usize = 500;
 /// How much of the end of the file `tail` reads, however large the file is.
@@ -31,8 +35,10 @@ pub fn watchable(target: &str) -> bool {
     WATCHABLE_TARGETS.contains(&target)
 }
 
-/// One log entry as a view shows it.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+/// One log entry as a view shows it. The one type the host `logs.tail` reply serializes and the
+/// desktop `server` feature's `server_logs_tail` command deserializes (re-exported through
+/// `features/server/rust/control.rs`): a field added or renamed here reaches both sides.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
 pub struct LogLine {
     /// RFC 3339 UTC, as written.
     pub ts: String,
@@ -40,8 +46,10 @@ pub struct LogLine {
     pub level: String,
     pub target: String,
     pub message: String,
-    /// The structured fields other than the message, when there are any.
+    /// The structured fields other than the message, when there are any. Free-form on the wire,
+    /// `unknown` in the generated TypeScript.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<specta_typescript::Unknown>)]
     pub fields: Option<serde_json::Value>,
 }
 
@@ -68,6 +76,15 @@ pub fn parse_line(json_line: &str) -> Option<LogLine> {
 /// The last `limit` (at most [`TAIL_MAX_LINES`]) lines of `target` from the newest app file in
 /// `dir`, oldest first. Reads the last [`TAIL_BYTES`] of the file only.
 pub fn tail(dir: &Path, target: &str, limit: usize) -> Vec<LogLine> {
+    tail_where(dir, limit, |l| l.target == target)
+}
+
+/// [`tail`] of every target: a headless host's own log, for the desktop paired with it.
+pub fn tail_all(dir: &Path, limit: usize) -> Vec<LogLine> {
+    tail_where(dir, limit, |_| true)
+}
+
+fn tail_where(dir: &Path, limit: usize, keep: impl Fn(&LogLine) -> bool) -> Vec<LogLine> {
     let limit = limit.min(TAIL_MAX_LINES);
     let Some(file) = super::log_files(dir).into_iter().rev().find(|p| {
         p.file_name()
@@ -94,10 +111,7 @@ pub fn tail(dir: &Path, target: &str, limit: usize) -> Vec<LogLine> {
         // the first line starts before the window
         lines.next();
     }
-    let mut found: Vec<LogLine> = lines
-        .filter_map(parse_line)
-        .filter(|l| l.target == target)
-        .collect();
+    let mut found: Vec<LogLine> = lines.filter_map(parse_line).filter(keep).collect();
     let skip = found.len().saturating_sub(limit);
     found.drain(..skip);
     found
@@ -419,6 +433,50 @@ mod tests {
         let idle = Hub::new();
         idle.publish(&json("INFO", "git", "x"), now);
         assert_eq!(idle.parsed(), 0);
+    }
+
+    #[test]
+    fn every_host_log_target_is_watchable_and_tailed_from_a_host_log_dir() {
+        for target in ["git", "serve", "agent", "gateway", "control"] {
+            assert!(watchable(target), "{target}");
+        }
+        assert!(!watchable("bogus"));
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().join("writer-data").join("logs");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let lines: Vec<String> = ["serve", "agent", "gateway", "control", "git"]
+            .iter()
+            .map(|t| json("INFO", t, &format!("{t} line")))
+            .collect();
+        write_log(&host_dir, "writer.2026-12-22.log", &lines);
+        for target in ["git", "serve", "agent", "gateway", "control"] {
+            let got = tail(&host_dir, target, 10);
+            assert_eq!(got.len(), 1, "{target}");
+            assert_eq!(got[0].message, format!("{target} line"));
+        }
+    }
+
+    /// P12-N6: the lines that explain a broken host carry their module's path as target.
+    #[test]
+    fn the_host_view_returns_every_line_and_a_target_only_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = [
+            json("INFO", "serve", "starting"),
+            json(
+                "ERROR",
+                "desktop_lib::workspace",
+                "Failed to start file watcher",
+            ),
+            json("WARN", "gateway", "signed out"),
+        ];
+        write_log(tmp.path(), "writer.2026-12-22.log", &lines);
+        let messages = |l: Vec<LogLine>| l.into_iter().map(|l| l.message).collect::<Vec<_>>();
+        assert_eq!(
+            messages(tail_all(tmp.path(), 2)),
+            ["Failed to start file watcher", "signed out"]
+        );
+        assert_eq!(messages(tail(tmp.path(), "serve", 100)), ["starting"]);
+        assert!(!watchable("desktop_lib::workspace"));
     }
 
     #[test]

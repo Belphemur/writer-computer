@@ -286,7 +286,7 @@ fn process_file(
     if same_stat && same_kind && trust_mtime && existing.is_some_and(|e| e.hash.is_some()) {
         return Outcome::Unchanged;
     }
-    let bytes = match std::fs::read(abs) {
+    let bytes = match crate::open_folder::read(abs) {
         Ok(b) => b,
         Err(e) => {
             return record(

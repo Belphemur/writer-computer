@@ -393,8 +393,8 @@ pub fn shorten_text_ids(elements: &mut [Value]) {
         let mut n = 0usize;
         while taken.contains(&candidate) {
             let suffix = char::from_digit((n % 36) as u32, 36).unwrap_or('0');
-            candidate =
-                chars[..TEXT_ID_LENGTH - 1].iter().collect::<String>() + &suffix.to_string();
+            candidate = chars[..TEXT_ID_LENGTH - 1].iter().collect::<String>()
+                + suffix.to_string().as_str();
             n += 1;
             if n > 36 * 36 {
                 return;

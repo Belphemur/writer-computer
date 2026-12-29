@@ -33,7 +33,13 @@ export interface ChatHistoryClient {
    *  changes against. */
   adopt(chatId: ChatId, markdown: string): Promise<void>;
   save(args: Args<"agent_save_chat">): Promise<ChatSummary>;
-  action(chatId: ChatId, action: ChatAction, title?: string): Promise<ChatSummary | null>;
+  action(
+    chatId: ChatId,
+    action: ChatAction,
+    title?: string,
+    owner?: string | null,
+    epoch?: number | null,
+  ): Promise<ChatSummary | null>;
   /** One small model call for a title, applied only while the user has not renamed the chat.
    *  `null`: nothing changed (no consented session, a failed call, a user title). */
   autoTitle(args: AutoTitleArgs): Promise<ChatSummary | null>;
@@ -73,8 +79,20 @@ export const chatHistoryClient: ChatHistoryClient = {
   adopt: async (chatId, markdown) => {
     await call("agent_adopt_chat", { chatId, markdown });
   },
-  save: (a) => call("agent_save_chat", a),
-  action: (chatId, action, title) => call("agent_chat_action", { chatId, action, title }),
+  save: (a) =>
+    call("agent_save_chat", {
+      ...a,
+      owner: a.owner ?? null,
+      epoch: a.epoch ?? null,
+    }),
+  action: (chatId, action, title, owner, epoch) =>
+    call("agent_chat_action", {
+      chatId,
+      action,
+      title,
+      owner: owner ?? null,
+      epoch: epoch ?? null,
+    }),
   autoTitle: (a) => call("agent_auto_title", a),
   regenerateTitle: (chatId, titleModel, hint) =>
     call("agent_regenerate_title", { chatId, titleModel, hint }),

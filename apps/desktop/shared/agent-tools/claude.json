@@ -25,6 +25,18 @@
       }
     },
     {
+      "name": "Monitor",
+      "kind": "execute",
+      "role": "shell",
+      "past": "Monitored",
+      "present": "Monitoring",
+      "noun": ["command", "commands"],
+      "args": {
+        "primary": ["command"],
+        "inert": ["description", "timeout"]
+      }
+    },
+    {
       "name": "BashOutput",
       "kind": "execute",
       "past": "Read output of",

@@ -1,0 +1,60 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Plan the Q4 review",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": "Demo",
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Summarise the notes tagged #client."
+  },
+  "trimmed": 2,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-user-1",
+      "at": 1794906725123,
+      "text": "Hello numbers.",
+      "selections": [
+        {
+          "path": "A.md",
+          "from": 2,
+          "to": 3,
+          "text": "ok"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "id": "m-asst-1",
+      "at": 1794906785123,
+      "text": "Changed notes with a malformed changes summary.",
+      "reason": "completed"
+    },
+    {
+      "role": "user",
+      "id": "m-huge-at",
+      "at": 1794906840000,
+      "text": "Huge at falls back to the header time."
+    }
+  ],
+  "sessionChanges": [
+    {
+      "path": "Good.md",
+      "status": "modified",
+      "added": 1,
+      "removed": 0
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Plan the Q4 review\nwriter-chat-backend: claude\nwriter-chat-session-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-project: Demo\nwriter-chat-project-path: Projects/Demo\nwriter-chat-cli-version: \"2.1.325\"\nwriter-chat-model: claude-sonnet-5-5\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\nwriter-chat-preview: \"Summarise the notes tagged #client.\"\n---\n\n<!-- writer:trimmed {\"messages\":2} -->\n\n<!-- writer:session-changes {\"files\":[{\"path\":\"Good.md\",\"status\":\"modified\",\"added\":1,\"removed\":0}]} -->\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123,\"selections\":[{\"path\":\"A.md\",\"from\":2,\"to\":3,\"text\":\"ok\"}]} -->\n\nHello numbers.\n\n## assistant · 2026-11-17 09:13\n<!-- writer:msg {\"id\":\"m-asst-1\",\"at\":1794906785123,\"reason\":\"completed\"} -->\n\nChanged notes with a malformed changes summary.\n\n## user · 2026-11-17 09:14\n<!-- writer:msg {\"id\":\"m-huge-at\",\"at\":1794906840000} -->\n\nHuge at falls back to the header time.\n\n<!-- writer:handoff {\"from\":\"dev-a\",\"to\":\"dev-b\",\"epoch\":2,\"at\":5000,\"source\":\"agent\",\"summary\":\"ok\"} -->\n"
+}

@@ -16,6 +16,7 @@
 //! place ([`dir`]) that refuses any symlink on the way.
 
 use crate::device;
+use crate::open_folder;
 use crate::vault_ops;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -139,8 +140,10 @@ pub fn is_other_device_file(root: &Path, path: &Path, own_id: &str) -> bool {
 /// `<root>/.writer/sessions`, the one way into the folder: every step must be a plain directory
 /// (a symlinked `.writer` or `sessions`, in or out of the vault, is refused). A folder that is not
 /// there is made when `create`, else `None`.
+/// The answer has its links resolved, and what is read, written or removed in it goes through
+/// `open_folder`: a link put there since is not followed.
 fn dir(root: &Path, create: bool) -> Result<Option<PathBuf>, DeviceTabsError> {
-    let mut path = root.to_path_buf();
+    let mut path = root.canonicalize().map_err(io)?;
     for part in REL_DIR.split('/') {
         path.push(part);
         match std::fs::symlink_metadata(&path) {
@@ -154,7 +157,7 @@ fn dir(root: &Path, create: bool) -> Result<Option<PathBuf>, DeviceTabsError> {
                 if !create {
                     return Ok(None);
                 }
-                std::fs::create_dir(&path).map_err(io)?;
+                open_folder::create_dir(&path).map_err(io)?;
             }
             Err(e) => return Err(io(e)),
         }
@@ -237,7 +240,8 @@ pub fn publish(
     let mut text =
         serde_json::to_string_pretty(&file).map_err(|e| DeviceTabsError::Io(e.to_string()))?;
     text.push('\n');
-    crate::plugins::write_atomic(&dir, &file_name, text.as_bytes()).map_err(DeviceTabsError::Io)?;
+    vault_ops::write_bytes(&dir.join(&file_name), text.as_bytes())
+        .map_err(|e| DeviceTabsError::Io(e.to_string()))?;
     Ok(true)
 }
 
@@ -272,7 +276,7 @@ fn prune(dir: &Path, own_id: &str, now: u64) {
         let old_content =
             read_file(&path).is_some_and(|f| now.saturating_sub(f.updated_at) > prune_secs());
         if old_content && now.saturating_sub(touched) > prune_secs() {
-            if let Err(e) = std::fs::remove_file(&path) {
+            if let Err(e) = open_folder::remove(&path) {
                 log::debug!("device tabs: could not prune a stale device file: {e}");
             }
         }
@@ -291,7 +295,7 @@ pub fn remove_own(root: &Path, app_dir: &Path) -> Result<bool, DeviceTabsError> 
     };
     let file = dir.join(format!("{id}.json"));
     match std::fs::symlink_metadata(&file) {
-        Ok(m) if m.is_file() => std::fs::remove_file(&file).map(|()| true).map_err(io),
+        Ok(m) if m.is_file() => open_folder::remove(&file).map(|()| true).map_err(io),
         _ => Ok(false),
     }
 }
@@ -300,11 +304,11 @@ pub fn remove_own(root: &Path, app_dir: &Path) -> Result<bool, DeviceTabsError> 
 
 /// A device file, `None` when it is missing, too big, not a plain file or not valid.
 fn read_file(path: &Path) -> Option<DeviceFile> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    let file = open_folder::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_BYTES {
         return None;
     }
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 
 /// One entry of the folder as a device: `Ok(None)` for a file that is not a device file (a temp
@@ -361,7 +365,7 @@ pub fn list(root: &Path, app_dir: &Path) -> Result<Listing, DeviceTabsError> {
     let ours = |id: &str| {
         identity
             .as_ref()
-            .is_some_and(|i| i.id == id || i.previous.as_deref() == Some(id))
+            .is_some_and(|i| i.id == id || i.previous.iter().any(|p| p == id))
     };
     let mut listing = Listing::default();
     for entry in entries.flatten() {
@@ -406,11 +410,11 @@ mod tests {
         vault: TempDir,
         a: TempDir,
         b: TempDir,
-        _globals: parking_lot::MutexGuard<'static, ()>,
+        _globals: device::GlobalsGuard,
     }
 
     fn rig() -> Rig {
-        let globals = device::lock_globals();
+        let globals = device::GlobalsGuard::new();
         device::set_sharing(true);
         device::set_configured("Laptop");
         Rig {
@@ -855,6 +859,27 @@ mod tests {
         assert!(
             !remove_own(r.vault.path(), r.a.path()).unwrap(),
             "already gone"
+        );
+    }
+
+    /// The folder was plain when it was looked at and is a link when it is used.
+    #[cfg(unix)]
+    #[test]
+    fn a_sessions_folder_swapped_after_it_was_checked_leads_nowhere() {
+        let (vault, out) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let name = "x-device.json";
+        let text = r#"{"version":1,"device_id":"x-device","device_name":"X","updated_at":1}"#;
+        std::fs::write(out.path().join(name), text).unwrap();
+        let folder = dir(vault.path(), true).unwrap().unwrap();
+        std::fs::write(folder.join(name), text).unwrap();
+        assert!(read_file(&folder.join(name)).is_some());
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(out.path(), &folder).unwrap();
+        assert!(read_file(&folder.join(name)).is_none());
+        prune(&folder, "own-device", u64::MAX);
+        assert_eq!(
+            std::fs::read_to_string(out.path().join(name)).unwrap(),
+            text
         );
     }
 

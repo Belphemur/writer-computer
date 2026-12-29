@@ -68,7 +68,13 @@ impl<R: Runtime> WindowCreates<R> {
             let _ = index.index_paths_blocking(vec![abs]);
         }
         if let Some((root, epoch)) = &self.vault {
-            crate::watcher::emit_file_created(&self.app, &self.label, at, root, *epoch);
+            crate::watcher::emit_file_created(
+                &crate::features::host::TauriHost::for_workspace(&self.app),
+                &self.label,
+                at,
+                root,
+                *epoch,
+            );
         }
     }
 }

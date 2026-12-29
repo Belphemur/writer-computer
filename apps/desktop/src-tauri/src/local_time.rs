@@ -142,6 +142,67 @@ fn system_offset_at(_epoch_secs: i64) -> Result<i32, ZoneError> {
     Err(ZoneError("not supported on this platform".to_string()))
 }
 
+/// The IANA name of the operating system's zone (`America/Montreal`), for a machine that must keep
+/// the same days (the server container's `TZ`). An error when the system does not name it.
+pub fn system_name() -> Result<String, ZoneError> {
+    let tz = std::env::var("TZ").ok();
+    let link = std::fs::read_link("/etc/localtime").ok();
+    let file = std::fs::read_to_string("/etc/timezone").ok();
+    let link = link.as_deref().and_then(std::path::Path::to_str);
+    name_from(tz.as_deref(), link, file.as_deref())
+        .ok_or_else(|| ZoneError("the system does not name it".to_string()))
+}
+
+/// The zone's name from `TZ`, else the target of `/etc/localtime`, else `/etc/timezone`. A `TZ` that
+/// names no zone is what the system uses all the same: the others would say something else.
+fn name_from(tz: Option<&str>, localtime: Option<&str>, timezone: Option<&str>) -> Option<String> {
+    match tz {
+        Some("") => Some("UTC".to_string()),
+        Some(tz) => zone_name(tz.strip_prefix(':').unwrap_or(tz)),
+        None => localtime
+            .filter(|target| target.contains(ZONE_DIR))
+            .and_then(zone_name)
+            .or_else(|| zone_name(timezone?.trim())),
+    }
+}
+
+/// What to tell the user when `TZ` names a zone this machine has no file for: the libc then reads
+/// UTC and says nothing.
+pub fn zone_warning() -> Option<String> {
+    let zones = std::env::var_os("TZDIR").unwrap_or_else(|| "/usr/share/zoneinfo".into());
+    let zone = missing_zone(std::env::var("TZ").ok()?.as_str(), zones.as_ref())?;
+    Some(format!(
+        "Time zone {zone} is unknown here: times are in UTC."
+    ))
+}
+
+/// The zone `tz` names, when the folder `zones` has no file for it. A rule such as `EST5EDT` needs
+/// none.
+fn missing_zone(tz: &str, zones: &std::path::Path) -> Option<String> {
+    let name = zone_name(tz.strip_prefix(':').unwrap_or(tz))?;
+    let rule = !name.contains('/') && name.contains(|c: char| c.is_ascii_digit());
+    (!rule && name != "UTC" && !zones.join(&name).is_file()).then_some(name)
+}
+
+/// The folder every system keeps the zone files in; what follows is the name.
+const ZONE_DIR: &str = "zoneinfo/";
+
+/// `text` as a zone name, without the zone folder in front.
+fn zone_name(text: &str) -> Option<String> {
+    let name = text.rsplit_once(ZONE_DIR).map_or(text, |(_, name)| name);
+    let name = ["posix/", "right/"]
+        .iter()
+        .find_map(|part| name.strip_prefix(part))
+        .unwrap_or(name);
+    let word = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+    };
+    (name != "localtime" && name.len() <= 64 && name.split('/').all(word)).then(|| name.to_string())
+}
+
 /// Paris and New York for 2026 as [`Zone::Table`]s, for tests that need a daylight-saving change.
 #[cfg(test)]
 pub mod fixtures {
@@ -295,6 +356,63 @@ mod tests {
                     assert!(back <= at);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_zone_name_is_read_where_the_system_keeps_it() {
+        let montreal = Some("America/Montreal".to_string());
+        let linux = Some("/usr/share/zoneinfo/America/Montreal");
+        assert_eq!(name_from(None, linux, None), montreal);
+        for link in [
+            "/var/db/timezone/zoneinfo/America/Montreal",
+            "../usr/share/zoneinfo/posix/America/Montreal",
+        ] {
+            assert_eq!(name_from(None, Some(link), None), montreal, "{link}");
+        }
+        // no link, or one that names no zone: Debian's file
+        let file = Some("America/Montreal\n");
+        assert_eq!(name_from(None, None, file), montreal);
+        assert_eq!(name_from(None, Some("/etc/zone"), file), montreal);
+        // `TZ` wins, as it does for the libc, also when it names no zone
+        let paris = Some("Europe/Paris".to_string());
+        assert_eq!(name_from(Some("Europe/Paris"), linux, None), paris);
+        assert_eq!(name_from(Some(":Europe/Paris"), linux, None), paris);
+        assert_eq!(name_from(Some(""), linux, None), Some("UTC".to_string()));
+        assert_eq!(
+            name_from(Some("CET-1CEST,M3.5.0,M10.5.0/3"), linux, None),
+            None
+        );
+        for bad in [
+            "",
+            "/etc/localtime",
+            "a b",
+            "../x",
+            "A//B",
+            "zoneinfo/localtime",
+        ] {
+            assert_eq!(name_from(None, None, Some(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_zone_without_a_file_is_reported() {
+        let zones = tempfile::tempdir().unwrap();
+        std::fs::create_dir(zones.path().join("America")).unwrap();
+        std::fs::write(zones.path().join("America/Toronto"), b"TZif").unwrap();
+        let missing = |tz: &str| missing_zone(tz, zones.path());
+        for known in [
+            "America/Toronto",
+            ":America/Toronto",
+            "UTC",
+            "",
+            "EST5EDT",
+            "CET-1CEST,M3.5.0,M10.5.0/3",
+        ] {
+            assert_eq!(missing(known), None, "{known}");
+        }
+        for unknown in ["America/Montreal", "America", "Nowhere"] {
+            assert_eq!(missing(unknown).as_deref(), Some(unknown));
         }
     }
 

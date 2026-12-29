@@ -1,15 +1,19 @@
 import process from "node:process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 import {
   ESCAPE,
+  MAX_HANDOFF_FROM_NAME_CHARS,
+  MAX_HANDOFF_REASON_CHARS,
+  canonicalJsonStringify,
   capToolInput,
   contextLine,
   emptyMeta,
   escapeText,
   foldAssistantEvents,
+  handoffCommentLine,
   normalizeText,
   parseChatNote,
   previewOf,
@@ -22,8 +26,10 @@ import {
 } from "@features/agent/web/lib/chat-note";
 import type { AgentEvent } from "@features/agent/web/lib/events";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
+import { embedLine } from "@/lib/attachments";
 import { writerCommandOf } from "@features/agent/web/lib/tool-kinds";
 import { quoteRefs, splitQuotes } from "@features/agent/web/lib/inline-quote";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 
 // The golden notes are shared with the Rust store (`cargo test chat_store`). Regenerate with
 // `WRITER_UPDATE_GOLDEN=1 vp test features/agent/tests/agent-chat-note.test.ts` and review the diff.
@@ -150,6 +156,20 @@ function escapes(): ChatNoteDoc {
     { role: "assistant", id: "a2", at: T0 + 2000, reason: "interrupted", text: "" },
   ];
   d.meta.turns = 2;
+  return d;
+}
+
+function indentedMarker(): ChatNoteDoc {
+  const d = base();
+  d.meta.preview = "Discussing the format:";
+  d.messages = [
+    {
+      role: "user",
+      id: "m-user-1",
+      at: T0,
+      text: 'Discussing the format:\n  <!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2,"at":5,"source":"agent","summary":"Goal"} -->\n<!-- writer:handoff is escaped at column 0\nDone.',
+    },
+  ];
   return d;
 }
 
@@ -288,6 +308,7 @@ const CASES: Record<string, () => ChatNoteDoc> = {
   basic: base,
   branched,
   escape: escapes,
+  "indented-marker": indentedMarker,
   props,
   changes: withChanges,
   images: withImages,
@@ -321,10 +342,43 @@ describe("chat note golden files", () => {
     });
   }
 
+  it("accepts null handoff fields as absent and omits them on write", () => {
+    const text = readFileSync(join(FIXTURES, "handoff-null-fields.md"), "utf8");
+    const parsed = parseChatNote(text);
+    expect(parsed.handoff).toEqual({
+      from: "dev-a",
+      to: "dev-b",
+      epoch: 2,
+      at: 1794906725123,
+      source: "agent",
+      summary: "Goal: carry on.",
+    });
+    expect(parsed.handoff).not.toHaveProperty("fromName");
+    expect(parsed.handoff).not.toHaveProperty("reason");
+    const again = serializeChatNote(parsed);
+    expect(again).not.toContain('"fromName":null');
+    expect(again).not.toContain('"reason":null');
+  });
+
+  it("ignores a zero owner epoch like the Rust store", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "owner-epoch-zero.md"), "utf8"));
+    expect(parsed.meta.owner).toBe("dev-a");
+    expect(parsed.meta.ownerEpoch).toBeUndefined();
+  });
+
   it("round-trips message text exactly (modulo edge blank lines)", () => {
     const parsed = parseChatNote(serializeChatNote(escapes()));
     expect(parsed.messages[0].text).toBe(escapes().messages[0].text);
     expect(parsed.messages[1].text).toBe(normalizeText(escapes().messages[1].text));
+  });
+
+  it("keeps an indented handoff marker as message text (the marker is column-0 only)", () => {
+    const parsed = parseChatNote(serializeChatNote(indentedMarker()));
+    expect(parsed.handoff).toBeUndefined();
+    expect(parsed.messages[0]!.text).toBe(indentedMarker().messages[0]!.text);
+    const note = serializeChatNote(indentedMarker());
+    expect(note).toContain('  <!-- writer:handoff {"from":"dev-a"');
+    expect(note).toContain(`${ESCAPE}<!-- writer:handoff is escaped at column 0`);
   });
 
   it("keeps user-added frontmatter verbatim", () => {
@@ -363,6 +417,22 @@ describe("chat note golden files", () => {
   it("rejects notes that are not chats", () => {
     expect(() => parseChatNote("# plain\n")).toThrow(/frontmatter/);
     expect(() => parseChatNote("---\ntitle: x\n---\n")).toThrow(/writer-chat-id/);
+    // FM_RE only closes on a `---` line (`...` does not close; Rust's index splitter accepts it)
+    expect(() => parseChatNote(`---\nwriter-chat-id: ${ID}\ncustom: 1\n...\n`)).toThrow(
+      /frontmatter/,
+    );
+    // the shared fixtures the Rust store also rejects at its chat-note boundary
+    for (const name of ["frontmatter-dots-close.md", "frontmatter-opening-spaces.md"]) {
+      expect(() => parseChatNote(readFileSync(join(FIXTURES, name), "utf8")), name).toThrow(
+        /a chat note needs frontmatter/,
+      );
+    }
+    // the YAML parser's strict rules: duplicate keys and multiple documents throw
+    for (const name of ["frontmatter-duplicate-key.md", "frontmatter-multi-doc.md"]) {
+      expect(() => parseChatNote(readFileSync(join(FIXTURES, name), "utf8")), name).toThrow(
+        /frontmatter is not valid YAML/,
+      );
+    }
   });
 });
 
@@ -423,6 +493,21 @@ describe("helpers", () => {
     ).toBe("[[Plan]], #client, Clients/, selection of [[A]] (lines 3-9), project sources (1)");
   });
 
+  it("spells raw JSON numbers and keys like the Rust canonical writer", () => {
+    for (const x of [
+      1.0, 1e20, 1e-7, -0, 0.5, 100000, 1e21, 1e-6, 1.5e-7, -161647069304469.125,
+      161647069304469.125,
+    ]) {
+      expect(canonicalJsonStringify(x), String(x)).toBe(String(x));
+    }
+    expect(canonicalJsonStringify({ n: 1.0, b: 2, z: [1e-7, 1e20, 0.5] })).toBe(
+      '{"b":2,"n":1,"z":[1e-7,100000000000000000000,0.5]}',
+    );
+    expect(canonicalJsonStringify({ "\u{1F600}": 1, "\uFFFF": 2, a: 3 })).toBe(
+      '{"a":3,"\uFFFF":2,"\u{1F600}":1}',
+    );
+  });
+
   it("derives titles from the first message", () => {
     expect(titleFromMessage("  hello\n world ")).toBe("hello world");
     expect(titleFromMessage("x".repeat(100)).length).toBe(60);
@@ -444,6 +529,52 @@ describe("helpers", () => {
     expect(seed.text).not.toContain("message 0 ");
     expect(seed.text).toContain("[Resumed from notes]");
     expect(Math.ceil(Array.from(seed.text).length / 4)).toBeLessThanOrEqual(1100);
+  });
+
+  for (const name of ["unsent", "branched"]) {
+    it(`replays ${name}.md exactly like the Rust fold (shared golden text)`, () => {
+      const dir = join(FIXTURES, "replay-seed");
+      const md = readFileSync(join(dir, `${name}.md`), "utf8");
+      const seed = replaySeed(parseChatNote(md), 1000);
+      const txtPath = join(dir, `${name}.txt`);
+      if (process.env.WRITER_UPDATE_GOLDEN || !existsSync(txtPath)) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(txtPath, seed.text);
+      }
+      expect(seed.text).toBe(readFileSync(txtPath, "utf8"));
+      if (name === "branched") {
+        expect(seed.text).toContain(
+          "[This chat branched from \"Plan the 'review'\"; its summary follows.]",
+        );
+        expect(seed.turnsIncluded).toBeLessThan(seed.turnsTotal);
+      }
+      if (name === "unsent") {
+        expect(seed.text).not.toContain("Only the client ones.");
+        expect(seed.turnsTotal).toBe(2);
+      }
+    });
+  }
+});
+
+describe("image embed lines", () => {
+  it("matches the fold rule for plain paths and wikilink breakers", () => {
+    expect(embedLine("assets/plain.png", "")).toBe("![[assets/plain.png]]");
+    expect(embedLine("assets/a [1].png", "")).toBe("![](assets/a%20%5B1%5D.png)");
+    expect(embedLine("notes/a|b.png", "")).toBe("![](notes/a%7Cb.png)");
+    expect(embedLine("assets/with space.png", "")).toBe("![[assets/with space.png]]");
+    const doc = base();
+    doc.messages = [
+      {
+        role: "user",
+        id: "m-u1",
+        at: T0,
+        text: "See these images.",
+        images: ["assets/plain.png", "assets/a [1].png", "notes/a|b.png"],
+      },
+    ];
+    expect(serializeChatNote(doc)).toContain(
+      "![[assets/plain.png]]\n![](assets/a%20%5B1%5D.png)\n![](notes/a%7Cb.png)",
+    );
   });
 });
 
@@ -564,5 +695,403 @@ describe("folding events", () => {
       expect(back.messages[0].text, file).toBe(normalizeText(f.text));
       expect(back.messages[0].tools ?? [], file).toEqual(JSON.parse(JSON.stringify(f.tools)));
     }
+  });
+});
+
+describe("handoff comment parse", () => {
+  it("recognises a handoff comment anywhere in the body and never as message text", () => {
+    const line = `<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2,"at":5,"source":"agent","summary":"Goal"} -->`;
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {"id":"m1","at":1} -->\n\n${line}\n\nAfter the comment.\n`;
+    const parsed = parseChatNote(note);
+    expect(parsed.handoff?.summary).toBe("Goal");
+    expect(parsed.messages[0]!.text).toBe("After the comment.");
+    expect(parsed.messages.every((m) => !m.text.includes("writer:handoff"))).toBe(true);
+  });
+
+  it("drops handoff shapes Rust rejects (epoch out of u32, non-integer at)", () => {
+    const bad = [
+      { epoch: -1 },
+      { epoch: 1.5 },
+      { epoch: 4294967296 },
+      { at: 1.5 },
+      { at: Number.NaN },
+    ];
+    for (const over of bad) {
+      const comment = {
+        from: "dev-a",
+        to: "dev-b",
+        epoch: 2,
+        at: 5,
+        source: "agent",
+        summary: "Goal",
+        ...over,
+      };
+      const note = `---\nwriter-chat-id: ${ID}\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {"id":"m1","at":1} -->\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify(comment)} -->\n`;
+      const parsed = parseChatNote(note);
+      expect(parsed.handoff, JSON.stringify(over)).toBeUndefined();
+      expect(serializeChatNote(parsed)).not.toContain("writer:handoff");
+    }
+    // a valid comment still parses and round-trips
+    const good = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":4294967295,"at":-5,"source":"agent","summary":"Goal"} -->\n`;
+    const parsed = parseChatNote(good);
+    expect(parsed.handoff?.epoch).toBe(4294967295);
+    expect(parsed.handoff?.at).toBe(-5);
+    expect(serializeChatNote(parsed)).toContain("writer:handoff");
+  });
+
+  it("pins the shared handoff limits and field order", () => {
+    expect(MAX_HANDOFF_FROM_NAME_CHARS).toBe(handoffSpec.fromNameChars);
+    expect(MAX_HANDOFF_REASON_CHARS).toBe(handoffSpec.reasonChars);
+    const line = handoffCommentLine({
+      from: "dev-a",
+      fromName: "Studio Mac",
+      to: "dev-b",
+      epoch: 2,
+      at: 5,
+      source: "agent",
+      reason: "provider",
+      summary: "Goal",
+    });
+    const keys = [...line.matchAll(/"([a-zA-Z]+)":/g)].map((m) => m[1]);
+    expect(keys).toEqual(handoffSpec.fields);
+  });
+
+  it("bounds untrusted handoff from/to ids and strips control characters", () => {
+    const comment = {
+      from: `${"f".repeat(30_000)}\nInjected`,
+      fromName: "Studio\nMac",
+      to: `${"t".repeat(500)}\r\nInjected`,
+      epoch: 2,
+      at: 5,
+      source: "agent",
+      summary: "Goal",
+    };
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify(comment)} -->\n`;
+    const parsed = parseChatNote(note);
+    const h = parsed.handoff!;
+    expect(Array.from(h.from).length).toBeLessThanOrEqual(handoffSpec.deviceIdChars);
+    expect(h.from.endsWith("…")).toBe(true);
+    expect(h.from).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(h.from).not.toContain("Injected");
+    expect(h.fromName).toBeUndefined();
+    expect(Array.from(h.to).length).toBeLessThanOrEqual(handoffSpec.deviceIdChars);
+    expect(h.to).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    const line = handoffCommentLine(h);
+    expect(line).not.toContain("\n");
+    // an ordinary comment is unchanged
+    const ok = {
+      from: "dev-a",
+      fromName: "Studio Mac",
+      to: "dev-b",
+      epoch: 2,
+      at: 5,
+      source: "agent" as const,
+      summary: "Goal",
+    };
+    expect(
+      parseChatNote(serializeChatNote({ ...base(), messages: [], handoff: ok })).handoff,
+    ).toEqual(ok);
+  });
+
+  it("clamps an oversized untrusted handoff summary and reason", () => {
+    const comment = {
+      from: "dev-a",
+      to: "dev-b",
+      epoch: 1,
+      at: 5,
+      source: "agent",
+      reason: "r".repeat(500),
+      summary: "é".repeat(50_000),
+    };
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify(comment)} -->\n`;
+    const parsed = parseChatNote(note);
+    expect(Array.from(parsed.handoff!.summary).length).toBeLessThanOrEqual(16_000);
+    expect(parsed.handoff!.summary.endsWith("…")).toBe(true);
+    expect(Array.from(parsed.handoff!.reason!).length).toBeLessThanOrEqual(120);
+    expect(parsed.handoff!.reason!.endsWith("…")).toBe(true);
+  });
+
+  it("trims the shared note whitespace set (U+FEFF) from handoff ids and fromName like Rust", () => {
+    const json = `{"from":"\\uFEFFdev-a\\uFEFF","to":"dev-b\\uFEFF","epoch":2,"at":5,"source":"agent","fromName":"\\uFEFF","summary":"Goal"}`;
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${json} -->\n`;
+    const h = parseChatNote(note).handoff!;
+    expect(h.from).toBe("dev-a");
+    expect(h.to).toBe("dev-b");
+    expect(h.fromName).toBeUndefined();
+    // U+0085 is a control character on both sides and is stripped before trimming
+    const nel = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff ${JSON.stringify({ from: "dev\u0085a", to: "dev\u0085b", epoch: 2, at: 5, source: "agent", summary: "Goal" })} -->\n`;
+    const hn = parseChatNote(nel).handoff!;
+    expect(hn.from).toBe("deva");
+    expect(hn.to).toBe("devb");
+  });
+});
+
+describe("malformed note fields follow the shared strict rules", () => {
+  it("drops bad selections, summaries, reasons, tools; keeps indented/oversized quotes as text; matches the golden", () => {
+    for (const name of [
+      "malformed-fields",
+      "malformed-meta",
+      "malformed-headers",
+      "malformed-trimmed-float",
+      "malformed-numbers",
+      "header-variants",
+      "header-time-range",
+      "bom-note",
+      "tool-roundtrip",
+      "reordered-changes",
+      "whitespace-edges",
+      "canonical-json",
+      "frontmatter-crlf",
+      "frontmatter-dots-then-fence",
+      "frontmatter-scalar-coercion",
+      "whitespace-shared-set",
+    ]) {
+      const text = readFileSync(join(FIXTURES, `${name}.md`), "utf8");
+      const parsed = parseChatNote(text);
+      const projection = {
+        meta: parsed.meta,
+        trimmed: parsed.trimmed,
+        turns: parsed.messages,
+        ...(parsed.sessionChanges ? { sessionChanges: parsed.sessionChanges } : {}),
+        serialized: serializeChatNote(parsed),
+      };
+      const jsonPath = join(FIXTURES, `${name}.parsed.json`);
+      if (process.env.WRITER_UPDATE_GOLDEN || !existsSync(jsonPath)) {
+        writeFileSync(jsonPath, `${JSON.stringify(projection, null, 2)}\n`);
+      }
+      expect(JSON.parse(JSON.stringify(projection)), name).toEqual(
+        JSON.parse(readFileSync(jsonPath, "utf8")),
+      );
+      // stable round trip
+      const round = serializeChatNote(parseChatNote(serializeChatNote(parsed)));
+      expect(round, name).toBe(serializeChatNote(parsed));
+    }
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "malformed-fields.md"), "utf8"));
+    expect(parsed.meta.backend).toBeNull();
+    expect(parsed.messages[0]!.selections).toEqual([
+      { path: "A.md", from: 1, to: 2, text: "ok" },
+      { path: "D.md", from: 0, to: 4294967295, text: "max" },
+    ]);
+    expect(parsed.messages[0]!.summaries).toEqual([
+      { chatId: "p1", title: "Parent", text: "sum", replay: true },
+      { chatId: "p4", title: "FalseReplay", text: "sum", replay: false },
+    ]);
+    expect(parsed.messages[0]!.reason).toBeUndefined();
+    expect(parsed.messages[0]!.text).toContain("> [from @a.md, lines 4294967296-4294967297]");
+    expect(parsed.messages[0]!.text).toContain('> [from @"a"x, lines 1-2]');
+    expect(parsed.messages[1]!.reason).toBe("max-turns");
+    // one malformed tool entry is skipped, the valid entries stay (including an empty sub summary)
+    expect(parsed.messages[1]!.tools).toHaveLength(2);
+    expect(parsed.messages[1]!.tools![1]!.sub?.summary).toBe("");
+    expect(parsed.sessionChanges).toEqual([
+      { path: "Second.md", status: "added", added: 2, removed: 0 },
+    ]);
+  });
+
+  it("normalises reordered changes, selections and summaries with per-entry filtering", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "reordered-changes.md"), "utf8"));
+    expect(parsed.messages[0]!.selections).toEqual([{ path: "A.md", from: 1, to: 2, text: "ok" }]);
+    expect(parsed.messages[0]!.summaries).toEqual([
+      { chatId: "p1", title: "Parent", text: "sum", replay: true },
+    ]);
+    expect(parsed.messages[0]!.context).toBe("");
+    expect(parsed.messages[1]!.changes).toEqual({
+      turnId: "t-reordered",
+      files: [
+        { path: "Plan.md", status: "modified", added: 3, removed: 1 },
+        { path: "New.md", status: "added", added: 12, removed: 0, noDiff: true },
+      ],
+    });
+    const serialized = serializeChatNote(parsed);
+    expect(serialized).not.toContain("> context:");
+    expect(serialized).toContain(
+      '{"turnId":"t-reordered","files":[{"path":"Plan.md","status":"modified","added":3,"removed":1},{"path":"New.md","status":"added","added":12,"removed":0,"noDiff":true}]}',
+    );
+  });
+
+  it("normalises nested writerCommand and ask fields in tool entries", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "tool-roundtrip.md"), "utf8"));
+    const tools = parsed.messages[1]!.tools!;
+    const t8 = tools.find((t) => t.id === "t8")!;
+    expect(t8.writerCommand).toEqual({ command: "create", input: {}, streamed: [] });
+    expect("vault" in t8.writerCommand!).toBe(false);
+    const t9 = tools.find((t) => t.id === "t9")!;
+    expect(t9.ask).toEqual({
+      status: "answered",
+      answers: [{ question: "Proceed?", answers: ["yes"] }],
+    });
+    const serialized = serializeChatNote(parsed);
+    expect(serialized).toContain('"writerCommand":{"command":"create","input":{},"streamed":[]}');
+    expect(serialized).toContain(
+      '"ask":{"status":"answered","answers":[{"question":"Proceed?","answers":["yes"]}]}',
+    );
+  });
+
+  it("parses malformed metadata and headers with the shared strict rules", () => {
+    const meta = parseChatNote(readFileSync(join(FIXTURES, "malformed-meta.md"), "utf8")).meta;
+    expect(meta.sessionId).toBe("12");
+    expect(meta.createdAt).toBe(0);
+    expect(meta.updatedAt).toBe(-5);
+    expect(meta.turns).toBe(4294967295);
+    expect(meta.archivedAt).toBeNull();
+    expect(meta.branchMessage).toBe("7");
+    expect(meta.owner).toBe("dev-a");
+    expect(meta.ownerAt).toBe(2);
+    expect(meta.parentId).toBeUndefined();
+    expect(meta.branchedAt).toBeUndefined();
+    expect(meta.ownerEpoch).toBeUndefined();
+    // negative and fractional whole fields fall back identically on both twins
+    const edge = parseChatNote(
+      "---\nwriter-chat-id: x\nwriter-chat-turns: -3\nwriter-chat-created: 1.5\n---\n",
+    );
+    expect(edge.meta.turns).toBe(0);
+    expect(edge.meta.createdAt).toBe(0);
+    const headers = parseChatNote(readFileSync(join(FIXTURES, "malformed-headers.md"), "utf8"));
+    expect(headers.messages.map((m) => m.at)).toEqual([
+      0,
+      Date.UTC(2027, 0, 1, 0, 0),
+      0,
+      Date.UTC(1905, 1, 3, 4, 5),
+      Date.UTC(2026, 0, 99, 99, 99),
+      Date.UTC(2026, 10, 17, 9, 12),
+    ]);
+  });
+
+  it("drops an out-of-safe-range at on writer:msg and on the handoff comment", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "malformed-numbers.md"), "utf8"));
+    const last = parsed.messages[parsed.messages.length - 1]!;
+    expect(last.id).toBe("m-huge-at");
+    expect(last.at).toBe(1794906840000);
+    expect(parsed.handoff?.summary).toBe("ok");
+    expect(parsed.handoff?.at).toBe(5000);
+  });
+
+  it("reads header times after any gap character (none, tab, padded) like Rust", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "header-variants.md"), "utf8"));
+    expect(parsed.messages.map((m) => m.id)).toEqual(["m-nospace", "m-tab", "m-padded"]);
+    const expected = Date.UTC(2026, 10, 17, 9, 12);
+    expect(parsed.messages.map((m) => m.at)).toEqual([expected, expected, expected]);
+  });
+
+  it("accepts message at values only inside the JS Date range and pads years to four digits", () => {
+    const parsed = parseChatNote(readFileSync(join(FIXTURES, "header-time-range.md"), "utf8"));
+    expect(parsed.messages.map((m) => m.id)).toEqual([
+      "m-year-one",
+      "m-year-9999",
+      "m-huge",
+      "m-negative-huge",
+    ]);
+    expect(parsed.messages.map((m) => m.at)).toEqual([
+      -62135596800000,
+      253402300799999,
+      Date.UTC(2026, 10, 17, 9, 12),
+      0,
+    ]);
+    const serialized = serializeChatNote(parsed);
+    expect(serialized).toContain("## user · 0001-01-01 00:00");
+    expect(serialized).toContain("## assistant · 9999-12-31 23:59");
+  });
+
+  it("omits a whitespace-only message context on serialisation", () => {
+    const doc = base();
+    doc.messages[0]!.context = " ";
+    const note = serializeChatNote(doc);
+    expect(note).not.toContain("> context:");
+  });
+
+  it("strips a leading BOM and keeps user frontmatter like Rust", () => {
+    const raw = readFileSync(join(FIXTURES, "bom-note.md"), "utf8");
+    expect(raw.startsWith("\uFEFF")).toBe(true);
+    const parsed = parseChatNote(raw);
+    expect(parsed.extraFrontmatter).toBe("custom: 1");
+    expect(serializeChatNote(parsed)).toContain("custom: 1");
+  });
+
+  it("normalises unicode whitespace and lone CR edge lines like Rust", () => {
+    expect(normalizeText("\u00A0\nhello\n\u00A0")).toBe("hello");
+    expect(normalizeText("hello\n\r")).toBe("hello");
+    // Unicode White_Space plus U+FEFF (JS \s plus U+0085), twin of Rust `note_ws`
+    expect(normalizeText("   ")).toBe("");
+    expect(normalizeText("  \n  ")).toBe("");
+    expect(normalizeText("\uFEFF\nhello")).toBe("hello");
+    expect(normalizeText("\u0085\nhello")).toBe("hello");
+    expect(normalizeText("hello\n\uFEFF")).toBe("hello");
+    expect(previewOf("a\uFEFFb")).toBe("a b");
+    expect(previewOf("a\u0085b")).toBe("a b");
+    expect(titleFromMessage("a\uFEFFb")).toBe("a b");
+    const header = parseChatNote(
+      `---\nwriter-chat-id: ${ID}\n---\n\n## user · \uFEFF2026-11-17 09:12\n\nhi\n`,
+    );
+    expect(header.messages[0]!.at).toBe(Date.UTC(2026, 10, 17, 9, 12));
+    const doc = base();
+    doc.messages = [{ role: "user", id: "m1", at: T0, text: "\u00A0\nhello\n\u00A0" }];
+    expect(serializeChatNote(doc)).toContain("\n\nhello");
+    doc.messages[0]!.text = "hello\n\r";
+    expect(serializeChatNote(doc)).toContain("\n\nhello");
+    doc.messages[0]!.text = "   ";
+    expect(serializeChatNote(doc)).not.toContain("\n\n   \n");
+    doc.messages[0]!.text = "hi";
+    doc.messages[0]!.context = "a\uFEFFb";
+    expect(serializeChatNote(doc)).toContain("> context: a b");
+  });
+
+  it("uses the shared note whitespace set for blank metadata and trims note payloads", () => {
+    const id = `---\nwriter-chat-id: ${ID}\n`;
+    for (const title of ['"\uFEFF"', '"\u0085"']) {
+      const parsed = parseChatNote(`${id}writer-chat-title: ${title}\n---\n`);
+      expect(parsed.meta.title, title).toBe("New chat");
+    }
+    // content with a trailing NEL/FEFF stays content (only the blank check trims)
+    const kept = parseChatNote(`${id}writer-chat-title: "Title\u0085"\n---\n`);
+    expect(kept.meta.title).toBe("Title\u0085");
+    const nel = parseChatNote(
+      `${id}---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg \u0085{"id":"m1","at":1} -->\n\nHi.\n`,
+    );
+    expect(nel.messages[0]!.id).toBe("m1");
+    const feff = parseChatNote(
+      `${id}---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg \uFEFF{"id":"m2","at":1} -->\n\nHi.\n`,
+    );
+    expect(feff.messages[0]!.id).toBe("m2");
+  });
+
+  it("serialises a non-finite usage cost as null and parses costUsd: null as no usage", () => {
+    const doc = base();
+    doc.meta.usage = { inputTokens: 1, outputTokens: 2, costUsd: Number.POSITIVE_INFINITY };
+    expect(serializeChatNote(doc)).toContain("  costUsd: null\n");
+    const nullCost = parseChatNote(
+      `---\nwriter-chat-id: ${ID}\nwriter-chat-usage:\n  inputTokens: 1\n  outputTokens: 2\n  costUsd: null\n---\n`,
+    );
+    expect(nullCost.meta.usage).toBeNull();
+  });
+
+  it("drops unknown handoff comment keys like the Rust struct", () => {
+    const note = `---\nwriter-chat-id: ${ID}\n---\n\nAfter.\n\n<!-- writer:handoff {"from":"dev-a","to":"dev-b","epoch":2,"at":5,"source":"agent","summary":"Goal","extra":1,"replay":true} -->\n`;
+    const parsed = parseChatNote(note);
+    expect(Object.keys(parsed.handoff!)).toEqual([
+      "from",
+      "to",
+      "epoch",
+      "at",
+      "source",
+      "summary",
+    ]);
+    expect(parsed.handoff).toEqual({
+      from: "dev-a",
+      to: "dev-b",
+      epoch: 2,
+      at: 5,
+      source: "agent",
+      summary: "Goal",
+    });
+  });
+
+  it("serializes numeric tool input keys in JavaScript object order (C10)", () => {
+    const md = readFileSync(join(FIXTURES, "event-sequences/json-number-key-order.md"), "utf8");
+    const parsed = parseChatNote(md);
+    const again = serializeChatNote(parsed);
+    expect(again).toContain(
+      '"input":{"1":"one","2":"two","10":"ten","a":"ay","nested":{"1":0,"2":[1]}}',
+    );
+    expect(again).toBe(md);
   });
 });

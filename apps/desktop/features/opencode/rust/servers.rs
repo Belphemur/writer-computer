@@ -75,8 +75,12 @@ impl<R: Runtime> Servers<R> {
         let app_data = app.path().app_data_dir().ok();
         let launcher = Arc::new(ProcessLauncher::new(spawner.clone()));
         // the login shell's PATH with the launcher's folder first, and the user's own SHELL (the
-        // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets
-        let env: Env = Arc::new(env::current);
+        // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets;
+        // on the host the spawn identity pins the agent dirs and adds /data/agents/bin
+        let ident_spawner = spawner.clone();
+        let env: Env = Arc::new(move |launcher| {
+            env::current_with(ident_spawner.identity().as_deref(), &[], launcher)
+        });
         Self::with(app, spawner, launcher, app_data, env)
     }
 
@@ -120,7 +124,11 @@ impl<R: Runtime> Servers<R> {
 
     /// The program: the user's own path, else the usual search. Blocking (login shell).
     pub fn find(&self, label: &str) -> Option<PathBuf> {
-        binary::find_program(&PROGRAM, self.setting(label, BINARY_SETTING).as_deref())
+        binary::find_with(
+            &self.spawner,
+            &PROGRAM,
+            self.setting(label, BINARY_SETTING).as_deref(),
+        )
     }
 
     /// How many servers run.

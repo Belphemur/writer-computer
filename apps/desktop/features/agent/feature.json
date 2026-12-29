@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Chat with Claude Code over your notes in a pane beside the editor.",
   "enabledByDefault": true,
+  "spawnsAgentChildren": true,
   "activation": ["onStartup"],
   "memory": {
     "level": "medium",
@@ -155,6 +156,7 @@
       "editor-body": ["agent.add-selection"]
     },
     "fileTreeDecorations": ["agent.project-badge"],
+    "agentRemoteChats": ["agent.remote-chats"],
     "services": ["agent.context", "agent.chats"]
   },
   "provides": ["agent.context", "agent.chats"],

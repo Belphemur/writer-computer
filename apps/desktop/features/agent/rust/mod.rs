@@ -27,14 +27,13 @@ mod cli;
 mod commands;
 mod temp;
 
-use crate::agent::ports::{ApprovalsPort, GuidancePort, SettingsPort};
+use crate::agent::ports::{ApprovalsPort, DesktopChats, GuidancePort, SettingsPort};
 use crate::agent::project_context::ProjectLibrary;
 use crate::agent::session::{AgentSessions, Timing};
 use crate::cli::registry::CommandSpec;
 use crate::error::AppError;
-use crate::features::points::Points;
 use crate::features::scope::{FeatureScope, Kind};
-use crate::features::{self, Feature, InvokeHandler};
+use crate::features::{self, Feature, Host, InvokeHandler, TauriFeature};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -77,6 +76,8 @@ impl<R: Runtime> crate::agent::shell_gate::GateSource for AppGateData<R> {
     fn data(&self, root: &std::path::Path) -> crate::agent::shell_gate::GateData {
         let source = crate::agent::gate_source::DiskGateSource {
             data_dir: self.0.path().app_data_dir().ok(),
+            host_identity: None,
+            protect_data_dir: false,
         };
         crate::agent::shell_gate::GateSource::data(&source, root)
     }
@@ -181,18 +182,13 @@ pub(crate) fn sessions<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<AgentSessio
     sessions_if_started(app).ok_or_else(|| AppError::FeatureUnavailable("agent".into()))
 }
 
-impl<R: Runtime> Feature<R> for Agent {
+impl Feature for Agent {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
 
     fn settings_source(&self) -> Option<&'static str> {
         Some(include_str!("../settings.schema.json"))
-    }
-
-    /// The `plugin:agent|agent_*` commands; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
     /// `project:archive` and `project:unarchive`, and the chat's temp storage tools (`temp.rs`).
@@ -205,76 +201,124 @@ impl<R: Runtime> Feature<R> for Agent {
         temp::IPC
     }
 
-    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
-        // Agent projects: the runner resolves cwd and the appended system prompt through this port.
-        let points = app.state::<Points>().inner().clone();
-        let state = AgentSessions::with_spawner(Timing::default(), scope.spawner(), points)?;
-        state.ports().set_project(Arc::new(ProjectLibrary));
-        // the MCP servers switched off are read from the window's settings at each spawn
-        state
-            .ports()
-            .set_settings(Arc::new(WindowSettings(app.clone())));
-        // what the features on tell every agent about their tools, read at each session start
-        state
-            .ports()
-            .set_guidance(Arc::new(FeatureGuidance(app.clone())));
-        state
-            .ports()
-            .set_approvals(Arc::new(KeychainApprovals(app.clone())));
-        // the shell gate's facts (ADR 2026-12-02), read at each shell call
-        state
-            .ports()
-            .set_shell_gate(Arc::new(AppGateData(app.clone())));
-        // the tools Writer serves a chat in-process reach the app through its dispatcher (ADR
-        // 2026-12-15)
-        state
-            .ports()
-            .set_app_link(Arc::new(crate::commands::ipc::AppDispatch(app.clone())));
-        let sessions = scope.manage(state);
-        // What the scope counts, stops and reports, without keeping the state alive past its stop.
-        let weak = Arc::downgrade(&sessions);
-        scope.adopt(Kind::Process, {
-            let w = weak.clone();
-            move || w.upgrade().map_or(0, |s| s.process_count())
-        });
-        scope.on_stop({
-            let w = weak.clone();
-            move || {
-                if let Some(s) = w.upgrade() {
-                    s.stop();
-                }
-            }
-        });
-        scope.busy_probe({
-            let w = weak.clone();
-            move || {
-                let n = w.upgrade()?.working_total();
-                (n > 0).then(|| format!("{n} running chat{}", if n == 1 { "" } else { "s" }))
-            }
-        });
-        // Config files the running CLIs read at start (skills, `.mcp.json`, settings, CLAUDE.md):
-        // the app's one file watcher reports them, `agent::config_sync` decides what is stale.
-        scope
-            .observe(Box::new(move |label, root, paths, own| {
-                if let Some(s) = weak.upgrade() {
-                    s.paths_changed(label, root, paths, own);
-                }
-            }))
-            .map_err(|e| e.to_string())
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        crate::features::with_tauri_app!(start, host, "agent", app => start_in(app, host, scope))
     }
 
     /// The window closed or left its vault: its chats' CLI processes go with it.
-    fn on_workspace_close(&self, app: &AppHandle<R>, label: &str) {
-        if let Some(s) = sessions_if_started(app) {
-            s.kill_window(label);
-        }
+    fn on_workspace_close(&self, host: &dyn Host, label: &str) {
+        crate::features::with_tauri_app!(
+            "on_workspace_close",
+            host,
+            "agent",
+            app => on_close_in(app, label)
+        )
     }
 
     /// `RunEvent::Exit`: no CLI process outlives the app.
-    fn on_exit(&self, app: &AppHandle<R>) {
-        if let Some(s) = sessions_if_started(app) {
-            s.kill_all();
+    fn on_exit(&self, host: &dyn Host) {
+        crate::features::with_tauri_app!("on_exit", host, "agent", app => on_exit_in(app))
+    }
+}
+
+/// The desktop chat port for this app: the window's own-write `WorkspaceState` and the device id
+/// from the app data folder (resolved through `device::desktop_id`: minted once, rotated once on
+/// a host-name change). Tauri glue; `DesktopChats` itself is free of Tauri types.
+pub(crate) fn desktop_chats<R: Runtime>(app: &AppHandle<R>) -> DesktopChats {
+    let app_state = app.clone();
+    let app_data = app.path().app_data_dir().ok();
+    DesktopChats::for_app_data(
+        Arc::new(move |label| {
+            app_state
+                .try_state::<crate::state::AppState>()
+                .map(|s| s.get_or_create(label))
+        }),
+        app_data,
+    )
+}
+
+fn start_in<R: Runtime>(
+    app: &AppHandle<R>,
+    host: &dyn Host,
+    scope: &FeatureScope,
+) -> Result<(), String> {
+    // Agent projects: the runner resolves cwd and the appended system prompt through this port.
+    let points = host
+        .points()
+        .ok_or_else(|| "points are not installed".to_string())?;
+    let state = AgentSessions::with_spawner(Timing::default(), scope.spawner(), points)?;
+    state.ports().set_project(Arc::new(ProjectLibrary));
+    // the desktop chat store port is installed by the shared launch assembly (`assemble_start`)
+    // on every `agent_start`, not here
+    // the MCP servers switched off are read from the window's settings at each spawn
+    state
+        .ports()
+        .set_settings(Arc::new(WindowSettings(app.clone())));
+    // what the features on tell every agent about their tools, read at each session start
+    state
+        .ports()
+        .set_guidance(Arc::new(FeatureGuidance(app.clone())));
+    state
+        .ports()
+        .set_approvals(Arc::new(KeychainApprovals(app.clone())));
+    // the shell gate's facts (ADR 2026-12-02), read at each shell call
+    state
+        .ports()
+        .set_shell_gate(Arc::new(AppGateData(app.clone())));
+    // the tools Writer serves a chat in-process reach the app through its dispatcher (ADR
+    // 2026-12-15)
+    state
+        .ports()
+        .set_app_link(Arc::new(crate::commands::ipc::AppDispatch(app.clone())));
+    let sessions = scope.manage(state);
+    // What the scope counts, stops and reports, without keeping the state alive past its stop.
+    let weak = Arc::downgrade(&sessions);
+    scope.adopt(Kind::Process, {
+        let w = weak.clone();
+        move || w.upgrade().map_or(0, |s| s.process_count())
+    });
+    scope.on_stop({
+        let w = weak.clone();
+        move || {
+            if let Some(s) = w.upgrade() {
+                s.stop();
+            }
         }
+    });
+    scope.busy_probe({
+        let w = weak.clone();
+        move || {
+            let n = w.upgrade()?.working_total();
+            (n > 0).then(|| format!("{n} running chat{}", if n == 1 { "" } else { "s" }))
+        }
+    });
+    // Config files the running CLIs read at start (skills, `.mcp.json`, settings, CLAUDE.md):
+    // the app's one file watcher reports them, `agent::config_sync` decides what is stale.
+    scope
+        .observe(Box::new(move |label, root, paths, own| {
+            if let Some(s) = weak.upgrade() {
+                s.paths_changed(label, root, paths, own);
+            }
+        }))
+        .map_err(|e| e.to_string())
+}
+
+fn on_close_in<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if let Some(s) = sessions_if_started(app) {
+        s.kill_window(label);
+    }
+}
+
+fn on_exit_in<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(s) = sessions_if_started(app) {
+        s.kill_all();
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Agent {
+    /// The `plugin:agent|agent_*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 
@@ -302,7 +346,7 @@ mod tests {
         (dir, s)
     }
 
-    fn agent() -> Vec<&'static dyn Feature<MockRuntime>> {
+    fn agent() -> Vec<&'static dyn Feature> {
         vec![&Agent]
     }
 
@@ -333,7 +377,7 @@ mod tests {
     #[test]
     fn switched_off_there_is_no_state_and_no_hook() {
         let (_dir, s) = settings(Some(false));
-        assert!(plan(agent(), &s).is_empty());
+        assert!(plan(&agent(), &s, crate::features::HostKind::Desktop).is_empty());
         let app = mock_app();
         install_features(app.handle(), agent(), &s);
         assert!(sessions_if_started(app.handle()).is_none());
@@ -642,6 +686,8 @@ mod tests {
             denied_skills: Vec::new(),
             sources: None,
             sink,
+            origin: crate::agent::session::SessionOrigin::Desktop,
+            note_exists: None,
         };
         sessions.start(params).unwrap();
     }

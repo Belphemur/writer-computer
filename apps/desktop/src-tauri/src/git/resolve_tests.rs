@@ -162,7 +162,7 @@ fn save_commits_the_file_forgets_the_conflict_and_the_next_sync_pushes_it() {
     let v = open(&b.root, "Note.md", None, &Stamping::TEST).unwrap();
     let body = body_of(&v, |c| format!("{}{}", c.mine, c.theirs));
     saved(&b, &body, &[], None).unwrap();
-    assert!(conflicts::paths(&b.root).is_empty());
+    assert!(conflicts::paths(&b.root).unwrap().is_empty());
     let log = b.log();
     assert!(
         log.last().is_some_and(|l| l.ends_with("Merge Note")),
@@ -228,7 +228,7 @@ fn a_conflicting_property_needs_a_choice_and_takes_that_side() {
         "{err}"
     );
     assert!(b.read("Note.md").contains("status: review"));
-    assert_eq!(conflicts::paths(&b.root).len(), 1);
+    assert_eq!(conflicts::paths(&b.root).unwrap().len(), 1);
     // theirs: the property is theirs, the body is what the editor held
     let picks = [("status".to_string(), Side::Theirs)];
     save(
@@ -565,7 +565,10 @@ fn cancel_is_nothing_the_file_stays_mine_conflicted_and_unpushed() {
         assert_eq!(r.pushed, 0, "{r:?}");
     }
     assert_eq!(b.read("Note.md"), mine);
-    assert_eq!(conflicts::paths(&b.root), vec!["Note.md".to_string()]);
+    assert_eq!(
+        conflicts::paths(&b.root).unwrap(),
+        vec!["Note.md".to_string()]
+    );
     assert!(b.commit().is_none());
     assert!(remote_file(&w, "Note.md").unwrap().contains("three from A"));
 }
@@ -598,7 +601,7 @@ fn a_whole_side_can_be_taken_for_agents() {
     let (_a, b) = conflicted(&w);
     take(&b.root, "Note.md", Take::Theirs, "B", &Stamping::TEST, None).unwrap();
     assert_eq!(b.read("Note.md"), NOTE.replace("three", "three from A"));
-    assert!(conflicts::paths(&b.root).is_empty());
+    assert!(conflicts::paths(&b.root).unwrap().is_empty());
     assert!(matches!(
         take(&b.root, "Note.md", Take::Mine, "B", &Stamping::TEST, None),
         Err(Error::NotConflicted)
@@ -608,7 +611,7 @@ fn a_whole_side_can_be_taken_for_agents() {
     let mine = b.read("Note.md");
     take(&b.root, "Note.md", Take::Mine, "B", &Stamping::TEST, None).unwrap();
     assert_eq!(b.read("Note.md"), mine);
-    assert!(conflicts::paths(&b.root).is_empty());
+    assert!(conflicts::paths(&b.root).unwrap().is_empty());
     assert_eq!(b.ok().pushed, 1);
     assert_eq!(remote_file(&w, "Note.md").unwrap(), mine);
 }
@@ -646,7 +649,7 @@ fn a_binary_keeps_mine_theirs_or_both() {
     .unwrap();
     assert_eq!(read(&b, "img/pic.png"), Some(vec![0, 5, 5, 5]));
     assert_eq!(read(&b, &copy), None);
-    assert!(conflicts::read(&b.root).copies.is_empty());
+    assert!(conflicts::read(&b.root).unwrap().copies.is_empty());
     assert_eq!(b.ok().pushed, 1);
     // theirs: the copy is dropped
     let w = World::new();
@@ -676,7 +679,7 @@ fn a_binary_keeps_mine_theirs_or_both() {
     .unwrap();
     assert_eq!(read(&b, "img/pic.png"), Some(vec![0, 9, 9, 9]));
     assert_eq!(read(&b, &copy), Some(vec![0, 5, 5, 5]));
-    assert!(conflicts::read(&b.root).copies.is_empty());
+    assert!(conflicts::read(&b.root).unwrap().copies.is_empty());
 }
 
 fn rename_conflict(w: &World) -> crate::git::sync::tests::Device {
@@ -834,5 +837,5 @@ fn edits_made_after_the_view_opened_survive_save_or_stop_it() {
     .unwrap_err();
     assert!(matches!(err, Error::Changed), "{err}");
     assert_eq!(b.read("Note.md"), later);
-    assert!(conflicts::find(&b.root, "Note.md").is_some());
+    assert!(conflicts::find(&b.root, "Note.md").unwrap().is_some());
 }

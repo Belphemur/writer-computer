@@ -15,6 +15,8 @@ The version lives in four places that must agree (the workflow refuses a tag tha
 
 Patch bump for fixes, minor for new user-visible features, major for breaking changes or 1.0. Commit it alone (`Bump version to <version>`) so it reviews in isolation.
 
+At build time the version a build reports (`writer --version`, the server's `host.info`, logs, telemetry, User-Agent) is the tag ref with its `v` stripped (`v0.16.0-rc.1` -> `0.16.0-rc.1`) in the release workflow, which sets `WRITER_BUILD_VERSION`; a dev build (`WRITER_BUILD_VERSION` unset: CI, `scripts/rebuild.sh`, `scripts/distribute.sh`) states `<version>+<short sha>` (e.g. `0.16.0+1a2b3c4`) and selects the `:dev` server image tag, while a release build keeps its release tag. That version is what the update check compares.
+
 ## 2. Changelog
 
 Rename `## Unreleased` in `CHANGELOG.md` to `## <version>` (a date after it is fine: `## 0.9.0 - 2026-11-24`), and start a new empty `## Unreleased` above it. The draft's notes are that section verbatim, and the in-app update dialog shows them, so keep the bullets short and user-facing. The workflow fails before building when the section is missing or empty.
@@ -32,7 +34,7 @@ The workflow rejects a tag that is not `v<version>` of the version files, or who
 
 ## 4. Review the draft
 
-The workflow's jobs: **Check the tag** (tag, version files, branch, changelog section, signing key secret), **Build** for each platform in parallel, **Draft release**. Expect roughly an hour. Open the draft URL from the run summary and confirm the assets: one file per entry of `assets` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json) (the updater ones with a `.sig`; the `pacman` one is the `.deb` repacked, never a second build), and `latest.json` naming `darwin-aarch64` and `linux-x86_64`. Nothing else should be there.
+The workflow's jobs: **Check the tag** (tag, version files, branch, changelog section, signing key secret), **Build** for each platform in parallel, **Build server image** (built, verified and pushed; see "Server image" below), **Draft release**, which waits for all of them: a desktop pulls the server image of its own version, so no draft appears without it. Expect roughly an hour. Open the draft URL from the run summary and confirm the assets: one file per entry of `assets` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json) (the updater ones with a `.sig`; the `pacman` one is the `.deb` repacked, never a second build), and `latest.json` naming `darwin-aarch64` and `linux-x86_64`. Nothing else should be there.
 
 Edit the notes on GitHub if you want, then **Publish release**. Until you do, the in-app updater and the website's download button do not see it (the `latest` endpoint skips drafts and pre-releases).
 
@@ -54,6 +56,25 @@ Repository secrets (Settings > Secrets and variables > Actions); no secret ever 
 | `AUR_SSH_PRIVATE_KEY`                                                                                                      | for the AUR        | The private key whose public half is on the maintainer's aur.archlinux.org account (see "Arch package"). Without it the AUR workflow fails, after the release is published. |
 
 **Ad-hoc macOS.** Until the Developer ID secrets exist the DMG is not notarized: the first launch needs right-click > Open (or `xattr -d com.apple.quarantine /Applications/Writer.app`). Say so in the release notes.
+
+## Server image (Docker)
+
+The self-hosted server image `ghcr.io/belphemur/writer-server` is built for x86_64 (amd64) only, from the Linux `writer-desktop` binary and [`packaging/docker/Dockerfile`](../packaging/docker/Dockerfile); its entrypoint is [`packaging/docker/entrypoint.sh`](../packaging/docker/entrypoint.sh) (see SPECs/server-mode-spec.md §5.1). The shared action [`.github/actions/build-server-image`](../.github/actions/build-server-image/action.yml) builds the image from the binary, checks the `ldd` output, starts it to run `writer serve health`, runs `packaging/docker/verify-container.sh` and only then pushes the tags it was given; the `Dockerfile` apt-installs the runtime libraries (no build toolchain is uploaded).
+
+- **On a tag push** (`v0.9.0` or `v0.9.0-rc.1`), `release.yml`'s **Build server image** job pushes only the version-pinned tag, with the ref suffix verbatim (`0.9.0`, `0.9.0-rc.1`). It never pushes `latest`: the image is pullable before the draft release is published.
+- **Dev image (`:dev`) on the default branch:** every green push to `writer-computer-agents` (after its CI run succeeds) runs [`dev-image.yml`](../.github/workflows/dev-image.yml), which builds the Linux binary and pushes `ghcr.io/belphemur/writer-server:dev` plus `:dev-<short sha>` for a pinned pull, through the same action and gates as the release image. Never `latest`; `:dev` is mutable and not a release. A dev desktop build (`0.16.0+<sha>`, `WRITER_BUILD_VERSION` unset) pulls `:dev` automatically; a release build keeps its tag (`:0.16.0-rc.1`, `:0.16.0`).
+- **On `release: published`** (stable releases only; prereleases are skipped), [`image-publish.yml`](../.github/workflows/image-publish.yml) pulls the version tag, ensures it is present, and moves `latest` to it when it is the highest published stable version (a patch of an older line leaves `latest` where it is, and the run says so). It also runs from `workflow_dispatch` with a published `tag`, from `writer-computer-agents`.
+- **Cleanup when a release is dropped:** delete the draft and drop the tag (`git tag -d v<version> && git push origin :refs/tags/v<version>`), then delete the GHCR version tag: the package `writer-server` → Manage versions → delete the version tagged `<version>` (or the API: `DELETE /users/Belphemur/packages/container/writer-server/versions/<id>` with `delete:packages`; the UI's "Delete version" does the same). A published release is not deleted without asking; see "When things go wrong".
+- **Local development:** no image is built from an untagged commit for release; the hand-built image below uses the same `:dev` tag CI pushes (a published `:dev` is replaced by the next green default-branch push). To try the image locally, stage the release binary next to the Dockerfile and build from that folder:
+  ```sh
+  cp apps/desktop/src-tauri/target/release/writer-desktop packaging/docker/
+  docker build -f packaging/docker/Dockerfile -t writer-server:dev packaging/docker
+  docker run -d --name writer-server-dev --hostname writer-server \
+    -p 127.0.0.1:8443:8443 -v writer-data-dev:/data -v "$PWD/vault":/data/vault writer-server:dev
+  docker exec --user writer-host:writer-agent writer-server-dev writer serve pair --data-dir /data/writer
+  docker exec --user writer-host:writer-agent writer-server-dev writer serve health --data-dir /data/writer
+  ```
+  Delete `packaging/docker/writer-desktop` after building (it is not committed). Every `docker exec` names `--user writer-host:writer-agent`: a bare `docker exec` runs as root and leaves files in `/data/writer` owned by root.
 
 ## Linux requirements
 

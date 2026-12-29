@@ -21,6 +21,7 @@ import type {
 import { contextTokensOf } from "./context-usage";
 import { foldSessionChanges } from "./session-changes";
 import { keptReport, splitRuns } from "./subagents";
+import { trimNoteWs } from "./chat-note";
 import { writerCommandOf } from "./tool-kinds";
 import type {
   Block,
@@ -34,6 +35,7 @@ import type {
   ToolPermission,
   Turn,
   TurnStatus,
+  UserMessage,
 } from "./transcript";
 
 export function createChat(
@@ -990,8 +992,8 @@ export function reduceEvents(
 // User actions (not events)
 
 export function titleFromText(text: string): string {
-  const line = text.trim().split("\n")[0] ?? "";
-  const clean = line.replace(/\s+/g, " ");
+  const line = trimNoteWs(text).split("\n")[0] ?? "";
+  const clean = line.replace(/[\s\u0085]+/g, " ");
   return clean.length > 40 ? `${clean.slice(0, 39)}…` : clean || "New chat";
 }
 
@@ -1103,11 +1105,27 @@ type ChatErrorKind = NonNullable<Chat["error"]>["kind"];
 /** The error of a message the backend never took. */
 export const NOT_SENT = "Not sent";
 
-/** The chat without the turn of a message that never went out and shows nothing: what sends it
- *  again adds its card. */
-export function takeBackTurn(chat: Chat, messageId: MessageId): Chat {
-  const turns = chat.turns.filter((t) => t.user?.messageId !== messageId || t.blocks.length > 0);
-  return turns.length === chat.turns.length ? chat : { ...chat, turns };
+/** The chat without a message that never went out, its turn (when that shows nothing else) or its
+ *  steer card: what sends it again adds its card. */
+export function takeBackMessage(chat: Chat, messageId: MessageId): Chat {
+  const steer = `steer:${messageId}`;
+  const turns = chat.turns
+    .filter((t) => t.user?.messageId !== messageId || t.blocks.length > 0)
+    .map((t) =>
+      t.blocks.some((b) => b.id === steer)
+        ? { ...t, blocks: t.blocks.filter((b) => b.id !== steer) }
+        : t,
+    );
+  return { ...chat, turns };
+}
+
+/** The message of a steer card that says "not delivered". */
+export function undeliveredSteer(chat: Chat, messageId: MessageId): UserMessage | undefined {
+  for (const turn of chat.turns)
+    for (const b of turn.blocks)
+      if (b.kind === "steer" && b.undelivered && b.message.messageId === messageId)
+        return b.message;
+  return undefined;
 }
 
 /** A chat read from its note showed this message as not sent, and the backend took it after all:
@@ -1174,10 +1192,18 @@ export const isWorking = (state: Chat["state"]): boolean =>
 /** Error kinds for which sending again cannot work until the user fixes something. */
 export const BLOCKING_ERROR_KINDS = ["binary-not-found", "spawn-denied", "auth"] as const;
 
-export const isComposerDisabled = (chat: Chat): boolean =>
+/** The chat takes no message from here now, a new one or one sent again: it is another device's or
+ *  on its way there, its note is gone or being read, or its turn is being stopped. */
+export const takesNoMessage = (chat: Chat): boolean =>
+  chat.ownershipRefused === true ||
+  chat.noteMissing === true ||
+  chat.remotePending !== undefined ||
   chat.opening === true ||
   chat.state === "cancelling" ||
-  chat.state === "reconnecting" ||
+  chat.state === "reconnecting";
+
+export const isComposerDisabled = (chat: Chat): boolean =>
+  takesNoMessage(chat) ||
   (chat.state === "error" &&
     chat.error !== null &&
     (BLOCKING_ERROR_KINDS as readonly string[]).includes(chat.error.kind));

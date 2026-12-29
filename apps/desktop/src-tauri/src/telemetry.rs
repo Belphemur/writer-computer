@@ -221,7 +221,7 @@ pub fn init(app: &tauri::AppHandle, enabled: bool, email: Option<String>) {
         session_opened_reported: AtomicBool::new(false),
         declined_reported: AtomicBool::new(false),
         email: Mutex::new(normalize_email(email)),
-        app_version: env!("CARGO_PKG_VERSION"),
+        app_version: crate::version::build_version(),
         sender,
     };
 

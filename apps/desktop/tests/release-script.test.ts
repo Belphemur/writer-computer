@@ -1,12 +1,100 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, test } from "vite-plus/test";
+import { parse as parseYaml } from "yaml";
 
 // scripts/release.mjs is the release workflow's logic (ADR 2026-11-23): the tag/version check,
 // the changelog notes, the asset collection and the latest.json merge.
 const ROOT = join(import.meta.dirname, "../../..");
 const release = await import(join(ROOT, "scripts/release.mjs"));
+
+// A tag list as a workflow/action input carries it: one tag per line.
+const parsedTags = (value: string) =>
+  value
+    .split("\n")
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+const latestTagLine = /(^|\n)\s*latest\s*($|\n)/;
+const carriesLatestTag = (value: unknown): boolean => {
+  if (typeof value === "string")
+    return value === "latest" || value.includes(":latest") || latestTagLine.test(value);
+  if (Array.isArray(value)) return value.some(carriesLatestTag);
+  if (value && typeof value === "object") return Object.values(value).some(carriesLatestTag);
+  return false;
+};
+
+const normalizedCondition = (expr: string) => expr.replace(/\s+/g, " ").trim();
+
+/** Whether the first `(` of `s` matches its last `)`, so the pair wraps the whole expression. */
+const hasEnclosingParens = (s: string): boolean => {
+  if (!s.startsWith("(") || !s.endsWith(")")) return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === "(") depth += 1;
+    else if (s[i] === ")") {
+      depth -= 1;
+      if (depth === 0 && i < s.length - 1) return false;
+    }
+  }
+  return depth === 0;
+};
+
+const stripOuterParens = (expr: string): string => {
+  let s = normalizedCondition(expr);
+  while (hasEnclosingParens(s)) s = s.slice(1, -1).trim();
+  return s;
+};
+
+/** Splits a boolean condition at `operator` where parenthesis depth is zero. */
+const splitTopLevel = (expr: string, operator: "&&" | "||"): string[] => {
+  const s = normalizedCondition(expr);
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    else if (depth === 0 && s.startsWith(operator, i)) {
+      parts.push(stripOuterParens(s.slice(start, i)));
+      start = i + operator.length;
+      i += operator.length - 1;
+    }
+  }
+  parts.push(stripOuterParens(s.slice(start)));
+  return parts;
+};
+
+/**
+ * Structural check of `dev-image.yml`'s job guard: two top-level `||` arms; the workflow_run arm is
+ * the exact `&&` conjunction of its required terms (no `||`, no negation or extra term); the
+ * dispatch arm is the guarded dispatch condition. Returns a reason on mismatch, `null` when valid.
+ */
+const devImageGuardProblem = (expr: string, branch: string): string | null => {
+  const arms = splitTopLevel(expr, "||");
+  if (arms.length !== 2) return `expected two top-level || arms, got ${arms.length}: ${expr}`;
+  const [workflowRunArm, dispatchArm] = arms;
+  if (workflowRunArm.includes("||")) return `workflow_run arm has a ||: ${workflowRunArm}`;
+  const terms = splitTopLevel(workflowRunArm, "&&");
+  const expected = [
+    "github.repository == 'Belphemur/writer-computer'",
+    "github.event_name == 'workflow_run'",
+    "github.event.workflow_run.event == 'push'",
+    "github.event.workflow_run.head_repository.full_name == github.repository",
+    "github.event.workflow_run.conclusion == 'success'",
+    `github.event.workflow_run.head_branch == '${branch}'`,
+  ];
+  const sameTerms =
+    terms.length === expected.length &&
+    new Set(terms).size === expected.length &&
+    expected.every((term) => terms.includes(term));
+  if (!sameTerms) return `workflow_run terms differ: ${JSON.stringify(terms)}`;
+  const dispatch = `github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/${branch}'`;
+  if (dispatchArm !== dispatch) return `dispatch arm differs: ${dispatchArm}`;
+  return null;
+};
 
 const files = (version: string) => ({
   tauriConf: JSON.stringify({ version }),
@@ -364,6 +452,13 @@ describe("the one source of release facts", () => {
     expect(release.REQUIRED_PLATFORMS).toEqual(["darwin-aarch64", "linux-x86_64"]);
     expect(release.PLATFORM_ASSETS["linux-x86_64"].updater).toEqual(["appimage", ".AppImage"]);
     expect(read(".github/workflows/ci.yml")).toContain(`branches: [${release.RELEASE.branch}]`);
+    const devImage = parseYaml(read(".github/workflows/dev-image.yml")) as {
+      on: { workflow_run: { branches: string[] } };
+      jobs: { image: { if: string } };
+    };
+    expect(devImage.on.workflow_run.branches).toEqual([release.RELEASE.branch]);
+    expect(devImage.jobs.image.if).toContain(`head_branch == '${release.RELEASE.branch}'`);
+    expect(devImage.jobs.image.if).toContain(`refs/heads/${release.RELEASE.branch}`);
     expect(read(".github/workflows/release.yml")).not.toContain(release.RELEASE.branch);
     expect(read("scripts/distribute.sh")).not.toContain(release.RELEASE.branch);
     expect(read("scripts/distribute.sh")).not.toContain(release.RELEASE.repo);
@@ -406,6 +501,7 @@ describe("CI: which pull requests build the Linux bundles", () => {
     "scripts/linux-build-deps.txt",
     "scripts/release.mjs",
     ".github/actions/setup-writer/action.yml",
+    ".github/actions/build-server-image/action.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
   ])("%s builds them", (path) => {
@@ -419,6 +515,7 @@ describe("CI: which pull requests build the Linux bundles", () => {
     "docs/ci.md",
     "CHANGELOG.md",
     ".github/workflows/aur-publish.yml",
+    ".github/workflows/dev-image.yml",
     "apps/website/package.json",
   ])("%s does not", (path) => {
     expect(builds(path)).toBe(false);
@@ -427,4 +524,280 @@ describe("CI: which pull requests build the Linux bundles", () => {
   test("a moved file is seen at its old path", () => {
     expect(ci).toContain("git diff --no-renames --name-only");
   });
+});
+
+describe("server image container verification", () => {
+  const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
+
+  test("the shared server image action runs the container verification script before pushing", () => {
+    const action = read(".github/actions/build-server-image/action.yml");
+    const verify = action.indexOf("packaging/docker/verify-container.sh");
+    const push = action.indexOf("docker push");
+    expect(verify).toBeGreaterThan(-1);
+    expect(push).toBeGreaterThan(verify);
+    const release = read(".github/workflows/release.yml");
+    expect(release).toContain("uses: ./.github/actions/build-server-image");
+    expect(release).not.toContain("docker push");
+  });
+
+  test("every docker exec names a non-root --user", () => {
+    const files = [
+      ".github/actions/build-server-image/action.yml",
+      "packaging/docker/verify-container.sh",
+      "packaging/docker/verify-vault-group-write.sh",
+    ];
+    for (const file of files) {
+      const lines: string[] = read(file).split("\n");
+      const offenders = lines
+        .filter((line: string) => !line.trimStart().startsWith("#"))
+        .filter((line: string) => /docker exec\b/.test(line) && !/--user\b/.test(line));
+      expect(offenders, file).toEqual([]);
+    }
+  });
+
+  test("the ldd check captures its output so a failed docker run or ldd fails the step", () => {
+    const action = read(".github/actions/build-server-image/action.yml");
+    expect(action).toContain(
+      'ldd_out=$(docker run --rm --entrypoint ldd "${image_ref}" /usr/local/bin/writer-desktop)',
+    );
+    expect(action).not.toMatch(/missing=\$\(docker run[^\n]*\|\| true/);
+    expect(action).toMatch(
+      /missing=\$\(printf '%s\\n' "\$ldd_out" \| grep 'not found' \|\| true\)/,
+    );
+  });
+
+  test("release.yml parses as YAML with the version-pinned image job and its handoff", () => {
+    const workflow = parseYaml(read(".github/workflows/release.yml")) as {
+      on: { push: { tags: string[] } };
+      jobs: Record<
+        string,
+        {
+          needs: string[];
+          permissions: Record<string, string>;
+          steps: {
+            id?: string;
+            name?: string;
+            run?: string;
+            uses?: string;
+            with?: Record<string, string>;
+          }[];
+        }
+      >;
+    };
+    expect(workflow.on.push.tags).toEqual(["v*"]);
+    const image = workflow.jobs.image;
+    expect(image.needs).toEqual(["prepare", "build"]);
+    // no draft without the image a desktop of that version pulls
+    expect(workflow.jobs.draft.needs).toContain("image");
+    expect(image.permissions).toEqual({ contents: "read", packages: "write" });
+    const tag = image.steps.find((step) => step.id === "tag");
+    expect(tag?.run).toContain("version=${GITHUB_REF_NAME#v}");
+    const buildImage = image.steps.find(
+      (step) => step.uses === "./.github/actions/build-server-image",
+    );
+    expect(parsedTags(buildImage?.with?.tags ?? "")).toEqual(["${{ steps.tag.outputs.version }}"]);
+    expect(latestTagLine.test(buildImage?.with?.tags ?? "")).toBe(false);
+    expect(carriesLatestTag(image)).toBe(false);
+    expect(JSON.stringify(image)).not.toContain("docker push");
+  });
+
+  test("the shared server image action builds every tag, verifies, then pushes", () => {
+    const action = parseYaml(read(".github/actions/build-server-image/action.yml")) as {
+      inputs: Record<string, { required?: boolean }>;
+      runs: {
+        steps: { name?: string; uses?: string; run?: string; with?: Record<string, string> }[];
+      };
+    };
+    expect(action.inputs.tags.required).toBe(true);
+    const steps = action.runs.steps;
+    const download = steps.find((step) => step.uses?.startsWith("actions/download-artifact"));
+    expect(download?.with?.name).toBe("linux-binary");
+    expect(download?.with?.path).toBe("packaging/docker");
+    const buildIndex = steps.findIndex((step) => step.name === "Build the server image");
+    const build = steps[buildIndex];
+    expect(build?.run).toContain(
+      'docker build "${tags[@]}" -f packaging/docker/Dockerfile packaging/docker',
+    );
+    const healthIndex = steps.findIndex(
+      (step) => step.name === "Verify the image's runtime libraries and writer serve health",
+    );
+    const verifyIndex = steps.findIndex(
+      (step) => step.name === "Verify the container privilege boundary and vault contract",
+    );
+    const pushIndex = steps.findIndex((step) => step.name === "Push the server image tags");
+    expect(buildIndex).toBeGreaterThan(-1);
+    expect(healthIndex).toBeGreaterThan(buildIndex);
+    expect(verifyIndex).toBeGreaterThan(healthIndex);
+    expect(pushIndex).toBeGreaterThan(verifyIndex);
+    const push = steps[pushIndex];
+    expect(push?.run).toContain('docker push "${IMAGE}:${tag}"');
+    expect(JSON.stringify(steps.slice(0, pushIndex))).not.toContain("docker push");
+    expect(carriesLatestTag(action)).toBe(false);
+  });
+
+  test("the latest tag guard rejects bare and image latest tags", () => {
+    expect(carriesLatestTag("dev\nlatest")).toBe(true);
+    expect(carriesLatestTag("ghcr.io/belphemur/writer-server:latest")).toBe(true);
+    expect(carriesLatestTag(["dev", "latest"])).toBe(true);
+    expect(carriesLatestTag("dev\nlatest-dev")).toBe(false);
+  });
+
+  test("dev-image.yml runs only after a green default-branch CI push and pushes the dev tags", () => {
+    const workflow = parseYaml(read(".github/workflows/dev-image.yml")) as {
+      on: {
+        workflow_run: { workflows: string[]; types: string[]; branches: string[] };
+      };
+      jobs: Record<
+        string,
+        {
+          if: string;
+          permissions: Record<string, string>;
+          steps: {
+            id?: string;
+            name?: string;
+            uses?: string;
+            run?: string;
+            env?: Record<string, string>;
+            with?: Record<string, string>;
+          }[];
+        }
+      >;
+    };
+    expect(workflow.on.workflow_run.workflows).toEqual(["CI"]);
+    expect(workflow.on.workflow_run.types).toEqual(["completed"]);
+    expect(workflow.on.workflow_run.branches).toEqual([release.RELEASE.branch]);
+    expect(workflow.on).toHaveProperty("workflow_dispatch");
+    const job = workflow.jobs.image;
+    expect(devImageGuardProblem(job.if, release.RELEASE.branch)).toBeNull();
+    expect(job.permissions).toEqual({ contents: "read", packages: "write" });
+    const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout"));
+    expect(checkout?.with?.ref).toContain("github.event.workflow_run.head_sha");
+    const build = job.steps.find((step) => step.name === "Build the Linux binary");
+    expect(build?.run).toContain("tauri build --no-bundle");
+    expect(build?.env?.WRITER_BUILD_VERSION).toBeUndefined();
+    const sha = job.steps.find((step) => step.id === "sha");
+    expect(sha?.run).toContain("git rev-parse --short=7 HEAD");
+    const action = job.steps.find((step) => step.uses === "./.github/actions/build-server-image");
+    const tags = action?.with?.tags ?? "";
+    expect(parsedTags(tags)).toEqual(["dev", "dev-${{ steps.sha.outputs.short }}"]);
+    expect(latestTagLine.test(tags)).toBe(false);
+    expect(carriesLatestTag(job)).toBe(false);
+  });
+
+  test("the dev-image guard pins reject a weakened or negated term", () => {
+    const branch = release.RELEASE.branch;
+    const good = `(github.repository == 'Belphemur/writer-computer'
+      && github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == '${branch}')
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/${branch}')`;
+    expect(devImageGuardProblem(good, branch)).toBeNull();
+    // a weakened && -> || in the workflow_run arm fails even when every term is still present
+    const weakened = good.replace(
+      "&& github.event.workflow_run.event == 'push'",
+      "|| github.event.workflow_run.event == 'push'",
+    );
+    expect(devImageGuardProblem(weakened, branch)).not.toBeNull();
+    const negated = good.replace(
+      "github.event.workflow_run.conclusion == 'success'",
+      "!(github.event.workflow_run.conclusion == 'success')",
+    );
+    expect(devImageGuardProblem(negated, branch)).not.toBeNull();
+    const missing = good.replace(
+      " && github.event.workflow_run.head_repository.full_name == github.repository",
+      "",
+    );
+    expect(devImageGuardProblem(missing, branch)).not.toBeNull();
+  });
+
+  test("only the release build sets the build version ref; dev builds leave it unset", () => {
+    expect(read(".github/workflows/ci.yml")).not.toContain("WRITER_BUILD_VERSION");
+    const dev = parseYaml(read(".github/workflows/dev-image.yml")) as {
+      jobs: { image: { steps: { env?: Record<string, string> }[] } };
+    };
+    for (const step of dev.jobs.image.steps) {
+      expect(step.env?.WRITER_BUILD_VERSION).toBeUndefined();
+    }
+    const release = parseYaml(read(".github/workflows/release.yml")) as {
+      jobs: { build: { steps: { env?: Record<string, string> }[] } };
+    };
+    const builds = release.jobs.build.steps.filter((step) => step.env?.WRITER_BUILD_VERSION);
+    expect(builds).toHaveLength(1);
+    expect(builds[0].env?.WRITER_BUILD_VERSION).toContain("github.ref_name");
+    for (const script of ["scripts/rebuild.sh", "scripts/distribute.sh"]) {
+      expect(read(script)).toContain("unset WRITER_BUILD_VERSION");
+    }
+  });
+
+  test("image-publish.yml only moves latest for a published stable release or a guarded dispatch", () => {
+    const workflow = parseYaml(read(".github/workflows/image-publish.yml")) as {
+      on: { release: { types: string[] }; workflow_dispatch: { inputs: Record<string, unknown> } };
+      jobs: Record<string, { if: string; steps: { name?: string; if?: string; run?: string }[] }>;
+    };
+    expect(workflow.on.release.types).toEqual(["published"]);
+    expect(workflow.on.workflow_dispatch.inputs.tag).toBeTruthy();
+    const job = workflow.jobs.publish;
+    expect(job.if).toContain("github.repository == 'Belphemur/writer-computer'");
+    expect(job.if).toContain("!github.event.release.prerelease");
+    expect(job.if).toContain("github.event_name == 'release'");
+    const guard = job.steps.find(
+      (step) => step.name === "Manual dispatch must name a stable published release",
+    );
+    expect(guard?.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(guard?.run).toContain("^v[0-9]+\\.[0-9]+\\.[0-9]+$");
+    expect(guard?.run).toContain("gh api");
+    expect(guard?.run).toContain("releases/tags/$TAG");
+    expect(guard?.run).toContain(".prerelease");
+    expect(guard?.run).toContain("prerelease");
+    const push = job.steps.find((step) => step.name === "Push latest for the published version");
+    expect(push?.run).toContain("docker pull");
+    expect(push?.run).toContain("docker tag");
+    expect(push?.run).toContain("docker push");
+    expect(push?.run).toContain(":latest");
+  });
+
+  test("latest never moves back when a patch of an older line is published", () => {
+    const workflow = parseYaml(read(".github/workflows/image-publish.yml")) as {
+      jobs: { publish: { steps: { name?: string; run?: string }[] } };
+    };
+    const step = workflow.jobs.publish.steps.find(
+      (s) => s.name === "Push latest for the published version",
+    );
+    const bin = mkdtempSync(join(tmpdir(), "writer-image-publish-"));
+    const fake = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    // the published stable releases as the API lists them, newest first; `-rc` is a stray tag
+    fake("gh", "printf 'v0.16.3\\nv0.17.0\\nv0.9.0\\nv0.17.0-rc.1\\n'");
+    fake("docker", 'echo "docker $*"');
+    const publish = (tag: string) =>
+      execFileSync("bash", ["-e", "-o", "pipefail", "-c", step?.run ?? "exit 1"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          TAG: tag,
+          GITHUB_REPOSITORY: "o/r",
+          GITHUB_STEP_SUMMARY: "/dev/null",
+        },
+      });
+    try {
+      const patch = publish("v0.16.3");
+      expect(patch).toContain("docker push ghcr.io/belphemur/writer-server:0.16.3");
+      expect(patch).toContain("stays on 0.17.0");
+      expect(patch).not.toContain("docker push ghcr.io/belphemur/writer-server:latest");
+      expect(publish("v0.17.0")).toContain("docker push ghcr.io/belphemur/writer-server:latest");
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // it starts many short programs, which is slow on a Mac
+  test("the container script self-check passes (and fails on broken fixtures)", () => {
+    const script = join(ROOT, "packaging/docker/verify-container.sh");
+    expect(execFileSync("sh", [script, "--self-check"], { encoding: "utf8" })).toContain(
+      "verify-container self-check",
+    );
+  }, 180_000);
 });

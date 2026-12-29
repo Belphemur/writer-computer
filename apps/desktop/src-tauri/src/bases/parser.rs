@@ -343,14 +343,14 @@ mod tests {
 
     #[test]
     fn deep_nesting_is_an_error_not_a_crash() {
-        let deep = "(".repeat(5000) + "1" + &")".repeat(5000);
+        let deep = "(".repeat(5000) + "1" + ")".repeat(5000).as_str();
         assert!(parse(&deep).is_err());
         let bang = "!".repeat(5000) + "a";
         assert!(parse(&bang).is_err());
         // long chains are capped by tree height, not by token count
-        let idx = "a".to_string() + &"[1]".repeat(3000);
+        let idx = "a".to_string() + "[1]".repeat(3000).as_str();
         assert!(parse(&idx).is_err());
-        let ok = "a".to_string() + &"[1]".repeat(150);
+        let ok = "a".to_string() + "[1]".repeat(150).as_str();
         assert!(parse(&ok).is_ok());
         let sum = "1+".repeat(3000) + "1";
         assert!(parse(&sum).is_err());

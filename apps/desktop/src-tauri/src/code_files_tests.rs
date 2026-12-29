@@ -661,7 +661,7 @@ mod symlinks {
         let (_d, root) = linked_vault();
         let from = root.join(".agents/skills").to_string_lossy().into_owned();
         let to = root.join(".agents/renamed").to_string_lossy().into_owned();
-        assert!(relocate_in(&root, None, &from, &to).is_err());
+        assert!(relocate_in(&root, None, &from, &to, None).is_err());
         assert!(fs::symlink_metadata(root.join(".agents/skills")).is_ok());
         // an entry inside the linked folder is real
         let from = root
@@ -672,7 +672,7 @@ mod symlinks {
             .join(".agents/skills/x/go.py")
             .to_string_lossy()
             .into_owned();
-        relocate_in(&root, None, &from, &to).unwrap();
+        relocate_in(&root, None, &from, &to, None).unwrap();
         assert!(root.join("LLM-Agents/skills/x/go.py").exists());
     }
 
@@ -680,6 +680,7 @@ mod symlinks {
     fn deleting_a_link_permanently_keeps_the_target() {
         let (_d, root) = linked_vault();
         crate::commands::fs::delete_entry_with(
+            &root,
             &root.join(".claude/skills").to_string_lossy(),
             true,
         )

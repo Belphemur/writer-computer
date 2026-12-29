@@ -8,9 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const store = vi.hoisted(() => ({
   choices: { builtin: [] as string[], writable: [] as string[], sockets: [] as string[] },
   forgot: [] as [string, string][],
+  fail: null as string | null,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: { choice: "write" | "sockets"; folder: string }) => {
+    if (store.fail) throw new Error(store.fail);
     if (cmd === "secrets_folder_choices") return structuredClone(store.choices);
     if (cmd === "secrets_folder_choice_forget") {
       store.forgot.push([args!.choice, args!.folder]);
@@ -35,6 +37,7 @@ beforeEach(() => {
     sockets: ["~/.docker"],
   };
   store.forgot = [];
+  store.fail = null;
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -61,6 +64,12 @@ describe("Folders", () => {
     expect(list("sockets")).toEqual(["~/.docker"]);
     expect(remove("~/work/out")).not.toBeNull();
     expect(remove("~/.docker")).not.toBeNull();
+  });
+
+  it("says in words why the lists could not be read", async () => {
+    store.fail = "IO error: EIO: the list is damaged";
+    await act(async () => root.render(<Folders />));
+    expect(container.querySelector("[role=alert]")!.textContent).toBe("the list is damaged");
   });
 
   it("removes one entry without asking and lists the rest", async () => {

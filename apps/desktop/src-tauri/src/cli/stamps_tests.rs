@@ -442,7 +442,7 @@ fn notes_that_cannot_be_patched_or_written_are_skipped_with_the_reason() {
     }
     std::fs::write(w.root.join("latin1.md"), [0x23, 0x20, 0xe9, 0x0a]).unwrap();
     w.write("conflicted.md", "# C\n");
-    note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+    note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
     crate::git::conflicts::write(
         &w.root,
         &crate::git::conflicts::Book {
@@ -519,7 +519,7 @@ fn a_merge_in_progress_refuses_and_writes_nothing() {
 fn a_conflict_refuses_the_apply() {
     let h = history();
     let w = W::at(h.root());
-    note_stamp::provide_conflicts(Some(crate::git::conflicts::paths));
+    note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
     crate::git::conflicts::write(
         h.root(),
         &crate::git::conflicts::Book {

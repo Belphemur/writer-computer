@@ -83,7 +83,7 @@ fn head_bytes(repo: &Repo, path: &str) -> Result<Option<Vec<u8>>> {
 }
 
 fn versions(root: &Path, repo: &Repo, path: &str) -> Result<Versions> {
-    let record = conflicts::find(root, path).ok_or(Error::NotConflicted)?;
+    let record = conflicts::find(root, path)?.ok_or(Error::NotConflicted)?;
     let theirs_at = record.theirs_path.as_deref().unwrap_or(path);
     let theirs = text(head_bytes(repo, theirs_at)?.ok_or(Error::Missing)?)?;
     let base = match &record.base {
@@ -104,7 +104,7 @@ fn versions(root: &Path, repo: &Repo, path: &str) -> Result<Versions> {
 }
 
 fn disk_text(root: &Path, path: &str) -> Result<String> {
-    text(std::fs::read(place(root, path)?.abs)?)
+    text(crate::open_folder::read(&place(root, path)?.abs)?)
 }
 
 /// The view of the conflicted file at `path`. `mine` is the user's buffer when the file is open
@@ -325,11 +325,11 @@ pub fn take(
 ) -> Result<()> {
     let root = &root.canonicalize()?;
     let repo = Repo::open(root)?.ok_or(repo::Error::NotARepo)?;
-    if let Some(record) = conflicts::find(root, path) {
+    if let Some(record) = conflicts::find(root, path)? {
         let v = versions(root, &repo, path)?;
         return match side {
             Take::Mine => {
-                let bytes = std::fs::read(place(root, path)?.abs)?;
+                let bytes = crate::open_folder::read(&place(root, path)?.abs)?;
                 let bytes = match String::from_utf8(bytes) {
                     Ok(mine) => merge::take_stamped(path, &mine, &v.theirs, stamping).into_bytes(),
                     Err(e) => e.into_bytes(),
@@ -354,7 +354,7 @@ pub fn take(
             Take::Both => Err(Error::NotText),
         };
     }
-    let book = conflicts::read(root);
+    let book = conflicts::read(root)?;
     let Some((file, copy)) = book.copies.iter().find(|(p, _)| p == path).cloned() else {
         return Err(Error::NotConflicted);
     };
@@ -363,7 +363,7 @@ pub fn take(
     }
     match side {
         Take::Mine => {
-            let mine = std::fs::read(place(root, &copy)?.abs)?;
+            let mine = crate::open_folder::read(&place(root, &copy)?.abs)?;
             put(root, &file, &mine)?;
             remove(root, &copy)?;
         }

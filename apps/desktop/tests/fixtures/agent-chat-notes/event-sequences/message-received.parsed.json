@@ -1,0 +1,48 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Only the client ones.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906730123,
+    "updatedAt": 1794906730123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "costUsd": 0
+    },
+    "preview": "Only the client ones."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "assistant",
+      "id": "m0-a",
+      "at": 1794906727123,
+      "text": "Listing the folder."
+    },
+    {
+      "role": "user",
+      "id": "m-q1",
+      "at": 1794906727123,
+      "text": "Only the client ones.",
+      "context": "#client"
+    },
+    {
+      "role": "assistant",
+      "id": "m-q1-a",
+      "at": 1794906729123,
+      "text": "Two notes are tagged #client.",
+      "reason": "completed"
+    }
+  ]
+}

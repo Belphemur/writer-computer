@@ -244,18 +244,28 @@ describe("auto title in the store", () => {
     // that shows the note must follow or it restores (and saves back to) the old name
     useWorkspaceStore.setState({ root: "/vault" });
     editor.renamed.length = 0;
+    // Rust finds the note by its id, so a save after the rename answers the new path
+    let path = SUMMARY.path;
     const client = history({
-      autoTitle: vi.fn(async (a) => ({
-        ...SUMMARY,
-        chatId: a.chatId,
-        path: ".writer/chats/2026-12-01-planning-the-review-abc12345.md",
-        title: "Planning the review",
-        titleSource: "auto" as const,
-      })),
+      save: vi.fn(async (a) => ({ ...SUMMARY, chatId: a.chatId, path })),
+      autoTitle: vi.fn(async (a) => {
+        path = ".writer/chats/2026-12-01-planning-the-review-abc12345.md";
+        return {
+          ...SUMMARY,
+          chatId: a.chatId,
+          path,
+          title: "Planning the review",
+          titleSource: "auto" as const,
+        };
+      }),
     });
     const { id, mock } = await chatWithExchanges(client, 1);
     await exchange(mock, id, "question number 2");
     await vi.waitFor(() => expect(client.autoTitle).toHaveBeenCalledTimes(1));
+    // the save that brings the title into the note leaves the tab where the rename put it
+    await vi.waitFor(() =>
+      expect(vi.mocked(client.save).mock.lastCall![0].markdown).toContain("title-auto: true"),
+    );
     await vi.waitFor(() =>
       expect(editor.renamed).toEqual([
         [

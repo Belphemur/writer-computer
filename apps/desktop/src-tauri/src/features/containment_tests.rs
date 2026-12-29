@@ -6,9 +6,10 @@
 //! `boot` and `install` with markers left by another process.
 #![allow(deprecated)]
 
-use super::recovery::{Active, Files, Marker};
+use super::recovery::{Active, Disable, Files, Marker};
 use super::tests::settings_with;
 use super::*;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::test::{get_ipc_response, mock_app, mock_builder, MockRuntime};
@@ -22,27 +23,27 @@ struct Boom {
     at: &'static str,
 }
 
-impl<R: Runtime> Feature<R> for Boom {
+impl Feature for Boom {
     fn manifest_source(&self) -> &'static str {
         self.manifest
     }
-    fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
         if self.at == "setup" {
             panic!("{PAYLOAD}");
         }
         Ok(())
     }
-    fn on_workspace_open(&self, _app: &AppHandle<R>, _w: &WindowCtx<'_>) {
+    fn on_workspace_open(&self, _host: &dyn Host, _label: &str, _root: &Path) {
         if self.at == "open" {
             panic!("{PAYLOAD}");
         }
     }
-    fn on_workspace_close(&self, _app: &AppHandle<R>, _label: &str) {
+    fn on_workspace_close(&self, _host: &dyn Host, _label: &str) {
         if self.at == "close" {
             panic!("{PAYLOAD}");
         }
     }
-    fn on_exit(&self, _app: &AppHandle<R>) {
+    fn on_exit(&self, _host: &dyn Host) {
         if self.at == "exit" {
             panic!("{PAYLOAD}");
         }
@@ -51,22 +52,22 @@ impl<R: Runtime> Feature<R> for Boom {
 
 /// Records its hooks into a log of its own (tests run in parallel).
 struct Calm(&'static Mutex<Vec<String>>);
-impl<R: Runtime> Feature<R> for Calm {
+impl Feature for Calm {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"calm","name":"Calm"}"#
     }
-    fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
-        self.0.lock().push(format!("open({})", w.label));
+    fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
+        self.0.lock().push(format!("open({label})"));
     }
-    fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+    fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
         self.0.lock().push(format!("close({label})"));
     }
-    fn on_exit(&self, _app: &AppHandle<R>) {
+    fn on_exit(&self, _host: &dyn Host) {
         self.0.lock().push("exit".into());
     }
 }
 
-fn leak<F: Feature<MockRuntime> + 'static>(f: F) -> &'static dyn Feature<MockRuntime> {
+fn leak<F: Feature + 'static>(f: F) -> &'static dyn Feature {
     Box::leak(Box::new(f))
 }
 
@@ -80,7 +81,7 @@ fn failed_events(app: &tauri::App<MockRuntime>) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn is_failed(app: &tauri::App<MockRuntime>, id: &str) -> bool {
-    app.state::<Containment>().is_failed(id)
+    app.state::<Arc<Features>>().containment.is_failed(id)
 }
 
 /// Runs `f` with the real log pipeline captured (`log` bridged into a file subscriber on this
@@ -106,6 +107,78 @@ pub(super) fn captured_log(f: impl FnOnce()) -> Vec<String> {
         );
     }
     lines
+}
+
+/// An exit hook that runs until it is told to end.
+struct SlowExit(&'static std::sync::atomic::AtomicBool);
+impl Feature for SlowExit {
+    fn manifest_source(&self) -> &'static str {
+        r#"{"id":"gateway","name":"Gateway"}"#
+    }
+    fn on_exit(&self, _host: &dyn Host) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.0.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// A kill while an exit hook runs is a crash, unless the stop was asked for: then the next start
+/// leaves the feature on.
+#[test]
+fn a_kill_during_a_requested_shutdown_keeps_the_feature_on() {
+    for (requested, on_after) in [(false, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let files = Files::new(dir.path());
+        let release: &'static std::sync::atomic::AtomicBool =
+            Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        let feature = leak(SlowExit(release));
+        let features = Arc::new(Features::new(
+            Boot::from_parts(Some(files.clone()), false, Vec::new()),
+            vec![feature],
+            HostKind::Host,
+        ));
+        features.running.started.lock().push(super::runtime::Live {
+            feature,
+            id: "gateway".into(),
+            scope: FeatureScope::new("gateway", None),
+        });
+        if requested {
+            features.containment.begin_shutdown();
+        }
+        let host = super::host::fake_host::TestHost::new(features);
+        let exit = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            lifecycle::exit_until(&host, until)
+        });
+        // what a kill inside the hook would leave behind
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut marker = None;
+        while marker.is_none() && std::time::Instant::now() < end {
+            marker = files.read_all().inside;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release.store(true, Ordering::SeqCst);
+        exit.join().unwrap();
+        if let Some(mut m) = marker {
+            m.run = "earlier-run".into();
+            Files::new(next.path()).write_inside(&m);
+        }
+        let mut settings =
+            Settings::new_with_schema(next.path().to_path_buf(), HostKind::Host).unwrap();
+        settings
+            .set_global(
+                "features.gateway.enabled",
+                crate::config::ConfigValue::Bool(true),
+            )
+            .unwrap();
+        boot(next.path(), &mut settings);
+        let on = settings
+            .get_global_or_default("features.gateway.enabled")
+            .and_then(|v| v.as_bool());
+        assert_eq!(on, Some(on_after), "requested: {requested}");
+    }
 }
 
 fn assert_one_clean_line(lines: &[String], id: &str, boundary: &str) {
@@ -160,7 +233,7 @@ fn run_boundary(at: &'static str, boundary: &str) {
     let calm = calm_log.lock().clone();
     assert_eq!(calm, ["open(w-1)", "close(w-1)", "exit"], "{at}: {calm:?}");
     assert!(
-        app.try_state::<Running<MockRuntime>>().is_some(),
+        app.try_state::<Arc<Features>>().is_some(),
         "{at}: the app runs"
     );
 }
@@ -185,11 +258,11 @@ fn a_failed_feature_gets_no_further_hooks() {
     let events = failed_events(&app);
     static OPENS: AtomicUsize = AtomicUsize::new(0);
     struct Counts;
-    impl<R: Runtime> Feature<R> for Counts {
+    impl Feature for Counts {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"counts","name":"Counts"}"#
         }
-        fn on_workspace_open(&self, _app: &AppHandle<R>, _w: &WindowCtx<'_>) {
+        fn on_workspace_open(&self, _host: &dyn Host, _label: &str, _root: &Path) {
             OPENS.fetch_add(1, Ordering::SeqCst);
             panic!("{PAYLOAD}");
         }
@@ -254,11 +327,11 @@ fn a_panicking_command_is_contained_then_answers_feature_unavailable() {
 #[test]
 fn a_panic_in_a_scope_thread_fails_the_feature_stops_it_and_not_the_app() {
     struct Worker;
-    impl<R: Runtime> Feature<R> for Worker {
+    impl Feature for Worker {
         fn manifest_source(&self) -> &'static str {
             r#"{"id":"thread-boom","name":"Thread boom"}"#
         }
-        fn start(&self, _app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+        fn start(&self, _host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
             scope
                 .spawn("boom-worker", |_| panic!("{PAYLOAD}"))
                 .map_err(|e| e.to_string())
@@ -402,6 +475,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
         pid: other_pid(),
         at: 1,
         setting: Some("features.tables.enabled".into()),
+        run: "previous-run".into(),
     }]);
     files.write_inside(&Marker {
         id: "agent".into(),
@@ -409,6 +483,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
         pid: other_pid(),
         at: 2,
         setting: None,
+        run: "previous-run".into(),
     });
     let mut settings = settings_with(dir.path(), &[]);
     let booted = boot(dir.path(), &mut settings);
@@ -435,7 +510,7 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
     // code-files publishes its policy when it starts or stops: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let app = mock_app();
-    install_booted(app.handle(), registry::<MockRuntime>(), &settings, booted);
+    install_booted(app.handle(), registry().to_vec(), &settings, booted);
     let status = status(app.handle());
     let mut ids: Vec<&str> = status
         .crash_disabled
@@ -446,6 +521,27 @@ fn a_crash_while_native_code_was_live_turns_its_setting_off_on_the_next_launch()
     assert_eq!(ids, ["agent", "tables"]);
     assert!(!is_started(app.handle(), "agent"));
     assert!(!is_started(app.handle(), "tables"));
+}
+
+#[test]
+fn ready_resets_the_startup_counter_on_a_headless_host_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings_with(dir.path(), &[]);
+    assert!(!boot(dir.path(), &mut settings).safe_mode);
+    let second = boot(dir.path(), &mut settings);
+    assert!(!second.safe_mode);
+    assert_eq!(Files::new(dir.path()).read_all().failed_startups, 2);
+
+    let features = Arc::new(Features::new(second, Vec::new(), HostKind::Host));
+    let host = crate::features::host::fake_host::TestHost::new(features);
+    mark_ready_host(&host);
+
+    let third = boot(dir.path(), &mut settings);
+    assert!(
+        !third.safe_mode,
+        "mark_ready_host reset the counter so the next launch is not safe mode"
+    );
+    assert_eq!(Files::new(dir.path()).read_all().failed_startups, 1);
 }
 
 #[test]
@@ -467,7 +563,7 @@ fn two_failed_startups_start_safe_mode_and_ready_resets_the_counter() {
     // code-files publishes its policy when it starts or stops: keep it off the process-wide one
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let app = mock_app();
-    install_booted(app.handle(), registry::<MockRuntime>(), &settings, booted);
+    install_booted(app.handle(), registry().to_vec(), &settings, booted);
     assert!(status(app.handle()).safe_mode);
     assert!(
         started_ids(app.handle()).is_empty(),
@@ -489,4 +585,49 @@ fn two_failed_startups_start_safe_mode_and_ready_resets_the_counter() {
     // the next launch is normal
     let mut settings = settings_with(dir.path(), &[]);
     assert!(!boot(dir.path(), &mut settings).safe_mode);
+}
+
+/// A host has no window: what a start turned off by itself reaches the user through the control
+/// replies, never as a plain "off".
+#[test]
+fn gateway_status_says_why_the_gateway_is_off_when_the_user_did_not_turn_it_off() {
+    let crash = Disable {
+        id: "gateway".into(),
+        setting: "features.gateway.enabled".into(),
+        boundary: "start".into(),
+    };
+    for (safe_mode, crashed, reason, notice) in [
+        (
+            true,
+            Vec::new(),
+            Some("safe mode: restart the server"),
+            Some("safe mode, every feature is off: restart the server"),
+        ),
+        (
+            false,
+            vec![crash],
+            Some("off after a crash"),
+            Some("off after a crash: gateway"),
+        ),
+        (false, Vec::new(), None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let features = Arc::new(Features::new(
+            Boot::from_parts(None, safe_mode, crashed),
+            registry().to_vec(),
+            HostKind::Host,
+        ));
+        assert_eq!(features.containment.recovery().notice().as_deref(), notice);
+        let host =
+            super::host::fake_host::TestHost::new(features).with_data_dir(dir.path().to_path_buf());
+        let status = control_call(
+            &host,
+            "gateway.status",
+            &crate::control::protocol::ControlArgs::Json(serde_json::json!({})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(status["state"], "off");
+        assert_eq!(status["lastError"].as_str(), reason, "{status}");
+    }
 }

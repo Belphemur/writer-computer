@@ -1,0 +1,63 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "List the notes.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [],
+  "steps": [
+    {
+      "kind": "markDelivered",
+      "messageId": "m-u1"
+    },
+    {
+      "kind": "turnFinished",
+      "ts": 1794906726123,
+      "reason": "completed"
+    },
+    {
+      "kind": "event",
+      "ts": 1794906726223,
+      "event": {
+        "type": "text",
+        "messageId": "a2",
+        "blockIndex": 0,
+        "text": "Late follow-up."
+      }
+    },
+    {
+      "kind": "event",
+      "ts": 1794906726323,
+      "event": {
+        "type": "turn-finished",
+        "reason": "completed",
+        "durationMs": 10,
+        "apiDurationMs": 5,
+        "numTurns": 1,
+        "isError": false,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "now": 1794906728123,
+  "owner": null
+}

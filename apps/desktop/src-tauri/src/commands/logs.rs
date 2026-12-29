@@ -343,8 +343,12 @@ mod tests {
     #[test]
     fn only_allowlisted_targets_have_a_view() {
         assert!(watchable("git").is_ok());
+        for target in ["serve", "agent", "gateway", "control"] {
+            assert!(watchable(target).is_ok(), "{target}");
+        }
         assert!(watchable("frontend").is_err());
         assert!(watchable("panic").is_err());
+        assert!(watchable("bogus").is_err());
     }
 
     fn logging_files(dir: &std::path::Path) -> String {

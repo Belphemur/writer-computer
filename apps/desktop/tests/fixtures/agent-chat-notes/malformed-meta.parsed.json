@@ -1,0 +1,40 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Malformed meta",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": "12",
+    "project": null,
+    "projectPath": null,
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 0,
+    "updatedAt": -5,
+    "turns": 4294967295,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": null,
+    "branchMessage": "7",
+    "owner": "dev-a",
+    "ownerAt": 2
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m1",
+      "at": 1794906725123,
+      "text": "Meta edge values."
+    },
+    {
+      "role": "user",
+      "id": "m2",
+      "at": 1794906725124,
+      "text": "Another message."
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Malformed meta\nwriter-chat-session-id: \"12\"\nwriter-chat-created: 0\nwriter-chat-updated: -5\nwriter-chat-turns: 4294967295\nwriter-chat-pinned: false\nwriter-chat-owner: dev-a\nwriter-chat-owner-at: 2\nwriter-chat-branch-message: \"7\"\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m1\",\"at\":1794906725123} -->\n\nMeta edge values.\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m2\",\"at\":1794906725124} -->\n\nAnother message.\n"
+}

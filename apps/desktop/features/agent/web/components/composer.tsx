@@ -51,6 +51,7 @@ import { stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/lib/secret-scan";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
+import { CHAT_OWNERSHIP_REFUSED_NOTICE } from "@features/agent/web/stores/agent-store";
 import {
   SLASH_EMPTY_TEXT,
   SOURCE_LABEL,
@@ -83,7 +84,18 @@ type Menu =
 /** Identifies a token, so a dismissed menu stays closed until the caret moves to another one. */
 const tokenKey = (t: Trigger) => `${t.char}${t.start}:${t.query}`;
 
-function placeholder(chat: Chat, startsBranch: boolean): string {
+export function placeholder(chat: Chat, startsBranch: boolean): string {
+  // a remote-owned chat shows the follow/handoff state first (spec 3.4)
+  if (chat.remotePending === "taking-over" || chat.remotePending === "cancelling-take-over")
+    return "Taking over…";
+  if (chat.remotePending === "moving-to-server") return "Moving to server…";
+  if (chat.remoteInfo) {
+    if (chat.remoteInfo.state === "remote-online") return "Follow only — Take over to reply";
+    return `Owned by ${chat.remoteInfo.ownerName ?? chat.remoteInfo.ownerDeviceId}`;
+  }
+  // a chat handed to another device is read-only here: the composer shows the refusal notice
+  if (chat.ownershipRefused) return CHAT_OWNERSHIP_REFUSED_NOTICE;
+  if (chat.noteMissing) return "The chat note is gone: save it as a new note above";
   // a branched chat's first message: the summary above is the context, the user writes the ask
   if (startsBranch && chat.state === "idle" && chat.turns.length === 0) {
     return "Write a message to start the chat";

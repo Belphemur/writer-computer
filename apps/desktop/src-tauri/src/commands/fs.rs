@@ -445,7 +445,8 @@ pub fn read_file_impl(path: &str) -> Result<FileContent, AppError> {
     }
     // Code files are guarded: never past 20 MiB, never binary or invalid UTF-8.
     let content = if crate::code_files::is_code_path(&file_path) {
-        crate::code_files::read_text_guarded(&file_path).map_err(|e| AppError::Io(e.to_string()))?
+        crate::code_files::read_text_guarded(&file_path.canonicalize()?)
+            .map_err(|e| AppError::Io(e.to_string()))?
     } else {
         fs::read_to_string(&file_path)?
     };
@@ -557,25 +558,19 @@ fn write_bytes_atomic_gated(
     content: &[u8],
     gate: &dyn Fn() -> bool,
 ) -> Result<Option<WriteResult>, AppError> {
-    // Atomic write: write to temp file, then rename
-    let dir = file_path
-        .parent()
-        .ok_or_else(|| AppError::Io("No parent directory".into()))?;
-    let temp_path = dir.join(format!(".~{}", uuid::Uuid::new_v4()));
-    fs::write(&temp_path, content)?;
+    // Atomic write: write to temp file, then rename, both in the one folder that was opened
+    // (`open_folder`: `file_path` comes with its links resolved, and none is followed here)
+    let (folder, name) = crate::open_folder::Folder::of(file_path)?;
+    let temp = crate::vault_ops::temp_name();
     // Keep the mode of the file being replaced: an edited script stays executable.
-    if let Ok(existing) = fs::metadata(file_path) {
-        if existing.is_file() {
-            let _ = fs::set_permissions(&temp_path, existing.permissions());
-        }
-    }
+    crate::vault_ops::write_new(&folder, &temp, &mut &*content, folder.permissions(name))?;
     #[cfg(test)]
     run_before_rename(file_path);
     if !gate() {
-        let _ = fs::remove_file(&temp_path);
+        let _ = folder.remove(&temp);
         return Ok(None);
     }
-    fs::rename(&temp_path, file_path)?;
+    folder.rename(&temp, &folder, name)?;
 
     Ok(Some(WriteResult {
         path: reported_path.to_string(),
@@ -611,19 +606,19 @@ pub(crate) fn run_before_rename(path: &Path) {
 }
 
 /// [`write_file_impl`] for bytes (an exported PNG): the same atomic, link-following write.
-/// The command authorised the resolved path (inside the vault), so a leaf link is followed to its
-/// target; a caller that has checked there is no link uses [`write_bytes_impl_no_follow`].
+/// The command authorised the resolved path (inside the vault), so the links of `path` are followed
+/// to its target; a caller that holds the resolved path uses [`write_bytes_impl_no_follow`].
 pub fn write_bytes_impl(path: &str, content: &[u8]) -> Result<WriteResult, AppError> {
     // A symlink is written through to its target, never replaced by the rename below. The command
     // authorised the resolved path (inside the vault) before getting here.
-    let file_path = crate::fs_entry::write_target(Path::new(path))?;
+    let target = crate::fs_entry::write_target(Path::new(path))?;
+    let file_path = crate::vault_ops::resolve_lenient(&target).unwrap_or(target);
     write_bytes_atomic(&file_path, path, content)
 }
 
-/// [`write_bytes_impl`] for a caller that has just checked there is no link on the way (the
-/// pysandbox copy-back, through `vault_ops::write_bytes_no_follow`): the path is written as it
-/// stands, so a link planted at the leaf at the last moment is replaced by the rename, never
-/// written through.
+/// [`write_bytes_impl`] for a caller that holds the resolved path (`vault_ops::write_bytes`): it is
+/// written as it stands, so a link planted at the leaf at the last moment is replaced by the
+/// rename, never written through, and one planted above it is an error.
 pub fn write_bytes_impl_no_follow(path: &str, content: &[u8]) -> Result<WriteResult, AppError> {
     write_bytes_atomic(Path::new(path), path, content)
 }
@@ -642,7 +637,7 @@ fn save_recording(
 ) -> Result<WriteResult, AppError> {
     let mut before = None;
     if path.contains("/.agents/skills/") {
-        before = match std::fs::read(path) {
+        before = match crate::open_folder::read(resolved) {
             Ok(b) => Some(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
             Err(_) => None,
@@ -812,7 +807,7 @@ fn create_file_with(root: Option<&Path>, path: &str, text: &str) -> Result<FileC
     let in_vault = root.and_then(|r| Some((r, crate::vault_events::rel_of(r, &resolved)?)));
     let written = match in_vault {
         Some((root, rel)) => vault_ops::create_note(root, &rel, &file_path, text),
-        None => vault_ops::create_bytes(&file_path, text.as_bytes())
+        None => vault_ops::create_bytes(&resolved, text.as_bytes())
             .map(|made| made.then(|| text.to_string())),
     };
     let content = written
@@ -1093,6 +1088,9 @@ pub struct RelocateResult {
     pub skipped: usize,
     /// Files whose kind could not read them (a damaged drawing): kept as they are, links not updated.
     pub unreadable: usize,
+    /// Chat notes owned by another device whose links to the file were not rewritten (read-only
+    /// on this device; reported so a rename never looks clean while such links stay broken).
+    pub foreign: usize,
     /// False when the vault index was still building: the file was moved but
     /// links were not updated (a partial link graph would miss referrers).
     pub links_updated: bool,
@@ -1104,6 +1102,7 @@ fn vault_err(e: crate::vault_ops::VaultOpError) -> AppError {
         V::NotFound(m) => AppError::NotFound(m),
         V::Invalid(m) if m.ends_with("already exists") => AppError::AlreadyExists(m),
         V::Invalid(m) => AppError::InvalidPath(m),
+        V::Refused(m) => AppError::Refused(m),
         other => AppError::Io(other.to_string()),
     }
 }
@@ -1117,15 +1116,62 @@ pub(crate) fn relocate_in(
     index: Option<&crate::index::Index>,
     old_path: &str,
     new_path: &str,
+    device: Option<&str>,
 ) -> Result<RelocateResult, AppError> {
+    relocate_in_filtered(
+        root,
+        index,
+        old_path,
+        new_path,
+        crate::relocate::LinkEdits::All(device),
+    )
+}
+
+/// This device's id resolved from the app data folder (minted once, rotated when the host name
+/// changed): the one identity the link-rewriting commands act as.
+fn local_device_id<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| crate::device::desktop_id(&dir))
+}
+
+/// [`relocate_in`] with the link pass admitting `edits`: production callers pass the acting
+/// device (`LinkEdits::All(device)`); `LinkEdits::ExceptChatNotes` is the test-only skip-all
+/// policy that leaves every chat-note referrer untouched.
+pub(crate) fn relocate_in_filtered(
+    root: &Path,
+    index: Option<&crate::index::Index>,
+    old_path: &str,
+    new_path: &str,
+    edits: crate::relocate::LinkEdits<'_>,
+) -> Result<RelocateResult, AppError> {
+    let root = &root
+        .canonicalize()
+        .map_err(|e| AppError::Io(e.to_string()))?;
+    for p in [old_path, new_path] {
+        let lexical = crate::vault_ops::lexical_rel(root, p).map_err(vault_err)?;
+        let resolved = crate::vault_ops::confine_unprotected(root, p).map_err(vault_err)?;
+        if crate::agent::chat_store::is_chat_shaped_path(&lexical)
+            || crate::agent::chat_store::is_chat_shaped_path(&resolved.rel)
+        {
+            if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical)) {
+                return Err(vault_err(crate::vault_ops::VaultOpError::Invalid(format!(
+                    "{p} goes through the link {}, which Writer does not write through",
+                    link.display()
+                ))));
+            }
+        }
+    }
     let scope = crate::relocate::MoveScope::Authorized;
-    let moved =
-        crate::relocate::move_path(root, index, scope, old_path, new_path).map_err(vault_err)?;
+    let moved = crate::relocate::move_path_filtered(root, index, scope, old_path, new_path, edits)
+        .map_err(vault_err)?;
     Ok(RelocateResult {
         links: moved.links,
         files: moved.files,
         skipped: moved.skipped,
         unreadable: moved.unreadable,
+        foreign: moved.foreign,
         links_updated: moved.links_updated,
     })
 }
@@ -1142,7 +1188,8 @@ pub async fn relocate_entry(
     let state = authorized_state(&app, &webview, &[&old_path, &new_path])?;
     blocking(move || {
         let index = crate::commands::index::window_index(&app, &webview).map(|(_, i)| i);
-        relocate_window(&state, index, &old_path, &new_path)
+        let device = local_device_id(&app);
+        relocate_window(&state, index, &old_path, &new_path, device.as_deref())
     })
     .await
 }
@@ -1155,6 +1202,7 @@ pub(crate) fn relocate_window(
     index: Result<Arc<crate::index::Index>, AppError>,
     old_path: &str,
     new_path: &str,
+    device: Option<&str>,
 ) -> Result<RelocateResult, AppError> {
     let index = index.ok();
     let root = match &index {
@@ -1165,7 +1213,7 @@ pub(crate) fn relocate_window(
             .clone()
             .ok_or(AppError::NoWorkspace)?,
     };
-    relocate_in(&root, index.as_deref(), old_path, new_path)
+    relocate_in(&root, index.as_deref(), old_path, new_path, device)
 }
 
 /// What [`retitle_note`] did (or, for a dry run, would do).
@@ -1201,9 +1249,16 @@ pub async fn retitle_note(
         let (_, index) = crate::commands::index::window_index(&app, &webview)?;
         let links_updated = update_links && index.is_ready();
         let root = index.root().canonicalize()?;
-        let r =
-            crate::relocate::retitle::plan(&root, &index, &path, title.as_deref(), links_updated)
-                .map_err(vault_err)?;
+        let device = local_device_id(&app);
+        let r = crate::relocate::retitle::plan(
+            &root,
+            &index,
+            &path,
+            title.as_deref(),
+            links_updated,
+            device.as_deref(),
+        )
+        .map_err(vault_err)?;
         let changed = !r.plan.edits.is_empty();
         if changed && !dry_run {
             crate::relocate::apply(&r.plan).map_err(|e| AppError::Io(e.to_string()))?;
@@ -1221,23 +1276,37 @@ pub async fn retitle_note(
     .await
 }
 
-/// `permanent` deletes for good. Plugins that churn temp files use it: the system trash goes
-/// through Finder, which plays its trash sound for every move.
-pub fn delete_entry_with(path: &str, permanent: bool) -> Result<(), AppError> {
-    let entry_path = PathBuf::from(path);
-    if !entry_path.exists() {
-        return Err(AppError::NotFound(path.to_string()));
+/// [`delete_resolved`] of a path whose folder may be reached through links (the sidebar shows a
+/// linked folder's files at the link's path).
+pub fn delete_entry_with(root: &Path, path: &str, permanent: bool) -> Result<(), AppError> {
+    let entry = Path::new(path);
+    let missing = || AppError::NotFound(path.to_string());
+    let (dir, name) = entry.parent().zip(entry.file_name()).ok_or_else(missing)?;
+    let dir = dir.canonicalize().map_err(|_| missing())?;
+    delete_resolved(root, &dir.join(name), permanent)
+}
+
+/// Deletes the file or folder at `entry`, a path whose folder's links are resolved: a link that
+/// appears on the way since is an error (`open_folder`), and a link at the name goes itself.
+///
+/// On the desktop `permanent` deletes for good. Plugins that churn temp files use it: the system
+/// trash goes through Finder, which plays its trash sound for every move. On a headless host
+/// nothing is deleted for good: both ways rename the entry into `root`'s `.writer/trash`.
+pub fn delete_resolved(root: &Path, entry: &Path, permanent: bool) -> Result<(), AppError> {
+    if !entry.exists() {
+        return Err(AppError::NotFound(entry.display().to_string()));
     }
-    if permanent {
-        if entry_path.is_dir() {
-            fs::remove_dir_all(&entry_path)?;
-        } else {
-            fs::remove_file(&entry_path)?;
-        }
-        return Ok(());
+    let host = crate::features::HostKind::running() == crate::features::HostKind::Host;
+    if !permanent || host {
+        return crate::open_folder::trash_in(root, entry).map_err(|e| {
+            if host {
+                AppError::Io(format!("Couldn't move to the trash: {e}."))
+            } else {
+                trash_failure(&e)
+            }
+        });
     }
-    trash::delete(&entry_path).map_err(|e| trash_failure(&e.to_string()))?;
-    Ok(())
+    Ok(crate::open_folder::remove_tree(entry)?)
 }
 
 /// A failed move to the trash, in words that name the likely cause: on Linux a mount (an external
@@ -1256,12 +1325,14 @@ pub async fn delete_entry(
     app: tauri::AppHandle,
 ) -> Result<(), AppError> {
     let state = authorized_state(&app, &webview, &[&path])?;
+    let root = state
+        .workspace_root
+        .read()
+        .clone()
+        .ok_or_else(|| AppError::Io("no vault is open".into()))?;
     blocking(move || {
-        delete_entry_with(&path, permanent.unwrap_or(false))?;
-        let root = state.workspace_root.read().clone();
-        if let Some(root) = root {
-            crate::vault_events::deleted_abs(&root, Path::new(&path));
-        }
+        delete_entry_with(&root, &path, permanent.unwrap_or(false))?;
+        crate::vault_events::deleted_abs(&root, Path::new(&path));
         Ok(())
     })
     .await
@@ -2426,8 +2497,62 @@ mod tests {
         fs::write(&path, "delete me").unwrap();
         assert!(path.exists());
 
-        delete_entry_with(&path.to_string_lossy(), false).unwrap();
+        delete_entry_with(dir.path(), &path.to_string_lossy(), false).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn permanent_deletes_to_the_vault_trash_on_a_host() {
+        let _host = crate::features::HostGuard::host();
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".writer")).unwrap();
+        let path = root.join("gone.md");
+        fs::write(&path, "keep").unwrap();
+        delete_resolved(&root, &path, true).unwrap();
+        assert!(!path.exists());
+        let kept: Vec<String> = fs::read_dir(root.join(".writer/trash"))
+            .unwrap()
+            .flat_map(|run| fs::read_dir(run.unwrap().path()).unwrap())
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(kept, ["gone.md"]);
+    }
+
+    #[test]
+    fn permanent_still_deletes_for_good_on_the_desktop() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".writer")).unwrap();
+        let path = root.join("gone.md");
+        fs::write(&path, "secret").unwrap();
+        delete_resolved(&root, &path, true).unwrap();
+        assert!(!path.exists());
+        assert!(fs::read_dir(root.join(".writer")).unwrap().next().is_none());
+    }
+
+    /// The folder was resolved, then became a link: nothing behind it goes, by either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolved_path_whose_folder_became_a_link_deletes_nothing() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("private/sub")).unwrap();
+        fs::write(root.join("private/a.md"), "a").unwrap();
+        symlink(root.join("private"), root.join("notes")).unwrap();
+        for name in ["a.md", "sub"] {
+            for permanent in [true, false] {
+                assert!(delete_resolved(&root, &root.join("notes").join(name), permanent).is_err());
+                assert!(root.join("private").join(name).exists());
+            }
+        }
+        // the sidebar's path through a link is resolved first, and a link itself goes alone
+        let shown = root.join("notes/a.md");
+        delete_entry_with(&root, &shown.to_string_lossy(), true).unwrap();
+        assert!(!root.join("private/a.md").exists());
+        delete_entry_with(&root, &root.join("notes").to_string_lossy(), true).unwrap();
+        assert!(!root.join("notes").is_symlink() && root.join("private/sub").exists());
     }
 
     #[test]
@@ -2442,6 +2567,7 @@ mod tests {
             None,
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
+            None,
         )
         .unwrap();
 
@@ -2464,10 +2590,11 @@ mod tests {
             None,
             &p(".obsidian/plugins/x/data.tmp"),
             &p(".obsidian/plugins/x/data.json"),
+            None,
         )
         .unwrap();
         assert!(root.join(".obsidian/plugins/x/data.json").is_file());
-        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png")).unwrap();
+        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png"), None).unwrap();
         assert!(root.join("c#d.png").is_file() && !root.join("a#b.png").exists());
     }
 
@@ -2483,6 +2610,7 @@ mod tests {
             Err(AppError::NoWorkspace),
             &root.join("a.md").to_string_lossy(),
             &root.join("b.md").to_string_lossy(),
+            None,
         );
         assert!(matches!(none, Err(AppError::NoWorkspace)));
         *state.workspace_root.write() = Some(root.clone());
@@ -2491,6 +2619,7 @@ mod tests {
             Err(AppError::Io("the index failed".into())),
             &root.join("a.md").to_string_lossy(),
             &root.join("b.md").to_string_lossy(),
+            None,
         )
         .unwrap();
         assert!(!r.links_updated);
@@ -2505,6 +2634,7 @@ mod tests {
             None,
             &dir.path().join("old.md").to_string_lossy(),
             &dir.path().join("new.md").to_string_lossy(),
+            None,
         );
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
     }
@@ -2522,6 +2652,7 @@ mod tests {
             None,
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
+            None,
         );
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
     }

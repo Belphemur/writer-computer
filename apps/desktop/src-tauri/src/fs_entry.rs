@@ -21,46 +21,7 @@
 //! Tauri-free.
 
 use std::fs::FileType;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// The first `cap + 1` bytes of the regular file at `path` (one byte over the cap says "it was
-/// longer"), the one capped read of a skill's `SKILL.md`. The kind is checked on the open handle
-/// (a pipe or a device is refused, and the open never waits on one: `O_NONBLOCK`), not on a
-/// path that may have changed since. A link is followed (a global skill may be one); callers
-/// that must not follow one check the path first. Each caller decodes the bytes its own way.
-pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    read_capped_in(path, cap, false)
-}
-
-/// [`read_capped`] that never follows a link at the last component (`O_NOFOLLOW`: a link is an
-/// error). A link in a folder above is the caller's check (`symlink_in_path`).
-pub fn read_capped_nofollow(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    read_capped_in(path, cap, true)
-}
-
-fn read_capped_in(path: &Path, cap: u64, nofollow: bool) -> std::io::Result<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = libc::O_NONBLOCK | if nofollow { libc::O_NOFOLLOW } else { 0 };
-        opts.custom_flags(flags);
-    }
-    #[cfg(not(unix))]
-    let _ = nofollow;
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(cap + 1).read_to_end(&mut buf)?;
-    Ok(buf)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {

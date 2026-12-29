@@ -33,7 +33,8 @@ pub struct OpencodeStatus {
     /// Writer refuses to start a chat on a version outside the range (the card says so, it is not
     /// advice).
     pub min_enforced: bool,
-    /// Why the version is refused (`None`: supported or unknown), decided by `server::version_issue`.
+    /// Why the version is refused (`None`: supported or unknown), classified from the one
+    /// `VersionPolicy` wording (`driver::version_policy_for`).
     pub version_issue: Option<super::server::VersionIssue>,
     /// Whether the user's own OpenCode config is loaded in this window's server (`None`: no server
     /// is up, so nothing is known yet).
@@ -70,16 +71,17 @@ pub async fn opencode_status<R: Runtime>(
             .filter(|o| !o.is_empty())
             .or_else(|| servers.setting(&label, super::servers::BINARY_SETTING));
         let info = super::driver::detect(servers.spawner(), override_path.as_deref());
-        let version_issue = info
-            .version
+        let policy = super::driver::version_policy_for(info.version.as_deref());
+        let version_issue = policy
+            .version_issue
             .as_deref()
-            .and_then(super::server::version_issue);
+            .and_then(super::server::VersionIssue::from_wording);
         Ok(OpencodeStatus {
             found: info.found,
-            supported: info.supported.unwrap_or(true),
+            supported: policy.supported.unwrap_or(true),
             path: info.path,
             version: info.version,
-            min_version: info.min_version.unwrap_or_default(),
+            min_version: policy.min_version.unwrap_or_default(),
             min_enforced: true,
             version_issue,
             global_config: servers.global_config(&label),

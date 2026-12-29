@@ -21,9 +21,9 @@
 //!   `relocate::apply`, the app's rename and delete and the CLI's delete); an Iconize-only icon is
 //!   copied to the new path and hidden at the old one. [`on_delete`] drops them. Both write nothing while the feature is off ([`set_enabled`]).
 
-use crate::plugins::write_atomic;
 use crate::property_types::{valid_icon, writer_dir, PropertyTypeError};
 use crate::vault_events::moved_key;
+use crate::vault_ops;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const FILE: &str = "icons.json";
+pub const STORE_FILE: &str = ".writer/icons.json";
 /// Where the Iconize plugin keeps its data, relative to the vault. Only ever read.
 pub const ICONIZE_FILE: &str = ".obsidian/plugins/obsidian-icon-folder/data.json";
 /// Larger than any real file (a few hundred bytes per iconized note); a bigger one is a bug.
@@ -131,7 +131,7 @@ pub fn normalize_icon(input: &str) -> Option<String> {
 impl Store {
     fn parse(text: &str) -> Result<Store, IconError> {
         let mut doc: Map<String, Value> = serde_json::from_str(text)
-            .map_err(|e| IconError::Invalid(format!(".writer/{FILE} is not valid JSON: {e}")))?;
+            .map_err(|e| IconError::Invalid(format!("{STORE_FILE} is not valid JSON: {e}")))?;
         let mut icons = BTreeMap::new();
         if let Some(Value::Object(raw)) = doc.remove("icons") {
             for (path, entry) in raw {
@@ -172,29 +172,24 @@ impl Store {
     }
 }
 
-/// The store of a vault (empty when it has none). Reads nothing outside the vault.
+/// The store of a vault (empty when it has none).
 pub fn load(root: &Path) -> Result<Store, IconError> {
     if !root.join(".writer").exists() {
         return Ok(Store::default());
     }
-    let path = writer_dir(root)?.join(FILE);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_BYTES => Err(IconError::Invalid(format!(
-            ".writer/{FILE} is larger than {} MB",
-            MAX_BYTES / (1024 * 1024)
-        ))),
-        Ok(_) => {
-            Store::parse(&std::fs::read_to_string(&path).map_err(|e| IconError::Io(e.to_string()))?)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
-        Err(e) => Err(IconError::Io(e.to_string())),
+    writer_dir(root)?;
+    match vault_ops::read_settings(root, STORE_FILE, MAX_BYTES).map_err(PropertyTypeError::from)? {
+        Some(text) => Store::parse(&text),
+        None => Ok(Store::default()),
     }
 }
 
 /// Replace the file with `store` (atomic). Never called with the feature off.
 fn save(root: &Path, store: &Store) -> Result<(), IconError> {
-    let dir = writer_dir(root)?;
-    write_atomic(&dir, FILE, store.render()?.as_bytes()).map_err(IconError::Io)
+    writer_dir(root)?;
+    let text = store.render()?;
+    Ok(vault_ops::write_settings(root, STORE_FILE, text.as_bytes())
+        .map_err(PropertyTypeError::from)?)
 }
 
 /// Run `edit` over the store and write it back when it reports a change. The one write path.
@@ -240,14 +235,11 @@ fn iconize_entry(value: &Value) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// Parse the text of Iconize's `data.json`: path entries are strings or `{iconName, iconColor}`;
-/// the `settings` key holds its settings (rules and packs, not used).
-pub fn parse_iconize(text: &str) -> Iconize {
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(text) else {
-        return Iconize::default();
-    };
+/// What Iconize's `data.json` holds: path entries are strings or `{iconName, iconColor}`; the
+/// `settings` key holds its settings (rules and packs, not used).
+fn parse_iconize(doc: &Map<String, Value>) -> Iconize {
     let mut out = Iconize::default();
-    for (path, value) in &doc {
+    for (path, value) in doc {
         if path == "settings" {
             continue;
         }
@@ -265,23 +257,22 @@ pub fn parse_iconize(text: &str) -> Iconize {
     out
 }
 
-/// Iconize's data for a vault; empty when the plugin is not there. Read-only: nothing under
-/// `.obsidian` is ever written. A link that leaves the vault is not followed.
-pub fn load_iconize(root: &Path) -> Iconize {
-    let path = root.join(ICONIZE_FILE);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return Iconize::default();
-    };
-    let inside = match (path.canonicalize(), root.canonicalize()) {
-        (Ok(p), Ok(r)) => p.starts_with(r),
-        _ => false,
-    };
-    if !inside || meta.len() > MAX_BYTES {
-        return Iconize::default();
-    }
-    std::fs::read_to_string(&path)
-        .map(|t| parse_iconize(&t))
-        .unwrap_or_default()
+/// Iconize's data for a vault; empty when the plugin is not there, an error when it is there and
+/// cannot be read. Read-only: nothing under `.obsidian` is ever written.
+fn load_iconize(root: &Path) -> Result<Iconize, IconError> {
+    let doc: Option<Map<String, Value>> =
+        vault_ops::read_json_settings(root, ICONIZE_FILE, MAX_BYTES)
+            .map_err(PropertyTypeError::from)?;
+    Ok(doc.map(|d| parse_iconize(&d)).unwrap_or_default())
+}
+
+/// [`load_iconize`] to show icons with: data that cannot be read only misses its icons.
+fn shown_iconize(root: &Path) -> Iconize {
+    static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
+    TOLD.read(root, load_iconize(root), |e| {
+        log::warn!("icons: the icons of Iconize are not shown: {e}");
+    })
+    .unwrap_or_default()
 }
 
 // ---------- Resolution ----------
@@ -332,7 +323,7 @@ pub fn resolve_with(store: &Store, iconize: Iconize) -> Resolved {
 
 /// [`resolve_with`] over the vault's files.
 pub fn resolve(root: &Path) -> Result<Resolved, IconError> {
-    Ok(resolve_with(&load(root)?, load_iconize(root)))
+    Ok(resolve_with(&load(root)?, shown_iconize(root)))
 }
 
 /// The icon of one path, or `None`.
@@ -369,9 +360,9 @@ pub fn set(
 }
 
 /// Remove the icon of every path. An icon that comes from Iconize is hidden, because deleting
-/// Writer's entry alone would show it again.
+/// Writer's entry alone would show it again: refused while Iconize's data cannot be read.
 pub fn remove(root: &Path, paths: &[String]) -> Result<(), IconError> {
-    let iconize = load_iconize(root);
+    let iconize = load_iconize(root)?;
     modify(root, |store| {
         let mut changed = false;
         for p in paths {
@@ -401,12 +392,20 @@ fn rekey(root: &Path, from: &str, to: &str) -> Result<(), IconError> {
     if from == to {
         return Ok(());
     }
-    let iconize = load_iconize(root);
+    // the file has moved already, so Writer's own entries follow whatever is known of Iconize's
+    let iconize = load_iconize(root)
+        .inspect_err(|e| log::warn!("icons: the icons of Iconize did not follow a move: {e}"))
+        .ok();
+    let maybe_iconize = |key: &str| {
+        iconize
+            .as_ref()
+            .is_none_or(|known| known.icons.contains_key(key))
+    };
     modify(root, |store| {
         // Iconize icons that only Iconize holds: decided before Writer's entries move.
         let copies: Vec<(String, String, Entry)> = iconize
-            .icons
             .iter()
+            .flat_map(|known| &known.icons)
             .filter(|(key, _)| !store.icons.contains_key(*key))
             .filter_map(|(key, e)| Some((key.clone(), moved_key(key, from, to)?, e.clone())))
             .collect();
@@ -420,7 +419,7 @@ fn rekey(root: &Path, from: &str, to: &str) -> Result<(), IconError> {
             if let Some(entry) = store.icons.remove(&old) {
                 store.icons.insert(new, entry);
                 // Iconize's icon at the old path must not come back for a new file there.
-                if iconize.icons.contains_key(&old) {
+                if maybe_iconize(&old) {
                     store.icons.insert(old, Entry::hidden());
                 }
             }

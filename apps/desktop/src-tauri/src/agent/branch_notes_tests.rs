@@ -105,10 +105,7 @@ fn files_outside_the_vault_or_hidden_are_code_and_gone_files_are_dropped_from_re
             call("open_file", "file", "Gone.md"),
             call("open_file", "file", "Here.md")
         ),
-        &changes(&[
-            ("../elsewhere/x.md", "modified"),
-            (".hidden/y.md", "created"),
-        ]),
+        &changes(&[("../elsewhere/x.md", "modified"), (".hidden/y.md", "added")]),
     );
     let i = idx(&["Here.md"]);
     let out = md(&root, Some(&i), Some(&table()), &t);
@@ -132,7 +129,7 @@ fn a_file_the_index_does_not_know_is_code_text() {
     let t = turns(
         "",
         "[]",
-        &changes(&[("Known.md", "modified"), ("Unknown.md", "created")]),
+        &changes(&[("Known.md", "modified"), ("Unknown.md", "added")]),
     );
     let i = idx(&["Known.md"]);
     let out = md(&root, Some(&i), None, &t);
@@ -270,13 +267,13 @@ fn the_latest_status_of_a_changed_file_wins() {
     let t = turns(
         "",
         "[]",
-        &changes(&[("Plan.md", "deleted"), ("Plan.md", "created")]),
+        &changes(&[("Plan.md", "deleted"), ("Plan.md", "added")]),
     );
     assert!(md(&root, Some(&i), None, &t).contains("**Changed**\n- [[Plan]]\n"));
     let t = turns(
         "",
         "[]",
-        &changes(&[("Plan.md", "created"), ("Plan.md", "deleted")]),
+        &changes(&[("Plan.md", "added"), ("Plan.md", "deleted")]),
     );
     assert!(md(&root, Some(&i), None, &t).contains("**Changed**\n- Plan.md (deleted)\n"));
 }

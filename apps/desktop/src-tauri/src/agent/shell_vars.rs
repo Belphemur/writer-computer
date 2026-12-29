@@ -118,18 +118,70 @@ fn value_of<'a>(raw: &str, known: &'a [Known]) -> Option<&'a str> {
     whole.then_some(value)
 }
 
+/// The inspection view of one segment: each word and redirect target with known literal reads
+/// substituted in place and ANSI-C quoting decoded (the gateway vault-config guard's view, so a
+/// spelling the shell rewrites cannot hide `.obsidian`/`.git`), in the segment's word and
+/// redirect order.
+#[derive(Debug)]
+pub(super) struct Inspected {
+    pub words: Vec<String>,
+    pub redirects: Vec<String>,
+}
+
+/// One word's guard view: the ANSI-C blocks decoded and quotes removed when the written word has
+/// any, known literal reads substituted in place (live words only).
+fn inspect_text(word: &str, raw: &str, live: bool, known: &[Known]) -> String {
+    let ansi = raw.contains("$'");
+    let base = if ansi {
+        super::shell_gate::unquote_shell_words(&decode_ansi_c_words(raw))
+    } else {
+        word.to_string()
+    };
+    if live || ansi {
+        expand_known(&base, known)
+    } else {
+        base
+    }
+}
+
+fn inspect_segment(seg: &Segment, whole: &str, known: &[Known]) -> Inspected {
+    let words = seg
+        .words
+        .iter()
+        .enumerate()
+        .map(|(w, word)| {
+            let raw = raw_word(seg, w, whole);
+            inspect_text(word, &raw, seg.word_live[w], known)
+        })
+        .collect();
+    let redirects = seg
+        .redirects
+        .iter()
+        .map(|redirect| {
+            let raw = super::bash_rules::redirect_target_raw(whole, redirect);
+            inspect_text(&redirect.target, raw, redirect.live, known)
+        })
+        .collect();
+    Inspected { words, redirects }
+}
+
 /// The segments with every read of a known literal variable (after the program) replaced by its
-/// value, in line order. The byte ranges of the words stay those of the text, so a rewrite still
-/// replaces the Python command alone.
-pub(super) fn resolve_literals(mut segments: Vec<Segment>, whole: &str) -> Vec<Segment> {
+/// value, in line order, plus the inspection view of each segment. The byte ranges of the words
+/// stay those of the text, so a rewrite still replaces the Python command alone.
+pub(super) fn resolve_literals_and_inspect(
+    mut segments: Vec<Segment>,
+    whole: &str,
+) -> (Vec<Segment>, Vec<Inspected>) {
     let mut known: Vec<Known> = Vec::new();
     // an `&&` since the last `;` or line break
     let mut chained = false;
     // a keyword opened a compound command: nothing is read from there on
     let mut stopped = false;
+    let mut inspected: Vec<Inspected> = Vec::with_capacity(segments.len());
     for i in 0..segments.len() {
         if stopped {
-            break;
+            inspected.push(inspect_segment(&segments[i], whole, &[]));
+            continue;
         }
         let before = if i == 0 {
             Joint::Edge
@@ -166,6 +218,7 @@ pub(super) fn resolve_literals(mut segments: Vec<Segment>, whole: &str) -> Vec<S
                 }
             }
         }
+        inspected.push(inspect_segment(seg, whole, &known));
         let lead = first_command(seg);
         if seg
             .words
@@ -203,7 +256,182 @@ pub(super) fn resolve_literals(mut segments: Vec<Segment>, whole: &str) -> Vec<S
             }
         }
     }
-    segments
+    (segments, inspected)
+}
+
+/// [`resolve_literals_and_inspect`] without the inspection words.
+pub(super) fn resolve_literals(segments: Vec<Segment>, whole: &str) -> Vec<Segment> {
+    resolve_literals_and_inspect(segments, whole).0
+}
+
+/// Is `name` a shell identifier?
+fn is_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn lookup<'a>(known: &'a [Known], name: &str) -> Option<&'a str> {
+    known
+        .iter()
+        .rev()
+        .find(|k| k.name == name)
+        .map(|k| k.value.as_str())
+}
+
+/// `word` with every known literal read substituted in place (`$a`, `${a}`, concatenated
+/// `${a}${b}/x`) and ANSI-C `$'...'` quoting decoded. Unknown reads and ordinary text stay as
+/// written.
+fn expand_known(word: &str, known: &[Known]) -> String {
+    let mut out = String::with_capacity(word.len());
+    let bytes = word.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if let Some((decoded, end)) = decode_ansi_c(word, i + 2) {
+                    out.push_str(&decoded);
+                    i = end;
+                    continue;
+                }
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel) = word[i + 2..].find('}') {
+                    let name = &word[i + 2..i + 2 + rel];
+                    let end = i + 2 + rel + 1;
+                    if is_ident(name) {
+                        match lookup(known, name) {
+                            Some(value) => out.push_str(value),
+                            None => out.push_str(&word[i..end]),
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            let start = i + 1;
+            if start < bytes.len() && (bytes[start] == b'_' || bytes[start].is_ascii_alphabetic()) {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric())
+                {
+                    end += 1;
+                }
+                let name = &word[start..end];
+                match lookup(known, name) {
+                    Some(value) => out.push_str(value),
+                    None => out.push_str(&word[i..end]),
+                }
+                i = end;
+                continue;
+            }
+        }
+        let c = word[i..].chars().next().expect("char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Decode every ANSI-C `$'...'` block in `raw` (the written text, quotes kept) and leave the
+/// other bytes as written.
+fn decode_ansi_c_words(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i..].starts_with("$'") {
+            if let Some((decoded, end)) = decode_ansi_c(raw, i + 2) {
+                out.push_str(&decoded);
+                i = end;
+                continue;
+            }
+        }
+        let c = raw[i..].chars().next().expect("char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Decode the body of an ANSI-C `$'...'` word starting after the opening quote; returns the
+/// decoded text and the byte index after the closing quote.
+fn decode_ansi_c(word: &str, from: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = word[from..].char_indices().peekable();
+    while let Some((off, c)) = chars.next() {
+        if c == '\'' {
+            return Some((out, from + off + 1));
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some((_, esc)) = chars.next() else {
+            out.push('\\');
+            return Some((out, word.len()));
+        };
+        match esc {
+            'a' => out.push('\u{07}'),
+            'b' => out.push('\u{08}'),
+            'e' | 'E' => out.push('\u{1b}'),
+            'f' => out.push('\u{0c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{0b}'),
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '?' => out.push('?'),
+            'x' => {
+                let mut value = 0u32;
+                for _ in 0..2 {
+                    match chars.peek().and_then(|&(_, h)| h.to_digit(16)) {
+                        Some(d) => {
+                            chars.next();
+                            value = value * 16 + d;
+                        }
+                        None => break,
+                    }
+                }
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            'u' | 'U' => {
+                let max = if esc == 'u' { 4 } else { 8 };
+                let mut value = 0u32;
+                for _ in 0..max {
+                    match chars.peek().and_then(|&(_, h)| h.to_digit(16)) {
+                        Some(d) => {
+                            chars.next();
+                            value = value * 16 + d;
+                        }
+                        None => break,
+                    }
+                }
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            octal @ '0'..='7' => {
+                let mut value = octal.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    match chars.peek().and_then(|&(_, h)| h.to_digit(8)) {
+                        Some(d) => {
+                            chars.next();
+                            value = value * 8 + d;
+                        }
+                        None => break,
+                    }
+                }
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    Some((out, word.len()))
 }
 
 #[cfg(test)]
@@ -226,6 +454,27 @@ mod tests {
 
     fn words(w: &[&str]) -> Vec<String> {
         w.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn inspect_expands_concatenated_literals_and_ansi_c_quoting() {
+        for line in [
+            "a=.obs; b=idian; mkdir -p ${a}${b}",
+            "printf x > $'\\x2eobsidian/app.json'",
+            "a=.obs; b=idian; printf x > ${a}${b}/app.json",
+        ] {
+            let segments = scan_gate(line).expect("scan");
+            let (_, inspected) = resolve_literals_and_inspect(segments, line);
+            assert!(
+                inspected.iter().any(|seg| {
+                    seg.words
+                        .iter()
+                        .chain(&seg.redirects)
+                        .any(|w| w.contains(".obsidian"))
+                }),
+                "{line}: {inspected:?}"
+            );
+        }
     }
 
     #[test]

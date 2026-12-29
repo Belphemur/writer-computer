@@ -1,0 +1,128 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Delegate.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [
+    {
+      "ts": 1794906725623,
+      "event": {
+        "type": "tool-call-started",
+        "toolCallId": "toolu_wk",
+        "messageId": "a1",
+        "tool": "Agent",
+        "parentToolCallId": null
+      }
+    },
+    {
+      "ts": 1794906725723,
+      "event": {
+        "type": "subagent-started",
+        "toolCallId": "toolu_wk",
+        "role": "worker",
+        "name": "writer-worker",
+        "model": null
+      }
+    },
+    {
+      "ts": 1794906725823,
+      "event": {
+        "type": "tool-call-started",
+        "toolCallId": "toolu_kid",
+        "messageId": "a1",
+        "tool": "Edit",
+        "parentToolCallId": "toolu_wk"
+      }
+    },
+    {
+      "ts": 1794906725873,
+      "event": {
+        "type": "tool-call-finished",
+        "toolCallId": "toolu_kid",
+        "output": "",
+        "isError": false,
+        "outcome": "ok",
+        "truncated": false
+      }
+    },
+    {
+      "ts": 1794906725923,
+      "event": {
+        "type": "subagent-status",
+        "toolCallId": "toolu_wk",
+        "status": "completed",
+        "report": "First report."
+      }
+    },
+    {
+      "ts": 1794906726023,
+      "event": {
+        "type": "subagent-status",
+        "toolCallId": "toolu_wk",
+        "status": "running",
+        "report": null
+      }
+    },
+    {
+      "ts": 1794906726123,
+      "event": {
+        "type": "subagent-model",
+        "toolCallId": "toolu_wk",
+        "model": "sonnet-real"
+      }
+    },
+    {
+      "ts": 1794906726223,
+      "event": {
+        "type": "subagent-status",
+        "toolCallId": "toolu_wk",
+        "status": "interrupted",
+        "report": null
+      }
+    },
+    {
+      "ts": 1794906726323,
+      "event": {
+        "type": "text",
+        "messageId": "a1",
+        "blockIndex": 0,
+        "text": "Delegated."
+      }
+    },
+    {
+      "ts": 1794906726423,
+      "event": {
+        "type": "turn-finished",
+        "reason": "completed",
+        "durationMs": 1200,
+        "apiDurationMs": 900,
+        "numTurns": 1,
+        "isError": false,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "steps": [],
+  "now": 1794906726623,
+  "owner": null
+}

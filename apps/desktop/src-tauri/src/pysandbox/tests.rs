@@ -2362,7 +2362,9 @@ mod fake {
                 approved_sockets: None,
                 allowed: Default::default(),
                 grants: Vec::new(),
-                timeout: Duration::from_secs(1),
+                // over the start of the script and of its child (half a second each on a Mac that
+                // scans them)
+                timeout: Duration::from_secs(5),
                 ..request(&code)
             },
         )
@@ -2370,7 +2372,7 @@ mod fake {
         assert!(r.timed_out && !r.succeeded());
         assert!(r
             .render()
-            .starts_with("timed out after 1 s and was stopped"));
+            .starts_with("timed out after 5 s and was stopped"));
         assert!(r.render().contains("timeout="), "{}", r.render());
         // no vault grant was asked for: no "vault writes" line, however the run ended
         assert!(r.writes.is_none() && !r.render().contains("vault writes"));
@@ -4579,6 +4581,83 @@ attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
             .unwrap_or_else(|| panic!("{}", r.render()));
         assert!(n > 0, "no CA certificates were readable: {}", r.render());
     }
+}
+
+struct HomeHost {
+    identity: Option<crate::spawn_identity::SpawnIdentity>,
+    engine: Option<std::sync::Arc<Engine>>,
+}
+
+impl crate::ipc::Host for HomeHost {
+    fn app_version(&self) -> String {
+        "test".into()
+    }
+    fn open_vaults(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn feature_live(&self, _: &str) -> bool {
+        false
+    }
+    fn command_panicked(&self, _: Option<&'static str>) {}
+    fn open_vault_window<'a>(
+        &'a self,
+        _: &'a Path,
+        _: bool,
+    ) -> crate::ipc::BoxFuture<'a, Result<(), crate::ipc::IpcError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn ask_window<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a str,
+        _: serde_json::Value,
+    ) -> crate::ipc::BoxFuture<'a, Result<serde_json::Value, crate::ipc::IpcError>> {
+        Box::pin(async { Ok(serde_json::Value::Null) })
+    }
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        self.identity.clone()
+    }
+    fn python_engine(&self) -> Option<std::sync::Arc<Engine>> {
+        self.engine.clone()
+    }
+}
+
+/// MEDIUM 2: the home a run's grants resolve against follows the engine that actually runs, then
+/// the host spawn identity (the host's `/data/agents/home`), then the system home.
+#[test]
+fn home_of_prefers_the_engine_then_the_spawn_identity_then_the_system_home() {
+    let data = tempfile::tempdir().unwrap();
+    let identity =
+        crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data.path().join("writer"));
+    let with_identity = HomeHost {
+        identity: Some(identity.clone()),
+        engine: None,
+    };
+    assert_eq!(
+        super::app_run::home_of(&with_identity),
+        Some(identity.home.clone())
+    );
+    let bare = HomeHost {
+        identity: None,
+        engine: None,
+    };
+    assert_eq!(
+        super::app_run::home_of(&bare),
+        crate::plugin_env::home_dir()
+    );
+    let mut engine = Engine::system(data.path().to_path_buf(), Some(&identity))
+        .expect("the system engine builds");
+    let engine_home = PathBuf::from("/engine/home");
+    engine.home = Some(engine_home.clone());
+    let with_engine = HomeHost {
+        identity: Some(identity.clone()),
+        engine: Some(std::sync::Arc::new(engine)),
+    };
+    assert_eq!(
+        super::app_run::home_of(&with_engine),
+        Some(engine_home.clone())
+    );
+    assert_ne!(engine_home, identity.home);
 }
 
 #[test]

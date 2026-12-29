@@ -5,13 +5,11 @@
 //! the schema by `config::settings_schema` — the contract test lets a fragment exist only for a
 //! registered feature. Nothing here runs: no commands, no hooks, no state.
 
-use tauri::Runtime;
-
 use super::Feature;
 
 pub struct HeadingColors;
 
-impl<R: Runtime> Feature<R> for HeadingColors {
+impl Feature for HeadingColors {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }

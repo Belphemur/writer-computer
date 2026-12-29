@@ -87,9 +87,7 @@ pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErro
         };
         return Ok(format!("Created {made}\n"));
     }
-    if let Some(parent) = c.abs.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    vault_ops::create_parent(&c.abs)?;
     vault_ops::write_note(ctx.root()?, &c.rel, &text, vault_ops::Origin::Edit)?;
     Ok(format!(
         "{} {}\n",
@@ -254,9 +252,19 @@ fn relocate(
     };
     let dry = args.flag("dry-run");
     // the same first checks as every move (a symbolic link is refused), then plan, show, apply
-    // (on the path as typed: confining it resolves a link inside the vault to its target)
-    crate::relocate::prepare(&root, args.get("path").unwrap_or(&from.rel))?;
-    let plan = crate::relocate::plan(&root, ctx.index()?, &from.rel, new_rel, update)?;
+    // (on the path as typed: confining it resolves a link inside the vault to its target, while
+    // the lexical spelling still decides whether the path is chat-shaped for the no-links fence)
+    let typed_from = args.get("path").unwrap_or(&from.rel);
+    crate::relocate::prepare(&root, typed_from)?;
+    let device = ctx.env.device_id();
+    let plan = crate::relocate::plan_for_device(
+        &root,
+        ctx.index()?,
+        typed_from,
+        new_rel,
+        update,
+        device.as_deref(),
+    )?;
     for u in &plan.unreadable {
         ctx.warn(format!("{u} is not UTF-8 text; its links were not checked"));
     }
@@ -264,6 +272,12 @@ fn relocate(
         ctx.warn(format!(
             "{} link(s) to the file could not be rewritten automatically; check for broken links",
             plan.skipped
+        ));
+    }
+    if !plan.foreign.is_empty() {
+        ctx.warn(format!(
+            "{} chat note(s) owned by another device still hold links to the old name (read-only here)",
+            plan.foreign.len()
         ));
     }
     if !dry {
@@ -275,6 +289,7 @@ fn relocate(
         let v = serde_json::json!({
             "from": plan.from, "to": plan.to, "dryRun": dry, "links": links, "files": files,
             "skipped": plan.skipped,
+            "foreign": plan.foreign,
             "edits": plan.edits.iter().map(|e| serde_json::json!({"path": e.rel, "links": e.links})).collect::<Vec<_>>(),
         });
         return Ok(format!(
@@ -409,15 +424,26 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
     }
     let root = ctx.root()?.to_path_buf();
     let dry = args.flag("dry-run");
+    let device = ctx.env.device_id();
+    // on the path as typed, like `move`: confining it resolves a link inside the vault, while the
+    // lexical spelling still decides whether the path is chat-shaped for the no-links fence
+    let typed = args.get("path").unwrap_or(&t.rel);
     let r = crate::relocate::retitle::plan(
         &root,
         ctx.index()?,
-        &t.rel,
+        typed,
         set,
         !args.flag("no-update-links"),
+        device.as_deref(),
     )?;
     for u in &r.plan.unreadable {
         ctx.warn(format!("{u} is not UTF-8 text; its links were not checked"));
+    }
+    if !r.plan.foreign.is_empty() {
+        ctx.warn(format!(
+            "{} chat note(s) owned by another device still show the old link text (read-only here)",
+            r.plan.foreign.len()
+        ));
     }
     if !dry && !r.plan.edits.is_empty() {
         crate::relocate::apply(&r.plan).map_err(|e| CliError::fail(e.to_string()))?;
@@ -427,6 +453,7 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
         let v = serde_json::json!({
             "path": r.plan.from, "old": r.old, "new": r.new, "dryRun": dry,
             "links": links, "files": notes,
+            "foreign": r.plan.foreign,
             "edits": r.plan.edits.iter().filter(|e| e.links > 0)
                 .map(|e| serde_json::json!({"path": e.rel, "links": e.links})).collect::<Vec<_>>(),
         });
@@ -466,18 +493,26 @@ pub fn title(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
 
 pub fn delete(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let t = ctx.target(args)?;
-    if args.flag("permanent") {
-        std::fs::remove_file(&t.abs)?;
-        crate::vault_events::deleted_abs(ctx.root()?, &t.abs);
+    let root = ctx.root()?;
+    let host = crate::features::HostKind::running() == crate::features::HostKind::Host;
+    // a host removes nothing for good: its `permanent` flag keeps the entry in `.writer/trash`
+    if args.flag("permanent") && !host {
+        crate::open_folder::remove(&t.abs)?;
+        crate::vault_events::deleted_abs(root, &t.abs);
         return Ok(format!("Deleted {}\n", t.rel));
     }
-    trash::delete(&t.abs).map_err(|e| {
+    crate::open_folder::trash_in(root, &t.abs).map_err(|e| {
+        let hint = if host {
+            "nothing was deleted".to_string()
+        } else {
+            "nothing was deleted (use the permanent flag to delete for good)".to_string()
+        };
         CliError::fail(format!(
-            "could not move {} to the trash ({e}); nothing was deleted (use the permanent flag to delete for good)",
+            "could not move {} to the trash ({e}); {hint}",
             t.rel
         ))
     })?;
-    crate::vault_events::deleted_abs(ctx.root()?, &t.abs);
+    crate::vault_events::deleted_abs(root, &t.abs);
     Ok(format!("Trashed {}\n", t.rel))
 }
 

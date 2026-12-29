@@ -13,6 +13,7 @@
 //! `data.json` that is not JSON is held back too (it cannot be checked). The scan is local; it
 //! reports the plugin id and a fingerprint, never a value, and nothing here logs.
 
+use crate::vault_ops::read_bytes_in;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,20 +217,18 @@ pub fn scan(bytes: &[u8]) -> Option<String> {
 const PREFS: &str = "plugin-scan.json";
 
 /// The "Sync anyway" decisions: plugin id to the fingerprint it was allowed with.
-fn allowed(root: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(super::local_path(root, PREFS))
-        .ok()
-        .and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(&t).ok())
-        .unwrap_or_default()
+fn allowed(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    Ok(super::read_local(root, PREFS)?.unwrap_or_default())
 }
 
-/// Is this file held back: it holds a token-like value the user has not allowed?
+/// Is this file held back: it holds a token-like value the user has not allowed (none is, while
+/// the decisions cannot be read)?
 pub fn flagged(root: &Path, rel: &str, bytes: &[u8]) -> bool {
     let Some(id) = plugin_of(rel) else {
         return false;
     };
     match scan(bytes) {
-        Some(fp) => allowed(root).get(id) != Some(&fp),
+        Some(fp) => allowed(root).unwrap_or_default().get(id) != Some(&fp),
         None => false,
     }
 }
@@ -237,11 +236,12 @@ pub fn flagged(root: &Path, rel: &str, bytes: &[u8]) -> bool {
 /// "Sync anyway": records the fingerprint of the file as it is, so the file syncs until a token
 /// value changes.
 pub fn allow(root: &Path, id: &str) -> std::io::Result<()> {
-    let bytes = std::fs::read(root.join(data_json_path(id)))?;
+    let bytes = read_bytes_in(root, &root.join(data_json_path(id)))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let Some(fp) = scan(&bytes) else {
         return Ok(());
     };
-    let mut map = allowed(root);
+    let mut map = allowed(root)?;
     map.insert(id.to_string(), fp);
     super::write_local(
         root,
@@ -265,7 +265,8 @@ pub struct Held {
 }
 
 fn name_of(root: &Path, id: &str) -> String {
-    std::fs::read(root.join(format!(".obsidian/plugins/{id}/manifest.json")))
+    let manifest = root.join(format!(".obsidian/plugins/{id}/manifest.json"));
+    read_bytes_in(root, &manifest)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("name")?.as_str().map(str::to_string))
@@ -278,7 +279,7 @@ pub fn held_among<'a>(root: &Path, paths: impl IntoIterator<Item = &'a str>) -> 
         .into_iter()
         .filter_map(|rel| {
             let id = plugin_of(rel)?;
-            let bytes = std::fs::read(root.join(rel)).ok()?;
+            let bytes = read_bytes_in(root, &root.join(rel)).ok()?;
             flagged(root, rel, &bytes).then(|| Held {
                 id: id.to_string(),
                 name: name_of(root, id),

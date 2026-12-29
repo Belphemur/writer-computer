@@ -1,0 +1,23 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Quotes",
+    "projectPath": null,
+    "backendId": "",
+    "session": null,
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "> [from @a.md, lines 4294967296-4294967297]\n> quoted line\n> [from @\"a\"x, lines 1-2]\n> quoted line\nAsk away.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [],
+  "steps": [],
+  "now": 1794906726123,
+  "owner": null
+}

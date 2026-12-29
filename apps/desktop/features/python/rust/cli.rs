@@ -288,7 +288,7 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         return run_in_app(ctx, args, &names, online);
     }
     // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11)
-    let engine = pysandbox::Engine::system(ctx.env.data_dir()?)
+    let engine = pysandbox::Engine::system(ctx.env.data_dir()?, None)
         .map_err(|e| CliError::fail(e.to_string()))?;
     let layer = engine.layer_for(&ctx.root()?.canonicalize()?);
     let (grants, ignored_vault_lines) =

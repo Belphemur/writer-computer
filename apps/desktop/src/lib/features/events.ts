@@ -3,7 +3,8 @@
 // `- / : _` (a `.` makes `emit` fail), so command ids such as `word-count.toggle` must never be
 // reused as event names. `<name>` is stricter than Tauri: letters, digits, `-` and `_` only, so
 // the first `:` always separates the owner. Mirrors `valid_event_name` in the Rust contract test.
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { assertFeatureId } from "./id";
 
 const EVENT_NAME = /^[\p{L}\p{N}_-]+$/u;
@@ -21,7 +22,11 @@ export function featureEvents<E extends object>(id: string) {
   return {
     name: <K extends keyof E & string>(name: K) => featureEventName(id, name),
     listen<K extends keyof E & string>(name: K, fn: (payload: E[K]) => void): Promise<UnlistenFn> {
-      return listen<E[K]>(featureEventName(id, name), (e) => fn(e.payload));
+      // This window's own listener (the Rust side emits with emit_to): the global `listen`
+      // hears events meant for every window (issue #121 S13).
+      return getCurrentWebviewWindow().listen<E[K]>(featureEventName(id, name), (e) =>
+        fn(e.payload),
+      );
     },
   };
 }

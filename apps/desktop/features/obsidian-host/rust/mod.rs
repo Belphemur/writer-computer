@@ -17,7 +17,7 @@
 //! written by the same code as before, and only for a plugin that is running.
 
 use crate::features::scope::{FeatureScope, Kind};
-use crate::features::{self, Feature, Manifest};
+use crate::features::{self, Feature, Host, Manifest};
 use crate::plugin_http::StreamRegistry;
 use crate::plugin_proc::ProcManager;
 use tauri::ipc::Invoke;
@@ -36,7 +36,7 @@ pub const SECRET_CONSUMER: crate::secret_consumers::Consumer = crate::secret_con
     scoped_by_project: false,
 };
 
-impl<R: Runtime> Feature<R> for ObsidianHost {
+impl Feature for ObsidianHost {
     fn manifest_source(&self) -> &'static str {
         MANIFEST
     }
@@ -45,38 +45,41 @@ impl<R: Runtime> Feature<R> for ObsidianHost {
         &[SECRET_CONSUMER]
     }
 
-    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
-        let procs = |app: &AppHandle<R>| app.try_state::<ProcManager>().map_or(0, |p| p.active());
-        let streams =
-            |app: &AppHandle<R>| app.try_state::<StreamRegistry>().map_or(0, |s| s.active());
-        scope.adopt(Kind::Process, {
-            let app = app.clone();
-            move || procs(&app)
-        });
-        scope.adopt(Kind::Thread, {
-            let app = app.clone();
-            move || streams(&app)
-        });
-        scope.busy_probe({
-            let app = app.clone();
-            move || {
-                let n = procs(&app);
-                (n > 0).then(|| format!("{n} plugin process{}", if n == 1 { "" } else { "es" }))
-            }
-        });
-        scope.on_stop({
-            let app = app.clone();
-            move || {
-                if let Some(s) = app.try_state::<StreamRegistry>() {
-                    s.cancel_all();
-                }
-                if let Some(p) = app.try_state::<ProcManager>() {
-                    p.kill_all();
-                }
-            }
-        });
-        Ok(())
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        crate::features::with_tauri_app!(start, host, "obsidian-host", app => start_in(app, scope))
     }
+}
+
+fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+    let procs = |app: &AppHandle<R>| app.try_state::<ProcManager>().map_or(0, |p| p.active());
+    let streams = |app: &AppHandle<R>| app.try_state::<StreamRegistry>().map_or(0, |s| s.active());
+    scope.adopt(Kind::Process, {
+        let app = app.clone();
+        move || procs(&app)
+    });
+    scope.adopt(Kind::Thread, {
+        let app = app.clone();
+        move || streams(&app)
+    });
+    scope.busy_probe({
+        let app = app.clone();
+        move || {
+            let n = procs(&app);
+            (n > 0).then(|| format!("{n} plugin process{}", if n == 1 { "" } else { "es" }))
+        }
+    });
+    scope.on_stop({
+        let app = app.clone();
+        move || {
+            if let Some(s) = app.try_state::<StreamRegistry>() {
+                s.cancel_all();
+            }
+            if let Some(p) = app.try_state::<ProcManager>() {
+                p.kill_all();
+            }
+        }
+    });
+    Ok(())
 }
 
 pub fn manifest() -> Manifest {

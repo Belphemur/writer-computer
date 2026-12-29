@@ -378,7 +378,7 @@ impl Acc {
         match a {
             Aggregate::Count => Some(self.present as f64),
             Aggregate::Sum => (self.numbers > 0).then_some(self.sum),
-            Aggregate::Avg => (self.numbers > 0).then(|| self.sum / self.numbers as f64),
+            Aggregate::Avg => (self.numbers > 0).then_some(self.sum / self.numbers as f64),
             Aggregate::Min => self.min,
             Aggregate::Max => self.max,
         }

@@ -473,6 +473,14 @@ fn shared(rel: &Path) -> bool {
     sandbox_visible(rel)
 }
 
+/// The bytes of the vault file `src`, whose links are resolved, in the new file `dst` of a run's
+/// folder: one swapped for a link since it was judged is an error, never copied.
+fn copy_bytes(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut from = crate::open_folder::open(src)?;
+    let mut to = fs::File::create_new(dst)?;
+    std::io::copy(&mut from, &mut to).map(|_| ())
+}
+
 fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Result<(), Error> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(Error::from)?;
@@ -486,7 +494,7 @@ fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Re
         if log.cow {
             clone_file(src, dst).map_err(Error::from)?;
         } else {
-            fs::copy(src, dst).map_err(Error::from)?;
+            copy_bytes(src, dst).map_err(Error::from)?;
         }
         // keys are the paths as the walks that compare them write them (`writeback::walk`): a
         // backslash is a character of a Unix file name, never a separator
@@ -494,7 +502,7 @@ fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Re
             log.start.insert(rel.to_string_lossy().into_owned(), seen);
         }
     } else {
-        fs::copy(src, dst).map_err(Error::from)?;
+        copy_bytes(src, dst).map_err(Error::from)?;
     }
     #[cfg(unix)]
     {
@@ -1459,6 +1467,35 @@ mod tests {
             );
             assert!(dest.path().join("data/sub/b.txt").exists(), "{inputs:?}");
         }
+    }
+
+    /// A file swapped for a link to the outside after it was judged is an error: no copy of what
+    /// the link leads to, whether the file itself or a folder above it was swapped.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_after_it_was_judged_is_never_copied() {
+        use std::os::unix::fs::symlink;
+        let (_d, root) = vault();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("a.csv"), "secret").unwrap();
+        let m = mounts(&root, &["data/a.csv".into()]).unwrap();
+        fs::rename(root.join("data"), root.join("was")).unwrap();
+        for folder in [true, false] {
+            if folder {
+                symlink(outside.path(), root.join("data")).unwrap();
+            } else {
+                fs::remove_file(root.join("data")).unwrap();
+                fs::create_dir(root.join("data")).unwrap();
+                symlink(outside.path().join("a.csv"), root.join("data/a.csv")).unwrap();
+            }
+            let dest = tempfile::tempdir().unwrap();
+            assert!(link_mounts(dest.path(), &m, &[], true).is_err(), "{folder}");
+            assert!(!dest.path().join("data/a.csv").exists(), "{folder}");
+        }
+        assert_eq!(
+            fs::read_to_string(outside.path().join("a.csv")).unwrap(),
+            "secret"
+        );
     }
 
     #[test]

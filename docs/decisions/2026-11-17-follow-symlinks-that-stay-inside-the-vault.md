@@ -49,6 +49,8 @@ Chosen option: the third. `fs_entry::resolve_entry` follows a link only when its
 
 Spec: [`SPECs/code-files-spec.md`](../../SPECs/code-files-spec.md), "Symlinks". Refines the "symlinks are never followed" line of [the code files ADR](2026-11-17-show-code-files-and-agent-skill-folders-through-one-visibility-policy-in-rust.md).
 
+Note 2026-12-27, decided in auto mode, review: the user's own settings files (`.writer/*`, `.obsidian/app.json` and `types.json`, Iconize's `data.json`, `.gitignore`, `.gitattributes`, the LFS store) may lead out of the vault through a link on the desktop, where there is one user and nothing to protect; they are read and written there and the link stays. On a headless host the agent can have made the link, so it is refused. `vault_ops::follows_own_links` is the one place that decides. Everything else in this record stands. Why, and what it costs: entry 1 of "Decided in auto mode, review (2026-12-27)" in [the ADR of 2026-12-26](2026-12-26-give-the-pairing-device-room-keys-before-verification-and-settle-the-server-setup-defaults.md#decided-in-auto-mode-review-2026-12-27).
+
 ## Amendment 2026-12-01
 
 The managed skills installer now follows links (decided with the maintainer 2026-12-01), which replaces its last sentence in "Decision Outcome":

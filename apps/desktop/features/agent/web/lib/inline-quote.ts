@@ -36,6 +36,13 @@ export type Quote = {
 // by `shared/inline-quote-vectors.json`.
 const HEADER = /^>[ ]?\[from (.+), lines (\d+)-(\d+)\]$/;
 
+/** A quote header's line number: a non-negative u32 integer, else null (a hand-edited larger
+ *  number is not a header, matching the Rust `u32` parse). */
+function quoteLineNumber(s: string): number | null {
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : null;
+}
+
 /** The path of `token` when it is exactly one mention token, else null. */
 function pathOfToken(token: string): string | null {
   const segs = tokenizeMessage(token);
@@ -64,15 +71,17 @@ export function parseQuotes(text: string): Quote[] {
     const end = at + raw.length;
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw; // a CRLF text reads the same
     const header = HEADER.exec(line);
-    const path = header ? pathOfToken(header[1]!) : null;
-    if (header && path !== null) {
+    const fromLine = header ? quoteLineNumber(header[2]!) : null;
+    const toLine = header ? quoteLineNumber(header[3]!) : null;
+    const path = header && fromLine !== null && toLine !== null ? pathOfToken(header[1]!) : null;
+    if (header && path !== null && fromLine !== null && toLine !== null) {
       close();
       cur = {
         from: at,
         to: end,
         path,
-        fromLine: Number(header[2]),
-        toLine: Number(header[3]),
+        fromLine,
+        toLine,
         text: "",
         lines: [],
       };

@@ -1,0 +1,68 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Whitespace edges",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": null,
+    "project": null,
+    "projectPath": null,
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 7,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m1",
+      "at": 1794906720000,
+      "text": ""
+    },
+    {
+      "role": "user",
+      "id": "m2",
+      "at": 1794906780000,
+      "text": "hello"
+    },
+    {
+      "role": "user",
+      "id": "m3",
+      "at": 1794906840000,
+      "text": "hello"
+    },
+    {
+      "role": "user",
+      "id": "m4",
+      "at": 1794906900000,
+      "text": "hello"
+    },
+    {
+      "role": "user",
+      "id": "m5",
+      "at": 1794906960000,
+      "text": "a﻿b",
+      "context": "a﻿b"
+    },
+    {
+      "role": "user",
+      "id": "m6",
+      "at": 1794907020000,
+      "text": ""
+    },
+    {
+      "role": "user",
+      "id": "m7",
+      "at": 1794907080000,
+      "text": ""
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Whitespace edges\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 7\nwriter-chat-pinned: false\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m1\",\"at\":1794906720000} -->\n\n## user · 2026-11-17 09:13\n<!-- writer:msg {\"id\":\"m2\",\"at\":1794906780000} -->\n\nhello\n\n## user · 2026-11-17 09:14\n<!-- writer:msg {\"id\":\"m3\",\"at\":1794906840000} -->\n\nhello\n\n## user · 2026-11-17 09:15\n<!-- writer:msg {\"id\":\"m4\",\"at\":1794906900000} -->\n\nhello\n\n## user · 2026-11-17 09:16\n<!-- writer:msg {\"id\":\"m5\",\"at\":1794906960000} -->\n\na﻿b\n\n> context: a b\n\n## user · 2026-11-17 09:17\n<!-- writer:msg {\"id\":\"m6\",\"at\":1794907020000} -->\n\n## user · 2026-11-17 09:18\n<!-- writer:msg {\"id\":\"m7\",\"at\":1794907080000} -->\n"
+}

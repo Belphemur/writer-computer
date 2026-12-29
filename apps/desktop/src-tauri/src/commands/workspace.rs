@@ -1,19 +1,19 @@
 use crate::commands::fs::{read_directory_impl, read_file_impl, DirEntry, FileContent};
 use crate::commands::settings::get_global_string_setting;
 use crate::error::AppError;
-use crate::ignore::WorkspaceIgnore;
-use crate::state::{AppState, WorkspaceRuntimeDrop, WorkspaceState};
+use crate::state::{AppState, WorkspaceState};
 use crate::terminals::{self, LaunchPlatform};
 use crate::watcher::drop_watcher_off_thread;
+use crate::workspace::{drop_workspace_runtime_off_thread, epoch_is_current};
 use crate::PendingOpenPayload;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceInfo {
@@ -23,38 +23,16 @@ pub struct WorkspaceInfo {
     pub epoch: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IndexCompleteEvent {
-    workspace: crate::watcher::WorkspaceIdentity,
-    file_count: usize,
-}
-
-/// The vault index could not be built or opened (`index:failed`): the web ends "indexing" and
-/// shows the surfaces that need the index as unavailable. The reason stays in the log (it may
-/// name paths), never in the event.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IndexFailedEvent {
-    workspace: crate::watcher::WorkspaceIdentity,
-}
-
+/// The `index:failed` event of `label`'s workspace root at `epoch`.
+#[cfg(test)]
 fn emit_index_failed<R: tauri::Runtime>(
     handle: &tauri::AppHandle<R>,
     label: &str,
     root: &str,
     epoch: u64,
 ) {
-    let _ = handle.emit_to(
-        label.to_string(),
-        "index:failed",
-        IndexFailedEvent {
-            workspace: crate::watcher::WorkspaceIdentity {
-                root: root.to_string(),
-                epoch,
-            },
-        },
-    );
+    let host = crate::features::host::TauriHost::for_workspace(handle);
+    crate::workspace::emit_index_failed(&host, label, root, epoch);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,10 +51,6 @@ enum TerminalExecution {
 }
 
 const DEFAULT_TERMINAL_SETTING_KEY: &str = "workspace.default-terminal";
-
-fn drop_workspace_runtime_off_thread(runtime: WorkspaceRuntimeDrop) {
-    std::thread::spawn(move || drop(runtime));
-}
 
 /// The launches to try, in order. `resolve` finds a Linux program the way detection does (the
 /// login-shell PATH, `plugin_env::which`); a program it cannot find is skipped and the rest is
@@ -536,7 +510,7 @@ fn prepare_workspace_state(
 ) -> Result<WorkspaceInfo, AppError> {
     let root = canonicalize_workspace_root(path)?;
     app.state::<AppState>()
-        .with_switch(label, |state| prepare_locked(app, label, &root, state))
+        .with_switch(label, |_state| prepare_locked(app, label, &root))
         .unwrap_or_else(|| Err(window_gone()))
 }
 
@@ -545,10 +519,8 @@ fn prepare_locked(
     app: &tauri::AppHandle,
     label: &str,
     root: &Path,
-    state: &Arc<WorkspaceState>,
 ) -> Result<WorkspaceInfo, AppError> {
     let root = root.to_path_buf();
-    crate::logging::register_vault_root(&root);
     let canonical_path = root.to_string_lossy().to_string();
 
     let name = root
@@ -560,8 +532,12 @@ fn prepare_locked(
     crate::commands::plugins::stop_window_work(app, label);
     allow_asset_dir(app, &root, true);
     allow_chat_assets_in_vault(app, &root);
-    let (new_epoch, new_cancel, old_runtime) = state.transition_to_workspace(root.clone());
-    drop_workspace_runtime_off_thread(old_runtime);
+    // The host-neutral workspace open: transition the window's state, run the feature hooks
+    // (`features::Feature::on_workspace_open`), then start the watcher and the vault index off
+    // the calling thread, guarded by the new epoch. Staggering the work this way means
+    // `open_workspace` returns in constant time regardless of workspace size.
+    let host = crate::features::host::TauriHost::for_workspace(app);
+    let new_epoch = crate::workspace::open_host(&host, label, &root)?;
 
     // Save to recent workspaces (one small JSON write). The canonical form is
     // stored so opening the same workspace via different aliases dedupes.
@@ -571,16 +547,6 @@ fn prepare_locked(
     // session restore counts as an open. No path or name is sent.
     crate::telemetry::track("workspace_opened");
 
-    // Everything below this line runs on a background thread, guarded by
-    // `new_epoch`. Staggering the work this way means `open_workspace`
-    // returns in constant time regardless of workspace size.
-    let handle = app.clone();
-    let root_for_bg = root.clone();
-    let label_for_bg = label.to_string();
-    std::thread::spawn(move || {
-        run_workspace_bootstrap(handle, label_for_bg, root_for_bg, new_epoch, new_cancel);
-    });
-
     // Writer-managed agent skills (`.agents/skills`, `.claude/skills`): their
     // own background thread, never blocks or fails the open.
     crate::commands::skills::spawn_workspace_sync(app, label, root.clone());
@@ -588,134 +554,12 @@ fn prepare_locked(
     // Sharing off: a list this device left in the vault goes (own file only).
     crate::commands::device_tabs::on_workspace_open(app, &root);
 
-    // Feature hooks (`features::Feature::on_workspace_open`).
-    crate::features::workspace_open(app, label, &root);
-
     Ok(WorkspaceInfo {
         root: canonical_path,
         name,
         file_count: 0,
         epoch: new_epoch,
     })
-}
-
-/// Background bootstrap for a freshly-opened workspace: starts the file
-/// watcher, loads the full gitignore matcher, and walks the tree to build
-/// the file index — each step guarded by `epoch`. The guard collapses any
-/// work started for a workspace the user has already moved on from.
-fn run_workspace_bootstrap(
-    handle: tauri::AppHandle,
-    label: String,
-    root: PathBuf,
-    epoch: u64,
-    cancel: Arc<AtomicBool>,
-) {
-    let Some(state) = handle.state::<AppState>().get(&label) else {
-        return;
-    };
-
-    if !epoch_is_current(&state, epoch) {
-        return;
-    }
-
-    // Start the new watcher. This is usually fast on macOS (one FSEvents
-    // subscription for the recursive root) but can be slower on Linux
-    // (per-directory inotify watches) — either way it's off the IPC thread.
-    match crate::watcher::start_watcher(handle.clone(), label.clone(), &root, epoch) {
-        Ok(watcher) => {
-            let mut watcher = Some(watcher);
-            if state
-                .with_workspace_snapshot(&root, epoch, || {
-                    *state.watcher_handle.write() = watcher.take();
-                })
-                .is_none()
-            {
-                return;
-            }
-        }
-        Err(e) => {
-            let message = crate::watcher::watch_failure_message(&e);
-            log::error!("Failed to start file watcher: {e}");
-            crate::watcher::emit_watch_failed(&handle, &label, &root, epoch, message);
-        }
-    }
-
-    // Load the full gitignore matcher. Walks every directory looking for
-    // `.gitignore` files; bounded but not trivial on large repos.
-    let new_ignore = Arc::new(WorkspaceIgnore::load(&root));
-    if state
-        .with_workspace_snapshot(&root, epoch, || {
-            *state.workspace_ignore.write() = Some(new_ignore);
-        })
-        .is_none()
-    {
-        return;
-    }
-    let root_string = root.to_string_lossy().into_owned();
-    let _ = handle.emit_to(
-        label.clone(),
-        "fs:directory-changed",
-        crate::watcher::FileChangeEvent {
-            path: root_string.clone(),
-            kind: "modified".to_string(),
-            workspace: Some(crate::watcher::WorkspaceIdentity {
-                root: root_string.clone(),
-                epoch,
-            }),
-        },
-    );
-
-    // Open the vault index and wait for its scan. This is the only walk: the
-    // SQLite `files` table feeds quick open, recents and the sidebar through
-    // `state.names`. A concurrent workspace switch flips `cancel`, which stops
-    // the scan at the next directory boundary.
-    let index = match crate::commands::index::ensure_index_with(&handle, &label, &state, false) {
-        Ok(index) => index,
-        Err(e) => {
-            log::error!("vault index open failed for window {label}: {e}");
-            emit_index_failed(&handle, &label, &root_string, epoch);
-            return;
-        }
-    };
-    if let Err(e) = index.refresh_blocking() {
-        if cancel.load(Ordering::Relaxed) || matches!(e, crate::index::IndexError::Cancelled) {
-            return;
-        }
-        // The index status carries the error (`fuzzy_search` surfaces it); `index:failed` tells
-        // the web to stop showing "indexing" and mark the index unavailable.
-        log::error!("vault index scan failed for window {label}: {e}");
-        if epoch_is_current(&state, epoch) {
-            emit_index_failed(&handle, &label, &root_string, epoch);
-        }
-        return;
-    }
-    if !epoch_is_current(&state, epoch) {
-        return;
-    }
-    // Load the name mirror now so the sidebar's folder checks are O(1) at once.
-    let file_count = match state.names.sync() {
-        Ok(_) => state.names.len(),
-        Err(e) => {
-            log::error!("file-name mirror load failed for window {label}: {e}");
-            emit_index_failed(&handle, &label, &root_string, epoch);
-            return;
-        }
-    };
-    let _ = handle.emit_to(
-        label,
-        "index:complete",
-        IndexCompleteEvent {
-            workspace: crate::watcher::WorkspaceIdentity {
-                root: root_string,
-                epoch,
-            },
-            file_count,
-        },
-    );
-}
-
-fn epoch_is_current(state: &WorkspaceState, captured: u64) -> bool {
-    state.workspace_epoch.load(Ordering::SeqCst) == captured
 }
 
 /// Opens a vault in this window: the old vault's work is closed first, in order and uncut, off
@@ -972,7 +816,8 @@ fn watch_standalone_locked(
     let old_watcher = state.watcher_handle.write().take();
     drop_watcher_off_thread(old_watcher);
 
-    let watcher = crate::watcher::start_file_watcher(app.clone(), label.to_string(), &file, epoch)
+    let host = crate::features::host::TauriHost::for_workspace(app);
+    let watcher = crate::watcher::start_file_watcher(&host, label.to_string(), &file, epoch)
         .map_err(|e| AppError::Io(e.to_string()))?;
 
     let mut guard = state.watcher_handle.write();

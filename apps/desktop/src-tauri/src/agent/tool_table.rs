@@ -398,7 +398,12 @@ mod tests {
             t.mcp.as_ref().unwrap().prefix_for("writer"),
             "mcp__writer__"
         );
-        assert_eq!(t.names_of(Role::Shell), ["Bash"]);
+        assert_eq!(t.names_of(Role::Shell), ["Bash", "Monitor"]);
+        assert!(t.is_shell("Monitor"));
+        assert_eq!(
+            t.primary_arg("Monitor", &serde_json::json!({"command": "ls"})),
+            Some("ls")
+        );
         assert_eq!(t.names_of(Role::Launch), ["Agent", "Task"]);
         assert_eq!(t.names_of(Role::Handback), ["SubagentHandback"]);
         assert_eq!(t.names_of(Role::Resume), ["SendMessage"]);

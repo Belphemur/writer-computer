@@ -951,14 +951,14 @@ describe("the New skill form", () => {
   });
 
   it("a folder line the rules refuse is shown and blocks Create", async () => {
-    ipc.skillsFormFolders.mockRejectedValue("~/.ssh: it holds keys or settings");
+    ipc.skillsFormFolders.mockRejectedValue("EINVAL: ~/.ssh: it holds keys or settings");
     await mount(<NewSkillForm projects={[]} onDone={vi.fn()} />);
     await fill();
     await type(container.querySelector("#sk-home") as HTMLTextAreaElement, "~/.ssh");
     await act(async () => void (await new Promise((r) => setTimeout(r, 260))));
-    expect(container.querySelector("[data-skill-home-folders-msg]")!.textContent).toContain(
-      "~/.ssh",
-    );
+    const said = container.querySelector("[data-skill-home-folders-msg]")!.textContent;
+    expect(said).toContain("~/.ssh");
+    expect(said).not.toContain("EINVAL");
     const create = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Create",
     )!;
@@ -988,6 +988,12 @@ describe("the New skill form", () => {
       (container.querySelector('[aria-label="Save JIRA_TOKEN"]') as HTMLButtonElement).click(),
     );
     expect(ipc.skillsFormSecretEntry).toHaveBeenCalledWith("JIRA_TOKEN");
+    ipc.skillsFormSecretEntry.mockRejectedValueOnce("EIO: the keychain is locked");
+    await act(async () =>
+      (container.querySelector('[aria-label="Save JIRA_TOKEN"]') as HTMLButtonElement).click(),
+    );
+    expect(container.textContent).toContain("the keychain is locked");
+    expect(container.textContent).not.toContain("EIO");
     await act(async () => (add as HTMLButtonElement).click());
     await type(
       container.querySelectorAll('[aria-label="Secret name"]')[1] as HTMLInputElement,
@@ -1169,9 +1175,11 @@ describe("the agent's cards", () => {
     await act(async () => save().click());
     expect(ipc.skillsOpenSecretEntry).toHaveBeenCalledWith("review-1", "JIRA_TOKEN", "chat-1");
     expect(container.querySelector('[role="alert"]')).toBeNull();
-    ipc.skillsOpenSecretEntry.mockRejectedValueOnce("You already asked the user for 3 secrets");
+    ipc.skillsOpenSecretEntry.mockRejectedValueOnce(
+      "EPERM: You already asked the user for 3 secrets",
+    );
     await act(async () => save().click());
-    expect(container.querySelector('[role="alert"]')!.textContent).toContain("already asked");
+    expect(container.querySelector('[role="alert"]')!.textContent).toMatch(/^You already asked/);
     expect(container.querySelector("[data-skill-card]")).not.toBeNull();
   });
 

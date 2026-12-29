@@ -1,0 +1,122 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Run it.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [
+    {
+      "ts": 1794906725223,
+      "event": {
+        "type": "tool-call-started",
+        "toolCallId": "t1",
+        "messageId": "a1",
+        "tool": "Bash",
+        "parentToolCallId": null
+      }
+    },
+    {
+      "ts": 1794906725323,
+      "event": {
+        "type": "tool-call-input",
+        "toolCallId": "t1",
+        "input": {
+          "big": 9007199254740993,
+          "max": 18446744073709551615,
+          "min": -9223372036854775808,
+          "ok": 9007199254740991
+        }
+      }
+    },
+    {
+      "ts": 1794906725423,
+      "event": {
+        "type": "tool-call-finished",
+        "toolCallId": "t1",
+        "output": "",
+        "isError": false,
+        "outcome": "ok",
+        "truncated": false
+      }
+    },
+    {
+      "ts": 1794906725523,
+      "event": {
+        "type": "tool-call-started",
+        "toolCallId": "t2",
+        "messageId": "a1",
+        "tool": "mcp__writer__create",
+        "parentToolCallId": null
+      }
+    },
+    {
+      "ts": 1794906725623,
+      "event": {
+        "type": "tool-call-input",
+        "toolCallId": "t2",
+        "input": {
+          "path": "Notes/big.md",
+          "big": 9007199254740993
+        },
+        "writerCommand": {
+          "command": "create",
+          "input": {
+            "path": "Notes/big.md",
+            "big": "9007199254740993"
+          },
+          "streamed": []
+        }
+      }
+    },
+    {
+      "ts": 1794906725723,
+      "event": {
+        "type": "tool-call-finished",
+        "toolCallId": "t2",
+        "output": "",
+        "isError": false,
+        "outcome": "ok",
+        "truncated": false
+      }
+    },
+    {
+      "ts": 1794906726123,
+      "event": {
+        "type": "turn-finished",
+        "reason": "completed",
+        "durationMs": 1200,
+        "apiDurationMs": 900,
+        "numTurns": 1,
+        "isError": false,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "steps": [
+    {
+      "kind": "markDelivered",
+      "messageId": "m-u1"
+    }
+  ],
+  "now": 1794906728123,
+  "owner": null
+}

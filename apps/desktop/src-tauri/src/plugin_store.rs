@@ -99,10 +99,9 @@ fn client() -> Result<&'static reqwest::Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(IO_TIMEOUT.max(Duration::from_secs(60)))
-        .user_agent(concat!(
-            "writer/",
-            env!("CARGO_PKG_VERSION"),
-            " plugin-browser"
+        .user_agent(format!(
+            "writer/{} plugin-browser",
+            crate::version::build_version()
         ))
         .build()
         .map_err(|e| format!("plugin store: http client: {e}"))?;

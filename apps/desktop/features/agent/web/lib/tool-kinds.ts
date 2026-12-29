@@ -161,12 +161,27 @@ export type WriterCommandSpec = {
 
 type WriterTable = {
   server: string;
+  /** The note's tool-input budget (UTF-16 units). */
+  toolInputChars: number;
+  /** The field caps `capWriterArgs` tries in order (UTF-16 units). */
+  writerFieldCaps: number[];
+  /** The show kinds a Writer row turns into a link (a cut value would link elsewhere). */
+  linkShows: WriterShow[];
+  /** The accepted prefixes of Writer's MCP server across the backend tables. */
+  mcpPrefixes: string[];
   /** The keys the permission card takes a Writer tool's argument from, by its card kind. */
   cardArgs: Partial<Record<ToolKind, string[]>>;
   commands: Record<string, Omit<WriterCommandSpec, "name">>;
 };
 
 const WRITER = writerCommands as unknown as WriterTable;
+
+/** The note's tool-input budget, shared with the Rust fold (`writer-commands.json`). */
+export const MAX_TOOL_INPUT_CHARS = WRITER.toolInputChars;
+/** The field caps `capWriterArgs` tries in order, shared with the Rust fold. */
+export const WRITER_FIELD_CAPS: readonly number[] = WRITER.writerFieldCaps;
+/** The show kinds a Writer row turns into a link (shared with the Rust fold). */
+export const LINK_SHOWS: ReadonlySet<WriterShow> = new Set(WRITER.linkShows);
 
 const WRITER_SPECS = new Map<string, WriterCommandSpec>(
   Object.entries(WRITER.commands).map(([name, c]) => [name, { ...c, name }]),
@@ -232,15 +247,15 @@ const refOf = (ref: ToolRef): { tool: string; foreign: boolean } =>
     ? { tool: ref, foreign: false }
     : { tool: ref.tool, foreign: !!ref.foreign };
 
-/** The Writer command a tool of Writer's server is, from each table's `mcp.serverPrefix` and the
- *  registry's tool names; `undefined` for any other tool, a name the registry does not serve, and
- *  a call marked as another server's. */
+/** The Writer command a tool of Writer's server is, from the shared accepted server prefixes
+ *  (`writer-commands.json`, generated from every backend table) and the registry's tool names;
+ *  `undefined` for any other tool, a name the registry does not serve, and a call marked as
+ *  another server's. */
 function writerToolSpec(ref: ToolRef): WriterCommandSpec | undefined {
   const { tool, foreign } = refOf(ref);
   if (foreign) return undefined;
-  for (const t of tables()) {
-    const prefix = t.mcp?.prefix;
-    if (prefix && tool.startsWith(prefix)) {
+  for (const prefix of WRITER.mcpPrefixes) {
+    if (tool.startsWith(prefix)) {
       const hit = WRITER_BY_TOOL.get(tool.slice(prefix.length));
       if (hit) return hit;
     }

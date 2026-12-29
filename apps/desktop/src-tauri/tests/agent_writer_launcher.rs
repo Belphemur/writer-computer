@@ -49,6 +49,6 @@ fn the_launcher_on_the_spawned_path_runs_the_writer_cli() {
     );
     assert_eq!(
         lines.next(),
-        Some(concat!("writer ", env!("CARGO_PKG_VERSION")))
+        Some(format!("writer {}", desktop_lib::version::build_version()).as_str())
     );
 }

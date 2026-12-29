@@ -14,10 +14,14 @@
 use crate::plugin_secrets::PluginSecrets;
 use crate::secret_consumers::Consumer;
 
-/// Asks the person; `true` only when they pressed the confirming button.
+/// Asks the person; `true` only when they pressed the confirming button, which says `yes`: what it
+/// does ("Remove"), or [`ALLOW`] for a permission.
 pub trait Confirm: Send + Sync {
-    fn confirm(&self, title: &str, message: &str) -> bool;
+    fn confirm(&self, title: &str, message: &str, yes: &str) -> bool;
 }
+
+/// The confirming button of a dialog that gives something a permission.
+pub const ALLOW: &str = "Allow";
 
 /// What a declined dialog answers: nothing was written.
 pub const DECLINED: &str = "EPERM: not confirmed in the dialog; nothing was changed";
@@ -29,7 +33,7 @@ pub const UNAVAILABLE: &str = "Approvals are not available right now";
 const TITLE: &str = "Writer secrets";
 
 fn ask(confirm: &dyn Confirm, message: String) -> Result<(), String> {
-    if confirm.confirm(TITLE, &message) {
+    if confirm.confirm(TITLE, &message, ALLOW) {
         Ok(())
     } else {
         Err(DECLINED.into())
@@ -367,7 +371,7 @@ mod tests {
     }
 
     impl Confirm for Fake {
-        fn confirm(&self, _: &str, message: &str) -> bool {
+        fn confirm(&self, _: &str, message: &str, _: &str) -> bool {
             self.asked.lock().push(message.to_string());
             self.yes
         }

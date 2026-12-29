@@ -18,7 +18,7 @@ fn manifest() -> Manifest {
     serde_json::from_str(include_str!("../feature.json")).unwrap()
 }
 
-fn spellcheck() -> Vec<&'static dyn Feature<MockRuntime>> {
+fn spellcheck() -> Vec<&'static dyn Feature> {
     vec![&Spellcheck]
 }
 

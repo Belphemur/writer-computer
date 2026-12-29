@@ -483,9 +483,15 @@ pub fn is_chat_note_shape(rel: &str) -> bool {
     let Some((dir, name)) = rel.rsplit_once('/') else {
         return false;
     };
+    // the folder name is folded ASCII-case-insensitively on every platform (fail-closed, like
+    // `.obsidian`/`.git`): on a case-insensitive file system `.WRITER/CHATS/x.md` is the same note
     name.len() > ".md".len()
         && name.ends_with(".md")
-        && (dir == VAULT_CHATS_DIR || dir.rsplit('/').next() == Some(PROJECT_CHATS_DIR))
+        && (dir.eq_ignore_ascii_case(VAULT_CHATS_DIR)
+            || dir
+                .rsplit('/')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(PROJECT_CHATS_DIR)))
 }
 
 /// Is `target` (a link target as written, vault-relative) a file of a chats folder's `assets/`
@@ -587,14 +593,16 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
         .any(|b| *b == 0)
 }
 
-/// Read a code file as text, refusing what must not open: too large, binary, invalid UTF-8.
+/// Read a code file as text, refusing what must not open: too large, binary, invalid UTF-8. `path`
+/// comes with its links resolved, and none is followed here (`open_folder`).
 pub fn read_text_guarded(path: &Path) -> Result<String, GuardError> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).map_err(|e| GuardError::Io(e.to_string()))?;
+    let io = |e: std::io::Error| GuardError::Io(e.to_string());
+    let mut file = crate::open_folder::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
     if meta.len() > max_read_bytes() {
         return Err(GuardError::TooLarge(meta.len()));
     }
-    let mut file = std::fs::File::open(path).map_err(|e| GuardError::Io(e.to_string()))?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes)
         .map_err(|e| GuardError::Io(e.to_string()))?;

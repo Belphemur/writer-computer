@@ -1,4 +1,5 @@
 import { Dropdown } from "@/components/dropdown/dropdown";
+import { newestQuestion } from "@/lib/newest";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHoverTooltip } from "@/components/hover-tooltip";
@@ -7,6 +8,13 @@ import { useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { branchAgentChat, regenerateAgentChatTitle } from "@features/agent/web/hooks/agent-api";
 import { useBranching } from "@features/agent/web/hooks/use-agent";
+import {
+  adoptSummary,
+  applyOwnershipRefusal,
+  discardDeletedChat,
+  isOwnershipRefusal,
+  useAgentStore,
+} from "@features/agent/web/stores/agent-store";
 import { nestChats } from "@features/agent/web/lib/chat-family";
 import {
   canRegenerateTitle,
@@ -14,7 +22,6 @@ import {
   refusalText,
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
-import { followChatNoteRename } from "@features/agent/web/lib/chat-editor-sync";
 import { parseChatNote, transcriptMarkdown } from "@features/agent/web/lib/chat-note";
 import {
   chatNoteAbsPath,
@@ -31,6 +38,15 @@ import {
   type ChatHistoryClient,
 } from "@features/agent/web/lib/chat-history-client";
 import type { ChatSummary } from "@features/agent/web/lib/events";
+import {
+  canMoveChatToServer,
+  hasMoveHost,
+  moveRemoteChatToServer,
+  onMoveAvailabilityChanged,
+  oncePerOwner,
+  routeRemoteChatAction,
+} from "@features/agent/web/stores/remote-chat";
+import { onChatReturned } from "@/lib/features/remote-chats";
 import { formatRelativeTime } from "@/lib/relative-time";
 import {
   AiMagicIcon,
@@ -44,6 +60,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlayIcon,
+  ServerStack01Icon,
 } from "@hugeicons/core-free-icons";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { Spinner } from "@/components/spinner";
@@ -78,7 +95,12 @@ type RowProps = {
   branching: boolean;
   /** This chat is the one being summarized: the entry shows a spinner. */
   summarizing: boolean;
+  /** This chat is being moved to a host: the menu item shows busy and refuses a second click. */
+  moving?: boolean;
   onAction: (action: ChatAction, title?: string) => void;
+  /** Move a locally-owned chat to the configured host. */
+  canMoveToServer?: boolean;
+  onMoveToServer?: () => void;
   onStartRename: () => void;
   onCancelRename: () => void;
   onAskDelete: (on: boolean) => void;
@@ -126,6 +148,18 @@ function rowActions(p: RowProps): RowMenuItem[] {
       disabled: regenerating || noTitleInput,
       hint: regenerating ? "Generating…" : noTitleInput ? NOTHING_TO_TITLE_TEXT : undefined,
     },
+    ...(p.canMoveToServer
+      ? [
+          {
+            id: "move-to-server",
+            label: "Move to server",
+            icon: ServerStack01Icon,
+            onSelect: () => p.onMoveToServer?.(),
+            disabled: p.moving,
+            busy: p.moving,
+          },
+        ]
+      : []),
     { id: "copy", label: "Copy as markdown", icon: Copy01Icon, onSelect: p.onCopy },
     { id: "reveal", label: "Reveal note", icon: FolderOpenIcon, onSelect: p.onReveal },
     { id: "delete", label: "Delete", icon: Delete02Icon, onSelect: () => p.onAskDelete(true) },
@@ -346,11 +380,46 @@ export function HistoryList({
   const [showArchived, setShowArchived] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
-  const [cleaning, setCleaning] = useState(false);
+  const moving = useAgentStore((s) => s.movingToServer);
+  /** Whether a server is configured: asked once, and when the servers change. */
+  const [moveHost, setMoveHost] = useState({ configured: false });
+  /** The chat whose menu is open, when it may move there. */
+  const [movable, setMovable] = useState<string | null>(null);
+  const [cleaning, setCleaning] = useState<"asked" | "running" | null>(null);
+  const cleanUpRuns = useRef(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [regen, setRegen] = useState<Record<string, RegenState>>({});
   // the double-click guard: one title call per chat at a time, whatever the clicks do
   const regenerating = useRef(new Set<string>());
+
+  useEffect(() => {
+    const newest = newestQuestion();
+    const ask = () => {
+      const isNewest = newest();
+      void hasMoveHost().then((configured) => {
+        if (isNewest()) setMoveHost({ configured });
+      });
+    };
+    ask();
+    const off = onMoveAvailabilityChanged(ask);
+    return () => {
+      newest();
+      off();
+    };
+  }, []);
+
+  useEffect(() => {
+    const chat = moveHost.configured && chats?.find((c) => c.chatId === menuFor);
+    if (!chat) return;
+    let live = true;
+    void canMoveChatToServer(chat).then((can) => {
+      if (live) setMovable(can ? chat.chatId : null);
+    });
+    return () => {
+      live = false;
+      setMovable(null);
+    };
+  }, [menuFor, chats, moveHost]);
 
   const reload = useCallback(async () => {
     try {
@@ -391,11 +460,47 @@ export function HistoryList({
     [chats, keepDays, now],
   );
 
+  /** One action on a chat, from its row or the clean-up: a chat a reachable host owns goes through
+   *  that host. Resolves to why it was refused because another device owns the chat, else null; any
+   *  other failure throws. `resolve`: how the owner is found, for a pass over many chats. */
+  async function perform(
+    chat: ChatSummary,
+    action: ChatAction,
+    title?: string,
+    resolve?: ReturnType<typeof oncePerOwner>,
+  ): Promise<string | null> {
+    const routed = await routeRemoteChatAction(chat, action, title, resolve);
+    if (routed.reason) return routed.reason;
+    if (!routed.handled) {
+      try {
+        const done = await client.action(
+          chat.chatId,
+          action,
+          title,
+          chat.owner ?? null,
+          chat.ownerEpoch ?? null,
+        );
+        if (done) adoptSummary(done, chat.path);
+      } catch (e) {
+        const message = describe(e);
+        if (!isOwnershipRefusal(message)) throw e;
+        // an ownership refusal also takes the open pane read-only (spec 3.1)
+        applyOwnershipRefusal(chat.chatId);
+        return message;
+      }
+    }
+    // a deliberate delete closes the open tab (its note is gone; nothing is saved back)
+    if (action === "delete") discardDeletedChat(chat.chatId);
+    return null;
+  }
+
   async function run(chat: ChatSummary, action: ChatAction, title?: string) {
     try {
-      const done = await client.action(chat.chatId, action, title);
-      // a rename moves the note's file (its name follows its title): the open tab follows
-      if (done) followChatNoteRename(chat.path, done.path);
+      const refused = await perform(chat, action, title);
+      if (refused) {
+        setError(refused);
+        return;
+      }
       setRenaming(null);
       setDeleting(null);
       await reload();
@@ -418,7 +523,7 @@ export function HistoryList({
     try {
       const outcome = await regenerateTitle(id);
       if (outcome.status === "done") {
-        followChatNoteRename(chat.path, outcome.summary.path);
+        adoptSummary(outcome.summary, chat.path);
         setRegenFor(id, undefined);
         await reload();
       } else {
@@ -428,9 +533,11 @@ export function HistoryList({
         });
       }
     } catch (e) {
+      const message = describe(e);
+      if (isOwnershipRefusal(message)) applyOwnershipRefusal(id);
       setRegenFor(id, {
         phase: "error",
-        message: `Could not regenerate the title: ${describe(e)}`,
+        message: `Could not regenerate the title: ${message}`,
       });
     } finally {
       regenerating.current.delete(id);
@@ -444,6 +551,31 @@ export function HistoryList({
     else void regenerate(chat);
   }
 
+  /** The chats whose move was asked for here: this list says why one came back, and nothing else
+   *  does (the answer and the event come in either order). */
+  const [asked] = useState(() => new Set<string>());
+  useEffect(
+    () =>
+      onChatReturned((chatId, message) => {
+        if (!asked.has(chatId)) return false;
+        if (message !== null) setError(message);
+        return true;
+      }),
+    [asked],
+  );
+
+  async function moveToServer(chat: ChatSummary) {
+    if (moving[chat.chatId]) return;
+    asked.add(chat.chatId);
+    setError(null);
+    const outcome = await moveRemoteChatToServer(chat.chatId);
+    if (!outcome.ok) setError(outcome.error);
+    else {
+      setNotice(`Moved "${chat.title}" to the server.`);
+      await reload();
+    }
+  }
+
   async function copy(chat: ChatSummary) {
     try {
       const loaded = await client.load(chat.chatId);
@@ -455,15 +587,32 @@ export function HistoryList({
   }
 
   async function cleanUp() {
-    try {
-      for (const c of stale) await client.action(c.chatId, "delete");
-      setNotice(`Moved ${stale.length} old chat${stale.length === 1 ? "" : "s"} to the Trash.`);
-      setCleaning(false);
-      await reload();
-    } catch (e) {
-      setError(describe(e));
-      await reload();
+    if (cleanUpRuns.current) return;
+    cleanUpRuns.current = true;
+    setCleaning("running");
+    const resolve = oncePerOwner();
+    let failure: string | null = null;
+    let moved = 0;
+    let skipped = 0;
+    for (const c of stale) {
+      try {
+        if (await perform(c, "delete", undefined, resolve)) skipped++;
+        else moved++;
+      } catch (e) {
+        failure = describe(e);
+        setError(failure);
+        break;
+      }
     }
+    if (failure === null) {
+      const kept = skipped > 0 ? `; ${skipped} kept (owned elsewhere)` : "";
+      setNotice(`Moved ${moved} old chat${moved === 1 ? "" : "s"} to the Trash${kept}.`);
+    }
+    cleanUpRuns.current = false;
+    setCleaning(null);
+    await reload();
+    // a successful reload clears the error; the failed move's message must stay visible
+    if (failure !== null) setError(failure);
   }
 
   return (
@@ -546,6 +695,9 @@ export function HistoryList({
                   summarizing={branchingNow?.chatId === c.chatId}
                   onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
+                  moving={moving[c.chatId] === true}
+                  canMoveToServer={movable === c.chatId}
+                  onMoveToServer={() => void moveToServer(c)}
                   onStartRename={() => setRenaming(c.chatId)}
                   onCancelRename={() => setRenaming(null)}
                   onAskDelete={(on) => setDeleting(on ? c.chatId : null)}
@@ -565,17 +717,21 @@ export function HistoryList({
           <span className="flex-1 text-[var(--text-muted)]">
             {stale.length} chat{stale.length === 1 ? "" : "s"} not touched for {keepDays} days.
           </span>
-          {cleaning ? (
+          {cleaning === "running" ? (
+            <span role="status" className="text-[var(--text-muted)]">
+              Moving to Trash…
+            </span>
+          ) : cleaning ? (
             <>
               <button type="button" className={SMALL} onClick={() => void cleanUp()}>
                 Move {stale.length} to Trash
               </button>
-              <button type="button" className={SMALL} onClick={() => setCleaning(false)}>
+              <button type="button" className={SMALL} onClick={() => setCleaning(null)}>
                 Cancel
               </button>
             </>
           ) : (
-            <button type="button" className={SMALL} onClick={() => setCleaning(true)}>
+            <button type="button" className={SMALL} onClick={() => setCleaning("asked")}>
               Clean up
             </button>
           )}

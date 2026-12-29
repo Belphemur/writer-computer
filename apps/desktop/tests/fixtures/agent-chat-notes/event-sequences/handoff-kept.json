@@ -1,0 +1,79 @@
+{
+  "initial": {
+    "meta": {
+      "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "title": "Plan the Q4 review",
+      "titleRenamed": false,
+      "titleAuto": false,
+      "backend": "claude",
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "project": "Demo",
+      "projectPath": "Projects/Demo",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5",
+      "createdAt": 1794906725123,
+      "updatedAt": 1794906725123,
+      "turns": 1,
+      "pinned": false,
+      "archivedAt": null,
+      "usage": null,
+      "preview": "Plan the review.",
+      "owner": null,
+      "ownerEpoch": null,
+      "ownerAt": null
+    },
+    "messages": [
+      {
+        "role": "user",
+        "id": "m-u0",
+        "at": 1794906724123,
+        "text": "Earlier."
+      }
+    ],
+    "trimmed": 0,
+    "extraFrontmatter": "",
+    "handoff": {
+      "from": "dev-a",
+      "fromName": "Studio Mac",
+      "to": "dev-b",
+      "epoch": 2,
+      "at": 1794906725123,
+      "source": "agent",
+      "reason": "provider",
+      "summary": "Goal: carry on. --> <tag>"
+    }
+  },
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Carry on.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [],
+  "steps": [
+    {
+      "kind": "markDelivered",
+      "messageId": "m-u1"
+    }
+  ],
+  "now": 1794906726123,
+  "owner": {
+    "device": "dev-b",
+    "epoch": 2
+  }
+}

@@ -15,11 +15,10 @@ pub(crate) use extract::fixture_pdf;
 
 use crate::features::Feature;
 use crate::index::kinds::FileKind;
-use tauri::Runtime;
 
 pub struct Pdf;
 
-impl<R: Runtime> Feature<R> for Pdf {
+impl Feature for Pdf {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
@@ -32,15 +31,11 @@ impl<R: Runtime> Feature<R> for Pdf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tauri::test::MockRuntime;
 
     #[test]
     fn the_manifest_names_exactly_the_kinds_the_feature_contributes() {
-        let m = Feature::<MockRuntime>::manifest(&Pdf).unwrap();
-        let ids: Vec<&str> = Feature::<MockRuntime>::file_kinds(&Pdf)
-            .iter()
-            .map(|k| k.id)
-            .collect();
+        let m = Feature::manifest(&Pdf).unwrap();
+        let ids: Vec<&str> = Feature::file_kinds(&Pdf).iter().map(|k| k.id).collect();
         assert_eq!(ids, ["pdf"]);
         assert_eq!(m.rust.file_kinds, ids);
     }

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import { FeaturesSection } from "../src/components/settings-panel/features-section";
-import { FEATURE_MANIFESTS } from "../src/lib/features/manifests";
+import { DESKTOP_MANIFESTS } from "../src/lib/features/manifests";
 import { FEATURE_SETTINGS, SETTINGS_SCHEMA } from "../src/lib/settings-schema";
 import { useSettingsStore } from "../src/stores/settings-store";
 
@@ -45,11 +45,11 @@ describe("the merged settings schema", () => {
 
 describe("Settings > Features", () => {
   it("has a row per manifest", () => {
-    for (const m of FEATURE_MANIFESTS) expect(row(m.id)).toBeTruthy();
+    for (const m of DESKTOP_MANIFESTS) expect(row(m.id)).toBeTruthy();
   });
 
   it("shows no setting rows and no expander for any feature, the agent included", () => {
-    for (const m of FEATURE_MANIFESTS) {
+    for (const m of DESKTOP_MANIFESTS) {
       expect(row(m.id).querySelector("[aria-expanded]"), m.id).toBeNull();
       expect(row(m.id).querySelector("[data-setting-key]"), m.id).toBeNull();
     }
@@ -58,6 +58,33 @@ describe("Settings > Features", () => {
     // what is left: name, version, description, memory note and the toggle
     expect(row("agent").textContent).toContain("Memory:");
     expect(row("agent").querySelector("[role='switch']")).toBeTruthy();
+  });
+
+  it("renders no row for the host-only gateway even with its switch on", async () => {
+    useSettingsStore.setState({
+      settings: { "features.gateway.enabled": true },
+      setSetting,
+    } as never);
+    await act(async () => root.render(<FeaturesSection />));
+    expect(row("gateway")).toBeNull();
+  });
+
+  it("renders no row for a hostOnly manifest even with its switch on", async () => {
+    const hostOnly = {
+      id: "fixture-host-only",
+      name: "Host only fixture",
+      version: "0.0.0",
+      description: "Test-only host-only feature. Never shipped.",
+      enabledByDefault: true,
+      host: true,
+      hostOnly: true,
+    };
+    useSettingsStore.setState({
+      settings: { "features.fixture-host-only.enabled": true },
+      setSetting,
+    } as never);
+    await act(async () => root.render(<FeaturesSection manifests={[hostOnly]} />));
+    expect(container.querySelector('[data-feature="fixture-host-only"]')).toBeNull();
   });
 
   it("writes the kill switch", async () => {

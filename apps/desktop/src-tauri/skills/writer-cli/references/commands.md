@@ -24,7 +24,7 @@ One bullet per command: `required` parameters are marked, everything else is opt
 - `prepend` — Insert text after the frontmatter. Params: `file=`, `path=`, `content=` (required; text to add), `heading=` (insert right after this heading). Flags: `inline` (no newline after the new text).
 - `move` — Move and/or rename a file and update links to it. Params: `file=`, `path=`, `to=` (destination folder or path), `name=` (new file name, in the destination folder (extension kept if omitted)), `format=` (text | json). Flags: `dry-run` (print the plan (files and link counts) and change nothing), `no-update-links` (do not rewrite links to the file (they are updated by default)).
 - `title` — Show, set or clear a note's display title (the title property); the file is not renamed. Params: `file=`, `path=`, `set=` (new display title (links showing the old title follow)), `format=` (text | json). Flags: `clear` (remove the title property (the note shows its file name)), `dry-run` (print the plan (files and link counts) and change nothing), `no-update-links` (do not rewrite links that show the old title as their alias).
-- `delete` — Move a file to the trash. Params: `file=`, `path=`. Flags: `permanent` (delete for good instead of using the trash).
+- `delete` — Move a file to the trash. Params: `file=`, `path=`. Flags: `permanent` (delete for good on the desktop; a headless host keeps it in .writer/trash).
 
 ## Search
 

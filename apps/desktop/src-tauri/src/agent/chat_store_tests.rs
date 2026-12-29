@@ -49,6 +49,7 @@ fn golden_notes_parse_to_the_shared_json() {
     for name in [
         "basic",
         "escape",
+        "indented-marker",
         "props",
         "changes",
         "images",
@@ -57,6 +58,7 @@ fn golden_notes_parse_to_the_shared_json() {
         "queued",
         "unsent",
         "branched",
+        "canonical-json",
     ] {
         let (meta, body) = parse_note(&fixture(&format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(&fixture(&format!("{name}.parsed.json"))).unwrap();
@@ -76,6 +78,25 @@ fn golden_notes_parse_to_the_shared_json() {
             "{name} trimmed"
         );
     }
+}
+
+#[test]
+fn handoff_comment_null_fields_and_zero_owner_epoch_parse_like_the_ts_twin() {
+    let (_, body) = parse_note(&fixture("handoff-null-fields.md")).unwrap();
+    let c = body.handoff.expect("handoff comment");
+    assert_eq!(c.from, "dev-a");
+    assert_eq!(c.from_name, None);
+    assert_eq!(c.to, "dev-b");
+    assert_eq!(c.epoch, 2);
+    assert_eq!(c.reason, None);
+    assert_eq!(c.summary, "Goal: carry on.");
+    let line = c.comment_line();
+    assert!(!line.contains("\"fromName\":null"), "{line}");
+    assert!(!line.contains("\"reason\":null"), "{line}");
+
+    let (meta, _) = parse_note(&fixture("owner-epoch-zero.md")).unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("dev-a"));
+    assert_eq!(meta.owner_epoch, None, "epoch 0 is absent");
 }
 
 #[test]
@@ -164,6 +185,20 @@ fn save_creates_in_the_project_and_loads_back() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn chats_dir_trims_the_shared_note_whitespace_set_from_the_project_path() {
+    let (_d, root) = vault();
+    std::fs::create_dir_all(root.join("Projects/Demo/.chats")).unwrap();
+    assert_eq!(
+        chats_dir(&root, Some("\u{FEFF}Projects/Demo")).unwrap(),
+        chats_dir(&root, Some("Projects/Demo")).unwrap()
+    );
+    assert_eq!(
+        chats_dir(&root, Some("\u{0085}")).unwrap(),
+        chats_dir(&root, None).unwrap()
+    );
 }
 
 #[test]
@@ -451,6 +486,41 @@ fn notes_are_bounded_oldest_first() {
 }
 
 #[test]
+fn bound_note_saturates_a_hand_edited_trimmed_count() {
+    let mut t = note(ID, Some("Projects/Demo"), "Big", 1);
+    let first = t.find("\n## user").unwrap();
+    t.insert_str(
+        first,
+        "\n<!-- writer:trimmed {\"messages\":4294967295} -->\n",
+    );
+    for i in 0..5 {
+        t.push_str(&format!(
+            "\n## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"u{i}\",\"at\":{i}}} -->\n\n{}\n",
+            "x".repeat(2000)
+        ));
+    }
+    let b = bound_note(&t, 20_000).unwrap();
+    assert!(b.len() <= 20_000);
+    assert!(
+        b.contains("writer:trimmed {\"messages\":4294967295}"),
+        "the count stays at u32::MAX"
+    );
+    assert_eq!(parse_note(&b).unwrap().1.trimmed, u32::MAX);
+
+    // the tight branch (the front-matter reserve leaves no room for the marker's 80-byte
+    // padding) saturates the same way
+    let head = &t[..crate::index::frontmatter::split(&t).body_start];
+    let tight = format!(
+        "{head}\n<!-- writer:trimmed {{\"messages\":4294967295}} -->\n\n## user · 2026-11-17 09:12\n"
+    );
+    let max = head.len() + 79;
+    let b = bound_note(&tight, max).unwrap();
+    assert!(b.len() <= max);
+    assert!(b.contains("writer:trimmed {\"messages\":4294967295}"));
+    assert_eq!(parse_note(&b).unwrap().1.trimmed, u32::MAX);
+}
+
+#[test]
 fn a_single_oversized_message_is_cut_not_dropped() {
     let mut t = note(ID, None, "One", 1);
     t.push_str(&format!(
@@ -570,6 +640,21 @@ fn the_replay_seed_leaves_out_a_message_the_backend_never_took() {
 }
 
 #[test]
+fn replay_seed_matches_the_shared_goldens_generated_by_the_ts_twin() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/agent-chat-notes/replay-seed");
+    for name in ["unsent", "branched"] {
+        let md = std::fs::read_to_string(dir.join(format!("{name}.md")))
+            .unwrap_or_else(|e| panic!("{name}.md: {e}"));
+        let expected =
+            std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_else(|e| {
+                panic!("{name}.txt: {e} (run the TS test with WRITER_UPDATE_GOLDEN=1)")
+            });
+        assert_eq!(replay_seed(&md, 1_000).text, expected, "{name}");
+    }
+}
+
+#[test]
 fn replay_seed_is_capped_and_keeps_the_newest() {
     let mut t = note(ID, None, "R", 1);
     for i in 0..60 {
@@ -643,6 +728,7 @@ fn auto_title_applies_once_survives_a_stale_save_and_renames_the_file() {
     let stale = save(&root, ID, &note(ID, None, "First message cut", 5), None).unwrap();
     assert_eq!(stale.title, "Q4 review plan");
     assert_eq!(stale.title_source, TitleSource::Auto);
+    assert_eq!(stale.path, s.path, "found by its id, wherever it is now");
     let (_, text) = load(&root, ID).unwrap();
     assert_eq!(text.matches("writer-chat-title-auto: true").count(), 1);
     assert!(!text.contains("writer-chat-renamed"));
@@ -863,7 +949,7 @@ fn a_refused_chat_save_does_not_record_a_write() {
     let md = format!("{prefix}big: \"{}\"\n{suffix}", "x".repeat(pad));
     let wrote = std::cell::RefCell::new(Vec::<std::path::PathBuf>::new());
     let on_write = |p: &std::path::Path| wrote.borrow_mut().push(p.to_path_buf());
-    let e = save_with(&root, ID2, &md, None, &on_write).unwrap_err();
+    let e = save_with(&root, ID2, &md, None, &ExpectedWriter::none(), &on_write).unwrap_err();
     assert!(e.to_string().contains("front matter"), "{e}");
     assert!(wrote.borrow().is_empty(), "a refused save wrote nothing");
 }
@@ -947,7 +1033,8 @@ fn the_parent_property_round_trips_through_the_note_and_the_summary() {
     );
 }
 
-/// The app's rename of a chat file: `relocate::move_path` over the vault's index.
+/// The app's rename of a chat file: `relocate::move_path_filtered` over the vault's index,
+/// skipping chat-note referrers (their links are the ownership-aware `relink_children`'s).
 struct Relocating<'a> {
     root: &'a Path,
     index: &'a crate::index::Index,
@@ -955,13 +1042,14 @@ struct Relocating<'a> {
 
 impl Writes for Relocating<'_> {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
-        crate::relocate::move_path(
+    fn rename(&self, _: &Path, from: &Path, to: &Path, _: Option<&str>) -> std::io::Result<bool> {
+        crate::relocate::move_path_filtered(
             self.root,
             Some(self.index),
             crate::relocate::MoveScope::Authorized,
             &from.to_string_lossy(),
             &to.to_string_lossy(),
+            crate::relocate::LinkEdits::ExceptChatNotes,
         )
         .map(|m| m.links_updated)
         .map_err(std::io::Error::other)
@@ -1021,6 +1109,8 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         ChatAction::Rename,
         Some("A better name"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap()
@@ -1051,6 +1141,8 @@ fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothin
         ChatAction::Rename,
         Some("Renamed child"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap();
@@ -1085,7 +1177,7 @@ fn a_replay_of_turns_up_to_a_message_is_capped_like_the_resume_replay() {
     // the one cap: the resume replay is the same function over every turn
     assert_eq!(
         replay_seed(&md, 8_000),
-        replay_of(&all, 8_000, REPLAY_INTRO)
+        replay_of(&all, 8_000, replay_intro())
     );
 }
 
@@ -1189,7 +1281,7 @@ struct MovedThenFailed;
 
 impl Writes for MovedThenFailed {
     fn wrote(&self, _: &Path) {}
-    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    fn rename(&self, _: &Path, from: &Path, to: &Path, _: Option<&str>) -> std::io::Result<bool> {
         std::fs::rename(from, to)?;
         Err(std::io::Error::other("rollback failed"))
     }
@@ -1205,6 +1297,8 @@ fn a_move_that_went_through_before_it_failed_is_remembered_at_its_new_name() {
         ChatAction::Rename,
         Some("New name"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &MovedThenFailed,
     )
     .unwrap()
@@ -1244,7 +1338,7 @@ fn cli_move(root: &Path, index: &crate::index::Index, from: &str, to: &str) {
 
 fn body_text(root: &Path) -> String {
     let t = load(root, ID).unwrap().1;
-    t[frontmatter::split(&t).body_start..].to_string()
+    t[crate::index::frontmatter::split(&t).body_start..].to_string()
 }
 
 #[test]
@@ -1455,6 +1549,8 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         ChatAction::Rename,
         Some("Fresh name"),
         true,
+        &ExpectedWriter::none(),
+        None,
         &writes,
     )
     .unwrap()
@@ -1471,4 +1567,476 @@ fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
         link_of(&load(&root, ID).unwrap().1),
         format!("[[{new_stem}]]")
     );
+}
+
+#[test]
+fn create_owned_folds_one_owned_note_in_one_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting(AtomicUsize);
+    impl Writes for Counting {
+        fn wrote(&self, _: &Path) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn window(&self) -> &str {
+            "serve"
+        }
+    }
+    let (_d, root) = vault();
+    let writes = Counting(AtomicUsize::new(0));
+    let meta = create_owned(
+        &root,
+        ID,
+        Some("Demo"),
+        Some("Projects/Demo"),
+        Some("claude"),
+        Some("m2"),
+        "host-device-1",
+        1_000,
+        &writes,
+    )
+    .unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("host-device-1"));
+    assert_eq!(meta.owner_epoch, Some(1));
+    assert_eq!(meta.owner_at, Some(1_000));
+    assert_eq!(meta.backend.as_deref(), Some("claude"));
+    assert_eq!(meta.project_path.as_deref(), Some("Projects/Demo"));
+    assert_eq!(meta.model.as_deref(), Some("m2"));
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1, "one note write");
+    let (summary, text) = load(&root, ID).unwrap();
+    assert_eq!(summary.title, "New chat");
+    let parsed = meta_from_text(&text).unwrap().unwrap();
+    assert_eq!(parsed.owner, meta.owner);
+    assert_eq!(parsed.owner_epoch, Some(1));
+    // keys the shared fold emits (never hand-written by the gateway)
+    assert!(text.contains("writer-chat-created: 1000"));
+    assert!(text.contains("writer-chat-turns: 0"));
+    assert!(text.contains("writer-chat-pinned: false"));
+    // creating the same id again is refused
+    assert!(create_owned(
+        &root,
+        ID,
+        None,
+        None,
+        Some("claude"),
+        None,
+        "host-device-1",
+        2_000,
+        &writes,
+    )
+    .is_err());
+    assert_eq!(writes.0.load(Ordering::SeqCst), 1);
+}
+
+/// The three ways a chat gets its first note, where another file has the name it would get: that
+/// file stays, and the chat is found by its id after a restart too.
+#[test]
+fn a_first_note_never_replaces_the_file_that_has_its_name() {
+    // the same first 8 characters, minute and title
+    let twin = "5328964b-0000-4000-8000-000000000009";
+    // a title as long as a slug gets, so a number has no room in it
+    let long = "A title that is longer than the forty characters of a slug";
+    let owned = |id: &str| {
+        let t = note(id, None, long, 1);
+        let t = patch::set_property(&t, K_OWNER, &json!("dev-a"), None).unwrap();
+        patch::set_property(&t, K_OWNER_EPOCH, &json!(1), None).unwrap()
+    };
+    type First<'a> = &'a dyn Fn(&Path, &str);
+    let ways: [(&str, First); 3] = [
+        ("save", &|root, id| {
+            save(root, id, &note(id, None, long, 1), None).unwrap();
+        }),
+        ("adopt", &|root, id| {
+            adopt_owned_handoff(root, id, "dev-a", &owned(id), 1, &Quiet).unwrap();
+        }),
+        ("create", &|root, id| {
+            create_owned(root, id, None, None, None, None, "dev-a", 1_000, &Quiet).unwrap();
+        }),
+    ];
+    for (way, first) in ways {
+        let (_d, root) = vault();
+        let at = |id: &str| {
+            forget(&root, id);
+            find(&root, id).unwrap()
+        };
+        first(&root, ID);
+        let one = at(ID).unwrap();
+        let text = std::fs::read(&one).unwrap();
+        first(&root, twin);
+        let two = at(twin).unwrap_or_else(|| panic!("{way}: the second chat is found"));
+        assert_ne!(one, two, "{way}");
+        assert_eq!(std::fs::read(&one).unwrap(), text, "{way}");
+        assert_eq!(at(ID).as_deref(), Some(one.as_path()), "{way}");
+
+        // the front matter that says whose note it is was damaged: "Save as new note" makes another
+        let damaged = String::from_utf8(text)
+            .unwrap()
+            .replace("writer-chat-id:", "<<<<<<< ours\nwriter-chat-id:");
+        std::fs::write(&one, &damaged).unwrap();
+        std::fs::remove_file(&two).unwrap();
+        assert!(at(ID).is_none(), "{way}");
+        first(&root, ID);
+        assert_ne!(at(ID).unwrap(), one, "{way}");
+        assert_eq!(std::fs::read_to_string(&one).unwrap(), damaged, "{way}");
+    }
+}
+
+/// A note that came since its chat was looked for is that chat's: nothing is written over it, and no
+/// second note is made.
+#[test]
+fn a_note_that_came_meanwhile_is_neither_replaced_nor_doubled() {
+    let (_d, root) = vault();
+    let s = save(&root, ID, &note(ID, None, "T", 1), None).unwrap();
+    let before = std::fs::read(root.join(&s.path)).unwrap();
+    forget(&root, ID);
+    note_missing_hint(&root, ID);
+    let again = |text: &str| save_with(&root, ID, text, None, &ExpectedWriter::none(), &Quiet);
+    let newer = note(ID, None, "T", 2);
+    assert!(matches!(again(&newer), Err(ChatStoreError::Io(_))));
+    assert_eq!(std::fs::read(root.join(&s.path)).unwrap(), before);
+    assert_eq!(
+        again(&newer).unwrap().path,
+        s.path,
+        "the next save finds it"
+    );
+    assert_eq!(all(&root).len(), 1);
+}
+
+#[test]
+fn window_writes_marks_paths_and_reports_its_label() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let writes = WindowWrites::new(
+        "main",
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    writes.wrote(Path::new("a.md"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert_eq!(writes.window(), "main");
+}
+
+// ----- is this chat gone, or is the vault away? -----
+
+/// Makes `dir` unreadable until it is dropped. `None` for a user no mode stops (root).
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = Self(path.to_path_buf());
+        let readable = std::fs::read_dir(path).is_ok() || std::fs::read(path).is_ok();
+        (!readable).then_some(locked)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn unreadable<T: std::fmt::Debug>(answer: Result<T>) {
+    let error = answer.unwrap_err();
+    assert!(matches!(error, ChatStoreError::Io(_)), "{error:?}");
+    assert_eq!(error.save_reason(), VAULT_UNREADABLE);
+}
+
+#[test]
+fn a_chat_is_gone_only_when_the_vault_was_read() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, Some("Projects/Demo"), "Plan", 1), None).unwrap();
+    assert!(!is_gone(&root, ID).unwrap());
+
+    // the vault's folder is missing
+    let away = root.with_extension("unplugged");
+    std::fs::rename(&root, &away).unwrap();
+    unreadable(is_gone(&root, ID));
+    let missing = load(&root, ID).unwrap_err();
+    assert!(matches!(missing, ChatStoreError::NotFound(_)));
+    unreadable(Err::<(), _>(confirm_gone(&root, ID, missing)));
+
+    // an unmounted mount point, also with what a running host puts into it
+    std::fs::create_dir(&root).unwrap();
+    unreadable(is_gone(&root, ID));
+    std::fs::create_dir_all(root.join(VAULT_CHATS_DIR)).unwrap();
+    std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(root.join(LOST_AND_FOUND)).unwrap();
+    unreadable(is_gone(&root, ID));
+
+    // back again
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    assert!(!is_gone(&root, ID).unwrap());
+
+    // the file alone is deleted: that is a deletion
+    std::fs::remove_file(find(&root, ID).unwrap().unwrap()).unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+    let missing = load(&root, ID).unwrap_err();
+    assert!(matches!(
+        confirm_gone(&root, ID, missing),
+        ChatStoreError::NotFound(_)
+    ));
+}
+
+#[test]
+fn a_folder_or_a_note_that_cannot_be_read_hides_no_deletion() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, Some("Projects/Demo"), "Plan", 1), None).unwrap();
+    let path = find(&root, ID).unwrap().unwrap();
+    for locked in [
+        path.parent().unwrap().to_path_buf(),
+        root.join("Projects"),
+        path.clone(),
+    ] {
+        forget_location(&root, ID);
+        let Some(_locked) = Locked::new(&locked) else {
+            return;
+        };
+        unreadable(is_gone(&root, ID));
+        // a copy that is there is never taken for none; a folder on the way says nothing about it
+        if locked != root.join("Projects") {
+            unreadable(find_readable(&root, ID));
+        }
+    }
+    assert!(!is_gone(&root, ID).unwrap());
+    assert_eq!(find_readable(&root, ID).unwrap(), Some(path));
+    assert_eq!(find_readable(&root, ID2).unwrap(), None);
+}
+
+/// The walk that did not look everywhere is no proof that a note is nowhere.
+#[test]
+fn a_chat_below_what_the_walk_reaches_is_not_gone() {
+    let deep = |root: &Path, below: usize| {
+        let mut dir = root.to_path_buf();
+        for _ in 0..below {
+            dir.push("d");
+        }
+        dir.join(PROJECT_CHATS_DIR)
+    };
+    for (below, found) in [(MAX_WALK_DEPTH, true), (MAX_WALK_DEPTH + 1, false)] {
+        let (_d, root) = vault();
+        let chats = deep(&root, below);
+        std::fs::create_dir_all(&chats).unwrap();
+        let name = format!("2026-01-01-plan-{}.md", id8(ID));
+        std::fs::write(chats.join(name), note(ID, None, "Plan", 1)).unwrap();
+        if found {
+            assert!(!is_gone(&root, ID).unwrap());
+        } else {
+            unreadable(is_gone(&root, ID));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_whose_name_is_not_utf_8_hides_no_deletion() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_d, root) = vault();
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"pro\xffject"));
+    std::fs::create_dir(&odd).unwrap();
+    unreadable(is_gone(&root, ID));
+    // a hidden one is no place for a chat
+    let hidden = root.join(std::ffi::OsStr::from_bytes(b".pro\xffject"));
+    std::fs::rename(&odd, hidden).unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+}
+
+/// Many chats are looked for in one walk, each with its own answer.
+#[test]
+fn one_walk_answers_for_every_chat() {
+    let (_d, root) = vault();
+    let (gone, broken) = (
+        "aaaaaaaa-0000-4000-8000-000000000003",
+        "bbbbbbbb-0000-4000-8000-000000000004",
+    );
+    save(&root, ID, &note(ID, None, "Plan", 1), None).unwrap();
+    save(
+        &root,
+        ID2,
+        &note(ID2, Some("Projects/Demo"), "Plan", 1),
+        None,
+    )
+    .unwrap();
+    let chats = root.join("Projects/Demo").join(PROJECT_CHATS_DIR);
+    let name = format!("2026-01-01-plan-{}.md", id8(broken));
+    std::fs::write(chats.join(name), "no chat note").unwrap();
+    for id in [ID, ID2] {
+        forget_location(&root, id);
+    }
+    WALKS.set(0);
+    let places = whereabouts(&root, &[ID, gone, ID2, broken, "not an id"]);
+    assert_eq!(WALKS.get(), 1);
+    assert!(
+        matches!(
+            &places[..],
+            [
+                Whereabouts::At(_),
+                Whereabouts::Gone,
+                Whereabouts::At(_),
+                Whereabouts::Unknown(ChatStoreError::Io(_)),
+                Whereabouts::Unknown(ChatStoreError::Invalid(_)),
+            ]
+        ),
+        "{places:?}"
+    );
+}
+
+/// The walk-limit warning is told once until a walk fits again, and then told again on a new stop.
+#[test]
+fn a_walk_that_stops_being_too_large_is_told_again_after_succeeding() {
+    let (_d, root) = vault();
+    // a walk that hits the limit records the warning
+    WALK_LIMIT.set(Some(1));
+    let _ = all_chat_dirs(&root);
+    assert!(WALK_TOLD.has(&root), "the stop is told");
+    assert!(!WALK_TOLD.first(&root), "once while it keeps stopping");
+    // a walk that finishes clears it, so a later stop is told again
+    WALK_LIMIT.set(Some(usize::MAX));
+    let _ = all_chat_dirs(&root);
+    assert!(
+        !WALK_TOLD.has(&root),
+        "a successful walk clears the warning"
+    );
+    WALK_LIMIT.set(Some(1));
+    assert!(WALK_TOLD.first(&root), "a later stop is told again");
+    WALK_LIMIT.set(None);
+    WALK_TOLD.over(&root);
+}
+
+/// A fresh vault holds nothing but chats. It is still the folder they were seen in, so a deletion
+/// is one, whoever made it; the mount point of an unplugged disk is another folder.
+#[test]
+fn a_deleted_chat_is_gone_in_a_vault_with_nothing_else() {
+    a_fresh_vault_tells_a_deletion_from_an_unplugged_disk();
+}
+
+/// The same on a file system that keeps no creation time (a container's bind mount can be on one).
+#[test]
+fn a_deleted_chat_is_gone_where_no_creation_time_is_kept() {
+    let _none = vault_identity::NoCreationTime::new();
+    a_fresh_vault_tells_a_deletion_from_an_unplugged_disk();
+}
+
+/// A link that took the place of the vault shows what it leads to, not the vault.
+#[test]
+fn a_link_in_the_place_of_the_vault_proves_no_deletion() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, None, "Plan", 1), None).unwrap();
+    std::fs::write(root.join("Welcome.md"), "hello").unwrap();
+    vault_is_readable(&root).unwrap();
+    let moved = root.with_extension("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &root).unwrap();
+    unreadable(vault_is_readable(&root));
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+}
+
+fn a_fresh_vault_tells_a_deletion_from_an_unplugged_disk() {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    // nothing was ever seen here
+    unreadable(is_gone(&root, ID));
+    for id in [ID, ID2] {
+        save(&root, id, &note(id, None, "Plan", 1), None).unwrap();
+    }
+    let expected = ExpectedWriter::at(None, None);
+    action_with(
+        &root,
+        ID,
+        ChatAction::Delete,
+        None,
+        true,
+        &expected,
+        None,
+        &Quiet,
+    )
+    .unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+
+    // the disk goes away: no chat is written into the folder it leaves behind, where it would be
+    // hidden when the disk comes back
+    let away = root.with_extension("unplugged");
+    std::fs::rename(&root, &away).unwrap();
+    unreadable(is_gone(&root, ID2));
+    let other = "cccccccc-0000-4000-8000-000000000003";
+    let new_chat = || save(&root, other, &note(other, None, "Plan", 1), None);
+    unreadable(new_chat());
+    std::fs::create_dir(&root).unwrap();
+    unreadable(is_gone(&root, ID2));
+    unreadable(new_chat());
+    unreadable(is_gone(&root, ID2));
+    // nothing at all was made in it
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    new_chat().unwrap();
+    assert!(!is_gone(&root, ID2).unwrap());
+    std::fs::remove_file(find(&root, ID2).unwrap().unwrap()).unwrap();
+    assert!(is_gone(&root, ID2).unwrap());
+}
+
+/// What Writer deleted itself is proof on its own, and only until the chat is written again.
+#[test]
+fn a_chat_writer_deleted_stays_gone_while_the_vault_is_away() {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    save(&root, ID, &note(ID, None, "Plan", 1), None).unwrap();
+    let expected = ExpectedWriter::at(None, None);
+    let delete = ChatAction::Delete;
+    action_with(&root, ID, delete, None, true, &expected, None, &Quiet).unwrap();
+    let away = root.with_extension("unplugged");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(is_gone(&root, ID).unwrap());
+
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    save(&root, ID, &note(ID, None, "Plan", 2), None).unwrap();
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    unreadable(is_gone(&root, ID));
+}
+
+/// An error printed with `{:?}` carries its text, and that can be a path or a title: the features
+/// that log about chats on a server name the reason instead.
+#[test]
+fn no_log_line_of_the_server_prints_a_whole_error() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    let mut dirs: Vec<PathBuf> = [
+        "../features/server/rust",
+        "../features/gateway/rust",
+        "src/control",
+        "src/serve",
+    ]
+    .iter()
+    .map(|d| base.join(d))
+    .collect();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.len() > 20, "{}", files.len());
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for macro_name in ["error", "warn", "info", "debug", "trace"] {
+            for (at, _) in text.match_indices(&format!("log::{macro_name}!(")) {
+                let statement = text[at..].split(");\n").next().unwrap();
+                let line = text[..at].lines().count();
+                assert!(!statement.contains(":?}"), "{}:{line}", path.display());
+            }
+        }
+    }
 }

@@ -1,0 +1,5 @@
+{
+  "ownershipRefused": "the chat was handed off to another owner",
+  "handoffInProgress": "a handoff is in progress for this chat",
+  "notFound": "this chat note no longer exists"
+}

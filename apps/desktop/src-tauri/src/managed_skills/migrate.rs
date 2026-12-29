@@ -53,11 +53,6 @@ pub struct Cleanup {
 /// How a file that is not exactly what this version installs reaches the Trash.
 pub type Trash<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
-/// The OS Trash.
-pub fn system_trash(path: &Path) -> Result<(), String> {
-    trash::delete(path).map_err(|e| e.to_string())
-}
-
 /// Remove every Writer-marked skill folder under the vault's two skills roots, whatever its
 /// version (see the module doc for what stays). Errors are per folder, in the counts; the
 /// function itself only fails when `root` is not an openable directory.
@@ -100,8 +95,8 @@ fn cleanup_locked(root: std::path::PathBuf, trash: Trash<'_>) -> Cleanup {
         let step = v
             .confine(&real)
             .and_then(|abs| {
-                let text =
-                    std::fs::read_to_string(abs.join(SKILL_FILE)).map_err(|e| e.to_string())?;
+                let text = crate::vault_ops::read_text(&abs.join(SKILL_FILE))
+                    .map_err(|e| e.to_string())?;
                 let marker = parse_marker(&text).ok_or("the marker is gone")?;
                 Ok((abs, marker))
             })
@@ -121,7 +116,7 @@ fn cleanup_locked(root: std::path::PathBuf, trash: Trash<'_>) -> Cleanup {
                     if crate::fs_entry::symlink_in_path(&v.root, parent_rel).is_none()
                         && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
                     {
-                        let _ = std::fs::remove_file(at);
+                        let _ = crate::open_folder::remove(&at);
                     }
                 }
             }
@@ -171,7 +166,9 @@ pub enum Outcome {
 /// lock, right before acting (`install_on`), so the last setting wins whichever window or thread
 /// got here first, then sync (on) or clean (off). `held` are the skills of features that are off.
 pub fn run_job(data_dir: &Path, root: &Path, held: &[&str], job: Job) -> Result<Outcome, String> {
-    run_job_with(data_dir, root, held, job, &system_trash)
+    run_job_with(data_dir, root, held, job, &|p| {
+        crate::open_folder::trash_in(root, p)
+    })
 }
 
 /// [`run_job`] with the Trash injected.

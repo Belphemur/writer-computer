@@ -1,0 +1,53 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Delegate.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": null,
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906724123,
+    "updatedAt": 1794906726123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Delegate."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u0",
+      "at": 1794906724123,
+      "text": "Delegate."
+    },
+    {
+      "role": "assistant",
+      "id": "m-u0-a",
+      "at": 1794906724223,
+      "text": "Delegating.",
+      "tools": [
+        {
+          "id": "toolu_wk",
+          "tool": "Agent",
+          "input": {
+            "description": "Delegate"
+          },
+          "outcome": "ok",
+          "sub": {
+            "role": "worker",
+            "name": "writer-worker",
+            "model": null,
+            "status": "completed",
+            "summary": "Filled report."
+          }
+        }
+      ]
+    }
+  ]
+}

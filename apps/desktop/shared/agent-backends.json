@@ -1,0 +1,5 @@
+{
+  "$comment": "Backend facts shared by the Rust chat fold (src-tauri/src/agent/chat_fold.rs) and the web picker (features/agent/web/lib/backends.ts): the default backend id a new chat uses, and the backend ids whose chat id doubles as the CLI session id (the chat id is passed as --session-id on first start).",
+  "defaultBackendId": "claude",
+  "sessionBackendIds": ["claude"]
+}

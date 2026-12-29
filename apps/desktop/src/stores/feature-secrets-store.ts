@@ -3,9 +3,7 @@
 // secret-entry window (`enter`) and read in Rust by the feature's own native code.
 import { create } from "zustand";
 import { tauriFeatureSecretsClient, type FeatureSecretsClient } from "@/lib/feature-secrets-client";
-
-const messageOf = (e: unknown): string =>
-  (e instanceof Error ? e.message : String(e)).replace(/^IO error:\s*/i, "");
+import { secretErrorText } from "@/lib/secrets-client";
 
 interface FeatureSecretsState {
   /** Feature id -> declared keys that hold a value. */
@@ -42,7 +40,7 @@ export const useFeatureSecretsStore = create<FeatureSecretsState>((set, get) => 
       await run();
     } catch (e) {
       ok = false;
-      setError(id, messageOf(e));
+      setError(id, secretErrorText(e));
     }
     set({ busy: false });
     await get().refresh(id);
@@ -58,7 +56,7 @@ export const useFeatureSecretsStore = create<FeatureSecretsState>((set, get) => 
         const keys = await client.keysSet(id);
         set((s) => ({ keysSet: { ...s.keysSet, [id]: keys } }));
       } catch (e) {
-        setError(id, messageOf(e));
+        setError(id, secretErrorText(e));
       }
     },
     enter: async (id, key) => {
@@ -67,7 +65,7 @@ export const useFeatureSecretsStore = create<FeatureSecretsState>((set, get) => 
         await client.openEntry(id, key);
         return true;
       } catch (e) {
-        setError(id, messageOf(e));
+        setError(id, secretErrorText(e));
         return false;
       }
     },

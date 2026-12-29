@@ -140,7 +140,10 @@ export type OpencodeStatus = {
 	 *  advice).
 	 */
 	minEnforced: boolean,
-	/**  Why the version is refused (`None`: supported or unknown), decided by `server::version_issue`. */
+	/**
+	 *  Why the version is refused (`None`: supported or unknown), classified from the one
+	 *  `VersionPolicy` wording (`driver::version_policy_for`).
+	 */
 	versionIssue?: VersionIssue | null,
 	/**
 	 *  Whether the user's own OpenCode config is loaded in this window's server (`None`: no server

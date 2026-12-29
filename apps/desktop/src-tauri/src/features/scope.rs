@@ -31,6 +31,7 @@
 //! The scope is Tauri-free except for [`FeatureScope::listen`]; the agent's pure core only sees
 //! [`Spawner`] and [`CancelToken`].
 
+use crate::spawn_identity::{send_signal, SpawnIdentity};
 use crate::watcher::{self, ObserverHandle, PathObserver};
 use parking_lot::{Condvar, Mutex};
 use std::any::{Any, TypeId};
@@ -171,6 +172,7 @@ pub struct Spawner {
     spawn: Arc<SpawnFn>,
     process: Arc<ProcessFn>,
     token: CancelToken,
+    identity: Option<Arc<SpawnIdentity>>,
 }
 
 impl Spawner {
@@ -199,7 +201,14 @@ impl Spawner {
             spawn: Arc::clone(&self.spawn),
             process: Arc::clone(&self.process),
             token,
+            identity: self.identity.clone(),
         }
+    }
+
+    /// The host spawn identity this spawner carries (`None` on the desktop): agent children run
+    /// with these uid/gid and environment overrides, and their capability sets cleared.
+    pub fn identity(&self) -> Option<Arc<SpawnIdentity>> {
+        self.identity.clone()
     }
 
     /// An interruptible sleep (`false`: the scope stopped, do not go on).
@@ -215,12 +224,24 @@ impl Spawner {
             spawn: Arc::new(|_, _| Err(io::Error::other("this test starts no thread"))),
             process: Arc::new(|_| Err(io::Error::other("this test starts no process"))),
             token: CancelToken::default(),
+            identity: None,
         }
     }
 
     /// Plain threads and a token that never fires: for the CLI, which has no feature host, and
     /// for tests of a pure core. Never used by the app.
     pub fn detached() -> Self {
+        Self::detached_with_identity(None)
+    }
+
+    /// A detached spawner that applies `identity` to every child it starts (the host's
+    /// `agents.install` / probes / `opencode auth import` runners).
+    pub fn for_host(identity: Arc<SpawnIdentity>) -> Self {
+        Self::detached_with_identity(Some(identity))
+    }
+
+    fn detached_with_identity(identity: Option<Arc<SpawnIdentity>>) -> Self {
+        let for_child = identity.clone();
         Self {
             spawn: Arc::new(|name, f| {
                 let token = CancelToken::default();
@@ -229,47 +250,66 @@ impl Spawner {
                     .spawn(move || f(token))
                     .map(drop)
             }),
-            process: Arc::new(|cmd| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    cmd.process_group(0);
+            process: Arc::new({
+                let identity = for_child.clone();
+                move |cmd| {
+                    if let Some(id) = &for_child {
+                        id.apply(cmd);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        cmd.process_group(0);
+                    }
+                    let child = cmd.spawn()?;
+                    let cell = Arc::new(ChildCell {
+                        pid: child.id(),
+                        done: AtomicBool::new(false),
+                        identity: identity.clone(),
+                    });
+                    Ok(ScopedChild { child, cell })
                 }
-                let child = cmd.spawn()?;
-                let cell = Arc::new(ChildCell {
-                    pid: child.id(),
-                    done: AtomicBool::new(false),
-                });
-                Ok(ScopedChild { child, cell })
             }),
             token: CancelToken::default(),
+            identity,
         }
     }
 }
 
 // ---------- processes ----------
 
+/// How long a kill waits for the child to be reaped before it gives up (a kill that could not
+/// be delivered, e.g. EPERM without the helper, must never hang the caller or the scope stop).
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
 #[cfg(unix)]
-fn kill_group(pid: u32) {
-    // SAFETY: signals the process group of a child this scope started with `process_group(0)`
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+fn kill_group(pid: u32, identity: Option<&SpawnIdentity>) {
+    // The group id is the child's pid (`process_group(0)`); the helper signals the whole group
+    // as the agent uid on the host. A group that cannot be signalled still leaves the child, which
+    // is killed itself: nobody waits for one that was told nothing.
+    let pid = pid as i32;
+    if let Err(e) = send_signal(identity, -pid, libc::SIGKILL) {
+        log::warn!("could not kill the process group of child {pid}: {e}");
+        if let Err(e) = send_signal(identity, pid, libc::SIGKILL) {
+            log::warn!("could not kill child {pid}: {e}");
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
+fn kill_group(_pid: u32, _identity: Option<&SpawnIdentity>) {}
 
 struct ChildCell {
     pid: u32,
     /// Reaped or dropped: its group id may be reused, so it is never signalled again.
     done: AtomicBool,
+    identity: Option<Arc<SpawnIdentity>>,
 }
 
 impl ChildCell {
     fn kill(&self) {
         if !self.done.load(Ordering::SeqCst) {
-            kill_group(self.pid);
+            kill_group(self.pid, self.identity.as_deref());
         }
     }
 }
@@ -327,11 +367,36 @@ impl ScopedChild {
         Ok(status)
     }
 
-    /// Kills the whole group and reaps the child.
+    /// Kills the whole group and reaps the child, waiting at most [`KILL_WAIT`] for the exit so
+    /// an undeliverable signal (EPERM) never hangs the caller or the scope stop; the failure is
+    /// logged by the group kill.
     pub fn kill(&mut self) {
         self.cell.kill();
-        let _ = self.child.kill();
-        let _ = self.wait();
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + KILL_WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.cell.done.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    log::warn!(
+                        "child {} did not exit within {}s of the kill",
+                        self.cell.pid,
+                        KILL_WAIT.as_secs()
+                    );
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -368,6 +433,7 @@ struct Parts {
 struct Inner {
     id: String,
     token: CancelToken,
+    identity: Option<Arc<SpawnIdentity>>,
     /// Runs a scope thread under `features::guard`; `None` in tests of the scope itself.
     wrap: Option<Wrap>,
     stopped: AtomicBool,
@@ -390,10 +456,20 @@ impl FeatureScope {
         Self(Arc::new(Inner {
             id: id.to_string(),
             token: CancelToken::default(),
+            identity: None,
             wrap,
             stopped: AtomicBool::new(false),
             parts: Mutex::new(Parts::default()),
         }))
+    }
+
+    /// Attach the host spawn identity to every child this scope starts (before the scope is
+    /// shared: the lifecycle calls this right after [`FeatureScope::new`]).
+    pub fn with_spawn_identity(mut self, identity: Option<Arc<SpawnIdentity>>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.identity = identity;
+        }
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -463,6 +539,7 @@ impl FeatureScope {
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
         Spawner {
             token: self.0.token.clone(),
+            identity: self.0.identity.clone(),
             spawn: Arc::new({
                 let weak = weak.clone();
                 move |name, f| match weak.upgrade() {
@@ -484,6 +561,9 @@ impl FeatureScope {
         if self.is_stopped() {
             return Err(refused(&self.0.id));
         }
+        if let Some(identity) = &self.0.identity {
+            identity.apply(cmd);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -493,6 +573,7 @@ impl FeatureScope {
         let cell = Arc::new(ChildCell {
             pid: child.id(),
             done: AtomicBool::new(false),
+            identity: self.0.identity.clone(),
         });
         parts.processes.retain(|c| !c.done.load(Ordering::SeqCst));
         parts.processes.push(Arc::clone(&cell));
@@ -875,6 +956,31 @@ mod tests {
         assert!(s2.live_counts().is_empty());
         // SAFETY: signal 0 only checks that the process exists
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child is reaped");
+    }
+
+    /// A group that cannot be signalled is no reason to leave the child: it is killed itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_whose_group_cannot_be_signalled_is_killed_itself() {
+        use std::os::unix::process::CommandExt;
+        let s = scope();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("20");
+        // SAFETY: getpgrp has no precondition, and the hook only calls setpgid, which is
+        // async-signal-safe. It runs after the child got its own group and takes it back to the
+        // one of this process, so no group has the child's id.
+        unsafe {
+            let ours = libc::getpgrp();
+            cmd.pre_exec(move || match libc::setpgid(0, ours) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            });
+        }
+        let mut child = s.process(&mut cmd).unwrap();
+        // SAFETY: signal 0 only checks that the group exists
+        assert_ne!(unsafe { libc::kill(-(child.id() as i32), 0) }, 0);
+        child.kill();
+        assert!(child.try_wait().unwrap().is_some(), "the child lives on");
     }
 
     #[test]

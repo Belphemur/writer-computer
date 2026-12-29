@@ -145,7 +145,7 @@ pub struct Question {
 /// The user's answer to one question: the labels of the chosen options and, for "Other", the
 /// typed text, each as one entry (several in a multi-select).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuestionAnswer {
     pub question: String,
     pub answers: Vec<String>,
@@ -484,6 +484,10 @@ pub enum AgentEvent {
         result: Option<String>,
         session_id: Option<String>,
         errors: Vec<String>,
+        /// The change record's turn id when the turn touched vault files, matching the following
+        /// `TurnChanges` summary; the gateway pairs a late `TurnChanges` exactly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
     Error {
         kind: AgentErrorKind,
@@ -1131,6 +1135,12 @@ pub struct ChatSummary {
     pub branch_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branched_at: Option<i64>,
+    /// Ownership keys of the chat note (spec `SPECs/server-mode-spec.md` 3.1); absent on legacy
+    /// notes and on notes the pane has not claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_epoch: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
@@ -1417,6 +1427,7 @@ mod tests {
                 result: None,
                 session_id: None,
                 errors: vec!["e".into()],
+                turn_id: None,
             },
             AgentEvent::Error {
                 kind: AgentErrorKind::BinaryNotFound,
@@ -1723,6 +1734,8 @@ mod tests {
             parent_id: Some("p".into()),
             branch_message: Some("m1".into()),
             branched_at: Some(5),
+            owner: Some("dev-a".into()),
+            owner_epoch: Some(2),
         });
         round_trip(&ProjectInfo {
             path: "Projects/Demo".into(),

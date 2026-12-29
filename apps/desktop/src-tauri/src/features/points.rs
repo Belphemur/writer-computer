@@ -12,8 +12,9 @@
 //!   other contributors. The owner is not checked: an owner that emits is running, and one that
 //!   is being switched off or has failed still announces the end of what it was doing (the
 //!   agent's `turn-finished` after its stop), which a contributor must hear.
-//! - The registry is [`Points`], managed app state (one per `AppHandle`, so a test app never
-//!   sees another's contributors). The owner's core is Tauri-free and is handed a `Points` clone
+//! - The registry is [`Points`], owned by [`Features`] (the composition root's runtime, managed as
+//!   `Arc<Features>` on desktop and owned directly by the headless host, so a test app never sees
+//!   another's contributors). The owner's core is Tauri-free and is handed a `Points` clone
 //!   at construction (`AgentSessions::with_spawner`); it calls [`Points::emit`].
 //! - Contributors run in id order, never in registration order. A handler must be quick or hand
 //!   its work to a thread of its own; an owner that wants a handler to finish before it goes on
@@ -30,12 +31,12 @@
 //! Transforms and services of the ADR are not built yet: they land with their first user, in this
 //! file, without changing this API.
 
-use super::{guard, is_live, Boundary};
+use super::runtime::Features;
+use super::{Boundary, Host};
 use parking_lot::RwLock;
 use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, Runtime};
 
 /// A named hook, typed by its arguments. Declared by the owner (`id` is `<owner>.<point>`).
 pub struct Point<A: 'static> {
@@ -80,7 +81,8 @@ struct Entry {
     handler: Box<dyn Any + Send + Sync>,
 }
 
-/// The contributions of one app. Cloning shares them. Managed by `features::install`.
+/// The contributions of one app. Cloning shares them. Owned by `Features` (the composition root's
+/// runtime).
 #[derive(Clone, Default)]
 pub struct Points(Arc<RwLock<Vec<Entry>>>);
 
@@ -176,25 +178,32 @@ impl Points {
 /// Registering twice for one point and contributor replaces the first, so a repeated `start`
 /// never doubles a reaction. The lifecycle retracts a feature's contributions when it stops
 /// (`lifecycle::release`).
-pub fn extend<R: Runtime, A: 'static>(
-    app: &AppHandle<R>,
+pub fn extend<A: 'static>(
+    host: &dyn Host,
     point: &'static Point<A>,
     contributor: &'static str,
     handler: impl Fn(&A) + Send + Sync + 'static,
 ) {
-    let Some(points) = app.try_state::<Points>() else {
+    let Some(points) = host.points() else {
         log::warn!("feature {contributor}: points are not installed");
         return;
     };
     let wrapped: Handler<A> = {
-        let app = app.clone();
+        let host = host.clone_host();
         Arc::new(move |args: &A| {
-            if !is_live(&app, contributor) {
+            if !super::is_live_host(&*host, contributor) {
                 return;
             }
-            let _ = guard(&app, contributor, Boundary::Hook(point.id), || {
-                handler(args)
-            });
+            let Some(features) = host.features() else {
+                return;
+            };
+            let _ = super::guard_with(
+                &features,
+                &*host,
+                contributor,
+                Boundary::Hook(point.id),
+                || handler(args),
+            );
         })
     };
     points.add(point.id, contributor, wrapped);
@@ -205,25 +214,30 @@ pub fn extend<R: Runtime, A: 'static>(
 /// panic fails the contributor and counts as no answer), replaced when registered twice and
 /// retracted when the feature stops. `answer` may block briefly: the owner asks from a thread that
 /// may (its contract says which).
-pub fn provide<R: Runtime, A: 'static, T: 'static>(
-    app: &AppHandle<R>,
+pub fn provide<A: 'static, T: 'static>(
+    host: &dyn Host,
     provider: &'static Provider<A, T>,
     contributor: &'static str,
     answer: impl Fn(&A) -> Option<T> + Send + Sync + 'static,
 ) {
-    let Some(points) = app.try_state::<Points>() else {
+    let Some(points) = host.points() else {
         log::warn!("feature {contributor}: points are not installed");
         return;
     };
     let wrapped: Answerer<A, T> = {
-        let app = app.clone();
+        let host = host.clone_host();
         Arc::new(move |args: &A| {
-            if !is_live(&app, contributor) {
+            if !super::is_live_host(&*host, contributor) {
                 return None;
             }
-            guard(&app, contributor, Boundary::Hook(provider.id), || {
-                answer(args)
-            })
+            let features = host.features()?;
+            super::guard_with(
+                &features,
+                &*host,
+                contributor,
+                Boundary::Hook(provider.id),
+                || answer(args),
+            )
             .ok()
             .flatten()
         })
@@ -232,10 +246,9 @@ pub fn provide<R: Runtime, A: 'static, T: 'static>(
 }
 
 /// Drops what feature `contributor` extended: its stop releases it.
-pub(super) fn retract<R: Runtime>(app: &AppHandle<R>, contributor: &str) {
-    if let Some(points) = app.try_state::<Points>() {
-        points.retract(contributor);
-    }
+#[allow(dead_code)]
+pub(super) fn retract(features: &Features, contributor: &str) {
+    features.points.retract(contributor);
 }
 
 #[cfg(test)]

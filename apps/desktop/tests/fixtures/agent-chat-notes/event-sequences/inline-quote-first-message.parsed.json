@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Reset the plan",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906728123,
+    "updatedAt": 1794906728123,
+    "turns": 0,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "> [from @Notes/a.md, lines 1-2]\n> quoted first line\n> second line\n\nReset the plan",
+      "unsent": true
+    }
+  ]
+}

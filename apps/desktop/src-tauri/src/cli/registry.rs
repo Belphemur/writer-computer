@@ -968,7 +968,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Content",
         "Move a file to the trash",
         &[FILE, PATH],
-        &[("permanent", "delete for good instead of using the trash")],
+        &[("permanent", "delete for good on the desktop; a headless host keeps it in .writer/trash")],
         NO_FORMATS,
         None,
         destroys,
@@ -1830,5 +1830,5 @@ fn help(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
 }
 
 fn version(_: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    Ok(format!("writer {}\n", crate::writer_cli::VERSION))
+    Ok(format!("writer {}\n", crate::version::build_version()))
 }

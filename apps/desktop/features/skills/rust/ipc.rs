@@ -507,6 +507,7 @@ async fn asked_of(
 /// python feature live: `Host::feature_live`, `features::is_live`, not failed; its scope
 /// started, which owns the run). Blocking: the engine may probe the machine.
 fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
+    let python_spawner = host.python_spawner();
     let offered = host.data_dir().is_some_and(|dir| {
         write::python_offered(&dir, |_| {
             // the engine holds its sandbox: what it runs with is what is asked
@@ -516,12 +517,13 @@ fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
                     find: &*e.find,
                     env: &e.env,
                     data_dir: &e.data_dir,
+                    spawner: python_spawner.as_ref(),
                 };
                 crate::pysandbox::skill_code_runs(&m, || true)
             })
         })
     });
-    let running = host.feature_live("python") && host.python_spawner().is_some();
+    let running = host.feature_live("python") && python_spawner.is_some();
     write::python_route(offered, running)
 }
 
@@ -1619,10 +1621,17 @@ pub(crate) mod tests {
             (dir, host, skill)
         }
 
+        /// The app asks once whether a python starts. Asked before the call, that first start, which
+        /// takes seconds while other tests start programs too, is no part of the call's time.
+        fn python_started(h: &ScriptHost) {
+            let _ = (0..3).any(|_| python_route(h) != write::PythonRoute::Edits);
+        }
+
         fn update_call(
             h: &Arc<ScriptHost>,
             extra: Value,
         ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
+            python_started(h);
             let mut args = json!({
                 "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_update",
                 "name": "tool",
@@ -1842,10 +1851,14 @@ pub(crate) mod tests {
         #[test]
         fn a_card_after_a_long_script_waits_within_the_command_and_a_late_approval_writes() {
             let (_d, h, skill) = script_host(true);
-            let limit = Duration::from_secs(8);
+            // the script gets 25 of the command's 32 s (5 stay for the answer, `Budget`): on a Mac
+            // a program takes half a second to start, and many seconds while the other tests of
+            // this module start theirs. `sleep` is the only one it starts; the edit is the shell's.
+            let limit = Duration::from_secs(32);
+            python_started(&h);
             let started = Instant::now();
-            let code = "sleep 1\nsed 's/Second line./Late line./' SKILL.md > t && mv t SKILL.md";
-            let call = update_call_within(&h, json!({ "code": code, "timeout": "2" }), limit);
+            let code = "sleep 1\nnew=$(while IFS= read -r l; do [ \"$l\" = 'Second line.' ] && l='Late line.'; echo \"$l\"; done < SKILL.md)\nprintf '%s\\n' \"$new\" > SKILL.md";
+            let call = update_call_within(&h, json!({ "code": code, "timeout": "25" }), limit);
             let v = call.join().unwrap().expect("answered before the deadline");
             assert!(started.elapsed() < limit, "{:?}", started.elapsed());
             let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
@@ -2150,21 +2163,8 @@ pub(crate) mod tests {
                     .unwrap()
                     .unwrap(),
             );
-            // the store is the process's, shared with tests running beside this one: a card their
-            // cards pushed out (past the store's own bound) is gone, and then one run again is
-            // right; the card itself is the repeat's, with no run
-            let runs = std::fs::read_to_string(&count).unwrap();
-            if again == id {
-                assert_eq!(runs, "run\n", "the same card, one run");
-            } else {
-                assert!(
-                    review::global()
-                        .get(&id, &h.wait.vault, Some("chat-w"), Instant::now())
-                        .is_err(),
-                    "a second card only for a card the store let go"
-                );
-                assert_eq!(runs, "run\nrun\n", "one run again");
-            }
+            assert_eq!(again, id, "the same card");
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n", "one run");
         }
 
         /// A script's card is its own: not the card of the same change given whole, nor of
@@ -2248,6 +2248,19 @@ pub(crate) mod tests {
             let py = d2.path().join("engine/tools/bin/python3");
             std::fs::write(&py, "#!/bin/sh\nexit 1\n").unwrap();
             assert_eq!(python_route(&*h2), write::PythonRoute::Edits);
+        }
+
+        /// The machine test probes the interpreter on the host's `python_spawner` (Machine
+        /// `spawner` is set), not a detached spawner: stopping the Python scope makes the probe
+        /// fail and the route fall back to edits.
+        #[test]
+        fn python_route_probes_on_the_host_python_spawner() {
+            let (_d1, active, _) = script_host(true);
+            assert_eq!(python_route(&*active), write::PythonRoute::Code);
+            let (_d2, stopped, _) = script_host(true);
+            let scope = stopped.scope.clone().expect("python scope");
+            scope.shutdown(std::time::Duration::from_secs(1));
+            assert_eq!(python_route(&*stopped), write::PythonRoute::Edits);
         }
 
         #[test]
@@ -2551,7 +2564,7 @@ pub(crate) mod tests {
             );
             struct Yes;
             impl crate::secret_confirm::Confirm for Yes {
-                fn confirm(&self, _: &str, _: &str) -> bool {
+                fn confirm(&self, _: &str, _: &str, _: &str) -> bool {
                     true
                 }
             }

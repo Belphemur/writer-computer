@@ -22,6 +22,7 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 import { AgentPane } from "@features/agent/web/components/agent-pane";
+import { placeholder } from "@features/agent/web/components/composer";
 import { ErrorCard } from "@features/agent/web/components/error-card";
 import { PermissionCard } from "@features/agent/web/components/permission-card";
 import { PinnedStack } from "@features/agent/web/components/pinned-stack";
@@ -29,6 +30,7 @@ import type { Chat } from "@features/agent/web/hooks/use-agent";
 import { FIXTURE_ID, registerFixtureBackend } from "@features/agent/tests/helpers/fixture-backend";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
+  CHAT_OWNERSHIP_REFUSED_NOTICE,
   configureAgentRuntimeForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
@@ -132,6 +134,15 @@ describe("AgentPane", () => {
     expect(ta.getAttribute("aria-multiline")).toBe("true");
     expect(ta.getAttribute("aria-label")).toBe("Message the agent");
     expect(document.activeElement).toBe(ta);
+  });
+
+  it("shows the read-only placeholder after an ownership refusal", () => {
+    const refused = {
+      ...createChat("refused"),
+      state: "ended" as const,
+      ownershipRefused: true,
+    };
+    expect(placeholder(refused, false)).toBe(CHAT_OWNERSHIP_REFUSED_NOTICE);
   });
 
   it("renders nothing while closed", async () => {

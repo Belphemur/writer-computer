@@ -3456,7 +3456,7 @@ mod secrets {
         });
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let layered = crate::pysandbox::Engine::system(data.path().to_path_buf())
+        let layered = crate::pysandbox::Engine::system(data.path().to_path_buf(), None)
             .unwrap()
             .layer_for(&dir.path().canonicalize().unwrap())
             != crate::pysandbox::Layer::Mounts;

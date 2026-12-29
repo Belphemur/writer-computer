@@ -197,6 +197,7 @@ fn a_staged_root_runs_on_python_never_through_uv() {
             find: &uv_only,
             env: &[],
             data_dir: data.path(),
+            spawner: None,
         }
     ));
 }
@@ -208,6 +209,7 @@ fn starts(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>, data: &Pa
         find,
         env: &[],
         data_dir: data,
+        spawner: None,
     })
 }
 
@@ -257,6 +259,7 @@ fn a_staged_root_needs_a_python_that_starts_and_never_replaces_the_setting() {
             find: &finds(&in_home),
             env: &env,
             data_dir: &data,
+            spawner: None,
         }
     ));
     let inner = data.join("inner");

@@ -39,4 +39,4 @@ const a = 1;
 
 <!-- writer:tools [{"id":"toolu_1","tool":"Bash","input":{"command":"ls -la"},"outcome":"ok"},{"id":"toolu_2","tool":"Write","input":{"file_path":"a\u003cb\u003e.md"},"outcome":"rejected"}] -->
 
-<!-- writer:changes {"turnId":"t19a2f01","bash":true,"files":[{"path":"Plan.md","status":"modified","added":3,"removed":1},{"path":"New \u003cnote\u003e.md","status":"added","added":12,"removed":0},{"path":"b.md","status":"renamed","added":0,"removed":0,"oldPath":"a.md"},{"path":"logo.png","status":"modified","added":0,"removed":0,"noDiff":true}]} -->
+<!-- writer:changes {"turnId":"t19a2f01","files":[{"path":"Plan.md","status":"modified","added":3,"removed":1},{"path":"New \u003cnote\u003e.md","status":"added","added":12,"removed":0},{"path":"b.md","status":"renamed","added":0,"removed":0,"oldPath":"a.md"},{"path":"logo.png","status":"modified","added":0,"removed":0,"noDiff":true}],"bash":true} -->

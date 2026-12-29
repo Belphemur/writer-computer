@@ -36,6 +36,7 @@
     "jxl"
   ],
   "documentExtensions": ["pdf"],
+  "wikilinkBreakers": ["[", "]", "|", "#", "^"],
   "documentMaxBytes": 268435456,
   "defaultFolder": "./attachments",
   "maxFileBytes": 26214400,

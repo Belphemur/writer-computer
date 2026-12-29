@@ -1,34 +1,20 @@
 //! Tauri wrappers around [`crate::index`]. The index itself is Tauri-free so
-//! the `writer` CLI can share it; this file only owns the per-window
-//! registry, path authorisation, and the `index://changed` event.
+//! the `writer` CLI can share it; this file also holds the Tauri glue for the
+//! per-window index registry, path authorisation, and the `index://changed`
+//! event, while the host-neutral opener and feed take a
+//! [`crate::features::host::Host`] so `serve` can share them.
 
 use crate::error::AppError;
+use crate::features::host::{Host, TauriHost};
 use crate::index::{
     ChangeBatch, FileFilter, FilePage, Index, IndexError, IndexState, IndexStatus, MetaSelector,
     MetadataResult, OpenParams, SearchOptions, SearchPage,
 };
-use crate::state::{AppState, WorkspaceState};
-use parking_lot::Mutex;
+use crate::state::{AppState, IndexEntry, IndexRegistry, WorkspaceState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tauri::{Emitter, Manager, Runtime};
-
-struct Entry {
-    root: PathBuf,
-    epoch: u64,
-    index: Arc<Index>,
-}
-
-/// One index per window, bound to the workspace root and epoch it was opened
-/// for. A workspace switch (new epoch) replaces the entry.
-#[derive(Default)]
-pub struct IndexRegistry {
-    entries: Mutex<HashMap<String, Entry>>,
-    /// Windows with an enum auto-add already scheduled (the debounce, see [`schedule_enum_sync`]).
-    enum_sync: Mutex<std::collections::HashSet<String>>,
-}
+use tauri::{Manager, Runtime};
 
 /// Makes `index` the one of the window `label` for the vault it has open, so a test's command never
 /// opens one in the real app data folder.
@@ -38,9 +24,12 @@ pub(crate) fn use_test_index<R: Runtime>(app: &tauri::AppHandle<R>, label: &str,
     let state = app.state::<AppState>().get_or_create(label);
     let (root, epoch) = state.workspace_snapshot().unwrap();
     let index = Arc::new(index);
-    let entry = Entry { root, epoch, index };
+    let entry = IndexEntry { root, epoch, index };
     let registry = app.state::<IndexRegistry>();
-    registry.entries.lock().insert(label.to_string(), entry);
+    registry
+        .entries_lock()
+        .lock()
+        .insert(label.to_string(), entry);
 }
 
 /// How long index changes settle before enum lists are brought up to date (a burst of saves is
@@ -53,20 +42,23 @@ const ENUM_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis
 /// text values to the type's list through [`crate::property_types::sync_enum_values`] (the one
 /// write of `.writer/property-types.json`) and tells the window to reload the types. A pass
 /// with nothing to add writes nothing, so its own write never starts another.
-fn schedule_enum_sync<R: Runtime>(handle: &tauri::AppHandle<R>, label: &str) {
-    let Some(registry) = handle.try_state::<IndexRegistry>() else {
+fn schedule_enum_sync(host: &dyn Host, label: &str) {
+    let Some(registry) = host.index_registry() else {
         return;
     };
-    if !registry.enum_sync.lock().insert(label.to_string()) {
+    if !registry.enum_sync_lock().lock().insert(label.to_string()) {
         return; // a pass is already waiting
     }
-    let (handle, label) = (handle.clone(), label.to_string());
+    let host = host.clone_host();
+    let label = label.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(ENUM_SYNC_DEBOUNCE);
-        let registry = handle.state::<IndexRegistry>();
-        registry.enum_sync.lock().remove(&label);
+        let Some(registry) = host.index_registry() else {
+            return;
+        };
+        registry.enum_sync_lock().lock().remove(&label);
         let index = registry
-            .entries
+            .entries_lock()
             .lock()
             .get(&label)
             .map(|e| Arc::clone(&e.index));
@@ -81,7 +73,7 @@ fn schedule_enum_sync<R: Runtime>(handle: &tauri::AppHandle<R>, label: &str) {
         match crate::property_types::sync_enum_values(index.root(), |name| index.text_values(name))
         {
             Ok(grown) if !grown.is_empty() => {
-                let _ = handle.emit_to(label, "property-types://changed", ());
+                host.emit_to(&label, "property-types://changed", serde_json::Value::Null);
             }
             Ok(_) => {}
             Err(e) => log::warn!("enum values could not be updated: {e}"),
@@ -141,48 +133,56 @@ fn ensure_index<R: Runtime>(
     label: &str,
     state: &Arc<WorkspaceState>,
 ) -> Result<Arc<Index>, AppError> {
-    ensure_index_with(app, label, state, true)
+    let host = TauriHost::for_workspace(app);
+    ensure_index_with(&host, label, state, true)
 }
 
 /// [`ensure_index`], optionally without queueing the warm scan (the workspace
-/// bootstrap runs its own scan and waits for it).
-pub(crate) fn ensure_index_with<R: Runtime>(
-    app: &tauri::AppHandle<R>,
+/// bootstrap runs its own scan and waits for it). Host-neutral: opens the
+/// index and wires its change feed through `host` (state, data dir, events),
+/// never an `AppHandle`.
+pub(crate) fn ensure_index_with(
+    host: &dyn Host,
     label: &str,
     state: &Arc<WorkspaceState>,
     scan: bool,
 ) -> Result<Arc<Index>, AppError> {
     let (root, epoch) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
-    let registry = app.state::<IndexRegistry>();
-    let mut entries = registry.entries.lock();
+    let registry = host
+        .index_registry()
+        .ok_or_else(|| AppError::Io("the host has no index registry".into()))?;
+    // One lock scope from lookup through insert: concurrent opens for one label cannot each
+    // open the same SQLite cache, and a close cannot remove the entry between the lookup and
+    // the insert. The guard borrows the local registry, so it spans the open.
+    let mut entries = registry.entries_lock().lock();
     if let Some(e) = entries.get(label) {
         if e.root == root && e.epoch == epoch {
             return Ok(Arc::clone(&e.index));
         }
     }
+    pause_after_lookup_for_test(label);
     // Close the outgoing index first so two writers never share a database.
     if let Some(old) = entries.remove(label) {
         old.index.close();
     }
-    let app_data_dir = app
-        .path()
+    let app_data_dir = host
         .app_data_dir()
-        .map_err(|e| AppError::Io(e.to_string()))?;
-    let handle = app.clone();
+        .ok_or_else(|| AppError::Io("the host has no app data directory".into()))?;
     let event_label = label.to_string();
     let event_root = root.clone();
     // The name mirror (quick open, recents) follows the same feed as the UI.
     let names_generation = state.names.reset();
+    let host_for_change = host.clone_host();
     let on_change = Arc::new(move |batch: ChangeBatch| {
         // Drop batches from a workspace the window has since left.
-        let window = handle.state::<AppState>().get(&event_label);
+        let window = host_for_change.workspace_state(&event_label);
         let current = window.as_ref().and_then(|s| s.workspace_snapshot());
         if current.as_ref() != Some(&(event_root.clone(), epoch)) {
             return;
         }
         if let Some(window) = &window {
             if let Err(e) = window.names.apply(names_generation, &batch) {
-                log::error!("file-name mirror update failed for window {event_label}: {e}");
+                log::error!("file-name mirror update failed for {event_label}: {e}");
                 window.names.mark_stale(names_generation);
             }
         }
@@ -192,8 +192,12 @@ pub(crate) fn ensure_index_with<R: Runtime>(
             paths: batch.paths,
             full: batch.full,
         };
-        let _ = handle.emit_to(event_label.clone(), "index://changed", &payload);
-        schedule_enum_sync(&handle, &event_label);
+        host_for_change.emit_to(
+            &event_label,
+            "index://changed",
+            serde_json::to_value(&payload).unwrap_or_default(),
+        );
+        schedule_enum_sync(&*host_for_change, &event_label);
     });
     let index = Arc::new(
         Index::open(OpenParams {
@@ -214,7 +218,7 @@ pub(crate) fn ensure_index_with<R: Runtime>(
     }
     entries.insert(
         label.to_string(),
-        Entry {
+        IndexEntry {
             root,
             epoch,
             index: Arc::clone(&index),
@@ -223,11 +227,54 @@ pub(crate) fn ensure_index_with<R: Runtime>(
     Ok(index)
 }
 
+/// Test-only pause after the lookup miss while the entries lock is held (the deterministic
+/// seam for the one-writer-per-label tests).
+#[cfg(test)]
+fn pause_after_lookup_for_test(label: &str) {
+    open_pause::pause(label);
+}
+
+#[cfg(not(test))]
+fn pause_after_lookup_for_test(_label: &str) {}
+
+#[cfg(test)]
+mod open_pause {
+    use parking_lot::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send + 'static>;
+
+    static HOOKS: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+
+    /// Run `hook` once inside the next lookup miss for `label` (tests only).
+    pub(crate) fn set(label: &str, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = HOOKS.lock();
+        hooks.retain(|(l, _)| l != label);
+        hooks.push((label.to_string(), Box::new(hook)));
+    }
+
+    pub(crate) fn clear(label: &str) {
+        HOOKS.lock().retain(|(l, _)| l != label);
+    }
+
+    pub(crate) fn pause(label: &str) {
+        let hook = {
+            let mut hooks = HOOKS.lock();
+            hooks
+                .iter()
+                .position(|(l, _)| l == label)
+                .map(|i| hooks.remove(i).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// Watcher feed: forward changed absolute paths (and `.gitignore` changes as a
 /// rescan) to this window's index. Does nothing when the window has not opened
 /// an index for this workspace epoch; the next open diffs against disk.
 pub fn feed(
-    app: &tauri::AppHandle,
+    host: &dyn Host,
     label: &str,
     root: &Path,
     epoch: u64,
@@ -237,11 +284,11 @@ pub fn feed(
     if paths.is_empty() && !rescan {
         return;
     }
-    let Some(registry) = app.try_state::<IndexRegistry>() else {
+    let Some(registry) = host.index_registry() else {
         return;
     };
     let index = {
-        let entries = registry.entries.lock();
+        let entries = registry.entries_lock().lock();
         match entries.get(label) {
             Some(e) if e.root == root && e.epoch == epoch => Arc::clone(&e.index),
             _ => return,
@@ -264,8 +311,13 @@ pub fn stamp_switch_changed<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) 
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };
+    stamp_switch_changed_in(&registry, label);
+}
+
+/// [`stamp_switch_changed`] against a registry directly (the host-neutral seam).
+pub fn stamp_switch_changed_in(registry: &IndexRegistry, label: &str) {
     let entry = registry
-        .entries
+        .entries_lock()
         .lock()
         .get(label)
         .map(|e| (e.root.clone(), Arc::clone(&e.index)));
@@ -278,14 +330,21 @@ pub fn stamp_switch_changed<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) 
 }
 
 /// A window closed: stop its index (off-thread; joining waits for the writer).
-pub fn stop_window(app: &tauri::AppHandle, label: &str) {
+pub fn stop_window<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     let Some(registry) = app.try_state::<IndexRegistry>() else {
         return;
     };
-    let removed = registry.entries.lock().remove(label);
-    if let Some(entry) = removed {
-        std::thread::spawn(move || entry.index.close());
-    }
+    let _ = stop_window_in(&registry, label);
+}
+
+/// [`stop_window`] against a registry directly (the host-neutral seam): removes the entry and
+/// returns the thread closing its writer (joining it finishes the close).
+pub fn stop_window_in(
+    registry: &IndexRegistry,
+    label: &str,
+) -> Option<std::thread::JoinHandle<()>> {
+    let removed = registry.entries_lock().lock().remove(label);
+    removed.map(|entry| std::thread::spawn(move || entry.index.close()))
 }
 
 /// Accept a workspace-relative path or an absolute path inside the workspace
@@ -518,6 +577,134 @@ mod exclusion_tests {
         let mut o = SearchOptions::default();
         apply_exclusion(&mut o, None);
         assert_eq!(o.exclude_folder, None);
+    }
+}
+
+/// The one-writer-per-label contract of [`ensure_index_with`]: concurrent opens share one
+/// `Index` and one registry entry, and a close during an in-flight open leaves none behind.
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use crate::features::host::fake_host::TestHost;
+    use crate::features::runtime::{Boot, Features};
+    use crate::features::HostKind;
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    fn host_and_state(
+        label: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        TestHost,
+        Arc<WorkspaceState>,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let features = Arc::new(Features::new(Boot::none(), Vec::new(), HostKind::Host));
+        let host = TestHost::new(features).with_data_dir(data.path().to_path_buf());
+        let state = host.ensure_workspace_state(label).unwrap();
+        let (_, _, old) = state.transition_to_workspace(root);
+        drop(old);
+        (data, vault, host, state)
+    }
+
+    fn wait_for_flag(flag: &Arc<(StdMutex<bool>, Condvar)>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut entered = flag.0.lock().unwrap();
+        while !*entered {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for the paused opener");
+            let (next, _) = flag.1.wait_timeout(entered, left).unwrap();
+            entered = next;
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_for_one_label_share_one_index() {
+        let label = "serve-open-race";
+        let (_data, _vault, host, state) = host_and_state(label);
+        let entered = Arc::new((StdMutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&entered);
+        open_pause::set(label, move || {
+            *signal.0.lock().unwrap() = true;
+            signal.1.notify_all();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let first_host = host.clone();
+        let first_state = Arc::clone(&state);
+        let first =
+            std::thread::spawn(move || ensure_index_with(&first_host, label, &first_state, false));
+        wait_for_flag(&entered);
+        let others: Vec<_> = (0..4)
+            .map(|_| {
+                let host = host.clone();
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || ensure_index_with(&host, label, &state, false))
+            })
+            .collect();
+        let one = first.join().unwrap().unwrap();
+        for other in others {
+            let other = other.join().unwrap().unwrap();
+            assert!(
+                Arc::ptr_eq(&one, &other),
+                "concurrent opens for one label returned different indexes"
+            );
+        }
+        let registry = host.index_registry().unwrap();
+        {
+            let entries = registry.entries_lock().lock();
+            assert_eq!(entries.len(), 1, "one registry entry for one label");
+            let entry = entries.get(label).expect("the opened entry is registered");
+            assert!(
+                Arc::ptr_eq(&entry.index, &one),
+                "the registry holds the one index"
+            );
+        }
+        open_pause::clear(label);
+        if let Some(handle) = stop_window_in(&registry, label) {
+            handle.join().unwrap();
+        }
+        assert!(one.is_closed());
+    }
+
+    #[test]
+    fn stop_window_during_an_in_flight_open_leaves_no_entry() {
+        let label = "serve-open-stop-race";
+        let (_data, _vault, host, state) = host_and_state(label);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        open_pause::set(label, move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let open_host = host.clone();
+        let open_state = Arc::clone(&state);
+        let opener =
+            std::thread::spawn(move || ensure_index_with(&open_host, label, &open_state, false));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the opener paused inside the lock");
+        let registry = host.index_registry().unwrap();
+        let stop_registry = registry.clone();
+        let closer = std::thread::spawn(move || stop_window_in(&stop_registry, label));
+        // Let the close reach the entries lock while the open still holds it.
+        std::thread::sleep(Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        let index = opener.join().unwrap().unwrap();
+        let stop = closer.join().unwrap();
+        open_pause::clear(label);
+        assert!(
+            stop.is_some(),
+            "the close waited for the in-flight open and removed its entry"
+        );
+        stop.unwrap().join().unwrap();
+        assert!(
+            registry.entries_lock().lock().get(label).is_none(),
+            "no entry is left (or resurrected) for a closed label"
+        );
+        assert!(index.is_closed(), "the opened index was closed by the stop");
     }
 }
 

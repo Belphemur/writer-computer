@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { matchesQuery, stringList } from "@/lib/features/agent-backends";
+import { newestQuestion } from "@/lib/newest";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { mcpCoveredBy, mcpSwitchedAfter } from "@/lib/switches";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -28,34 +29,34 @@ function useMcpMenu(backendId: string) {
   const [failure, setFailure] = useState<string | null>(null);
   // the backend has no switches (no menu): the answer is null
   const [absent, setAbsent] = useState(false);
-  const latest = useRef(0);
+  const [ask] = useState(() => newestQuestion());
   // the refreshes in flight: a superseded one still ends its own, so Refresh never stays locked
-  const refreshing = useRef(new Set<number>());
+  const refreshing = useRef(new Set<() => boolean>());
   const load = useCallback(
     async (refresh: boolean): Promise<McpMenu | null> => {
-      const mine = ++latest.current;
+      const isNewest = ask();
       if (refresh) {
-        refreshing.current.add(mine);
+        refreshing.current.add(isNewest);
         setBusy(true);
       }
       try {
         const next = await callAgent("agent_mcp_servers", { backend: backendId, refresh });
-        if (mine !== latest.current) return null;
+        if (!isNewest()) return null;
         setAbsent(next === null);
         setMenu(next);
         setFailure(null);
         return next;
       } catch (e) {
-        if (mine === latest.current) setFailure(message(e));
+        if (isNewest()) setFailure(message(e));
         return null;
       } finally {
         if (refresh) {
-          refreshing.current.delete(mine);
+          refreshing.current.delete(isNewest);
           setBusy(refreshing.current.size > 0);
         }
       }
     },
-    [backendId],
+    [ask, backendId],
   );
   useEffect(() => {
     setMenu(null);
@@ -68,10 +69,8 @@ function useMcpMenu(backendId: string) {
       // never read yet: the first open reads once, so the list is not empty for no reason
       if (cached && cached.checkedAtMs == null && !cached.error) await load(true);
     })();
-    return () => {
-      latest.current++;
-    };
-  }, [backendId, load]);
+    return () => void ask();
+  }, [ask, backendId, load]);
   return { menu, busy, failure, setFailure, absent, load };
 }
 

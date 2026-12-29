@@ -450,7 +450,7 @@ fn two_devices_that_each_add_a_large_file_keep_both_in_the_block() {
         );
         assert!(d.root.join("from-a.bin").is_file() && d.root.join("from-b.bin").is_file());
     }
-    assert!(super::conflicts::paths(&b.root).is_empty());
+    assert!(super::conflicts::paths(&b.root).unwrap().is_empty());
 }
 
 #[test]
@@ -890,7 +890,7 @@ fn a_gitattributes_both_devices_changed_keeps_lines_outside_the_block() {
             d.name
         );
     }
-    assert!(super::conflicts::paths(&a.root).is_empty());
+    assert!(super::conflicts::paths(&a.root).unwrap().is_empty());
 }
 
 #[test]

@@ -13,6 +13,7 @@ import type { FeatureSecrets } from "@/stores/feature-secrets-store";
 import type { LinkIntent } from "@/lib/link-activation";
 import type { PaletteCommandSource } from "./palette";
 import type { AgentBackendContribution } from "./agent-backends";
+import type { AgentRemoteChatContribution } from "./remote-chats";
 import type { AgentToolCardContribution } from "./agent-tool-cards";
 import type { ServiceContribution } from "./services";
 import type { SlotContribution } from "./slots";
@@ -30,7 +31,8 @@ export type ContributionIdPoint =
   | "fileTreeDecorations"
   | "beforeSave"
   | "agentBackends"
-  | "agentToolCards";
+  | "agentToolCards"
+  | "agentRemoteChats";
 
 /** The static facts in `src-tauri/src/features/<id>/feature.json` that the web side may read. */
 export interface FeatureManifest {
@@ -44,6 +46,15 @@ export interface FeatureManifest {
   /** The feature this one is nested under (ADR 2026-12-02): live only while the parent is, listed
    *  under it in Settings. One level deep; the Rust contract test holds the rule. */
   parent?: string;
+  /** Runs on the headless host (`writer serve`) as well as the desktop (`feature.json` `host`). */
+  host?: boolean;
+  /** Host-only (`hostOnly` implies `host`): the desktop never loads or lists it, and its settings
+   *  fragment stays out of the desktop schema and UI (SPECs/server-mode-spec.md 2.2). */
+  hostOnly?: boolean;
+  /** Host features state explicitly whether their children are agent CLIs/sandboxes and therefore
+   *  run with the host spawn identity (`writer-agent`); host-owned features set `false`
+   *  (SPECs/server-mode-spec.md 2.2, issue #120 D6). */
+  spawnsAgentChildren?: boolean;
   /** Activation events: `onStartup`, `onWorkspaceOpen`, `onFileKind:<kind>`, ... */
   activation?: string[];
   /** Shown in Settings > Features so users see what the feature costs. */
@@ -330,6 +341,9 @@ export interface Contributions {
   /** Cards under the agent pane's rows for commands of Writer's own MCP server
    *  (`agent-tool-cards.ts`). */
   agentToolCards?: readonly AgentToolCardContribution[];
+  /** Remote chat owners for live follow, Take over and Move to server
+   *  (`remote-chats.ts`; SPECs/server-mode-spec.md §3.6). */
+  agentRemoteChats?: readonly AgentRemoteChatContribution[];
   /** Typed capabilities other code finds through `getService` (`services.ts`). */
   services?: readonly ServiceContribution[];
   // Declared by the spec, no host registry yet (lands with its first pilot).

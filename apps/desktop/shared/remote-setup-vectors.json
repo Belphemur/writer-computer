@@ -1,0 +1,10 @@
+{
+  "defaultPort": 22,
+  "steps": [
+    { "step": "docker", "label": "Docker on this computer" },
+    { "step": "ssh", "label": "SSH to the machine" },
+    { "step": "remote-docker", "label": "Docker on the machine" },
+    { "step": "context", "label": "Docker context" },
+    { "step": "verify", "label": "Docker through the context" }
+  ]
+}

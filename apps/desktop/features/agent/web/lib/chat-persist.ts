@@ -16,6 +16,8 @@ import {
   type ChatNoteDoc,
   type ChatNoteMessage,
   type ChatNoteMeta,
+  type HandoffComment,
+  parseChatNote,
   applySubagentEvent,
   callsOfRun,
   contextLine,
@@ -43,6 +45,18 @@ export type NoteState = {
   /** Steers sent into the turn in flight: they join the note after that turn's assistant message
    *  (the order they read in), when it closes. */
   steers?: ChatNoteMessage[];
+  /** The trailing handoff comment while the state still carries it; cleared by the first
+   *  `applySessionStarted`. */
+  handoff?: HandoffComment;
+};
+
+/** Facts about a chat's CLI session, as `applySessionStarted` records them (Rust twin
+ *  `chat_fold::apply_session_started` / `ports::ChatSessionInfo`). */
+export type ChatSessionInfo = {
+  chatId?: string;
+  sessionId: string;
+  cliVersion: string | null;
+  model: string | null;
 };
 
 export function newNoteState(
@@ -70,7 +84,23 @@ export function noteStateFromDoc(doc: ChatNoteDoc): NoteState {
     trimmed: doc.trimmed,
     extraFrontmatter: doc.extraFrontmatter,
     ...(doc.sessionChanges ? { sessionChanges: restoreSessionChanges(doc.sessionChanges) } : {}),
+    ...(doc.handoff ? { handoff: doc.handoff } : {}),
     pending: [],
+  };
+}
+
+/** A CLI session started (`system/init`): record its session id, CLI version and model, and clear
+ *  the handoff comment once (idempotent; repeated every turn). Missing `model` keeps the meta's. */
+export function applySessionStarted(note: NoteState, info: ChatSessionInfo): NoteState {
+  const { handoff: _cleared, ...rest } = note;
+  return {
+    ...rest,
+    meta: {
+      ...note.meta,
+      sessionId: info.sessionId,
+      cliVersion: info.cliVersion,
+      ...(info.model !== null && info.model !== undefined ? { model: info.model } : {}),
+    },
   };
 }
 
@@ -157,6 +187,24 @@ export function isUnsent(note: NoteState | undefined, messageId: string): boolea
  *  which a Writer that quits mid-turn would otherwise lose. */
 export function savedMessages(note: NoteState): ChatNoteMessage[] {
   return note.steers?.length ? [...note.messages, ...note.steers] : note.messages;
+}
+
+/** Will the next save write `messageId`? */
+export function holdsMessage(note: NoteState | undefined, messageId: string | null): boolean {
+  return !!note && savedMessages(note).some((m) => m.id === messageId);
+}
+
+/** Which of `texts` the note `markdown` holds, each known by its exact id: an assistant message is
+ *  named after the message it answers (`closeAssistant`), so looking for the id in the text finds
+ *  one that is not there. */
+export function writtenIn<T extends { messageId: string | null }>(
+  markdown: string,
+  texts: readonly T[],
+): T[] {
+  const messages = texts.filter((t) => t.messageId !== null);
+  if (messages.length === 0) return [];
+  const note = noteStateFromDoc(parseChatNote(markdown));
+  return messages.filter((t) => holdsMessage(note, t.messageId));
 }
 
 /** The message taken back out of the note: it never went out and the pane no longer shows it
@@ -359,6 +407,7 @@ export function buildNote(
     trimmed: note.trimmed,
     extraFrontmatter: note.extraFrontmatter,
     sessionChanges: note.sessionChanges ? sessionChangesFiles(note.sessionChanges) : undefined,
+    ...(note.handoff ? { handoff: note.handoff } : {}),
   };
   return { markdown: serializeChatNote(doc), titleHint };
 }

@@ -1,0 +1,61 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Malformed headers",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": null,
+    "sessionId": null,
+    "project": null,
+    "projectPath": null,
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m1",
+      "at": 0,
+      "text": "Non-padded header."
+    },
+    {
+      "role": "assistant",
+      "id": "m2",
+      "at": 1798761600000,
+      "text": "Month 13 rolls to the next year."
+    },
+    {
+      "role": "user",
+      "id": "m3",
+      "at": 0,
+      "text": "Huge year is not accepted."
+    },
+    {
+      "role": "assistant",
+      "id": "m4",
+      "at": -2048356500000,
+      "text": "Small year maps like Date.UTC."
+    },
+    {
+      "role": "user",
+      "id": "m5",
+      "at": 1776055140000,
+      "text": "Day/hour/minute roll over."
+    },
+    {
+      "role": "assistant",
+      "id": "m6",
+      "at": 1794906720000,
+      "text": "Trailing text after the minute is ignored."
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Malformed headers\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\n---\n\n## user · 1970-01-01 00:00\n<!-- writer:msg {\"id\":\"m1\",\"at\":0} -->\n\nNon-padded header.\n\n## assistant · 2027-01-01 00:00\n<!-- writer:msg {\"id\":\"m2\",\"at\":1798761600000} -->\n\nMonth 13 rolls to the next year.\n\n## user · 1970-01-01 00:00\n<!-- writer:msg {\"id\":\"m3\",\"at\":0} -->\n\nHuge year is not accepted.\n\n## assistant · 1905-02-03 04:05\n<!-- writer:msg {\"id\":\"m4\",\"at\":-2048356500000} -->\n\nSmall year maps like Date.UTC.\n\n## user · 2026-04-13 04:39\n<!-- writer:msg {\"id\":\"m5\",\"at\":1776055140000} -->\n\nDay/hour/minute roll over.\n\n## assistant · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m6\",\"at\":1794906720000} -->\n\nTrailing text after the minute is ignored.\n"
+}

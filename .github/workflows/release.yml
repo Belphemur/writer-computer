@@ -117,6 +117,9 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The release ref (vX.Y.Z-rc.N / vX.Y.Z): the default server image tag carries the
+          # prerelease suffix of the tag the image job pushes.
+          WRITER_BUILD_VERSION: ${{ github.ref_name }}
           # linuxdeploy's bundled strip cannot read binaries of current distributions.
           NO_STRIP: true
           APPIMAGE_EXTRACT_AND_RUN: 1
@@ -126,6 +129,13 @@ jobs:
         if: runner.os == 'Linux'
         # The floor is in apps/desktop/shared/release.json (docs/releasing.md "Linux requirements").
         run: node scripts/release.mjs glibc --binary apps/desktop/src-tauri/target/release/writer-desktop
+      - name: Upload the Linux binary for the server image
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-binary
+          path: apps/desktop/src-tauri/target/release/writer-desktop
+          if-no-files-found: error
       - name: Pacman package
         if: runner.os == 'Linux'
         # Repacks the .deb into target/release/bundle/pacman in an Arch container: no second build.
@@ -141,7 +151,9 @@ jobs:
 
   draft:
     name: Draft release
-    needs: [prepare, build]
+    # the image too: a desktop pulls the server image of its own version, so a release without it
+    # could not set up a server
+    needs: [prepare, build, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -174,3 +186,24 @@ jobs:
             exit 1
           fi
           echo "Draft: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  image:
+    name: Build server image
+    needs: [prepare, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # A job-level permissions block replaces the workflow's `contents: read`, so checkout needs
+    # it explicit here; packages: write is for the GHCR push.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The image tag
+        id: tag
+        # Only the version tag (the ref suffix verbatim: v0.9.0-rc.1 -> 0.9.0-rc.1, v0.9.0 ->
+        # 0.9.0); never `latest` here, because a tag push has not been published yet.
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/build-server-image
+        with:
+          tags: ${{ steps.tag.outputs.version }}

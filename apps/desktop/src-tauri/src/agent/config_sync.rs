@@ -582,6 +582,7 @@ impl Worker {
                             cwd: &target.cwd,
                             label: &target.label,
                             root: &target.root,
+                            injected_env: &target.injected_env,
                         },
                         &*probe,
                     );

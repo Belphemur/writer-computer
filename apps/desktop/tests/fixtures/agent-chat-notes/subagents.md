@@ -37,6 +37,6 @@ Here is the summary.
 const a = 1;
 ```
 
-<!-- writer:tools [{"id":"toolu_ex","tool":"Agent","input":{"subagent_type":"writer-explorer","description":"Find notes about pricing"},"outcome":"ok","sub":{"role":"explorer","name":"writer-explorer","model":"haiku","summary":"Found 2 notes: Plan.md and Pricing.md."}},{"id":"toolu_wk","tool":"Agent","input":{"subagent_type":"writer-worker","description":"Fix the typo in Plan"},"outcome":"ok","sub":{"role":"worker","name":"writer-worker","model":null}},{"id":"toolu_e_grep","tool":"Grep","input":{"pattern":"pricing"},"outcome":"ok","parent":"toolu_ex"},{"id":"toolu_w_edit","tool":"Edit","input":{"file_path":"Plan.md"},"outcome":"ok","parent":"toolu_wk"}] -->
+<!-- writer:tools [{"id":"toolu_ex","tool":"Agent","input":{"description":"Find notes about pricing","subagent_type":"writer-explorer"},"outcome":"ok","sub":{"role":"explorer","name":"writer-explorer","model":"haiku","summary":"Found 2 notes: Plan.md and Pricing.md."}},{"id":"toolu_wk","tool":"Agent","input":{"description":"Fix the typo in Plan","subagent_type":"writer-worker"},"outcome":"ok","sub":{"role":"worker","name":"writer-worker","model":null}},{"id":"toolu_e_grep","tool":"Grep","input":{"pattern":"pricing"},"outcome":"ok","parent":"toolu_ex"},{"id":"toolu_w_edit","tool":"Edit","input":{"file_path":"Plan.md"},"outcome":"ok","parent":"toolu_wk"}] -->
 
 <!-- writer:changes {"turnId":"t19a2f02","files":[{"path":"Plan.md","status":"modified","added":1,"removed":1,"by":"worker","byCall":"toolu_wk"}]} -->

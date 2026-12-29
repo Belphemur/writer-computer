@@ -120,9 +120,7 @@ pub fn add(
 ) -> Result<Change, VaultOpError> {
     let line = edit::new_task(text, fields, s)?;
     let c = vault_ops::confine_markdown(root, rel)?;
-    if let Some(dir) = c.abs.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    vault_ops::create_parent(&c.abs)?;
     let old = match vault_ops::read_text(&c.abs) {
         Ok(t) => t,
         Err(VaultOpError::NotFound(_)) => String::new(),

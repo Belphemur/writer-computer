@@ -68,14 +68,39 @@ export function usableBackends(
 /** The backend a new chat starts on: `agent.default-backend` when that backend is registered and
  *  its program was found (not yet known is not usable), else Claude. Chats made before detection
  *  finished are moved to it afterwards (`reresolveUntouchedChats`). */
+function liveBackend(
+  id: unknown,
+  backends: readonly AgentBackendDescriptor[],
+  usable: Record<string, boolean>,
+): string | null {
+  if (typeof id !== "string" || !id) return null;
+  const b = backends.find((x) => x.id === id && x.status === "available");
+  return b && usable[b.id] === true ? b.id : null;
+}
+
 export function resolveDefaultBackend(
   setting: unknown,
   backends: readonly AgentBackendDescriptor[],
   usable: Record<string, boolean>,
 ): string {
   const wanted = typeof setting === "string" ? setting : DEFAULT_BACKEND_ID;
-  const b = backends.find((x) => x.id === wanted && x.status === "available");
-  return b && usable[b.id] === true ? b.id : DEFAULT_BACKEND_ID;
+  return liveBackend(wanted, backends, usable) ?? DEFAULT_BACKEND_ID;
+}
+
+/** The backend a new chat starts on: an explicit composer pick, else the project's registered and
+ *  usable `writer-project-agent`, else `agent.default-backend` when usable, else Claude. A project
+ *  key never overrides an explicit pick, and a stale key falls back to the global default. */
+export function resolveNewChatBackend(
+  explicit: string | null | undefined,
+  projectAgent: string | null | undefined,
+  setting: unknown,
+  backends: readonly AgentBackendDescriptor[],
+  usable: Record<string, boolean>,
+): string {
+  if (typeof explicit === "string" && explicit) return explicit;
+  return (
+    liveBackend(projectAgent, backends, usable) ?? resolveDefaultBackend(setting, backends, usable)
+  );
 }
 
 /** The usable backends, live (re-detects a backend whose feature was turned on). */

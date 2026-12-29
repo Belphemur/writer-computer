@@ -227,6 +227,9 @@ pub fn ensure(
             fs::create_dir_all(&parent).map_err(|e| format!("create the skills folder: {e}"))?
         }
     }
+    // the agent-readable parent is 0755 whatever the process umask (SPECs/server-mode-spec.md
+    // §5.1: dirs 0755, files 0644, never group/other-writable)
+    set_mode(&parent, 0o755).map_err(|e| format!("restrict the skills folder: {e}"))?;
     let stamp = Stamp::of(skills);
     let name = stamp.folder_name();
     let target = parent.join(&name);
@@ -304,10 +307,45 @@ pub fn ensure(
     result
 }
 
-/// Replaces the pointer atomically (`plugins::write_atomic`: a link at the name is replaced).
+/// Replaces the pointer atomically with mode 0644 (a link at the name is replaced).
 fn point_at(parent: &Path, name: &str) -> Result<(), String> {
     let text = serde_json::json!({ "folder": name }).to_string() + "\n";
-    crate::plugins::write_atomic(parent, POINTER_FILE, text.as_bytes())
+    crate::plugins::write_atomic_mode(parent, POINTER_FILE, text.as_bytes(), 0o644)
+}
+
+/// Sets `path`'s mode explicitly (Unix); on other OSes the profile folder is already per-user.
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Forces every bundle folder to 0755 and every bundle file to 0644 after `build`, so the mode
+/// never depends on the process umask (SPECs/server-mode-spec.md §5.1).
+fn set_bundle_modes(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        set_mode(&dir, 0o755).map_err(|e| format!("bundle mode {}: {e}", dir.display()))?;
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("bundle mode {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("bundle mode: {e}"))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| format!("bundle mode: {e}"))?;
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else {
+                set_mode(&path, 0o644)
+                    .map_err(|e| format!("bundle mode {}: {e}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes every bundle folder but those in `keep`, and the temp folders of an interrupted write. A link
@@ -342,17 +380,32 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    let mut f = options.open(path).map_err(|e| e.to_string())?;
+    set_mode(path, 0o644).map_err(|e| e.to_string())?;
     f.write_all(bytes).map_err(|e| e.to_string())
 }
 
 /// The bundle's whole content in `dir`, which must not exist.
 fn build(dir: &Path, skills: &[&BundledSkill], stamp: &Stamp) -> Result<(), String> {
-    fs::create_dir(dir).map_err(|e| format!("create the bundle folder: {e}"))?;
+    #[cfg(unix)]
+    let dir_builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o755);
+        builder
+    };
+    #[cfg(not(unix))]
+    let dir_builder = fs::DirBuilder::new();
+    dir_builder
+        .create(dir)
+        .map_err(|e| format!("create the bundle folder: {e}"))?;
     let manifest = serde_json::json!({"name": PLUGIN_NAME, "version": BUNDLE_VERSION.to_string()});
     write_file(&dir.join(MANIFEST_FILE), manifest.to_string().as_bytes())
         .map_err(|e| format!("plugin manifest: {e}"))?;
@@ -373,7 +426,8 @@ fn build(dir: &Path, skills: &[&BundledSkill], stamp: &Stamp) -> Result<(), Stri
         }
     }
     let text = serde_json::to_string_pretty(stamp).map_err(|e| e.to_string())? + "\n";
-    write_file(&dir.join(STAMP_FILE), text.as_bytes()).map_err(|e| format!("stamp: {e}"))
+    write_file(&dir.join(STAMP_FILE), text.as_bytes()).map_err(|e| format!("stamp: {e}"))?;
+    set_bundle_modes(dir)
 }
 
 #[cfg(test)]
@@ -679,6 +733,45 @@ mod tests {
             assert!(!first.path().exists());
         }
         assert_eq!(folders(&dir).len(), 1);
+    }
+
+    /// The agent-readable bundle is 0755 dirs / 0644 files regardless of the process umask
+    /// (SPECs/server-mode-spec.md §5.1): the image runs writer serve with umask 0002.
+    #[cfg(unix)]
+    #[test]
+    fn the_bundle_is_0755_dirs_and_0644_files_under_a_0002_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let previous = unsafe { libc::umask(0o002) };
+        let built = ensure(data.path(), &[&A, &B], Sweep::Startup);
+        unsafe { libc::umask(previous) };
+        let _ = built.unwrap();
+        let mut checked = 0;
+        let mut stack = vec![parent(data.path())];
+        while let Some(dir) = stack.pop() {
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755, "{}", dir.display());
+            checked += 1;
+            for e in fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o644, "{}", p.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 5, "checked {checked} bundle entries");
+        assert_eq!(
+            fs::metadata(parent(data.path()).join(POINTER_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 
     #[cfg(unix)]

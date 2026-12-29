@@ -29,11 +29,11 @@ mod commands;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
-use crate::features::{Feature, InvokeHandler};
+use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
 use crate::spellcheck::harper::Spawner;
 use crate::spellcheck::{dictionaries, ignored, personal, Checker};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::Runtime;
 
 pub struct Spellcheck;
 
@@ -48,7 +48,7 @@ pub struct Engine {
     pub data_dir: parking_lot::RwLock<std::path::PathBuf>,
 }
 
-impl<R: Runtime> Feature<R> for Spellcheck {
+impl Feature for Spellcheck {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
     }
@@ -57,17 +57,14 @@ impl<R: Runtime> Feature<R> for Spellcheck {
         Some(include_str!("../settings.schema.json"))
     }
 
-    /// The `plugin:spellcheck|spellcheck_*` commands; the list is `bindings::builder`.
-    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
-        Some(Box::new(bindings::builder::<R>().invoke_handler()))
-    }
-
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS
     }
 
-    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
-        let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        let data_dir = host
+            .app_data_dir()
+            .ok_or_else(|| "no app data folder".to_string())?;
         let threads = scope.spawner();
         let spawner: Spawner = Arc::new(move |name, f| threads.spawn(name, move |_| f()));
         let checker = Arc::new(Checker::new(dictionaries::dir(&data_dir), spawner));
@@ -80,6 +77,13 @@ impl<R: Runtime> Feature<R> for Spellcheck {
             data_dir: parking_lot::RwLock::new(data_dir),
         });
         Ok(())
+    }
+}
+
+impl<R: Runtime> TauriFeature<R> for Spellcheck {
+    /// The `plugin:spellcheck|spellcheck_*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 }
 

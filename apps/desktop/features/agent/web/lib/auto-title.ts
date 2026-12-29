@@ -4,7 +4,7 @@
  * Rust (`agent/title.rs`) owns the title input (read from the saved note), the call, the prompt
  * cuts and the sanitising.
  */
-import { type ChatNoteMessage, type ChatNoteMeta, titleSourceOf } from "./chat-note";
+import { type ChatNoteMessage, type ChatNoteMeta, titleSourceOf, trimNoteWs } from "./chat-note";
 import { backendOrDefault } from "./backends";
 import type { ChatSummary, RegenerateOutcome, RegenerateRefusal, TitleSource } from "./events";
 import type { NoteState } from "./chat-persist";
@@ -17,7 +17,7 @@ export const AUTO_TITLE_LONG_FIRST_MESSAGE_CHARS = 200;
 /** Assistant replies that finished normally (an interrupted or failed turn is not an exchange). */
 export function completedExchanges(messages: readonly ChatNoteMessage[]): number {
   return messages.filter(
-    (m) => m.role === "assistant" && m.reason === "completed" && m.text.trim() !== "",
+    (m) => m.role === "assistant" && m.reason === "completed" && trimNoteWs(m.text) !== "",
   ).length;
 }
 
@@ -40,7 +40,8 @@ export function shouldAutoTitle(i: TitleTriggerInput): boolean {
   if (exchanges >= AUTO_TITLE_AFTER_EXCHANGES) return true;
   const firstUser = i.messages.find((m) => m.role === "user");
   return (
-    exchanges >= 1 && (firstUser?.text.trim().length ?? 0) >= AUTO_TITLE_LONG_FIRST_MESSAGE_CHARS
+    exchanges >= 1 &&
+    trimNoteWs(firstUser?.text ?? "").length >= AUTO_TITLE_LONG_FIRST_MESSAGE_CHARS
   );
 }
 
@@ -88,12 +89,14 @@ export const REGENERATE_REFUSAL_TEXT: Record<RegenerateRefusal, string> = {
 /** The sentence for a refusal, naming the chat's agent (`product` of its backend descriptor) when
  *  the caller knows it. */
 export function refusalText(reason: RegenerateRefusal, product?: string): string {
-  if (!product) return REGENERATE_REFUSAL_TEXT[reason];
+  const table = REGENERATE_REFUSAL_TEXT as Record<string, string | undefined>;
+  const known = table[reason] ?? `Could not regenerate the title: ${String(reason)}`;
+  if (!product) return known;
   if (reason === "no-binary") return `${product} was not found. Check Settings > Agent.`;
   if (reason === "unavailable") {
     return `${product} is turned off. Turn it on in Settings > Features.`;
   }
-  return REGENERATE_REFUSAL_TEXT[reason];
+  return known;
 }
 
 /** "Regenerate title" needs something to title: at least one user message (the saved note holds

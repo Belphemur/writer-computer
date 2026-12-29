@@ -1,0 +1,28 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "> [from @Notes/a.md, lines 1-2]\n> quoted first line\n> second line\n\nReset the plan",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [],
+  "steps": [],
+  "now": 1794906728123,
+  "owner": null
+}

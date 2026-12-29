@@ -31,7 +31,7 @@ Files and folders can have an icon (an emoji or a Hugeicons icon). It shows in t
 ```
 
 - Keys are vault-relative paths with `/`, for files and folders. `icon` is a core icon value (`property_types::valid_icon`). `color` is `#rrggbb` and optional (the picker does not offer one yet; the CLI and Iconize colours do).
-- Written atomically (`plugins::write_atomic`) and only by `icons.rs`, through one function (`modify`) behind a process-wide lock. `.writer` must be a folder inside the vault (a symlinked one is refused). Larger than 8 MB is refused.
+- Written atomically (`vault_ops::write_settings`) and only by `icons.rs`, through one function (`modify`) behind a process-wide lock. `.writer` must be a folder inside the vault (a symlinked one is refused). Larger than 8 MB is refused.
 - Unknown top-level keys and unknown keys of an entry survive a round trip. A bad entry (a bad icon, a bad colour) is dropped on the next write; bad JSON is an error and nothing is overwritten.
 - The icon string `"none"` is a **hiding entry**: it shows no icon and blocks an Iconize icon of the same path. Removing the icon of a path that has an Iconize icon writes it (deleting Writer's entry alone would show Iconize's again); removing any other icon deletes the entry.
 - Reading never creates `.writer`.

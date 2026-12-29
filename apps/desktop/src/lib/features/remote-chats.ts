@@ -1,0 +1,164 @@
+// Remote chats contributed by features (`agentRemoteChats`, SPECs/server-mode-spec.md §3.6): a
+// chat owned by another device (a host) is followed live and can be taken over or moved here.
+// The `server` feature contributes the entry when it is on and a host is configured; the agent
+// pane reads this registry and names no feature (docs/consolidation.md: registry over per-case
+// branches). This file is core and imports no feature.
+import { logger } from "@/lib/logger";
+import { OwnedRegistry } from "@/lib/owned-registry";
+
+/** One control event as the follow stream carries it (the agent pane narrows it to its AgentEvent). */
+export type RemoteFollowEvent = { type: string } & Record<string, unknown>;
+
+/** One follow event envelope from the host snapshot or push. */
+export interface RemoteEventEnvelope<E = RemoteFollowEvent> {
+  chatId: string;
+  seq: number;
+  event: E;
+}
+
+/** The host's follow snapshot (`control/protocol.rs` `FollowSnapshot`). */
+export interface RemoteFollowSnapshot<E = RemoteFollowEvent> {
+  chatId: string;
+  ownerDeviceId: string;
+  ownerEpoch: number;
+  summary?: unknown;
+  state: string;
+  sessionId?: string | null;
+  afterSeq: number;
+  /** The run of the host's session `afterSeq` counts in: a number of another run means nothing. */
+  stream?: string | null;
+  events: RemoteEventEnvelope<E>[];
+  resync: boolean;
+}
+
+/** Where a follow stands: the last event seen and the stream it is in. */
+export type RemoteFollowCursor = Pick<RemoteFollowSnapshot, "afterSeq" | "stream">;
+
+export interface RemoteFollowHandlers<E = RemoteFollowEvent> {
+  onSnapshot: (snapshot: RemoteFollowSnapshot<E>) => void;
+  onEvent: (envelope: RemoteEventEnvelope<E>) => void;
+  onResync: (snapshot: RemoteFollowSnapshot<E>) => void;
+}
+
+export interface RemoteReadResult {
+  markdown: string;
+  summary: unknown;
+}
+
+export interface RemoteActionReply {
+  summary?: unknown;
+}
+
+export interface RemoteTakeoverResult {
+  markdown: string;
+  epoch: number;
+}
+
+/** One reachable owner of a chat: its follow stream, routed actions and handoff operations. */
+export interface AgentRemoteChat<E = RemoteFollowEvent> {
+  ownerDeviceId: string;
+  ownerName?: string;
+  hostName?: string;
+  state: "remote-online" | "remote-offline";
+  /** Subscribe to the live follow; the returned disposer stops it. */
+  follow(
+    opts: { chatId: string } & Partial<RemoteFollowCursor>,
+    handlers: RemoteFollowHandlers<E>,
+  ): Promise<() => void>;
+  /** Read the note bytes for a follow resync. */
+  read(chatId: string): Promise<RemoteReadResult>;
+  /** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the owner. */
+  action(chatId: string, action: string, title?: string): Promise<RemoteActionReply>;
+  /** Take the chat over from its owner (becomes editable here); `requestId` is the host
+   *  cancellation key (`cancelTakeOver`). */
+  takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult>;
+  /** Cancel an in-flight Take over by its request id: `true` when the host aborted it before
+   *  ownership moved, `false` when it was already committing. */
+  cancelTakeOver(chatId: string, requestId: string): Promise<boolean>;
+  /** Hand a locally-owned chat to the owner (Move to server). */
+  moveToServer(chatId: string): Promise<RemoteTakeoverResult>;
+}
+
+/** The owner asked for; `unavailable` when there is one that cannot serve, or whether there is one is
+ *  not known now, with the sentence that tells the user why; null when there is none. */
+export type RemoteChatAnswer<E = RemoteFollowEvent> =
+  | AgentRemoteChat<E>
+  | { unavailable: string }
+  | null;
+
+export interface AgentRemoteChatContribution<E = RemoteFollowEvent> {
+  /** `<feature id>.<name>`. */
+  id: string;
+  /** The remote owner of `chatId` when `ownerDeviceId` is one this feature serves; null otherwise.
+   *  `unavailable` when that could not be found out: what a pane shows then stays. */
+  remoteChat(args: {
+    chatId: string;
+    ownerDeviceId: string | null;
+  }): Promise<RemoteChatAnswer<E>> | RemoteChatAnswer<E>;
+  /** A configured owner that can take a locally-owned chat (Move to server). */
+  moveTarget?(): Promise<RemoteChatAnswer<E>> | RemoteChatAnswer<E>;
+  /** Cheap check whether any owner is configured (no host probe or connection). */
+  hasHost?(): Promise<boolean> | boolean;
+  /** Whether this chat can be moved to a configured owner: false when it is owned by another
+   *  device/host (a desktop handoff requires this device to own the note). */
+  canMoveChat?(args: { chatId: string; owner: string | null }): Promise<boolean> | boolean;
+}
+
+export type OwnedAgentRemoteChat = AgentRemoteChatContribution & { owner: string };
+
+export const agentRemoteChatContributions = new OwnedRegistry<OwnedAgentRemoteChat>();
+
+/** One notification of the core bus: the server feature publishes, the agent store listens, and
+ *  neither imports the other. */
+function bus<A extends unknown[], R = void>() {
+  const listeners = new Set<(...args: A) => R>();
+  /** What each listener answers. */
+  const ask = (...args: A): R[] => {
+    const answers: R[] = [];
+    for (const fn of listeners) {
+      try {
+        answers.push(fn(...args));
+      } catch (e) {
+        // a broken listener never breaks the notification
+        logger.warn("app", `a remote-chats listener failed: ${String(e)}`);
+      }
+    }
+    return answers;
+  };
+  return {
+    on(fn: (...args: A) => R): () => void {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    ask,
+    notify(...args: A): void {
+      ask(...args);
+    },
+  };
+}
+
+/** A chat the host took over from this desktop (`ownership.request` accepted, Matrix `/take`):
+ *  the open pane goes read-only with a "Moved to server" notice. */
+const chatMoved = bus<[chatId: string]>();
+export const onChatMovedToServer = chatMoved.on;
+export const notifyChatMovedToServer = chatMoved.notify;
+
+/** The configured-server list changed (a host was added, paired, updated or removed) or a host
+ *  came online: "Move to server" and the chats that are not live are looked at again. */
+const hostsChanged = bus<[]>();
+export const onRemoteHostsChanged = hostsChanged.on;
+export const notifyRemoteHostsChanged = hostsChanged.notify;
+
+/** A chat given to a host is this desktop's again: the host did not take it. A listener answers
+ *  whether it shows `message`: where the chat is open, or where its move was asked for. Null: another
+ *  window says it. */
+const chatReturned = bus<[chatId: string, message: string | null], boolean>();
+export const onChatReturned = chatReturned.on;
+/** Whether someone shows the message; the caller tells the user otherwise. */
+export const notifyChatReturned = (chatId: string, message: string | null): boolean =>
+  chatReturned.ask(chatId, message).includes(true);
+
+/** The connection to the host with this device id (a chat note's owner) is lost. */
+const hostDisconnected = bus<[ownerDeviceId: string]>();
+export const onRemoteHostDisconnected = hostDisconnected.on;
+export const notifyRemoteHostDisconnected = hostDisconnected.notify;

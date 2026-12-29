@@ -37,6 +37,7 @@ use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
 use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
+use crate::version::parse as parse_version;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -415,19 +416,22 @@ pub enum VersionIssue {
     NewerMajor,
 }
 
-/// `(major, minor, patch, is a pre-release)`; a leading `v` and a `+build` suffix are ignored.
-fn parse_version(v: &str) -> Option<([u64; 3], bool)> {
-    let v = v.trim().trim_start_matches('v');
-    let v = v.split('+').next()?;
-    let (core, pre) = match v.split_once('-') {
-        Some((core, _)) => (core, true),
-        None => (v, false),
-    };
-    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((
-        [it.next()??, it.next()??, it.next().unwrap_or(Some(0))?],
-        pre,
-    ))
+impl VersionIssue {
+    /// The refusal wording carried by the backend's `VersionPolicy` (one source for the desktop
+    /// status and the host's `host.info` rows).
+    pub fn wording(self) -> String {
+        match self {
+            VersionIssue::TooOld => format!("Not supported: update to {MIN_VERSION} or newer"),
+            VersionIssue::NewerMajor => "Not supported yet".to_string(),
+        }
+    }
+
+    /// Classify a `VersionPolicy` refusal wording back to the enum the web renders.
+    pub fn from_wording(wording: &str) -> Option<Self> {
+        [VersionIssue::TooOld, VersionIssue::NewerMajor]
+            .into_iter()
+            .find(|issue| issue.wording() == wording)
+    }
 }
 
 /// The major of the minimum: the line of releases the contract was fetched from (`2` for `2.x`).
@@ -438,17 +442,19 @@ pub fn min_major() -> u64 {
 /// What is wrong with `found` against `MIN_VERSION`, or `None` when it is supported. A pre-release
 /// of the minimum itself is older than it; a pre-release of a later version is fine.
 pub fn version_issue(found: &str) -> Option<VersionIssue> {
-    let (Some((have, pre)), Some((min, _))) = (parse_version(found), parse_version(MIN_VERSION))
+    let (Some((have, _)), Some((min, _))) = (parse_version(found), parse_version(MIN_VERSION))
     else {
         return Some(VersionIssue::TooOld);
     };
     match have[0].cmp(&min[0]) {
         std::cmp::Ordering::Less => Some(VersionIssue::TooOld),
         std::cmp::Ordering::Greater => Some(VersionIssue::NewerMajor),
-        std::cmp::Ordering::Equal if have < min || (have == min && pre) => {
-            Some(VersionIssue::TooOld)
+        std::cmp::Ordering::Equal => {
+            match crate::version::compare_without_build(found, MIN_VERSION) {
+                Some(std::cmp::Ordering::Less) => Some(VersionIssue::TooOld),
+                _ => None,
+            }
         }
-        std::cmp::Ordering::Equal => None,
     }
 }
 
@@ -1681,6 +1687,8 @@ struct ChildProcess {
     child: Arc<Mutex<crate::features::scope::ScopedChild>>,
     pid: u32,
     exit: Arc<Mutex<Option<ExitInfo>>>,
+    /// The host spawn identity (children run as the agent uid; the host has no CAP_KILL).
+    identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
 
 impl Process for ChildProcess {
@@ -1703,10 +1711,15 @@ impl Process for ChildProcess {
             return;
         }
         #[cfg(unix)]
-        // SAFETY: signals the process group of the child this process started with
-        // `process_group(0)`; the group id is its pid and is not reused while it is not reaped.
-        unsafe {
-            libc::kill(-(self.pid as i32), libc::SIGTERM);
+        if let Err(e) = crate::spawn_identity::send_signal(
+            self.identity.as_deref(),
+            -(self.pid as i32),
+            libc::SIGTERM,
+        ) {
+            log::warn!(
+                target: "opencode",
+                "opencode: could not send SIGTERM to the server group: {e}"
+            );
         }
         for _ in 0..300 {
             if self.exited().is_some() {
@@ -1956,6 +1969,7 @@ impl Launcher for ProcessLauncher {
             child,
             pid,
             exit,
+            identity: self.spawner.identity(),
         };
         // what a start that failed says, to the log and to the chat (stderr tail redacted)
         let fail = |reason: &str, exit: Option<ExitInfo>| {

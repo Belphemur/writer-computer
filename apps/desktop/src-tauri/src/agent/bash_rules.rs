@@ -384,6 +384,18 @@ pub(super) struct Redirection {
     pub heredoc: Option<Heredoc>,
 }
 
+/// The raw text of a redirection's target (quotes included, operator excluded) as written in
+/// `whole`.
+pub(super) fn redirect_target_raw<'a>(whole: &'a str, redirect: &Redirection) -> &'a str {
+    let slice = whole.get(redirect.start..redirect.end).unwrap_or("");
+    let Some(at) = slice.find(['<', '>']) else {
+        return slice;
+    };
+    let rest = &slice[at..];
+    let rest = rest.trim_start_matches(['>', '<', '&', '|']);
+    rest.trim_start_matches([' ', '\t'])
+}
+
 /// The operator after a command, up to the next one: the one reading of how two commands of a
 /// line are joined, taken by the scanner (so continuations, comments and here-documents between
 /// them are read as the shell reads them; no other code reads the text between commands).

@@ -13,6 +13,7 @@ use super::lfs::{self, Lfs, Pointer};
 use super::message::{self, Change, Message};
 use super::signing::{self, Signing};
 use super::transport::Exec;
+use crate::features::HostKind;
 use gix::bstr::{BStr, BString, ByteSlice};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -48,7 +49,12 @@ fn sign_error(e: signing::SignError) -> Error {
     Error::Signing { details: e.details }
 }
 
+/// An error of gix. On a headless host its words are not passed on: they can quote the file gix
+/// read, which the agent may have made a link to one of the host's own.
 pub(super) fn git<E: std::fmt::Display>(e: E) -> Error {
+    if on_host() {
+        return Error::Git("the repository could not be read".into());
+    }
     Error::Git(e.to_string())
 }
 
@@ -352,7 +358,26 @@ fn installation_config() -> Option<InstallConfig> {
 /// How every repository of the engine is opened: gix's defaults plus the installation config when
 /// there is one, as an explicit path (so gix never runs `git` to look for it); one option set for
 /// the identity, the config writes and the status reads.
+///
+/// On a headless host no config names a program (`filter.<name>.clean`, a signer, an external diff):
+/// the repository's own is the agent's to write, so gix trusts no section of it
+/// ([`of_the_machine`]), and an attribute the agent writes would call up a filter the machine
+/// defines (`filter=lfs`), so the machine's (the system's, the user's, the environment's) is not
+/// read at all. What it holds is for commits, and a host makes none ([`writable`]).
 fn open_options() -> gix::open::Options {
+    if on_host() {
+        return gix::open::Options::isolated().filter_config_section(of_the_machine);
+    }
+    machine_options()
+}
+
+/// Does a config section come from this machine (the system's, the user's, the environment's) and
+/// not from the repository (`.git/config`, `config.worktree`)?
+fn of_the_machine(meta: &gix::config::file::Metadata) -> bool {
+    meta.source.kind() != gix::config::source::Kind::Repository
+}
+
+fn machine_options() -> gix::open::Options {
     #[cfg(test)]
     if ISOLATED.with(|i| i.get()) {
         return gix::open::Options::isolated();
@@ -373,7 +398,52 @@ fn open_options() -> gix::open::Options {
     options
 }
 
+fn on_host() -> bool {
+    HostKind::running() == HostKind::Host
+}
+
+/// gix writes in `.git` by its path (objects, refs, their logs, the index, the config), so a link
+/// put there would take the write elsewhere. On a headless host, where the agent can put one, Writer
+/// writes no repository; the one refusal, asked by everything here that writes.
+pub(super) fn writable() -> Result<()> {
+    if on_host() {
+        return Err(Error::Operation(
+            "a Writer server reads this repository and does not write to it".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// On a headless host the repository must be a plain one: `.git` is a folder of the vault, not a
+/// link or a file that names another place, it names no other common folder and no other object store,
+/// and the files gix reads whole are files. gix opens them by path and would read whatever a link
+/// leads to.
+fn plain_repository(root: &Path) -> Result<()> {
+    let refused =
+        || Error::Git("this repository is not a plain one; Writer does not open it".into());
+    let dir = root.join(".git");
+    crate::open_folder::Folder::open(&dir).map_err(|_| refused())?;
+    let kind = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok();
+    let plain = ["HEAD", "config", "config.worktree", "index", "packed-refs"]
+        .iter()
+        .all(|name| kind(name).is_none_or(|m| m.is_file()))
+        && ["objects", "refs", "logs", "info"]
+            .iter()
+            .all(|name| kind(name).is_none_or(|m| m.is_dir()));
+    let elsewhere = ["commondir", "objects/info/alternates"];
+    if plain && elsewhere.iter().all(|name| kind(name).is_none()) {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
+/// The one place a repository is opened: every read and write of the engine goes through it (and
+/// [`Repo::init`], which makes one first).
 pub(super) fn open_gix(root: &Path) -> Result<gix::Repository> {
+    if on_host() {
+        plain_repository(root)?;
+    }
     let repo = gix::open_opts(root, open_options()).map_err(git)?;
     #[cfg(test)]
     let repo = if ISOLATED.with(|i| i.get()) {
@@ -457,6 +527,7 @@ impl Repo {
         if let Some(repo) = Repo::open(root)? {
             return Ok(repo);
         }
+        writable()?;
         // through the one option set, so init reads the same global and system config as every open
         gix::ThreadSafeRepository::init_opts(
             root,
@@ -544,7 +615,7 @@ impl Repo {
         signing::KeySettings {
             format: self.config_string("gpg.format"),
             key: self.config_string("user.signingkey"),
-            key_command: self.config_string("gpg.ssh.defaultKeyCommand"),
+            key_command: self.config_command("gpg.ssh.defaultKeyCommand"),
         }
     }
 
@@ -777,14 +848,16 @@ impl Repo {
             return known;
         }
         let names = |t: &str| t.contains("filter=lfs");
-        let read = |p: PathBuf| std::fs::read_to_string(p).is_ok_and(|t| names(&t));
-        let mut found = read(self.root.join(".gitattributes"))
-            || read(self.common_dir().join("info").join("attributes"));
+        let read = |rel: &str| super::read_rules(&self.root, rel).is_ok_and(|t| names(&t));
+        let info = self.common_dir().join("info").join("attributes");
+        let mut found =
+            // only whether it has the words is kept, never what it says
+            read(lfs::ATTRIBUTES_FILE) || std::fs::read_to_string(info).is_ok_and(|t| names(&t));
         if !found {
             if let Ok(index) = self.repo.index_or_empty() {
                 found = index.entries().iter().any(|e| {
                     let path = e.path(&index);
-                    path.ends_with(b".gitattributes") && read(self.root.join(rel_of(path)))
+                    path.ends_with(lfs::ATTRIBUTES_FILE.as_bytes()) && read(&rel_of(path))
                 });
             }
         }
@@ -864,7 +937,7 @@ impl Repo {
     }
 
     fn raw_id(&self, path: &Path) -> Option<gix::ObjectId> {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = crate::open_folder::read(path).ok()?;
         gix::objs::compute_hash(self.repo.object_hash(), gix::object::Kind::Blob, &bytes).ok()
     }
 
@@ -915,7 +988,7 @@ impl Repo {
     /// Files Writer's managed `.gitattributes` block tracks whose version in HEAD is a pointer:
     /// what the panel counts as "in LFS".
     pub fn lfs_files(&self) -> Vec<String> {
-        let text = std::fs::read_to_string(self.root.join(".gitattributes")).unwrap_or_default();
+        let text = super::read_rules(&self.root, lfs::ATTRIBUTES_FILE).unwrap_or_default();
         lfs::tracked(&text)
             .into_iter()
             .filter(|rel| self.head_pointer(rel).is_some())
@@ -1245,6 +1318,7 @@ impl Repo {
     }
 
     fn commit_prerequisites(&self) -> Result<(Option<Exec>, Identities)> {
+        writable()?;
         if let Some(op) = super::operation(&self.root) {
             return Err(Error::Operation(op.label().into()));
         }
@@ -1327,7 +1401,7 @@ impl Repo {
                 }
             }
             if !lines.is_empty() {
-                let included = changes.iter().any(|c| c.path() == ".gitattributes");
+                let included = changes.iter().any(|c| c.path() == lfs::ATTRIBUTES_FILE);
                 self.track_in_attributes(&mut editor, index, &lines, included)?;
             }
             Ok(())
@@ -1392,16 +1466,12 @@ impl Repo {
         lines: &BTreeSet<String>,
         included: bool,
     ) -> Result<()> {
-        let file = self.root.join(".gitattributes");
-        let on_disk = match std::fs::read_to_string(&file) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let file = self.root.join(lfs::ATTRIBUTES_FILE);
+        let on_disk = super::read_rules(&self.root, lfs::ATTRIBUTES_FILE)?;
         let committed = if included {
             on_disk.clone()
         } else {
-            self.head_blob(self.head_tree().as_ref(), ".gitattributes")
+            self.head_blob(self.head_tree().as_ref(), lfs::ATTRIBUTES_FILE)
                 .and_then(|id| self.blob(&id.to_string()).ok())
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default()
@@ -1414,12 +1484,7 @@ impl Repo {
         let for_commit = lfs::apply(&committed, &paths);
         let for_disk = lfs::apply(&on_disk, &paths);
         if for_disk != on_disk {
-            // the one confined, atomic write the app has
-            let root = self.root.canonicalize()?;
-            let confined = crate::vault_ops::confine(&root, ".gitattributes")
-                .map_err(|e| Error::Git(e.to_string()))?;
-            crate::vault_ops::write_bytes(&confined.abs, for_disk.as_bytes())
-                .map_err(|e| Error::Git(e.to_string()))?;
+            super::write_rules(&self.root, lfs::ATTRIBUTES_FILE, &for_disk)?;
         }
         self.lfs_rules.set(None);
         let id = self
@@ -1429,14 +1494,14 @@ impl Repo {
             .detach();
         if for_commit == for_disk {
             let meta = gix::index::fs::Metadata::from_path_no_follow(&file)?;
-            self.push_entry(editor, index, ".gitattributes", id, &file, &meta)
+            self.push_entry(editor, index, lfs::ATTRIBUTES_FILE, id, &file, &meta)
         } else {
             // the file on disk holds more than the commit: the index entry is left stale on
             // purpose, so the next status finds the rest pending
             self.push_entry_with(
                 editor,
                 index,
-                ".gitattributes",
+                lfs::ATTRIBUTES_FILE,
                 id,
                 false,
                 Default::default(),
@@ -1903,9 +1968,21 @@ impl Repo {
         Some(name.shorten().to_str_lossy().into_owned())
     }
 
-    /// A config value of the repository (`remote.origin.url`).
+    /// A config value of the repository (`remote.origin.url`), as text to show or compare. A value
+    /// that names a program is asked with [`Repo::config_command`].
     pub fn config_string(&self, key: &str) -> Option<String> {
         let value = self.repo.config_snapshot().string(key)?;
+        Some(value.to_str_lossy().into_owned())
+    }
+
+    /// [`Repo::config_string`] of a key whose value Writer would run: on a headless host never the
+    /// repository's own (gix filters what it uses itself, not what is asked of the snapshot).
+    fn config_command(&self, key: &str) -> Option<String> {
+        if !on_host() {
+            return self.config_string(key);
+        }
+        let config = self.repo.config_snapshot();
+        let value = config.plumbing().string_filter(key, of_the_machine)?;
         Some(value.to_str_lossy().into_owned())
     }
 
@@ -2041,12 +2118,14 @@ impl Repo {
     }
 
     pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        writable()?;
         Ok(self.repo.write_blob(bytes).map_err(git)?.to_string())
     }
 
     /// A tree: the one of `base` (`None`: empty) with `edits` applied. Returns its id.
     pub fn write_tree(&self, base: Option<&str>, edits: &[TreeEdit]) -> Result<String> {
         use gix::object::tree::EntryKind;
+        writable()?;
         let tree = self.tree_of(base)?;
         let mut editor = self.repo.edit_tree(tree.id).map_err(git)?;
         for e in edits {
@@ -2080,6 +2159,7 @@ impl Repo {
         author: &Sig,
         committer: &Sig,
     ) -> Result<String> {
+        writable()?;
         let mut commit = self.build_commit(tree, parents, message, author, committer)?;
         if let Some(exec) = signer {
             commit = self.sign_commit(exec, commit)?;
@@ -2171,6 +2251,7 @@ impl Repo {
     /// [`Repo::move_head`] with the reflog's reason (`writer: <what>`).
     fn move_head_as(&self, new: &str, old: Option<&str>, what: &str) -> Result<()> {
         use gix::refs::transaction::PreviousValue;
+        writable()?;
         let name = self
             .repo
             .head_name()
@@ -2198,6 +2279,7 @@ impl Repo {
         skip: &[&str],
         edit: impl FnOnce(&mut gix::index::State, &mut Option<Rules<'_>>) -> Result<()>,
     ) -> Result<gix::index::File> {
+        writable()?;
         let started_at = gix::date::Time::now_utc().seconds;
         let mut file: gix::index::File = (**self.repo.index_or_empty().map_err(git)?).clone();
         let loaded_at = file.timestamp().unix_seconds();
@@ -2263,6 +2345,7 @@ impl Repo {
     /// Re-stages `paths` from the working tree (their stat data too) or drops their entries when
     /// the file is gone, so the next status sees them as unchanged.
     pub fn refresh_index(&self, paths: &[String]) -> Result<()> {
+        writable()?;
         let tree = self.repo.empty_tree();
         let mut editor = self.repo.edit_tree(tree.id).map_err(git)?;
         let head = self.head_tree();
@@ -2312,7 +2395,7 @@ pub(crate) fn read_after_stat(
 ) -> io::Result<(Vec<u8>, gix::index::fs::Metadata)> {
     let meta = gix::index::fs::Metadata::from_path_no_follow(path)?;
     between();
-    Ok((std::fs::read(path)?, meta))
+    Ok((crate::open_folder::read(path)?, meta))
 }
 
 /// Makes every entry whose mtime is at or after `since` (unix seconds, the second granularity

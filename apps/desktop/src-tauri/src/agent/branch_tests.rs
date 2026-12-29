@@ -327,6 +327,54 @@ fn the_candidates_share_one_deadline_and_none_is_asked_after_it() {
 }
 
 #[test]
+fn handoff_summary_bounds_notes_first_and_cuts_at_a_line() {
+    let links: Vec<String> = (0..500)
+        .map(|i| format!("Notes/very-long-note-name-{i:04}"))
+        .collect();
+    let notes = Notes::for_test("Read", links);
+    let section = notes.section();
+    assert!(section.chars().count() > max_summary_chars());
+
+    // a short base keeps all of itself and only the Notes list is cut, at a whole line
+    let base = "Goal: ship the review.";
+    let out = handoff_summary(base, &notes);
+    assert!(out.starts_with(base));
+    assert!(out.chars().count() <= max_summary_chars());
+    assert!(!out.contains("## Notes\n\n**Read**\n\n"));
+    assert!(
+        out.lines()
+            .filter(|l| l.starts_with("- [["))
+            .all(|l| l.ends_with("]]")),
+        "no bullet is cut mid-link: {}",
+        out.lines().rev().take(2).collect::<Vec<_>>().join(" | ")
+    );
+
+    // a base that already fills the cap drops the Notes list entirely
+    let long_base = "b".repeat(max_summary_chars() + 50);
+    let out = handoff_summary(&long_base, &notes);
+    assert_eq!(out.chars().count(), max_summary_chars());
+    assert_eq!(out, "b".repeat(max_summary_chars()));
+    assert!(!out.contains("## Notes"));
+
+    // the exact boundary: base + section fits exactly, one more base char trims the section
+    let small_notes = Notes::for_test(
+        "Read",
+        vec!["Notes/small.md".into(), "Notes/other.md".into()],
+    );
+    let small_section = small_notes.section();
+    assert!(small_section.chars().count() < max_summary_chars());
+    let exact_base = "a".repeat(max_summary_chars() - small_section.chars().count());
+    let out = handoff_summary(&exact_base, &small_notes);
+    assert_eq!(out, format!("{exact_base}{small_section}"));
+    assert_eq!(out.chars().count(), max_summary_chars());
+    let one_more = format!("{exact_base}a");
+    let out = handoff_summary(&one_more, &small_notes);
+    assert!(out.chars().count() <= max_summary_chars());
+    assert!(out.starts_with(&one_more));
+    assert!(out.len() < format!("{one_more}{small_section}").len());
+}
+
+#[test]
 fn the_replay_of_a_branched_chat_keeps_every_turn_even_around_a_notes_heading() {
     let d = TempDir::new().unwrap();
     let root = d.path().canonicalize().unwrap();
@@ -359,4 +407,37 @@ fn the_replay_of_a_branched_chat_keeps_every_turn_even_around_a_notes_heading() 
     ] {
         assert!(s.text.contains(want), "{want} lost from {}", s.text);
     }
+}
+
+fn turn(role: chat_store::Role, text: &str) -> Turn {
+    Turn {
+        role,
+        id: "m1".into(),
+        at: 0,
+        reason: None,
+        text: text.into(),
+        context: None,
+        images: None,
+        steer: false,
+        unsent: false,
+        tools: None,
+        changes: None,
+        selections: Vec::new(),
+        summaries: Vec::new(),
+    }
+}
+
+#[test]
+fn note_whitespace_set_covers_prompt_and_handoff_text() {
+    let notes = Notes::default();
+    let feff_only = vec![turn(chat_store::Role::User, "\u{FEFF}")];
+    assert!(build_prompt("Title", &feff_only, &notes).is_none());
+    let mixed = vec![
+        turn(chat_store::Role::User, "Hello\u{FEFF}world"),
+        turn(chat_store::Role::Assistant, "Reply\u{FEFF}"),
+    ];
+    let p = build_prompt("Title", &mixed, &notes).unwrap();
+    assert!(p.contains("Assistant: Reply\n"), "{p}");
+    assert!(!p.contains("Reply\u{FEFF}"), "{p}");
+    assert_eq!(handoff_summary("Goal.\u{FEFF}", &notes), "Goal.");
 }

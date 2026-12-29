@@ -1,6 +1,20 @@
 {
   "$comment": "Generated from the command registry (src-tauri/src/cli/registry.rs, CommandSpec::row and ParamSpec::show) by src-tauri/src/cli/writer_commands.rs: do not edit. WRITER_UPDATE_TOOLS=1 cargo test writer_commands rewrites it; a test fails while it is stale. Read by features/agent/web/lib/tool-kinds.ts: how a call of each Writer command reads in the agent pane, on every backend and route.",
   "server": "writer",
+  "toolInputChars": 500,
+  "writerFieldCaps": [
+    200,
+    60,
+    20
+  ],
+  "linkShows": [
+    "path",
+    "note"
+  ],
+  "mcpPrefixes": [
+    "mcp__writer__",
+    "writer_"
+  ],
   "cardArgs": {
     "search": [
       "query",

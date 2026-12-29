@@ -571,6 +571,7 @@ impl MapState {
             result: None,
             session_id: Some(self.main.clone()),
             errors,
+            turn_id: None,
         });
         // a child that never got its link can no longer get one (A10): say so, once
         let unlinked: Vec<String> = self

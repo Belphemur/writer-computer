@@ -183,11 +183,23 @@ export interface AgentCommands {
   agent_adopt_chat: Command<"agent_adopt_chat", { chatId: string; markdown: string }>;
   agent_save_chat: Command<
     "agent_save_chat",
-    { chatId: string; markdown: string; titleHint?: Opt<string> }
+    {
+      chatId: string;
+      markdown: string;
+      titleHint?: Opt<string>;
+      owner?: Opt<string>;
+      epoch?: Opt<number>;
+    }
   >;
   agent_chat_action: Command<
     "agent_chat_action",
-    { chatId: string; action: ChatActionName; title?: Opt<string> }
+    {
+      chatId: string;
+      action: ChatActionName;
+      title?: Opt<string>;
+      owner?: Opt<string>;
+      epoch?: Opt<number>;
+    }
   >;
   agent_auto_title: Command<
     "agent_auto_title",

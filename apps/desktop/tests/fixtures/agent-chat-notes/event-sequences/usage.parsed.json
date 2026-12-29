@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Plan the review.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906728123,
+    "updatedAt": 1794906728123,
+    "turns": 0,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": {
+      "inputTokens": 120,
+      "outputTokens": 45,
+      "costUsd": 0.0123
+    },
+    "preview": null
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "Plan the review.",
+      "unsent": true
+    },
+    {
+      "role": "assistant",
+      "id": "m-u1-a",
+      "at": 1794906727123,
+      "text": "Done.",
+      "reason": "completed"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "models": [
+    { "id": "default", "resolvesTo": "claude-fable-5-2" },
+    { "id": "fable", "resolvesTo": "claude-fable-5-2" },
+    { "id": "opus", "resolvesTo": "claude-opus-5-5" },
+    { "id": "claude-haiku-4-5", "resolvesTo": null },
+    { "id": "sonnet[1m]", "resolvesTo": null }
+  ],
+  "cases": [
+    { "name": "opus", "model": "opus" },
+    { "name": "claude-opus-5-5", "model": "opus" },
+    { "name": "claude-opus-5-5[1m]", "model": "opus" },
+    { "name": "claude-fable-5-2", "model": "fable" },
+    { "name": "default", "model": "default" },
+    { "name": "claude-haiku-4-5", "model": "claude-haiku-4-5" },
+    { "name": "claude-haiku-4-5[1m]", "model": null },
+    { "name": "sonnet[1m]", "model": "sonnet[1m]" },
+    { "name": "claude-opus-5-5[1m]x", "model": null },
+    { "name": "claude-opus-4-1", "model": null },
+    { "name": "Opus", "model": null },
+    { "name": "opu", "model": null }
+  ]
+}

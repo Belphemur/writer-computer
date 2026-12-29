@@ -24,11 +24,12 @@
 use super::binary::{can_run_hook, is_older_than_verified};
 use super::claude_adapter::ClaudeAdapter;
 use super::claude_stream::{
-    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer, encode_initialize,
-    encode_interrupt, encode_mcp_response, encode_permission_allow, encode_permission_deny,
-    encode_queued_message, encode_set_model, encode_set_permission_mode, encode_steer_message,
-    encode_tool_hook_answer, encode_user_message, parse_cancel_queued_response, ClaudeSpawn,
-    ClaudeStreamMapper, HookCall, McpMessage, SessionRef, SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
+    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer,
+    encode_hook_answer_with, encode_initialize, encode_interrupt, encode_mcp_response,
+    encode_permission_allow, encode_permission_deny, encode_queued_message, encode_set_model,
+    encode_set_permission_mode, encode_steer_message, encode_tool_hook_answer, encode_user_message,
+    parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall, McpMessage,
+    SessionRef, EDIT_GATE_CALLBACK, SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
 };
 use super::env;
 use super::events::*;
@@ -36,7 +37,7 @@ use super::mcp_wiring::ToolsAdapter;
 use super::permission_update::updated_permissions;
 use super::ports::{AppLinkPort, InAppCall};
 use super::tool_keys::ToolKeys;
-use super::tool_table::Role;
+use super::tool_table::{Kind, Role};
 use super::transport::{
     Close, Delivery, Ended, Inbound, LaunchConfig, LiveChange, Mapped, Message, ModelChange,
     Outbound, PermissionReply, Phrases, Receipt, SpawnError, StartRequest, Transport,
@@ -154,6 +155,9 @@ struct State {
     failed_gen: Option<u64>,
     mapper: ClaudeStreamMapper,
     stderr: Vec<u8>,
+    /// The last mapped error result named a missing session (the CLI's result-shaped resume
+    /// failure), surfaced with the next exit.
+    session_missing: bool,
     /// Reads the process's stderr for the policy warning, once per process.
     policy: PolicyWatch,
     /// The keys of the process this state belongs to (ADR 2026-12-02): what the socket checks a
@@ -286,6 +290,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             failed_gen: None,
             mapper: ClaudeStreamMapper::new(),
             stderr: Vec::new(),
+            session_missing: false,
             policy: PolicyWatch::default(),
             keys: None,
             in_band: None,
@@ -711,6 +716,14 @@ impl StdioTransport {
                 self.on_control_response(&mut st, gen, line, &mut events);
             }
             let out = st.mapper.map_line(line);
+            if out.events.iter().any(|ev| match ev {
+                AgentEvent::Error { message, .. } => {
+                    crate::agent::chat_store::is_session_missing(message)
+                }
+                _ => false,
+            }) {
+                st.session_missing = true;
+            }
             // who made each call: before a hook for it can be asked (the lines come in order)
             for s in &out.tasks {
                 st.authors.on_task(s);
@@ -824,30 +837,50 @@ impl StdioTransport {
             )
         };
         let command = call.tool_input.get("command").and_then(Value::as_str);
-        let answer = match (gate, command) {
-            (Some(gate), Some(command)) if call.callback_id == SHELL_GATE_CALLBACK => {
-                let mut decision = gate.decide(command);
-                if read_only {
+        let answer = match gate {
+            Some(gate) if call.callback_id == EDIT_GATE_CALLBACK => {
+                let keys = ClaudeAdapter.tool_table().path_keys(&call.tool_name);
+                let paths: Vec<&str> = keys
+                    .iter()
+                    .filter_map(|key| call.tool_input.get(key.as_str())?.as_str())
+                    .collect();
+                encode_hook_answer(
+                    &call.request_id,
+                    &gate.decide_edit(&paths),
+                    &call.tool_input,
+                )
+            }
+            Some(gate) if call.callback_id == SHELL_GATE_CALLBACK => {
+                // a shell tool can be called with no command (`Monitor` on a WebSocket): there is
+                // no line to judge, and the chat's own policy still decides (a gateway chat
+                // refuses it or asks; on the desktop nothing is decided)
+                let decided = gate.decide_policy(command.unwrap_or_default());
+                let mut decision = decided.decision;
+                if let (true, Some(command)) = (read_only, command) {
                     decision = super::read_only_role::confine(decision, command, &self.root);
                 }
-                encode_hook_answer(&call.request_id, &decision, &call.tool_input)
+                encode_hook_answer_with(
+                    &call.request_id,
+                    &decision,
+                    &call.tool_input,
+                    decided.force_ask,
+                )
             }
-            // a hook call with no command to run: nothing to decide
-            (Some(_), None) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
-                &call.request_id,
-                &super::shell_gate::Decision::Allow,
-                &call.tool_input,
-            ),
             // our hook, asked of a process that has no gate now (a stale one, or the registration
             // was refused): the call does not run, the agent is told to ask again
-            (None, _) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
-                &call.request_id,
-                &super::shell_gate::Decision::Deny {
-                    reason: "Writer's shell check is not running for this process; run the command again".into(),
-                    redirect: None,
-                },
-                &call.tool_input,
-            ),
+            None if [SHELL_GATE_CALLBACK, EDIT_GATE_CALLBACK]
+                .contains(&call.callback_id.as_str()) =>
+            {
+                encode_hook_answer(
+                    &call.request_id,
+                    &super::shell_gate::Decision::Deny {
+                        reason: "Writer's check is not running for this process; run it again"
+                            .into(),
+                        redirect: None,
+                    },
+                    &call.tool_input,
+                )
+            }
             _ => encode_control_error(&call.request_id, "unsupported"),
         };
         self.answer_to(serial, target, answer);
@@ -995,7 +1028,9 @@ impl StdioTransport {
             st.cancel_waits.clear();
             st.model_request = None;
             st.mode_request = None;
-            stderr.contains("no conversation found")
+            let missing = stderr.contains("no conversation found") || st.session_missing;
+            st.session_missing = false;
+            missing
         };
         self.proc_cell.store(0, Ordering::SeqCst);
         self.push(
@@ -1006,6 +1041,26 @@ impl StdioTransport {
                 session_unknown,
             }),
         );
+    }
+}
+
+/// Why a host chat cannot start: its shell check cannot run. Shown in the chat (on a phone, in the
+/// room), so each cause says what to do.
+fn ungated_host_chat(version: Option<&str>, hook_failed: bool) -> String {
+    match version {
+        _ if hook_failed => {
+            "Claude Code did not accept Writer's shell check. Start a new chat.".into()
+        }
+        Some(v) if !can_run_hook(version) => {
+            format!("Claude Code {v} on the server is too old. Update it.")
+        }
+        None => {
+            "Claude Code on the server did not report its version. Send the message again in a \
+                 minute."
+                .into()
+        }
+        // the CLI is fine and the chat came with no gate: a fault of Writer's own
+        Some(_) => "Writer's shell check is missing for this chat. Start a new chat.".into(),
     }
 }
 
@@ -1057,6 +1112,15 @@ impl StdioTransport {
         };
         let hooks = can_run_hook(launch.cli_version.as_deref()) && !hook_failed;
         let gate = launch.shell_gate.clone().filter(|_| hooks);
+        let non_desktop = launch.origin != crate::agent::session::SessionOrigin::Desktop;
+        if non_desktop && gate.is_none() {
+            // a host chat never runs a shell-capable CLI without the gate (issue #121 S3):
+            // refuse to start (never an ungated shell, never an approvable card with no gate)
+            return Err(SpawnError::Invalid(ungated_host_chat(
+                launch.cli_version.as_deref(),
+                hook_failed,
+            )));
+        }
         // Writer's server goes only with the hook that approves its tools: where it cannot run, or
         // where it did not start for an earlier process of the chat, the server is withheld and
         // the route is the shell (no argv rule stands in for it)
@@ -1077,7 +1141,11 @@ impl StdioTransport {
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held
         let mut env = env::with_memory_mode(
-            env::current(launch.cli_dir.as_deref()),
+            env::current_with(
+                self.spawner.identity().as_deref(),
+                &launch.injected_env,
+                launch.cli_dir.as_deref(),
+            ),
             launch.settings.memory,
         );
         if launch.cli_dir.is_some() {
@@ -1099,6 +1167,7 @@ impl StdioTransport {
             st.mapper = ClaudeStreamMapper::new();
             st.authors = super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table());
             st.stderr.clear();
+            st.session_missing = false;
             st.policy = PolicyWatch::default();
             st.in_band = in_band.clone();
             st.withheld = withheld;
@@ -1162,14 +1231,25 @@ impl StdioTransport {
                 }
                 // register the shell gate's hook and name Writer's in-process server before the
                 // first message (the CLI asks the server's `initialize` before it answers)
-                let hook = gate
-                    .as_ref()
-                    .and_then(|_| ClaudeAdapter.tool_table().name_of(Role::Shell));
+                let table = ClaudeAdapter.tool_table();
+                let mut gates = Vec::new();
+                if gate.is_some() {
+                    gates.push((table.names_of(Role::Shell).join("|"), SHELL_GATE_CALLBACK));
+                    if non_desktop {
+                        let edits = table.names_of_kind(Kind::Edit).join("|");
+                        gates.push((edits, EDIT_GATE_CALLBACK));
+                    }
+                }
+                let gates: Vec<(&str, &str)> = gates
+                    .iter()
+                    .map(|(tools, callback)| (tools.as_str(), *callback))
+                    .filter(|(tools, _)| !tools.is_empty())
+                    .collect();
                 let servers = match (&in_band, launch.mcp.as_ref()) {
                     (Some(_), Some(w)) => w.in_band_servers(),
                     _ => &[],
                 };
-                if hook.is_some() || !servers.is_empty() {
+                if !gates.is_empty() || !servers.is_empty() {
                     let id = st.next_id("init");
                     st.init_request = Some(id.clone());
                     // nothing is sent until the CLI has answered; no answer in time counts as
@@ -1178,8 +1258,8 @@ impl StdioTransport {
                     let (tx, rx) = channel::<()>();
                     st.init_wait = Some(tx);
                     st.init_sent = Some(std::time::Instant::now());
-                    log::info!(target: "agent", "agent: handshake sent (hook {}, {} server(s), {} held line(s))", hook.is_some(), servers.len(), st.held.as_ref().map_or(0, Vec::len));
-                    self.write(encode_initialize(&id, hook, servers));
+                    log::info!(target: "agent", "agent: handshake sent ({} hook(s), {} server(s), {} held line(s))", gates.len(), servers.len(), st.held.as_ref().map_or(0, Vec::len));
+                    self.write(encode_initialize(&id, &gates, servers));
                     let weak = self.me.clone();
                     let hook_wait = req.launch.hook_answer_wait;
                     let waiting = self.spawner.spawn("agent-hook-wait", move |_| {
@@ -1315,6 +1395,7 @@ impl StdioTransport {
                         message,
                         retryable,
                     } => (kind, message, retryable),
+                    SpawnError::Invalid(message) => (AgentErrorKind::SpawnFailed, message, true),
                     other => (AgentErrorKind::SpawnFailed, format!("{other:?}"), true),
                 };
                 self.push(

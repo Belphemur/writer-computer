@@ -1,0 +1,209 @@
+{
+  "description": "Golden control-channel frame shapes (SPECs/server-mode-spec.md §4.2, §8), one or more per frame tag. Each entry is one named-map frame in the wire shape used by src/control/protocol.rs, with content the receiver accepts; the Rust tests decode them with the real codec, check that no tag is missing and pin the Call/Ask id 1 Reply discriminator collision. The desktop and the host are updated apart and refuse unknown fields: a renamed, removed or required field here needs a new PROTOCOL_VERSION.",
+  "version": 1,
+  "frames": [
+    {
+      "name": "hello with token",
+      "frame": {
+        "frame": "hello",
+        "v": 1,
+        "device_id": "desk-1",
+        "device_name": "Desk",
+        "token": "tok-sentinel-1"
+      }
+    },
+    {
+      "name": "hello of the persistent connection",
+      "frame": {
+        "frame": "hello",
+        "v": 1,
+        "device_id": "desk-3",
+        "device_name": "Renamed desk",
+        "token": "tok-sentinel-1",
+        "persistent": true,
+        "replaced_ids": ["desk-1"]
+      }
+    },
+    {
+      "name": "hello with pair_code",
+      "frame": {
+        "frame": "hello",
+        "v": 1,
+        "device_id": "desk-2",
+        "device_name": "New desk",
+        "pair_code": "ABCDEFGH-23456723"
+      }
+    },
+    {
+      "name": "welcome",
+      "frame": {
+        "frame": "welcome",
+        "v": 1,
+        "host_id": "0123456789abcdef0123456789abcdef",
+        "host_name": "Host",
+        "host_version": "0.16.0",
+        "device_id": "host-device",
+        "paired": true
+      }
+    },
+    {
+      "name": "pair_issued",
+      "frame": {
+        "frame": "pair_issued",
+        "token": "tok-sentinel-2",
+        "device_id": "host-device"
+      }
+    },
+    {
+      "name": "call",
+      "frame": {
+        "frame": "call",
+        "id": 7,
+        "cmd": "host.info",
+        "args": {}
+      }
+    },
+    {
+      "name": "ask",
+      "frame": {
+        "frame": "ask",
+        "id": 1,
+        "cmd": "ownership.request",
+        "args": {
+          "chatId": "chat-1",
+          "hostDeviceId": "host-device",
+          "requester": "host",
+          "deadlineMs": 1794906925123
+        }
+      }
+    },
+    {
+      "name": "reply to call",
+      "frame": {
+        "frame": "reply",
+        "id": 7,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "ok": true
+          }
+        }
+      }
+    },
+    {
+      "name": "reply to ask",
+      "frame": {
+        "frame": "reply",
+        "id": 1,
+        "to": "ask",
+        "outcome": {
+          "Err": {
+            "code": "conflict",
+            "message": "the note is owned by another device"
+          }
+        }
+      }
+    },
+    {
+      "name": "error",
+      "frame": {
+        "frame": "reply",
+        "id": 0,
+        "to": "call",
+        "outcome": {
+          "Err": {
+            "code": "unauthorized",
+            "message": "unauthorized"
+          }
+        }
+      }
+    },
+    {
+      "name": "subscribe",
+      "frame": {
+        "frame": "subscribe",
+        "id": 9,
+        "topic": "follow",
+        "args": {
+          "chatId": "chat-1",
+          "afterSeq": 2,
+          "stream": "stream-1"
+        }
+      }
+    },
+    {
+      "name": "subscribed",
+      "frame": {
+        "frame": "subscribed",
+        "id": 9,
+        "snapshot": {
+          "chatId": "chat-1",
+          "ownerDeviceId": "host-device",
+          "ownerEpoch": 1,
+          "state": "idle",
+          "afterSeq": 2,
+          "events": [],
+          "resync": false,
+          "stream": "stream-1"
+        }
+      }
+    },
+    {
+      "name": "event",
+      "frame": {
+        "frame": "event",
+        "id": 9,
+        "seq": 3,
+        "event": {
+          "type": "text",
+          "messageId": "m-1",
+          "blockIndex": 0,
+          "text": "Hello."
+        }
+      }
+    },
+    {
+      "name": "unsubscribe",
+      "frame": {
+        "frame": "unsubscribe",
+        "id": 9
+      }
+    },
+    {
+      "name": "ping",
+      "frame": {
+        "frame": "ping",
+        "nonce": 11
+      }
+    },
+    {
+      "name": "pong",
+      "frame": {
+        "frame": "pong",
+        "nonce": 11
+      }
+    },
+    {
+      "name": "reply discriminator collision: call id 1",
+      "frame": {
+        "frame": "reply",
+        "id": 1,
+        "to": "call",
+        "outcome": {
+          "Ok": "call-result"
+        }
+      }
+    },
+    {
+      "name": "reply discriminator collision: ask id 1",
+      "frame": {
+        "frame": "reply",
+        "id": 1,
+        "to": "ask",
+        "outcome": {
+          "Ok": "ask-result"
+        }
+      }
+    }
+  ]
+}

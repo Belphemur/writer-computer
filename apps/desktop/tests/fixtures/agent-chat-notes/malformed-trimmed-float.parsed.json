@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Plan the Q4 review",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": "Demo",
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906785123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Summarise the notes tagged #client."
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-user-1",
+      "at": 1794906725123,
+      "text": "Hello malformed."
+    }
+  ],
+  "serialized": "---\nwriter-chat-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-title: Plan the Q4 review\nwriter-chat-backend: claude\nwriter-chat-session-id: 5328964b-5fe4-4e06-8843-5cf92bdc9e7c\nwriter-chat-project: Demo\nwriter-chat-project-path: Projects/Demo\nwriter-chat-cli-version: \"2.1.325\"\nwriter-chat-model: claude-sonnet-5-5\nwriter-chat-created: 1794906725123\nwriter-chat-updated: 1794906785123\nwriter-chat-turns: 1\nwriter-chat-pinned: false\nwriter-chat-preview: \"Summarise the notes tagged #client.\"\n---\n\n## user · 2026-11-17 09:12\n<!-- writer:msg {\"id\":\"m-user-1\",\"at\":1794906725123} -->\n\nHello malformed.\n"
+}

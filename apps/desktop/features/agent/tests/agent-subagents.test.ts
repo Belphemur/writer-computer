@@ -14,6 +14,9 @@ import {
   reduceEvents,
 } from "@features/agent/web/lib/reduce";
 import {
+  keptReport,
+  MAX_SUBAGENT_SUMMARY_CHARS,
+  REPORT_CUT_TEXT,
   splitRuns,
   subagentCounts,
   subagentElapsed,
@@ -24,6 +27,7 @@ import {
   subagentTask,
   trayRuns,
 } from "@features/agent/web/lib/subagents";
+import handoffSpec from "@shared/agent-chat-handoff.json";
 import { segmentTurn } from "@features/agent/web/lib/timeline";
 import type { AgentEvent } from "@features/agent/web/lib/events";
 import { goldens } from "./helpers/agent-goldens";
@@ -494,5 +498,16 @@ describe("the roles registry names what a card shows", () => {
       expect(roleLabelOf(`writer-${role.id}`)).toBe(role.label);
     }
     expect(roleLabelOf("my-agent")).toBe("my-agent");
+  });
+});
+
+describe("sub-agent report cap comes from the shared file", () => {
+  it("cuts an oversized report at the cap with the same tail marker as the Rust fold", () => {
+    expect(MAX_SUBAGENT_SUMMARY_CHARS).toBe(handoffSpec.subagentSummaryChars);
+    expect(REPORT_CUT_TEXT).toBe(`Report cut at ${handoffSpec.subagentSummaryChars / 1024} KiB`);
+    const long = "a".repeat(MAX_SUBAGENT_SUMMARY_CHARS + 100);
+    const cut = keptReport(long);
+    expect(cut).toBe(`${"a".repeat(MAX_SUBAGENT_SUMMARY_CHARS)}…`);
+    expect(Array.from(cut).length).toBe(MAX_SUBAGENT_SUMMARY_CHARS + 1);
   });
 });

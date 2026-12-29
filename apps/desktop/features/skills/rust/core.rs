@@ -532,6 +532,7 @@ pub fn answer_review(
             } else {
                 remember_text(&shown.name, &reach, shown.online)
             },
+            crate::secret_confirm::ALLOW,
         );
     // "Allow for this chat": only a card that offered it (a guarded run, on every route), and
     // never together with the keychain's; the same native dialog, the allowance held in memory
@@ -546,6 +547,7 @@ pub fn answer_review(
             } else {
                 chat_text(&shown.name, &reach, shown.online)
             },
+            crate::secret_confirm::ALLOW,
         );
     // the folders that have unix sockets allowed now, read after the user's native choice of "Allow
     // sockets" (so Allow sockets then Approve is one card): what this approval covers
@@ -678,7 +680,7 @@ mod tests {
 
     struct Dialog(bool, std::sync::Mutex<Vec<String>>);
     impl Confirm for Dialog {
-        fn confirm(&self, _: &str, m: &str) -> bool {
+        fn confirm(&self, _: &str, m: &str, _: &str) -> bool {
             self.1.lock().unwrap().push(m.to_string());
             self.0
         }
@@ -857,9 +859,9 @@ mod tests {
         for e in fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
             if p.is_dir() {
-                out += &all_text(&p);
+                out += all_text(&p).as_str();
             } else {
-                out += &fs::read_to_string(&p).unwrap_or_default();
+                out += fs::read_to_string(&p).unwrap_or_default().as_str();
             }
         }
         out
@@ -1346,6 +1348,7 @@ mod tests {
             confirm: &yes,
             agent: Some(&CONSUMER),
             feature_set: &|_, _, _| Err("not a feature".into()),
+            failed: &|_, _| {},
         };
         entries
             .submit("secret-entry-1", None, Some(SENTINEL.into()), &ctx)

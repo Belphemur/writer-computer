@@ -1,0 +1,186 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "Check the notes.",
+      "context": [],
+      "ts": 1794906725123
+    }
+  ],
+  "events": [
+    {
+      "ts": 1794906725623,
+      "event": {
+        "type": "subagent-message",
+        "messageId": "sub-msg",
+        "parentToolCallId": "toolu_ex"
+      }
+    },
+    {
+      "ts": 1794906725723,
+      "event": {
+        "type": "text-delta",
+        "messageId": "sub-msg",
+        "blockIndex": 0,
+        "text": "sub text ignored"
+      }
+    },
+    {
+      "ts": 1794906725823,
+      "event": {
+        "type": "text",
+        "messageId": "sub-msg",
+        "blockIndex": 0,
+        "text": "also ignored"
+      }
+    },
+    {
+      "ts": 1794906725923,
+      "event": {
+        "type": "tool-call-started",
+        "toolCallId": "toolu_ex",
+        "messageId": "a1",
+        "tool": "Agent",
+        "parentToolCallId": null
+      }
+    },
+    {
+      "ts": 1794906726023,
+      "event": {
+        "type": "subagent-started",
+        "toolCallId": "toolu_ex",
+        "role": "explorer",
+        "name": "writer-explorer",
+        "model": "haiku"
+      }
+    },
+    {
+      "ts": 1794906726073,
+      "event": {
+        "type": "tool-call-input",
+        "toolCallId": "toolu_ex",
+        "input": {
+          "description": "Find notes",
+          "subagent_type": "writer-explorer"
+        }
+      }
+    },
+    {
+      "ts": 1794906726123,
+      "event": {
+        "type": "tool-call-started",
+        "toolCallId": "toolu_child",
+        "messageId": "a1",
+        "tool": "Grep",
+        "parentToolCallId": "toolu_ex"
+      }
+    },
+    {
+      "ts": 1794906726173,
+      "event": {
+        "type": "tool-call-input",
+        "toolCallId": "toolu_child",
+        "input": {
+          "pattern": "pricing"
+        }
+      }
+    },
+    {
+      "ts": 1794906726223,
+      "event": {
+        "type": "tool-call-finished",
+        "toolCallId": "toolu_child",
+        "output": "",
+        "isError": false,
+        "outcome": "ok",
+        "truncated": false
+      }
+    },
+    {
+      "ts": 1794906726273,
+      "event": {
+        "type": "subagent-status",
+        "toolCallId": "toolu_ex",
+        "status": "completed",
+        "report": "Found 2 notes."
+      }
+    },
+    {
+      "ts": 1794906726323,
+      "event": {
+        "type": "subagent-model",
+        "toolCallId": "toolu_ex",
+        "model": "haiku-real"
+      }
+    },
+    {
+      "ts": 1794906726373,
+      "event": {
+        "type": "tool-call-finished",
+        "toolCallId": "toolu_ex",
+        "output": "",
+        "isError": false,
+        "outcome": "ok",
+        "truncated": false
+      }
+    },
+    {
+      "ts": 1794906726423,
+      "event": {
+        "type": "text-delta",
+        "messageId": "a1",
+        "blockIndex": 0,
+        "text": "Here is "
+      }
+    },
+    {
+      "ts": 1794906726523,
+      "event": {
+        "type": "text-delta",
+        "messageId": "a1",
+        "blockIndex": 0,
+        "text": "the summary."
+      }
+    },
+    {
+      "ts": 1794906726623,
+      "event": {
+        "type": "text",
+        "messageId": "a1",
+        "blockIndex": 0,
+        "text": "Here is the summary."
+      }
+    },
+    {
+      "ts": 1794906726723,
+      "event": {
+        "type": "turn-finished",
+        "reason": "max-turns",
+        "durationMs": 1200,
+        "apiDurationMs": 900,
+        "numTurns": 3,
+        "isError": true,
+        "result": null,
+        "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+        "errors": []
+      }
+    }
+  ],
+  "steps": [],
+  "now": 1794906727123,
+  "owner": null
+}

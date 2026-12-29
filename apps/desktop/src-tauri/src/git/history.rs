@@ -353,7 +353,7 @@ fn read_current(root: &Path, rel: &str) -> Option<Vec<u8>> {
     if entry.kind != crate::fs_entry::EntryKind::File || !entry.real.starts_with(&root_real) {
         return None;
     }
-    std::fs::read(&entry.real).ok()
+    crate::open_folder::read(&entry.real).ok()
 }
 
 /// `2026-11-19 14:03` in the local time zone.

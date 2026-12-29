@@ -5,31 +5,78 @@
 //! plugin asks `writer shell_gate`) answer the gate alike. Nothing is kept: a skill switched on or
 //! off is seen at once.
 
-use super::shell_gate::{GateData, GateSource, SkillFolder};
+use super::shell_gate::{GateData, GateSource, Redirect, SkillFolder};
+use crate::features::{self, HostKind};
 use std::path::{Path, PathBuf};
 
 /// The gate's facts over the app data folder `data_dir` (`None`: no settings, no data folder).
 #[derive(Debug, Clone, Default)]
 pub struct DiskGateSource {
     pub data_dir: Option<PathBuf>,
+    /// Host mode: the host spawn identity; the gate resolves the child's `HOME` to
+    /// `/data/agents/home` and adds the agent bin dir (SPECs/server-mode-spec.md §5.4).
+    pub host_identity: Option<crate::spawn_identity::SpawnIdentity>,
+    /// Host mode: protect the whole `data_dir` as a protected path, read-only commands
+    /// included. Set on every host `ServeHost` (container and bare machine alike).
+    pub protect_data_dir: bool,
+}
+
+impl DiskGateSource {
+    pub fn for_host(identity: crate::spawn_identity::SpawnIdentity) -> Self {
+        Self {
+            data_dir: Some(identity.data_dir.clone()),
+            host_identity: Some(identity),
+            protect_data_dir: true,
+        }
+    }
+
+    /// A bare-machine host (`ServeHost` with no spawn identity): the data dir is still the
+    /// protected host path, while HOME and agent bin dir stay the desktop's / absent.
+    pub fn for_bare_host(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+            host_identity: None,
+            protect_data_dir: true,
+        }
+    }
 }
 
 impl GateSource for DiskGateSource {
     fn data(&self, root: &Path) -> GateData {
-        let data_dir = self.data_dir.clone();
-        let home = crate::plugin_env::home_dir();
+        let data_dir = self
+            .host_identity
+            .as_ref()
+            .map(|i| i.data_dir.clone())
+            .or_else(|| self.data_dir.clone());
+        let home = self
+            .host_identity
+            .as_ref()
+            .map(|i| Some(i.home.clone()))
+            .unwrap_or_else(crate::plugin_env::home_dir);
+        let protected_data_dir = self.protect_data_dir;
         let network_on = data_dir.as_deref().is_some_and(|d| {
             crate::pysandbox::app_run::online_refusal(
                 crate::pysandbox::settings_from_config(d).network,
             )
             .is_none()
         });
-        let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
-        let projects: Vec<String> = super::project::list(root, false)
-            .map(|v| v.into_iter().map(|p| p.info.path).collect())
-            .unwrap_or_default();
-        let listed = super::skills::inventory(root, &projects, home.as_deref(), None, &switches)
-            .unwrap_or_default();
+        // where the tool that runs a skill's script is not served, the script is a command like any
+        // other, never one the agent is sent to a missing tool for
+        let served = crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
+            tool.feature.is_none_or(|id| {
+                features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
+            })
+        });
+        let listed = if served {
+            let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
+            let projects: Vec<String> = super::project::list(root, false)
+                .map(|v| v.into_iter().map(|p| p.info.path).collect())
+                .unwrap_or_default();
+            super::skills::inventory(root, &projects, home.as_deref(), None, &switches)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let skills = listed
             .into_iter()
@@ -60,11 +107,76 @@ impl GateSource for DiskGateSource {
                 }
             })
             .collect();
+        let gateway_command_approvals = protected_data_dir
+            && data_dir.as_deref().is_some_and(|dir| {
+                crate::config::read_global_bool(dir, "gateway.command-approvals").unwrap_or(false)
+            });
         GateData {
             data_dir,
             home,
             skills,
             network_on,
+            protected_data_dir,
+            agent_bin_dir: self
+                .host_identity
+                .as_ref()
+                .map(|identity| identity.bin_dir.clone()),
+            gateway_command_approvals,
+            policy: crate::agent::shell_gate::ShellPolicy::Normal,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::shell_gate::GateSource;
+
+    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server, and
+    /// with the feature switched off.
+    #[test]
+    fn no_skill_is_named_where_skill_run_is_not_served() {
+        let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = vault.path().canonicalize().unwrap();
+        let skill = root.join(".agents/skills/x");
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: x\ndescription: Does x.\n---\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("scripts/run.py"), "print(1)\n").unwrap();
+        let source = DiskGateSource::for_bare_host(data.path().to_path_buf());
+        let named = || {
+            let mut dirs = source.data(&root).skills.into_iter().map(|s| s.dir);
+            dirs.any(|d| d == skill)
+        };
+        assert!(named());
+        {
+            let _host = crate::features::HostGuard::host();
+            assert!(!named());
+        }
+        std::fs::write(
+            data.path().join("config"),
+            "features.skills.enabled = false\n",
+        )
+        .unwrap();
+        assert!(!named());
+    }
+
+    #[test]
+    fn desktop_disk_source_leaves_the_data_dir_unprotected() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let source = DiskGateSource {
+            data_dir: Some(data.path().to_path_buf()),
+            host_identity: None,
+            protect_data_dir: false,
+        };
+        let got = source.data(&root);
+        assert!(!got.protected_data_dir);
+        assert!(got.agent_bin_dir.is_none());
+        assert_eq!(got.data_dir.as_deref(), Some(data.path()));
     }
 }

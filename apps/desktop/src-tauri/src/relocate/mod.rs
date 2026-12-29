@@ -17,6 +17,7 @@ use crate::index::kinds;
 use crate::index::link_rewrite::{LinkSource, Moves};
 use crate::index::resolve::PathIndex;
 use crate::index::Index;
+use crate::open_folder;
 use crate::vault_ops::{self, VaultOpError};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,9 @@ pub struct Plan {
     pub skipped: usize,
     /// Files that could not be read as UTF-8 text and were left alone.
     pub unreadable: Vec<String>,
+    /// Chat-note referrers owned by another device: read-only here, so their links stay broken
+    /// and the move reports it rather than claiming the vault is clean (D4).
+    pub foreign: Vec<String>,
 }
 
 impl Plan {
@@ -134,6 +138,30 @@ pub enum MoveScope {
     Authorized,
 }
 
+/// Which referrers the link pass may edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEdits<'a> {
+    /// Every referrer (and a moved chat-note target) with a link to what moves. A chat-note
+    /// referrer is edited only when the acting `device` owns it (or it is a legacy/unowned note):
+    /// `None` cannot prove ownership of an owned chat note, so a foreign device's note is never
+    /// rewritten or moved.
+    All(Option<&'a str>),
+    /// Skip chat-shaped referrers entirely: the test-only skip-all policy. Production callers use
+    /// [`LinkEdits::All`] with the acting device so own and legacy chat notes follow while a
+    /// foreign device's note is gated; `relink_children` stays the child-property safety net.
+    ExceptChatNotes,
+}
+
+/// Can the acting device rewrite the chat-note referrer holding `text`? A chat note is edited
+/// only when the device owns it (or it is legacy/unowned); a foreign, half-owned or malformed
+/// note is left untouched. The one ownership guard shared by every link-rewriting caller.
+pub(crate) fn chat_note_allows(text: &str, device: Option<&str>) -> bool {
+    let Ok(Some(meta)) = crate::agent::chat_store::meta_from_text(text) else {
+        return false;
+    };
+    crate::agent::chat_store::owner_allows(&meta, device).is_ok()
+}
+
 /// Is `rel` somewhere a link can point: not in a hidden or protected folder (a chat note is the
 /// one hidden file that is a link target)?
 fn linkable_place(rel: &str) -> bool {
@@ -149,7 +177,36 @@ pub fn plan(
     to: &str,
     update_links: bool,
 ) -> Result<Plan, VaultOpError> {
-    plan_with(root, Some(index), from, to, update_links, MoveScope::Strict)
+    plan_with(
+        root,
+        Some(index),
+        from,
+        to,
+        update_links,
+        MoveScope::Strict,
+        LinkEdits::All(None),
+    )
+}
+
+/// [`plan`] with the acting device identity: a chat-note referrer is edited only when that device
+/// owns it (or it is legacy/unowned). `writer move` uses this.
+pub fn plan_for_device(
+    root: &Path,
+    index: &Index,
+    from: &str,
+    to: &str,
+    update_links: bool,
+    device: Option<&str>,
+) -> Result<Plan, VaultOpError> {
+    plan_with(
+        root,
+        Some(index),
+        from,
+        to,
+        update_links,
+        MoveScope::Strict,
+        LinkEdits::All(device),
+    )
 }
 
 fn plan_with(
@@ -159,12 +216,14 @@ fn plan_with(
     to: &str,
     update_links: bool,
     scope: MoveScope,
+    edits: LinkEdits<'_>,
 ) -> Result<Plan, VaultOpError> {
     let confine_any = |p: &str| match scope {
         MoveScope::Strict => vault_ops::confine(root, p),
         MoveScope::Authorized => vault_ops::confine_unprotected(root, p),
     };
     let src = confine_any(from)?;
+    let lexical_from = vault_ops::lexical_rel(root, from)?;
     let is_dir = src.abs.is_dir();
     if !is_dir && !src.abs.is_file() {
         return Err(VaultOpError::NotFound(format!(
@@ -172,8 +231,66 @@ fn plan_with(
             src.rel
         )));
     }
+    // Chat-shape is decided on both spellings: the lexical path as typed and the resolved one
+    // (a folder link can reach or create a chat note under an alias that is not chat-shaped).
+    // A lexically chat-shaped path is refused for its link first, as before; a path that only
+    // resolves to a chat shape is judged by ownership first (a foreign note is refused as
+    // ownership, an own/legacy one for the link); a moved chat-note file must be writable by
+    // the acting device (refused with the shared ownership message).
+    let lexical_shaped = crate::agent::chat_store::is_chat_shaped_path(&lexical_from);
+    let resolved_shaped = crate::agent::chat_store::is_chat_shaped_path(&src.rel);
+    let chat_note = crate::agent::chat_store::is_chat_note_path(&lexical_from)
+        || crate::agent::chat_store::is_chat_note_path(&src.rel);
+    if lexical_shaped {
+        if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical_from)) {
+            return Err(VaultOpError::Invalid(format!(
+                "{from} goes through the link {}, which Writer does not write through",
+                link.display()
+            )));
+        }
+    }
+    // A project folder is never moved through a symlink either (the same no-links rule as
+    // `chat_store::chats_dir`): its lexical path, not the resolved target, is what the user sees.
+    if is_dir
+        && src.abs.join(crate::agent::project::PROJECT_FILE).is_file()
+        && crate::fs_entry::symlink_in_path(root, Path::new(&lexical_from)).is_some()
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "{from} goes through a link, which Writer does not move a project through"
+        )));
+    }
+    if !is_dir && chat_note {
+        let text = vault_ops::read_text(&src.abs)?;
+        let device = match edits {
+            LinkEdits::All(device) => device,
+            LinkEdits::ExceptChatNotes => None,
+        };
+        if !chat_note_allows(&text, device) {
+            return Err(VaultOpError::Refused(
+                crate::agent::chat_store::ownership_refused_message().to_string(),
+            ));
+        }
+    }
+    if (lexical_shaped || resolved_shaped)
+        && crate::fs_entry::symlink_in_path(root, Path::new(&lexical_from)).is_some()
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "{from} goes through a link, which Writer does not write through"
+        )));
+    }
     let (to_rel, to_abs) = {
         let c = confine_any(to)?;
+        let lexical_to = vault_ops::lexical_rel(root, to)?;
+        if crate::agent::chat_store::is_chat_shaped_path(&lexical_to)
+            || crate::agent::chat_store::is_chat_shaped_path(&c.rel)
+        {
+            if let Some(link) = crate::fs_entry::symlink_in_path(root, Path::new(&lexical_to)) {
+                return Err(VaultOpError::Invalid(format!(
+                    "{to} goes through the link {}, which Writer does not write through",
+                    link.display()
+                )));
+            }
+        }
         let wanted = to.trim().trim_start_matches('/');
         if c.rel != wanted && c.rel.eq_ignore_ascii_case(wanted) {
             // keep the spelling asked for on a case-insensitive file system
@@ -222,6 +339,7 @@ fn plan_with(
         edits: Vec::new(),
         skipped: 0,
         unreadable: Vec::new(),
+        foreign: Vec::new(),
     };
     // Code files are not link targets: renaming `run.py` rewrites no note.
     let Some(index) = index.filter(|_| {
@@ -285,10 +403,22 @@ fn plan_with(
     sources.extend(named_referrers(root, &cached, &unlisted, &plan.moved));
     let moves = plan.moved.clone();
     for s in sources {
+        let is_chat = crate::agent::chat_store::is_chat_note_path(&s);
+        let chat_shaped = crate::agent::chat_store::is_chat_shaped_path(&s);
+        if chat_shaped && matches!(edits, LinkEdits::ExceptChatNotes) {
+            continue;
+        }
         let Some((_, links)) = kinds::link_kind_of(&s) else {
             continue;
         };
-        let abs = vault_ops::confine(root, &s)?.abs;
+        let abs = if chat_shaped {
+            match vault_ops::confine_with(root, &s, &[]) {
+                Ok(c) => c.abs,
+                Err(_) => continue,
+            }
+        } else {
+            vault_ops::confine(root, &s)?.abs
+        };
         let text = match vault_ops::read_text(&abs) {
             Ok(t) => t,
             Err(_) => {
@@ -296,6 +426,18 @@ fn plan_with(
                 continue;
             }
         };
+        if is_chat {
+            // ownership-aware: a chat note is rewritten only when the caller's device owns it
+            // (or it is legacy/unowned); a foreign or malformed note is left untouched
+            let device = match edits {
+                LinkEdits::All(device) => device,
+                LinkEdits::ExceptChatNotes => None,
+            };
+            if !chat_note_allows(&text, device) {
+                plan.foreign.push(s);
+                continue;
+            }
+        }
         let s_after = moves.get(&s).map_or(s.as_str(), String::as_str);
         let rewritten = (links.rewrite)(&LinkSource {
             text: &text,
@@ -391,7 +533,7 @@ fn named_referrers(
                 let t = crate::index::resolve::lower(t);
                 names.iter().any(|n| t.contains(n.as_str()))
             };
-            let Ok(bytes) = std::fs::read(&c.abs) else {
+            let Ok(bytes) = open_folder::read(&c.abs) else {
                 return false;
             };
             // the text names it, or the links the kind's own reader finds do (a link inside an
@@ -453,18 +595,27 @@ fn temp_beside(target: &Path) -> PathBuf {
         .join(format!(".~{}", uuid::Uuid::new_v4()))
 }
 
+/// Renames by the folders that hold both names (`open_folder`): the paths come with their links
+/// resolved, and one put on the way since is an error.
 fn rename_atomic(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()> {
     if case_only {
         let tmp = temp_beside(from);
-        std::fs::rename(from, &tmp)?;
-        if let Err(e) = std::fs::rename(&tmp, to) {
-            let _ = std::fs::rename(&tmp, from);
+        open_folder::rename(from, &tmp)?;
+        if let Err(e) = open_folder::rename(&tmp, to) {
+            let _ = open_folder::rename(&tmp, from);
             return Err(e);
         }
         Ok(())
     } else {
-        std::fs::rename(from, to)
+        open_folder::rename(from, to)
     }
+}
+
+/// Writes `text` as the new file `temp`, with the permissions of the file `like` beside it.
+fn stage(temp: &Path, text: &str, like: &Path) -> std::io::Result<()> {
+    let (folder, name) = open_folder::Folder::of(temp)?;
+    let permissions = like.file_name().and_then(|n| folder.permissions(n));
+    vault_ops::write_new(&folder, name, &mut text.as_bytes(), permissions).map(|_| ())
 }
 
 /// Apply a plan: verify nothing changed since planning, stage the new text of every rewritten
@@ -472,7 +623,7 @@ fn rename_atomic(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()>
 /// an I/O error everything already done is undone (a committed rewrite gets its old text back);
 /// whatever could not be undone is listed in the error.
 pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
-    apply_with(plan, &|temp, target| std::fs::rename(temp, target))
+    apply_with(plan, &open_folder::rename)
 }
 
 /// [`apply`] with the commit of one staged file injectable (a test makes it fail).
@@ -489,8 +640,7 @@ fn apply_with(
     let _held = vault_ops::hold_note_writes(&plan.root);
     // 1. Verify: a referrer edited since planning would be overwritten.
     for e in &plan.edits {
-        let abs = actual_abs(plan, &e.rel);
-        match std::fs::read_to_string(&abs) {
+        match actual_abs(plan, &e.rel).and_then(|abs| vault_ops::read_text(&abs)) {
             Ok(t) if t == e.before => {}
             Ok(_) => {
                 return Err(fail(
@@ -507,12 +657,31 @@ fn apply_with(
     let mut staged: Vec<Staged> = Vec::new();
     let cleanup = |staged: &[Staged]| {
         for s in staged {
-            let _ = std::fs::remove_file(&s.temp);
-            let _ = std::fs::remove_file(&s.temp_after);
+            let _ = open_folder::remove(&s.temp);
+            let _ = open_folder::remove(&s.temp_after);
         }
     };
     for e in &plan.edits {
-        let here = actual_abs(plan, &e.rel);
+        let placed = actual_abs(plan, &e.rel).and_then(|here| {
+            Ok(match plan.moved.get(&e.rel) {
+                Some(new_rel) => (
+                    here,
+                    vault_ops::settle(&plan.root, &plan.root.join(new_rel))?,
+                ),
+                None => (here.clone(), here),
+            })
+        });
+        let (here, target) = match placed {
+            Ok(placed) => placed,
+            Err(err) => {
+                cleanup(&staged);
+                return Err(fail(
+                    format!("cannot stage {}: {err}", e.rel),
+                    vec![],
+                    false,
+                ));
+            }
+        };
         // a link rewrite is not an edit of the note: the stamper is told, for the note's final
         // name, before anything is written (`vault_ops::exempt_note`)
         vault_ops::exempt_note(
@@ -520,31 +689,21 @@ fn apply_with(
             plan.moved.get(&e.rel).unwrap_or(&e.rel),
             &e.after,
         );
-        let (target, temp_after) = match plan.moved.get(&e.rel) {
-            Some(new_rel) => (plan.root.join(new_rel), None),
-            None => (here.clone(), None::<PathBuf>),
-        };
         let temp = temp_beside(&here);
         // after the move a temp inside a moved folder is at the same place under the new folder
-        let temp_after = temp_after.unwrap_or_else(|| {
-            if plan.is_dir && moves {
-                temp.strip_prefix(&plan.from_abs)
-                    .map_or_else(|_| temp.clone(), |rest| plan.to_abs.join(rest))
-            } else {
-                temp.clone()
-            }
-        });
-        if let Err(err) = std::fs::write(&temp, &e.after) {
+        let temp_after = if plan.is_dir && moves {
+            temp.strip_prefix(&plan.from_abs)
+                .map_or_else(|_| temp.clone(), |rest| plan.to_abs.join(rest))
+        } else {
+            temp.clone()
+        };
+        if let Err(err) = stage(&temp, &e.after, &here) {
             cleanup(&staged);
-            let _ = std::fs::remove_file(&temp);
             return Err(fail(
                 format!("cannot stage {}: {err}", e.rel),
                 vec![],
                 false,
             ));
-        }
-        if let Ok(meta) = std::fs::metadata(&here) {
-            let _ = std::fs::set_permissions(&temp, meta.permissions());
         }
         staged.push(Staged {
             rel: e.rel.clone(),
@@ -558,7 +717,7 @@ fn apply_with(
     let mut created_dir: Option<PathBuf> = None;
     if let Some(parent) = plan.to_abs.parent().filter(|_| moves) {
         if !parent.exists() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
+            if let Err(err) = open_folder::make_parent(&plan.to_abs) {
                 cleanup(&staged);
                 return Err(fail(
                     format!("cannot create {}: {err}", parent.display()),
@@ -577,7 +736,7 @@ fn apply_with(
     if let Err(err) = moved {
         cleanup(&staged);
         if let Some(d) = &created_dir {
-            let _ = std::fs::remove_dir(d);
+            let _ = open_folder::remove_dir(d);
         }
         return Err(fail(
             format!("cannot move {} to {}: {err}", plan.from, plan.to),
@@ -615,14 +774,14 @@ fn apply_with(
             plan.moved.get(&s.rel).unwrap_or(&s.rel),
             &s.before,
         );
-        if std::fs::write(&s.target, &s.before).is_err() {
+        if vault_ops::write_text(&s.target, &s.before).is_err() {
             still_changed.push(s.rel.clone());
         }
     }
     let moved_back = !moves || rename_atomic(&plan.to_abs, &plan.from_abs, plan.case_only).is_ok();
     if moved_back {
         if let Some(d) = &created_dir {
-            let _ = std::fs::remove_dir(d);
+            let _ = open_folder::remove_dir(d);
         }
     }
     Err(fail(message, still_changed, !moved_back))
@@ -638,6 +797,8 @@ pub struct Moved {
     /// Files that hold links to what moved but that their kind could not read: left as they are
     /// (their links are not updated).
     pub unreadable: usize,
+    /// Chat-note referrers owned by another device (read-only here, links left broken).
+    pub foreign: usize,
     /// False when the move was done alone (no index, or it was still building): a partial link
     /// graph would miss referrers, so no link was touched.
     pub links_updated: bool,
@@ -675,9 +836,25 @@ pub fn move_path(
     from: &str,
     to: &str,
 ) -> Result<Moved, VaultOpError> {
+    move_path_filtered(root, index, scope, from, to, LinkEdits::All(None))
+}
+
+/// [`move_path`] with the link pass admitting `edits`: `LinkEdits::All(device)` gates chat-note
+/// referrers by ownership (the chat rename passes the acting device, so own and legacy notes
+/// follow while foreign ones are skipped), and `LinkEdits::ExceptChatNotes` is the test-only
+/// skip-all policy. The chat store's ownership-aware `relink_children` remains the child-property
+/// safety net either way.
+pub fn move_path_filtered(
+    root: &Path,
+    index: Option<&Index>,
+    scope: MoveScope,
+    from: &str,
+    to: &str,
+    edits: LinkEdits<'_>,
+) -> Result<Moved, VaultOpError> {
     let root = prepare(root, from)?;
     let ready = index.filter(|i| i.is_ready());
-    let plan = plan_with(&root, ready, from, to, true, scope)?;
+    let plan = plan_with(&root, ready, from, to, true, scope, edits)?;
     apply(&plan).map_err(|e| VaultOpError::Io(e.to_string()))?;
     if !plan.unreadable.is_empty() {
         log::warn!(
@@ -685,21 +862,28 @@ pub fn move_path(
             plan.unreadable.len()
         );
     }
+    if !plan.foreign.is_empty() {
+        log::warn!(
+            "rename: {} link(s) in chat notes owned by another device were not rewritten",
+            plan.foreign.len()
+        );
+    }
     Ok(Moved {
         links: plan.links(),
         files: plan.edits.len(),
         skipped: plan.skipped,
         unreadable: plan.unreadable.len(),
+        foreign: plan.foreign.len(),
         links_updated: plan.linked,
     })
 }
 
-/// Absolute path of a planned referrer (the moved note: before the move).
-fn actual_abs(plan: &Plan, rel: &str) -> PathBuf {
+/// Absolute path of a planned referrer (the moved note: before the move), its links resolved.
+fn actual_abs(plan: &Plan, rel: &str) -> Result<PathBuf, VaultOpError> {
     if rel == plan.from {
-        plan.from_abs.clone()
+        Ok(plan.from_abs.clone())
     } else {
-        plan.root.join(rel)
+        vault_ops::settle(&plan.root, &plan.root.join(rel))
     }
 }
 

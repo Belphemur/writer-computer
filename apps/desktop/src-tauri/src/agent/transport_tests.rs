@@ -80,6 +80,8 @@ struct Fake {
     up: AtomicBool,
     /// What `holds_own_process` answers (`false`: a chat on a shared server, like OpenCode's).
     own_process: bool,
+    /// The process exits the next time this chat's place is counted.
+    exit_when_counted: AtomicBool,
     /// Each start's denied tools, in order.
     denied: Mutex<Vec<Vec<String>>>,
 }
@@ -248,6 +250,11 @@ impl Transport for Fake {
     }
 
     fn holds_own_process(&self) -> bool {
+        if self.exit_when_counted.swap(false, Ordering::SeqCst) {
+            let session = self.session.lock().upgrade().unwrap();
+            self.ended(143);
+            wait_for("the counted process is gone", || !session.is_live());
+        }
         self.own_process
     }
 }
@@ -314,9 +321,11 @@ fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
         user_skills: None,
         denied_skills: Vec::new(),
         shell_gate: None,
+        origin: crate::agent::session::SessionOrigin::Desktop,
         settings,
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),
+        injected_env: Vec::new(),
     }
 }
 
@@ -335,7 +344,18 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let (session, fake) = open_fake(&sessions, backend, CHAT, &root, session_id, sink, true);
+        let (session, fake) = open_fake(
+            &sessions,
+            backend,
+            FakeChat {
+                label: "w",
+                chat_id: CHAT,
+                session_id,
+            },
+            &root,
+            sink,
+            true,
+        );
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -375,23 +395,34 @@ impl Rig {
     }
 }
 
+/// The string identity of a chat opened on a [`Fake`] connection.
+struct FakeChat<'a> {
+    label: &'a str,
+    chat_id: &'a str,
+    session_id: &'a str,
+}
+
 /// A chat of window `w` on a [`Fake`] connection; `own_process`: what `holds_own_process` says.
 fn open_fake(
     sessions: &AgentSessions,
     backend: Arc<super::backend::Backend>,
-    chat_id: &str,
+    chat: FakeChat<'_>,
     root: &std::path::Path,
-    session_id: &str,
     sink: Sink,
     own_process: bool,
 ) -> (Arc<Session>, Arc<Fake>) {
+    let FakeChat {
+        label,
+        chat_id,
+        session_id,
+    } = chat;
     let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
     let keep = Arc::clone(&slot);
     let session = sessions
         .open_on_backend(
             backend,
             chat_id,
-            "w",
+            label,
             root,
             session_id,
             sink,
@@ -409,6 +440,7 @@ fn open_fake(
                     fail_start: Mutex::new(None),
                     up: AtomicBool::new(false),
                     own_process,
+                    exit_when_counted: AtomicBool::new(false),
                     denied: Mutex::default(),
                 });
                 *keep.lock() = Some(Arc::clone(&fake));
@@ -419,6 +451,29 @@ fn open_fake(
     let fake = slot.lock().take().unwrap();
     *fake.session.lock() = Arc::downgrade(&session);
     (session, fake)
+}
+
+/// A session on the fake transport for another module's test (no process starts).
+pub(crate) fn open_test_session(
+    sessions: &AgentSessions,
+    label: &str,
+    chat_id: &str,
+    root: &std::path::Path,
+    sink: Sink,
+) -> Arc<Session> {
+    let (session, _fake) = open_fake(
+        sessions,
+        super::backend::claude_shared(),
+        FakeChat {
+            label,
+            chat_id,
+            session_id: chat_id,
+        },
+        root,
+        sink,
+        true,
+    );
+    session
 }
 
 fn started() -> AgentEvent {
@@ -445,6 +500,7 @@ fn finished(reason: TurnFinishReason) -> AgentEvent {
         result: None,
         session_id: Some(CHAT.into()),
         errors: vec![],
+        turn_id: None,
     }
 }
 
@@ -577,6 +633,30 @@ fn a_steer_the_backend_never_takes_is_reported_undelivered() {
     assert!(events.contains(&AgentEvent::SteerUndelivered {
         message_id: id.into()
     }));
+}
+
+/// The receipt time runs out while the process is being replaced: the message waits for the exit,
+/// which sends it to the new process, instead of being given up in between.
+#[test]
+fn a_receipt_overdue_during_a_restart_is_left_to_the_new_process() {
+    let r = Rig::new();
+    r.send("work");
+    r.session
+        .steer(
+            Outgoing::text("change course"),
+            "22222222-2222-4222-8222-222222222222",
+        )
+        .unwrap();
+    r.session
+        .rebind("55555555-5555-4555-8555-555555555555".into());
+    assert_eq!(terminated(&r.fake), 1);
+    std::thread::sleep(timing().steer_ack * 2);
+    r.fake.ended(143);
+    let events = r.until("the new process", |_, _| sent(&r.fake).len() == 3);
+    assert_eq!(sent(&r.fake), ["work", "change course", "change course"]);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::SteerUndelivered { .. })));
 }
 
 #[test]
@@ -1075,7 +1155,18 @@ fn chats_on_a_shared_server_take_no_place_in_the_window() {
         } else {
             format!("ses_{chat}")
         };
-        open_fake(&sessions, backend, chat, &root, &id, Arc::clone(&sink), own)
+        open_fake(
+            &sessions,
+            backend,
+            FakeChat {
+                label: "w",
+                chat_id: chat,
+                session_id: &id,
+            },
+            &root,
+            Arc::clone(&sink),
+            own,
+        )
     };
     // four chats on the shared server: none counts, so the limit of one stays free
     let mut on_server = Vec::new();
@@ -1146,9 +1237,12 @@ impl Window {
         open_fake(
             &self.sessions,
             super::backend::claude_shared(),
-            &id,
+            FakeChat {
+                label: "w",
+                chat_id: &id,
+                session_id: &id,
+            },
             &self.root,
-            &id,
             Arc::new(|_| {}),
             true,
         )
@@ -1250,6 +1344,36 @@ fn a_start_waits_for_a_closing_chat_instead_of_being_refused() {
     assert!(!starting.is_finished(), "it waits");
     fa.ended(143);
     assert_eq!(starting.join().unwrap(), Ok(()));
+}
+
+/// The closing chat exits just after its place was counted: the count was full and no chat is
+/// closing any more, and the start takes the place that is free now.
+#[test]
+fn a_chat_that_exits_while_the_places_are_counted_is_not_a_refusal() {
+    let w = Window::new(1.0);
+    let (a, fa) = w.idle_chat(1);
+    assert!(a.end_if_idle(Duration::ZERO).is_some());
+    fa.exit_when_counted.store(true, Ordering::SeqCst);
+    let (b, _) = w.chat(2);
+    assert_eq!(b.ensure_process(), Ok(()));
+    assert_eq!(w.sessions.live_count("w"), 1);
+}
+
+/// The same for the chat this start ended itself: its place is free, so no second chat is ended.
+#[test]
+fn a_chat_that_exits_while_the_places_are_counted_costs_no_other_chat() {
+    let w = Window::new(2.0);
+    let (_a, fa) = w.idle_chat(1);
+    let (_c, fc) = w.idle_chat(2);
+    let (b, _) = w.chat(3);
+    let (d, _) = w.chat(4);
+    let starting = std::thread::spawn(move || b.ensure_process());
+    wait_for("the oldest ended", || terminated(&fa) == 1);
+    // wakes the waiting start, which counts again while every place is still held
+    fa.exit_when_counted.store(true, Ordering::SeqCst);
+    d.place_freed();
+    assert_eq!(starting.join().unwrap(), Ok(()));
+    assert_eq!(terminated(&fc), 0, "the other idle chat was not ended");
 }
 
 /// A chat ended for room that does not exit in time: the start is refused and holds no place.
@@ -2331,9 +2455,12 @@ fn a_close_answers_the_written_messages_nobody_took_once() {
         let (a, fa) = open_fake(
             &w.sessions,
             super::backend::claude_shared(),
-            id,
+            FakeChat {
+                label: "w",
+                chat_id: id,
+                session_id: id,
+            },
             &w.root,
-            id,
             Arc::new(|_| {}),
             own_process,
         );

@@ -81,7 +81,7 @@ pub fn staged(
 /// without the developer tools, opens an install dialog and fails, so it is not started then (its
 /// developer directory is read from the `xcode-select` link, the way `git/repo.rs` does). A python
 /// that ran is not asked again in this process; one that did not is (it may be installed since).
-pub fn interpreter_runs(python: &Path) -> bool {
+pub fn interpreter_runs(python: &Path, spawner: Option<&crate::features::scope::Spawner>) -> bool {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static RAN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -101,8 +101,15 @@ pub fn interpreter_runs(python: &Path) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let opts = crate::process_run::RunOptions::new(std::time::Duration::from_secs(10));
-    let spawner = crate::features::scope::Spawner::detached();
-    let ok = crate::process_run::run(&spawner, cmd, &opts).is_ok_and(|out| out.ok());
+    let detached;
+    let spawner = match spawner {
+        Some(s) => s,
+        None => {
+            detached = crate::features::scope::Spawner::detached();
+            &detached
+        }
+    };
+    let ok = crate::process_run::run(spawner, cmd, &opts).is_ok_and(|out| out.ok());
     if ok {
         if let Ok(mut r) = ran.lock() {
             r.insert(python.to_path_buf());

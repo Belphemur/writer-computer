@@ -587,7 +587,7 @@ mod tests {
             }
             if let Gate::Feature(id) = k.listed_by {
                 assert!(
-                    crate::features::registry::<tauri::Wry>()
+                    crate::features::registry()
                         .iter()
                         .any(|f| f.manifest().is_ok_and(|m| m.id == id)),
                     "{}: its feature {id} is not registered",

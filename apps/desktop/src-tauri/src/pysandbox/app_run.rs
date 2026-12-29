@@ -183,17 +183,19 @@ pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
     let dir = host
         .data_dir()
         .ok_or_else(|| IpcError::new(ErrorCode::Unavailable, "Writer has no data folder here"))?;
-    Engine::system(dir)
+    let identity = host.spawn_identity();
+    Engine::system(dir, identity.as_ref())
         .map(Arc::new)
         .map_err(|e| IpcError::new(ErrorCode::Unavailable, e.to_string()))
 }
 
 /// The home folder a run of the app is resolved in: the engine's (the one its grants are
-/// resolved against), else the system's.
+/// resolved against), else the host identity's, else the system's.
 pub fn home_of(host: &dyn Host) -> Option<PathBuf> {
     host.python_engine()
-        .map(|e| e.home.clone())
-        .unwrap_or_else(crate::plugin_env::home_dir)
+        .and_then(|e| e.home.clone())
+        .or_else(|| host.spawn_identity().map(|i| i.home))
+        .or_else(crate::plugin_env::home_dir)
 }
 
 /// Does the vault `vault` get a copy-on-write layer for scripts (ADR 2026-12-11, 6)? The engine's
@@ -230,7 +232,7 @@ pub fn layer_of(
     });
     let engine = match cached {
         Some(e) => e,
-        None => match Engine::system(dir.clone()) {
+        None => match Engine::system(dir.clone(), None) {
             Ok(e) => {
                 let e = Arc::new(e);
                 if let Ok(mut m) = SYSTEM.lock() {

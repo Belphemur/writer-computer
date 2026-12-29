@@ -10,6 +10,7 @@ Every run of Writer and of the `writer` CLI writes errors and warnings to local 
 
 - Directory: the OS log dir of the app identifier (`~/Library/Logs/com.writer-computer/` on macOS; `$XDG_DATA_HOME/<id>/logs` on Linux; `%LOCALAPPDATA%\<id>\logs` on Windows).
 - `writer.<YYYY-MM-DD>.log` for the app, `cli.<YYYY-MM-DD>.log` for the CLI. Daily rotation (UTC), at most 3 files per prefix, older ones deleted at startup and on rotation.
+- Headless host (`writer serve`): `<data-dir>/logs/writer.<YYYY-MM-DD>.log` through `logging::init_host`, never the OS log dir; details in [`SPECs/server-mode-spec.md`](server-mode-spec.md) §2.1.
 
 ## Line format
 
@@ -34,7 +35,7 @@ One JSON object per line:
 }
 ```
 
-Targets: `frontend` (all webview events), `app`, `panic`, `cli`, `ipc`, `plugin_proc` (plugin child process stderr head, 2 KB, and non-zero exits at info), and each Rust module path (`log::` macros).
+Targets: `frontend` (all webview events), `app`, `panic`, `cli`, `ipc`, `plugin_proc` (plugin child process stderr head, 2 KB, and non-zero exits at info), the headless host's `serve`, `agent`, `gateway` and `control` (see [`SPECs/server-mode-spec.md`](server-mode-spec.md) §2.1), and each Rust module path (`log::` macros).
 
 ## Levels
 

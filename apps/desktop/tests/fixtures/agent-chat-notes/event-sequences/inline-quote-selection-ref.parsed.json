@@ -1,0 +1,39 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Please shorten this",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": null,
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906728123,
+    "updatedAt": 1794906728123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Please shorten this"
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "> [from @Notes/a.md, lines 1-2]\n> quoted line one\n> quoted line two\n\nPlease shorten this",
+      "context": "selection of [[Notes/a]] (lines 1-2), selection of [[Notes/b]] (lines 5-6)",
+      "selections": [
+        {
+          "path": "Notes/b.md",
+          "from": 5,
+          "to": 6,
+          "text": "picked text"
+        }
+      ]
+    }
+  ]
+}

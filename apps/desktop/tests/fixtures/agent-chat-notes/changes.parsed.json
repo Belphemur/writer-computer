@@ -57,7 +57,6 @@
       ],
       "changes": {
         "turnId": "t19a2f01",
-        "bash": true,
         "files": [
           {
             "path": "Plan.md",
@@ -85,7 +84,8 @@
             "removed": 0,
             "noDiff": true
           }
-        ]
+        ],
+        "bash": true
       }
     }
   ]

@@ -12,6 +12,7 @@ use super::trust;
 use crate::agent::skills::{TwinRelation, AGENTS_DIR, CLAUDE_DIR};
 use crate::commands::blocking;
 use crate::error::AppError;
+use crate::open_folder;
 use crate::skills_state;
 use crate::skills_store;
 use crate::state::AppState;
@@ -52,9 +53,10 @@ fn skill_folder(dir: &str) -> Result<(), AppError> {
 }
 
 /// The name of the feature that owns a bundled skill, from the registry.
-fn owner_of<R: Runtime>(skill: &str) -> Option<String> {
-    crate::features::registry::<R>()
-        .into_iter()
+fn owner_of(skill: &str) -> Option<String> {
+    crate::features::registry()
+        .iter()
+        .copied()
         .find(|f| f.skills().iter().any(|s| s.name == skill))
         .and_then(|f| f.manifest().ok())
         .map(|m| m.name)
@@ -96,7 +98,7 @@ pub async fn skills_inventory<R: Runtime>(
             data.as_deref(),
             crate::plugin_env::home_dir().as_deref(),
             bundle.as_ref(),
-            &owner_of::<R>,
+            &owner_of,
             &|all, bundled| backend.skills().refusals(all, bundled),
             &|skill| trust::status(&runs, &root, skill, layered),
         )
@@ -293,7 +295,7 @@ pub async fn skills_delete<R: Runtime>(
     skill_folder(&dir)?;
     blocking(move || {
         // the folder's own entry goes to the trash: a skill that is a link costs the link only
-        skills_store::delete(&root, &dir, |p| trash::delete(p).map_err(|e| e.to_string()))
+        skills_store::delete(&root, &dir, |p| open_folder::trash_in(&root, p))
             .map_err(|e| invalid(e.to_string()))?;
         secrets::drop_chat_allowances(&app, &secrets::under(&root, &dir));
         skills_state::forget_vault(&root, &dir).map_err(AppError::Io)
@@ -313,10 +315,8 @@ pub async fn skills_remove_claude_copy<R: Runtime>(
     let root = root_of(&app, &webview)?;
     skill_folder(&dir)?;
     blocking(move || {
-        skills_store::remove_claude_copy(&root, &dir, |p| {
-            trash::delete(p).map_err(|e| e.to_string())
-        })
-        .map_err(|e| invalid(e.to_string()))
+        skills_store::remove_claude_copy(&root, &dir, |p| open_folder::trash_in(&root, p))
+            .map_err(|e| invalid(e.to_string()))
     })
     .await
 }

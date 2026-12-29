@@ -1,0 +1,39 @@
+{
+  "meta": {
+    "chatId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "title": "Earlier.",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "claude",
+    "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "project": "Demo",
+    "projectPath": "Projects/Demo",
+    "cliVersion": "2.1.325",
+    "model": "claude-sonnet-5-5",
+    "createdAt": 1794906725123,
+    "updatedAt": 1794906726123,
+    "turns": 2,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Earlier.",
+    "owner": "dev-b",
+    "ownerEpoch": 2,
+    "ownerAt": 1794906726123
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-u0",
+      "at": 1794906724123,
+      "text": "Earlier."
+    },
+    {
+      "role": "user",
+      "id": "m-u1",
+      "at": 1794906725123,
+      "text": "Carry on."
+    }
+  ]
+}

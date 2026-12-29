@@ -373,15 +373,17 @@ describe("the family on screen", () => {
   });
 
   it("the child shows 'Branched from <parent> · date' and its link opens the parent (a middle click, behind)", async () => {
+    // the parent id is a real uuid (the note parser validates `writer-chat-parent`)
+    const parent = "aaaaaaaa-0000-4000-8000-000000000001";
     const child = doc("child", {
-      parentId: "parent",
+      parentId: parent,
       branchMessage: "u1-a",
       branchedAt: Date.UTC(2026, 11, 1, 12),
     } as never);
-    const history = fakeHistory({ parent: doc("parent"), child }, [
-      mk("parent"),
+    const history = fakeHistory({ [parent]: doc(parent, { title: "Title of parent" }), child }, [
+      mk(parent, { title: "Title of parent" }),
       mk("child", {
-        parentId: "parent",
+        parentId: parent,
         branchMessage: "u1-a",
         branchedAt: Date.UTC(2026, 11, 1, 12),
       }),
@@ -400,12 +402,12 @@ describe("the family on screen", () => {
       );
     });
     await vi.waitFor(() => expect(get().branching).toBeNull());
-    await vi.waitFor(() => expect(get().activeChatId).toBe("parent"));
-    expect(get().order).toEqual(["child", "parent"]);
+    await vi.waitFor(() => expect(get().activeChatId).toBe(parent));
+    expect(get().order).toEqual(["child", parent]);
     // back on the child, a plain click shows the parent again
     act(() => get().selectChat("child"));
     await act(async () => link.click());
-    expect(get().activeChatId).toBe("parent");
+    expect(get().activeChatId).toBe(parent);
   });
 
   it("the summary is no chip: the composer's chips leave it to the card", async () => {

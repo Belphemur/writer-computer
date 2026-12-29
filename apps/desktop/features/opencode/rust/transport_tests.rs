@@ -52,9 +52,11 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         user_skills: None,
         denied_skills: Vec::new(),
         shell_gate: None,
+        origin: Default::default(),
         settings: settings(mode),
         restart_on_config_change: false,
         hook_answer_wait: Duration::from_secs(10),
+        injected_env: Vec::new(),
     }
 }
 
@@ -3941,4 +3943,90 @@ fn always_allow_of_a_shell_request_is_never_an_opencode_saved_rule() {
         .log()
         .iter()
         .all(|l| !l.contains("permission/saved") || l.starts_with("GET")));
+}
+
+// ---- the gateway shell policy on OpenCode (SPECs/server-mode-spec.md §6.7) --------------------
+
+use crate::agent::shell_gate::{GateData, GateSource, ShellPolicy};
+
+struct GatewayPolicySource {
+    approvals: bool,
+}
+
+impl GateSource for GatewayPolicySource {
+    fn data(&self, _root: &std::path::Path) -> GateData {
+        GateData {
+            gateway_command_approvals: self.approvals,
+            policy: ShellPolicy::Gateway {
+                command_approvals: self.approvals,
+            },
+            ..GateData::default()
+        }
+    }
+}
+
+fn gateway_gate(r: &Rig, approvals: bool) -> ShellGate {
+    ShellGate::new(
+        Arc::new(GatewayPolicySource { approvals }),
+        r.h.dir.path().canonicalize().unwrap(),
+        r.cwd.clone(),
+        true,
+        Vec::new(),
+    )
+}
+
+/// A chat in `mode` whose launch carries the gateway policy (`approvals` on or off).
+fn gateway_chat(mode: AgentPermissionMode, approvals: bool) -> (Rig, Arc<FakeServer>) {
+    let r = Rig::new(MIN_VERSION);
+    let gate = gateway_gate(&r, approvals);
+    let mut l = launch(mode);
+    l.shell_gate = Some(gate);
+    r.t.start(&StartRequest {
+        gen: 1,
+        session_id: "chat",
+        resume: false,
+        launch: &l,
+    })
+    .unwrap();
+    r.t.send(&Outbound {
+        text: "hello",
+        files: &[],
+        delivery: Delivery::Start { receipt: &new_id() },
+    });
+    let fake = r.fake();
+    wait_for("the prompt", 10, || {
+        !fake.find("POST", "/prompt").is_empty()
+    });
+    wait_for("the stream", 5, || fake.streams() == 1);
+    (r, fake)
+}
+
+#[test]
+fn gateway_policy_refuses_shell_calls_with_approvals_off_in_auto_and_for_unseen_commands() {
+    let (r, fake) = gateway_chat(AgentPermissionMode::Auto, false);
+    // a typed read-only command is refused by the gateway policy, not answered by auto
+    shell_ask(&fake, "per_typed", "call_1", "ls -la", &["ls -la"]);
+    // an unseen shell request goes through the gate too (never auto-answered)
+    fake.emit(&asked_via("per_unseen", "shell", "ls", "call_unseen"));
+    wait_for("the replies", 10, || {
+        replied(&fake, "per_typed") && replied(&fake, "per_unseen")
+    });
+    for id in ["per_typed", "per_unseen"] {
+        assert_eq!(reply_of(&fake, id)["decision"], "reject", "{id}");
+        assert!(!has_card(&r, id), "{id}");
+    }
+}
+
+#[test]
+fn gateway_policy_cards_every_shell_call_with_approvals_on() {
+    // auto mode: a typed shell command is a card, never answered once
+    let (r, fake) = gateway_chat(AgentPermissionMode::Auto, true);
+    shell_ask(&fake, "per_rm", "call_1", "rm a.md", &["rm a.md"]);
+    r.until("the card", |l| carded(l, "per_rm"));
+    assert!(!replied(&fake, "per_rm"));
+    // manual mode: a read-only command is still a card under the gateway policy
+    let (r2, fake2) = gateway_chat(AgentPermissionMode::Manual, true);
+    shell_ask(&fake2, "per_ls", "call_2", "ls", &["ls"]);
+    r2.until("the card", |l| carded(l, "per_ls"));
+    assert!(!replied(&fake2, "per_ls"));
 }

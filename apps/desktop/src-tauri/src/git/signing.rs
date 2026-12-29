@@ -198,7 +198,10 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn with(bytes: &[u8]) -> Result<Scratch, SignError> {
-        let path = std::env::temp_dir().join(format!(".writer-sign-{}", uuid::Uuid::new_v4()));
+        // its links resolved: what the signer leaves beside it is read with none followed
+        let dir = std::env::temp_dir();
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let path = dir.join(format!(".writer-sign-{}", uuid::Uuid::new_v4()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -348,7 +351,8 @@ fn sign_ssh(
             root,
         ));
     }
-    let bytes = std::fs::read(&signature.0)
+    // written by the signer in a folder others can write to: a link there is not a signature
+    let bytes = crate::open_folder::read(&signature.0)
         .map_err(|_| SignError::new("The SSH signer produced no signature"))?;
     Ok(fold_crlf(&bytes))
 }

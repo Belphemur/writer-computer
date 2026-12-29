@@ -224,15 +224,20 @@ impl ConsentRequest {
     }
 
     /// The full, untruncated request for the local log (names only, never env values; the system
-    /// prompt is reduced to its length like the agent spawn log).
+    /// prompt is reduced to its length like the agent spawn log). Every value is passed through
+    /// the one log redactor as well as the log writer's own sanitizing writer.
     pub fn log_full(&self) {
+        let redact = crate::logging::redact;
         log::info!(
-            "plugin spawn consent requested: plugin={} program={:?} args={:?} cwd={:?} env_names={:?} inherit_env={}",
-            self.plugin_id,
-            self.program,
-            crate::agent::stdio_transport::redact_prompt(&self.args),
-            self.cwd,
-            self.env_keys,
+            "plugin spawn consent requested: plugin={} program={:?} args={:?} cwd={:?} env_names={} inherit_env={}",
+            redact(&self.plugin_id),
+            redact(&self.program.to_string_lossy()),
+            redact(&format!(
+                "{:?}",
+                crate::agent::stdio_transport::redact_prompt(&self.args)
+            )),
+            redact(&self.cwd.to_string_lossy()),
+            redact(&format!("{:?}", self.env_keys)),
             self.inherit_env
         );
     }
@@ -392,9 +397,21 @@ struct Proc {
 pub struct ProcManager {
     next: AtomicU64,
     procs: Arc<Mutex<HashMap<u64, Proc>>>,
+    /// Host spawn identity applied to every child (uid/gid + capability clear); `None` on the
+    /// desktop. Set once from the owning scope's spawner.
+    identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
 
 impl ProcManager {
+    /// A manager whose children run with `identity` (the host's agent children).
+    pub fn with_identity(identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>) -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            procs: Arc::new(Mutex::new(HashMap::new())),
+            identity,
+        }
+    }
+
     pub fn active(&self) -> usize {
         self.procs.lock().len()
     }
@@ -494,6 +511,9 @@ impl ProcManager {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(identity) = &self.identity {
+            identity.apply(&mut cmd);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -663,18 +683,18 @@ impl ProcManager {
         Ok(())
     }
 
-    fn signal_proc(p: &Proc, sig: Sig, group: bool) {
+    fn signal_proc(&self, p: &Proc, sig: Sig, group: bool) {
         let mut child = p.child.lock();
         // Only signal a child that has not been reaped: its pid is still ours.
         if matches!(child.try_wait(), Ok(None)) {
-            send_signal(&mut child, sig, group);
+            send_signal(&mut child, self.identity.as_deref(), sig, group);
         }
     }
 
     /// Signal one process (its whole group when `group`). The terminal event
     /// follows once it is gone. Unsupported signals are rejected before this.
     pub fn kill(&self, label: &str, id: u64, sig: Sig, group: bool) -> Result<(), String> {
-        self.with_proc(label, id, |p| Self::signal_proc(p, sig, group))
+        self.with_proc(label, id, |p| self.signal_proc(p, sig, group))
     }
 
     pub fn kill_window(&self, label: &str) {
@@ -692,7 +712,7 @@ impl ProcManager {
 
     fn kill_where(&self, pred: impl Fn(&Proc) -> bool) {
         for p in self.procs.lock().values().filter(|p| pred(p)) {
-            Self::signal_proc(p, Sig::Kill, true);
+            self.signal_proc(p, Sig::Kill, true);
         }
     }
 }
@@ -710,7 +730,12 @@ fn join_with_timeout(t: std::thread::JoinHandle<()>, limit: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn send_signal(child: &mut Child, sig: Sig, group: bool) {
+fn send_signal(
+    child: &mut Child,
+    identity: Option<&crate::spawn_identity::SpawnIdentity>,
+    sig: Sig,
+    group: bool,
+) {
     let signo = match sig {
         Sig::Term => libc::SIGTERM,
         Sig::Kill => libc::SIGKILL,
@@ -719,16 +744,22 @@ fn send_signal(child: &mut Child, sig: Sig, group: bool) {
     };
     // `process_group(0)` made the child its own group leader: pgid == pid.
     let pid = child.id() as i32;
-    unsafe {
-        libc::kill(if group { -pid } else { pid }, signo);
-    }
-    if sig == Sig::Kill {
-        let _ = child.kill();
+    let target = if group { -pid } else { pid };
+    if let Err(e) = crate::spawn_identity::send_signal(identity, target, signo) {
+        log::warn!("plugin child {pid}: could not send {signo}: {e}");
+        if sig == Sig::Kill {
+            let _ = child.kill();
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn send_signal(child: &mut Child, _sig: Sig, _group: bool) {
+fn send_signal(
+    child: &mut Child,
+    _identity: Option<&crate::spawn_identity::SpawnIdentity>,
+    _sig: Sig,
+    _group: bool,
+) {
     let _ = child.kill();
 }
 
@@ -1471,6 +1502,38 @@ mod tests {
         assert!(m.contains("\"-n\"") && m.contains("\"hello world\""));
         assert!(m.contains("1 variables passed on: \"FOO\""));
         assert!(!m.contains("more"));
+    }
+
+    #[test]
+    fn the_full_consent_log_redacts_every_field_and_keeps_env_name_shape() {
+        crate::logging::test_logger();
+        let r = ConsentRequest {
+            plugin_id: "ghp_PLUGINSENTINEL1234567890".into(),
+            vault: PathBuf::from("/v"),
+            program: PathBuf::from("/usr/local/bin/ghp_PROGRAMSENTINEL1234567890"),
+            args: vec!["--token=ARGSENTINEL-Zq93".into()],
+            cwd: PathBuf::from("/srv/ghp_CWDSENTINEL1234567890"),
+            env_keys: vec!["sk-ENVSENTINEL12345678".into(), "PLAIN_KEY".into()],
+            inherit_env: true,
+        };
+        r.log_full();
+        let line = crate::logging::test_records()
+            .into_iter()
+            .rev()
+            .find(|l| l.contains("plugin spawn consent requested"))
+            .expect("the consent line was logged");
+        for sentinel in [
+            "PLUGINSENTINEL",
+            "PROGRAMSENTINEL",
+            "ARGSENTINEL",
+            "CWDSENTINEL",
+            "ENVSENTINEL",
+        ] {
+            assert!(!line.contains(sentinel), "unredacted {sentinel}");
+        }
+        assert!(line.contains("env_names=["));
+        assert!(line.contains("PLAIN_KEY"));
+        assert!(line.contains("inherit_env=true"));
     }
 
     #[test]
