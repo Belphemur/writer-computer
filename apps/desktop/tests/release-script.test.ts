@@ -529,12 +529,16 @@ describe("CI: which pull requests build the Linux bundles", () => {
 describe("server image container verification", () => {
   const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
 
+  const pinnedAction = (raw: string, repo: string): string | null =>
+    new RegExp(`uses: ${repo}@[0-9a-f]{40} # v\\d`).exec(raw)?.[0] ?? null;
+
   test("the shared server image action runs the container verification script before pushing", () => {
     const action = read(".github/actions/build-server-image/action.yml");
     const verify = action.indexOf("packaging/docker/verify-container.sh");
-    const push = action.indexOf("docker push");
+    const push = action.indexOf("name: Push the server image tags");
     expect(verify).toBeGreaterThan(-1);
     expect(push).toBeGreaterThan(verify);
+    expect(action).not.toContain("docker push");
     const release = read(".github/workflows/release.yml");
     expect(release).toContain("uses: ./.github/actions/build-server-image");
     expect(release).not.toContain("docker push");
@@ -602,37 +606,150 @@ describe("server image container verification", () => {
   });
 
   test("the shared server image action builds every tag, verifies, then pushes", () => {
-    const action = parseYaml(read(".github/actions/build-server-image/action.yml")) as {
+    const raw = read(".github/actions/build-server-image/action.yml");
+    const action = parseYaml(raw) as {
       inputs: Record<string, { required?: boolean }>;
       runs: {
-        steps: { name?: string; uses?: string; run?: string; with?: Record<string, string> }[];
+        steps: {
+          id?: string;
+          name?: string;
+          uses?: string;
+          run?: string;
+          with?: Record<string, string | boolean>;
+        }[];
       };
     };
     expect(action.inputs.tags.required).toBe(true);
     const steps = action.runs.steps;
-    const download = steps.find((step) => step.uses?.startsWith("actions/download-artifact"));
+    const download = steps.find((step) =>
+      Boolean(step.uses?.startsWith("actions/download-artifact")),
+    );
     expect(download?.with?.name).toBe("linux-binary");
     expect(download?.with?.path).toBe("packaging/docker");
-    const buildIndex = steps.findIndex((step) => step.name === "Build the server image");
-    const build = steps[buildIndex];
-    expect(build?.run).toContain(
-      'docker build "${tags[@]}" -f packaging/docker/Dockerfile packaging/docker',
+
+    const stepIndex = (predicate: (step: (typeof steps)[number]) => boolean) =>
+      steps.findIndex(predicate);
+    const setupIndex = stepIndex((step) =>
+      Boolean(step.uses?.startsWith("docker/setup-buildx-action@")),
     );
-    const healthIndex = steps.findIndex(
+    const loginIndex = stepIndex((step) => Boolean(step.uses?.startsWith("docker/login-action@")));
+    const tagsIndex = stepIndex((step) => step.id === "tags");
+    const metaIndex = stepIndex((step) => step.id === "meta");
+    const buildIndex = stepIndex((step) => step.name === "Build the server image");
+    const healthIndex = stepIndex(
       (step) => step.name === "Verify the image's runtime libraries and writer serve health",
     );
-    const verifyIndex = steps.findIndex(
+    const verifyIndex = stepIndex(
       (step) => step.name === "Verify the container privilege boundary and vault contract",
     );
-    const pushIndex = steps.findIndex((step) => step.name === "Push the server image tags");
-    expect(buildIndex).toBeGreaterThan(-1);
+    const pushIndex = stepIndex((step) => step.name === "Push the server image tags");
+    const summaryIndex = stepIndex((step) => step.name === "Summarize the published tags");
+
+    expect(setupIndex).toBeGreaterThan(-1);
+    expect(loginIndex).toBeGreaterThan(setupIndex);
+    expect(tagsIndex).toBeGreaterThan(loginIndex);
+    expect(metaIndex).toBeGreaterThan(tagsIndex);
+    expect(buildIndex).toBeGreaterThan(metaIndex);
     expect(healthIndex).toBeGreaterThan(buildIndex);
     expect(verifyIndex).toBeGreaterThan(healthIndex);
     expect(pushIndex).toBeGreaterThan(verifyIndex);
+    expect(summaryIndex).toBeGreaterThan(pushIndex);
+
+    const login = steps[loginIndex];
+    expect(login.uses).toMatch(/^docker\/login-action@[0-9a-f]{40}$/);
+    expect(login.with).toMatchObject({
+      registry: "ghcr.io",
+      username: "${{ github.actor }}",
+      password: "${{ github.token }}",
+    });
+    expect(raw).not.toContain("docker login");
+
+    const build = steps[buildIndex];
+    expect(build.uses).toMatch(/^docker\/build-push-action@[0-9a-f]{40}$/);
+    expect(build.with).toMatchObject({
+      context: "packaging/docker",
+      file: "packaging/docker/Dockerfile",
+      platforms: "linux/amd64",
+      load: true,
+      push: false,
+      tags: "${{ steps.meta.outputs.tags }}",
+      labels: "${{ steps.meta.outputs.labels }}",
+    });
+    expect(build.with?.["cache-from"]).toBe("type=gha,scope=${{ inputs.image }}-linux-amd64");
+    expect(build.with?.["cache-to"]).toBe(
+      "type=gha,mode=max,scope=${{ inputs.image }}-linux-amd64",
+    );
+
     const push = steps[pushIndex];
-    expect(push?.run).toContain('docker push "${IMAGE}:${tag}"');
-    expect(JSON.stringify(steps.slice(0, pushIndex))).not.toContain("docker push");
+    expect(push.uses).toMatch(/^docker\/build-push-action@[0-9a-f]{40}$/);
+    expect(push.with).toMatchObject({
+      context: "packaging/docker",
+      file: "packaging/docker/Dockerfile",
+      platforms: "linux/amd64",
+      push: true,
+      tags: "${{ steps.meta.outputs.tags }}",
+      labels: "${{ steps.meta.outputs.labels }}",
+      "cache-from": "type=gha,scope=${{ inputs.image }}-linux-amd64",
+    });
+    expect(steps[summaryIndex].run).toContain('"$GITHUB_STEP_SUMMARY"');
+    expect(raw).not.toContain("docker push");
     expect(carriesLatestTag(action)).toBe(false);
+  });
+
+  test("the metadata action carries the source label and raw tag conversion", () => {
+    const raw = read(".github/actions/build-server-image/action.yml");
+    const action = parseYaml(raw) as {
+      runs: {
+        steps: {
+          id?: string;
+          uses?: string;
+          run?: string;
+          with?: Record<string, string | boolean>;
+        }[];
+      };
+    };
+    const steps = action.runs.steps;
+    const tagsStep = steps.find((step) => step.id === "tags");
+    const meta = steps.find((step) => step.id === "meta");
+    expect(tagsStep?.run).toContain("type=raw,value=${tag}");
+    expect(meta?.uses).toMatch(/^docker\/metadata-action@[0-9a-f]{40}$/);
+    expect(meta?.with).toMatchObject({
+      images: "${{ inputs.image }}",
+      tags: "${{ steps.tags.outputs.tags }}",
+    });
+    expect(String(meta?.with?.labels)).toContain(
+      "org.opencontainers.image.source=https://github.com/Belphemur/writer-computer",
+    );
+    for (const repo of [
+      "docker/setup-buildx-action",
+      "docker/login-action",
+      "docker/metadata-action",
+      "docker/build-push-action",
+    ]) {
+      expect(pinnedAction(raw, repo), repo).not.toBeNull();
+    }
+    expect(raw).not.toMatch(/cache-(from|to):[^\n]*latest/);
+  });
+
+  test("the tag conversion emits one raw metadata spec per non-empty line", () => {
+    const action = parseYaml(read(".github/actions/build-server-image/action.yml")) as {
+      runs: { steps: { id?: string; run?: string }[] };
+    };
+    const step = action.runs.steps.find((s) => s.id === "tags");
+    const dir = mkdtempSync(join(tmpdir(), "writer-image-tags-"));
+    const output = join(dir, "github_output");
+    writeFileSync(output, "");
+    try {
+      execFileSync("bash", ["-e", "-o", "pipefail", "-c", step?.run ?? "exit 1"], {
+        env: { ...process.env, TAGS: "dev\ndev-abc1234\n\n", GITHUB_OUTPUT: output },
+      });
+      const lines = readFileSync(output, "utf8").trimEnd().split("\n");
+      expect(lines[0]).toBe("tags<<META_TAGS_EOF");
+      expect(lines.slice(1, -1)).toEqual(["type=raw,value=dev", "type=raw,value=dev-abc1234"]);
+      expect(lines.at(-1)).toBe("META_TAGS_EOF");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("the latest tag guard rejects bare and image latest tags", () => {
@@ -640,6 +757,29 @@ describe("server image container verification", () => {
     expect(carriesLatestTag("ghcr.io/belphemur/writer-server:latest")).toBe(true);
     expect(carriesLatestTag(["dev", "latest"])).toBe(true);
     expect(carriesLatestTag("dev\nlatest-dev")).toBe(false);
+  });
+
+  test("a latest in the tags input is rejected on the shared action and both image workflows", () => {
+    const withLatestTags = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(withLatestTags);
+      if (value && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([key, v]) => [
+            key,
+            key === "tags" && typeof v === "string" ? `${v}\nlatest` : withLatestTags(v),
+          ]),
+        );
+      }
+      return value;
+    };
+    for (const file of [
+      ".github/actions/build-server-image/action.yml",
+      ".github/workflows/dev-image.yml",
+      ".github/workflows/release.yml",
+    ]) {
+      const doc = parseYaml(read(file));
+      expect(carriesLatestTag(withLatestTags(doc)), file).toBe(true);
+    }
   });
 
   test("dev-image.yml runs only after a green default-branch CI push and pushes the dev tags", () => {
@@ -734,7 +874,19 @@ describe("server image container verification", () => {
   test("image-publish.yml only moves latest for a published stable release or a guarded dispatch", () => {
     const workflow = parseYaml(read(".github/workflows/image-publish.yml")) as {
       on: { release: { types: string[] }; workflow_dispatch: { inputs: Record<string, unknown> } };
-      jobs: Record<string, { if: string; steps: { name?: string; if?: string; run?: string }[] }>;
+      jobs: Record<
+        string,
+        {
+          if: string;
+          steps: {
+            name?: string;
+            if?: string;
+            run?: string;
+            uses?: string;
+            with?: Record<string, string>;
+          }[];
+        }
+      >;
     };
     expect(workflow.on.release.types).toEqual(["published"]);
     expect(workflow.on.workflow_dispatch.inputs.tag).toBeTruthy();
@@ -751,6 +903,17 @@ describe("server image container verification", () => {
     expect(guard?.run).toContain("releases/tags/$TAG");
     expect(guard?.run).toContain(".prerelease");
     expect(guard?.run).toContain("prerelease");
+    const login = job.steps.find((step) => Boolean(step.uses?.startsWith("docker/login-action@")));
+    expect(login?.uses).toMatch(/^docker\/login-action@[0-9a-f]{40}$/);
+    expect(login?.with).toMatchObject({
+      registry: "ghcr.io",
+      username: "${{ github.actor }}",
+      password: "${{ github.token }}",
+    });
+    expect(read(".github/workflows/image-publish.yml")).not.toContain("docker login");
+    expect(
+      pinnedAction(read(".github/workflows/image-publish.yml"), "docker/login-action"),
+    ).not.toBeNull();
     const push = job.steps.find((step) => step.name === "Push latest for the published version");
     expect(push?.run).toContain("docker pull");
     expect(push?.run).toContain("docker tag");
