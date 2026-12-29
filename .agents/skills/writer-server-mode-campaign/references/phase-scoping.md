@@ -81,3 +81,32 @@ against the tree.
 When the next phase is the FIRST PR-less phase after a `LAND` closure, say so in the brief's
 intro (phases closed, base head, residuals recorded as follow-ups and NOT part of this phase) —
 otherwise the job re-fixes the closed phase's follow-ups.
+
+## Appending an owner-requested phase (never renumber)
+
+A phase the owner adds after the PR is open goes at the END of the plan — the owner's rules "Don't
+renumbering but add to end as new phase" and "a phase has its own ADR too":
+
+1. **Its own ADR** at `docs/decisions/<YYYY-MM-DD>-<slug>.md` (never an edit of the governing ADR):
+   header `Spec: … Amends, and does not replace, [governing ADR](…)`, plus its index row in
+   `docs/decisions/README.md`; `node scripts/check-adr.cjs --dir docs/decisions` → `ok: N ADRs`.
+2. **A spec §9.2 bullet appended at the end** of the phase list (existing bullets keep their numbers;
+   the new one can sit just before the closing "Later extensions" bullet), and an as-built paragraph
+   when the phase lands.
+3. **Ledger row** `state.py add-row <next>` (status `**pending**`, `**implementing**` when its job
+   starts), a matching bullet in this skill (v bump) and `## Next action`; commit all of it as one
+   signed docs commit on the same worktree/branch (`docs(<area>): phase N — <title>`), base = the
+   lane head the impl job starts from, and re-mirror the repo copy back to the profile.
+4. **An owner "check how this is usually done in <language>" is research input to the ADR**, not a
+   new dependency: web-search the idiom, cite the convention in the ADR's Decision / More Information
+   (e.g. a Rust commit stamp is a `build.rs` line `cargo::rustc-env=<VAR>=<sha>` from `git rev-parse
+   --short HEAD`; the `vergen` crate only packages that same line), and state the crate is NOT added.
+   The repo's own philosophy is `.agents/skills/engineering-philosophy/SKILL.md` in the worktree — the
+   profile copy of a philosophy skill may answer `[SKILL_PRUNED]` after a compaction, so read the repo
+   file.
+
+A design-only phase (ADR + spec bullet + ledger row, owner-requested) has no review round of its own:
+its contract goes straight to the impl job's brief, which quotes the ADR path and the spec sections
+beside the base SHA, with a `## What this phase is (and is not)` section naming every file it must NOT
+touch (the earlier phase's residuals are follow-ups, not part of the new phase) and its
+`## Task board (required)` + finish-marker lines grepped before `job create`.

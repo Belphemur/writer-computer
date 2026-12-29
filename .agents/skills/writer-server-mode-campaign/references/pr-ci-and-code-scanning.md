@@ -26,6 +26,21 @@ when the owner steers to look at CI/CodeQL comments.
   the red check is base-branch noise, not this branch's finding — say so and check the open-alert list against the base.
   In the same `check-runs` list a leg with `conclusion: null` (`Analyze (rust)`, `Linux bundles`) is still pending, not passing.
 
+## A `workflow_run`-triggered workflow is a supply-chain surface
+
+- A job that runs off `workflow_run` (CI finished → build/push an image) holds the BASE repo's
+  `GITHUB_TOKEN`, `packages: write`, and checks out `workflow_run.head_sha`. Gate its `if` on
+  `github.event.workflow_run.event == 'push'` AND
+  `github.event.workflow_run.head_repository.full_name == github.repository` in addition to
+  `conclusion == 'success'` — `head_branch` is attacker-choosable in a fork, so a fork PR named like the
+  default branch passes a branch-name-only guard and gets its own commit built and published.
+- Any branch literal repeated in the workflow (trigger `branches:`, `head_branch` guard, `workflow_dispatch`
+  `github.ref` guard) is a claim about the repo: tie it to `release.json`'s `RELEASE.branch` and pin each
+  occurrence in the JS workflow test rather than leaving three hardcoded copies that drift.
+- A fixed guard is verified by reading the `if:` in the committed YAML (`git show <sha>:.github/workflows/<file>`)
+  and the added pins in the test file — a `job.if` assertion must name the new conditions, not only the old one.
+- A substring pin on a compound `if:` does not pin its connectives: `expect(job.if).toContain("event == 'push'")` still passes after one `&&` is weakened to `||` (every term is still present and the expression is never evaluated). Split the expression into its terms and assert the connective between them, or evaluate the condition over a small event table (a fork-push run, a fork-PR run, a dispatch on another ref) so a weakened guard fails the test.
+
 ## The `rust/cleartext-logging` class
 
 - The rule flags a `log::`/`tracing` field whose value can carry a secret or a credential: a certificate

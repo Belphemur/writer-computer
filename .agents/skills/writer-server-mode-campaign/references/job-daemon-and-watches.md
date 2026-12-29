@@ -77,6 +77,8 @@ The watch is a plain background process; it can end (a recycled session, a prune
 kill) with NO `stopped`/`done` notification, while `<supervisor> status <job>` still says `running` and the
 job keeps committing. The owner has caught this mid-fix-round ("Watches are off right now").
 
+- **A `task_completed` wake ends the watch by design (exit 0) — that is the ROUTINE case, not a death.** Re-arm after verifying the commit; only a watch that disappears with NO wake and a `running` job is the "vanished" case below.
+- **Judge armed-ness from a non-empty `pgrep` match line, not from the shell's `$?`:** a pipeline (`pgrep -af … | grep -v bash | cut -c1-70`) reports the LAST stage's status, so empty output with `rc=0` means "nothing matched", not "watch alive". A tool result you cannot see (elided/pruned) proves nothing either — re-run the bare `pgrep -af '<supervisor> watch <job>'` and read the PID line.
 - **Check on every turn that touches job state,** not only on a status question: `pgrep -af '<supervisor> watch wc-server-mode'`.
   Empty output with `state: running` (or `round > 0` and no watch) means the watch is gone — re-arm at once.
 - **Re-arm:** start the watcher as a normal background process with completion notification
