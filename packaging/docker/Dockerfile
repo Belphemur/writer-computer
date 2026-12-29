@@ -13,6 +13,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 # name means UTC) with tzdata-legacy for the older names a computer may still have
 # (US/Eastern, America/Montreal: Ubuntu keeps them apart since 24.04), and util-linux for
 # setpriv in the entrypoint.
+#
+# The source label links the package to this repository on GHCR: without it the first
+# push of `ghcr.io/belphemur/writer-server` creates an unlinked package and the
+# repository-scoped GITHUB_TOKEN is denied on the manifest PUT.
+LABEL org.opencontainers.image.source=https://github.com/Belphemur/writer-computer
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
