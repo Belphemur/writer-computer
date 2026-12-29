@@ -670,7 +670,7 @@ describe("server image container verification", () => {
       load: true,
       push: false,
       tags: "${{ steps.meta.outputs.tags }}",
-      labels: "${{ steps.meta.outputs.labels }}",
+      labels: "${{ steps.revision.outputs.labels }}",
     });
     expect(build.with?.["cache-from"]).toBe("type=gha,scope=${{ inputs.image }}-linux-amd64");
     expect(build.with?.["cache-to"]).toBe(
@@ -710,9 +710,15 @@ describe("server image container verification", () => {
     expect(meta?.with).toMatchObject({
       images: "${{ inputs.image }}",
       tags: "${{ steps.tags.outputs.tags }}",
-      // the revision label names the checked-out commit, not the workflow_run's newer sha
-      context: "git",
     });
+    // no `context: git`: a workflow_run checkout is detached and metadata-action cannot
+    // infer a ref from it; the revision label is set explicitly to the checked-out sha
+    expect(meta?.with?.context).toBeUndefined();
+    expect(raw).not.toContain("context: git");
+    const revision = steps.find((step) => step.id === "revision");
+    expect(revision?.run).toContain("git rev-parse HEAD");
+    expect(revision?.run).toContain("org.opencontainers.image.revision=");
+    expect(revision?.run).toContain("$LABELS");
     expect(String(meta?.with?.labels)).toContain(
       "org.opencontainers.image.source=https://github.com/Belphemur/writer-computer",
     );

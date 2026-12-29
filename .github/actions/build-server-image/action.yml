@@ -49,11 +49,23 @@ runs:
         images: ${{ inputs.image }}
         tags: ${{ steps.tags.outputs.tags }}
         flavor: latest=false
-        # Describe the checkout the binary was built from: a workflow_run run checks out the
-        # commit CI tested (the workflow's GITHUB_SHA is the newer default-branch head).
-        context: git
+        # The revision label names the checkout the binary was built from. The metadata
+        # action cannot derive it from git here: a workflow_run run checks out
+        # `head_sha` detached and a detached HEAD has no ref to infer from. Instead the
+        # revision is the checked-out commit's full sha, set explicitly below.
         labels: |
           org.opencontainers.image.source=https://github.com/Belphemur/writer-computer
+    - name: The revision label of the checked-out commit
+      id: revision
+      shell: bash
+      env:
+        LABELS: ${{ steps.meta.outputs.labels }}
+      run: |
+        revision="$(git rev-parse HEAD)"
+        echo "labels<<LABELS_EOF" >> "$GITHUB_OUTPUT"
+        printf '%s\n' "$LABELS" >> "$GITHUB_OUTPUT"
+        echo "org.opencontainers.image.revision=$revision" >> "$GITHUB_OUTPUT"
+        echo "LABELS_EOF" >> "$GITHUB_OUTPUT"
     - name: Build the server image
       # Every tag names the same image; never `latest` from this action. The first build loads
       # the image into the daemon so the gates below run against it; the push step then
@@ -66,7 +78,7 @@ runs:
         load: true
         push: false
         tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
+        labels: ${{ steps.revision.outputs.labels }}
         cache-from: type=gha,scope=${{ inputs.image }}-linux-amd64
         # The build must not fail when the cache service is slow or refuses the export; the
         # image itself is unaffected (a miss only costs a rebuild).
