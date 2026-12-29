@@ -538,7 +538,6 @@ describe("server image container verification", () => {
     const push = action.indexOf("name: Push the server image tags");
     expect(verify).toBeGreaterThan(-1);
     expect(push).toBeGreaterThan(verify);
-    expect(action).not.toContain("docker push");
     const release = read(".github/workflows/release.yml");
     expect(release).toContain("uses: ./.github/actions/build-server-image");
     expect(release).not.toContain("docker push");
@@ -643,7 +642,6 @@ describe("server image container verification", () => {
       (step) => step.name === "Verify the container privilege boundary and vault contract",
     );
     const pushIndex = stepIndex((step) => step.name === "Push the server image tags");
-    const summaryIndex = stepIndex((step) => step.name === "Summarize the published tags");
 
     expect(setupIndex).toBeGreaterThan(-1);
     expect(loginIndex).toBeGreaterThan(setupIndex);
@@ -653,7 +651,6 @@ describe("server image container verification", () => {
     expect(healthIndex).toBeGreaterThan(buildIndex);
     expect(verifyIndex).toBeGreaterThan(healthIndex);
     expect(pushIndex).toBeGreaterThan(verifyIndex);
-    expect(summaryIndex).toBeGreaterThan(pushIndex);
 
     const login = steps[loginIndex];
     expect(login.uses).toMatch(/^docker\/login-action@[0-9a-f]{40}$/);
@@ -677,22 +674,19 @@ describe("server image container verification", () => {
     });
     expect(build.with?.["cache-from"]).toBe("type=gha,scope=${{ inputs.image }}-linux-amd64");
     expect(build.with?.["cache-to"]).toBe(
-      "type=gha,mode=max,scope=${{ inputs.image }}-linux-amd64",
+      "type=gha,mode=max,scope=${{ inputs.image }}-linux-amd64,ignore-error=true",
     );
 
     const push = steps[pushIndex];
-    expect(push.uses).toMatch(/^docker\/build-push-action@[0-9a-f]{40}$/);
-    expect(push.with).toMatchObject({
-      context: "packaging/docker",
-      file: "packaging/docker/Dockerfile",
-      platforms: "linux/amd64",
-      push: true,
-      tags: "${{ steps.meta.outputs.tags }}",
-      labels: "${{ steps.meta.outputs.labels }}",
-      "cache-from": "type=gha,scope=${{ inputs.image }}-linux-amd64",
-    });
-    expect(steps[summaryIndex].run).toContain('"$GITHUB_STEP_SUMMARY"');
-    expect(raw).not.toContain("docker push");
+    // The push publishes the daemon image the gates verified (a second buildx build could
+    // rebuild the unpinned apt layer), so it is a plain `docker push` loop that also writes
+    // the step summary; no separate summarize step.
+    expect(push.run).toContain('docker push "$ref"');
+    expect(push.run).toContain("$GITHUB_STEP_SUMMARY");
+    expect(raw).not.toContain("docker buildx");
+    // no `docker push` outside the push step
+    const rawWithoutPushStep = raw.slice(raw.indexOf("name: Push the server image tags"));
+    expect(rawWithoutPushStep.split("docker push")).toHaveLength(2);
     expect(carriesLatestTag(action)).toBe(false);
   });
 
@@ -716,6 +710,8 @@ describe("server image container verification", () => {
     expect(meta?.with).toMatchObject({
       images: "${{ inputs.image }}",
       tags: "${{ steps.tags.outputs.tags }}",
+      // the revision label names the checked-out commit, not the workflow_run's newer sha
+      context: "git",
     });
     expect(String(meta?.with?.labels)).toContain(
       "org.opencontainers.image.source=https://github.com/Belphemur/writer-computer",

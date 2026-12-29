@@ -49,11 +49,15 @@ runs:
         images: ${{ inputs.image }}
         tags: ${{ steps.tags.outputs.tags }}
         flavor: latest=false
+        # Describe the checkout the binary was built from: a workflow_run run checks out the
+        # commit CI tested (the workflow's GITHUB_SHA is the newer default-branch head).
+        context: git
         labels: |
           org.opencontainers.image.source=https://github.com/Belphemur/writer-computer
     - name: Build the server image
       # Every tag names the same image; never `latest` from this action. The first build loads
-      # the image into the daemon so the gates below run against it; the second one pushes.
+      # the image into the daemon so the gates below run against it; the push step then
+      # publishes exactly that verified image.
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: packaging/docker
@@ -64,7 +68,9 @@ runs:
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=${{ inputs.image }}-linux-amd64
-        cache-to: type=gha,mode=max,scope=${{ inputs.image }}-linux-amd64
+        # The build must not fail when the cache service is slow or refuses the export; the
+        # image itself is unaffected (a miss only costs a rebuild).
+        cache-to: type=gha,mode=max,scope=${{ inputs.image }}-linux-amd64,ignore-error=true
     - name: Verify the image's runtime libraries and writer serve health
       # The apt list in the Dockerfile is checked against the binary's real ldd output, and
       # the image must start `writer serve` and pass its health check before it is pushed.
@@ -114,22 +120,15 @@ runs:
         primary="${TAGS%%$'\n'*}"
         bash packaging/docker/verify-container.sh "${IMAGE}:${primary}"
     - name: Push the server image tags
-      # The cached layers from the local build make this effectively a manifest push.
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: packaging/docker
-        file: packaging/docker/Dockerfile
-        platforms: linux/amd64
-        push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha,scope=${{ inputs.image }}-linux-amd64
-    - name: Summarize the published tags
+      # Publishes exactly the image the gates verified (the daemon image from the load build);
+      # a second buildx build could rebuild the unpinned apt layer and publish something the
+      # gates never saw.
       shell: bash
       env:
         TAGS: ${{ steps.meta.outputs.tags }}
       run: |
         while IFS= read -r ref; do
           [ -n "$ref" ] || continue
+          docker push "$ref"
           echo "Pushed ${ref}" | tee -a "$GITHUB_STEP_SUMMARY"
         done <<< "$TAGS"
