@@ -17,23 +17,60 @@ runs:
       with:
         name: linux-binary
         path: packaging/docker
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - name: Log in to GHCR
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    - name: Prepare the tags for the metadata action
+      id: tags
       shell: bash
       env:
-        GITHUB_TOKEN: ${{ github.token }}
-      run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-    - name: Build the server image
-      # Every tag names the same image; never `latest` from this action.
-      shell: bash
-      env:
-        IMAGE: ${{ inputs.image }}
         TAGS: ${{ inputs.tags }}
       run: |
-        tags=()
+        specs=""
         while IFS= read -r tag; do
-          if [ -n "$tag" ]; then tags+=(-t "${IMAGE}:${tag}"); fi
+          if [ -n "$tag" ]; then specs+="type=raw,value=${tag}"$'\n'; fi
         done <<< "$TAGS"
-        docker build "${tags[@]}" -f packaging/docker/Dockerfile packaging/docker
+        specs="${specs%$'\n'}"
+        delimiter="META_TAGS_EOF"
+        {
+          echo "tags<<${delimiter}"
+          printf '%s\n' "$specs"
+          echo "${delimiter}"
+        } >> "$GITHUB_OUTPUT"
+    - name: Extract Docker metadata
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ${{ inputs.image }}
+        tags: ${{ steps.tags.outputs.tags }}
+        flavor: latest=false
+        # Describe the checkout the binary was built from: a workflow_run run checks out the
+        # commit CI tested (the workflow's GITHUB_SHA is the newer default-branch head).
+        context: git
+        labels: |
+          org.opencontainers.image.source=https://github.com/Belphemur/writer-computer
+    - name: Build the server image
+      # Every tag names the same image; never `latest` from this action. The first build loads
+      # the image into the daemon so the gates below run against it; the push step then
+      # publishes exactly that verified image.
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: packaging/docker
+        file: packaging/docker/Dockerfile
+        platforms: linux/amd64
+        load: true
+        push: false
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha,scope=${{ inputs.image }}-linux-amd64
+        # The build must not fail when the cache service is slow or refuses the export; the
+        # image itself is unaffected (a miss only costs a rebuild).
+        cache-to: type=gha,mode=max,scope=${{ inputs.image }}-linux-amd64,ignore-error=true
     - name: Verify the image's runtime libraries and writer serve health
       # The apt list in the Dockerfile is checked against the binary's real ldd output, and
       # the image must start `writer serve` and pass its health check before it is pushed.
@@ -83,13 +120,15 @@ runs:
         primary="${TAGS%%$'\n'*}"
         bash packaging/docker/verify-container.sh "${IMAGE}:${primary}"
     - name: Push the server image tags
+      # Publishes exactly the image the gates verified (the daemon image from the load build);
+      # a second buildx build could rebuild the unpinned apt layer and publish something the
+      # gates never saw.
       shell: bash
       env:
-        IMAGE: ${{ inputs.image }}
-        TAGS: ${{ inputs.tags }}
+        TAGS: ${{ steps.meta.outputs.tags }}
       run: |
-        while IFS= read -r tag; do
-          [ -n "$tag" ] || continue
-          docker push "${IMAGE}:${tag}"
-          echo "Pushed ${IMAGE}:${tag}" | tee -a "$GITHUB_STEP_SUMMARY"
+        while IFS= read -r ref; do
+          [ -n "$ref" ] || continue
+          docker push "$ref"
+          echo "Pushed ${ref}" | tee -a "$GITHUB_STEP_SUMMARY"
         done <<< "$TAGS"
