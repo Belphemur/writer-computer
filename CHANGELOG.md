@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Server: the server image includes uv and the latest Python, so scripts on a server can use packages, and an SSH client.
 - Writer server: an agent's `writer` commands follow the server's settings and feature switches, and refuse to run when those cannot be read. Files larger than 20 MiB are not read by a server's commands.
 - Writer server: agents on a server can now use bases, charts, Dataview queries, drawings, icons, lint, spelling and tasks; drawing an image still needs the desktop app.
 - Matrix gateway: copy the pairing command with one click, get a welcome with the bot's commands after pairing in a direct chat, and use `!help` in any room you share with the bot once your device is verified.

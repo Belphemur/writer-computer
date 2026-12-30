@@ -202,6 +202,22 @@ fn a_staged_root_runs_on_python_never_through_uv() {
     ));
 }
 
+/// A script that starts `python3` by name gets the interpreter it runs on, wherever that is: the
+/// server image's is in `/usr/local/bin`, with none in `/usr/bin`.
+#[test]
+fn a_script_finds_its_own_python_by_name() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged("echo 'echo by-name' > scripts/helper.sh; python3 scripts/helper.sh"),
+    )
+    .unwrap();
+    assert!(r.succeeded(), "{}", r.render());
+    assert_eq!(r.stdout, "by-name\n");
+}
+
 /// [`crate::pysandbox::staged_root_runs`] for `settings` and `find`, with Writer's data in `data`.
 fn starts(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>, data: &Path) -> bool {
     crate::pysandbox::staged_root_runs(&crate::pysandbox::Machine {
