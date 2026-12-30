@@ -214,56 +214,43 @@ jobs:
           pnpm run build:app
           xvfb-run -a -s "-screen 0 1280x900x24" pnpm run test:smoke
 
-  # macOS (ADR 2026-11-23): the same checks, sequential in one job per suite so a starved runner
-  # is waited on once, not once per check. Never blocking and not in the gate's `needs`: a
-  # queued, cancelled or red macOS job turns neither the run nor the gate red, and the gate does
-  # not wait for it either.
+  # macOS (ADR 2026-11-23). Not in the gate's `needs`: the gate neither waits for it nor reads it.
   # Since 2026-12-15 it runs only when started by hand (Actions > CI > Run workflow): no macOS
   # runner was being assigned, and the queued jobs kept the release's macOS build waiting. Pushes
   # and pull requests are checked on Linux only; the release workflow is the one that uses macOS.
   # Remove the `if` to bring the checks back.
+  #
+  # One job, not one per suite and not shards: GitHub gives up on a job that got no macOS runner in
+  # 15 minutes ("cancelled", which `continue-on-error` does not cover: the run then ends red and the
+  # gate stays green). Of 24 such jobs in the week of 2026-12-27, 18 ended so, and never did both
+  # jobs of a run get a runner. A single job needs one.
+  #
+  # It runs what Linux cannot prove: the tests, and clippy over the code that only macOS compiles.
+  # Formatting and the e2e feature set (12 minutes of building here) are proven by the Linux jobs.
+  # The Rust cache is saved by a run on the release branch only (setup-writer); start one there
+  # after a dependency change, so that runs on other branches do not compile 22 minutes of crates.
   macos:
-    name: Checks (macOS / ${{ matrix.suite }})
+    name: Checks (macOS)
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [frontend, rust]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-writer
-        with:
-          rust: ${{ matrix.suite == 'rust' }}
-      - name: vp check
-        if: matrix.suite == 'frontend'
-        run: pnpm exec vp check
+        id: setup
       - name: vp test
-        if: matrix.suite == 'frontend'
         working-directory: apps/desktop
         run: ../../node_modules/.bin/vp test run
+      # each check after the first runs whatever the one before it said: a runner is hard to get
       - name: cargo test
-        if: matrix.suite == 'rust'
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: apps/desktop/src-tauri
         run: cargo test
       - name: cargo clippy
-        if: matrix.suite == 'rust'
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --all-targets -- -D warnings
-      - name: cargo clippy (e2e build)
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo clippy --all-targets --features e2e -- -D warnings
-      - name: cargo test (e2e secrets)
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --lib --features e2e plugin_secrets
-      - name: cargo fmt
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo fmt --check
 
   # The one check the "CI gate" ruleset requires (the job name is the contract): green when every
   # blocking job passed. `needs` is the list of blocking jobs; add a new one there and nowhere

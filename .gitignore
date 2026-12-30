@@ -63,3 +63,6 @@ SPECs/Agent/qa-typing-pass-2026-10-04/videos/
 oc-work/
 
 __pycache__/
+
+# A lane worktree's own cargo config (docs/workflows/worktrees.md)
+/.cargo/

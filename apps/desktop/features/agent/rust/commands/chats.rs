@@ -1987,6 +1987,15 @@ mod tests {
     }
     #[test]
     fn a_replaced_device_id_stays_mine_and_is_reclaimed_on_save() {
+        // which ids this device replaced is what the process read last (`device::identity_of`), and
+        // other tests read an identity of their own at any moment: this one runs alone
+        use crate::git::test_child::{arg, in_child};
+        if arg().is_none() {
+            let test = "features::agent::commands::chats::tests::a_replaced_device_id_stays_mine_and_is_reclaimed_on_save";
+            let out = in_child(test, &[], "alone");
+            assert!(out.contains("test result: ok. 1 passed"), "{out}");
+            return;
+        }
         let (_dir, root) = vault_with_chat();
         let app = tempfile::tempdir().unwrap();
         let a = crate::device::identity_on(app.path(), "host-A").unwrap().id;

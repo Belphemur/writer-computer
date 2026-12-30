@@ -1,0 +1,302 @@
+//! The one owner of the programs tests write and run: a fake `claude`, `docker`, `git-lfs` or `gh`.
+//!
+//! A program start is not free everywhere. A Mac with endpoint security software starts about four
+//! programs a second **for the whole machine**, however many threads ask, so every start a fake
+//! makes delays every other test (and lane) in the queue. Therefore:
+//!
+//! - [`write_program`] is how a test makes an executable. It also saves macOS's `/bin/sh` detour.
+//! - A fake uses what the shell has built in (`read`, `case`, `${x#y}`, `: > file`),
+//!   not `cat`, `sed`, `touch`, `dirname` or `grep`.
+//! - A fake that waits for its test uses a [`Gate`], never `while ...; do sleep 0.1; done`: that
+//!   loop starts a program on every turn, and when its test dies it goes on for days.
+//! - A fake that hangs until it is killed runs [`HANG`].
+//!
+//! [`tests::no_fake_polls_with_sleep`] keeps the last two true.
+
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+/// How long a test waits for something that will happen, before it says that it did not. A limit on
+/// a hang, not on speed: on a machine that runs the whole suite a fake's few program starts take
+/// half a minute. What must not be waited for (a background `sleep`) lasts longer: [`HANG`].
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The shell command of a fake that never answers: one program, killed with the shell it replaces,
+/// and over by itself when nothing kills it. Longer than any limit a test waits for.
+pub(crate) const HANG: &str = "exec sleep 300";
+
+/// Writes `body` to `path` as an executable program (its folder must be there).
+pub(crate) fn write_program(path: &Path, body: &str) {
+    std::fs::write(path, direct_shell(body, cfg!(target_os = "macos"))).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A new folder `dir` with programs that only fail: what a test puts first on a `PATH` in place of
+/// the user's own `names`.
+pub(crate) fn write_failing(dir: &Path, names: &[&str]) {
+    std::fs::create_dir(dir).unwrap();
+    for name in names {
+        write_program(&dir.join(name), "#!/bin/sh\nexit 1\n");
+    }
+}
+
+/// On macOS `/bin/sh` is a small program that starts `/bin/bash` in POSIX mode: two starts for one
+/// script. The script names bash itself there, with the mode and the `echo` that `sh` has.
+fn direct_shell(body: &str, macos: bool) -> String {
+    match body.strip_prefix("#!/bin/sh\n") {
+        Some(rest) if macos => {
+            format!("#!/bin/bash\nset -o posix; shopt -s xpg_echo\n{rest}")
+        }
+        _ => body.to_string(),
+    }
+}
+
+/// Whether `program` is on the `PATH`, found without starting it.
+pub(crate) fn installed(program: &str) -> bool {
+    on_path(program).is_some()
+}
+
+fn on_path(program: &str) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
+    crate::plugin_env::which_in(program, &dirs).unwrap()
+}
+
+/// The installed `git`. macOS's `/usr/bin/git` is a stub that finds and starts the real one, two
+/// starts for one command: it is asked where that is, once.
+pub(crate) fn git() -> Command {
+    match git_dir() {
+        Some(dir) => Command::new(dir.join("git")),
+        None => Command::new("git"),
+    }
+}
+
+/// The folder of [`git`].
+pub(crate) fn git_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let found = on_path("git")?;
+        let stub = cfg!(target_os = "macos") && found == Path::new("/usr/bin/git");
+        let real = stub.then(|| {
+            let out = Command::new("/usr/bin/xcrun")
+                .args(["--find", "git"])
+                .output();
+            out.ok()
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        });
+        let git = real.flatten().unwrap_or(found);
+        git.parent().map(Path::to_path_buf)
+    })
+    .as_deref()
+}
+
+/// A place where a fake waits until its test lets it go: a named pipe. Waiting starts no program,
+/// ends the moment the gate opens, and ends with the test's process, however that ends.
+pub(crate) struct Gate {
+    path: PathBuf,
+    /// Both ends, so that opening the gate never blocks and what was let through is kept for a
+    /// fake that comes later.
+    pipe: File,
+}
+
+impl Gate {
+    pub(crate) fn new(path: PathBuf) -> Gate {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that lives through the call
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        let pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        Gate { path, pipe }
+    }
+
+    /// The shell command that waits here. It fails when the test is gone.
+    pub(crate) fn wait(&self) -> String {
+        format!(
+            "{{ kill -0 {} 2>/dev/null && read -r _ < '{}'; }}",
+            std::process::id(),
+            self.path.display()
+        )
+    }
+
+    /// Lets one waiting fake (or the next one that comes) through.
+    pub(crate) fn let_one_through(&self) {
+        (&self.pipe).write_all(b"\n").unwrap();
+    }
+
+    /// Shut again: what was let through and not used is taken back.
+    pub(crate) fn close(&self) {
+        use std::io::Read;
+        while (&self.pipe).read(&mut [0u8; 64]).is_ok_and(|n| n > 0) {}
+    }
+
+    /// Lets every fake through from here on (as many as a test can start).
+    pub(crate) fn open(&self) {
+        (&self.pipe).write_all(&[b'\n'; 64]).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_program_runs_with_sh_semantics_and_names_the_shell_directly_on_macos() {
+        let sh = "#!/bin/sh\necho a\n";
+        assert_eq!(direct_shell(sh, false), sh);
+        assert_eq!(
+            direct_shell(sh, true),
+            "#!/bin/bash\nset -o posix; shopt -s xpg_echo\necho a\n"
+        );
+        for other in [
+            "#!/bin/bash\n:\n",
+            "#!/bin/sh -e\n:\n",
+            "#!/usr/bin/env node\n",
+        ] {
+            assert_eq!(direct_shell(other, true), other);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("p");
+        write_program(&program, "#!/bin/sh\necho 'a\\nb' \"$1\"\n");
+        let out = Command::new(&program).arg("c").output().unwrap();
+        assert_eq!(out.stdout, b"a\nb c\n");
+    }
+
+    /// Runs `script` and returns the child once it said it is there.
+    fn waiting(dir: &Path, script: &str) -> std::process::Child {
+        use std::io::Read;
+        let program = dir.join("fake");
+        write_program(&program, &format!("#!/bin/sh\necho x\n{script}\n"));
+        let mut child = Command::new(&program)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0u8; 2];
+        let out = child.stdout.as_mut().unwrap();
+        out.read_exact(&mut said).unwrap();
+        child
+    }
+
+    fn ends_within(child: &mut std::process::Child, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+
+    #[test]
+    fn a_gate_holds_a_fake_until_it_opens_and_keeps_what_came_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new(dir.path().join("go"));
+        let mut child = waiting(dir.path(), &format!("{0}\n{0}\nexit 7", gate.wait()));
+        gate.let_one_through();
+        assert!(!ends_within_without_kill(&mut child));
+        gate.let_one_through();
+        assert!(ends_within(&mut child, Duration::from_secs(20)));
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        // shut again: what was left open does not count
+        gate.open();
+        gate.close();
+        let mut child = waiting(dir.path(), &gate.wait());
+        assert!(!ends_within_without_kill(&mut child));
+        // opened before anyone waits
+        gate.open();
+        assert!(ends_within(&mut child, Duration::from_secs(20)));
+        let mut late = waiting(dir.path(), &format!("{0}\n{0}\nexit 7", gate.wait()));
+        assert!(ends_within(&mut late, Duration::from_secs(20)));
+    }
+
+    fn ends_within_without_kill(child: &mut std::process::Child) -> bool {
+        std::thread::sleep(Duration::from_millis(300));
+        child.try_wait().unwrap().is_some()
+    }
+
+    /// The pipe a test holds closes with its process, killed or not: what waits there ends. A
+    /// fake that comes to the gate of a test that is gone does not wait at all.
+    #[test]
+    fn a_fake_at_a_gate_ends_with_its_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new(dir.path().join("go"));
+        let mut child = waiting(dir.path(), &gate.wait());
+        assert!(!ends_within_without_kill(&mut child));
+        drop(gate); // what the system does to a killed test's descriptors
+        assert!(ends_within(&mut child, Duration::from_secs(20)));
+
+        let gate = Gate::new(dir.path().join("again"));
+        let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+        gone.wait().unwrap();
+        let of_the_dead = gate.wait().replace(
+            &format!("kill -0 {}", std::process::id()),
+            &format!("kill -0 {}", gone.id()),
+        );
+        drop(gate); // the pipe is still there with nobody at its other end
+        let mut child = waiting(dir.path(), &of_the_dead);
+        assert!(ends_within(&mut child, Duration::from_secs(20)));
+    }
+
+    /// A loop around `sleep` in a fake starts a program per turn and outlives a killed test (one
+    /// was found running after three days). A bounded loop (`for i in ...`) is fine.
+    #[test]
+    fn no_fake_polls_with_sleep() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        let mut dirs = vec![
+            root.join("src"),
+            root.join("tests"),
+            root.join("../features"),
+        ];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs")
+                    && !path.ends_with("src/test_script.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    found.extend(
+                        text.lines()
+                            .enumerate()
+                            .filter(|(_, l)| polls_with_sleep(l))
+                            .map(|(i, _)| format!("{}:{}", path.display(), i + 1)),
+                    );
+                }
+            }
+        }
+        assert!(found.is_empty(), "wait at a Gate or run HANG: {found:?}");
+    }
+
+    fn polls_with_sleep(line: &str) -> bool {
+        ["while ", "until "].iter().any(|word| {
+            line.split_once(word)
+                .and_then(|(_, rest)| rest.split_once("; do "))
+                .is_some_and(|(_, body)| body.trim_start().starts_with("sleep "))
+        })
+    }
+
+    #[test]
+    fn a_poll_is_told_from_a_bounded_loop() {
+        assert!(polls_with_sleep("x; while [ ! -e go ]; do sleep 0.1; done"));
+        assert!(polls_with_sleep("hang() { while :; do sleep 0.1; done; }"));
+        assert!(!polls_with_sleep(
+            "for i in $(seq 1 9); do [ -s f ] && break; sleep 0.05; done"
+        ));
+    }
+}

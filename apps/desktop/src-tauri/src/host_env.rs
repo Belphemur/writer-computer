@@ -457,41 +457,59 @@ mod tests {
         strip_tests(&std::fs::read_to_string(path).unwrap())
     }
 
-    fn production_files() -> Vec<(String, String)> {
+    /// Every production source file as (short path, text without its inline tests), read once for
+    /// the whole test binary: the three scans below share it.
+    fn production_files() -> &'static [(String, String)] {
+        static FILES: std::sync::LazyLock<Vec<(String, String)>> =
+            std::sync::LazyLock::new(read_production_files);
+        &FILES
+    }
+
+    /// The names of the files `text` declares as test code: `#[cfg(test)]` (or `all(test, ...)`)
+    /// on its own line, then `mod name;` (`git/test_child.rs`).
+    fn test_only_modules(text: &str) -> impl Iterator<Item = &str> {
+        text.lines()
+            .zip(text.lines().skip(1))
+            .filter(|(cfg, _)| *cfg == "#[cfg(test)]" || cfg.starts_with("#[cfg(all(test, "))
+            .filter_map(|(_, decl)| {
+                let decl = decl.strip_suffix(';')?;
+                ["mod ", "pub mod ", "pub(crate) mod "]
+                    .iter()
+                    .find_map(|m| decl.strip_prefix(m))
+            })
+    }
+
+    fn read_production_files() -> Vec<(String, String)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         sources(&root.join("src"), &mut files);
         sources(&root.join("../features"), &mut files);
-        // files declared `#[cfg(test)] mod name;` are test code (`git/test_child.rs`)
-        let all_text: String = files
+        let texts: Vec<String> = files
             .iter()
-            .map(|f| std::fs::read_to_string(f).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let test_only = |stem: &str| {
-            ["mod", "pub mod", "pub(crate) mod"]
-                .iter()
-                .any(|m| all_text.contains(&format!("#[cfg(test)]\n{m} {stem};")))
-        };
+            .map(|f| std::fs::read_to_string(f).unwrap())
+            .collect();
+        // one pass over the tree: asking it once per file took over a minute in a debug build
+        let test_only: std::collections::HashSet<&str> =
+            texts.iter().flat_map(|t| test_only_modules(t)).collect();
         files
-            .into_iter()
-            .filter(|f| {
+            .iter()
+            .zip(&texts)
+            .filter(|(f, _)| {
                 let name = f.file_name().unwrap().to_string_lossy();
                 let stem = f.file_stem().unwrap().to_string_lossy();
                 name != "tests.rs"
                     && !name.ends_with("_tests.rs")
-                    && !test_only(&stem)
+                    && !test_only.contains(&*stem)
                     && !f.components().any(|c| c.as_os_str() == "tests")
             })
-            .map(|f| {
+            .map(|(f, text)| {
                 let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
                 let rel = rel
                     .strip_prefix("src/")
                     .or_else(|| rel.strip_prefix("../"))
                     .unwrap_or(&rel)
                     .to_string();
-                let text = code(&f);
-                (rel, text)
+                (rel, strip_tests(text))
             })
             .collect()
     }
@@ -531,7 +549,7 @@ mod tests {
         let mut offenders = Vec::new();
         let mut used = Vec::new();
         for (rel, text) in production_files() {
-            offenders.extend(unclean_spawns(&rel, &text, &mut used));
+            offenders.extend(unclean_spawns(rel, text, &mut used));
         }
         assert!(
             offenders.is_empty(),

@@ -116,6 +116,19 @@ pub(crate) fn app_path() -> String {
         .unwrap_or_default()
 }
 
+#[cfg_attr(all(test, unix), allow(dead_code))]
+fn ask_login_shell() -> Option<String> {
+    let shell = login_shell()?;
+    run_login_shell(&shell, &["-ilc", LOGIN_SCRIPT], LOGIN_TIMEOUT)
+}
+
+/// The unit tests never start the developer's login shell: it is slow, it may fail, and what it
+/// answers is no part of what they prove. [`run_login_shell`] is tested on its own.
+#[cfg(all(test, unix))]
+fn test_login_path() -> Option<String> {
+    crate::test_script::git_dir().map(|dir| dir.to_string_lossy().into_owned())
+}
+
 /// The user's login-shell PATH (cached). Blocks up to 10 s the first time.
 ///
 /// Only when compiled with the `e2e` cargo feature, the directories listed in
@@ -123,13 +136,11 @@ pub(crate) fn app_path() -> String {
 /// test can make `plugin_which("claude")` find a fake CLI without touching the
 /// user's shell rc files. Release builds do not contain this code.
 pub fn login_path() -> String {
-    let base = LOGIN_PATH.get_with(
-        || {
-            let shell = login_shell()?;
-            run_login_shell(&shell, &["-ilc", LOGIN_SCRIPT], LOGIN_TIMEOUT)
-        },
-        app_path,
-    );
+    #[cfg(not(all(test, unix)))]
+    let read = ask_login_shell;
+    #[cfg(all(test, unix))]
+    let read = test_login_path;
+    let base = LOGIN_PATH.get_with(read, app_path);
     #[cfg(feature = "e2e")]
     let base = prepend_extra_path(
         &base,
@@ -171,14 +182,14 @@ pub fn home_dir() -> Option<PathBuf> {
 
 /// The user's login shell: the account database's, never `$SHELL` of the process (a caller that
 /// starts Writer chooses that one, and the shell is run to read the login `PATH`: a planted one
-/// would run and so would the `git` it finds). Tests honour `$SHELL`.
+/// would run and so would the `git` it finds).
 pub fn login_shell() -> Option<String> {
     #[cfg(unix)]
     let account = account().map(|a| a.shell);
     #[cfg(not(unix))]
     let account: Option<String> = None;
     let env = std::env::var("SHELL").ok();
-    pick(cfg!(test) || cfg!(not(unix)), account, env).filter(|s| !s.is_empty())
+    pick(cfg!(not(unix)), account, env).filter(|s| !s.is_empty())
 }
 
 /// `env` when it is trusted and set, else the account's value.

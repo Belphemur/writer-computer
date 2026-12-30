@@ -241,6 +241,13 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 **Reviews: decisions made in auto mode, waiting for the maintainer**
 
 - [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
+- [ ] Review: faster tests lane, decided in auto mode: the production fix in `src-tauri/src/ipc/peer.rs` (`pipe_ends` read at most 1,024 open files per process), one macOS CI job instead of two, the macOS cache saved only from the default branch (also affects `release.yml`), one device-id test run in its own process
+- [ ] Tests: `apps/desktop/features/git/rust/tests.rs` `closing_a_window_waits_for_its_sync…` is flaky under load; start the close budget once the sync's first git is running
+- [ ] Tests: `apps/desktop/src-tauri/src/device.rs`: replaced ids live in one process global that tests overwrite; key them by id, then drop the child process in `chats.rs`
+- [ ] Tests: `apps/desktop/src-tauri/src/open_folder.rs`: tests move files to the real Trash through Finder; add a test seam
+- [ ] `apps/desktop/src-tauri/src/workspace.rs`, `open_host_starts_the_watcher…`: a note written right after opening a vault was never reported in 120 s (the test now rewrites it); check whether the app can miss one too
+- [ ] Tests: `apps/desktop/src-tauri/src/features/lifecycle_tests.rs:395` failed once in five runs, cause unknown; `apps/desktop/tests/release-script.test.ts` container self-check takes 95 s of `sed` and `grep` starts on a Mac, use builtins
+- [ ] Lanes: give each lane its own app artifacts with shared dependencies (two lanes got the same test binary path): `build-dir` in `.claude/worktrees/.cargo/config.toml` and a per-lane `rustc-workspace-wrapper`, steps in `docs/workflows/worktrees.md`; apply when no lane is building
 
 **Needs the maintainer (a real window, a Linux box, GitHub, a decision)**
 

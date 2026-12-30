@@ -13,12 +13,7 @@ const FJ_NEW: &str = "fjtoken_REFRESHED_6f5e4d3c2b1a";
 
 fn fake(dir: &Path, binary: &str, script: &str) {
     let path = dir.join(binary);
-    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&path, &format!("#!/bin/sh\n{script}\n"));
 }
 
 /// A runner whose whole search path is `bin`: the fake CLIs a test writes there and symlinks to the

@@ -495,21 +495,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_shell_hooks_copy_the_decision_and_fail_closed() {
-        use std::os::unix::fs::PermissionsExt;
         let Ok(node) = which_node() else { return };
         let dir = tempfile::tempdir().unwrap();
         let answer = dir.path().join("answer.json");
         let writer = dir.path().join("writer");
-        std::fs::write(
+        crate::test_script::write_program(
             &writer,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/argv'\ncat >/dev/null\ncat '{a}'\n",
                 d = dir.path().display(),
                 a = answer.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&writer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let text = render(
             &[writer.to_string_lossy().into_owned(), "vault=/v".into()],
             &[],

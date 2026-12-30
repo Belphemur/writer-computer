@@ -8,6 +8,7 @@ use super::tests::{
     wait_for, ControlStub, DockerOverrideGuard,
 };
 use super::update::{answered_is_ours, release_of, update_info, UpdateInfo};
+use crate::test_script::HANG;
 use serde_json::json;
 use std::path::PathBuf;
 use tauri::test::MockRuntime;
@@ -16,8 +17,11 @@ use tauri::{Listener, Manager};
 const OLD: &str = "0.0.1";
 /// The setup that made the server of these tests: no other test's record or fake has this one.
 const MADE_BY: &str = "setup-of-this-server";
-/// For the fakes that are held until a test lets go of them.
-const HOLDS: &str = "at() { : > at; }\nhang() { while [ ! -e go ]; do sleep 0.1; done; }";
+/// For the fakes that say where they are, and hang there until they are cut. After
+/// [`Setup::let_go`] they go on at once.
+fn holds() -> String {
+    format!("at() {{ : > at; }}\nhang() {{ [ -e go ] || {HANG}; }}")
+}
 
 /// What Docker says over SSH while `unreachable` is there, with a user and a machine of its own.
 const UNREACHABLE: &str = "error during connect: command [ssh -l r4-user -- r4-machine docker system dial-stdio] has exited: connect to host r4-machine port 22: Connection refused";
@@ -91,10 +95,11 @@ if [ "$1" = context ]; then echo ssh://me@homeserver; exit 0; fi
 shift 2
 label=
 for image; do case "$image" in computer.writer.setup=*) label=${{image#*=}};; esac; done
+line() {{ read -r l < "$1"; printf '%s\n' "$l"; }}
 gone() {{ [ -e image ] || {{ echo 'Error: No such container: writer-server' >&2; exit 1; }}; }}
 case "$*" in *Labels*)
   [ -e unreachable ] && {{ echo '{UNREACHABLE}' >&2; exit 1; }}
-  gone; cat label; exit 0;;
+  gone; line label; exit 0;;
 esac
 {rules}
 case "$1 $2" in
@@ -102,11 +107,11 @@ case "$1 $2" in
   "image inspect") exit 1;;
   "ps -a") [ -e image ] && echo abc; exit 0;;
   "inspect -f") gone; if [ -e up ]; then echo true false 0; else echo false false 0; fi; exit 0;;
-  "start writer-server") gone; touch up; exit 0;;
+  "start writer-server") gone; : > up; exit 0;;
   "stop -t") gone; rm -f up; exit 0;;
   "rm -f") rm -f image up; exit 0;;
-  "run -d") echo "$label" > label; echo "$image" > image; touch up; exit 0;;
-  "logs --tail") gone; echo "writer-server: log of $(cat image)"; exit 0;;
+  "run -d") echo "$label" > label; echo "$image" > image; : > up; exit 0;;
+  "logs --tail") gone; echo "writer-server: log of $(line image)"; exit 0;;
 esac
 exit 0
 "#
@@ -225,7 +230,7 @@ exit 0
         ));
         let at = self.dir.path().join("at");
         assert!(
-            wait_for(std::time::Duration::from_secs(30), || at.exists()),
+            wait_for(crate::test_script::PATIENCE, || at.exists()),
             "{}",
             self.log()
         );
@@ -458,7 +463,7 @@ fn a_failed_download_touches_nothing() {
 fn an_update_that_fails_brings_the_old_version_back() {
     let new = image(&ours());
     let stopped = format!(
-        "if [ \"$1\" = inspect ] && [ \"$(cat image)\" = '{new}' ]; then echo false false 0; exit 0; fi"
+        "if [ \"$1\" = inspect ] && [ \"$(line image)\" = '{new}' ]; then echo false false 0; exit 0; fi"
     );
     let no_run = format!(
         "if [ \"$1\" = run ] && [ \"$image\" = '{new}' ]; then echo \"$image\" > image; echo 'port is already allocated' >&2; exit 125; fi"
@@ -494,7 +499,7 @@ fn an_update_that_fails_brings_the_old_version_back() {
 fn a_failed_update_shows_its_own_log_and_the_running_one() {
     let new = image(&ours());
     let s = Setup::new(&format!(
-        "if [ \"$1\" = inspect ] && [ \"$(cat image)\" = '{new}' ]; then echo false false 0; exit 0; fi"
+        "if [ \"$1\" = inspect ] && [ \"$(line image)\" = '{new}' ]; then echo false false 0; exit 0; fi"
     ));
     s.update().unwrap_err();
     let shown = s.shown_logs();
@@ -833,7 +838,10 @@ fn a_server_that_is_ahead_of_this_app_is_left_alone() {
 /// container opens the vault: that one stays, and runs.
 #[test]
 fn an_update_ends_with_the_feature() {
-    let s = Setup::new(&format!("{HOLDS}\nif [ \"$1\" = pull ]; then at; hang; fi"));
+    let s = Setup::new(&format!(
+        "{}\nif [ \"$1\" = pull ]; then at; hang; fi",
+        holds()
+    ));
     let update = s.held_update();
     crate::features::stop_feature(s.app.handle(), "server", true);
     assert_eq!(ended(update).unwrap(), None);
@@ -841,7 +849,8 @@ fn an_update_ends_with_the_feature() {
     drop(s);
 
     let s = Setup::new(&format!(
-        "{HOLDS}\ncase \"$*\" in *'serve health'*) at; exit 1;; esac"
+        "{}\ncase \"$*\" in *'serve health'*) at; exit 1;; esac",
+        holds()
     ));
     let before = s.host();
     let update = s.held_update();
@@ -892,14 +901,14 @@ fn a_stop_during_an_update_leaves_one_container() {
             "the wait for the old one",
             format!(
                 "case \"$*\" in
-  *State.Running*) if [ ! -e go ] && [ \"$(cat image)\" = '{new}' ]; then echo false false 0; exit 0; fi;;
+  *State.Running*) if [ ! -e go ] && [ \"$(line image)\" = '{new}' ]; then echo false false 0; exit 0; fi;;
   *'serve health'*) if [ ! -e go ]; then at; exit 1; fi;;
 esac"
             ),
             image(OLD),
         ),
     ] {
-        let s = Setup::new(&format!("{HOLDS}\n{rule}"));
+        let s = Setup::new(&format!("{}\n{rule}", holds()));
         let before = s.host();
         let update = s.held_update();
         call(&s.app, "server_stop_host", json!({"id": "host-1"})).unwrap();

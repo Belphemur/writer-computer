@@ -463,7 +463,22 @@ impl Processes for SystemProcesses {
     #[cfg(target_os = "macos")]
     fn pipe_ends(&self, pid: u32) -> Look<Vec<(i32, u64)>> {
         let size = std::mem::size_of::<libc::proc_fdinfo>();
-        let mut fds = vec![0u8; size * 1024];
+        // how much there is, then the read into a buffer with room for more than that: any process
+        // of the user is looked at, and a server or a browser holds thousands
+        // SAFETY: a null buffer asks for the size only
+        let want = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDLISTFDS,
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if want <= 0 {
+            return self.unreadable(pid);
+        }
+        let mut fds = vec![0u8; want as usize + size * 256];
         // SAFETY: the buffer is `fds.len()` bytes long
         let got = unsafe {
             libc::proc_pidinfo(
@@ -1071,5 +1086,26 @@ mod tests {
             SystemProcesses.start_time(me)
         );
         assert_eq!(SystemProcesses.parent(u32::MAX - 7), None);
+    }
+
+    /// A process with thousands of open files is read like any other. When it was not, every sweep
+    /// on the machine (`process_run/sweep.rs`) called itself incomplete while such a process lived.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_with_thousands_of_open_files_is_read_in_full() {
+        const OPEN: usize = 1500;
+        // SAFETY: plain calls on this process's own limit; only the soft limit goes up
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = limit.rlim_cur.max(8192).min(limit.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let (read, _write) = std::io::pipe().unwrap();
+        let copies: Vec<_> = (0..OPEN).map(|_| read.try_clone().unwrap()).collect();
+        let Look::Found(ends) = SystemProcesses.pipe_ends(std::process::id()) else {
+            panic!("could not be read");
+        };
+        assert!(ends.len() > copies.len(), "{} ends", ends.len());
     }
 }

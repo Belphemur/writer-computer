@@ -260,7 +260,7 @@ mod tests {
         let start = Instant::now();
         while !cond() {
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < crate::test_script::PATIENCE,
                 "timed out: {what}"
             );
             std::thread::sleep(Duration::from_millis(20));
@@ -375,9 +375,14 @@ mod tests {
         });
 
         let note = root.join("note.md");
-        std::fs::write(&note, "# Hello\n\nA note the index should find.\n").unwrap();
-
+        // (written again until it is seen: on a loaded machine the system's event stream starts
+        // after the watch call returns, and a write before that is never reported)
+        let mut written: Option<Instant> = None;
         wait_for("the scope observer saw the new note", || {
+            if written.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+                std::fs::write(&note, "# Hello\n\nA note the index should find.\n").unwrap();
+                written = Some(Instant::now());
+            }
             observed.lock().iter().any(|p| p.ends_with("note.md"))
         });
 
