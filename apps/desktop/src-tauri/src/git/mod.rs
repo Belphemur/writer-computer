@@ -53,6 +53,7 @@ pub mod renames;
 pub mod repo;
 pub mod resolve;
 pub mod scheduler;
+pub mod served;
 pub mod signin;
 pub mod signing;
 #[cfg(test)]
@@ -122,6 +123,11 @@ fn read_local<T: serde::de::DeserializeOwned>(
 /// is none. A link that leads out of the vault is the user's own setup on the desktop and an error
 /// on a headless host (`vault_ops::follows_own_links`).
 pub fn read_rules(root: &Path, rel: &str) -> std::io::Result<String> {
+    if location::served(root) {
+        // the agent's to write: any size, any kind of file
+        let bytes = served::rules_at(&root.canonicalize()?.join(rel))?;
+        return String::from_utf8(bytes).map_err(std::io::Error::other);
+    }
     let read = crate::vault_ops::settle_own(root, rel);
     match read.and_then(|abs| crate::vault_ops::read_text(&abs)) {
         Err(crate::vault_ops::VaultOpError::NotFound(_)) => Ok(String::new()),
@@ -193,7 +199,7 @@ impl Operation {
 pub fn operation(root: &Path) -> Option<Operation> {
     let at = location::of(root);
     let dir = &at.git_dir;
-    if !dir.is_dir() {
+    if at.only_shown() || !dir.is_dir() {
         return None;
     }
     if at.kind == location::Kind::Private && state::emptied(root) {
@@ -272,9 +278,7 @@ pub fn auto_setup(root: &Path, device: &str) -> Result<Auto> {
     match location::of(root).kind {
         location::Kind::ReadOnly => return Ok(Auto::ReadOnly),
         location::Kind::Private => {
-            if let Some(repo) = Repo::open(root)? {
-                host::opened(root, &repo)?;
-            }
+            host::opened(root).map_err(sync_error)?;
             return Ok(Auto::Already);
         }
         location::Kind::Vault => {}
@@ -298,15 +302,16 @@ pub fn auto_setup(root: &Path, device: &str) -> Result<Auto> {
     }
     let repo = Repo::init(root)?;
     ignore::ensure(root)?;
-    finish_setup(&repo, device)
+    finish_setup(root, &repo, device)
 }
 
-/// The first commit of a freshly made repository, when git has an identity for it.
-fn finish_setup(repo: &Repo, device: &str) -> Result<Auto> {
+/// The first commit of a freshly made repository, when git has an identity for it. It holds what any
+/// version may ([`pending`]).
+fn finish_setup(root: &Path, repo: &Repo, device: &str) -> Result<Auto> {
     if repo.identities().is_err() {
         return Ok(Auto::Done { committed: false });
     }
-    let changes = repo.changes()?;
+    let changes = pending(root, repo)?;
     let message = Message::chore(Scope::Setup, "start version history", device);
     repo.commit(&changes, &message)?;
     Ok(Auto::Done { committed: true })
@@ -377,6 +382,10 @@ pub fn has_remote(repo: &Repo) -> bool {
 /// would be committed back at their old version, reverting the other device's changes), then
 /// forget the conflicts the user settled. `None` when the vault is not a repository.
 fn before_commit(root: &Path, device: &str) -> Result<Option<Repo>> {
+    let at = location::of(root);
+    if at.only_shown() && at.exists() {
+        at.writable()?;
+    }
     sync::recover(root, None, device).map_err(sync_error)?;
     let Some(repo) = Repo::open(root)? else {
         return Ok(None);
@@ -384,8 +393,18 @@ fn before_commit(root: &Path, device: &str) -> Result<Option<Repo>> {
     if location::of(root).kind == location::Kind::Private && operation(root).is_none() {
         host::restore_rules(root)?;
     }
-    conflicts::forget_settled(root, &repo.changes()?)?;
+    conflicts::forget_settled(root, &looked_over(root, &repo)?)?;
     Ok(Some(repo))
+}
+
+/// The changes of the vault; what a host's look at it found that no version will hold is kept for its
+/// status ([`host::attention`]).
+fn looked_over(root: &Path, repo: &Repo) -> Result<Vec<Change>> {
+    let (changes, hidden) = repo.changes_and_hidden()?;
+    if location::of(root).kind == location::Kind::Private {
+        state::set_hidden(root, hidden)?;
+    }
+    Ok(changes)
 }
 
 /// A sync failure met by a commit's recovery, as the engine's error.
@@ -754,7 +773,10 @@ impl IdentityCache {
                 return *known;
             }
         }
-        let missing = matches!(repo.identities(), Err(Error::NoIdentity));
+        let missing = matches!(
+            repo.identities(),
+            Err(Error::NoIdentity | Error::NoServerIdentity)
+        );
         self.missing
             .lock()
             .insert(repo.root().to_path_buf(), missing);
@@ -764,8 +786,10 @@ impl IdentityCache {
 
 pub fn status(root: &Path, identity: &IdentityCache, refresh: bool, lfs: Lfs) -> Result<Status> {
     let Some(repo) = Repo::open_with(root, lfs)? else {
+        // a clone in a served vault is shown, not compared
+        let at = location::of(root);
         return Ok(Status {
-            has_repo: false,
+            has_repo: at.only_shown() && at.exists(),
             set_up: false,
             parent_repo: in_parent_repo(root),
             stopped: state::stopped(root),
@@ -777,7 +801,7 @@ pub fn status(root: &Path, identity: &IdentityCache, refresh: bool, lfs: Lfs) ->
             lfs_files: 0,
             identity_error: false,
             signing: Signing::default(),
-            remote: RemoteInfo::default(),
+            remote: sync::remote_info(root),
             sync_paused: false,
             conflicts: Vec::new(),
             copies: Vec::new(),

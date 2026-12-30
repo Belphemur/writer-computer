@@ -143,6 +143,16 @@ pub struct RemoteInfo {
 }
 
 pub fn remote_info(root: &Path) -> RemoteInfo {
+    let at = super::location::of(root);
+    if at.only_shown() {
+        // the clone's own files, as data: how far it is ahead would take its objects
+        let (url, branch) = super::served::clone_remote(&at.git_dir, REMOTE);
+        return RemoteInfo {
+            url: url.map(|u| super::transport::sanitize(&u, root, &[])),
+            branch,
+            ..RemoteInfo::default()
+        };
+    }
     let Ok(Some(repo)) = Repo::open(root) else {
         return RemoteInfo::default();
     };
@@ -208,6 +218,12 @@ pub fn interrupted(root: &Path) -> bool {
     !matches!(read_progress(root), Ok(None))
 }
 
+/// The version the vault held before the sync that was interrupted (`Some(None)`: it held none);
+/// `None` when none was.
+pub(super) fn held_before(root: &Path) -> io::Result<Option<Option<String>>> {
+    Ok(read_progress(root)?.map(|p| p.old_head))
+}
+
 /// Finishes or drops a sync that was interrupted (a crash, a quit). The branch still at the old
 /// head: nothing had moved, the record is dropped (rolled back). At the new head: the working
 /// tree is brought up to it. Neither: the branch moved on its own, the record is stale. `None`
@@ -228,6 +244,10 @@ fn recover_with(
     device: &str,
     stamping: &Stamping,
 ) -> Result<Option<Report>, Error> {
+    super::host::opened(root)?;
+    if super::state::emptied(root) {
+        return Ok(None);
+    }
     let Some(p) = read_progress(root)? else {
         return Ok(None);
     };
@@ -275,13 +295,9 @@ pub(super) fn take_back(repo: &Repo, root: &Path, added: &TreeChange) -> bool {
     let Some((at, entry)) = place(root, &added.path).zip(added.after.as_ref()) else {
         return false;
     };
-    let same = |bytes: &[u8]| read_disk(&at.abs).is_some_and(|disk| disk == bytes);
-    let ours = repo.blob(&entry.id).is_ok_and(|b| same(&b))
-        || repo.pointer_of_blob(&entry.id).is_some_and(|p| {
-            read_disk(&at.abs).is_some_and(|d| d.len() as u64 == p.size)
-                && lfs::pointer_of_file(&at.abs).is_ok_and(|found| found == p)
-        });
-    ours && vault_ops::remove_file(&at.abs).is_ok()
+    let pointer = repo.pointer_of_blob(&entry.id);
+    holds(repo, &at.abs, entry, pointer.as_ref()).unwrap_or(false)
+        && vault_ops::remove_file(&at.abs).is_ok()
 }
 
 // ---- the working tree ---------------------------------------------------------------------------
@@ -290,6 +306,22 @@ fn read_disk(path: &Path) -> Option<Vec<u8>> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => crate::open_folder::read(path).ok(),
         _ => None,
+    }
+}
+
+/// Does the file at `abs` hold the version `entry`, whose `pointer` it is when it is a large file: that
+/// text, or the pointer's content? The size is asked first, and a large file is hashed as a stream.
+fn holds(repo: &Repo, abs: &Path, entry: &Entry, pointer: Option<&Pointer>) -> Result<bool, Error> {
+    let sized =
+        |size: u64| std::fs::symlink_metadata(abs).is_ok_and(|m| m.is_file() && m.len() == size);
+    match pointer {
+        Some(p) if !lfs::file_is_pointer(abs) => {
+            Ok(sized(p.size) && lfs::pointer_of_file(abs).is_ok_and(|found| found == *p))
+        }
+        _ => {
+            let blob = repo.blob(&entry.id)?;
+            Ok(sized(blob.len() as u64) && read_disk(abs).is_some_and(|disk| disk == blob))
+        }
     }
 }
 
@@ -456,20 +488,10 @@ fn follow_lfs(
     let target = ch.after.as_ref().map_or(Mode::Blob, |e| e.mode);
     let on_disk = std::fs::symlink_metadata(abs).is_ok_and(|m| m.is_file());
     let stands_for = |e: &Option<Entry>, p: &Option<Pointer>| -> Result<bool, Error> {
-        let Some(e) = e else { return Ok(!on_disk) };
-        if !on_disk {
-            return Ok(false);
+        match e {
+            Some(e) => holds(repo, abs, e, p.as_ref()),
+            None => Ok(!on_disk),
         }
-        if lfs::file_is_pointer(abs) {
-            return Ok(read_disk(abs).as_deref() == Some(repo.blob(&e.id)?.as_slice()));
-        }
-        Ok(match p {
-            Some(p) => {
-                std::fs::metadata(abs).is_ok_and(|m| m.len() == p.size)
-                    && lfs::pointer_of_file(abs).ok().as_ref() == Some(p)
-            }
-            None => read_disk(abs).as_deref() == Some(repo.blob(&e.id)?.as_slice()),
-        })
     };
     let put = |report: &mut Report| -> Result<(), Error> {
         match (&ch.after, &after) {
@@ -1205,6 +1227,7 @@ pub struct Outcome {
 fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error> {
     // first: a fetch writes in the git dir too, through the git that is installed
     super::location::of(root).writable()?;
+    super::host::opened(root)?;
     if let Some(op) = super::operation(root) {
         return Err(Error::Operation(op.label().into()));
     }
@@ -1213,7 +1236,7 @@ fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error
         report.refused.extend(r.refused);
     }
     if let Some(repo) = Repo::open(root)? {
-        conflicts::forget_settled(root, &repo.changes()?)?;
+        conflicts::forget_settled(root, &super::looked_over(root, &repo)?)?;
     }
     let transport = Transport {
         exec: opts.exec,

@@ -10,7 +10,7 @@ use crate::agent::api::{
     Baseline, FileChange, FileChangeKind, TurnBaseline, TurnFinished, TurnStarted,
     BASELINE_MAX_BYTES,
 };
-use crate::features::{lifecycle, Host, HostKind};
+use crate::features::{lifecycle, Host};
 use crate::git::api::{SyncAttention, SyncState, SYNC_ATTENTION};
 use crate::git::scheduler::{Action, AgentTurn, Cadence, SyncTimer};
 use crate::git::transport::Exec;
@@ -162,6 +162,9 @@ struct Vault {
     /// On a headless host: how many files of the last agent turn the vault's own ignore rules keep
     /// out of versions.
     kept_out: usize,
+    /// On a headless host: when a clone a stop cut short is tried again, and how often it was.
+    clone_again: Option<Instant>,
+    clone_tries: u32,
 }
 
 /// A failed commit: the line for the status and git's sanitized message for "Details".
@@ -277,17 +280,23 @@ impl Drop for Busy<'_> {
 pub fn error_line(e: &git::Error) -> String {
     match e {
         git::Error::Signing { .. } => e.to_string(),
-        // on a server git's own advice names the wrong machine
-        git::Error::NoIdentity if HostKind::running() == HostKind::Host => {
-            "Set a name and email for the server's versions".into()
-        }
-        git::Error::NoIdentity => e.to_string(),
+        git::Error::NoIdentity | git::Error::NoServerIdentity => e.to_string(),
         git::Error::Operation(_) => e.to_string(),
         git::Error::NotARepo => "Not a Git repository".into(),
         git::Error::Git(_) => "Git failed".into(),
         git::Error::OutOfTime => e.to_string(),
-        git::Error::Io(_) => "Could not read or write the vault".into(),
+        git::Error::Io(e) => io_line(e),
     }
+}
+
+/// [`error_line`] of a file of the vault that could not be read or written.
+pub(super) fn io_line(e: &std::io::Error) -> String {
+    match e.kind() {
+        _ if git::repo::rules_too_large(e) => git::repo::RULES_TOO_LARGE,
+        std::io::ErrorKind::TimedOut => "The vault could not be read in time",
+        _ => "Could not read or write the vault",
+    }
+    .into()
 }
 
 /// The log line of a failure: its line, then git's sanitized message when it has one (the vault's
@@ -314,6 +323,10 @@ pub fn error_details(e: &git::Error) -> String {
         _ => String::new(),
     }
 }
+
+/// The first wait of [`Vaults::clone_later`], and how many there are (the last is about an hour).
+const CLONE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const CLONE_TRIES: u32 = 7;
 
 impl Vaults {
     /// A commit or a sync is running.
@@ -380,6 +393,7 @@ impl Vaults {
         // an open that overlaps a close never ends with a window and no stamper
         let mut windows = self.inner.lock();
         crate::note_stamp::stamper::register(&root);
+        git::location::opens(&root);
         windows.insert(
             label.to_string(),
             Vault {
@@ -396,6 +410,8 @@ impl Vaults {
                 ignore_seen: None,
                 error: None,
                 kept_out: 0,
+                clone_again: None,
+                clone_tries: 0,
             },
         );
     }
@@ -444,6 +460,27 @@ impl Vaults {
         }
     }
 
+    /// A clone that met no network is tried again: after a minute, then after twice as long each time,
+    /// up to [`CLONE_TRIES`] times. After that the error stays, until `git.setup` or a new start.
+    pub(super) fn clone_later(&self, label: &str) {
+        self.with(label, |v| {
+            v.clone_again = (v.clone_tries < CLONE_TRIES)
+                .then(|| Instant::now() + CLONE_WAIT * 2u32.pow(v.clone_tries));
+            v.clone_tries += 1;
+        });
+    }
+
+    fn clone_is_due(&self, label: &str, now: Instant) -> bool {
+        self.with(label, |v| {
+            let due = v.clone_again.is_some_and(|at| now >= at);
+            if due {
+                v.clone_again = None;
+            }
+            due
+        })
+        .unwrap_or(false)
+    }
+
     pub(super) fn kept_out(&self, label: &str) -> usize {
         self.with(label, |v| v.kept_out).unwrap_or(0)
     }
@@ -472,17 +509,25 @@ impl Vaults {
     }
 
     /// Marks the start of a sync; `false` when one already runs for this window.
-    pub(super) fn begin_sync(&self, label: &str) -> bool {
+    pub(crate) fn begin_sync(&self, label: &str) -> bool {
         self.with(label, |v| !std::mem::replace(&mut v.record.syncing, true))
             .unwrap_or(false)
     }
 
-    /// Forgets the last sync's failure (a new remote or other credentials start clean).
+    /// Forgets the last sync's failure, not that the remote asked for a login.
     pub(super) fn forget_failure(&self, label: &str) {
         self.with(label, |v| v.record.failure = None);
     }
 
-    pub(super) fn end_sync(&self, label: &str, update: impl FnOnce(&mut SyncRecord)) {
+    /// A new remote, other credentials or none: what the last sync found of them is over.
+    pub(super) fn start_clean(&self, label: &str) {
+        self.with(label, |v| {
+            v.record.failure = None;
+            v.record.needs_login = false;
+        });
+    }
+
+    pub(crate) fn end_sync(&self, label: &str, update: impl FnOnce(&mut SyncRecord)) {
         self.with(label, |v| {
             v.record.syncing = false;
             update(&mut v.record);
@@ -891,10 +936,13 @@ fn auto_setup_once(host: &dyn Host, v: &Vaults, label: &str) {
 }
 
 /// The version `git.setup` ends with on a headless host (`git::host::first_version`), on a thread of
-/// the feature. The sync the setup began goes on (`sync::first`).
-pub(super) fn first_version(host: &dyn Host, label: &str) {
-    let Some(v) = vaults(host) else { return };
-    let Some(root) = v.root_of(label) else { return };
+/// the feature. Whether it was made: only then the sync the setup began goes on (`sync::go_on`).
+pub(super) fn first_version(host: &dyn Host, label: &str) -> bool {
+    let Some(v) = vaults(host) else { return false };
+    let Some(root) = v.root_of(label) else {
+        return false;
+    };
+    let ok;
     {
         let _busy = Busy::new(&v.committing);
         let lock = v.write_lock(&root);
@@ -905,8 +953,10 @@ pub(super) fn first_version(host: &dyn Host, label: &str) {
         }
         v.set_error(label, made.as_ref().err());
         v.identity.forget(&root);
+        ok = made.is_ok();
     }
     announce(host, label);
+    ok
 }
 
 /// Writes the lines other features ask to keep out of sync (`git.ignore-lines`) into the managed
@@ -1005,6 +1055,11 @@ pub fn tick(host: &dyn Host, now: Instant) {
     let Some(v) = vaults(host) else { return };
     for label in v.labels() {
         auto_setup_once(host, &v, &label);
+        if v.clone_is_due(&label, now) {
+            if let Some(root) = v.root_of(&label) {
+                super::host::resume(host, &v, &label, &root);
+            }
+        }
         sync_ignore_lines(host, &v, &label);
         stamp_pass(host, &v, &label);
         let cfg = config_of(host, &label);

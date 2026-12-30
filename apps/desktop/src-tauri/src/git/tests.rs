@@ -1318,7 +1318,7 @@ fn the_first_commit_of_a_fresh_repository_is_chore_setup() {
     ignore::ensure(root).unwrap();
     let repo = Repo::open(root).unwrap().unwrap();
     assert_eq!(
-        finish_setup(&repo, "Studio").unwrap(),
+        finish_setup(root, &repo, "Studio").unwrap(),
         Auto::Done { committed: true }
     );
     let log = repo.log(None, 5).unwrap();

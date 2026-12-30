@@ -755,11 +755,10 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // credentials.put through the control command Rpc on this ServeHost.
-    let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
+    let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::over(
         std::sync::Arc::new(host.clone()),
         data.clone(),
         root.clone(),
-        Vec::new(),
     ));
     let endpoint = crate::control::commands::find("credentials.put").unwrap();
     let ctx = crate::control::commands::control_ctx(&control_host, root.clone(), endpoint);

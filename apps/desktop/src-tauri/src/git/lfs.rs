@@ -39,6 +39,9 @@ const ATTRIBUTES: &str = "filter=lfs diff=lfs merge=lfs -text";
 pub struct Lfs {
     pub enabled: bool,
     pub threshold: u64,
+    /// An attribute rule of the vault (`filter=lfs`) makes a pointer, whatever the setting. Not in a
+    /// vault a host serves while LFS is off ([`Lfs::of`]).
+    pub by_rule: bool,
 }
 
 /// The size Writer stops versioning plain files at, and LFS's default threshold: 100 MB, which
@@ -51,6 +54,7 @@ impl Lfs {
     pub const OFF: Lfs = Lfs {
         enabled: false,
         threshold: DEFAULT_THRESHOLD,
+        by_rule: true,
     };
 
     /// From the two settings and whether `git-lfs` was found. A threshold under 1 MB is 1 MB.
@@ -63,6 +67,17 @@ impl Lfs {
         Lfs {
             enabled: on && installed,
             threshold: (mb * 1024.0 * 1024.0) as u64,
+            by_rule: true,
+        }
+    }
+
+    /// The policy for a repository of this kind. The agent of a host writes the vault's
+    /// `.gitattributes`, and a pointer's content goes into the host's own store: with LFS off no rule
+    /// takes a file there, past the size limit.
+    pub(super) fn of(self, kind: super::location::Kind) -> Lfs {
+        Lfs {
+            by_rule: self.enabled || kind != super::location::Kind::Private,
+            ..self
         }
     }
 }

@@ -52,6 +52,8 @@ const MIN_SIGN_BUDGET: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct Exec {
     spawner: Spawner,
+    /// What it runs for: a headless host looks for its programs in fewer places.
+    kind: HostKind,
     prefix: Vec<PathBuf>,
     /// Replace the inherited PATH entirely (tests of a missing `git`).
     only_prefix: bool,
@@ -77,9 +79,12 @@ pub struct Exec {
 }
 
 impl Exec {
+    /// A runner of the process that makes it: what it is ([`HostKind`]) is asked here, once, and
+    /// [`Exec::on`] says it of a given host.
     pub fn new(spawner: Spawner) -> Exec {
         Exec {
             spawner,
+            kind: HostKind::running(),
             prefix: Vec::new(),
             only_prefix: false,
             env: Vec::new(),
@@ -90,6 +95,12 @@ impl Exec {
             vouch_allowed: true,
             probe_cap: PROBE_CAP,
         }
+    }
+
+    /// A runner of a host of this kind, whatever thread it is made on.
+    pub fn on(mut self, kind: HostKind) -> Exec {
+        self.kind = kind;
+        self
     }
 
     /// This runner never vouches: a helper-carrying call is refused ([`LOGIN_NEEDS_APP`]). The
@@ -174,7 +185,7 @@ impl Exec {
         if self.only_prefix {
             return Vec::new();
         }
-        if HostKind::running() == HostKind::Host {
+        if self.kind == HostKind::Host {
             return self.host_dirs(None);
         }
         crate::plugin_env::search_dirs(
@@ -225,7 +236,7 @@ impl Exec {
     /// `name` as `plugin_env::which` finds it; the bare name when it finds none or when this
     /// runner's search path was set by hand (tests).
     fn tool_program(&self, name: &str) -> std::ffi::OsString {
-        if self.prefix.is_empty() && HostKind::running() == HostKind::Desktop {
+        if self.prefix.is_empty() && self.kind == HostKind::Desktop {
             if let Ok(Some(p)) = crate::plugin_env::which(name) {
                 return p.into_os_string();
             }
@@ -314,7 +325,9 @@ impl Exec {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_DIR", &at.git_dir)
-            .env("GIT_WORK_TREE", root)
+            // no call here needs the vault, and git would open what the agent put in it
+            // (`.gitattributes`, git-lfs its `.lfsconfig`)
+            .env("GIT_WORK_TREE", folder)
             .current_dir(folder)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -341,7 +354,7 @@ impl Exec {
     pub fn lfs_dir(&self) -> Option<PathBuf> {
         self.lfs_dir
             .get_or_init(|| {
-                let found = if self.prefix.is_empty() && HostKind::running() == HostKind::Desktop {
+                let found = if self.prefix.is_empty() && self.kind == HostKind::Desktop {
                     crate::plugin_env::which("git-lfs").ok().flatten()
                 } else {
                     let dirs: Vec<PathBuf> = std::env::split_paths(&join_path(
@@ -969,10 +982,19 @@ pub fn https_remote(root: &Path) -> bool {
 
 /// The host of an `https` remote URL (lower case, no user, port kept), `None` for any other kind.
 pub fn https_host(url: &str) -> Option<String> {
-    let rest = url.trim().strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    let (scheme, _, host) = authority(url.trim())?;
+    (scheme == "https" && !host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// The scheme, the user (with its password) and the host (with its port) of a URL with a scheme;
+/// `None` for any other text. The one reading of a URL's authority.
+fn authority(url: &str) -> Option<(&str, Option<&str>, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    Some(match authority.rsplit_once('@') {
+        Some((user, host)) => (scheme, Some(user), host),
+        None => (scheme, None, authority),
+    })
 }
 
 /// What a helper-carrying call says where it cannot be vouched for (the headless CLI).
@@ -1383,16 +1405,12 @@ pub fn check_url(url: &str) -> Result<String, &'static str> {
     if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("That is not a remote URL");
     }
-    if let Some((scheme, rest)) = url.split_once("://") {
+    if let Some((scheme, user, _)) = authority(url) {
         if !matches!(scheme, "https" | "ssh" | "file" | "git") {
             return Err("Use an https, ssh or git@ URL");
         }
-        let authority = rest.split('/').next().unwrap_or("");
-        if scheme != "file" && authority.contains('@') {
-            let userinfo = authority.rsplit_once('@').map_or("", |(u, _)| u);
-            if userinfo.contains(':') {
-                return Err("Remove the password from the URL; add a token under Sign in");
-            }
+        if scheme != "file" && user.is_some_and(|u| u.contains(':')) {
+            return Err("Remove the password from the URL; add a token under Sign in");
         }
         return Ok(url.to_string());
     }
@@ -1432,14 +1450,13 @@ pub fn check_host_url(root: &Path, url: &str) -> Result<(), &'static str> {
     }
     #[cfg(not(test))]
     let _ = root;
-    let authority = url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
+    let (_, user, host) = authority(url)
+        .filter(|(scheme, ..)| *scheme == "https")
         .ok_or(HOST_NEEDS_HTTPS)?;
-    if authority.contains('@') {
+    if user.is_some() {
         return Err("Remove the login from the URL; add a token instead");
     }
-    let name = authority.split(':').next().unwrap_or("");
+    let name = host.split(':').next().unwrap_or("");
     let named = name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
             .chars()

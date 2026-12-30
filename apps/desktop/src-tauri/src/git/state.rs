@@ -27,6 +27,9 @@ struct State {
     /// A headless host is bringing a remote's history into the vault (`host::clone`).
     #[serde(default)]
     cloning: bool,
+    /// The notes of a served vault that its last scan found in no version and that none will hold.
+    #[serde(default)]
+    hidden: super::served::Hidden,
     /// A served vault came up empty over a history that holds notes (`host::opened`).
     #[serde(default)]
     emptied: bool,
@@ -112,6 +115,18 @@ pub(super) fn emptied(root: &Path) -> bool {
 
 pub(super) fn set_emptied(root: &Path, emptied: bool) -> io::Result<()> {
     update(root, |s| s.emptied = emptied)
+}
+
+pub(super) fn hidden(root: &Path) -> super::served::Hidden {
+    read(root).hidden
+}
+
+/// Written only when it changes: it is told with every look at the vault.
+pub(super) fn set_hidden(root: &Path, hidden: super::served::Hidden) -> io::Result<()> {
+    if load(root)?.hidden == hidden {
+        return Ok(());
+    }
+    update(root, |s| s.hidden = hidden)
 }
 
 /// The host the saved token belongs to.

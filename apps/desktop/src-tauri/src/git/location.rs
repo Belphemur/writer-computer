@@ -32,6 +32,9 @@ const GIT_DIR: &str = ".git";
 /// The file of the private folder that says what the vault is ([`Decided`]).
 const KIND_FILE: &str = "kind";
 
+/// How the folder of a repository that is being made starts.
+const FRESH: &str = "new-";
+
 /// What a served vault was found to be when it was set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decided {
@@ -71,8 +74,15 @@ pub struct Location {
     prefix: &'static str,
 }
 
-/// Vault root (canonical) to the private folder of its repository.
-static SERVED: RwLock<BTreeMap<PathBuf, PathBuf>> = RwLock::new(BTreeMap::new());
+struct Served {
+    /// The private folder of its repository.
+    base: PathBuf,
+    /// Was it looked at since it opened ([`looked`])?
+    looked: bool,
+}
+
+/// By vault root (canonical).
+static SERVED: RwLock<BTreeMap<PathBuf, Served>> = RwLock::new(BTreeMap::new());
 
 /// The vault at `root` is served by a headless host whose data dir is `data_dir`. Called once, as the
 /// host is made, before anything opens the vault.
@@ -82,13 +92,36 @@ pub fn serve(root: &Path, data_dir: &Path) {
     let data_dir = data_dir
         .canonicalize()
         .unwrap_or_else(|_| data_dir.to_path_buf());
-    SERVED
-        .write()
-        .insert(root, data_dir.join(PRIVATE_DIR).join(id));
+    let base = data_dir.join(PRIVATE_DIR).join(id);
+    let looked = false;
+    SERVED.write().insert(root, Served { base, looked });
+}
+
+/// The vault at `root` (canonical) opens: what is in it may be another folder than before.
+pub fn opens(root: &Path) {
+    if let Some(served) = SERVED.write().get_mut(root) {
+        served.looked = false;
+    }
+}
+
+/// Was the served vault at `root` looked at since it opened (`host::opened`)?
+pub(super) fn looked(root: &Path) -> bool {
+    in_served(root, |s| s.looked).unwrap_or(true)
+}
+
+pub(super) fn set_looked(root: &Path) {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if let Some(served) = SERVED.write().get_mut(&root) {
+        served.looked = true;
+    }
 }
 
 /// The private folder of the vault at `root`, `None` for one no host serves.
 fn private_folder(root: &Path) -> Option<PathBuf> {
+    in_served(root, |s| s.base.clone())
+}
+
+fn in_served<T>(root: &Path, of: impl FnOnce(&Served) -> T) -> Option<T> {
     let served = SERVED.read();
     if served.is_empty() {
         return None;
@@ -96,7 +129,7 @@ fn private_folder(root: &Path) -> Option<PathBuf> {
     served
         .get(root)
         .or_else(|| served.get(&root.canonicalize().ok()?))
-        .cloned()
+        .map(of)
 }
 
 /// Is anything at `path`, a link included (which is not followed)?
@@ -187,6 +220,12 @@ impl Location {
         self.git_dir.exists()
     }
 
+    /// Is this the `.git` in a vault a host serves, which the agent can fill with anything? What there
+    /// is to show of it is read as data (`served::clone_remote`), never through gix.
+    pub fn only_shown(&self) -> bool {
+        self.kind == Kind::ReadOnly && self.prefix.is_empty()
+    }
+
     /// gix writes in the git dir by its path (objects, refs, their logs, the index, the config), so a
     /// link put there would take the write elsewhere. Writer therefore writes only where nobody else
     /// may put one: not in a vault's own `.git` on a headless host. The one refusal, asked by everything
@@ -212,6 +251,26 @@ impl Location {
     /// The folder of the private repository, `None` for one in a vault.
     pub fn private(&self) -> Option<&Path> {
         (self.kind == Kind::Private).then_some(self.base.as_path())
+    }
+
+    /// The name in the private folder of a repository that is being made; a crash can leave it.
+    pub(super) fn fresh_name() -> String {
+        format!("{FRESH}{}", uuid::Uuid::new_v4())
+    }
+
+    /// Removes what a crash left of a repository that was being made. The caller holds the
+    /// repository's write lock.
+    pub(super) fn sweep(&self) -> std::io::Result<()> {
+        let Some(base) = self.private() else {
+            return Ok(());
+        };
+        for entry in std::fs::read_dir(base)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(FRESH) {
+                crate::open_folder::remove_tree(&entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// The git dir of a repository made with its work tree at `at` (gix makes it there first).

@@ -96,7 +96,11 @@ impl Rig {
 
     /// `git.setup`, and what it started is over.
     fn setup(&self, args: Value) -> Value {
-        self.try_setup(args).unwrap();
+        // the cadence may have begun a sync of its own meanwhile
+        while let Err(line) = self.try_setup(args.clone()) {
+            assert!(line.contains("already running"), "{line}");
+            self.settled();
+        }
         self.settled()
     }
 
@@ -188,9 +192,12 @@ impl Rig {
 
     /// [`Rig::turn`], and its version is made.
     fn turn_saved(&self, n: u64, files: &[(&str, &str)]) {
-        let before = self.commits();
         self.turn(n, files);
-        wait_for("the turn's version", || self.commits() > before);
+        // not only a version: the user's own edits of before the turn are one too
+        let trailer = format!("Writer-Turn: turn-{n}\n");
+        wait_for("the turn's version", || {
+            self.git(&["log", "--format=%B"]).contains(&trailer)
+        });
     }
 
     /// A bare repository on this disk, as the host's remote.
@@ -225,7 +232,7 @@ impl Rig {
     }
 
     /// The host's `git` is `script` for the calls that reach a remote (`$1` is which: `fetch`, `push`
-    /// or `ls-remote`), and git itself for the rest. Every call is written to the answer's file.
+    /// or `ls-remote`; it returns 99 to have git do it after all), and git itself for the rest. Every call is written to the answer's file.
     fn play(&self, script: &str) -> PathBuf {
         let bin = self.s.dir.path().join("bin");
         let calls = self.s.dir.path().join("calls");
@@ -234,7 +241,7 @@ impl Rig {
         let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
         let git = crate::plugin_env::which_in("git", &dirs).unwrap().unwrap();
         let text = format!(
-            "#!/bin/sh\n{{ echo \"ARGV $*\"; env; }} >> '{}'\nfor a in \"$@\"; do case \"$a\" in fetch|push|ls-remote) remote() {{ {script}\n}}; remote \"$a\"; exit $?;; esac; done\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{{ echo \"ARGV $*\"; env; }} >> '{}'\nfor a in \"$@\"; do case \"$a\" in fetch|push|ls-remote) remote() {{ {script}\n}}; remote \"$a\"; c=$?; [ $c = 99 ] || exit $c;; esac; done\nexec '{}' \"$@\"\n",
             calls.display(),
             git.display()
         );
@@ -242,6 +249,8 @@ impl Rig {
         std::fs::write(&file, text).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // a program's first start can take the machine longer than a call of git may
+        let _ = std::process::Command::new(&file).arg("--version").output();
         fake_git::set(self.s.data.clone(), Some(bin));
         calls
     }
@@ -289,6 +298,8 @@ fn a_turn_on_a_server_is_one_version_in_the_hosts_own_repository() {
     );
     assert_eq!(set["attention"], Value::Null);
     assert_eq!(r.commits(), 1);
+    // the first turn's turn to be saved comes, and finds nothing left to save
+    std::thread::sleep(Duration::from_secs(3));
     // the user's own edit of before the turn is a version of its own, the turn's holds its files
     write(&r.s.root, "Diary.md", "mine\n");
     r.turn_saved(2, &[("Plan.md", "two\n"), ("Notes/New.md", "new\n")]);
@@ -312,6 +323,103 @@ fn a_turn_on_a_server_is_one_version_in_the_hosts_own_repository() {
     let r = r.restarted();
     assert_eq!(r.status()["kind"], "private");
     r.turn_saved(3, &[("Plan.md", "three\n")]);
+}
+
+/// A turn of a real chat session (the fake `claude`, its process and its stream) is a version too:
+/// what is played by hand elsewhere in this file is what the agent's core tells.
+#[test]
+fn a_turn_of_a_chat_session_is_one_version() {
+    use crate::agent::events::*;
+    use crate::agent::session::{AgentSessions, SessionOrigin, Sink, StartParams, Timing};
+    let node = std::process::Command::new("node").arg("--version").output();
+    if !node.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: node not installed");
+        return;
+    }
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.setup(json!({}));
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs");
+    let program = r.home.path().join("claude");
+    let text = format!(
+        "#!/bin/sh\nexport FAKE_CLAUDE_HOME='{}'\nexec node '{}' \"$@\"\n",
+        r.home.path().join("fake").display(),
+        fake.display()
+    );
+    std::fs::write(&program, text).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let chat = "11111111-1111-4111-8111-111111111111";
+    let sessions = AgentSessions::with_spawner(
+        Timing::default(),
+        crate::features::scope::Spawner::detached(),
+        r.s.host.points().unwrap(),
+    )
+    .unwrap();
+    let (tx, asked) = std::sync::mpsc::channel();
+    let sink: Sink = Arc::new(move |e| {
+        if let AgentEvent::PermissionRequest { request_id, .. } = e.event {
+            let _ = tx.send(request_id);
+        }
+    });
+    let settings = AgentSettings {
+        binary_path: Some(program.to_string_lossy().into_owned()),
+        model: None,
+        effort: None,
+        permission_mode: AgentPermissionMode::Manual,
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        orchestrate: false,
+        show_thinking: false,
+        auto_reload: false,
+        memory: AgentMemory::Default,
+        tier_models: Default::default(),
+    };
+    let request = StartSessionRequest {
+        chat_id: chat.into(),
+        project_path: None,
+        resume_session_id: None,
+        settings,
+        append_system_prompt: None,
+        backend: None,
+    };
+    let params = StartParams {
+        label: SERVE_LABEL.into(),
+        root: r.s.root.clone(),
+        request,
+        inject_agents_md: crate::agent::ports::InjectAgentsMd::Auto,
+        cli_dir: None,
+        skills_bundle: None,
+        user_skills: None,
+        denied_skills: Vec::new(),
+        sources: None,
+        sink,
+        origin: SessionOrigin::Desktop,
+        note_exists: None,
+    };
+    sessions.start(params).unwrap();
+    let before = r.commits();
+    let text = "[fake:permission-allow] write it".to_string();
+    sessions.send(SERVE_LABEL, chat, "m", text, &[]).unwrap();
+    wait_for("the turn's version", || {
+        if let Ok(id) = asked.try_recv() {
+            let allow = PermissionDecision::Allow;
+            sessions
+                .permission(SERVE_LABEL, chat, &id, allow, None, None, None)
+                .unwrap();
+        }
+        r.commits() > before
+    });
+    sessions.kill_all();
+    assert_eq!(r.commits(), before + 1);
+    assert_eq!(r.git(&["show", "HEAD:notes.txt"]), "hello");
+    let message = r.git(&["log", "-1", "--format=%B"]);
+    assert!(message.starts_with("agent("), "{message}");
+    assert!(
+        message.contains(&format!("Writer-Chat: {chat}")),
+        "{message}"
+    );
 }
 
 /// The two routes of an agent: Writer's tools run in the host, and its shell is another user.
@@ -603,7 +711,6 @@ const AWAY: &str = "echo 'fatal: unable to access https://forge.test/: Could not
 fn a_remote_that_does_not_answer_or_refuses_is_one_line_and_no_wait() {
     let r = Rig::new(&[("Plan.md", "one\n")]);
     r.play(NOT_ASKED);
-    let began = Instant::now();
     let s = r.setup(json!({"url":URL}));
     assert_eq!(s["error"], "This remote needs a token");
     assert_eq!(s["remote"], "forge.test/ada/vault");
@@ -613,6 +720,8 @@ fn a_remote_that_does_not_answer_or_refuses_is_one_line_and_no_wait() {
     r.put_token();
     r.play(REFUSED);
     r.setup(json!({"tokenForUrl":true}));
+    r.settled();
+    let began = Instant::now();
     let lines = crate::git::log_tests::logged(|| {
         r.run_now();
     });
@@ -630,6 +739,86 @@ fn a_remote_that_does_not_answer_or_refuses_is_one_line_and_no_wait() {
     r.play("return 0");
     assert_eq!(r.sync()["error"], Value::Null);
     assert_eq!(*r.told.lock(), [SyncState::NeedsLogin, SyncState::Clear]);
+}
+
+/// A refused login is of the remote that refused it: with another one, or none, it is over.
+#[test]
+fn a_refused_login_ends_with_its_remote() {
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.play(NOT_ASKED);
+    r.setup(json!({"url":URL}));
+    r.play(AWAY);
+    // the same remote, out of reach: still true
+    r.setup(json!({}));
+    r.run_now();
+    assert_eq!(*r.told.lock(), [SyncState::NeedsLogin]);
+    r.setup(json!({"url":"https://other.test/ada/vault.git"}));
+    // out of reach, or on a busy machine too late: not a refused login
+    assert!(r.status()["error"].is_string());
+    assert_eq!(*r.told.lock(), [SyncState::NeedsLogin, SyncState::Clear]);
+    r.play(NOT_ASKED);
+    for _ in 0..5 {
+        r.run_now();
+        if r.told.lock().len() > 2 {
+            break;
+        }
+    }
+    assert_eq!(r.told.lock().last(), Some(&SyncState::NeedsLogin));
+    r.settled();
+    let s = r.s.control("git.remote.remove", json!({})).unwrap();
+    assert_eq!((&s["remote"], &s["error"]), (&Value::Null, &Value::Null));
+    assert_eq!(r.told.lock().last(), Some(&SyncState::Clear));
+}
+
+/// While a sync has the vault, also with the repository let go for a large file, its remote stays.
+#[test]
+fn a_remote_is_not_unlinked_under_a_sync() {
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.play("return 0");
+    r.setup(json!({"url":URL}));
+    let v = crate::features::git::runtime::vaults(&r.s.host).unwrap();
+    while !v.begin_sync(SERVE_LABEL) {
+        r.settled();
+    }
+    let refused = r.s.control("git.remote.remove", json!({})).unwrap_err();
+    assert!(refused.message.contains("already running"));
+    assert_eq!(r.status()["remote"], "forge.test/ada/vault");
+    v.end_sync(SERVE_LABEL, |_| {});
+    let s = r.s.control("git.remote.remove", json!({})).unwrap();
+    assert_eq!((&s["remote"], &s["syncing"]), (&Value::Null, &json!(false)));
+}
+
+/// No first version, no sync: the remote is not asked, and the status says why.
+#[test]
+fn a_setup_whose_first_version_fails_does_not_sync() {
+    // a folder at the name of the rules: Writer's block cannot be written
+    let r = Rig::new(&[("Plan.md", "one\n"), (".gitignore/x.md", "x\n")]);
+    let calls = r.play("return 0");
+    let s = r.setup(json!({"url":URL}));
+    assert!(s["error"].is_string(), "{s}");
+    assert_eq!(s["lastSync"], Value::Null);
+    let calls = std::fs::read_to_string(calls).unwrap_or_default();
+    assert!(
+        !calls.contains(" fetch ") && !calls.contains(" push "),
+        "{calls}"
+    );
+}
+
+/// The status answers with the feature failed (what else would say so?), and nothing else does.
+#[test]
+fn a_failed_feature_still_says_its_status() {
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.setup(json!({}));
+    crate::features::fail_ipc_command_host(&r.s.host, "git");
+    assert_eq!(r.status()["kind"], "private");
+    for command in ["git.setup", "git.sync", "git.remote.remove"] {
+        let e = r.s.control(command, json!({})).unwrap_err();
+        assert_eq!(
+            e.code,
+            crate::ipc::protocol::ErrorCode::FeatureOff,
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -708,11 +897,10 @@ fn the_token_is_in_the_store_and_reaches_only_gits_helper() {
 fn a_token_is_taken_for_a_feature_that_was_switched_on_after_the_start() {
     let r = Rig::new(&[]);
     r.s.switch("git", false);
-    let host = Arc::new(crate::control::commands::ControlHost::new(
+    let host = Arc::new(crate::control::commands::ControlHost::over(
         Arc::new(r.s.host.clone()),
         r.s.data.clone(),
         r.s.root.clone(),
-        crate::serve::cli::declared_host_secrets(&r.s.host),
     ));
     let put = || {
         let args = json!({"name":"features.git.token","value":TOKEN});
@@ -804,25 +992,147 @@ fn a_clone_that_fails_leaves_the_vault_empty_and_can_be_tried_again() {
     let r = Rig::new(&[]);
     let bare = r.bare("main");
     let device = r.device(&bare, "laptop");
-    r.push(&device, &[("Plan.md", "one\n"), ("Notes/A.md", "a\n")]);
+    r.push(
+        &device,
+        &[
+            ("Plan.md", "one\n"),
+            ("Notes/A.md", "a\n"),
+            ("Zz/B.md", "b\n"),
+        ],
+    );
     let url = format!("file://{}", bare.display());
-    // refused at the first question, and after the history was fetched
-    for script in [
+    let vault = r.s.root.clone();
+    let shut = vault.join("Zz");
+    let answer = "printf 'ref: refs/heads/main\\tHEAD\\n'; return 0";
+    // refused at the first question; at the fetch; and by a folder of the vault that takes no file,
+    // when the ones before it were written
+    let late = format!(
+        "[ \"$1\" = ls-remote ] && {{ mkdir -m 500 '{}'; {answer}; }}; [ \"$1\" = fetch ] && return 99; {REFUSED}",
+        shut.display()
+    );
+    let mut written = false;
+    let early = [
         AWAY.to_string(),
-        format!("[ \"$1\" = ls-remote ] && {{ printf 'ref: refs/heads/main\\tHEAD\\n'; return 0; }}; {REFUSED}"),
-    ] {
+        format!("[ \"$1\" = ls-remote ] && {{ {answer}; }}; {REFUSED}"),
+    ];
+    // (the last again when a busy machine was too late for a call of it)
+    for script in early.into_iter().chain(std::iter::repeat_n(late, 4)) {
+        if written {
+            break;
+        }
+        let last = script.contains("mkdir");
         r.play(&script);
-        let s = r.setup(json!({"url":url}));
+        r.try_setup(json!({"url":url})).unwrap();
+        // the files are there for some milliseconds only
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let s = std::thread::scope(|scope| {
+            let seen = scope.spawn(|| {
+                let mut seen = false;
+                while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                    seen |= vault.join("Notes/A.md").exists();
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                seen
+            });
+            let s = r.settled();
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+            written |= seen.join().unwrap();
+            s
+        });
         assert!(s["error"].is_string() && s["cloning"] == false, "{s}");
         assert_eq!(r.vault_files(), Vec::<String>::new());
         assert!(!r.git_dir().exists());
         assert_eq!(s["remote"], Value::Null);
+        assert_eq!(s["attention"], NOT_SET_UP);
+        if last && shut.is_dir() {
+            std::fs::remove_dir(&shut).unwrap();
+        }
         r.turn(1, &[]);
     }
+    assert!(written, "the last one failed after a file was written");
     fake_git::set(r.s.data.clone(), None);
     let s = r.setup(json!({"url":url}));
     assert_eq!(s["error"], Value::Null, "{s}");
-    assert_eq!(r.vault_files(), [".gitignore", "Notes/A.md", "Plan.md"]);
+    assert_eq!(
+        r.vault_files(),
+        [".gitignore", "Notes/A.md", "Plan.md", "Zz/B.md"]
+    );
+}
+
+/// What fails once the vault has the remote's files takes none of them back.
+#[test]
+fn a_clone_that_fails_at_its_end_keeps_what_it_brought() {
+    let r = Rig::new(&[]);
+    let bare = r.bare("main");
+    let device = r.device(&bare, "laptop");
+    // Writer's block cannot be written where the remote has a folder
+    r.push(&device, &[("Plan.md", "one\n"), (".gitignore/x.md", "x\n")]);
+    let s = r.setup(json!({"url":format!("file://{}", bare.display())}));
+    assert!(s["error"].is_string(), "{s}");
+    assert_eq!(s["cloning"], false);
+    // each pass of the cadence tries the block again, and leaves nothing of the try
+    wait_for("both, and nothing else", || {
+        r.vault_files() == [".gitignore/x.md", "Plan.md"]
+    });
+    assert_eq!(r.commits(), 1);
+    // with the folder gone it is a vault like any other
+    std::fs::remove_dir_all(r.s.root.join(".gitignore")).unwrap();
+    r.turn_saved(1, &[("Plan.md", "two\n")]);
+    assert_eq!(r.sync()["error"], Value::Null);
+}
+
+const NOT_SET_UP: &str = "Version history is not set up: set it up again";
+
+/// A clone that failed left nothing, and the server says so after a restart too.
+#[test]
+fn a_failed_clone_is_not_forgotten_at_a_restart() {
+    let r = Rig::new(&[]);
+    r.play(AWAY);
+    assert!(r.setup(json!({"url":URL}))["error"].is_string());
+    let r = r.restarted();
+    r.turn(1, &[("Plan.md", "two\n")]);
+    let s = r.status();
+    assert_eq!(
+        (&s["kind"], &s["attention"]),
+        (&json!("private"), &json!(NOT_SET_UP)),
+        "{s}"
+    );
+}
+
+/// A clone that goes on after a restart and meets no network stays one, and is tried again.
+#[test]
+fn a_clone_that_goes_on_without_a_network_is_tried_again() {
+    let r = Rig::new(&[]);
+    let bare = r.bare("main");
+    let device = r.device(&bare, "laptop");
+    r.push(&device, &[("Plan.md", "one\n")]);
+    r.play("sleep 60");
+    let url = format!("file://{}", bare.display());
+    r.try_setup(json!({"url":url})).unwrap();
+    r.play(AWAY);
+    let r = r.restarted();
+    // (each try is some ten starts of `git`)
+    let end = Instant::now() + Duration::from_secs(120);
+    while !r.status()["error"].is_string() {
+        assert!(Instant::now() < end, "it does not say why: {}", r.status());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let s = r.status();
+    assert_eq!(s["cloning"], true, "{s}");
+    assert!(r.git_dir().exists());
+    fake_git::set(r.s.data.clone(), None);
+    // tries that were already under way, the wait, and a whole clone
+    let end = Instant::now() + Duration::from_secs(120);
+    while r.status()["cloning"] == true {
+        assert!(
+            Instant::now() < end,
+            "the clone did not go on: {}",
+            r.status()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    r.settled();
+    assert_eq!(r.vault_files(), [".gitignore", "Plan.md"]);
 }
 
 /// The host stops while a clone waits for the network: the next start goes on with it.
@@ -847,6 +1157,46 @@ fn a_clone_that_a_stop_cut_short_goes_on() {
     assert_eq!(r.vault_files(), [".gitignore", "Plan.md"]);
 }
 
+/// What the agent puts at a name git reads holds up neither a version nor a command.
+#[test]
+fn a_pipe_in_the_vault_holds_up_no_command() {
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.setup(json!({}));
+    for rel in [".gitignore", ".gitattributes", "sub/.gitignore"] {
+        let _ = std::fs::remove_file(r.s.root.join(rel));
+        crate::git::served::tests::fifo(&r.s.root.join(rel));
+    }
+    r.turn_saved(1, &[("Plan.md", "two\n"), ("sub/New.md", "new\n")]);
+    assert_eq!(body(&r.git(&["show", "HEAD:sub/New.md"])), "new\n");
+    let s = r.status();
+    assert_eq!((&s["error"], &s["attention"]), (&Value::Null, &Value::Null));
+    r.s.control("vault.info", json!({})).unwrap();
+    r.setup(json!({}));
+}
+
+#[test]
+fn a_pipe_in_a_clone_holds_up_no_command() {
+    for rel in [".git/HEAD", ".git/refs/heads/main"] {
+        let r = Rig::new(&[(".git/HEAD", "ref: refs/heads/main\n"), ("Plan.md", "p\n")]);
+        std::fs::create_dir_all(r.s.root.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(r.s.root.join(".git/objects")).unwrap();
+        let _ = std::fs::remove_file(r.s.root.join(rel));
+        crate::git::served::tests::fifo(&r.s.root.join(rel));
+        // before it is set up, and after
+        for _ in 0..2 {
+            for command in ["git.status", "vault.info", "git.sync"] {
+                let started = Instant::now();
+                let _ = r.s.control(command, json!({}));
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "{command} {rel}"
+                );
+            }
+            assert_eq!(r.try_setup(json!({})).unwrap()["kind"], "clone");
+        }
+    }
+}
+
 /// A vault folder that comes up empty is a volume that is not there, not a user who deleted all.
 #[test]
 fn a_vault_that_comes_up_empty_is_never_versioned_as_one() {
@@ -856,8 +1206,11 @@ fn a_vault_that_comes_up_empty_is_never_versioned_as_one() {
     let vault = r.s.root.clone();
     drop(r);
     std::fs::rename(&vault, dir.path().join("away")).unwrap();
-    std::fs::create_dir(&vault).unwrap();
+    // a new volume is not quite empty
+    std::fs::create_dir_all(vault.join("lost+found")).unwrap();
     let r = Rig::over(dir.clone());
+    // asked before the first pass of the cadence
+    assert!(r.s.call("git_commit", json!({})).is_err());
     let said = || r.status()["attention"].as_str().unwrap_or("").to_string();
     wait_for("it is seen", || said().contains("empty"));
     let before = r.commits();

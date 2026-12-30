@@ -32,6 +32,7 @@ fn on() -> Lfs {
     Lfs {
         enabled: true,
         threshold: SMALL,
+        ..Lfs::OFF
     }
 }
 
@@ -39,6 +40,7 @@ fn off() -> Lfs {
     Lfs {
         enabled: false,
         threshold: SMALL,
+        ..Lfs::OFF
     }
 }
 
@@ -254,6 +256,7 @@ fn the_threshold_comes_from_the_setting() {
         Lfs {
             enabled: true,
             threshold: 4096,
+            ..Lfs::OFF
         },
     );
     assert!(!lfs::is_pointer(head_blob(&a, "mid.bin").as_bytes()));
@@ -263,6 +266,7 @@ fn the_threshold_comes_from_the_setting() {
         Lfs {
             enabled: true,
             threshold: 4096,
+            ..Lfs::OFF
         },
     );
     assert!(lfs::is_pointer(head_blob(&a, "mid.bin").as_bytes()));
@@ -784,6 +788,7 @@ fn a_moved_lfs_file_stays_in_lfs_when_the_threshold_is_raised() {
     let high = Lfs {
         enabled: true,
         threshold: 1 << 30,
+        ..Lfs::OFF
     };
     assert_eq!(
         changes_of(&a, high),
@@ -837,6 +842,7 @@ fn the_users_own_lfs_rule_applies_below_the_threshold() {
     let high = Lfs {
         enabled: true,
         threshold: 4096,
+        ..Lfs::OFF
     };
     commit(&a, high);
     assert_eq!(head_blob(&a, "art.psd"), lfs::pointer_of_bytes(&v).text());

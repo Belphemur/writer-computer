@@ -113,10 +113,11 @@ impl Secrets for HostSecrets {
     }
 
     fn cli(&self, forge: &Forge, host: &str) -> Option<String> {
-        match HostKind::running() {
-            HostKind::Desktop => (forge.token)(&self.exec, host),
-            HostKind::Host => None,
-        }
+        let server = self
+            .host
+            .features()
+            .is_some_and(|f| f.host_kind == HostKind::Host);
+        (!server).then(|| (forge.token)(&self.exec, host)).flatten()
     }
 }
 

@@ -43,6 +43,7 @@ const CONTENT: Table = &[
             ("features/recovery.rs", 4),
             ("features/server/rust/store.rs", 2),
             ("features/skills/rust/manifests.rs", 3),
+            ("git/location.rs", 2),
             ("git/signing.rs", 2),
             ("git/vouch.rs", 3),
             ("hotkeys.rs", 6),
@@ -181,6 +182,8 @@ const LOOKS: Table = &[
             ("features/opencode/rust/server.rs", 1),
             ("features/server/rust/commands.rs", 1),
             ("features/skills/rust/manifests.rs", 2),
+            ("git/location.rs", 8),
+            ("git/transport.rs", 3),
             ("hotkeys.rs", 3),
             ("index/exempt.rs", 5),
             ("index/schema.rs", 1),
@@ -258,15 +261,18 @@ const LOOKS: Table = &[
         "the repository and its files: what is there, how big and since when",
         &[
             ("features/git/rust/commands.rs", 1),
+            ("features/git/rust/host.rs", 3),
             ("features/git/rust/runtime.rs", 4),
-            ("git/guard.rs", 3),
+            ("git/guard.rs", 5),
             ("git/history.rs", 5),
+            ("git/host.rs", 7),
             ("git/lfs.rs", 4),
-            ("git/mod.rs", 4),
-            ("git/repo.rs", 19),
+            ("git/mod.rs", 10),
+            ("git/repo.rs", 20),
             ("git/resolve.rs", 3),
+            ("git/served.rs", 4),
             ("git/signing.rs", 2),
-            ("git/sync.rs", 9),
+            ("git/sync.rs", 10),
         ],
     ),
     (
@@ -398,7 +404,13 @@ fn collect(dir: &Path, base: &Path, prefix: &str, out: &mut BTreeMap<String, Str
         }
         let of_tests = name.ends_with("tests.rs")
             || name.ends_with("_test.rs")
-            || ["test_child.rs", "testkit.rs", "test_support.rs"].contains(&name.as_str());
+            || [
+                "test_child.rs",
+                "testkit.rs",
+                "test_support.rs",
+                "host_rig.rs",
+            ]
+            .contains(&name.as_str());
         if name.ends_with(".rs") && !of_tests {
             let rel = path.strip_prefix(base).unwrap().to_string_lossy();
             let code = live(&std::fs::read_to_string(&path).unwrap());

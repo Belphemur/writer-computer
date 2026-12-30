@@ -164,7 +164,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn fail(e: Error) -> CliError {
     CliError::fail(match e {
-        Error::NoIdentity => e.to_string(),
+        Error::NoIdentity | Error::NoServerIdentity => e.to_string(),
         Error::NotARepo => "this vault is not a Git repository".to_string(),
         other => other.to_string(),
     })
@@ -716,11 +716,9 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
     let service =
         crate::plugin_secrets::PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER);
     // only whether the token is set, never its value
-    let token_saved =
-        crate::plugin_secrets::PluginSecrets::new(crate::plugin_secrets::os_backend(service))
-            .feature_keys_set(&[super::sync::TOKEN_KEY.to_string()])
-            .is_ok_and(|k| !k.is_empty());
-    headless_login_check(root, token_saved)?;
+    let store =
+        crate::plugin_secrets::PluginSecrets::new(crate::plugin_secrets::os_backend(service));
+    headless_login_check(root, super::sync::token_in(&store))?;
     let outcome = engine::sync(
         root,
         &engine::Options {

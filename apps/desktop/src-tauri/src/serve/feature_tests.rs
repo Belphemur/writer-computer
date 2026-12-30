@@ -157,11 +157,10 @@ impl Served {
         command: &str,
         args: Value,
     ) -> Result<Value, crate::ipc::protocol::IpcError> {
-        let host = Arc::new(ControlHost::new(
+        let host = Arc::new(ControlHost::over(
             Arc::new(self.host.clone()),
             self.data.clone(),
             self.root.clone(),
-            Vec::new(),
         ));
         let args = match args {
             Value::Object(m) if m.is_empty() => rmpv::Value::Map(Vec::new()),

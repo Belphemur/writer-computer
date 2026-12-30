@@ -262,7 +262,8 @@ fn a_clone_the_host_was_given_is_only_read() {
     assert_eq!(of(&r.root).kind, Kind::ReadOnly);
     let s = git::status(&r.root, &IdentityCache::default(), true, Lfs::OFF).unwrap();
     assert!(s.has_repo && !s.set_up);
-    assert_eq!(s.changes, [Change::Edit("Plan.md".into())]);
+    // it is shown, not compared
+    assert_eq!((s.changes, s.remote.ahead), (Vec::new(), 0));
     assert_eq!(
         s.remote.url.as_deref(),
         Some("https://forge.test/ada/vault.git")
@@ -334,8 +335,18 @@ fn only_the_location_spells_the_git_dir() {
         ),
         (
             "repo.rs",
-            r#".join(".git").exists())"#,
+            r#".join(".git").exists()"#,
             "a nested repository of the vault is not committed into",
+        ),
+        (
+            "served.rs",
+            r#".any(|n| n == ".git")"#,
+            "the same, of a host's look at the vault",
+        ),
+        (
+            "served.rs",
+            r#"eq_ignore_ascii_case(".git")"#,
+            "a name no version may hold",
         ),
         (
             "ignore.rs",
@@ -348,9 +359,16 @@ fn only_the_location_spells_the_git_dir() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut used = std::collections::BTreeSet::new();
     let mut found = Vec::new();
-    for dir in ["src/git", "../features/git/rust"] {
-        for entry in std::fs::read_dir(src.join(dir)).unwrap() {
+    let mut folders = ["src/git", "../features/git/rust"]
+        .map(|dir| src.join(dir))
+        .to_vec();
+    while let Some(dir) = folders.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let test =
                 name.ends_with("tests.rs") || name.starts_with("test") || name == "host_rig.rs";

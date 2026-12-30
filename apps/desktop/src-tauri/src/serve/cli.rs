@@ -225,13 +225,6 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
     }
 }
 
-/// The secret names (`features.<id>.<key>`) declared by the built-in features that are live on
-/// this host (`SPECs/server-mode-spec.md` §4.3): the allowlist of the control `secrets.*`
-/// commands. Delegates to the one manifest walk in `features::secrets`.
-pub(crate) fn declared_host_secrets(host: &dyn crate::features::host::Host) -> Vec<String> {
-    crate::features::secrets::declared_host_keys(host)
-}
-
 /// `writer serve pair --data-dir <dir>`: ensure the data dir, load or generate the host's control
 /// identity (idempotent, so `pair` before the first `serve` prints the fingerprint that `serve`
 /// will then load), issue a one-time pairing code and return the single stdout line
@@ -548,12 +541,10 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     let ready_at = Instant::now() + READY_AFTER;
 
     // The control listener starts after the features and the workspace, before health reports it.
-    let declared_secrets = declared_host_secrets(&host);
-    let control_host = Arc::new(ControlHost::new(
+    let control_host = Arc::new(ControlHost::over(
         Arc::new(host.clone()),
         options.data_dir.clone(),
         vault.clone(),
-        declared_secrets,
     ));
     control_host.set_ask_hub(host.ask_hub());
     let server = match ControlServer::bind(

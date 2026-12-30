@@ -97,13 +97,23 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     };
     log::info!(target: "git", "git: version history set up");
     v.set_error(&label, None);
-    v.forget_failure(&label);
+    match want.url.is_some() || want.token_for_url {
+        true => v.start_clean(&label),
+        false => v.forget_failure(&label),
+    }
     begun(host, &v, &label, move |host, label| {
         if next == Next::Clone {
             return sync::clone(host, label);
         }
-        runtime::first_version(host, label);
-        sync::go_on(host, label);
+        // no sync of a vault whose first version failed: the status says why
+        match runtime::first_version(host, label) {
+            true => sync::go_on(host, label),
+            false => {
+                if let Some(v) = runtime::vaults(host) {
+                    sync::ended(host, &v, label);
+                }
+            }
+        }
     })
 }
 
@@ -129,7 +139,7 @@ fn begun(
 /// A clone the last run of the host did not finish goes on when the vault opens.
 pub(super) fn resume(host: &dyn Host, v: &Vaults, label: &str, root: &Path) {
     if git::state::cloning(root) && v.begin_sync(label) {
-        if let Err(e) = begun(host, v, label, sync::clone) {
+        if let Err(e) = begun(host, v, label, sync::clone_again) {
             log::warn!(target: "git", "git: the clone did not go on: {}", e.message);
         }
     }
@@ -138,10 +148,12 @@ pub(super) fn resume(host: &dyn Host, v: &Vaults, label: &str, root: &Path) {
 fn sync_now(host: &dyn Host) -> Result<(), IpcError> {
     let (v, label, root) = running(host)?;
     if !sync::ready(&root, true) {
-        let line = match (location::decided(&root), git::operation(&root)) {
-            (Some(Decided::Clone), _) => engine::ONLY_SHOWN.to_string(),
-            (_, Some(op)) => format!("Cannot sync now: {}", op.label()),
-            _ => "Add a remote to sync".into(),
+        let line = match location::decided(&root) {
+            Some(Decided::Clone) => engine::ONLY_SHOWN.to_string(),
+            _ => match git::operation(&root) {
+                Some(op) => format!("Cannot sync now: {}", op.label()),
+                None => "Add a remote to sync".into(),
+            },
         };
         return Err(not_now(line));
     }
@@ -154,15 +166,23 @@ fn sync_now(host: &dyn Host) -> Result<(), IpcError> {
 
 fn remove_remote(host: &dyn Host) -> Result<(), IpcError> {
     let (v, label, root) = running(host)?;
-    let lock = v.write_lock(&root);
-    let Some(_write) = lock.try_lock_for(LOCK_WAIT) else {
+    // a sync lets the repository go while a large file is on its way, and still needs its remote
+    if !v.begin_sync(&label) {
         return Err(not_now(Skip::Busy.line()));
+    }
+    let lock = v.write_lock(&root);
+    let removed = match lock.try_lock_for(LOCK_WAIT) {
+        Some(_write) => git::config_write::remove_remote(&root, transport::REMOTE)
+            .map_err(|e| refused(runtime::error_line(&e))),
+        None => Err(not_now(Skip::Busy.line())),
     };
-    git::config_write::remove_remote(&root, transport::REMOTE)
-        .map_err(|e| refused(runtime::error_line(&e)))?;
-    v.forget_failure(&label);
-    log::info!(target: "git", "git: remote unlinked");
-    runtime::announce_changed(host, &label);
+    if removed.is_ok() {
+        v.start_clean(&label);
+        log::info!(target: "git", "git: remote unlinked");
+    }
+    sync::ended(host, &v, &label);
+    removed?;
+    runtime::attend(host, &v, &root, false);
     Ok(())
 }
 

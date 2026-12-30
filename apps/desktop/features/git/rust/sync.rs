@@ -74,16 +74,20 @@ pub(super) fn scope_of(host: &dyn Host) -> Option<FeatureScope> {
 
 /// Is a token saved for this host? Whether, never what.
 fn token_saved(host: &dyn Host) -> bool {
-    host.secrets().is_some_and(|store| {
-        crate::features::secrets::keys_set(store, runtime::ID)
-            .is_ok_and(|keys| keys.iter().any(|k| k == TOKEN_KEY))
-    })
+    host.secrets().is_some_and(token_in)
+}
+
+/// The same of a store: for the CLI, which has no host.
+pub(super) fn token_in(store: &crate::plugin_secrets::PluginSecrets) -> bool {
+    crate::features::secrets::keys_set(store, runtime::ID)
+        .is_ok_and(|keys| keys.iter().any(|k| k == TOKEN_KEY))
 }
 
 /// The children runner of the running feature (its scope's), `None` while it is off.
 pub fn exec_of(host: &dyn Host) -> Option<Exec> {
-    let exec =
-        scope_of(host).map(|s| Exec::new(s.spawner()).with_vouch_ports(vouch::Ports::of(host)))?;
+    let exec = Exec::new(scope_of(host)?.spawner())
+        .on(host.features()?.host_kind)
+        .with_vouch_ports(vouch::Ports::of(host));
     // tests never read the user's git configuration (a global `commit.gpgsign` would call the
     // user's signer)
     #[cfg(test)]
@@ -122,8 +126,8 @@ pub(super) fn failure(e: &engine::Error) -> SyncFailure {
             offline: false,
             kind: runtime::error_kind(r),
         },
-        engine::Error::Io(_) => SyncFailure {
-            line: "Could not read or write the vault".into(),
+        engine::Error::Io(e) => SyncFailure {
+            line: runtime::io_line(e),
             details: String::new(),
             offline: false,
             kind: Kind::Other.name(),
@@ -210,12 +214,27 @@ fn run_started(host: &dyn Host, v: &Vaults, label: &str, root: &Path, mode: Mode
 /// Brings the remote's history into the empty vault of a headless host (`git::host::clone`). The
 /// caller has begun the sync.
 pub(super) fn clone(host: &dyn Host, label: &str) {
+    clone_by(host, label, &git::host::clone);
+}
+
+/// The same for one that a stop of the host cut short; without a network it is tried again later.
+pub(super) fn clone_again(host: &dyn Host, label: &str) {
+    clone_by(host, label, &git::host::clone_again);
+    let Some(v) = runtime::vaults(host).filter(|v| !v.stopped()) else {
+        return;
+    };
+    if v.root_of(label).is_some_and(|r| git::state::cloning(&r)) {
+        v.clone_later(label);
+    }
+}
+
+fn clone_by(host: &dyn Host, label: &str, work: &dyn Fn(&Path, &Options<'_>) -> engine::Outcome) {
     let Some(v) = runtime::vaults(host).filter(|v| !v.stopped()) else {
         return;
     };
     let Some(root) = v.root_of(label) else { return };
     let _busy = SyncBusy::new(&v);
-    run_begun(host, &v, label, &root, None, &git::host::clone);
+    run_begun(host, &v, label, &root, None, work);
 }
 
 /// "Sync now" of a headless host's control command, whose answer already says that it runs: the caller
@@ -228,11 +247,14 @@ pub(super) fn go_on(host: &dyn Host, label: &str) {
         Some(root) => {
             run_started(host, &v, label, &root, Mode::Manual);
         }
-        None => {
-            v.end_sync(label, |_| {});
-            runtime::announce_changed(host, label);
-        }
+        None => ended(host, &v, label),
     }
+}
+
+/// The sync the caller has begun does not run.
+pub(super) fn ended(host: &dyn Host, v: &Vaults, label: &str) {
+    v.end_sync(label, |_| {});
+    runtime::announce_changed(host, label);
 }
 
 /// One run of the engine (`work`: a sync, or a clone) for a vault whose sync the caller has begun
@@ -340,7 +362,7 @@ fn run_begun(
 /// "try again" is true without any race.
 pub fn first_push(host: &dyn Host, label: &str) -> Result<(), git::signin::StepError> {
     if let Some(v) = runtime::vaults(host) {
-        v.forget_failure(label);
+        v.start_clean(label);
     }
     match run(host, label, Mode::Manual) {
         Ran::Done(Ok(())) => Ok(()),

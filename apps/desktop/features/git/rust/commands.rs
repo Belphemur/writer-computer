@@ -772,7 +772,7 @@ pub async fn git_remote_set<R: Runtime>(
 /// After a remote was linked: forget the last sync's failure and sync once, now.
 fn link_done(host: &dyn Host, label: &str) -> Result<GitStatus, AppError> {
     if let Some(v) = runtime::vaults(host) {
-        v.forget_failure(label);
+        v.start_clean(label);
     }
     super::sync::run(host, label, super::sync::Mode::Manual);
     status_of(host, label, false)
@@ -797,7 +797,7 @@ pub async fn git_remote_remove<R: Runtime>(
         };
         t.remove_remote().map_err(transport_error)?;
         if let Some(v) = runtime::vaults(&app) {
-            v.forget_failure(&label);
+            v.start_clean(&label);
         }
         log::info!(target: "git", "git: remote unlinked");
         runtime::announce_changed(&app, &label);
@@ -1031,7 +1031,7 @@ pub async fn git_set_credentials<R: Runtime>(
             .and_then(|u| transport::https_host(&u));
         git::state::set_token_host(&root, host)?;
         if let Some(v) = runtime::vaults(&app) {
-            v.forget_failure(&label);
+            v.start_clean(&label);
             v.request_sync(&label);
         }
         runtime::announce_changed(&app, &label);

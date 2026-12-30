@@ -602,6 +602,11 @@ impl IpcHost for ServeHost {
         self.inner.secrets.as_deref()
     }
 
+    /// Asked at every call: a feature that was switched on after the start declares its own then.
+    fn declared_host_secrets(&self) -> Vec<String> {
+        crate::features::declared_host_keys(self)
+    }
+
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.inner.data_dir.clone())
     }

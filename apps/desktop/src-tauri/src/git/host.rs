@@ -9,19 +9,26 @@
 //! `.gitignore`: a file of the user's that syncs, which the agent can edit. Its rules are obeyed, with
 //! two limits. Writer's own block is put back before every version ([`restore_rules`]), and what the
 //! block names stays out whatever another line says (`super::committable`). Rules that keep the
-//! agent's work out of versions are said in the status ([`attention`]), never silent.
+//! agent's work out of versions are said in the status ([`attention`]): the notes the last look at the
+//! vault found that no version holds, and the files of the last turn. What was in a version stays
+//! versioned whatever a rule, or a `.git` made beside it, says.
 //!
-//! **An empty vault is not an edit.** A vault folder that comes up empty while the history holds notes
-//! is a volume that was not mounted, or a new one: a version of it would delete everything, here and on
-//! every other device. It is found when the vault opens ([`opened`]) and nothing is versioned or synced
-//! until the folder has its notes again or `git.setup` brings them back.
+//! **An empty vault is not an edit.** A vault that opens with not one of the files its history holds is
+//! on a volume that was not mounted, or a new one: a version of it would delete everything, here and on
+//! every other device. It is asked before anything else is done with the vault ([`opened`]), and
+//! nothing is versioned or synced until the folder has its notes again or `git.setup` brings them back.
+//! A vault that has some of its files is taken as it is: there a delete is what it looks like, and the
+//! history holds the rest.
+//!
+//! **Nothing in the vault can hold the host up**: gix opens nothing of it (`super::served`).
 
 use super::location::{self, Decided, Kind};
 use super::message::{Change, Message, Scope};
-use super::repo::Repo;
+use super::repo::{Repo, Share};
 use super::sync::{self, Options, Outcome, Report};
 use super::transport::{self, Transport, TransportError};
 use super::{config_write, ignore, state};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -52,6 +59,9 @@ pub enum Next {
 /// The line of a folder that is a clone.
 pub const ONLY_SHOWN: &str = "This folder is a Git clone: the server shows it and does not sync it";
 
+/// The line of a name or email no version can carry (Git writes `Name <email>` on one line).
+const NOT_A_NAME: &str = "The name and email cannot hold <, > or a line break";
+
 /// Sets the served vault at `root` up. Everything is checked before anything is written; the caller
 /// holds the repository's write lock.
 pub fn setup(root: &Path, want: &Setup<'_>) -> Result<Next, TransportError> {
@@ -60,6 +70,14 @@ pub fn setup(root: &Path, want: &Setup<'_>) -> Result<Next, TransportError> {
         .url
         .map(|url| transport::remote_for(root, url))
         .transpose()?;
+    for given in [want.name, want.email].into_iter().flatten() {
+        if given
+            .chars()
+            .any(|c| matches!(c, '<' | '>') || c.is_control())
+        {
+            return Err(TransportError::line(NOT_A_NAME));
+        }
+    }
     if location::decide(root).map_err(|e| failed(e.into()))? == Decided::Clone {
         return match url {
             Some(_) => Err(TransportError::line(ONLY_SHOWN)),
@@ -67,8 +85,9 @@ pub fn setup(root: &Path, want: &Setup<'_>) -> Result<Next, TransportError> {
         };
     }
     let known = Repo::open(root).map_err(failed)?;
-    let blank = known.as_ref().is_none_or(|r| !r.holds_notes()) && is_blank(root);
-    let clone = url.is_some() && blank;
+    // a history that ever held something is kept, and synced with the remote like any other
+    let held = known.as_ref().map(Repo::ever_held_files).transpose();
+    let clone = url.is_some() && !held.map_err(failed)?.unwrap_or(false) && is_blank(root);
     let mut identity = match &known {
         Some(repo) => [
             repo.config_string("user.name"),
@@ -124,7 +143,7 @@ fn is_blank(root: &Path) -> bool {
     };
     entries.into_iter().all(|entry| {
         entry.is_ok_and(|e| match e.file_name().to_str() {
-            Some(".writer" | ".DS_Store") => true,
+            Some(".writer" | ".DS_Store" | "lost+found") => true,
             Some(ignore::FILE) => only_ours(root),
             _ => false,
         })
@@ -140,7 +159,9 @@ fn only_ours(root: &Path) -> bool {
 /// The version `git.setup` ends with: the first of a new history, or, for a vault that came up empty
 /// ([`opened`]), the notes of the history written back into it (and no version).
 pub fn first_version(root: &Path, device: &str) -> super::Result<()> {
-    if state::emptied(root) {
+    let was = state::emptied(root);
+    opened(root).map_err(super::sync_error)?;
+    if was || state::emptied(root) {
         sync::bring_back(root, device).map_err(super::sync_error)?;
         state::set_emptied(root, false)?;
         return Ok(());
@@ -148,24 +169,41 @@ pub fn first_version(root: &Path, device: &str) -> super::Result<()> {
     let repo = Repo::open(root)?.ok_or(super::Error::NotARepo)?;
     restore_rules(root)?;
     if !repo.has_commits() {
-        super::finish_setup(&repo, device)?;
+        super::finish_setup(root, &repo, device)?;
     }
     Ok(())
 }
 
 /// Brings the remote's history and files into an empty vault: its default branch, then one sync, which
-/// adopts a history a repository without a version has not. Runs again after a restart
-/// ([`state::cloning`]). When it fails the vault is as it was, and so is the host: no repository.
+/// adopts a history a repository without a version has not. When that fails the vault is as it was, and so
+/// is the host: no repository. What fails after it is only said: the vault has its history by then, and
+/// the next version does the rest.
 pub fn clone(root: &Path, opts: &Options<'_>) -> Outcome {
+    clone_or(root, opts, &|kind| kind == transport::Kind::Cancelled)
+}
+
+/// [`clone`] of one that a stop of the host cut short ([`state::cloning`]). Nobody is there to set it up
+/// again: without a network it stays a clone under way, for the next try.
+pub fn clone_again(root: &Path, opts: &Options<'_>) -> Outcome {
+    use transport::Kind::{Cancelled, LocalNetwork, Offline, Timeout};
+    clone_or(root, opts, &|kind| {
+        matches!(kind, Cancelled | Offline | Timeout | LocalNetwork)
+    })
+}
+
+/// `stays`: after which failures what is here stays, and a later try goes on with it.
+fn clone_or(root: &Path, opts: &Options<'_>, stays: &dyn Fn(transport::Kind) -> bool) -> Outcome {
     let mut report = Report::default();
     let rules = super::read_rules(root, ignore::FILE).unwrap_or_default();
     let error = match clone_into(root, opts, &mut report) {
-        Ok(()) => None,
-        // the host is stopping: what is here stays, and the next start goes on with it
-        Err(sync::Error::Transport(e)) if e.kind == transport::Kind::Cancelled => Some(e.into()),
+        Ok(()) => cloned(root, opts.device).err().map(sync::Error::Repo),
+        Err(sync::Error::Transport(e)) if stays(e.kind) => Some(e.into()),
         Err(e) => {
-            if let Err(e) = undo(root).and_then(|()| put_rules_back(root, &rules)) {
-                log::warn!(target: "git", "git: a failed clone was not taken back: {}", e.kind());
+            // each by itself: rules that are gone are back also when the repository could not go
+            for undone in [undo(root, &report.written), put_rules_back(root, &rules)] {
+                if let Err(e) = undone {
+                    log::warn!(target: "git", "git: a failed clone was not all taken back: {}", e.kind());
+                }
             }
             Some(e)
         }
@@ -193,10 +231,12 @@ fn clone_into(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<()
     }
     let done = sync::sync(root, opts);
     *report = done.report;
-    if let Some(e) = done.error {
-        return Err(e);
-    }
-    // from here on it is a vault like any other: what follows is an ordinary version
+    done.error.map_or(Ok(()), Err)
+}
+
+/// The vault has the remote's history and files: from here on it is one like any other, and what
+/// follows is an ordinary version.
+fn cloned(root: &Path, device: &str) -> super::Result<()> {
     state::set_cloning(root, false)?;
     let repo = Repo::open(root)?.ok_or(super::Error::NotARepo)?;
     let changed = restore_rules(root)?;
@@ -204,24 +244,26 @@ fn clone_into(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<()
         return Ok(());
     }
     if !repo.has_commits() {
-        super::finish_setup(&repo, opts.device)?;
+        super::finish_setup(root, &repo, device)?;
     } else if changed {
         let rules = Change::Edit(ignore::FILE.into());
-        let message = Message::chore(Scope::Ignore, "update ignored files", opts.device);
+        let message = Message::chore(Scope::Ignore, "update ignored files", device);
         repo.commit(&[rules], &message)?;
     }
     Ok(())
 }
 
-/// Takes a clone that failed back: the files it wrote that are still what it wrote, the folders that
-/// leaves empty, and the repository.
-fn undo(root: &Path) -> std::io::Result<()> {
+/// Takes a clone that failed back: the files it wrote (`written`: one that was there already, with the
+/// same bytes too, is the user's) that are still what it wrote, the folders that leaves empty, and the
+/// repository.
+fn undo(root: &Path, written: &[String]) -> std::io::Result<()> {
+    let written: BTreeSet<&str> = written.iter().map(String::as_str).collect();
     let failed = |e: super::Error| std::io::Error::other(e.to_string());
     if let Some(repo) = Repo::open(root).map_err(failed)? {
         if let Some(head) = repo.head_id_string() {
-            let mut folders = std::collections::BTreeSet::new();
+            let mut folders = BTreeSet::new();
             for change in repo.tree_changes(None, Some(&head)).map_err(failed)? {
-                if sync::take_back(&repo, root, &change) {
+                if written.contains(change.path.as_str()) && sync::take_back(&repo, root, &change) {
                     let above = Path::new(&change.path).ancestors().skip(1);
                     folders.extend(above.filter(|p| *p != Path::new("")).map(Path::to_path_buf));
                 }
@@ -243,28 +285,43 @@ fn put_rules_back(root: &Path, rules: &str) -> std::io::Result<()> {
     super::write_rules(root, ignore::FILE, rules)
 }
 
-/// Looks at a served vault as it opens: did it come up empty over a history that holds notes?
-pub(super) fn opened(root: &Path, repo: &Repo) -> std::io::Result<()> {
-    let emptied = !state::cloning(root) && !sync::interrupted(root) && repo.holds_notes() && {
-        let shows = |e: std::io::Result<std::fs::DirEntry>| {
-            e.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        };
-        !std::fs::read_dir(root)?.any(shows)
+/// Looks at a served vault before the first thing done with it since it opened ([`location::opens`]):
+/// did it come up empty ([`Repo::is_there`])? One that did stays so until half of its files are back,
+/// so that the first note somebody writes there is not taken for the vault. A sync that was cut short is
+/// asked about what the vault held before it.
+pub(super) fn opened(root: &Path) -> Result<(), sync::Error> {
+    let at = location::of(root);
+    let was = at.kind == Kind::Private && state::emptied(root);
+    if at.kind != Kind::Private || (location::looked(root) && !was) {
+        return Ok(());
+    }
+    at.sweep()?;
+    let Some(repo) = Repo::open(root)? else {
+        return Ok(());
     };
-    if emptied != state::emptied(root) {
+    let there = |rev: Option<&str>| repo.is_there(rev, if was { Share::Half } else { Share::One });
+    let emptied = !state::cloning(root)
+        && !match sync::held_before(root)? {
+            None => there(None)?,
+            Some(None) => true,
+            Some(Some(before)) => there(Some(&before))?,
+        };
+    if emptied != was {
         state::set_emptied(root, emptied)?;
     }
-    if emptied {
+    if emptied && !was {
         log::warn!(target: "git", "git: the vault came up empty; nothing is versioned or synced until it is set up again");
     }
+    location::set_looked(root);
     Ok(())
 }
 
-/// Puts Writer's block of the vault's `.gitignore` back; returns whether the file changed. Git reads no
-/// `.gitignore` that is a link, and Writer writes none through one: a link there is taken away.
+/// Puts Writer's block of the vault's `.gitignore` back; returns whether the file changed. What is
+/// there and is no file (a link, which git does not read and Writer does not write through, a pipe)
+/// holds nobody's text and is taken away.
 pub(super) fn restore_rules(root: &Path) -> std::io::Result<bool> {
     let path = root.join(ignore::FILE);
-    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
         crate::open_folder::remove(&path)?;
     }
     ignore::ensure(root)
@@ -288,6 +345,9 @@ pub fn attention(root: &Path, kept_out: usize) -> Option<String> {
     if at.kind != Kind::Private {
         return None;
     }
+    if !at.exists() {
+        return Some("Version history is not set up: set it up again".into());
+    }
     if state::emptied(root) {
         return Some("The vault folder is empty: mount it, or set up again to restore it".into());
     }
@@ -296,6 +356,9 @@ pub fn attention(root: &Path, kept_out: usize) -> Option<String> {
         return None;
     }
     let rules = super::read_rules(root, ignore::FILE);
+    if rules.as_ref().is_err_and(super::repo::rules_too_large) {
+        return Some(super::repo::RULES_TOO_LARGE.into());
+    }
     if !rules.is_ok_and(|text| ignore::apply(&text) == text) {
         return Some(
             "Writer's lines in .gitignore were changed: the next version restores them".into(),
@@ -305,9 +368,31 @@ pub fn attention(root: &Path, kept_out: usize) -> Option<String> {
     if repo.ignores(&probe) {
         return Some(".gitignore keeps new notes out of versions".into());
     }
-    (kept_out > 0).then(|| match kept_out {
-        1 => "1 file of the last agent turn is kept out of versions".into(),
-        n => format!("{n} files of the last agent turn are kept out of versions"),
+    let counted = |n: usize, one: &str, many: &str| {
+        (n > 0).then(|| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        })
+    };
+    let hidden = state::hidden(root);
+    counted(
+        kept_out,
+        "file of the last agent turn is kept out of versions",
+        "files of the last agent turn are kept out of versions",
+    )
+    .or_else(|| {
+        counted(
+            hidden.nested,
+            "note is in a folder with its own .git and in no version",
+            "notes are in folders with their own .git and in no version",
+        )
+    })
+    .or_else(|| {
+        counted(
+            hidden.by_rules,
+            "note is kept out of versions by .gitignore",
+            "notes are kept out of versions by .gitignore",
+        )
     })
 }
 

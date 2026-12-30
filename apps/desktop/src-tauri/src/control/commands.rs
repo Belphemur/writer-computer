@@ -49,22 +49,26 @@ pub struct ControlHost {
     inner: Arc<dyn IpcHost>,
     data_dir: PathBuf,
     vault: PathBuf,
-    declared_secrets: Vec<String>,
     ask_hub: Arc<std::sync::OnceLock<Arc<crate::control::server::AskHub>>>,
 }
 
 impl ControlHost {
+    /// [`ControlHost::over`] for the tests of the gateway and the server feature, which pass no names.
+    #[cfg(test)]
     pub fn new(
         inner: Arc<dyn IpcHost>,
         data_dir: PathBuf,
         vault: PathBuf,
-        declared_secrets: Vec<String>,
+        _no_names: Vec<String>,
     ) -> Self {
+        Self::over(inner, data_dir, vault)
+    }
+
+    pub fn over(inner: Arc<dyn IpcHost>, data_dir: PathBuf, vault: PathBuf) -> Self {
         Self {
             inner,
             data_dir,
             vault,
-            declared_secrets,
             ask_hub: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -144,15 +148,8 @@ impl IpcHost for ControlHost {
         self.inner.secrets()
     }
 
-    /// Asked at every call: a feature that was switched on after the start declares its own then.
     fn declared_host_secrets(&self) -> Vec<String> {
-        let mut names = self.declared_secrets.clone();
-        if let Some(host) = self.feature_host() {
-            names.extend(crate::features::declared_host_keys(&*host));
-        }
-        names.sort();
-        names.dedup();
-        names
+        self.inner.declared_host_secrets()
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
