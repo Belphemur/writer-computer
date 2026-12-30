@@ -76,9 +76,8 @@ fn launch_label() -> &'static str {
 /// Mode is a proper path for Writer's tools too, nested in the pane; U4's token observation of
 /// 2026-12-04 stands as the accepted cost, and a session that denies `execute` — Plan, a
 /// read-only role — gets these tools listed direct instead, per OpenCode), and lets a tool run
-/// without a prompt through an allow rule of that name. The config also denies the ungated tool
-/// (`config::deny_ungated`: `opencode_worktree_create` runs the project's start command with no
-/// permission assert of its own). A user-enabled MCP server keeps its own codemode setting:
+/// without a prompt through an allow rule of that name. The config also denies OpenCode's own API
+/// to scripts (`config::deny_api`). A user-enabled MCP server keeps its own codemode setting:
 /// on, its tools are inner calls of `execute` scripts; off, direct calls — both paths are
 /// answered and shown (`modes.rs`, the pane's nested `execute` rows).
 impl ToolsAdapter for OpencodeAdapter {

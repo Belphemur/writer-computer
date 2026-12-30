@@ -673,6 +673,79 @@ fn codemode_shows_its_inner_calls_as_nested_rows_and_the_execute_result() {
     assert_eq!(order, [rows[0].0.clone(), rows[0].2.clone()]);
 }
 
+/// A page read from a script (2.7.0 has no other way): the script's row is `fetch`, its permission
+/// `webfetch` with the method and URL as the metadata itself (`fixtures/global-c13-code-mode-web`,
+/// put into the frames of `mcp-codemode`). The card is about the call's own row, under the table's
+/// name, with the URL; also when the ask comes before the frame that shows the row.
+#[test]
+fn a_page_fetched_from_a_script_is_a_web_fetch_row_and_its_card_shows_the_url() {
+    let c13: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("global-c13-code-mode-web.json")).unwrap(),
+    )
+    .unwrap();
+    let seen = &c13["variants"][0];
+    let (ask, row) = (&seen["asks"][0], &seen["rows"][0]);
+    let (mut events, _) = fixture("mcp-codemode");
+    let main = main_session(&events);
+    for e in &mut events {
+        if e.kind == "permission.asked" && e.data["action"] != "execute" {
+            for key in ["action", "resources", "metadata", "save"] {
+                e.data[key] = ask[key].clone();
+            }
+        }
+        for call in e
+            .data
+            .pointer_mut("/metadata/toolCalls")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for key in ["tool", "input"] {
+                call[key] = row[key].clone();
+            }
+        }
+    }
+    let asked = events
+        .iter()
+        .position(|e| e.kind == "permission.asked")
+        .unwrap();
+    let mut late = events.clone();
+    late.retain({
+        let mut n = 0;
+        move |e| {
+            n += 1;
+            n > asked || e.kind != "session.tool.progress"
+        }
+    });
+    for (events, row_was_shown) in [(events, true), (late, false)] {
+        let r = run_events(&events, &main);
+        let (tool, input, call) = r
+            .events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::PermissionRequest {
+                    tool,
+                    input,
+                    tool_call_id,
+                    ..
+                } => Some((tool.clone(), input.clone(), tool_call_id.clone().unwrap())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tool, "webfetch");
+        assert_eq!(
+            table().primary_arg(&tool, &input),
+            ask["resources"][0].as_str(),
+            "{input}"
+        );
+        assert_eq!(call.contains(':'), row_was_shown, "{call}");
+        assert!(r.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallStarted { tool, parent_tool_call_id: Some(_), .. } if tool == "webfetch"
+        )));
+    }
+}
+
 #[test]
 fn a_failed_inner_call_is_an_error_row_and_a_denied_tool_is_not_shown_at_all() {
     let r = run("codemode-failures");

@@ -47,7 +47,7 @@ def variant(label, pin):
             sid = s.session(model="fake-model", provider="fake-a", agent="writer")
             turn_tools(s, sid, "hello")
             text = json.dumps([r.get("body") for r in requests(rec) if r["tools"]][-1:])
-            out["automation_namespace_in_catalog"] = "tools.automation" in text
+            out["automation_namespace_in_catalog"] = "automation" in namespaces([r for r in requests(rec) if r["tools"]][-1].get("body"))
             out["instruction_marks_in_request"] = [m for m in ("GLOBALMARK", "WRITERMARK") if m in text]
     finally:
         srv.shutdown()

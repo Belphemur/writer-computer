@@ -8,12 +8,12 @@ writes `$OC_WORK/raw/global-<name>.json`, plus `fixtures/global-<name>.json` whe
 sets it). A result that still holds a local detail after scrubbing aborts the run. Words the Rust fixture check refuses are
 renamed (`credential` to `cred`: the context service of that name shows as `cred`).
 """
-import getpass, json, os, re, shutil, socket, sys, time
+import getpass, json, os, re, shutil, socket, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "shared", "capture")))
 import fake_model  # noqa: E402
-from oc import WORK, RAW, Server, free_port  # noqa: E402
+from oc import BIN, WORK, RAW, Server, free_port  # noqa: E402
 
 os.makedirs(WORK, exist_ok=True)
 NODE = shutil.which("node") or "node"
@@ -28,6 +28,13 @@ def fake(name, call=None, args=None, reply="ok", keep_body=True):
         os.remove(rec)
     srv, port = fake_model.start(rec, call=call, args=args, reply=reply, keep_body=keep_body)
     return srv, port, rec
+
+
+def version():
+    """What `opencode --version` prints, run like every server here: HOME and the XDG homes in the work folder. Even that
+    command opens a log file in OpenCode's data folder, so it must never see the user's."""
+    s = Server("version", cfg={}, global_config={})
+    return subprocess.run([BIN, "--version"], env=s.build_env(), cwd=s.cwd, capture_output=True, text=True, timeout=30).stdout.strip()
 
 
 def requests(rec):
@@ -62,7 +69,6 @@ def mcp_remote(url, disabled=None):
 class Remote:
     """A remote MCP server (mcp_server.cjs --remote 0) with its own marker; stop() kills only this process."""
     def __init__(self, name, marker):
-        import subprocess
         self.proc = subprocess.Popen([NODE, SRV, "--marker", marker, "--name", name, "--remote", "0"], stdout=subprocess.PIPE, text=True)
         self.port = int(self.proc.stdout.readline().split()[1])
         self.url = f"http://127.0.0.1:{self.port}/mcp"
@@ -170,6 +176,17 @@ def turn_tools(s, sid, text, timeout=60):
     return n, (e["type"] if e else "timeout")
 
 
+def namespaces(body):
+    """The Code Mode namespaces a request's instructions list: one `- <name>` line each (an MCP server is one), followed
+    by nothing, ` (<n> tools)` (up to 2.4) or ` // <description>`; a name's own tools are found with `search`."""
+    for m in (body or {}).get("messages", []):
+        text = m["content"] if isinstance(m.get("content"), str) else "\n".join(p.get("text", "") for p in m.get("content") or [])
+        if "\n## Namespaces\n" in text:
+            section = re.split(r"\n#+ ", text.split("\n## Namespaces\n", 1)[1], maxsplit=1)[0]
+            return re.findall(r"^- (.+?)(?: \(\d+ tools\)| //.*)?$", section, re.M)
+    return []
+
+
 def offered(rec, names=()):
     """What the last tool-bearing request offered: the tool names, and which of `names` (server names) the Code Mode
     catalog in the request lists."""
@@ -177,9 +194,8 @@ def offered(rec, names=()):
     if not reqs:
         return {"requests": 0}
     last = reqs[-1]
-    text = json.dumps(last.get("body") or {})
-    # under codemode the catalog in the instructions lists each connected server as "- <name> (<n> tools)"
-    return {"tools": sorted(last["tools"]), "catalog_servers": sorted(n for n in names if f"\\n- {n} (" in text)}
+    listed = namespaces(last.get("body"))
+    return {"tools": sorted(last["tools"]), "catalog_servers": sorted(n for n in names if n in listed)}
 
 
 def pids(path):

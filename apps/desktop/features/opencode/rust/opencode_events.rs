@@ -802,6 +802,9 @@ impl MapState {
                     // none for `shell`): show the command the server names in `resources`
                     if p.action == "shell" && !p.resources.is_empty() {
                         json!({ "command": p.resources.join("\n") })
+                    } else if p.action == WEB_FETCH && p.metadata.is_object() {
+                        // a fetch carries its method and URL as the metadata itself
+                        p.metadata.clone()
                     } else {
                         json!({ "resources": p.resources })
                     }
@@ -1137,9 +1140,19 @@ impl MapState {
 
 /// The one place OpenCode's `<server>_<tool>` spelling is made from codemode's `<server>.<tool>`
 /// (the spelling a direct call and a permission's action already use, and the table's MCP prefix).
+///
+/// A script reads a page with the global `fetch`, whose permission action is `webfetch`: the name of
+/// the tool it replaced in 2.7.0, and the table's row. The row of the call takes that name too, so
+/// the card finds its call and both read the same.
 fn inner_tool_name(tool: &str) -> String {
-    tool.replace('.', "_")
+    match tool {
+        "fetch" => WEB_FETCH.into(),
+        _ => tool.replace('.', "_"),
+    }
 }
+
+/// The permission action of a page fetched from a script, and the table's name for it.
+const WEB_FETCH: &str = "webfetch";
 
 /// OpenCode asks for the `edit` action when the inner tool is `write` or `apply_patch`;
 /// the table's edit tools are the ones that can answer that action.

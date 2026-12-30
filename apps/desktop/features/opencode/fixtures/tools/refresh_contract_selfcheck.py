@@ -185,6 +185,15 @@ class Compare(unittest.TestCase):
         self.assertTrue(any("missing in the new contract" in x for x in self.check(new)))
 
 
+class Differences(unittest.TestCase):
+    def test_the_reading_list_names_additions_removals_and_changed_values_with_their_place(self):
+        old = {"a": 1, "gone": True, "enum": ["x", "y"], "list": [{"k": 1}]}
+        new = {"a": 2, "enum": ["x", "z"], "list": [{"k": 1, "came": 3}]}
+        self.assertEqual(rc.differences(old, new), [
+            ".a: 1 -> 2", '.enum: added ["z"]; removed ["y"]', ".gone: removed", ".list[0].came: added 3"])
+        self.assertEqual(rc.differences(old, old), [])
+
+
 class Decide(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="oc-selfcheck-out-")

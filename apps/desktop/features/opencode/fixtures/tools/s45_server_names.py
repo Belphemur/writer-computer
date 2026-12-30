@@ -33,9 +33,8 @@ def run(name, codemode, code=None):
             time.sleep(1)
             reqs = [q for q in requests(rec) if q["tools"]]
             out["offered_tools_with_note_count"] = [t for t in (reqs[0]["tools"] if reqs else []) if "note_count" in t]
-            body = json.dumps(reqs[0].get("body") or {}) if reqs else ""
-            m = re.search(r"\\n- (.{0,40}?) \(3 tools\)\\n  - (tools[^(]{0,80})\(\)", body.replace("\\\\n", "\\n"))
-            out["catalog_entry"] = {"server_line": m.group(1), "first_tool": m.group(2)} if m else None
+            own = [x for x in namespaces(reqs[0].get("body")) if x not in ("automation", "opencode")] if reqs else []
+            out["catalog_entry"] = {"server_line": own[0], "first_tool": f"tools[{json.dumps(own[0])}].note_count"} if own else None
             out["asked"] = asked
             out["tool_results"] = [e["data"].get("content") for e in s.events[n:] if e["type"] == "session.tool.success" and e["data"].get("sessionID") == sid][:2]
             out["turn"] = end["type"] if end else "timeout"

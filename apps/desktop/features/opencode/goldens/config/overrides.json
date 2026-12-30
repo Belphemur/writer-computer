@@ -338,7 +338,7 @@
           "effect": "deny"
         },
         {
-          "action": "opencode_worktree_create",
+          "action": "opencode_api",
           "resource": "*",
           "effect": "deny"
         }

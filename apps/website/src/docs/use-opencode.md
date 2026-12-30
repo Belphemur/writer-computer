@@ -6,7 +6,7 @@ Writer's agent pane can chat with [OpenCode](https://opencode.ai) as well as Cla
 
 ## Requirements
 
-- `opencode` 2.6.4 or newer, installed. Writer follows the latest OpenCode release and asks you to update an older one. Writer looks on your `PATH`, your login shell's `PATH` and the usual install folders. If it isn't found, the card in the pane has **Choose binary…**.
+- `opencode` 2.7.0 or newer, installed. Writer follows the latest OpenCode release and asks you to update an older one. Writer looks on your `PATH`, your login shell's `PATH` and the usual install folders. If it isn't found, the card in the pane has **Choose binary…**.
 - A provider you signed in to once in a terminal: run `opencode auth login`. Writer never reads your credentials. With no login, a send fails with "Connect a provider".
 
 With OpenCode missing or switched off, Writer looks and works as before.
@@ -38,7 +38,7 @@ Three tier models set what sub-agents and automatic chat titles use. Blank means
 
 - **Ask before edit**: every edit, shell command and web fetch asks first. Reading is free.
 - **Auto-edit files**: edits in the chat's own session go through; shell commands still ask.
-- **Plan only**: read-only. The agent can read, search, look things up on the web and ask you questions. It writes nothing and runs no shell.
+- **Plan only**: read-only. The agent can read, search your vault and the web, and ask you questions. It writes nothing, runs no shell and can't open a web page.
 
 **Auto** works like Auto-edit files. **Don't ask** works like Ask before edit.
 
