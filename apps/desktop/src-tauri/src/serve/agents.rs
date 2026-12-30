@@ -1100,8 +1100,8 @@ SCRIPT
                 "opencode",
                 "upgrade",
                 OPENCODE_MIN,
-                "2.6.5",
-                "2.6.5",
+                "2.999.0",
+                "2.999.0",
             ),
         ] {
             // no-op: the updater exits 0 without touching the binary

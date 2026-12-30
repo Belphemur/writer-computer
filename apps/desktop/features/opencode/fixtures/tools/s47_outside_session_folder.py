@@ -9,7 +9,7 @@ variant the fake model makes one call; every ask is recorded (action, resources,
 `once`; then what happened to the file and how the turn ended.
 
 Results: `global-c11-outside-session-folder.json` (scrubbed by `gc_helpers.save`). Nothing here changes Writer."""
-import json, os, subprocess, sys, time
+import json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gc_helpers import *  # noqa: F403
 
@@ -71,9 +71,8 @@ def main():
     # a link to a FILE outside, placed directly in the temp folder: what is asked for a read of it?
     if not os.path.lexists(os.path.join(temp, "k")):
         os.symlink(os.path.join(outside, "secret.txt"), os.path.join(temp, "k"))
-    version = subprocess.run([os.environ.get("OPENCODE_BIN") or "opencode", "--version"], capture_output=True, text=True).stdout.strip()  # noqa: F405
     R = {"question": "C11: the asks of a file tool and a read-only shell command on a folder outside the session's directory",
-         "opencode_version": version, "variants": [
+         "opencode_version": version(), "variants": [
              variant("write a new file there", "write", {"path": new, "content": "beta\n"}, temp),
              variant("edit a file there", "edit", {"path": a, "oldString": "alpha", "newString": "gamma"}, temp),
              variant("read a file there", "read", {"path": a}, temp),

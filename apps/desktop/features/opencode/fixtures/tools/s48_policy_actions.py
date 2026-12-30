@@ -49,11 +49,11 @@ def variant(label, policies, reply):
 
 
 def main():
-    version = os.popen(f"{os.environ.get('OC_BIN') or 'opencode'} --version").read().strip()
     auto = P("experimental.tool.auto", "*", "allow")
     save_ = P("experimental.permission.save", "*", "allow")
     R = {"question": "C12: does a global policy of experimental.tool.auto or experimental.permission.save take Writer's cards away or save a rule Writer did not write?",
-         "opencode_version": version, "variants": [
+         "opencode_version": version(),  # noqa: F405
+         "variants": [
              variant("baseline, reply once", [], "once"),
              variant("baseline, reply always", [], "always"),
              variant("tool.auto allow, reply once", [auto], "once"),
