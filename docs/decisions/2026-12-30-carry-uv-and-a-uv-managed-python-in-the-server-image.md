@@ -52,7 +52,7 @@ Which Python:
 
 Chosen: **A1, B1 and C1**. The image has one pin, uv's, and Python follows from it.
 
-A uv release carries its list of CPython builds, with their checksums, inside the binary. `uv python install` with no version takes the newest stable one on that list. So with uv pinned by digest the Python is fixed too, and a Renovate update of the uv line moves both. For uv 0.14.0 that is CPython 3.15.3, the newest stable release on python.org on 2026-12-30. The pin is also what keeps the Python moving: the build cache (`type=gha`) keeps the layer of an unchanged instruction, so the install runs again exactly when the uv line above it changes.
+A uv release carries its list of CPython builds, with their checksums, inside the binary. `uv python install` with no version takes the newest stable one on that list. So with uv pinned by digest the Python is fixed too, and a Renovate update of the uv line moves both. For uv 0.14.0 that is CPython 3.15.3, the newest stable release on python.org on 2026-12-30. The pin is also what keeps the Python moving: the build cache (`type=gha`) keeps the layer of an unchanged instruction, so the install runs again when the uv line above it changes (or the base image or the packages before it).
 
 **What is in the image**
 
@@ -64,10 +64,11 @@ A uv release carries its list of CPython builds, with their checksums, inside th
 | uv's cache          | `/data/agents/home/.cache/uv` (uv's default from `HOME`)      | the agent's, made on first use   |
 | `uv tool` programs  | `/data/agents/bin` (`UV_TOOL_BIN_DIR`)                        | the agent's, already on its PATH |
 
-- Python is under `/usr` because both sandboxes already show `/usr` read-only to a script (`BWRAP_SYSTEM` in `policy.rs`, the read list in `landlock_sandbox.rs`), and `toolchain::prefix` accepts it. No Rust changes.
+- Python is under `/usr` because both sandboxes already show `/usr` read-only to a script (`BWRAP_SYSTEM` in `policy.rs`, the read list in `landlock_sandbox.rs`), and `toolchain::prefix` accepts it.
 - Ubuntu's `python3` is no longer installed, and no other package in the list depends on it. This matters: the sandbox makes its environments with `uv venv --python-preference system` (`pysandbox/run.rs`), which could choose `/usr/bin/python3`. On the built image it makes them from uv's Python.
 - `UV_PYTHON_DOWNLOADS=never` at run time. Otherwise a project that asks for an older Python would download it into the agent's home, and uv prefers a managed Python to the one on PATH, so later runs would silently use the older one. A `uv run` that needs another version gets uv's own error, which names the setting; `uv python install` fails on the read-only folder.
-- `UV_TLS_CA_STORE=system`: uv trusts what Git and curl trust in the image.
+- `UV_TLS_CA_STORE=system`: uv trusts what Git and curl trust in the image. The sandbox builds the environment of its own uv runs from nothing, so `network_vars` (`pysandbox/run.rs`) lets this variable through beside the proxy and certificate ones.
+- A script finds `python3` by name wherever its interpreter is: a run's `PATH` starts with the interpreter's own folder, also when it runs on Python without uv (a skill update's script). Before, that run had `/usr/bin:/bin` only, where the image has no Python.
 
 **How it moves.** Renovate reads the `COPY --from` line with its default `dockerfile` manager and opens an update in the repository's weekly window (Monday, 05:00 to 09:00 UTC). The new CI job `server-image` builds the Dockerfile's `runtime` stage, which needs no Writer binary, and runs the programs as both users. Green merges it, the push rebuilds `:dev`, and the next release tag carries it. A new CPython reaches the image once a uv release lists it.
 
@@ -79,8 +80,8 @@ The image also gets `openssh-client`. The maintainer, on 2026-12-30: "SSH agent 
 
 What this record fixes for it:
 
-- The image ships no SSH configuration of its own. OpenSSH's defaults ask before trusting an unknown host, which fails when nobody can answer, and forward no agent. `verify-container.sh` reads the effective values and refuses an image that differs. No agent process is started.
-- `ssh-keysign` loses its setuid bit. It serves host-based authentication, which nothing here uses.
+- OpenSSH's defaults are in force for every host: ask before trusting an unknown one, which fails when nobody can answer, and forward no agent. The image adds no setting and removes one: systemd's `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`, which turns host key checking off for names like `vsock/2`. `verify-container.sh` reads the effective values, for such names too, and refuses an image that differs. No agent process is started.
+- `ssh-keysign` loses its setuid bit. It serves host-based authentication, which nothing here uses. `ssh-agent` stays setgid `_ssh`, as Ubuntu ships it.
 
 What it proposes, and does not build:
 
@@ -92,6 +93,7 @@ What it proposes, and does not build:
 - Good, because a script on a server can use packages, and a skill with a `# /// script` block runs as it does on the desktop.
 - Good, because there is one version to read and one line to update.
 - Bad, because the image grows. Measured on a local amd64 build: uv 44 MB and CPython 128 MB on disk (its standard library is compiled to bytecode in the build, because no user of the image may write it later), about 62 MB of the download. Ubuntu's Python, 25 MB, goes; the SSH client adds 4 MB. The two steps add about 3 seconds to the build.
+- Bad, because uv calls `--default`, which makes the `python3` and `python` links, experimental. If it changes, the `server-image` job fails.
 - Bad, because the build downloads CPython from GitHub. uv checks its checksum; a failed download fails the build, and no image is pushed.
 - Bad, because a new minor Python (3.16) arrives like any other update. A package without wheels for it yet then fails to install, as the sandbox builds nothing from source. If that hurts, install the earlier minor by name in the Dockerfile until the wheels exist.
 - Bad, because a `uv tool` environment the agent made breaks on a new minor Python and is reinstalled with `uv tool upgrade --all --reinstall`. A patch update does not break it: uv links environments through a folder named after the minor version. The sandbox rebuilds its own environments (`envs::ready`).
@@ -102,6 +104,7 @@ What it proposes, and does not build:
 - **Affected paths**:
   - `packaging/docker/Dockerfile`: a `runtime` stage with everything but Writer's files, then the final stage. The uv `COPY`, the Python install, the four `UV_*` variables, `openssh-client` in and `python3` out.
   - `packaging/docker/verify-container.sh`: `programs_probe` (runs in the image, one line of facts), `assert_programs` (judges it), `verify_programs` (both users), the `--programs <image>` mode, and fixtures for all of it in `--self-check`.
+  - `apps/desktop/src-tauri/src/pysandbox/run.rs`: the certificate variable and the run's `PATH` above, each with a test.
   - `.github/workflows/ci.yml`: the job `server-image`, in the gate's `needs`.
   - `renovate.json5`: comments only. The default managers, the weekly schedule and the automerge already apply.
   - `apps/desktop/tests/release-script.test.ts`: pins the form of the uv line, that no Python version is named, and the CI job.
@@ -119,9 +122,10 @@ What it proposes, and does not build:
   - `uv --version` and `uvx --version` run;
   - `python3` is under `UV_PYTHON_INSTALL_DIR`, is 3.15 or newer, imports `ctypes`, `lzma`, `sqlite3` and `ssl`, and there is no `/usr/bin/python3`;
   - `uv run --offline --no-project python -c 'print(1)'` prints 1;
+  - the sandbox's own calls work: `uv venv --python-preference system` makes an environment on that Python, and `uv pip install --no-build` puts a wheel in it;
   - a request for Python 3.12 is refused by the setting;
-  - neither user can write `uv`, `uvx` or anything in the Python folder;
-  - `ssh`, `ssh-keygen`, `ssh-keyscan` and `ssh-agent` run, and `ssh -G` reports host key checking on and agent forwarding off.
+  - neither user can write `uv`, `uvx`, anything in the Python folder, or the folders they are in;
+  - `ssh`, `ssh-keygen`, `ssh-keyscan` and `ssh-agent` run, `ssh-keysign` is not setuid, and `ssh -G` reports host key checking on and agent forwarding off, also for a `vsock%2` name.
 - [ ] `verify-container.sh <image>` on the whole image passes, with those checks and with the agent's uv cache and tool folder in its own folders.
 - [x] `git grep -n "python3" packaging/docker/Dockerfile` finds comments only, and the Dockerfile names no Python version.
 - [x] The CI gate needs `server-image`, and `apps/desktop/tests/release-script.test.ts` passes.

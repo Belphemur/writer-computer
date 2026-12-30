@@ -42,7 +42,9 @@ RUN apt-get update \
         util-linux \
     && rm -rf /var/lib/apt/lists/* \
     # setuid root, and only for host-based authentication, which nothing here uses
-    && chmod u-s /usr/lib/openssh/ssh-keysign
+    && chmod u-s /usr/lib/openssh/ssh-keysign \
+    # systemd's ssh settings turn host key checking off for its own kinds of host (`vsock/…`)
+    && rm -f /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf
 
 # uv and its Python (ADR 2026-12-30-carry-uv-and-a-uv-managed-python-in-the-server-image). uv's
 # version is the one pin: each uv release carries its own list of CPython builds, so Renovate's

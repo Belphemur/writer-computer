@@ -151,15 +151,54 @@ run=$(uv run --offline --no-project python -c 'print(1)' 2>/dev/null)
 # not offline: a download must be refused by the setting, which asks the network nothing
 second=allowed
 case "$(uv run --no-project --python 3.12 python -V 2>&1)" in *"set to 'never'"*) second=refused ;; esac
-writable=$(find "$(command -v uv)" "$(command -v uvx)" "$UV_PYTHON_INSTALL_DIR" ! -type l \
-  -exec sh -c 'for f; do if [ -w "$f" ]; then echo "$f"; fi; done' sh {} + | head -n 1)
-config=$(ssh -G host.invalid 2>/dev/null)
-option() { printf '%s\n' "$config" | sed -n "s/^$1 //p"; }
-printf 'uid=%s uv=%s uvx=%s python=%s managed=%s other=%s modules=%s run=%s second=%s writable=%s ssh=%s keygen=%s keyscan=%s agent=%s hostkeys=%s forward=%s\n' \
+# the calls the sandbox makes (`build_env` in pysandbox/run.rs), with its variables: an environment
+# on the image's Python, and a package in it, here a wheel made on the spot
+sandbox_uv() {
+  UV_CACHE_DIR="$tmp/cache" UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=clone \
+    UV_NO_PROGRESS=1 uv "$@" >/dev/null 2>&1
+}
+venv=FAIL
+pip=FAIL
+if sandbox_uv venv "$tmp/venv" --python-preference system --offline; then
+  case "$("$tmp/venv/bin/python" -c 'import sys; print(sys.base_prefix)' 2>/dev/null)" in
+    "$UV_PYTHON_INSTALL_DIR"/*) venv=ok ;;
+  esac
+fi
+wheel="$tmp/writer_probe-1-py3-none-any.whl"
+python3 -c 'import sys, zipfile
+info = "writer_probe-1.dist-info/"
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("writer_probe.py", "answer = 1\n")
+    z.writestr(info + "METADATA", "Metadata-Version: 2.1\nName: writer-probe\nVersion: 1\n")
+    z.writestr(info + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    z.writestr(info + "RECORD", "")' "$wheel" 2>/dev/null
+echo "$wheel" > "$tmp/requirements.txt"
+if sandbox_uv pip install --python "$tmp/venv/bin/python" --no-build --offline -r "$tmp/requirements.txt" &&
+  [ "$("$tmp/venv/bin/python" -c 'import writer_probe; print(writer_probe.answer)' 2>/dev/null)" = 1 ]; then
+  pip=ok
+fi
+# the folders too: who may write one may replace what is in it
+bin=$(dirname "$(command -v uv)")
+share=$(dirname "$UV_PYTHON_INSTALL_DIR")
+writable=$({
+  for d in "$bin" "$share" "$(dirname "$share")"; do if [ -w "$d" ]; then echo "$d"; fi; done
+  find "$bin/uv" "$bin/uvx" "$UV_PYTHON_INSTALL_DIR" ! -type l \
+    -exec sh -c 'for f; do if [ -w "$f" ]; then echo "$f"; fi; done' sh {} +
+} | head -n 1)
+# with no host it prints its usage and fails, and asks the network nothing
+keyscan=FAIL
+case "$(ssh-keyscan 2>&1)" in "usage: ssh-keyscan"*) keyscan=ok ;; esac
+keysign=plain
+if [ -u /usr/lib/openssh/ssh-keysign ]; then keysign=setuid; fi
+# what ssh would do for a host and for the names systemd has its own settings for: every different
+# answer, so one that is off shows
+config=$(for h in host.invalid vsock%2 unix/x machine/x; do ssh -G "$h" 2>/dev/null; done)
+option() { printf '%s\n' "$config" | sed -n "s/^$1 //p" | sort -u | tr '\n' ',' | sed 's/,$//'; }
+printf 'uid=%s uv=%s uvx=%s python=%s managed=%s other=%s modules=%s run=%s venv=%s pip=%s second=%s writable=%s ssh=%s keygen=%s keyscan=%s agent=%s keysign=%s hostkeys=%s forward=%s\n' \
   "$(id -u)" "$(works uv --version)" "$(works uvx --version)" "$python" "$managed" "$other" \
-  "$(works python3 -c 'import ctypes, lzma, sqlite3, ssl')" "$run" "$second" "${writable:-none}" \
+  "$(works python3 -c 'import ctypes, lzma, sqlite3, ssl')" "$run" "$venv" "$pip" "$second" "${writable:-none}" \
   "$(works ssh -V)" "$(works ssh-keygen -q -t ed25519 -N '' -f "$tmp/throwaway")" \
-  "$(works command -v ssh-keyscan)" "$(works ssh-agent true)" \
+  "$keyscan" "$(works ssh-agent true)" "$keysign" \
   "$(option stricthostkeychecking)" "$(option forwardagent)"
 PROBE
 }
@@ -170,8 +209,8 @@ PYTHON_FLOOR=3.15
 # Usage: assert_programs <uid> <the line of programs_probe>
 assert_programs() {
   version=
-  for want in "uid=$1" uv=ok uvx=ok managed=yes other=none modules=ok run=1 second=refused writable=none \
-    ssh=ok keygen=ok keyscan=ok agent=ok forward=no; do
+  for want in "uid=$1" uv=ok uvx=ok managed=yes other=none modules=ok run=1 venv=ok pip=ok \
+    second=refused writable=none ssh=ok keygen=ok keyscan=ok agent=ok keysign=plain forward=no; do
     case " $2 " in
       *" $want "*) ;;
       *) fail "the image's programs as uid $1: expected $want in '$2'" ;;
@@ -381,7 +420,7 @@ $good_opencode"
       fail "self-check: the offset '$offset' passed"
     fi
   done
-  good_programs='uid=1000 uv=ok uvx=ok python=3.15 managed=yes other=none modules=ok run=1 second=refused writable=none ssh=ok keygen=ok keyscan=ok agent=ok hostkeys=ask forward=no'
+  good_programs='uid=1000 uv=ok uvx=ok python=3.15 managed=yes other=none modules=ok run=1 venv=ok pip=ok second=refused writable=none ssh=ok keygen=ok keyscan=ok agent=ok keysign=plain hostkeys=ask forward=no'
   assert_programs 1000 "$good_programs"
   # without `sed`: these are many, and a program start is slow on a Mac
   edited() { printf '%s %s %s' "${good_programs%% "$1" *}" "$2" "${good_programs#* "$1" }"; }
@@ -393,8 +432,10 @@ $good_opencode"
   fi
   for edit in uv=ok:uv=FAIL uvx=ok:uvx=FAIL python=3.15:python=3.9 python=3.15:python= \
     managed=yes:managed=no other=none:other=found modules=ok:modules=FAIL run=1:run= \
+    venv=ok:venv=FAIL pip=ok:pip=FAIL writable=none:writable=/usr/local/bin keysign=plain:keysign=setuid \
     second=refused:second=allowed writable=none:writable=/usr/local/bin/uv ssh=ok:ssh=FAIL \
-    keygen=ok:keygen=FAIL keyscan=ok:keyscan=FAIL agent=ok:agent=FAIL hostkeys=ask:hostkeys=no \
+    keygen=ok:keygen=FAIL keyscan=ok:keyscan=FAIL agent=ok:agent=FAIL hostkeys=ask:hostkeys=false \
+    hostkeys=ask:hostkeys=ask,false \
     hostkeys=ask:hostkeys=accept-new hostkeys=ask:hostkeys=; do
     if (assert_programs 1000 "$(edited "${edit%%:*}" "${edit#*:}")") 2>/dev/null; then
       fail "self-check: broken programs fixture '$edit' passed"
@@ -414,7 +455,13 @@ $good_opencode"
   fi
   skills_tmp=$(mktemp -d)
   probe_tmp=$(mktemp -d)
-  trap 'rm -rf "$skills_tmp" "$probe_tmp"' EXIT INT TERM
+  hang_tmp=
+  self_check_cleanup() {
+    # a check that fails while its folders are read-only leaves them behind otherwise
+    chmod -R u+w "$probe_tmp"
+    rm -rf "$skills_tmp" "$probe_tmp" ${hang_tmp:+"$hang_tmp"}
+  }
+  trap self_check_cleanup EXIT INT TERM
   mkdir -p "$skills_tmp/sub"
   printf 'skill\n' > "$skills_tmp/SKILL.md"
   chmod 0755 "$skills_tmp" "$skills_tmp/sub"
@@ -499,33 +546,39 @@ MODES
   [ "$git" = "FAIL" ] || fail "self-check: a missing repository passed the Git probe"
   # The programs probe itself, over one stand-in with every name (macOS checks each new program at
   # its first start, which takes seconds): what the probe reports is what the programs do.
-  tools="$probe_tmp/tools"
-  mkdir -p "$tools" "$probe_tmp/pythons/cpython"
+  tools="$probe_tmp/usr/bin"
+  pythons="$probe_tmp/usr/share/uv/python"
+  mkdir -p "$tools" "$pythons/cpython"
   cat > "$tools/uv" <<'FAKE'
 #!/bin/sh
 case "${0##*/} $*" in
   "uv run --offline"*) echo 1 ;;
+  "uv venv "*) mkdir -p "$2/bin" && ln -s "$0" "$2/bin/python" ;;
+  "python "*base_prefix*) echo "$UV_PYTHON_INSTALL_DIR/cpython" ;;
+  "python "*writer_probe*) echo 1 ;;
   "uv run --no-project"*) echo "hint: Python downloads are set to 'never'" >&2; exit 2 ;;
   "python3 "*version_info*) echo 3.15 ;;
   "python3 "*base_prefix*) echo "$UV_PYTHON_INSTALL_DIR/cpython" ;;
+  "ssh-keyscan ") echo 'usage: ssh-keyscan [-46cDHqv]' >&2; exit 1 ;;
   "ssh -G"*) echo 'stricthostkeychecking ask'; echo 'forwardagent no' ;;
 esac
 FAKE
   for tool in uvx python3 ssh ssh-keygen ssh-keyscan ssh-agent; do ln -s uv "$tools/$tool"; done
-  chmod 0555 "$tools/uv" "$probe_tmp/pythons/cpython" "$probe_tmp/pythons"
+  chmod 0755 "$tools/uv"
+  chmod -R a-w "$probe_tmp/usr"
   probe_programs() {
-    PATH="$tools:$PATH" UV_PYTHON_INSTALL_DIR="$probe_tmp/pythons" \
+    PATH="$tools:$PATH" UV_PYTHON_INSTALL_DIR="$pythons" \
       DISTRO_PYTHON="$probe_tmp/none" sh -c "$(programs_probe)"
   }
   # root may write a read-only file, so there the probe rightly names one
   if [ "$(id -u)" != 0 ]; then
     assert_programs "$(id -u)" "$(probe_programs)"
   fi
-  chmod 0755 "$tools/uv" "$probe_tmp/pythons" "$probe_tmp/pythons/cpython"
-  printf 'exit 1\n' > "$tools/uv"
+  chmod -R u+w "$probe_tmp/usr"
+  printf 'echo "error while loading shared libraries" >&2\nexit 127\n' > "$tools/uv"
   case "$(probe_programs)" in
-    *" uv=FAIL "*" second=allowed writable=$tools/uv ssh=FAIL "*) ;;
-    *) fail "self-check: a uv that cannot run and can be written passed the probe" ;;
+    *" uv=FAIL uvx=FAIL "*" venv=FAIL pip=FAIL second=allowed writable=$tools ssh=FAIL keygen=FAIL keyscan=FAIL agent=FAIL "*) ;;
+    *) fail "self-check: programs that cannot start, in a folder the user can write, passed the probe" ;;
   esac
   # The fakes are valid scripts, and the fake installer leaves the program where the vendors do:
   # under HOME, behind a folder of its owner only.
@@ -542,7 +595,6 @@ FAKE
     fail "self-check: the fake installer left its folder open to the host"
   # B2 fixture: a pid that is gone passes the hang-clear check; a live pid fails it.
   hang_tmp=$(mktemp -d)
-  trap 'rm -rf "$skills_tmp" "$probe_tmp" "$hang_tmp"' EXIT INT TERM
   sh -c 'echo $$ > "'"$hang_tmp"'/hang.pid"'
   check_hang_pid() {
     if [ -d /proc/self ]; then [ ! -d "/proc/$1" ]; else ! kill -0 "$1" 2>/dev/null; fi

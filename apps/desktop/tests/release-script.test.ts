@@ -990,11 +990,12 @@ describe("server image container verification", () => {
     }
   }, 30_000);
 
-  // it starts many short programs, which is slow on a Mac
+  // It starts some hundreds of short programs: seconds on Linux, minutes on a Mac (about 250 ms a
+  // start, 252 s measured with other builds running).
   test("the container script self-check passes (and fails on broken fixtures)", () => {
     const script = join(ROOT, "packaging/docker/verify-container.sh");
     expect(execFileSync("sh", [script, "--self-check"], { encoding: "utf8" })).toContain(
       "verify-container self-check",
     );
-  }, 180_000);
+  }, 600_000);
 });

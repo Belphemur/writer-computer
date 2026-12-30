@@ -2490,6 +2490,39 @@ mod fake {
         drop(servers);
     }
 
+    /// The install trusts the certificates the machine chose for uv (the server image: the system's);
+    /// an index URL, which can hold a password, stays out, and the script sees neither.
+    #[test]
+    fn an_install_uses_the_certificate_store_chosen_for_uv() {
+        let rig = Rig::new();
+        let (inner, _) = fake_uv(&rig);
+        let seen = rig.tools.path().join("env.log");
+        let uv = executable(
+            rig.tools.path(),
+            "uv-env",
+            &format!("env >> {}\nexec {} \"$@\"", seen.display(), inner.display()),
+        );
+        let find = move |n: &str| (n == "uv").then(|| uv.clone());
+        let sb = Recording::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.env.extend([
+            ("UV_TLS_CA_STORE".into(), "system".into()),
+            (
+                "UV_INDEX_URL".into(),
+                "https://u:p@index.test/simple".into(),
+            ),
+        ]);
+        let req = Request {
+            dependencies: "requests".into(),
+            ..request("env")
+        };
+        let r = run(&ctx, &req).unwrap();
+        let installs = fs::read_to_string(&seen).unwrap();
+        assert_eq!(installs.matches("UV_TLS_CA_STORE=system\n").count(), 2);
+        assert!(!installs.contains("UV_INDEX_URL"), "{installs}");
+        assert!(!r.stdout.contains("UV_"), "{}", r.stdout);
+    }
+
     #[test]
     fn with_uv_the_environment_is_built_once_with_wheels_only_and_reused() {
         let rig = Rig::new();
