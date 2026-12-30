@@ -530,6 +530,7 @@ fn network_vars(env: &[(String, String)]) -> Vec<(String, String)> {
         "all_proxy",
         "ssl_cert_file",
         "ssl_cert_dir",
+        "uv_tls_ca_store",
     ];
     env.iter()
         .filter(|(k, _)| NAMES.contains(&k.to_ascii_lowercase().as_str()))
@@ -1411,11 +1412,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         env.extend(grant_env.iter().cloned());
         // the one place a secret enters a run: the script's own environment, after the install phase
         env.extend(values.0.iter().cloned());
-        let bin = match &chosen {
-            Toolchain::Uv(_) => format!("{}:", lossy(python.parent().unwrap_or(Path::new("/")))),
-            Toolchain::Python(_) => String::new(),
-        };
-        env.push(pair("PATH", format!("{bin}/usr/bin:/bin")));
+        // the interpreter's own folder first, so a script that starts `python3` gets the one it runs
+        // on: it need not be in `/usr/bin` (the server image has none there)
+        let bin = lossy(python.parent().unwrap_or(Path::new("/")));
+        env.push(pair("PATH", format!("{bin}:/usr/bin:/bin")));
         // the system tool stubs (`xcrun`) look here instead of asking where the tools are
         if Path::new("/Library/Developer/CommandLineTools").is_dir() {
             env.push(pair("DEVELOPER_DIR", "/Library/Developer/CommandLineTools"));
