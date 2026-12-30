@@ -4,31 +4,36 @@
 //! with the feature: with no chat and no settings page there is no process (spec
 //! `SPECs/opencode-backend-spec.md` section 5, "Start").
 //!
-//! The one owner of the Tauri-facing facts the pure server needs: where the program is (the
-//! user's own path, else the usual search), the app data folder (config file, the empty config
-//! home of the fallback, shell wrapper), the environment (the login shell's `PATH` with the `writer` launcher folder
-//! first, and the user's `SHELL`, which the server hands to its wrapper). Everything it starts
+//! The one owner of the facts of the host (`Host`: the desktop app or a Writer server) the pure
+//! server needs: where the program is (the user's own path, else the usual search), the folder of
+//! the files the server reads (`ChildFiles`: config file, the empty config home of the fallback,
+//! shell wrapper, plugin), the environment (the login shell's `PATH` with the `writer` launcher
+//! folder first, and the user's `SHELL`, which the server hands to its wrapper; on a Writer server
+//! the agents' own folders, with the user they run as). Everything it starts
 //! lives in the feature's scope: the runtime threads and the child through the scope's
 //! `Spawner`, the state itself through `scope.manage`.
 
 use super::client::{Client, Io, SHORT};
 use super::config::{self, ConfigInput};
+use super::models::OpencodeModel;
 use super::opencode_api as api;
 use super::server::{
     Launcher, OpencodeServer, ProcessLauncher, ServerSettings, ServerWaits, Stored,
-    CONFIG_HOME_NAME, SHELL_WRAPPER_NAME,
+    CONFIG_HOME_NAME, FOLDER, SHELL_WRAPPER_NAME,
 };
 use crate::agent::binary::{self, Program};
 use crate::agent::pending_delete::PendingDeletes;
 use crate::agent::{cli_launcher, env};
+use crate::cli::mcp;
 use crate::features::scope::Spawner;
-use crate::features::{host_list, host_text, TauriHost};
+use crate::features::{host_list, host_text, Host, HostKind};
+use crate::spawn_identity::ChildFiles;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use std::time::Duration;
 
 /// The program every window runs.
 pub const PROGRAM: Program = Program {
@@ -41,7 +46,7 @@ pub const MODELS_EVENT: &str = "opencode:models-updated";
 /// The setting with the user's own path to it.
 pub const BINARY_SETTING: &str = "agent.opencode.binary-path";
 
-pub(super) type Env = Arc<dyn Fn(Option<&Path>) -> Vec<(String, String)> + Send + Sync>;
+pub(super) type Env = Arc<dyn Fn(Option<&Path>, &Path) -> Vec<(String, String)> + Send + Sync>;
 
 struct Entry {
     root: PathBuf,
@@ -50,14 +55,14 @@ struct Entry {
 }
 
 /// The servers of the started feature, by window label.
-pub struct Servers<R: Runtime> {
-    app: AppHandle<R>,
+pub struct Servers {
+    host: Arc<dyn Host>,
     spawner: Spawner,
-    /// The app data folder: Writer's config, empty config home and shell wrapper live below it,
-    /// the `writer` launcher next to them. `None` when the app has none (no server can start).
+    /// The app data folder: what the server reads lives below it, or in the folder its user only
+    /// reads (`ChildFiles`). `None` when the host has none (no server can start).
     app_data: Option<PathBuf>,
     launcher: Arc<dyn Launcher>,
-    /// The environment of a server, given the folder of the `writer` launcher.
+    /// The environment of a server, given the folder of the `writer` launcher and the vault.
     env: Env,
     entries: Mutex<HashMap<String, Entry>>,
     stopped: AtomicBool,
@@ -71,31 +76,38 @@ pub struct Servers<R: Runtime> {
 /// The vault's stable name (config file, pending deletes): `agent::pending_delete::vault_id`.
 pub use crate::agent::pending_delete::vault_id;
 
-impl<R: Runtime> Servers<R> {
-    pub fn new(app: AppHandle<R>, spawner: Spawner) -> Self {
-        let app_data = app.path().app_data_dir().ok();
+impl Servers {
+    pub fn new(host: Arc<dyn Host>, spawner: Spawner) -> Self {
+        let app_data = host.app_data_dir();
         let launcher = Arc::new(ProcessLauncher::new(spawner.clone()));
         // the login shell's PATH with the launcher's folder first, and the user's own SHELL (the
-        // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets;
-        // on the host the spawn identity pins the agent dirs and adds /data/agents/bin
-        let ident_spawner = spawner.clone();
-        let env: Env = Arc::new(move |launcher| {
-            env::current_with(ident_spawner.identity().as_deref(), &[], launcher)
+        // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets,
+        // with the vault `writer` reaches from any folder; on a Writer server the spawn identity
+        // pins the agents' folders
+        let env_spawner = spawner.clone();
+        let env: Env = Arc::new(move |launcher, root| {
+            let mut env = env::for_chat(&env_spawner, &[], launcher, root);
+            // on a Writer server every `writer` below OpenCode (its MCP server, its shell) knows
+            // whose it is: the tools it cannot have there are the CLI's one rule (`mcp::cut_off`)
+            if HostKind::running() == HostKind::Host {
+                env.push((mcp::NATIVE_ENV.into(), mcp::NATIVE_CHAT_BOUND.into()));
+            }
+            env
         });
-        Self::with(app, spawner, launcher, app_data, env)
+        Self::with(host, spawner, launcher, app_data, env)
     }
 
     /// The servers with the launcher and the data folder given (tests bring a fake OpenCode and a
     /// temporary folder).
     pub(super) fn with(
-        app: AppHandle<R>,
+        host: Arc<dyn Host>,
         spawner: Spawner,
         launcher: Arc<dyn Launcher>,
         app_data: Option<PathBuf>,
         env: Env,
     ) -> Self {
         Self {
-            app,
+            host,
             spawner,
             launcher,
             env,
@@ -113,19 +125,14 @@ impl<R: Runtime> Servers<R> {
         &self.spawner
     }
 
-    /// The desktop's host, for the one reader of the settings (`features::host_text`).
-    pub fn host(&self) -> TauriHost<R> {
-        TauriHost::for_workspace(&self.app)
-    }
-
-    #[cfg(test)]
-    pub fn app(&self) -> &AppHandle<R> {
-        &self.app
+    /// The host, for the one reader of the settings (`features::host_text`).
+    pub fn host(&self) -> &Arc<dyn Host> {
+        &self.host
     }
 
     /// A setting of the window as a string (`None` when unset or blank).
     pub fn setting(&self, label: &str, key: &str) -> Option<String> {
-        host_text(&self.host(), label, key)
+        host_text(&*self.host, label, key)
     }
 
     /// The program: the user's own path, else the usual search. Blocking (login shell).
@@ -216,13 +223,16 @@ impl<R: Runtime> Servers<R> {
             .app_data
             .clone()
             .ok_or("Writer has no data folder to keep OpenCode's files in")?;
-        let home = app_data.join("opencode");
+        let identity = self.spawner.identity();
+        let files = ChildFiles::new(identity.as_deref(), &app_data)?;
+        let home = files.dir().join(FOLDER);
         let settings = ServerSettings {
             program: program.to_path_buf(),
             root: root.to_path_buf(),
             config_file: home.join(format!("{}.json", vault_id(root))),
             config_home: home.join(CONFIG_HOME_NAME),
             shell_wrapper: home.join(SHELL_WRAPPER_NAME),
+            files,
             app_data: app_data.clone(),
             waits: ServerWaits::default(),
         };
@@ -231,33 +241,25 @@ impl<R: Runtime> Servers<R> {
         let vault = vault_id(root);
         // the folder with the `writer` launcher goes first on the server's PATH, so the agent's
         // shell finds the `writer` command the managed skills name
-        let launcher = cli_launcher::shared_dir(&app_data);
+        let launcher = cli_launcher::dir_for(identity.as_deref(), &app_data);
         let inherit = Arc::clone(&self.env);
         let vault_root = root.to_path_buf();
-        let host_settings = self.spawner.settings_snapshot().map(Path::to_path_buf);
         let server = OpencodeServer::new(
             io,
             Arc::clone(&self.launcher),
             settings,
-            Box::new(move || {
-                let env = inherit(launcher.as_deref());
-                // `writer` is on the PATH: it reaches this vault from any folder
-                match launcher {
-                    Some(_) => env::with_vault(env, &vault_root, host_settings.as_deref()),
-                    None => env,
-                }
-            }),
+            Box::new(move || inherit(launcher.as_deref(), &vault_root)),
         );
         // the user's switches, read at every write of the config (a switch applies at the next one)
-        let (host, label) = (self.host(), label.to_string());
+        let (host, label) = (Arc::clone(&self.host), label.to_string());
         server.on_switches(Arc::new(move || Stored {
-            mcp_on: host_list(&host, &label, config::MCP_SWITCHES.setting),
-            providers_off: host_list(&host, &label, config::PROVIDERS_OFF_SETTING),
+            mcp_on: host_list(&*host, &label, config::MCP_SWITCHES.setting),
+            providers_off: host_list(&*host, &label, config::PROVIDERS_OFF_SETTING),
         }));
         // the settings page reads the models again when the server says they changed
-        let app = self.app.clone();
+        let host = Arc::clone(&self.host);
         server.on_models_changed(Box::new(move || {
-            let _ = app.emit(MODELS_EVENT, ());
+            host.emit(MODELS_EVENT, serde_json::Value::Null);
         }));
         // what this vault is owed from before (the sessions of chats deleted while no server ran)
         server.on_up(Box::new(move |client| {
@@ -347,6 +349,38 @@ impl<R: Runtime> Servers<R> {
         self.entries.lock().get(label)?.server.global_config()
     }
 
+    /// The models of the window's server (`commands::opencode_models`). Starts it. Blocking.
+    pub fn models(&self, label: &str, root: &Path) -> Result<Vec<OpencodeModel>, String> {
+        let server = self.ensure_up(label, root)?;
+        let client = server.connection().ok_or("OpenCode is not running")?.client;
+        server
+            .io()
+            .call(
+                async move {
+                    let mut rows = Vec::new();
+                    for attempt in 0..16 {
+                        if attempt > 0 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        let Ok(models) = client.get(&api::MODELS, &[]).await else {
+                            continue;
+                        };
+                        let providers = client
+                            .get(&api::PROVIDERS, &[])
+                            .await
+                            .unwrap_or(serde_json::Value::Null);
+                        rows = super::models::from_replies(&models, &providers);
+                        if !rows.is_empty() {
+                            break;
+                        }
+                    }
+                    rows
+                },
+                Duration::from_secs(12),
+            )
+            .ok_or_else(|| "OpenCode did not answer".to_string())
+    }
+
     /// The provider tabs of the window's server: its providers and the ones switched off.
     /// Starts it. Blocking.
     pub fn providers(
@@ -356,7 +390,7 @@ impl<R: Runtime> Servers<R> {
     ) -> Result<Vec<super::models::ProviderRow>, String> {
         let server = self.ensure_up(label, root)?;
         let client = server.connection().ok_or("OpenCode is not running")?.client;
-        let off = host_list(&self.host(), label, config::PROVIDERS_OFF_SETTING);
+        let off = host_list(&*self.host, label, config::PROVIDERS_OFF_SETTING);
         let asked = off.clone();
         let (names, key) = (Arc::clone(&self.provider_names), label.to_string());
         server
@@ -367,7 +401,7 @@ impl<R: Runtime> Servers<R> {
                     let mut rows = Vec::new();
                     for attempt in 0..8 {
                         if attempt > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
                         }
                         let reply = client.get(&api::PROVIDERS, &[]).await?;
                         rows = super::models::provider_rows(
@@ -381,7 +415,7 @@ impl<R: Runtime> Servers<R> {
                     }
                     Ok::<_, super::client::ApiError>(rows)
                 },
-                std::time::Duration::from_secs(12),
+                Duration::from_secs(12),
             )
             .ok_or("OpenCode did not answer")?
             .map_err(|_| "OpenCode could not list its providers".to_string())

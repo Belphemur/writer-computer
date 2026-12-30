@@ -261,9 +261,15 @@ pub fn child_readable_dir(
     data_dir: &Path,
 ) -> Result<PathBuf, String> {
     let dir = child_readable_root(identity, data_dir);
-    let Some(identity) = identity else {
-        return Ok(dir.to_path_buf());
-    };
+    if let Some(identity) = identity {
+        own_folder(dir, identity.gid)?;
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Makes `dir` when it is missing and leaves it the host's own: 0750 with the group `gid`, so the
+/// agent enters it and changes nothing in it.
+fn own_folder(dir: &Path, gid: u32) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("the agents' shared folder ({})", e.kind());
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => {}
@@ -284,10 +290,75 @@ pub fn child_readable_dir(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{chown, PermissionsExt};
-        chown(dir, None, Some(identity.gid)).map_err(failed)?;
+        chown(dir, None, Some(gid)).map_err(failed)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)).map_err(failed)?;
     }
-    Ok(dir.to_path_buf())
+    #[cfg(not(unix))]
+    let _ = gid;
+    Ok(())
+}
+
+/// The files one program of Writer's is started with, in [`child_readable_dir`]: where they go and
+/// the modes that let the child read them. With an identity the child is another user, so a file is
+/// open to its group and a folder made here is never left to the umask; without one the child is the
+/// user, and nobody else reads them.
+#[derive(Debug, Clone)]
+pub struct ChildFiles {
+    dir: PathBuf,
+    /// The agent's group, when the child runs as another user.
+    gid: Option<u32>,
+}
+
+impl ChildFiles {
+    pub fn new(identity: Option<&SpawnIdentity>, data_dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            dir: child_readable_dir(identity, data_dir)?,
+            gid: identity.map(|i| i.gid),
+        })
+    }
+
+    /// Below `dir`, for a child that runs as the user (tests of what reads them).
+    #[cfg(test)]
+    pub fn of_the_user(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            gid: None,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Does the child run as another user, who can write none of them?
+    pub fn for_another_user(&self) -> bool {
+        self.gid.is_some()
+    }
+
+    pub fn file_mode(&self) -> u32 {
+        if self.for_another_user() {
+            0o640
+        } else {
+            0o600
+        }
+    }
+
+    pub fn program_mode(&self) -> u32 {
+        if self.for_another_user() {
+            0o750
+        } else {
+            0o700
+        }
+    }
+
+    /// Makes `folder` (below [`ChildFiles::dir`]) when it is missing.
+    pub fn make_folder(&self, folder: &Path) -> Result<(), String> {
+        match self.gid {
+            Some(gid) => own_folder(folder, gid),
+            None => std::fs::create_dir_all(folder)
+                .map_err(|e| format!("a folder of Writer's could not be made ({})", e.kind())),
+        }
+    }
 }
 
 fn path(p: &Path) -> String {
@@ -465,6 +536,7 @@ pub(crate) mod tests_support {
         "host_spawn_seams_run_as_writer_agent_with_cleared_capabilities",
         "claude_install_finds_the_host_program_and_runs_as_the_agent_uid",
         "the_agent_reads_the_shared_folder_and_changes_nothing_in_it",
+        "the_agent_reads_opencodes_files_and_changes_none_of_them",
     ];
 
     /// A host identity that runs the test child as the current uid/gid (only the capability
@@ -649,6 +721,10 @@ pub(crate) mod tests_support {
             ("spawn_identity.rs", include_str!("spawn_identity.rs")),
             ("serve/tests.rs", include_str!("serve/tests.rs")),
             ("serve/agents.rs", include_str!("serve/agents.rs")),
+            (
+                "serve/opencode_tests.rs",
+                include_str!("serve/opencode_tests.rs"),
+            ),
             ("control/tests.rs", include_str!("control/tests.rs")),
         ];
         let mut found: Vec<String> = Vec::new();

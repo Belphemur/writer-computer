@@ -79,12 +79,30 @@ impl Shared {
     }
 }
 
-pub(super) struct FakeServer {
+pub(crate) struct FakeServer {
     pub port: u16,
-    pub shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
 }
 
 impl FakeServer {
+    /// The server a program was launched as with `env` (`isolated_env`): its password, and the
+    /// config it reads.
+    pub fn of_env(version: &str, env: &[(String, String)]) -> Arc<FakeServer> {
+        let var = |name: &str| {
+            let found = env.iter().find(|(k, _)| k == name);
+            found.unwrap_or_else(|| panic!("no {name}")).1.clone()
+        };
+        let server = Self::start_with(&var("OPENCODE_SERVER_PASSWORD"), version, Arc::default());
+        *server.shared.config_path.lock() = Some(var("OPENCODE_CONFIG").into());
+        server
+    }
+
+    /// The text of every prompt it was sent.
+    pub fn prompts(&self) -> Vec<String> {
+        let sent = self.find("POST", "/prompt");
+        sent.iter().map(|r| r.body.to_string()).collect()
+    }
+
     /// `items`: the prompt ids the server holds (shared by a launcher across restarts, as
     /// OpenCode keeps its inbox and transcript in its own database).
     pub fn start_with(
@@ -166,7 +184,7 @@ impl FakeServer {
         let _ = TcpStream::connect(("127.0.0.1", self.port));
     }
 
-    pub fn requests(&self) -> Vec<Req> {
+    pub(super) fn requests(&self) -> Vec<Req> {
         self.shared.requests.lock().clone()
     }
 
@@ -179,7 +197,7 @@ impl FakeServer {
             .collect()
     }
 
-    pub fn find(&self, method: &str, path_end: &str) -> Vec<Req> {
+    pub(super) fn find(&self, method: &str, path_end: &str) -> Vec<Req> {
         self.requests()
             .into_iter()
             .filter(|r| r.method == method && r.path.ends_with(path_end))

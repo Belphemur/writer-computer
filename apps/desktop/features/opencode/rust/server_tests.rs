@@ -7,6 +7,7 @@ use super::opencode_api as api;
 use super::plugin_tools;
 use super::server::*;
 use crate::features::scope::Spawner;
+use crate::spawn_identity::ChildFiles;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ pub(super) fn harness_with(version: &str, waits: ServerWaits) -> Harness {
         config_file: dir.path().join("opencode/opencode.json"),
         config_home: dir.path().join("opencode/xdg-config"),
         shell_wrapper: dir.path().join("opencode/writer-shell"),
+        files: ChildFiles::of_the_user(dir.path()),
         app_data: dir.path().to_path_buf(),
         waits,
     };
@@ -93,6 +95,7 @@ fn the_environment_drops_every_inherited_opencode_variable_and_keeps_the_home() 
         config_file: "/w/opencode.json".into(),
         config_home: "/w/opencode/xdg-config".into(),
         shell_wrapper: "/w/opencode/writer-shell".into(),
+        files: ChildFiles::of_the_user("/w".as_ref()),
         app_data: "/w".into(),
         waits: ServerWaits::default(),
     };
@@ -165,6 +168,7 @@ fn settings_in(dir: &std::path::Path) -> ServerSettings {
         config_file: dir.join("opencode/vault.json"),
         config_home: dir.join("opencode/xdg-config"),
         shell_wrapper: dir.join("opencode/writer-shell"),
+        files: ChildFiles::of_the_user(dir),
         app_data: dir.to_path_buf(),
         waits: ServerWaits::default(),
     }
@@ -1006,6 +1010,7 @@ fn a_config_home_that_is_not_writers_own_is_never_deleted() {
         config_file: h.dir.path().join("opencode/opencode.json"),
         config_home: other.clone(),
         shell_wrapper: h.dir.path().join("opencode/writer-shell"),
+        files: ChildFiles::of_the_user(h.dir.path()),
         app_data: h.dir.path().to_path_buf(),
         waits: ServerWaits::default(),
     };
@@ -1704,4 +1709,10 @@ fn a_reload_the_server_refuses_stops_it_so_the_next_start_reads_the_file() {
         "the new process reads the file as it is"
     );
     h.server.shutdown();
+}
+
+/// Is `program` a file a test made in the temporary folder?
+pub(super) fn is_a_tests_own(program: &std::path::Path) -> bool {
+    let temp = std::env::temp_dir().canonicalize();
+    matches!((program.canonicalize(), temp), (Ok(p), Ok(t)) if p.starts_with(&t))
 }

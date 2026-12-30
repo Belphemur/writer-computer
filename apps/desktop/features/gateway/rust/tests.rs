@@ -445,6 +445,12 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
             crate::config::ConfigValue::String("opencode".into()),
         )
         .unwrap();
+    settings
+        .set_global(
+            "features.opencode.enabled",
+            crate::config::ConfigValue::Bool(false),
+        )
+        .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
     host.start_features(crate::features::Boot::none()).unwrap();
@@ -568,7 +574,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
     assert!(meta.updated_at > 0);
     assert_eq!(meta.session_id.as_deref(), Some(chat_id.as_str()));
-    // the default backend is opencode on this host, but opencode is not live: /new used claude
+    // the default backend is opencode on this host, but opencode is switched off: /new used claude
     assert_eq!(meta.backend.as_deref(), Some("claude"));
     assert!(text.contains("hello"));
     assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
@@ -2815,18 +2821,13 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
         .contains(&"Bash(writer bases)".to_string()));
     assert!(defaults.disallowed_tools.is_empty());
     assert_eq!(host_agent_settings(&host), defaults);
-    // the live backend list on a host with no feature started is Claude; the desktop list of
-    // registered manifests includes opencode (which is not live here)
+    // the live backend list of a host is Claude and the features of its plan that answer the point
     let points = host.points().unwrap();
-    assert_eq!(
-        crate::features::live_agent_backends(&host, &points),
-        vec!["claude".to_string()]
-    );
-    assert_eq!(
-        super::host_agent::HostAgent::new(host.clone_host(), Spawner::detached(), points.clone())
-            .list_agents(),
-        vec!["claude".to_string()]
-    );
+    let live = vec!["claude".to_string(), "opencode".to_string()];
+    assert_eq!(crate::features::live_agent_backends(&host, &points), live);
+    let agent =
+        super::host_agent::HostAgent::new(host.clone_host(), Spawner::detached(), points.clone());
+    assert_eq!(agent.list_agents(), live);
     let registered = crate::features::registered_agent_backends();
     assert!(registered.contains(&"claude".to_string()));
     assert!(registered.contains(&"opencode".to_string()));

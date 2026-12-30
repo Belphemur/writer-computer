@@ -1174,6 +1174,19 @@ impl GateSource for OriginGateSource {
     }
 }
 
+/// The facts of a chat whose agent is not offered `skill_run` (`cli::mcp::cut_off`): with no skill to
+/// send there, a skill's script is a command like any other.
+struct NoSkillRun(std::sync::Arc<dyn GateSource>);
+
+impl GateSource for NoSkillRun {
+    fn data(&self, root: &Path) -> GateData {
+        GateData {
+            skills: Vec::new(),
+            ..self.0.data(root)
+        }
+    }
+}
+
 /// The gate of one chat: what a backend asks with the command text.
 #[derive(Clone)]
 pub struct ShellGate {
@@ -1257,6 +1270,14 @@ impl ShellGate {
             saved: None,
             chat: None,
         }
+    }
+
+    /// This gate for an agent that has no `skill_run` when `gone`; the same gate otherwise.
+    pub fn without_skill_run(mut self, gone: bool) -> Self {
+        if gone {
+            self.source = std::sync::Arc::new(NoSkillRun(self.source));
+        }
+        self
     }
 
     /// The saved "Always allow" rules this gate honours, read at each ask. They come after the

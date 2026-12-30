@@ -984,7 +984,12 @@ impl AgentSessions {
         };
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
-        let guidance = if mcp.is_some() {
+        // Nothing is told of tools this backend is not offered here.
+        let cut_off = crate::cli::mcp::cut_off(
+            crate::features::HostKind::running(),
+            backend.mcp().native_chat_bound(),
+        );
+        let guidance = if mcp.is_some() && !cut_off {
             self.shared.ports.guidance().guidance()
         } else {
             Guidance::default()
@@ -1016,6 +1021,7 @@ impl AgentSessions {
                 .any(|c| super::shell_gate::is_gated_pattern(c)),
             guidance.shell_patterns(),
         )
+        .without_skill_run(cut_off)
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
         .with_saved({

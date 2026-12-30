@@ -30,6 +30,18 @@ impl DiskGateSource {
         }
     }
 
+    /// The gate of a host's chats, in the host itself and in a child of it: [`Self::for_host`] with
+    /// an identity, else [`Self::for_bare_host`].
+    pub fn of_the_host(
+        identity: Option<crate::spawn_identity::SpawnIdentity>,
+        data_dir: PathBuf,
+    ) -> Self {
+        match identity {
+            Some(identity) => Self::for_host(identity),
+            None => Self::for_bare_host(data_dir),
+        }
+    }
+
     /// A bare-machine host (`ServeHost` with no spawn identity): the data dir is still the
     /// protected host path, while HOME and agent bin dir stay the desktop's / absent.
     pub fn for_bare_host(data_dir: PathBuf) -> Self {
@@ -109,7 +121,8 @@ impl GateSource for DiskGateSource {
             .collect();
         let gateway_command_approvals = protected_data_dir
             && data_dir.as_deref().is_some_and(|dir| {
-                crate::config::read_global_bool(dir, "gateway.command-approvals").unwrap_or(false)
+                crate::config::read_global_bool(dir, crate::settings_snapshot::COMMAND_APPROVALS)
+                    .unwrap_or(false)
             });
         GateData {
             data_dir,
