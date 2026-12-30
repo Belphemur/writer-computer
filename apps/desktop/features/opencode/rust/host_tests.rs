@@ -343,6 +343,17 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
             assert_eq!(mode(p) & needs, needs, "{}", p.display());
         }
     }
+    // it is told of Writer's tools as a chat of the desktop is, and only of ones it is served
+    let told = server.find("PUT", "/instructions/entries/writer")[0].body["value"].to_string();
+    assert!(
+        told.contains("not `glob`, `grep`, shell grep or find"),
+        "{told}"
+    );
+    assert!(told.contains("tools.writer.search("), "{told}");
+    for spec in crate::cli::registry::commands().filter(|c| c.chat_bound()) {
+        let tool = crate::cli::mcp::tool_name_of(spec.name);
+        assert!(!told.contains(&format!("`{tool}`")), "{tool}");
+    }
     // nothing is said of the tools it does not have (Python's, once a host runs it)
     assert!(!config.to_string().contains("run_python"));
     gateway.shutdown();
@@ -353,6 +364,45 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     assert_eq!(plugin_const(&plugin, "TOOLS"), json!([]));
     lifecycle::exit_until(&s.host, Instant::now() + crate::close::CLOSE_TOTAL);
     wait_for("the program ends", || !program.runs());
+}
+
+/// `auto` on a server is `auto` on the desktop: the chat's requests are answered with no card, but for
+/// what the gateway keeps for its user (the vault's configuration, a worktree, a write of the API).
+#[test]
+fn auto_answers_the_requests_of_a_gateway_chat_but_the_gateways_own() {
+    let (s, program) = served(true);
+    s.set("agent.permission-mode", ConfigValue::String("auto".into()));
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let (chat, _said) = open_chat(&s, &gateway, None);
+    gateway.send(&chat, "water the plants").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    wait_for("the prompt arrives", || !server.prompts().is_empty());
+    wait_for("the stream", || server.streams() == 1);
+    let asks = [
+        ("per_conf", "edit", ".obsidian/app.json", false),
+        ("per_tree", "edit", ".", false),
+        ("per_post", "opencode_api", "POST /api/session", false),
+        ("per_note", "edit", "a.md", true),
+        ("per_get", "opencode_api", "GET /api/info", true),
+        ("per_web", "webfetch", "https://example.com", true),
+    ];
+    for (id, action, resource, _) in asks {
+        let ask = json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": "ses_fake0001", "action": action, "resources": [resource],
+            "save": [], "source": {"type": "tool", "messageID": "msg_1", "id": "call_1"}}});
+        server.emit(&ask.to_string());
+    }
+    let decided = |id: &str| -> Option<Value> {
+        let replies = server.find("POST", &format!("/permission/{id}/reply"));
+        Some(replies.first()?.body["decision"].clone())
+    };
+    // the requests are read in order: when the last is answered, the ones before were decided
+    wait_for("the last answer", || decided("per_web").is_some());
+    for (id, _, _, answered) in asks {
+        assert_eq!(decided(id) == Some(json!("once")), answered, "{id}");
+    }
+    gateway.shutdown();
 }
 
 /// A chat runs on the backend's own settings, never Claude's: its program, its model, and with none

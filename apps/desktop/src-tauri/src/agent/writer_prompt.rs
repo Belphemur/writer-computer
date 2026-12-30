@@ -32,6 +32,11 @@ pub const MAX_CHARS_MCP: usize = 4500;
 /// as `writer <tool>` (a little longer). A test pins each route's worst case.
 pub const MAX_CHARS_SHELL: usize = 5300;
 
+/// The budget where Writer's tools are called from a script (`ToolsAdapter::script_tool`): the search
+/// line also says how a call is written and which tool is for which need. That backend's own test pins
+/// its worst case.
+pub const MAX_CHARS_SCRIPT: usize = 4900;
+
 /// The block's budget for a route.
 pub fn max_chars(route: Route) -> usize {
     if route.is_shell() {
@@ -100,17 +105,23 @@ const BASH_CLI: &str = "Use {shell} only when no dedicated tool or `writer` comm
 const MOVE_CLI: &str =
     "Rename or move notes only with `writer move` (it rewrites links); never mv.";
 const PROPERTIES_CLI: &str = "Change properties with `writer property:set`, not by editing YAML.";
-/// The commands the search line names as `writer` MCP tools (`cli::mcp`): each is in the command
-/// registry, is served as a tool and is documented by a managed skill (a test says so). Names that
-/// survive the CLI's pruning; the line is built from them, so it cannot name a tool by hand.
-const SEARCH_COMMANDS: [&str; 7] = [
-    "search",
-    "files",
-    "graph:backlinks",
-    "graph:neighbors",
-    "tasks",
-    "base:query",
-    "dql",
+/// The commands the search line names as `writer` MCP tools (`cli::mcp`), each with the need it is
+/// for: each is in the command registry, is served as a tool and is documented by a managed skill (a
+/// test says so). Names that survive the CLI's pruning; the line is built from them, so it cannot name
+/// a tool by hand.
+const SEARCH_COMMANDS: [(&str, &str); 7] = [
+    ("text", "search"),
+    ("file names", "files"),
+    ("links to a note", "graph:backlinks"),
+    ("links around it", "graph:neighbors"),
+    ("tasks", "tasks"),
+    ("properties and tables", "base:query"),
+    ("Dataview queries", "dql"),
+];
+/// What a script's line names besides: changes that have a tool of their own.
+const CHANGE_COMMANDS: [(&str, &str); 2] = [
+    ("set a property", "property:set"),
+    ("rename or move", "move"),
 ];
 /// Read a note's structure without reading its text.
 const OUTLINE_COMMAND: &str = "outline";
@@ -139,12 +150,41 @@ impl<'a> Names<'a> {
     }
 }
 
+/// What Writer's tools stand in for: the backend's own search tools and the shell's.
+fn instead_of(tools: &dyn ToolsAdapter) -> String {
+    let own: String = tools
+        .own_search()
+        .iter()
+        .map(|t| format!("`{t}`, "))
+        .collect();
+    let shell = Names::of(tools.tool_table()).shell;
+    format!("{own}{shell} grep or find")
+}
+
+/// The search line of a main agent that calls Writer's tools from `script` (`tools.<server>.<tool>`,
+/// the shape of a codemode script): how a call is written, and which tool is for which need.
+fn script_line(tools: &dyn ToolsAdapter, script: &str) -> String {
+    let server = mcp::SERVER_NAME;
+    let needs: Vec<String> = SEARCH_COMMANDS
+        .iter()
+        .chain([&("headings", OUTLINE_COMMAND)])
+        .chain(&CHANGE_COMMANDS)
+        .map(|(need, c)| format!("{need} `{}`", mcp::tool_name_of(c)))
+        .collect();
+    format!(
+        "Work in the vault with the `{server}` tools, not {}: they know links, properties, tags and headings. Call them in {script} scripts, never directly: `return await tools.{server}.{}({{ query: \"...\" }})`; put several calls in one script, and `search({{ namespace: \"{server}\" }})` lists their arguments. Which one: {}.",
+        instead_of(tools),
+        mcp::tool_name_of(SEARCH_COMMANDS[0].1),
+        needs.join(", "),
+    )
+}
+
 /// The one line that tells an agent how to search the vault with the `writer` tools, named the
 /// way `tools`' backend names them. The main block adds [`BASH_AFTER_SEARCH`]; the read-only
 /// sub-agents (`roles::role_prompt`, which have no Bash) take it as it is.
 pub fn search_line(tools: &dyn ToolsAdapter, route: Route) -> String {
-    let shell = Names::of(tools.tool_table()).shell;
-    let [first, rest @ ..] = SEARCH_COMMANDS;
+    let not = instead_of(tools);
+    let [first, rest @ ..] = SEARCH_COMMANDS.map(|(_, command)| command);
     if route.is_shell() {
         // the shell route: the same commands as the registry names them, no tool named at all
         let rest: Vec<String> = rest
@@ -152,7 +192,7 @@ pub fn search_line(tools: &dyn ToolsAdapter, route: Route) -> String {
             .map(|c| format!("`{}`", tool_route::command_name(c)))
             .collect();
         return format!(
-            "Search the vault with the `writer` command, not {shell} grep or find: `{}` first, also {}, and `{}` for a note's headings.",
+            "Search the vault with the `writer` command, not {not}: `{}` first, also {}, and `{}` for a note's headings.",
             tool_route::command_form(first),
             rest.join(", "),
             tool_route::command_name(OUTLINE_COMMAND),
@@ -164,7 +204,7 @@ pub fn search_line(tools: &dyn ToolsAdapter, route: Route) -> String {
         .map(|c| format!("`{}`", mcp::tool_name_of(c)))
         .collect();
     format!(
-        "Search the vault with the `writer` tools, not {shell} grep or find: `{}` first, also {}, and `{}` for a note's headings.",
+        "Search the vault with the `writer` tools, not {not}: `{}` first, also {}, and `{}` for a note's headings.",
         name(first),
         rest.join(", "),
         mcp::tool_name_of(OUTLINE_COMMAND),
@@ -328,11 +368,11 @@ pub fn render(input: &PromptInput<'_>) -> String {
     lines.push(names.fill(if writer_cli { MOVE_CLI } else { MOVE_PLAIN }));
     lines.push(FORBIDDEN.to_string());
     if writer_cli {
-        lines.push(format!(
-            "{} {}",
-            search_line(tools, route),
-            names.fill(BASH_AFTER_SEARCH)
-        ));
+        let search = match tools.script_tool() {
+            Some(script) if !route.is_shell() => script_line(tools, script),
+            _ => search_line(tools, route),
+        };
+        lines.push(format!("{search} {}", names.fill(BASH_AFTER_SEARCH)));
         lines.push(match (route, route_note) {
             (Route::Shell(_), Some(note)) => note.to_string(),
             _ => CLI_FALLBACK.to_string(),
@@ -924,7 +964,11 @@ Vault: Notes. Working at the vault root.
             seen += 1;
         }
         assert!(seen >= 2, "expected the named commands, found {seen}");
-        for name in SEARCH_COMMANDS.iter().chain([&OUTLINE_COMMAND]) {
+        for name in SEARCH_COMMANDS
+            .iter()
+            .map(|(_, command)| command)
+            .chain([&OUTLINE_COMMAND])
+        {
             let spec =
                 registry::find(name).unwrap_or_else(|| panic!("`{name}` is not in the registry"));
             assert!(mcp::is_tool(spec), "`{name}` is not served as an MCP tool");

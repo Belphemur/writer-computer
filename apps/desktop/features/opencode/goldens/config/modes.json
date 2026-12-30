@@ -129,7 +129,7 @@
       {
         "action": "webfetch",
         "resource": "*",
-        "effect": "allow"
+        "effect": "ask"
       },
       {
         "action": "websearch",
@@ -143,6 +143,11 @@
       },
       {
         "action": "question",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "execute",
         "resource": "*",
         "effect": "allow"
       },
@@ -351,7 +356,7 @@
       {
         "action": "webfetch",
         "resource": "*",
-        "effect": "allow"
+        "effect": "ask"
       },
       {
         "action": "websearch",
@@ -365,6 +370,11 @@
       },
       {
         "action": "question",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "execute",
         "resource": "*",
         "effect": "allow"
       },
@@ -547,6 +557,11 @@
         "action": "writer_run_python",
         "resource": "*",
         "effect": "allow"
+      },
+      {
+        "action": "execute",
+        "resource": "*",
+        "effect": "deny"
       }
     ],
     "requests": [
@@ -615,7 +630,7 @@
       {
         "action": "edit",
         "resource": ".writer/memory/../../notes.md",
-        "writerAnswersOnce": false
+        "writerAnswersOnce": true
       },
       {
         "action": "shell",

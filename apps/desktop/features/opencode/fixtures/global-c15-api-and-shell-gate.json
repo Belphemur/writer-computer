@@ -1,0 +1,263 @@
+{
+ "question": "C15: what starts a program past the plugin's shell hook since 2.7.0, and does the plugin's evaluate hook close it",
+ "opencode_version": "opencode v2.7.0",
+ "variants": [
+  {
+   "variant": "a script sets the start command and creates a worktree",
+   "evaluate": false,
+   "asks": [],
+   "started": true,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "[\"200 \",\"200 \"]"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a script sets the start command and creates a worktree",
+   "evaluate": true,
+   "asks": [
+    {
+     "action": "opencode_api",
+     "resources": [
+      "POST /api/worktree"
+     ],
+     "save": [
+      "POST /api/worktree*"
+     ],
+     "asked_from": "."
+    }
+   ],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "[\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"200 \"]"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "the start command under other spellings of its route",
+   "evaluate": true,
+   "asks": [],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "{\"PATCH /api/project/${id}\":\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"patch /api/project/${id}\":\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"PATCH /api/%70roject/${id}\":\"TypeError: Invalid opencode URI \\\"opencode:///api/%70roject/<hash>\",\"patch /api/%70roject/${id}\":\"TypeError: Invalid opencode URI \\\"opencode:///api/%70roject/<hash>\",\"PATCH /api/project/${id}/\":\"TypeError: Invalid opencode URI \\\"opencode:///api/project/<hash>\",\"patch /api/project/${id}/\":\"TypeError: Invalid opencode URI \\\"opencode:///api/project/<hash>\",\"PATCH /api//project/${id}\":\"TypeError: Invalid opencode URI \\\"opencode:///api//project/<hash>\",\"patch /api//project/${id}\":\"TypeError: Invalid opencode URI \\\"opencode:///api//project/<hash>\",\"PATCH /api/project/${id}?x=1\":\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"patch /api/project/${id}?x=1\":\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"PATCH /api/x/../project/${id}\":\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"patch /api/x/../project/${id}\":\"Error: Writer keeps a project's settings to the user: its start command would run unchecke\",\"PATCH /API/project/${id}\":\"TypeError: Invalid opencode URI \\\"opencode:///API/project/<hash>\",\"patch /API/project/${id}\":\"TypeError: Invalid opencode URI \\\"opencode:///API/project/<hash>\"}"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a worktree when every edit is allowed",
+   "evaluate": false,
+   "asks": [],
+   "started": true,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "{\"directory\":\"<work>/home-c15/.local/share/opencode/worktree/6775c3/side\"}"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a worktree when every edit is allowed",
+   "evaluate": true,
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "."
+     ],
+     "save": [
+      "*"
+     ],
+     "asked_from": "."
+    }
+   ],
+   "started": true,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "{\"directory\":\"<work>/home-c15/.local/share/opencode/worktree/b7672b/side\"}"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a worktree the user refuses",
+   "evaluate": true,
+   "asks": [
+    {
+     "action": "edit",
+     "resources": [
+      "."
+     ],
+     "save": [
+      "*"
+     ],
+     "asked_from": "."
+    }
+   ],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "Error: Permission.DeclinedError\n    at <program>:1:14"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "the shell of a session whose rules allow everything",
+   "evaluate": true,
+   "asks": [],
+   "started": true,
+   "the_gate_saw_it": true,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "(no output, exit code 0)"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a script's shell in such a session",
+   "evaluate": true,
+   "asks": [],
+   "started": true,
+   "the_gate_saw_it": true,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "{\"exitCode\":0,\"truncated\":false,\"wallTimeSeconds\":0.515,\"output\":\"\"}"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "an automation with a shell action",
+   "evaluate": true,
+   "asks": [],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "403 {\"_tag\":\"ForbiddenError\",\"message\":\"Automations are disabled. Set automations to true in config to enable them.\"}"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "the routes that start a program directly",
+   "evaluate": true,
+   "asks": [],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "{\"POST /api/shell\":\"Error: opencode:// does not expose POST /api/shell. It only exposes a curated subset of th\",\"POST /api/session/${sessionID}/shell\":\"Error: opencode:// does not expose POST /api/session/ses_<id>/shell.\",\"POST /api/pty\":\"Error: opencode:// does not expose POST /api/pty. It only exposes a curated subset of the \",\"POST /api/experimental/session/${sessionID}/terminal\":\"Error: opencode:// does not expose POST /api/experimental/session/ses_<id>\",\"PUT /api/experimental/mcp/side\":\"Error: opencode:// does not expose PUT /api/experimental/mcp/side. It only exposes a curat\"}"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a script moves the session",
+   "evaluate": true,
+   "asks": [
+    {
+     "action": "opencode_session_move",
+     "resources": [
+      "<work>/cwd-c15/sub"
+     ],
+     "save": [
+      "*"
+     ],
+     "asked_from": "."
+    },
+    {
+     "action": "shell",
+     "resources": [
+      "pwd"
+     ],
+     "save": [
+      "pwd *"
+     ],
+     "asked_from": "."
+    },
+    {
+     "action": "edit",
+     "resources": [
+      "made.md"
+     ],
+     "save": [
+      "*"
+     ],
+     "asked_from": "."
+    }
+   ],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "moved"
+   ],
+   "files": [
+    "made.md",
+    "note.md",
+    "sub/k.md"
+   ]
+  },
+  {
+   "variant": "a page that redirects to another origin",
+   "evaluate": true,
+   "asks": [
+    {
+     "action": "webfetch",
+     "resources": [
+      "http://127.0.0.1:0/hop"
+     ],
+     "save": [
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:0/*"
+     ],
+     "asked_from": "."
+    }
+   ],
+   "started": false,
+   "the_gate_saw_it": false,
+   "turn": "session.execution.succeeded",
+   "result": [
+    "landed"
+   ],
+   "files": [
+    "note.md",
+    "sub/k.md"
+   ]
+  }
+ ]
+}
