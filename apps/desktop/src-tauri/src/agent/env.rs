@@ -206,7 +206,8 @@ pub fn with_vault(
 }
 
 /// The environment of a chat's process that `spawner` starts for the vault `root`: [`current_with`]
-/// its identity, and [`with_vault`] when `writer` is on the child's PATH (`launcher_dir`).
+/// its identity, and [`with_vault`] when `writer` is on the child's PATH (`launcher_dir`) or on a
+/// headless host, where a `writer` the child finds elsewhere must know whose it is too.
 pub fn for_chat(
     spawner: &Spawner,
     injected: &[(String, String)],
@@ -214,9 +215,10 @@ pub fn for_chat(
     root: &Path,
 ) -> Vec<(String, String)> {
     let env = current_with(spawner.identity().as_deref(), injected, launcher_dir);
-    match launcher_dir {
-        Some(_) => with_vault(env, root, spawner.settings_snapshot()),
-        None => env,
+    if launcher_dir.is_some() || HostKind::running() == HostKind::Host {
+        with_vault(env, root, spawner.settings_snapshot())
+    } else {
+        env
     }
 }
 

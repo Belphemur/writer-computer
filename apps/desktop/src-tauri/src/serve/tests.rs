@@ -891,11 +891,17 @@ cat "{answer}"
     let none = ops.detect(&host, None, &[]);
     assert_eq!(none.authenticated, Some(false));
     // models probe: the injected token reaches the child
-    let models = ops.models(&host, &fake, &injected).unwrap();
+    let asked = |injected_env| crate::agent::backend::ModelsCtx {
+        spawner: &host,
+        program: &fake,
+        vault: None,
+        injected_env,
+    };
+    let models = ops.models(&asked(&injected)).unwrap();
     assert_eq!(models[0].id, "opus");
     assert_eq!(std::fs::read_to_string(&token_log).unwrap(), sentinel);
     let _ = std::fs::remove_file(&token_log);
-    let _ = ops.models(&host, &fake, &[]).unwrap();
+    let _ = ops.models(&asked(&[])).unwrap();
     assert_eq!(std::fs::read_to_string(&token_log).unwrap(), "absent");
     assert!(std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_err());
 }

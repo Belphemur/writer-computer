@@ -158,6 +158,7 @@ pub async fn agent_list_models<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<AgentModel>, AppError> {
     let label = webview.label().to_string();
+    let root = root_of(&app, &webview).ok();
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let backend = sessions
@@ -170,7 +171,12 @@ pub async fn agent_list_models<R: Runtime>(
         );
         let data_dir = app.path().app_data_dir().ok();
         sessions
-            .list_models(&backend, override_path.as_deref(), data_dir.as_deref())
+            .list_models(
+                &backend,
+                override_path.as_deref(),
+                data_dir.as_deref(),
+                root.as_deref().map(|root| (label.as_str(), root)),
+            )
             .map_err(AppError::Refused)
     })
     .await
@@ -266,6 +272,7 @@ pub async fn agent_start<R: Runtime>(
                 request,
                 inject_agents_md,
                 cli_dir: launcher_dir(&app),
+                app_data: app.path().app_data_dir().ok(),
                 skills_bundle: skills_bundle(&app),
                 user_skills,
                 denied_skills,

@@ -3491,20 +3491,36 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         assert!(err.message.contains("auth import failed"), "{}", err.message);
         assert!(!status().await, "stored but not imported is not configured");
 
+        // what it can run follows its login and its program: the kept list goes with each change
+        let keep = || {
+            let model = serde_json::json!({"id": "a/b", "label": "B", "supportsEffort": false, "effortLevels": []});
+            let list = [serde_json::from_value(model).unwrap()];
+            crate::agent::model_cache::write(&setup.data_dir, "opencode", &list).unwrap();
+        };
+        let kept = || crate::agent::model_cache::read(&setup.data_dir, "opencode").is_some();
+        keep();
+        assert!(kept());
+
         std::fs::remove_file(&flag).unwrap();
         put().await.unwrap();
         assert!(status().await, "a successful import is configured");
+        assert!(!kept());
+        keep();
 
         std::fs::write(&flag, b"fail").unwrap();
         let err = update().await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
         assert!(err.message.contains("could not be imported"), "{}", err.message);
         assert!(!status().await, "a failed re-import clears configured");
+        assert!(!kept(), "the program is a new one all the same");
 
         std::fs::remove_file(&flag).unwrap();
         let reply = update().await.unwrap();
         assert_eq!(to_json(reply)["version"], OPENCODE_MIN);
         assert!(status().await);
+        keep();
+        let _ = call("credentials.delete", vec![backend()]).await;
+        assert!(!kept());
         setup.shutdown().await;
     });
 }

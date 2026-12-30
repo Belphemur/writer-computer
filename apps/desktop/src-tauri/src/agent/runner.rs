@@ -2465,11 +2465,7 @@ impl Session {
     /// for it already, `g.launch.cli_version`). Off the chat's lock.
     fn remember_cli_version(&self, g: &Inner) {
         let (Some(dir), Some(program), Some(version)) = (
-            g.launch
-                .cli_dir
-                .as_deref()
-                .and_then(route_memory::dir_of)
-                .map(std::path::Path::to_path_buf),
+            g.launch.app_data.clone(),
             g.launch.program.clone(),
             g.launch.cli_version.clone(),
         ) else {
@@ -2495,10 +2491,8 @@ impl Session {
         }
         let Some((dir, transport)) = g
             .launch
-            .cli_dir
-            .as_deref()
-            .and_then(route_memory::dir_of)
-            .map(std::path::Path::to_path_buf)
+            .app_data
+            .clone()
             .zip(g.launch.mcp.as_ref().map(|w| w.transport()))
         else {
             return;

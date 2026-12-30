@@ -25,10 +25,10 @@ const DRAWING: &str =
     r#"{"nodes":[{"id":"api","text":"API"},{"id":"db","text":"Store"}],"edges":[["api","db"]]}"#;
 
 /// A running host over a made-up vault, closed when dropped.
-struct Served {
-    host: ServeHost,
-    data: PathBuf,
-    root: PathBuf,
+pub(crate) struct Served {
+    pub(crate) host: ServeHost,
+    pub(crate) data: PathBuf,
+    pub(crate) root: PathBuf,
     _dir: tempfile::TempDir,
     // what a host's features set for the whole process
     _icons: parking_lot::MutexGuard<'static, ()>,
@@ -37,13 +37,13 @@ struct Served {
 }
 
 impl Served {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::over(true, |_| {})
     }
 
     /// A host in the container (with its agents' own identity and folders) or on a bare machine;
     /// `before` prepares the data folder it starts over.
-    fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
+    pub(crate) fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
         let icons = crate::icons::TEST_SWITCH.lock();
         let device = crate::device::GlobalsGuard::new();
         let kind = HostGuard::host();
@@ -139,7 +139,7 @@ impl Served {
 
     /// The environment of a chat's process, and so of its shell: made by the function every
     /// backend's process gets it from, on a spawner made as the lifecycle makes an agent feature's.
-    fn child_env(&self) -> Vec<(String, String)> {
+    pub(crate) fn child_env(&self) -> Vec<(String, String)> {
         let scope = lifecycle::for_agents(FeatureScope::new("a-chat", None), &self.host);
         let bin = self.data.with_file_name("bin");
         crate::agent::env::for_chat(&scope.spawner(), &[], Some(&bin), &self.root)
@@ -184,15 +184,25 @@ impl Served {
         crate::cli::cmd_app::wire_to_json(reply)
     }
 
-    fn set(&self, key: &str, value: ConfigValue) {
+    /// The gate of a chat of this host, as the host itself asks it.
+    pub(crate) fn chat_gate(&self) -> crate::agent::shell_gate::ShellGate {
+        let source = crate::agent::shell_gate::OriginGateSource {
+            inner: self.host.gate_source(),
+            origin: crate::agent::session::SessionOrigin::HostGateway,
+        };
+        let (root, cwd) = (self.root.clone(), self.root.clone());
+        crate::agent::shell_gate::ShellGate::new(Arc::new(source), root, cwd, false, Vec::new())
+    }
+
+    pub(crate) fn set(&self, key: &str, value: ConfigValue) {
         self.host.write_global_setting(key, value).unwrap();
     }
 
-    fn switch(&self, id: &str, on: bool) {
+    pub(crate) fn switch(&self, id: &str, on: bool) {
         self.set(&format!("features.{id}.enabled"), ConfigValue::Bool(on));
     }
 
-    fn read(&self, rel: &str) -> String {
+    pub(crate) fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.root.join(rel)).unwrap()
     }
 
@@ -212,7 +222,7 @@ impl Drop for Served {
     }
 }
 
-fn wait_for(what: &str, cond: impl Fn() -> bool) {
+pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !cond() {
         assert!(Instant::now() < end, "timed out: {what}");

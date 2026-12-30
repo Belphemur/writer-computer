@@ -8,13 +8,13 @@ use super::core::agent::{
     notification_from_event, AgentNotification, AgentOpen, AgentPort, AgentSink, TurnState,
     NOT_ACCEPTED,
 };
-use crate::agent::backend::AgentModel;
+use crate::agent::backend::{AgentModel, Backend, SettingKeys};
 use crate::agent::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use crate::agent::chat_note_writer::{ChatNoteWriter, WritesFor};
 use crate::agent::chat_store::{self, ChatStoreError, WindowWrites, Writes};
 use crate::agent::events::{
-    AgentEvent, AgentMemory, AgentSettings, Effort, PermissionDecision, QuestionAnswer,
-    StartSessionRequest,
+    AgentEvent, AgentMemory, AgentPermissionMode, AgentSettings, Effort, PermissionDecision,
+    QuestionAnswer, StartSessionRequest,
 };
 use crate::agent::ports::{
     ApprovalsPort, CredentialsPort, DesktopChats, GuidancePort, InjectAgentsMd, SettingsPort,
@@ -470,10 +470,11 @@ impl HostAgent {
                 mapped(n);
             }
         });
-        let mut settings = host_agent_settings(&*self.host);
-        if let Some(model) = open.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            settings.model = Some(model.to_string());
-        }
+        // the one `start` takes for a chat with no live session, as this one is
+        let backend = sessions
+            .backend_for(open.backend.as_deref())
+            .map_err(|e| e.0)?;
+        let settings = self.chat_settings(&backend, open.model.as_deref())?;
         // resume the CLI session the note records, if any (a fresh note starts fresh)
         let resume_session_id = chat_store::load(&open.root, &open.chat_id)
             .ok()
@@ -491,15 +492,10 @@ impl HostAgent {
             .host
             .skills_bundle_home()
             .and_then(|home| crate::managed_skills::Bundle::open(&home));
-        let cli_dir = self
-            .host
-            .spawn_identity()
-            .map(|identity| identity.bin_dir.clone())
-            .or_else(|| {
-                self.host
-                    .app_data_dir()
-                    .and_then(|dir| crate::agent::cli_launcher::shared_dir(&dir))
-            });
+        let app_data = self.host.app_data_dir();
+        let cli_dir = app_data.as_deref().and_then(|dir| {
+            crate::agent::cli_launcher::dir_for(self.host.spawn_identity().as_ref(), dir)
+        });
         let inject_agents_md = InjectAgentsMd::parse(
             host_text(&*self.host, SERVE_LABEL, "agent.inject-agents-md").as_deref(),
         );
@@ -527,6 +523,7 @@ impl HostAgent {
                 request,
                 inject_agents_md,
                 cli_dir,
+                app_data,
                 skills_bundle,
                 user_skills: None,
                 denied_skills: Vec::new(),
@@ -827,29 +824,32 @@ impl AgentPort for HostAgent {
         let Some(sessions) = self.sessions.lock().clone() else {
             return Ok(());
         };
-        if sessions.by_chat(chat_id).is_none() {
+        let Some(session) = sessions.by_chat(chat_id) else {
             return Ok(());
-        }
+        };
         let label = self.label(chat_id);
+        let backend = session.backend();
         // keep the host's configured effort: a set_model with `None` effort would clear it
-        let effort = host_agent_settings(&*self.host).effort;
+        let settings = self.chat_settings(backend, model)?;
+        let model = if backend.blank_is_own_default() {
+            model.map(str::to_string)
+        } else {
+            settings.model
+        };
         sessions
-            .set_model(&label, chat_id, model.map(str::to_string), effort)
+            .set_model(&label, chat_id, model, settings.effort)
             .map_err(|e| e.0)
     }
 
     fn permission_mode(&self) -> String {
-        host_agent_settings(&*self.host)
-            .permission_mode
-            .as_cli_arg()
-            .to_string()
+        host_permission_mode(&*self.host).as_cli_arg().to_string()
     }
 
     fn apply_permission_mode(&self) {
         let Some(sessions) = self.sessions.lock().clone() else {
             return;
         };
-        let mode = host_agent_settings(&*self.host).permission_mode;
+        let mode = host_permission_mode(&*self.host);
         let opens: Vec<AgentOpen> = self.opens.lock().values().cloned().collect();
         for open in opens {
             // a chat without a session starts with the setting
@@ -891,37 +891,94 @@ impl AgentPort for HostAgent {
         let backend = backend
             .map(str::to_string)
             .unwrap_or_else(|| self.default_agent());
-        crate::agent::model_cache::read(&dir, &backend).unwrap_or_default()
+        let kept = crate::agent::model_cache::read(&dir, &backend).unwrap_or_default();
+        self.sessions()
+            .and_then(|s| s.backend_for(Some(&backend)).map_err(|e| e.0))
+            .map(|b| self.offered(&b, kept))
+            .unwrap_or_default()
     }
 
     fn fetch_models(&self, backend: &str) -> Result<Vec<AgentModel>, String> {
         let sessions = self.sessions()?;
         let backend = sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
         let override_path = host_text(&*self.host, SERVE_LABEL, backend.ops().binary_setting());
-        sessions.list_models(
+        let vault = self.host.open_windows().into_iter().next();
+        let listed = sessions.list_models(
             &backend,
             override_path.as_deref(),
             self.host.app_data_dir().as_deref(),
-        )
+            vault
+                .as_ref()
+                .map(|(label, root)| (label.as_str(), root.as_path())),
+        )?;
+        Ok(self.offered(&backend, listed))
     }
 }
 
+impl HostAgent {
+    /// The models of `listed` that are switched on now.
+    fn offered(&self, backend: &Backend, mut listed: Vec<AgentModel>) -> Vec<AgentModel> {
+        listed.retain(|m| backend.ops().refuse_model(SERVE_LABEL, &m.id).is_none());
+        listed
+    }
+
+    /// The settings a chat of `backend` runs with: the host's own for that backend, on `chosen`
+    /// when the chat names a model. A blank model of a backend with no default of its own is the
+    /// first one switched on, and an effort its model does not take is left out (as the pane does,
+    /// `resolveStartModel` in `live-models.ts`). Blocking: it may ask for the list.
+    fn chat_settings(
+        &self,
+        backend: &Backend,
+        chosen: Option<&str>,
+    ) -> Result<AgentSettings, String> {
+        let mut settings = host_agent_settings(&*self.host, backend.ops().setting_keys());
+        let named = |m: &str| !m.trim().is_empty();
+        if let Some(model) = chosen.filter(|m| named(m)) {
+            settings.model = Some(model.to_string());
+        }
+        if backend.blank_is_own_default() {
+            return Ok(settings);
+        }
+        let mut listed = self.list_models(Some(backend.id));
+        if !settings.model.as_deref().is_some_and(named) {
+            if listed.is_empty() {
+                listed = self.fetch_models(backend.id)?;
+            }
+            let first = listed.first().ok_or("no model is switched on")?;
+            settings.model = Some(first.id.clone());
+        }
+        let running = settings.model.as_deref().and_then(|m| m.split('#').next());
+        if let Some(row) = listed.iter().find(|m| Some(m.id.as_str()) == running) {
+            let takes = |e: &Effort| row.effort_levels.iter().any(|l| l == e.as_cli_arg());
+            settings.effort = settings.effort.filter(takes);
+        }
+        Ok(settings)
+    }
+}
+
+/// The host's permission mode, the same for every backend.
+pub fn host_permission_mode(host: &dyn Host) -> AgentPermissionMode {
+    super::core::config::permission_mode(|key: &str| host.global_setting(key))
+}
+
 /// The host's `agent.*` settings as the agent core's `AgentSettings` (the same keys the desktop
-/// pane sends in `agent_start`). The gateway never overrides the host's permission mode.
-pub fn host_agent_settings(host: &dyn Host) -> AgentSettings {
-    agent_settings_from(|key| host.global_setting(key))
+/// pane sends in `agent_start`; the program, the model and the effort are the backend's own,
+/// `keys`). The gateway never overrides the host's permission mode.
+pub fn host_agent_settings(host: &dyn Host, keys: &SettingKeys) -> AgentSettings {
+    agent_settings_from(keys, |key| host.global_setting(key))
 }
 
 /// Build [`AgentSettings`] from a settings lookup; every absent key falls back to the agent
 /// feature's schema default, so the host view and the schema spell the same defaults once.
 pub fn agent_settings_from(
+    keys: &SettingKeys,
     get: impl Fn(&str) -> Option<crate::config::ConfigValue>,
 ) -> AgentSettings {
     let setting = |key: &str| get(key).or_else(|| crate::config::schema_default(key));
     let string = |key: &str| setting(key).and_then(|v| v.text());
     let list = |key: &str| setting(key).map(|v| v.list()).unwrap_or_default();
     let boolean = |key: &str| setting(key).and_then(|v| v.as_bool()).unwrap_or(false);
-    let effort = string("agent.effort").and_then(|s| match s.as_str() {
+    let effort = string(&keys.effort).and_then(|s| match s.as_str() {
         "low" => Some(Effort::Low),
         "medium" => Some(Effort::Medium),
         "high" => Some(Effort::High),
@@ -935,8 +992,8 @@ pub fn agent_settings_from(
         _ => AgentMemory::Default,
     };
     AgentSettings {
-        binary_path: string("agent.binary-path"),
-        model: string("agent.model"),
+        binary_path: string(&keys.binary_path),
+        model: string(&keys.model),
         effort,
         permission_mode: super::core::config::permission_mode(&get),
         allowed_tools: list("agent.allowed-tools"),
