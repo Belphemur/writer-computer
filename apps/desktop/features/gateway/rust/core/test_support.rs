@@ -1361,6 +1361,17 @@ impl Harness {
     }
 }
 
+/// What a room gets from a pairing in a direct chat, and the one place the welcome is spelled out.
+pub fn paired_and_welcome() -> Vec<String> {
+    vec![
+        "Paired.".to_string(),
+        format!(
+            "Welcome to Writer. Commands work once your device is verified.\n\n{}",
+            super::commands::help_text(true)
+        ),
+    ]
+}
+
 /// Standard sample pairing: issue a code, join the pairing room and consume it, leaving
 /// `@alice` allowed with `!ctrl` as her control room. Returns the pairing code.
 pub fn pair_alice(h: &mut Harness, now: u64) -> String {

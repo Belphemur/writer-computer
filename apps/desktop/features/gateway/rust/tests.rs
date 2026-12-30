@@ -77,7 +77,10 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
-    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
+    assert_eq!(
+        sent_in(&h, "!ctrl"),
+        super::core::test_support::paired_and_welcome()
+    );
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert_eq!(h.engine.state().control_room_of(ALICE), Some("!ctrl"));
     assert_eq!(h.transport.mode(), ConnectionMode::Full);

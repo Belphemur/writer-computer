@@ -1172,8 +1172,11 @@ impl Engine {
                 self.save_state();
                 // a group room is not bound to its user
                 let to = Reader::User(sender);
-                self.queue_for(&room_id, to, "Paired.", DeliverHook::Plain);
-                if !is_direct {
+                self.queue_for(&room_id, to.clone(), "Paired.", DeliverHook::Plain);
+                if is_direct {
+                    let welcome = commands::welcome_text();
+                    self.queue_for(&room_id, to, &welcome, DeliverHook::Plain);
+                } else {
                     // only a direct room becomes the control room; the group pairing room is left
                     self.request_pairing_leave(&room_id);
                 }
@@ -3257,7 +3260,8 @@ impl Engine {
     }
 
     /// A room this gateway has no chat for (its state was lost, or its user was removed and added
-    /// back) says so once per process, to an allowed and verified sender only.
+    /// back) says so once per process, to an allowed and verified sender only. Their `/help` is
+    /// answered each time.
     fn tell_unbound(&mut self, m: &MessageEvent) {
         // the room is about to become the sender's control room
         if self.pending_control_joins.get(&m.sender) == Some(&m.room_id) {
@@ -3268,18 +3272,28 @@ impl Engine {
             &m.sender,
             m.sender_device.as_deref(),
             m.device_verified,
-        ) || !self.unbound_told.insert(m.room_id.clone())
-        {
+        ) {
             return;
         }
-        let next = if self.state.control_room_of(&m.sender).is_some() {
-            "Use !chats in the control room."
+        let has_control_room = self.state.control_room_of(&m.sender).is_some();
+        let text = if commands::parse(&m.body) == Parsed::Command(Ok(Command::Help)) {
+            // the group room of a pairing, until the bot is out of it: its other members get no list
+            if self.state.pairing_room.as_deref() == Some(m.room_id.as_str()) {
+                return;
+            }
+            commands::unbound_help_text(has_control_room)
+        } else if self.unbound_told.insert(m.room_id.clone()) {
+            let next = if has_control_room {
+                "Use !chats in the control room."
+            } else {
+                commands::NO_CONTROL_ROOM
+            };
+            format!("This room is no longer linked to a chat. {next}")
         } else {
-            "Invite the bot to a new direct chat."
+            return;
         };
-        let line = format!("This room is no longer linked to a chat. {next}");
         let to = Reader::User(m.sender.clone());
-        self.queue_for(&m.room_id, to, &line, DeliverHook::Plain);
+        self.queue_for(&m.room_id, to, &text, DeliverHook::Plain);
     }
 
     fn handle_pairing_message(&mut self, m: &MessageEvent, now: u64) {

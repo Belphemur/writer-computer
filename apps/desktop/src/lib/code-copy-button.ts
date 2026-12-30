@@ -1,7 +1,7 @@
-// The copy button of a code block, one implementation for the note editor (a CodeMirror widget)
-// and the agent chat (`markdown-host.tsx`): icon-only, "Copy" tooltip, a check for a moment after
-// a copy. Plain DOM so both can mount it; the look is the `.code-copy` rule in App.css, each
-// surface places it.
+// The copy button of a code block, one implementation for the note editor (a CodeMirror widget),
+// the agent chat (`markdown-host.tsx`) and React surfaces (`components/copy-button.tsx`):
+// icon-only, "Copy" tooltip, a check for a moment after a copy. Plain DOM so all can mount it; the
+// look is the `.code-copy` rule in App.css, each surface places it.
 import { Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { svgFromIcon } from "@/lib/icon-picker/icon-dom";
 import { copyText } from "@/lib/copy-text";
@@ -25,12 +25,13 @@ const icon = (data: typeof Copy01Icon) => {
 export function createCodeCopyButton(
   getText: () => string,
   extraClass?: string,
+  label = "Copy code",
 ): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
   button.className = extraClass ? `${CODE_COPY_CLASS} ${extraClass}` : CODE_COPY_CLASS;
   button.title = "Copy";
-  button.setAttribute("aria-label", "Copy code");
+  button.setAttribute("aria-label", label);
   button.append(icon(Copy01Icon));
 
   let timer: ReturnType<typeof setTimeout> | undefined;

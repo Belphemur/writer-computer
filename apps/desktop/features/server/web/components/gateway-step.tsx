@@ -2,6 +2,7 @@
 // an account, verify a device, and the gateway's settings. One component for the setup dialog of a
 // new server and for the "Matrix" action of an existing one.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CopyButton } from "@/components/copy-button";
 import { DROPDOWN_SETTINGS_CLASS, Dropdown } from "@/components/dropdown/dropdown";
 import { BooleanControl, NumberControl } from "@/components/settings-panel/setting-control";
 import { SelectControl } from "@/components/settings-panel/select-control";
@@ -230,6 +231,8 @@ export function GatewayStep({
     homeserver.trim() !== "" &&
     user.trim() !== "" &&
     (password.trim() !== "" || token.trim() !== "");
+  /** What the phone sends: shown and copied as one text. */
+  const pairCommand = pairing && `!pair ${pairing.code}`;
   const paired = pairing !== null && accounts.some((a) => !pairing.before.includes(a));
   const configured = Boolean(config?.homeserver && config.botUser);
   const timeout = settingOf("gateway", "gateway.approval-timeout");
@@ -334,12 +337,13 @@ export function GatewayStep({
           Verify the bot again in your Matrix app.
         </p>
       )}
-      {pairing && !paired && (
+      {pairCommand && !paired && (
         <p className={MUTED} data-test="server-gateway-pairing">
           Send{" "}
           <code data-selectable data-test="server-gateway-pairing-code">
-            !pair {pairing.code}
+            {pairCommand}
           </code>{" "}
+          <CopyButton text={pairCommand} label="Copy pairing command" className="mr-1" />
           to {config?.botUser || "the bot"} in an encrypted direct message.
         </p>
       )}
