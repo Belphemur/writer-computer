@@ -1,11 +1,15 @@
 """Refresh the pinned OpenAPI contract from a private OpenCode server and gate the upgrade (stdlib only).
 
   python3 -I refresh_contract.py --out DIR [--bin opencode] [--previous FILE] [--first] [--work DIR] [--accept]
+                                   [--published X.Y.Z]
 
 Run from this folder, DIR is `../../contract`. --previous defaults to DIR/openapi.json; an explicit --previous
 that does not exist, or a missing default without --first (the very first pin), is an error (exit 2).
 --work holds the private server's config, home and logs (default: a fresh temporary directory, never inside a
 git checkout).
+
+--published X.Y.Z reads the document OpenCode publishes with that tag instead of starting a server: for looking
+ahead when the installed OpenCode is older. Same routes, events and shapes, other names for some schemas.
 
 Starts its own server (same safety rules as run.py: a free port, a synthetic HOME and XDG_* homes inside the
 work folder, no model call), reads `GET /api/info` for the version and `GET /openapi.json`, and compares the new
@@ -26,7 +30,7 @@ On success it writes DIR/openapi.json (the document, stamped with `info["x-openc
 
 Self-checks: `python3 -I refresh_contract_selfcheck.py`.
 """
-import argparse, json, os, sys, tempfile
+import argparse, json, os, re, sys, tempfile, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -310,12 +314,39 @@ def check_reads(new, used):
     return lines
 
 
+def differences(old, new, path="", out=None):
+    """Every difference between two resolved nodes as lines, breaking or not: the reading list of an upgrade."""
+    out = [] if out is None else out
+    if isinstance(old, dict) and isinstance(new, dict):
+        for k in sorted(set(old) | set(new)):
+            if k not in new:
+                out.append(f"{path}.{k}: removed")
+            elif k not in old:
+                out.append(f"{path}.{k}: added {json.dumps(new[k])[:120]}")
+            else:
+                differences(old[k], new[k], f"{path}.{k}", out)
+    elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new) and any(isinstance(x, (dict, list)) for x in old):
+        for i, (o, n) in enumerate(zip(old, new)):
+            differences(o, n, f"{path}[{i}]", out)
+    elif isinstance(old, list) and isinstance(new, list) and old != new:
+        gone, came = [x for x in old if x not in new], [x for x in new if x not in old]
+        out.append(f"{path}: added {json.dumps(came)[:160]}; removed {json.dumps(gone)[:160]}")
+    elif old != new:
+        out.append(f"{path}: {json.dumps(old)[:80]} -> {json.dumps(new)[:80]}")
+    return out
+
+
 def report(prev, new, used):
-    """Prints what changed (added and removed routes and events: information) and the breaking lines."""
+    """Prints what changed: added and removed routes and events, every difference inside what Writer uses
+    (information), and the breaking lines."""
     ro, rn = routes(prev), routes(new)
     eo, en = events(prev), events(new)
-    print(f"routes: {len(rn)} now, {len(ro)} before; added {len(set(rn) - set(ro))}; removed {sorted(set(ro) - set(rn))}")
+    print(f"routes: {len(rn)} now, {len(ro)} before; added {sorted(set(rn) - set(ro))}; removed {sorted(set(ro) - set(rn))}")
     print(f"events: {len(en)} now, {len(eo)} before; added {sorted(set(en) - set(eo))}; removed {sorted(set(eo) - set(en))}")
+    for kind, old_map, new_map in (("route", ro, rn), ("event", eo, en)):
+        for key in sorted(used.get(kind + "s", [])):
+            for x in differences(old_map.get(key, {}), new_map.get(key, {})):
+                print(f"  changed {kind} {key}: {x}")
     lines = check(prev, new, used)
     for line in lines:
         print("  BREAKING", line)
@@ -333,37 +364,78 @@ def assert_isolated(server, work):
             raise RuntimeError(f"{key} is outside the work folder: refusing to start")
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser()
-    p.add_argument("--out", required=True)
-    p.add_argument("--bin", default=None)
-    p.add_argument("--previous", default="", help="the old openapi.json (default: OUT/openapi.json when it exists)")
-    p.add_argument("--work", default="", help="folder for the private server's config, home and logs (default: a temp dir)")
-    p.add_argument("--accept", action="store_true", help="write the new contract although Writer-used parts changed")
-    p.add_argument("--first", action="store_true", help="there is no previous contract (the very first pin): nothing to compare, the reads are still checked")
-    a = p.parse_args(argv)
-    work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="oc-contract-")
-    os.environ["OC_WORK"] = work  # before oc is imported: it reads its folders at import time
-    if a.bin:
-        os.environ["OC_BIN"] = a.bin
+PUBLISHED = "https://raw.githubusercontent.com/anomalyco/opencode/v{}/packages/protocol/openapi.json"
+
+
+PINNED = os.path.normpath(os.path.join(HERE, "..", "..", "contract", "openapi.json"))
+
+
+def published(version):
+    """The document published with a release's tag, or an error that says what is wrong with the version or the tag."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        sys.exit(f"--published takes a release as X.Y.Z, not {version!r}")
+    request = urllib.request.Request(PUBLISHED.format(version), headers={"User-Agent": "release-check"})
+    with urllib.request.urlopen(request, timeout=60) as reply:
+        return json.load(reply)
+
+
+def served(work):
+    """The version and the document of a private server of the installed OpenCode."""
     from oc import Server
     # global_config={}: HOME and the XDG data, cache and state homes move into the work folder too
     server = Server("contract", cfg={}, global_config={})
     assert_isolated(server, work)
     with server as s:
         code, info = s.api("GET", "/api/info")
-        version = info["version"]
         code, doc = s.api("GET", "/openapi.json")
         assert code == 200 and "openapi" in doc, code
+    return info["version"], doc
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--out", default="", help="the contract folder to write (required, but for --published)")
+    p.add_argument("--bin", default=None)
+    p.add_argument("--previous", default="", help="the old openapi.json (default: OUT/openapi.json when it exists)")
+    p.add_argument("--work", default="", help="folder for the private server's config, home and logs (default: a temp dir)")
+    p.add_argument("--accept", action="store_true", help="write the new contract although Writer-used parts changed")
+    p.add_argument("--first", action="store_true", help="there is no previous contract (the very first pin): nothing to compare, the reads are still checked")
+    p.add_argument("--published", default="", metavar="X.Y.Z", help="look ahead: report what the document published with this tag changes against the pinned contract (or --previous); starts nothing and writes nothing")
+    a = p.parse_args(argv)
+    if a.published:
+        return preview(published(a.published), a.previous or PINNED)
+    if not a.out:
+        p.error("--out is required")
+    work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="oc-contract-")
+    os.environ["OC_WORK"] = work  # before oc is imported: it reads its folders at import time
+    if a.bin:
+        os.environ["OC_BIN"] = a.bin
+    version, doc = served(work)
     doc.setdefault("info", {})["x-opencode-version"] = version  # the API reports "0.0.1": the stamp says which release this is
     return decide(doc, version, a.out, a.previous, a.accept, a.first)
+
+
+def used_list():
+    with open(os.path.join(HERE, "used.json")) as f:
+        return json.load(f)
+
+
+def preview(doc, prev_path):
+    """The report alone, nothing written. Returns 0, 1 with a breaking line, 2 when there is nothing to compare with."""
+    if not os.path.exists(prev_path):
+        print(f"--previous {prev_path}: no such file")
+        return 2
+    with open(prev_path) as f:
+        flagged = report(json.load(f), doc, used_list())
+    print("report only: nothing written")
+    return 1 if flagged else 0
 
 
 def decide(doc, version, out_dir, previous, accept, first=False):
     """Compare, then write (or not). Returns the exit code: 0 written, 1 breaking (nothing written), 2 usage."""
     default = os.path.join(out_dir, "openapi.json")
     prev_path = previous or default
-    used = json.load(open(os.path.join(HERE, "used.json")))
+    used = used_list()
     if os.path.exists(prev_path):
         prev = json.load(open(prev_path))  # read first: it may be the file that is written below
         flagged = report(prev, doc, used)

@@ -4,7 +4,7 @@
 //! Regenerate the goldens deliberately with `WRITER_UPDATE_GOLDEN=1 cargo test golden`.
 
 use super::opencode_api::{SseParser, WireEvent};
-use super::opencode_events::MapState;
+use super::opencode_events::{MapState, API_ACTION, WEB_FETCH, WORKTREE_CREATE};
 use crate::agent::events::*;
 use crate::agent::sub_tracker::SubTracker;
 use crate::agent::tool_table::{Role, ToolTable};
@@ -22,6 +22,14 @@ pub(super) fn fixtures_dir() -> PathBuf {
 }
 
 /// OpenCode's tool table, the adapter's.
+/// The names the mapper and the policy spell are rows of the table, which has their words and card.
+#[test]
+fn the_names_the_code_spells_are_rows_of_the_tool_table() {
+    for name in [WEB_FETCH, API_ACTION, WORKTREE_CREATE] {
+        assert!(table().rows().iter().any(|r| r.name == name), "{name}");
+    }
+}
+
 pub(super) fn table() -> &'static ToolTable {
     super::adapter::table()
 }
@@ -673,6 +681,79 @@ fn codemode_shows_its_inner_calls_as_nested_rows_and_the_execute_result() {
     assert_eq!(order, [rows[0].0.clone(), rows[0].2.clone()]);
 }
 
+/// A page read from a script (2.7.0 has no other way): the script's row is `fetch`, its permission
+/// `webfetch` with the method and URL as the metadata itself (`fixtures/global-c13-code-mode-web`,
+/// put into the frames of `mcp-codemode`). The card is about the call's own row, under the table's
+/// name, with the URL; also when the ask comes before the frame that shows the row.
+#[test]
+fn a_page_fetched_from_a_script_is_a_web_fetch_row_and_its_card_shows_the_url() {
+    let c13: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("global-c13-code-mode-web.json")).unwrap(),
+    )
+    .unwrap();
+    let seen = &c13["variants"][0];
+    let (ask, row) = (&seen["asks"][0], &seen["rows"][0]);
+    let (mut events, _) = fixture("mcp-codemode");
+    let main = main_session(&events);
+    for e in &mut events {
+        if e.kind == "permission.asked" && e.data["action"] != "execute" {
+            for key in ["action", "resources", "metadata", "save"] {
+                e.data[key] = ask[key].clone();
+            }
+        }
+        for call in e
+            .data
+            .pointer_mut("/metadata/toolCalls")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for key in ["tool", "input"] {
+                call[key] = row[key].clone();
+            }
+        }
+    }
+    let asked = events
+        .iter()
+        .position(|e| e.kind == "permission.asked")
+        .unwrap();
+    let mut late = events.clone();
+    late.retain({
+        let mut n = 0;
+        move |e| {
+            n += 1;
+            n > asked || e.kind != "session.tool.progress"
+        }
+    });
+    for (events, row_was_shown) in [(events, true), (late, false)] {
+        let r = run_events(&events, &main);
+        let (tool, input, call) = r
+            .events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::PermissionRequest {
+                    tool,
+                    input,
+                    tool_call_id,
+                    ..
+                } => Some((tool.clone(), input.clone(), tool_call_id.clone().unwrap())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tool, "webfetch");
+        assert_eq!(
+            table().primary_arg(&tool, &input),
+            ask["resources"][0].as_str(),
+            "{input}"
+        );
+        assert_eq!(call.contains(':'), row_was_shown, "{call}");
+        assert!(r.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallStarted { tool, parent_tool_call_id: Some(_), .. } if tool == "webfetch"
+        )));
+    }
+}
+
 #[test]
 fn a_failed_inner_call_is_an_error_row_and_a_denied_tool_is_not_shown_at_all() {
     let r = run("codemode-failures");
@@ -819,6 +900,102 @@ fn started(session: &str, call: &str, name: &str) -> WireEvent {
         "session.tool.input.started",
         json!({"sessionID": session, "assistantMessageID": "m1", "id": call, "name": name}),
     )
+}
+
+/// A script's state: `calls` as its rows, all running.
+fn script(calls: &[Value]) -> MapState {
+    let mut s = MapState::new("ses_p").with_codemode(Some("execute"));
+    s.map(&started("ses_p", "exec", "execute"));
+    show(&mut s, calls);
+    s
+}
+
+fn show(s: &mut MapState, calls: &[Value]) {
+    s.map(&ev(
+        "session.tool.progress",
+        json!({"sessionID": "ses_p", "id": "exec", "metadata": {"toolCalls": calls}}),
+    ));
+}
+
+fn fetch_row(method: &str, url: &str) -> Value {
+    json!({"tool": "fetch", "status": "running", "input": {"method": method, "url": url}})
+}
+
+fn asked(id: &str, action: &str, resource: &str, metadata: Value) -> WireEvent {
+    ev(
+        "permission.asked",
+        json!({"id": id, "sessionID": "ses_p", "action": action, "resources": [resource],
+            "metadata": metadata, "save": [],
+            "source": {"type": "tool", "messageID": "m1", "id": "exec"}}),
+    )
+}
+
+/// The card a request makes: its tool, the call it is on and its input.
+fn card(s: &mut MapState, ask: &WireEvent) -> (String, String, Value) {
+    match s.map(ask).events.into_iter().next() {
+        Some(AgentEvent::PermissionRequest {
+            tool,
+            tool_call_id,
+            input,
+            ..
+        }) => (tool, tool_call_id.unwrap(), input),
+        other => panic!("no card: {other:?}"),
+    }
+}
+
+/// Several pages at once: the card shows the address of its own request, on that call's row, in
+/// whatever order the requests come and whoever answered the one before.
+#[test]
+fn the_card_of_a_page_shows_its_own_request_when_several_are_fetched_at_once() {
+    let (a, b) = ("https://a.example/1", "https://b.example/2");
+    let page = |id: &str, method: &str, url: &str| {
+        asked(id, "webfetch", url, json!({"method": method, "url": url}))
+    };
+    let both = [fetch_row("GET", a), fetch_row("POST", b)];
+    // the second one asks first
+    let mut s = script(&both);
+    let (tool, call, input) = card(&mut s, &page("p2", "POST", b));
+    assert_eq!((tool.as_str(), call.as_str()), ("webfetch", "exec:1"));
+    assert_eq!(input, json!({"method": "POST", "url": b}));
+    let (_, call, input) = card(&mut s, &page("p1", "GET", a));
+    assert_eq!((call.as_str(), &input["url"]), ("exec:0", &json!(a)));
+    // Writer answered the first one (a rule, the mode): its row is not the second's
+    let mut s = script(&[fetch_row("GET", a), fetch_row("GET", a)]);
+    s.answered(&page("p1", "GET", a));
+    assert_eq!(card(&mut s, &page("p2", "GET", a)).1, "exec:1");
+    // an address no row has (its row is not shown yet) is the script's, never another call's
+    let mut s = script(&both[..1]);
+    let (_, call, input) = card(&mut s, &page("p2", "POST", b));
+    assert_eq!((call.as_str(), &input["url"]), ("exec", &json!(b)));
+    // ... and the row that comes late leaves the next request to its own
+    show(&mut s, &both);
+    assert_eq!(card(&mut s, &page("p1", "GET", a)).1, "exec:0");
+}
+
+/// OpenCode's own API is reached with the same `fetch`: its request is `opencode_api`, with the
+/// input under `input`. A file's request is told by its path.
+#[test]
+fn a_request_finds_the_row_its_arguments_name() {
+    let api = "opencode:///api/session";
+    let mut s = script(&[
+        fetch_row("GET", "https://a.example/1"),
+        fetch_row("POST", api),
+        json!({"tool": "write", "status": "running", "input": {"path": "x/a.md"}}),
+        json!({"tool": "write", "status": "running", "input": {"path": "x/b.md"}}),
+    ]);
+    let ask = asked(
+        "p1",
+        "opencode_api",
+        "POST /api/session",
+        json!({"input": {"method": "POST", "url": api, "body": "{}"}}),
+    );
+    let (tool, call, input) = card(&mut s, &ask);
+    assert_eq!((tool.as_str(), call.as_str()), ("opencode_api", "exec:1"));
+    assert_eq!(input["method"], "POST");
+    let edit = |id: &str, path: &str| asked(id, "edit", path, Value::Null);
+    assert_eq!(card(&mut s, &edit("p2", "/vault/x/b.md")).1, "exec:3");
+    assert_eq!(card(&mut s, &edit("p3", "/vault/y/c.md")).1, "exec");
+    assert_eq!(card(&mut s, &edit("p4", "a.md")).1, "exec:2");
 }
 
 #[test]

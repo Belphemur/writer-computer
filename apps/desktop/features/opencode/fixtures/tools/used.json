@@ -379,6 +379,11 @@
       "type": "string"
     },
     {
+      "route": "GET /api/session/{sessionID}",
+      "path": "data.location.directory",
+      "type": "string"
+    },
+    {
       "route": "POST /api/session/{sessionID}/generate",
       "path": "data.text",
       "type": "string"
