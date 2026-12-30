@@ -517,9 +517,9 @@ mod tests {
         std::fs::write(dir.join("answer.json"), answer).unwrap();
         let program = dir.join("claude");
         let tail = if hang {
-            "echo $$ > \"$d/pid\"\nexec sleep 30\n"
+            format!("echo $$ > \"$d/pid\"\n{}\n", crate::test_script::HANG)
         } else {
-            ""
+            String::new()
         };
         crate::test_script::write_program(
             &program,
@@ -607,9 +607,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         let program = fake_models_program(dir.path(), &answer_line(rows), true);
+        let began = std::time::Instant::now();
         let models = ClaudeOps
             .models(&Spawner::detached(), &program, &[])
             .unwrap();
+        assert!(began.elapsed() < crate::test_script::PATIENCE);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "opus");
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();

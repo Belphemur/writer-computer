@@ -11,7 +11,8 @@
 //!   loop starts a program on every turn, and when its test dies it goes on for days.
 //! - A fake that hangs until it is killed runs [`HANG`].
 //!
-//! [`tests::no_fake_polls_with_sleep`] keeps the last two true.
+//! [`tests::no_fake_polls_with_sleep`] finds the usual shape of such a loop, written on one line; no
+//! test looks for a fake that hangs in another way.
 
 use std::fs::File;
 use std::io::Write;
@@ -45,11 +46,12 @@ pub(crate) fn write_failing(dir: &Path, names: &[&str]) {
 }
 
 /// On macOS `/bin/sh` is a small program that starts `/bin/bash` in POSIX mode: two starts for one
-/// script. The script names bash itself there, with the mode and the `echo` that `sh` has.
+/// script. The script names bash itself there, with the mode and the `echo` that `sh` has, and with
+/// `-p`: like `sh`, it then reads no startup file (`BASH_ENV`) before it is in that mode.
 fn direct_shell(body: &str, macos: bool) -> String {
     match body.strip_prefix("#!/bin/sh\n") {
         Some(rest) if macos => {
-            format!("#!/bin/bash\nset -o posix; shopt -s xpg_echo\n{rest}")
+            format!("#!/bin/bash -p\nset -o posix; shopt -s xpg_echo\n{rest}")
         }
         _ => body.to_string(),
     }
@@ -95,7 +97,9 @@ pub(crate) fn git_dir() -> Option<&'static Path> {
 }
 
 /// A place where a fake waits until its test lets it go: a named pipe. Waiting starts no program,
-/// ends the moment the gate opens, and ends with the test's process, however that ends.
+/// ends the moment the gate opens, and ends with the test's process, however that ends. (One window
+/// is left: a test killed in the microseconds between a fake's `kill -0` and its open of the pipe
+/// leaves that fake waiting.)
 pub(crate) struct Gate {
     path: PathBuf,
     /// Both ends, so that opening the gate never blocks and what was let through is kept for a
@@ -122,9 +126,9 @@ impl Gate {
     /// The shell command that waits here. It fails when the test is gone.
     pub(crate) fn wait(&self) -> String {
         format!(
-            "{{ kill -0 {} 2>/dev/null && read -r _ < '{}'; }}",
+            "{{ kill -0 {} 2>/dev/null && read -r _ < {}; }}",
             std::process::id(),
-            self.path.display()
+            crate::agent::shell_gate::quote(&self.path.to_string_lossy())
         )
     }
 
@@ -157,7 +161,7 @@ mod tests {
         assert_eq!(direct_shell(sh, false), sh);
         assert_eq!(
             direct_shell(sh, true),
-            "#!/bin/bash\nset -o posix; shopt -s xpg_echo\necho a\n"
+            "#!/bin/bash -p\nset -o posix; shopt -s xpg_echo\necho a\n"
         );
         for other in [
             "#!/bin/bash\n:\n",
@@ -168,9 +172,19 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("p");
-        write_program(&program, "#!/bin/sh\necho 'a\\nb' \"$1\"\n");
-        let out = Command::new(&program).arg("c").output().unwrap();
-        assert_eq!(out.stdout, b"a\nb c\n");
+        let startup = dir.path().join("startup");
+        std::fs::write(&startup, "echo noise\n").unwrap();
+        let printed = |body: &str| {
+            write_program(&program, &format!("#!/bin/sh\n{body}\n"));
+            let mut cmd = Command::new(&program);
+            cmd.arg("c").env("BASH_ENV", &startup);
+            cmd.output().unwrap().stdout
+        };
+        assert_eq!(printed("printf 'a\\nb %s\\n' \"$1\""), b"a\nb c\n");
+        // what `echo` does with a backslash is the system's `sh`'s own choice; on macOS it expands it
+        if cfg!(target_os = "macos") {
+            assert_eq!(printed("echo 'a\\nb' \"$1\""), b"a\nb c\n");
+        }
     }
 
     /// Runs `script` and returns the child once it said it is there.
@@ -204,7 +218,7 @@ mod tests {
     #[test]
     fn a_gate_holds_a_fake_until_it_opens_and_keeps_what_came_early() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Gate::new(dir.path().join("go"));
+        let gate = Gate::new(dir.path().join("it's go"));
         let mut child = waiting(dir.path(), &format!("{0}\n{0}\nexit 7", gate.wait()));
         gate.let_one_through();
         assert!(!ends_within_without_kill(&mut child));

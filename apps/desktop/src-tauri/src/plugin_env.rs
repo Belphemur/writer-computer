@@ -1013,6 +1013,17 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5), "SIGKILL on timeout");
     }
 
+    /// The script the app gives the login shell prints the `PATH` that shell has.
+    #[test]
+    fn the_login_script_prints_the_path_of_its_shell() {
+        let read = run_login_shell(
+            "/bin/sh",
+            &["-c", LOGIN_SCRIPT],
+            crate::test_script::PATIENCE,
+        );
+        assert_eq!(read, Some(app_path()));
+    }
+
     /// A `SHELL` or `HOME` a caller planted (`SHELL=/tmp/x writer`) is not what Writer resolves: the
     /// account database's is, whatever the process environment says.
     #[test]
@@ -1022,7 +1033,7 @@ mod tests {
             Some("/bin/zsh")
         );
         assert_eq!(pick(false, None::<&str>, Some("/tmp/evil")), None);
-        // tests honour the environment (they plant their own shell and home)
+        // tests honour the environment for the home only (they plant their own)
         assert_eq!(
             pick(true, Some("/bin/zsh"), Some("/tmp/test")),
             Some("/tmp/test")

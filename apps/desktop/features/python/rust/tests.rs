@@ -2779,9 +2779,10 @@ mod secrets {
         let (h, _) = host();
         *h.chat.approved.lock().unwrap() = true;
         let pid_file = h.vault.join("pid");
-        let code = format!("sleep 120 &\necho $! > {}\nwait", pid_file.display());
+        // (neither ends by itself before the start was waited for and the bound below is over)
+        let code = format!("sleep 300 &\necho $! > {}\nwait", pid_file.display());
         let mut args = run_args(&code);
-        args["timeout"] = json!("120");
+        args["timeout"] = json!("300");
         let runner = {
             let h = Arc::clone(&h);
             std::thread::spawn(move || call(&h, ipc::RUN_ONLINE, args))

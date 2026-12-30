@@ -21,7 +21,7 @@ The last line gives the lane its own copy of the app's build output ("The app's 
   build-dir = ".target"
   ```
 
-  Create that file once per machine if it is missing. It says `build-dir` (what cargo builds from: every crate, the test binaries), not `target-dir` (what it hands over: the app), so `debug/desktop` lands in the lane's own `apps/desktop/src-tauri/target`, a hard link, and no lane starts another's app.
+  Create that file once per machine if it is missing; if it says `target-dir`, change it to `build-dir` when no lane is building. It says `build-dir` (what cargo builds from: every crate, the test binaries), not `target-dir` (what it hands over: the app), so `debug/desktop` lands in the lane's own `apps/desktop/src-tauri/target`, a hard link, and no lane starts another's app.
 
 - **The app's own artifacts:** cargo names an artifact after a hash that leaves out where the checkout is, so every lane's test binary had the same path in the shared folder, and a lane that built replaced it under a lane that was about to run it (or whose tests start `current_exe()` again). It was seen on 2026-12-30: a binary built in one lane held another lane's code minutes later. Each switch between lanes also rebuilt the whole app crate.
 

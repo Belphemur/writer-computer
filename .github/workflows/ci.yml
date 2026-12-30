@@ -227,7 +227,7 @@ jobs:
   #
   # It runs what Linux cannot prove: the tests, and clippy over the code that only macOS compiles.
   # Formatting and the e2e feature set (12 minutes of building here) are proven by the Linux jobs.
-  # The Rust cache is saved by a run on the release branch only (setup-writer); start one there
+  # The only Rust cache every branch can read is the release branch's (setup-writer); start a run there
   # after a dependency change, so that runs on other branches do not compile 22 minutes of crates.
   macos:
     name: Checks (macOS)

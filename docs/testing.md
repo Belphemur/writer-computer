@@ -12,7 +12,7 @@ cargo test --lib                                 # everything
 Web, from `apps/desktop`: `pnpm exec vp test run <file or folder>`, or `pnpm exec vp test run` for everything.
 
 - **Use the default thread count.** `--test-threads=2` is not needed: a test that fails only with more threads has a limit that is too short for a loaded machine, and that is what to fix.
-- **Name the modules you touched** while you work, and leave the whole Rust suite to CI (Linux on every push). Several filters go after `--`, one run for all of them.
+- **Name the modules you touched** while you work, and leave the whole Rust suite to CI (Linux, on pull requests and on pushes to the default branch). Several filters go after `--`, one run for all of them.
 - In a lane worktree, set up the lane's `.cargo/` first ([worktrees.md](./workflows/worktrees.md)), or the tests you run may be another lane's.
 
 ## Why a run is slow on a Mac

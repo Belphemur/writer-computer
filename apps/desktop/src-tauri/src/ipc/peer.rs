@@ -478,7 +478,10 @@ impl Processes for SystemProcesses {
         if want <= 0 {
             return self.unreadable(pid);
         }
-        let mut fds = vec![0u8; want as usize + size * 256];
+        let mut fds = vec![0u8; (want as usize + size * 256).max(size * 1024)];
+        // libproc answers 0 for an error and for an empty list: only an error sets errno
+        // SAFETY: errno is this thread's own
+        unsafe { *libc::__error() = 0 };
         // SAFETY: the buffer is `fds.len()` bytes long
         let got = unsafe {
             libc::proc_pidinfo(
@@ -489,6 +492,14 @@ impl Processes for SystemProcesses {
                 fds.len() as libc::c_int,
             )
         };
+        if got == 0 && std::io::Error::last_os_error().raw_os_error() == Some(0) {
+            // a live process may have closed every file it had
+            return match self.info(pid) {
+                Look::Found(_) => Look::Found(Vec::new()),
+                Look::Gone => Look::Gone,
+                Look::Failed => Look::Failed,
+            };
+        }
         if got <= 0 {
             return self.unreadable(pid);
         }
@@ -1107,5 +1118,30 @@ mod tests {
             panic!("could not be read");
         };
         assert!(ends.len() > copies.len(), "{} ends", ends.len());
+    }
+
+    /// A process that closed every file it had is read, and holds none; one that ended is gone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_with_no_open_files_is_read_and_holds_none() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec 0<&- 1>&- 2>&- sleep 300"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + crate::test_script::PATIENCE;
+        // it holds its stdin's pipe until it closed it
+        let seen = loop {
+            let look = SystemProcesses.pipe_ends(child.id());
+            let holds = matches!(&look, Look::Found(ends) if !ends.is_empty());
+            if !holds || std::time::Instant::now() > until {
+                break look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(matches!(seen, Look::Found(ends) if ends.is_empty()));
+        assert!(matches!(SystemProcesses.pipe_ends(child.id()), Look::Gone));
     }
 }
