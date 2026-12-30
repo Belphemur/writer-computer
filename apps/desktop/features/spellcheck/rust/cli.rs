@@ -8,6 +8,7 @@ use crate::cli::format::json_pretty;
 use crate::cli::registry::{cmd, p, words, CommandSpec, FILE, NO_FLAGS, PATH};
 use crate::cli::{CliError, Ctx};
 use crate::config;
+use crate::features::HostKind;
 use crate::spellcheck::checker::{Finding, Kind};
 use crate::spellcheck::harper::std_spawner;
 use crate::spellcheck::lang::Lang;
@@ -80,7 +81,12 @@ fn check(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError>
             )
             .map_err(|_| CliError::fail("the check was superseded"))?,
     };
-    Ok(render(&t.rel, &text, &checked, &format))
+    let missing = match ctx.env.host {
+        HostKind::Desktop => "; install it in Writer's Settings > Spelling",
+        // dictionaries are downloaded from the app's Settings only
+        HostKind::Host => " on this Writer server",
+    };
+    Ok(render(&t.rel, &text, &checked, &format, missing))
 }
 
 /// Line and column (both from 1, in characters) of a UTF-16 offset.
@@ -127,7 +133,8 @@ fn kind_word(kind: Kind) -> &'static str {
     }
 }
 
-fn render(rel: &str, text: &str, checked: &Checked, format: &str) -> String {
+/// `missing` ends the line of a language with no dictionary: what can be done about it here.
+fn render(rel: &str, text: &str, checked: &Checked, format: &str, missing: &str) -> String {
     let pos = Positions::new(text);
     if format == "json" {
         let findings: Vec<_> = checked
@@ -149,9 +156,9 @@ fn render(rel: &str, text: &str, checked: &Checked, format: &str) -> String {
                 })
             })
             .collect();
-        let missing: Vec<&str> = checked.missing.iter().map(|l| l.tag()).collect();
+        let without: Vec<&str> = checked.missing.iter().map(|l| l.tag()).collect();
         return json_pretty(
-            &json!({ "path": rel, "findings": findings, "missingLanguages": missing }),
+            &json!({ "path": rel, "findings": findings, "missingLanguages": without }),
         ) + "\n";
     }
     let mut out = String::new();
@@ -170,9 +177,7 @@ fn render(rel: &str, text: &str, checked: &Checked, format: &str) -> String {
         out.push('\n');
     }
     for l in &checked.missing {
-        out.push_str(&format!(
-            "{rel}: no dictionary for {l}; install it in Writer's Settings > Spelling\n"
-        ));
+        out.push_str(&format!("{rel}: no dictionary for {l}{missing}\n"));
     }
     if checked.findings.is_empty() && checked.missing.is_empty() {
         out.push_str(&format!("{rel}: no findings\n"));

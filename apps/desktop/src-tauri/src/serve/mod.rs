@@ -15,4 +15,6 @@ pub use host::{ServeHost, ServeIpcHost};
 pub const SERVE_LABEL: &str = "serve";
 
 #[cfg(test)]
+mod feature_tests;
+#[cfg(test)]
 mod tests;

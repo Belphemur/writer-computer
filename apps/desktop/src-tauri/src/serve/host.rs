@@ -6,7 +6,8 @@
 use crate::config::{ConfigValue, Settings};
 use crate::error::AppError;
 use crate::features::host::Host;
-use crate::features::runtime::Features;
+use crate::features::runtime::{Boot, Features};
+use crate::features::HostKind;
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::ChatHandle;
@@ -128,6 +129,26 @@ impl ServeHost {
         identity: Option<crate::spawn_identity::SpawnIdentity>,
     ) -> Result<Self, AppError> {
         Self::build_with(data_dir, vault, settings, secrets.map(Arc::new), identity)
+    }
+
+    /// The one composition of the host's features, for `writer serve` and its tests: what the
+    /// settings say is applied (after `features::boot`, which may have switched a crashed feature
+    /// off), then the features this host runs are started.
+    pub fn start_features(&self, boot: Boot) -> Arc<Features> {
+        let features = Arc::new(Features::new(
+            boot,
+            crate::features::registry().to_vec(),
+            HostKind::Host,
+        ));
+        if let Some(line) = features.containment.recovery().notice() {
+            eprintln!("writer serve: {line}");
+        }
+        self.set_features(Arc::clone(&features));
+        self.with_settings(|settings| {
+            crate::features::apply_settings_host(settings);
+            crate::features::install_roots(self, &features, settings);
+        });
+        features
     }
 
     /// The composition root's runtime, once composed.
@@ -502,9 +523,7 @@ impl ServeHost {
             entries
         };
         // apply and reconcile outside the settings lock
-        if let Ok(fresh) =
-            Settings::new_with_schema(self.inner.data_dir.clone(), crate::features::HostKind::Host)
-        {
+        if let Ok(fresh) = Settings::new_with_schema(self.inner.data_dir.clone(), HostKind::Host) {
             crate::features::apply_settings_host(&fresh);
         }
         if let Some(features) = self.features_arc() {

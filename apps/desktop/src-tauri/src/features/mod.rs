@@ -95,9 +95,9 @@ pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
-#[cfg(test)]
-pub(crate) use host::HostGuard;
 pub use host::{Host, HostKind, TauriHost, HOST_ENV};
+#[cfg(test)]
+pub(crate) use host::{HostGuard, SHIPPED_HOST_PLAN};
 #[allow(unused_imports)]
 pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 #[allow(unused_imports)]

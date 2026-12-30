@@ -444,17 +444,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    let features = Arc::new(crate::features::Features::new(
-        crate::features::Boot::none(),
-        crate::features::registry().to_vec(),
-        crate::features::HostKind::Host,
-    ));
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|s| {
-        crate::features::apply_settings_host(s);
-        crate::features::install_roots(&host, &features, s);
-    })
-    .unwrap();
+    host.start_features(crate::features::Boot::none());
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let points = host.points().unwrap();
@@ -1572,17 +1562,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    let features = std::sync::Arc::new(crate::features::Features::new(
-        crate::features::Boot::none(),
-        crate::features::registry().to_vec(),
-        crate::features::HostKind::Host,
-    ));
-    host.set_features(std::sync::Arc::clone(&features));
-    host.with_settings(|s| {
-        crate::features::apply_settings_host(s);
-        crate::features::install_roots(&host, &features, s);
-    })
-    .unwrap();
+    host.start_features(crate::features::Boot::none());
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
 
     // default off: config.get round-trips defaults and status is off.
@@ -2908,17 +2888,7 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    let features = Arc::new(crate::features::Features::new(
-        crate::features::Boot::none(),
-        crate::features::registry().to_vec(),
-        crate::features::HostKind::Host,
-    ));
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|s| {
-        crate::features::apply_settings_host(s);
-        crate::features::install_roots(&host, &features, s);
-    })
-    .unwrap();
+    host.start_features(crate::features::Boot::none());
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let chat_id = uuid::Uuid::new_v4().to_string();
@@ -3582,17 +3552,7 @@ fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    let features = Arc::new(crate::features::Features::new(
-        crate::features::Boot::none(),
-        crate::features::registry().to_vec(),
-        crate::features::HostKind::Host,
-    ));
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|s| {
-        crate::features::apply_settings_host(s);
-        crate::features::install_roots(&host, &features, s);
-    })
-    .unwrap();
+    host.start_features(crate::features::Boot::none());
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let set = crate::features::control_call(
         &host,

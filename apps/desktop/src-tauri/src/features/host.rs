@@ -135,6 +135,22 @@ impl HostKind {
     }
 }
 
+/// What `writer serve` starts with its default settings, in registry order: the one list every test
+/// of the host's plan reads. Written by hand, never made from the manifests, so a feature that
+/// joins or leaves the plan by accident fails them. (`gateway` is off by default.)
+#[cfg(test)]
+pub(crate) const SHIPPED_HOST_PLAN: &[&str] = &[
+    "bases",
+    "charts",
+    "code-files",
+    "dataview",
+    "excalidraw",
+    "icons",
+    "lint",
+    "spellcheck",
+    "tasks",
+];
+
 /// What feature hooks may ask of the host that runs them. All methods are Tauri-free; a
 /// Tauri-free core receives this as `&dyn Host`, never an `AppHandle`. `Any` lets [`tauri_app`]
 /// downcast to `TauriHost<R>`; it is not a way for a host to hand out a Tauri handle.

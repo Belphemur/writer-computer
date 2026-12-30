@@ -1002,21 +1002,23 @@ fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    // the shipped host plan is `code-files`; `python` stays out under its non-host `agent` parent
+    // `python` stays out of the shipped plan under its non-host `agent` parent
     let shipped = Arc::new(Features::new(
         Boot::none(),
         registry().to_vec(),
         HostKind::Host,
     ));
-    let host = TestHost::new(Arc::clone(&shipped));
+    let host = TestHost::new(Arc::clone(&shipped)).with_data_dir(dir.path().to_path_buf());
     let shipped_planned: Vec<String> = plan(registry(), &settings, HostKind::Host)
         .into_iter()
         .map(id_of)
         .collect();
-    assert_eq!(shipped_planned, ["code-files"]);
+    assert_eq!(shipped_planned, SHIPPED_HOST_PLAN);
     install_roots(&host, &shipped, &settings);
-    assert_eq!(lifecycle::started_ids(&shipped), ["code-files"]);
-    assert!(is_live_host(&host, "code-files"));
+    assert_eq!(lifecycle::started_ids(&shipped), SHIPPED_HOST_PLAN);
+    for id in SHIPPED_HOST_PLAN {
+        assert!(is_live_host(&host, id), "{id}");
+    }
     assert!(!lifecycle::is_started(&shipped, "python"));
 
     // a fixture host child of a non-host parent is skipped; a plain host feature starts and is

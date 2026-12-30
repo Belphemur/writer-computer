@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Writer server: agents on a server can now use bases, charts, Dataview queries, drawings, icons, lint, spelling and tasks; drawing an image still needs the desktop app.
 - Server mode, dev builds: a dev build's version now carries its commit (`0.16.0+<sha>`) in `writer --version`, the server's `host.info`, logs and telemetry, and a dev build pulls the `:dev` server image CI pushes on every green default-branch push (`:dev-<sha>` pins the commit; `latest` still only follows a published stable release).
 - Server mode: Writer can run without a window on a machine you control. `writer serve --vault <path> --data-dir <dir>` opens one vault and runs the agent there, so chats keep working while your desktop is closed. It ships as a Docker image (`ghcr.io/belphemur/writer-server`, x86_64 only for now). The image runs the agent as its own user that cannot read Writer's secrets, logins or keys.
 - Server mode, setup: Settings > Server sets a server up for you with Docker, on this computer or on another machine over SSH. For another machine Writer asks for it as part of setup, creates the Docker context with Docker's own tool, checks each step and says what failed; it never accepts an SSH host key itself. Setup shows what it is doing and can be stopped at any point. It installs Claude Code or OpenCode on the server, sends your logins there once, and copies your permission mode, which you can change later. Disk encryption is the Docker machine's: setup says so and shows where the data is kept. See the new guide "Server on another machine".

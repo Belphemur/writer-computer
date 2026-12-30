@@ -392,6 +392,14 @@ fn tool_spec(env: &Env, name: &str) -> Option<&'static CommandSpec> {
     tool_specs(env).into_iter().find(|c| tool_name(c) == name)
 }
 
+/// Why no tool `name` is served although a command makes one: its gate's reason ([`feature_off`]),
+/// the one the shell command answers. `None` for a name that is no tool at all.
+fn gated(env: &Env, name: &str) -> Option<String> {
+    registry::commands()
+        .filter(|c| is_tool(c) && tool_name(c) == name)
+        .find_map(|c| feature_off(c, env))
+}
+
 /// Is `message` a notification ([`handle`] answers none, and runs nothing for it)?
 pub fn is_notification(message: &Value) -> bool {
     message
@@ -552,8 +560,10 @@ fn tools_call(
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
-    let spec =
-        tool_spec(env, name).ok_or_else(|| (INVALID_PARAMS, format!("unknown tool: {name}")))?;
+    let spec = tool_spec(env, name).ok_or_else(|| {
+        let why = gated(env, name).unwrap_or_else(|| format!("unknown tool: {name}"));
+        (INVALID_PARAMS, why)
+    })?;
     let empty = Map::new();
     let arguments = match params.and_then(|p| p.get("arguments")) {
         None | Some(Value::Null) => &empty,
@@ -1010,6 +1020,14 @@ mod tests {
         assert!(!Env::system().in_app());
     }
 
+    /// The tools of the commands a window draws for (`cmd_render::needs_window`).
+    const WINDOW_TOOLS: [&str; 4] = [
+        "chart_preview",
+        "chart_export",
+        "excalidraw_preview",
+        "excalidraw_export",
+    ];
+
     /// Spec 2.2: on a headless host a feature the host does not run serves nothing, by any route:
     /// no tool in the list (in-band and stdio), the call and the shell command refused and never
     /// run. Its switch is on throughout. On the desktop every one of them stays.
@@ -1057,27 +1075,47 @@ mod tests {
             .filter(|c| c.feature.is_some_and(|id| !runs(id)))
             .map(tool_name)
             .collect();
-        for name in [
-            "base_query",
-            "chart_create",
-            "git_log",
-            "run_python",
-            "temp_read",
-        ] {
+        for name in ["git_log", "run_python", "temp_read"] {
             assert!(gone.iter().any(|g| g == name), "{name} is in {gone:?}");
         }
         assert!(!host.iter().any(|n| gone.contains(n)), "{host:?}");
-        let kept: Vec<_> = desktop.iter().filter(|n| !gone.contains(n)).collect();
+        // nor the ones that need a window, of the features it does run
+        let kept: Vec<_> = desktop
+            .iter()
+            .filter(|n| !gone.contains(n) && !WINDOW_TOOLS.contains(&n.as_str()))
+            .collect();
+        assert_eq!(
+            desktop
+                .iter()
+                .filter(|n| WINDOW_TOOLS.contains(&n.as_str()))
+                .count(),
+            WINDOW_TOOLS.len(),
+            "the desktop serves them"
+        );
         assert_eq!(
             host.iter().collect::<Vec<_>>(),
             kept,
             "and nothing else went"
         );
-        assert!(host.iter().any(|n| n == "read") && host.iter().any(|n| n == "search"));
+        for name in [
+            "read",
+            "search",
+            "base_query",
+            "dql",
+            "chart_data",
+            "excalidraw_read",
+            "task_add",
+            "lint",
+            "check",
+            "icon_set",
+        ] {
+            assert!(host.iter().any(|n| n == name), "{name} is in {host:?}");
+        }
         for spec in registry().iter().flat_map(|x| x.cli_commands()) {
             assert_eq!(
                 feature_off(spec, &shell(HostKind::Host)).is_some(),
-                spec.feature.is_some_and(|id| !runs(id)),
+                spec.feature.is_some_and(|id| !runs(id))
+                    || WINDOW_TOOLS.contains(&tool_name(spec).as_str()),
                 "{}",
                 spec.name
             );
@@ -1086,10 +1124,9 @@ mod tests {
             "params":{"name":"git_log","arguments":{}}});
         let reply =
             handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
-        let text = reply.to_string();
-        assert!(
-            text.contains("Writer server") || text.contains("error"),
-            "{text}"
+        assert_eq!(
+            reply["error"],
+            json!({"code":INVALID_PARAMS,"message":"git:log: the git feature does not run on a Writer server"})
         );
         let out = crate::cli::execute(
             &[format!("vault={vault}"), "git:log".into()],

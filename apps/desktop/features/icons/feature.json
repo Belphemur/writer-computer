@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Icons on files and folders: shown in the sidebar, tabs, next to a note's first heading and links, set from the context menu, kept when you rename or move; Iconize icons show with no setup (read-only), and :shortcodes render inline.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onStartup"],
   "memory": {
     "level": "low",

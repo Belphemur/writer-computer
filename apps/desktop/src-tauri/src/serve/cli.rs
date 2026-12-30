@@ -8,7 +8,7 @@ use crate::control::commands::ControlHost;
 use crate::control::identity as control_identity;
 use crate::control::pairing as control_pairing;
 use crate::control::server::{ControlServer, ServerLimits};
-use crate::features::{Features, HostKind};
+use crate::features::HostKind;
 use crate::plugin_secrets::PluginSecrets;
 use crate::serve::health::{self, HealthHandle, HealthReporter, Vault, VAULT_MISSING};
 use crate::serve::secrets::FileBackend;
@@ -516,7 +516,6 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         }
     };
     crate::logging::apply_level_setting(crate::logging::level_setting(&settings).as_deref());
-    crate::features::apply_settings_host(&settings);
     let boot = crate::features::boot(&options.data_dir, &mut settings);
     // The host has no OS keychain: one file-backed store under the private data dir backs
     // `PluginSecrets` for the agent ports and the control `secrets.*`/`credentials.*` commands.
@@ -530,16 +529,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         };
     // before a vault opens; a start that was refused above changes nothing in this process
     crate::agent::vault_identity::use_data_dir(&options.data_dir);
-    let features = Arc::new(Features::new(
-        boot,
-        crate::features::registry().to_vec(),
-        HostKind::Host,
-    ));
-    if let Some(line) = features.containment.recovery().notice() {
-        eprintln!("writer serve: {line}");
-    }
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
+    let features = host.start_features(boot);
 
     // The control identity (self-signed TLS pair + hostId) exists from first start; a partial or
     // corrupt pair is an error, never a silent rotation.

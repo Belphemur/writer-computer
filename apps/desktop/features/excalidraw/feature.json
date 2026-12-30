@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Draw in Excalidraw natively: .excalidraw.md drawings compatible with the Obsidian plugin, plain .excalidraw files, SVG export, drawings embedded in notes, and agent commands (writer excalidraw:*) with the writer-excalidraw skill.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onFileKind:drawing"],
   "memory": {
     "level": "high",

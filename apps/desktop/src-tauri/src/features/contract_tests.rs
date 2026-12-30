@@ -587,12 +587,11 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
             );
         }
     }
-    // The shipped `host: true` set today is `code-files` (top-level, planned alone) and `python`,
-    // nested under `agent` whose manifest has no `host` flag, plus the host-only `gateway` whose
-    // switch is off by default. The parent-chain rule keeps the `host: true` child of a non-host
-    // parent out of the host plan, so with the default settings the host plans only `code-files`.
+    // Beside the plan, two shipped manifests say `host: true`: `python`, which the parent-chain rule
+    // keeps out (its parent `agent` has no `host` flag), and the host-only `gateway`, whose switch
+    // is off by default.
     let host = ids(super::HostKind::Host);
-    assert_eq!(host, ["code-files"]);
+    assert_eq!(host, super::SHIPPED_HOST_PLAN);
     // With the gateway switch on, the host plans it last and the desktop still skips it.
     let gateway_on = super::tests::settings_with(dir.path(), &[("features.gateway.enabled", true)]);
     let host_on: Vec<String> = super::plan(registry(), &gateway_on, super::HostKind::Host)

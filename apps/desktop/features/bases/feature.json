@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Obsidian Bases: .base files as tables, cards and lists, bases embedded in notes, the writer-bases agent skill and the writer base commands.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onFileKind:base"],
   "memory": {
     "level": "medium",

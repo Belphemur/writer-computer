@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.12.13
+version: 0.12.14
 author: Writer maintainers
 license: MIT
 platforms: [linux]
@@ -42,6 +42,7 @@ campaign current so any session resumes from the file, not from context. The fil
 - When the phase or fix round touches `src/control/` (protocol, TLS identity, pairing, devices, server, client, command table), `serve/secrets.rs` (`FileBackend`), `serve/cli.rs` (`writer serve pair`, control thread wiring) or `Host::declared_host_secrets`, also load `references/control-channel.md`.
 - You are integrating the default branch into the lane (the pre-PR merge / a `-merge<N>` job wake): load `references/default-branch-merge.md` (signed merge commit, not rebase; `git merge-tree --write-tree` to predict conflicts; read-only git while the job is mid-merge; semantic-port verification of a default feature built on refactored traits).
 - An owner branch-review issue on the lane (a new GitHub issue with a finding table / "Decisions needed" / a fix round on it): also load `references/owner-issue-fix-rounds.md` (read the whole issue + comments first, spot-verify at the then-head, auto-mode decisions posted as a comment, owner override recorded on the issue and in the brief, base line pinned in the brief/cont, queue behind the running round, close the board row only on verified deliverables, then post a closing summary comment and close the issue — `gh issue close <N> --reason completed`).
+- When the phase touches the host feature plan (`manifest.host`, `HostKind::runs_feature`, `host.info.features`, `SHIPPED_HOST_PLAN`, `runnableBackends`): load `references/host-capability-parity.md`.
 - When the phase, fix round or review touches `features/gateway/` (the `gateway` feature, its `matrix/` adapter, `spike/matrix/`) — or an owner issue review round on it: load `references/matrix-gateway.md` (feature contract and registration, `matrix-sdk 0.21` + `rusqlite 0.43` dependency facts, live-verified gate shapes, the approval-path owner rulings — reactions are the plaintext approval gesture, autonomy over approvals — the fix-round shape, and the findings class of each blind pass).
 
 ## Prerequisites
@@ -71,6 +72,7 @@ campaign current so any session resumes from the file, not from context. The fil
   join does. Nothing in it can be proven without a real second machine: tests use fake `ssh` and `docker` programs, and the ADR's last
   verification line (a real remote machine, a real update between two image versions) is the owner's, before a release.
 - **Phase 11 (added 2026-12-28, owner-requested) = dev server image + commit-stamped version.** Owner rulings 2026-12-28: a `:dev` Docker image is built and pushed on every green push to the default branch (never `latest`); every build carries its commit id in the version (`0.16.0+<sha>` for a dev build, the release tag ref for a release build) and `scripts/rebuild.sh`, CI and the release workflow stamp it the same way; dev builds use `:dev` automatically and release builds use the release tag automatically (no setting). ADR `docs/decisions/2026-12-28-give-dev-builds-a-dev-image-tag-and-stamp-the-commit-id-into-every-version.md` is the brief's contract (spec §5.1/§5.3/§9.2 Phase 11). It is small and lands before the final PR; a `:dev` push must be gated on the `ldd` + `verify-container.sh` checks like the release one, and the image build steps live in one shared workflow definition.
+- **Phase 12 (added 2026-12-30, owner-requested, issue #124) = host capability parity: the whole host feature plan.** Owner: \"we need a fully working gateway that has access to file and most plugin that doesn't require a window to work\", git included so the vault syncs. ADR `docs/decisions/2026-12-30-make-the-host-feature-plan-complete-opencode-agent-skills-git-and-the-data-features-on-a-server.md` (decided in auto mode, review) is every brief's contract; evidence, lanes and the merge checklist in `references/host-capability-parity.md`. Built on `feat/phase-12-host-parity` in steps: foundation (the eight data features live, `SHIPPED_HOST_PLAN` in `features/host.rs` is the one pin, real-`ServeHost` tests in `serve/feature_tests.rs`), then lanes in their own worktrees cut from it: B OpenCode, C agent one store + skills + python, D git on a host-private repository, then D2 conflict notice and E setup; ONE PR at the end. Image rendering (`chart:preview`/`export`, `excalidraw:export`/`preview`) refuses on a host.
 - A PR-wide review answered by parallel fix lanes (the round-3 review of PR #122): load `references/review-fix-lanes.md`.
 
 ## Procedure

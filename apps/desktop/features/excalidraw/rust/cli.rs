@@ -111,6 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: Some(cmd_render::needs_window),
         row: words("Exported drawing", "Exporting drawing"),
         ..cmd!(
             "excalidraw:export",
@@ -126,6 +127,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: Some(cmd_render::needs_window),
         row: words("Previewed drawing", "Previewing drawing"),
         ..cmd!(
             "excalidraw:preview",

@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Dataview queries: ```dataview blocks render live on the Bases engine, Convert to Base, dataviewjs shown as a placeholder (never run), and the writer dql command.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onStartup"],
   "memory": {
     "level": "low",
