@@ -133,8 +133,9 @@ impl ServeHost {
 
     /// The one composition of the host's features, for `writer serve` and its tests: what the
     /// settings say is applied (after `features::boot`, which may have switched a crashed feature
-    /// off), then the features this host runs are started.
-    pub fn start_features(&self, boot: Boot) -> Arc<Features> {
+    /// off), then the features this host runs are started. A host with no settings, or that cannot
+    /// give them to its agents, does not start: nothing would then say what is switched off.
+    pub fn start_features(&self, boot: Boot) -> Result<Arc<Features>, String> {
         let features = Arc::new(Features::new(
             boot,
             crate::features::registry().to_vec(),
@@ -145,10 +146,22 @@ impl ServeHost {
         }
         self.set_features(Arc::clone(&features));
         self.with_settings(|settings| {
+            // before any feature starts a child
+            self.publish_settings(settings)?;
             crate::features::apply_settings_host(settings);
             crate::features::install_roots(self, &features, settings);
-        });
-        features
+            Ok(features)
+        })
+        .ok_or_else(|| "the host settings are not loaded".to_string())?
+    }
+
+    /// Writes the copy of the settings the agent children read (`settings_snapshot`).
+    fn publish_settings(&self, settings: &Settings) -> Result<(), String> {
+        let dir = crate::spawn_identity::child_readable_dir(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        )?;
+        crate::settings_snapshot::write(&dir, settings)
     }
 
     /// The composition root's runtime, once composed.
@@ -376,7 +389,13 @@ impl Host for ServeHost {
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
         let window = self.inner.state.get(label)?;
         let settings = window.settings.read();
-        settings.as_ref()?.get(key).cloned()
+        // a feature this host does not run is not in its schema, and its settings are still read
+        // (`agent.*` by the gateway): their default is the one the feature's own schema says
+        settings
+            .as_ref()?
+            .get(key)
+            .cloned()
+            .or_else(|| crate::config::schema_default(key))
     }
 
     fn global_setting(&self, key: &str) -> Option<ConfigValue> {
@@ -432,6 +451,14 @@ impl Host for ServeHost {
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         self.inner.identity.clone()
+    }
+
+    fn settings_snapshot(&self) -> Option<PathBuf> {
+        let dir = crate::spawn_identity::child_readable_root(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        );
+        Some(dir.join(crate::settings_snapshot::SNAPSHOT_FILE))
     }
 
     fn clone_host(&self) -> Arc<dyn Host> {
@@ -508,7 +535,7 @@ impl ServeHost {
             .state
             .get(crate::serve::SERVE_LABEL)
             .ok_or_else(|| "the host workspace is not open".to_string())?;
-        let entries = {
+        let (entries, published) = {
             let mut guard = window.settings.write();
             let settings = guard
                 .as_mut()
@@ -520,7 +547,8 @@ impl ServeHost {
             settings
                 .set_globals(&entries)
                 .map_err(|e| format!("the setting could not be written ({})", e.kind()))?;
-            entries
+            // under the lock, so the copy is never older than the settings
+            (entries, self.publish_settings(settings))
         };
         // apply and reconcile outside the settings lock
         if let Ok(fresh) = Settings::new_with_schema(self.inner.data_dir.clone(), HostKind::Host) {
@@ -531,7 +559,8 @@ impl ServeHost {
                 crate::features::lifecycle::settings_written(&features, self, key);
             }
         }
-        Ok(())
+        // the change holds here; the agents' commands are refused until a copy is written again
+        published
     }
 }
 

@@ -444,7 +444,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let points = host.points().unwrap();
@@ -1562,7 +1562,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
 
     // default off: config.get round-trips defaults and status is off.
@@ -1768,6 +1768,13 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         crate::agent::events::AgentPermissionMode::AcceptEdits,
         "a refused value changes nothing"
     );
+
+    // the store its chats run on names them the settings the host publishes: without that every
+    // `writer` in a chat's shell is refused
+    let sessions = crate::features::control_chat_sessions(&host).expect("the gateway's store");
+    let copy = crate::features::Host::settings_snapshot(&host).unwrap();
+    assert_eq!(sessions.spawner().settings_snapshot(), Some(copy.as_path()));
+    assert!(copy.is_file());
 
     // disabling stops the feature and status goes back to off
     let agent = {
@@ -2888,7 +2895,7 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let chat_id = uuid::Uuid::new_v4().to_string();
@@ -3552,7 +3559,7 @@ fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let set = crate::features::control_call(
         &host,

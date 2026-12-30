@@ -23,9 +23,10 @@ use crate::agent::project_context::{ProjectLibrary, QueryHits, SourceIndex, Sour
 use crate::agent::session::{AgentSessions, SessionOrigin, Timing};
 use crate::agent::shell_gate::{GateData, GateSource, NoGateData};
 use crate::agent::start_assembly::{assemble_start, StartInput};
-use crate::features::host::Host;
+use crate::features::host::{host_list, host_number, host_text, Host};
 use crate::features::points::Points;
 use crate::features::scope::Spawner;
+use crate::serve::SERVE_LABEL;
 use crate::state::IndexRegistry;
 use crate::text_diff::DiffRowKind;
 use parking_lot::Mutex;
@@ -499,8 +500,9 @@ impl HostAgent {
                     .app_data_dir()
                     .and_then(|dir| crate::agent::cli_launcher::shared_dir(&dir))
             });
-        let inject_agents_md =
-            InjectAgentsMd::parse(host_string(&*self.host, "agent.inject-agents-md").as_deref());
+        let inject_agents_md = InjectAgentsMd::parse(
+            host_text(&*self.host, SERVE_LABEL, "agent.inject-agents-md").as_deref(),
+        );
         let host_state = Arc::clone(&self.host);
         let state_for = Arc::new(move |label: &str| host_state.ensure_workspace_state(label));
         let data_dir = self.host.app_data_dir();
@@ -895,44 +897,12 @@ impl AgentPort for HostAgent {
     fn fetch_models(&self, backend: &str) -> Result<Vec<AgentModel>, String> {
         let sessions = self.sessions()?;
         let backend = sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
-        let override_path = host_string(&*self.host, backend.ops().binary_setting())
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
+        let override_path = host_text(&*self.host, SERVE_LABEL, backend.ops().binary_setting());
         sessions.list_models(
             &backend,
             override_path.as_deref(),
             self.host.app_data_dir().as_deref(),
         )
-    }
-}
-
-/// One agent setting from the host, falling back to the agent feature's schema default (the one
-/// source of defaults for a host that reads agent settings without a settings layer).
-fn host_setting(host: &dyn Host, key: &str) -> Option<crate::config::ConfigValue> {
-    host.global_setting(key)
-        .or_else(|| crate::config::schema_default(key))
-}
-
-fn host_string(host: &dyn Host, key: &str) -> Option<String> {
-    host_setting(host, key).and_then(|v| v.as_str().map(str::to_string))
-}
-
-fn host_list(host: &dyn Host, key: &str) -> Vec<String> {
-    list_value(host_setting(host, key))
-}
-
-/// A list-typed setting as the host reads it: a real list, or (because `agent.*` is not in the
-/// host schema) a one-line setting parsed as a string (issue #121 S17).
-fn list_value(value: Option<crate::config::ConfigValue>) -> Vec<String> {
-    match value {
-        Some(crate::config::ConfigValue::List(list)) => list,
-        Some(crate::config::ConfigValue::String(s)) => s
-            .lines()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -948,10 +918,10 @@ pub fn agent_settings_from(
     get: impl Fn(&str) -> Option<crate::config::ConfigValue>,
 ) -> AgentSettings {
     let setting = |key: &str| get(key).or_else(|| crate::config::schema_default(key));
-    let string = |key: &str| setting(key).and_then(|v| v.as_str().map(str::to_string));
-    let list = |key: &str| list_value(setting(key));
+    let string = |key: &str| setting(key).and_then(|v| v.text());
+    let list = |key: &str| setting(key).map(|v| v.list()).unwrap_or_default();
     let boolean = |key: &str| setting(key).and_then(|v| v.as_bool()).unwrap_or(false);
-    let effort = string("agent.effort").and_then(|s| match s.trim() {
+    let effort = string("agent.effort").and_then(|s| match s.as_str() {
         "low" => Some(Effort::Low),
         "medium" => Some(Effort::Medium),
         "high" => Some(Effort::High),
@@ -965,12 +935,8 @@ pub fn agent_settings_from(
         _ => AgentMemory::Default,
     };
     AgentSettings {
-        binary_path: string("agent.binary-path")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        model: string("agent.model")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        binary_path: string("agent.binary-path"),
+        model: string("agent.model"),
         effort,
         permission_mode: super::core::config::permission_mode(&get),
         allowed_tools: list("agent.allowed-tools"),
@@ -983,17 +949,18 @@ pub fn agent_settings_from(
     }
 }
 
+/// [`SettingsPort`] over the host's own settings: it has one layer, whatever the session's label.
 struct HostSettingsPort {
     host: Arc<dyn Host>,
 }
 
 impl SettingsPort for HostSettingsPort {
     fn list(&self, _label: &str, key: &str) -> Vec<String> {
-        host_list(&*self.host, key)
+        host_list(&*self.host, SERVE_LABEL, key)
     }
 
     fn number(&self, _label: &str, key: &str) -> Option<f64> {
-        self.host.global_setting(key).and_then(|v| v.as_f64())
+        host_number(&*self.host, SERVE_LABEL, key)
     }
 }
 

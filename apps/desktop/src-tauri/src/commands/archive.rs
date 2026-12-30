@@ -2,12 +2,17 @@
 //! the setting, read at each call so a change applies to the next search. The rule itself is
 //! `crate::archive`.
 
+use crate::features::{host_text, TauriHost};
 use std::path::Path;
 use tauri::{AppHandle, Runtime};
 
 /// The setting as window `label` holds it now (blank or absent: the default folder).
 pub fn setting<R: Runtime>(app: &AppHandle<R>, label: &str) -> Option<String> {
-    crate::config::global_string(app, label, crate::archive::SETTING_FOLDER)
+    host_text(
+        &TauriHost::for_workspace(app),
+        label,
+        crate::archive::SETTING_FOLDER,
+    )
 }
 
 /// The folder a search or listing leaves out for window `label` over `root`

@@ -31,7 +31,7 @@ means read in the source and never run. Paths are repo-relative: `ST/` is
 | `host.info.features` = manifests with `host` that are live              | `ST/control/commands.rs:366`                               |
 | The setup dialog offers an agent only when the host reports its feature | `runnableBackends`, `F/server/web/lib/host-summary.ts:15`  |
 | A command of a feature the host does not run is refused                 | `feature_off`, `ST/cli/mod.rs:653`                         |
-| A gated tool answers its reason, never "unknown tool"                   | `gated_tool`, `ST/cli/mcp.rs:397`                          |
+| A gated tool answers its reason, never "unknown tool"                   | `gated`, `ST/cli/mcp.rs:397`                               |
 
 `runnableBackends` needs no change: OpenCode appears in setup as soon as `opencode` is live.
 
@@ -45,6 +45,25 @@ means read in the source and never run. Paths are repo-relative: `ST/` is
 - `ST/cli/mcp.rs:1077` lists `git_log`, `run_python`, `temp_read` as absent on a host, and `:1129`
   pins the sentence for `git:log`. When the last of them is live, move both to a fixture feature.
 - `features/secrets.rs`: the test that a host declares no secret keys.
+- `ST/control/tests.rs:2065-2104` (`host_info_features_list_only_registry_live_host_features`) uses
+  `agent` as its example of a feature that is not a host's.
+- `contract_tests.rs` pins every manifest with `host: true` (`flagged`), not only the plan.
+
+## The settings of an agent child
+
+- The host publishes a copy of its global settings for its children: `ST/settings_snapshot.rs`
+  (`write`, `published`, `unreadable`), file `host-settings.json` in
+  `spawn_identity::child_readable_dir`, named by `WRITER_HOST_SETTINGS`. One writer:
+  `ServeHost::publish_settings`, from `start_features` and `change_globals`.
+- It reaches a child through `Host::settings_snapshot` → `lifecycle::for_agents` (the scope of a
+  feature with `spawnsAgentChildren`) → `Spawner::settings_snapshot` → `agent::env::with_vault`, or
+  `agent::env::for_chat`, which does both steps of a chat's environment.
+- One reader: `config::read_global_value`. `cli::feature_off` refuses every command when the copy
+  cannot be read, and `cli_switch` answers off.
+- **Trap:** a spawner made with `Spawner::detached()` or `for_host` names no copy, so a `writer` under
+  it is refused on a host. Start chats on the feature's scope.
+- A test of the shell route starts from `Served::shell` (the real child environment), never from
+  `Env::for_tests(Some(data))`.
 
 ## The harness
 

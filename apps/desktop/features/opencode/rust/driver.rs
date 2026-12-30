@@ -18,6 +18,7 @@ use crate::agent::events::{McpServerStatus, McpState};
 use crate::agent::mcp_menu::SwitchSpec;
 use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
+use crate::features::host_list;
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -64,13 +65,12 @@ impl<R: Runtime> Driver<R> {
     /// The policy with the user's switches (models and providers off, read at each use) for the
     /// window `label`: the one rule of a chat's start and of a title call.
     fn switch_policy(&self, label: &str) -> ModePolicy {
-        let (app, window) = (self.servers.app().clone(), label.to_string());
+        let (host, window) = (self.servers.host(), label.to_string());
         let disabled: Disabled =
-            Arc::new(move || crate::config::global_list(&app, &window, DISABLED_MODELS_SETTING));
-        let (app, window) = (self.servers.app().clone(), label.to_string());
-        let providers_off: Disabled = Arc::new(move || {
-            crate::config::global_list(&app, &window, config::PROVIDERS_OFF_SETTING)
-        });
+            Arc::new(move || host_list(&host, &window, DISABLED_MODELS_SETTING));
+        let (host, window) = (self.servers.host(), label.to_string());
+        let providers_off: Disabled =
+            Arc::new(move || host_list(&host, &window, config::PROVIDERS_OFF_SETTING));
         ModePolicy::new(adapter::table())
             .with_disabled(disabled)
             .with_providers_off(providers_off)

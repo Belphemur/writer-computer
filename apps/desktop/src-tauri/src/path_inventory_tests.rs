@@ -62,6 +62,9 @@ const CONTENT: Table = &[
             ("serve/cli.rs", 2),
             ("serve/health.rs", 2),
             ("serve/secrets.rs", 2),
+            ("settings_snapshot.rs", 3),
+            // one of them the system's own `/proc/self/status`
+            ("spawn_identity.rs", 4),
             ("skills_state.rs", 3),
             ("spellcheck/dictionaries.rs", 12),
             ("spellcheck/ignored.rs", 3),
@@ -109,7 +112,6 @@ const CONTENT: Table = &[
             ("ipc/peer.rs", 2),
             ("local_time.rs", 1),
             ("pysandbox/boot.rs", 1),
-            ("spawn_identity.rs", 1),
         ],
     ),
     (
@@ -196,6 +198,7 @@ const LOOKS: Table = &[
             ("serve/agents.rs", 1),
             ("serve/cli.rs", 7),
             ("serve/health.rs", 1),
+            ("spawn_identity.rs", 2),
             ("spellcheck/dictionaries.rs", 4),
             ("spellcheck/ignored.rs", 5),
         ],

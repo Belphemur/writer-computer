@@ -369,7 +369,7 @@ impl ChatPort for DesktopChats {
 
 /// The user's list and number settings, read when a chat's process is spawned (the MCP servers switched off
 /// reach the next start, a restart included, without the web re-sending them). The Tauri half
-/// answers from the window's settings (`config::global_list`); the core's default knows none.
+/// answers from the window's settings (`features::host_list`); the core's default knows none.
 pub trait SettingsPort: Send + Sync {
     /// The list setting `key` of window `label` (empty when unset).
     fn list(&self, label: &str, key: &str) -> Vec<String>;

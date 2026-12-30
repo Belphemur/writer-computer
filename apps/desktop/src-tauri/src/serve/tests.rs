@@ -536,7 +536,7 @@ fn host_settings_drive_the_code_files_policy() {
 
     crate::code_files::with_policy_for_test(crate::code_files::Policy::default(), || {
         let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-        host.start_features(crate::features::Boot::none());
+        host.start_features(crate::features::Boot::none()).unwrap();
 
         let policy = crate::code_files::with_policy(|p| p.clone());
         assert!(policy.code, "the code-files feature runs on the host");
@@ -568,7 +568,7 @@ fn host_settings_drive_the_code_files_policy() {
 
     crate::code_files::with_policy_for_test(crate::code_files::Policy::default(), || {
         let host = ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-        host.start_features(crate::features::Boot::none());
+        host.start_features(crate::features::Boot::none()).unwrap();
 
         let policy = crate::code_files::with_policy(|p| p.clone());
         assert!(

@@ -1141,17 +1141,17 @@ impl StdioTransport {
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held
         let mut env = env::with_memory_mode(
-            env::current_with(
-                self.spawner.identity().as_deref(),
+            // `writer` is on the PATH: it reaches this chat's vault from any folder
+            env::for_chat(
+                &self.spawner,
                 &launch.injected_env,
                 launch.cli_dir.as_deref(),
+                &self.root,
             ),
             launch.settings.memory,
         );
         if launch.cli_dir.is_some() {
-            // `writer` is on the PATH: it reaches this chat's vault from any folder
-            env = env::with_vault(env, &self.root);
-            // and this chat: the shell route of Writer's tools (ADR 2026-12-02) when its MCP server
+            // and `writer` reaches this chat: the shell route of Writer's tools (ADR 2026-12-02) when its MCP server
             // is not connected
             if let Some(chat) = launch.mcp.as_ref().and_then(|m| m.chat.as_ref()) {
                 env = env::with_chat_vars(env, &chat.id, &chat.keys.shell);

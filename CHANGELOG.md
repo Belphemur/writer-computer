@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Writer server: an agent's `writer` commands follow the server's settings and feature switches, and refuse to run when those cannot be read. Files larger than 20 MiB are not read by a server's commands.
 - Writer server: agents on a server can now use bases, charts, Dataview queries, drawings, icons, lint, spelling and tasks; drawing an image still needs the desktop app.
 - Server mode, dev builds: a dev build's version now carries its commit (`0.16.0+<sha>`) in `writer --version`, the server's `host.info`, logs and telemetry, and a dev build pulls the `:dev` server image CI pushes on every green default-branch push (`:dev-<sha>` pins the commit; `latest` still only follows a published stable release).
 - Server mode: Writer can run without a window on a machine you control. `writer serve --vault <path> --data-dir <dir>` opens one vault and runs the agent there, so chats keep working while your desktop is closed. It ships as a Docker image (`ghcr.io/belphemur/writer-server`, x86_64 only for now). The image runs the agent as its own user that cannot read Writer's secrets, logins or keys.

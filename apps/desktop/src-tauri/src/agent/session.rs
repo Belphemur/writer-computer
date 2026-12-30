@@ -1203,7 +1203,8 @@ impl AgentSessions {
                 .ask(&BACKENDS, &id.to_string())
                 .ok_or_else(|| {
                     Rejected(format!(
-                        "the {id} {AGENT_UNAVAILABLE}: turn it on in Settings > Features"
+                        "the {id} {AGENT_UNAVAILABLE}: {}",
+                        crate::features::HostKind::running().turn_on("it", "Features")
                     ))
                 }),
         }

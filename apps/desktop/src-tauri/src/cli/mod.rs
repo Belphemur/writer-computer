@@ -339,6 +339,26 @@ impl Env {
         }
     }
 
+    /// The environment of a `writer` process with these variables: a test's stand-in for a real child
+    /// of the app or of a host. The settings are the child's while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn for_child(
+        vars: &[(String, String)],
+    ) -> (Env, crate::settings_snapshot::ChildGuard) {
+        let var = |k: &str| {
+            let (_, v) = vars.iter().find(|(name, _)| name == k)?;
+            Some(std::ffi::OsString::from(v))
+        };
+        let env = Env {
+            host: match HostKind::is_child(var(crate::features::HOST_ENV).as_deref()) {
+                true => HostKind::Host,
+                false => HostKind::Desktop,
+            },
+            ..Env::for_tests(crate::index::cli_app_data_dir_from(&var).ok())
+        };
+        (env, crate::settings_snapshot::ChildGuard::new(vars))
+    }
+
     /// The environment of a test: no app data folder unless given, UTC, the system clipboard and
     /// launcher, no wait, empty standard input, the socket link, its own process. A test changes
     /// what it needs with `..Env::for_tests(..)`.
@@ -651,6 +671,11 @@ pub fn is_parity_invocation(args: &[String]) -> bool {
 /// (`CommandSpec::feature`) on every route (a shell, the MCP server, the tools served in the app),
 /// then the command's own extra condition (`CommandSpec::gate`).
 pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
+    // an agent child of a host that cannot read the host's settings runs nothing, a core command
+    // included: they are not the defaults
+    if let Some(why) = crate::settings_snapshot::unreadable() {
+        return Some(format!("{}: {why}", spec.name));
+    }
     if let Some(id) = spec.feature {
         match crate::features::cli_off(env.data_dir().ok().as_deref(), id, env.host) {
             Some(crate::features::Off::NotHere(host)) => {
@@ -665,15 +690,17 @@ pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<Str
             }
             Some(crate::features::Off::Itself) => {
                 return Some(format!(
-                    "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",
-                    spec.name
+                    "{}: the {id} feature is turned off (features.{id}.enabled); {}",
+                    spec.name,
+                    env.host.turn_on("it", "Features")
                 ));
             }
             // a nested feature (ADR 2026-12-02) lives only while its parent does
             Some(crate::features::Off::WithParent(parent)) => {
                 return Some(format!(
-                    "{}: the {id} feature is turned off with {parent}; turn {parent} on in Writer's Settings > Features",
-                    spec.name
+                    "{}: the {id} feature is turned off with {parent}; {}",
+                    spec.name,
+                    env.host.turn_on(&parent, "Features")
                 ));
             }
             None => {}

@@ -587,6 +587,18 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
             );
         }
     }
+    // The flag itself, not only the plan: one on a feature that is off by default, or on a child of
+    // a parent that does not run there, changes no plan and still has to be meant.
+    let mut flagged: Vec<String> = registry()
+        .iter()
+        .map(|f| f.manifest().unwrap())
+        .filter(|m| m.host)
+        .map(|m| m.id)
+        .collect();
+    flagged.sort();
+    let mut meant = [super::SHIPPED_HOST_PLAN, &["gateway", "python"]].concat();
+    meant.sort_unstable();
+    assert_eq!(flagged, meant);
     // Beside the plan, two shipped manifests say `host: true`: `python`, which the parent-chain rule
     // keeps out (its parent `agent` has no `host` flag), and the host-only `gateway`, whose switch
     // is off by default.

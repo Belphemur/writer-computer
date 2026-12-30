@@ -1449,7 +1449,7 @@ pub fn bare_host_with(
     }
     let host =
         crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, root).unwrap();
     host
 }

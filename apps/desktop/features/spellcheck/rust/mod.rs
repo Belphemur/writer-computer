@@ -30,7 +30,7 @@ mod commands;
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
 use crate::features::{Feature, Host, InvokeHandler, TauriFeature};
-use crate::spellcheck::harper::Spawner;
+use crate::spellcheck::harper::spawner_on;
 use crate::spellcheck::{dictionaries, ignored, personal, Checker};
 use std::sync::Arc;
 use tauri::Runtime;
@@ -65,9 +65,10 @@ impl Feature for Spellcheck {
         let data_dir = host
             .app_data_dir()
             .ok_or_else(|| "no app data folder".to_string())?;
-        let threads = scope.spawner();
-        let spawner: Spawner = Arc::new(move |name, f| threads.spawn(name, move |_| f()));
-        let checker = Arc::new(Checker::new(dictionaries::dir(&data_dir), spawner));
+        let checker = Arc::new(Checker::new(
+            dictionaries::dir(&data_dir),
+            spawner_on(scope.spawner()),
+        ));
         // the move and delete hooks of `vault_events` have no app handle: they find the store here
         ignored::set_data_dir(data_dir.clone());
         scope.manage(Engine {

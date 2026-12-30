@@ -158,8 +158,7 @@ impl GatewayRuntime {
         let configured = self
             .host
             .global_setting("workspace.device-name")
-            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|s| !s.is_empty());
+            .and_then(|v| v.text());
         configured.unwrap_or_else(crate::device::name)
     }
 

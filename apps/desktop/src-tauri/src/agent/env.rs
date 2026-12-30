@@ -11,9 +11,11 @@
 use super::events::AgentMemory;
 use crate::cli::vault::VAULT_ENV;
 use crate::cli::{CHAT_ENV, CHAT_KEY_ENV};
+use crate::features::scope::Spawner;
 use crate::features::{HostKind, HOST_ENV};
 use crate::platform::Os;
 use crate::plugin_env::secret_looking;
+use crate::settings_snapshot::SNAPSHOT_ENV;
 use crate::spawn_identity::SpawnIdentity;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -181,17 +183,41 @@ fn child_env_on_with(
 /// working directory (the CLI route when Writer's MCP server is blocked). Set here, never read
 /// from the app's environment (`allowed` drops every `WRITER_*` name, a stale one included); both
 /// backends call it where they build the child's environment. A child of a headless host is told so
-/// too ([`HOST_ENV`]): the `writer` it runs serves only what the host serves.
-pub fn with_vault(mut env: Vec<(String, String)>, root: &Path) -> Vec<(String, String)> {
-    env.retain(|(k, _)| k != VAULT_ENV && k != HOST_ENV);
+/// too ([`HOST_ENV`]), with the copy of the host's settings it reads ([`SNAPSHOT_ENV`],
+/// `host_settings`, the spawner's `settings_snapshot`): the `writer` it runs serves only what the
+/// host serves, as the host is set, and nothing when the copy is missing.
+pub fn with_vault(
+    mut env: Vec<(String, String)>,
+    root: &Path,
+    host_settings: Option<&Path>,
+) -> Vec<(String, String)> {
+    env.retain(|(k, _)| ![VAULT_ENV, HOST_ENV, SNAPSHOT_ENV].contains(&k.as_str()));
     if let Some(root) = root.to_str().filter(|r| !r.contains('\0')) {
         env.push((VAULT_ENV.into(), root.into()));
     }
     if HostKind::running() == HostKind::Host {
         env.push((HOST_ENV.into(), "1".into()));
+        if let Some(path) = host_settings.and_then(Path::to_str) {
+            env.push((SNAPSHOT_ENV.into(), path.into()));
+        }
     }
     env.sort();
     env
+}
+
+/// The environment of a chat's process that `spawner` starts for the vault `root`: [`current_with`]
+/// its identity, and [`with_vault`] when `writer` is on the child's PATH (`launcher_dir`).
+pub fn for_chat(
+    spawner: &Spawner,
+    injected: &[(String, String)],
+    launcher_dir: Option<&Path>,
+    root: &Path,
+) -> Vec<(String, String)> {
+    let env = current_with(spawner.identity().as_deref(), injected, launcher_dir);
+    match launcher_dir {
+        Some(_) => with_vault(env, root, spawner.settings_snapshot()),
+        None => env,
+    }
 }
 
 /// `env` with the Writer chat the child is started for and its key, as [`CHAT_ENV`] and
@@ -483,7 +509,7 @@ mod tests {
             None,
         );
         assert!(!e.iter().any(|(k, _)| k.starts_with("WRITER_")));
-        let e = with_vault(e, Path::new("/v/notes"));
+        let e = with_vault(e, Path::new("/v/notes"), Some(Path::new("/s.json")));
         let writer: Vec<_> = e.iter().filter(|(k, _)| k.starts_with("WRITER_")).collect();
         assert_eq!(
             writer,
@@ -496,9 +522,13 @@ mod tests {
     #[test]
     fn a_child_of_the_host_is_told_so() {
         let told = |e: Vec<(String, String)>| e.iter().any(|(k, v)| k == HOST_ENV && v == "1");
-        assert!(!told(with_vault(Vec::new(), Path::new("/v"))));
+        let made = || with_vault(Vec::new(), Path::new("/v"), Some(Path::new("/s.json")));
+        assert!(!told(made()));
         let _host = crate::features::HostGuard::host();
-        assert!(told(with_vault(Vec::new(), Path::new("/v"))));
+        assert!(told(made()));
+        // with the settings to follow; a host that has none to name still says whose child it is
+        assert!(made().contains(&(SNAPSHOT_ENV.to_string(), "/s.json".to_string())));
+        assert!(told(with_vault(Vec::new(), Path::new("/v"), None)));
     }
 
     /// ADR 2026-12-02: the chat the child is started for is a second `WRITER_*` variable, set

@@ -830,6 +830,47 @@ fn a_test_host_reads_defaults_and_globals_like_the_settings_layer() {
     );
 }
 
+/// The typed readers over the desktop's host, on a window's real settings layer: trimmed text, a
+/// list and a number, nothing for a blank or wrongly typed value, and nothing (no default either)
+/// for a window that is not open. (`serve::setting_tests` has the headless host's.)
+#[test]
+fn the_desktop_reads_typed_settings_of_an_open_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    let app = tauri::test::mock_app();
+    app.manage(AppState::default());
+    let window = app.state::<AppState>().get_or_create("main");
+    *window.settings.write() = Some(settings);
+    let host = TauriHost::for_workspace(app.handle());
+    let write = |key: &str, value: ConfigValue| {
+        let mut settings = window.settings.write();
+        settings.as_mut().unwrap().set_global(key, value).unwrap();
+    };
+    let (text, list, number) = (
+        "agent.binary-path",
+        "agent.allowed-tools",
+        "agent.max-concurrent-chats",
+    );
+    assert_eq!(host_text(&host, "main", text), None, "blank by default");
+    assert!(!host_list(&host, "main", list).is_empty());
+    assert_eq!(host_number(&host, "main", number), Some(4.0));
+    write(text, ConfigValue::String(" /opt/x ".into()));
+    write(list, ConfigValue::List(vec!["Read".into()]));
+    write(number, ConfigValue::Number(7.0));
+    assert_eq!(host_text(&host, "main", text).as_deref(), Some("/opt/x"));
+    assert_eq!(host_list(&host, "main", list), ["Read"]);
+    assert_eq!(host_number(&host, "main", number), Some(7.0));
+    // each of the wrong type
+    assert_eq!(host_text(&host, "main", list), None);
+    assert!(host_list(&host, "main", number).is_empty());
+    assert_eq!(host_number(&host, "main", text), None);
+    // a window that is not open
+    assert_eq!(host_text(&host, "other", text), None);
+    assert!(host_list(&host, "other", list).is_empty());
+    assert_eq!(host_number(&host, "other", number), None);
+    assert!(app.state::<AppState>().get("other").is_none());
+}
+
 /// The host kind gates the live start path too, not only the launch plan: a global switch
 /// written at runtime never starts a feature this host does not run, and never fails it.
 #[test]

@@ -115,6 +115,14 @@ pub fn scope_of(features: &Features, id: &str) -> Option<FeatureScope> {
     features.running.scope(id)
 }
 
+/// `scope` for a feature that starts agent children: each runs as the host says
+/// (`Host::spawn_identity`) and follows the settings the host publishes (`Host::settings_snapshot`).
+pub(crate) fn for_agents(scope: FeatureScope, host: &dyn Host) -> FeatureScope {
+    scope
+        .with_spawn_identity(host.spawn_identity().map(Arc::new))
+        .with_settings_snapshot(host.settings_snapshot())
+}
+
 /// The state of type `T` that feature `id` keeps in its scope (`FeatureScope::manage`): `None`
 /// while the feature is not started. Commands and core code reach a feature's state only here.
 pub fn state_of<T: Send + Sync + 'static>(features: &Features, id: &str) -> Option<Arc<T>> {
@@ -211,12 +219,11 @@ fn start_locked(
             }
         })),
     );
-    let identity = if spawns_agent_children(f) {
-        host.spawn_identity().map(Arc::new)
+    let scope = if spawns_agent_children(f) {
+        for_agents(scope, host)
     } else {
-        None
+        scope
     };
-    let scope = scope.with_spawn_identity(identity);
     let outcome = guard_with(features, host, &id, Boundary::Setup, || {
         f.start(host, &scope)
     })

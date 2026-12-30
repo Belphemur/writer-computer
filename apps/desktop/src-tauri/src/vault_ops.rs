@@ -435,10 +435,31 @@ pub fn confine_markdown(root: &Path, input: &str) -> Result<Confined, VaultOpErr
     Ok(c)
 }
 
+/// The bytes of the file at `abs`, read whole. On a headless host an agent writes the vault and the
+/// host reads it, so a file over the size code files are opened at (`code_files::max_read_bytes`) is
+/// refused there: a sparse one would take the host's memory. On the desktop the user's own long
+/// note, or a drawing with its pictures in it, is read whatever its size.
+fn read_whole(abs: &Path) -> Result<Vec<u8>, VaultOpError> {
+    if HostKind::running() == HostKind::Desktop {
+        return Ok(open_folder::read(abs)?);
+    }
+    let cap = crate::code_files::max_read_bytes();
+    let bytes = open_folder::read_capped(abs, cap)?;
+    if bytes.len() as u64 > cap {
+        return Err(VaultOpError::Invalid(format!(
+            "{} is larger than {} MiB",
+            abs.file_name().unwrap_or_default().display(),
+            cap / (1024 * 1024)
+        )));
+    }
+    Ok(bytes)
+}
+
 /// The text of the file at `abs`, a path whose links are resolved ([`Confined::abs`]): a link that
-/// appears on the way since is an error, never followed (`open_folder`).
+/// appears on the way since is an error, never followed (`open_folder`). The size is
+/// [`read_whole`]'s.
 pub fn read_text(abs: &Path) -> Result<String, VaultOpError> {
-    String::from_utf8(open_folder::read(abs)?)
+    String::from_utf8(read_whole(abs)?)
         .map_err(|_| VaultOpError::Invalid(format!("{} is not valid UTF-8 text", abs.display())))
 }
 
@@ -462,7 +483,7 @@ pub fn read_text_in(root: &Path, path: &Path) -> Result<String, VaultOpError> {
 
 /// The bytes of [`read_text_in`], for a file that need not be text.
 pub fn read_bytes_in(root: &Path, path: &Path) -> Result<Vec<u8>, VaultOpError> {
-    Ok(open_folder::read(&settle(root, path)?)?)
+    read_whole(&settle(root, path)?)
 }
 
 /// May a link in the vault that leads out of it be followed to one of the user's own files (a

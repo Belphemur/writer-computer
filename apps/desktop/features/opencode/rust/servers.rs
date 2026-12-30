@@ -22,6 +22,7 @@ use crate::agent::binary::{self, Program};
 use crate::agent::pending_delete::PendingDeletes;
 use crate::agent::{cli_launcher, env};
 use crate::features::scope::Spawner;
+use crate::features::{host_list, host_text, TauriHost};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -112,14 +113,19 @@ impl<R: Runtime> Servers<R> {
         &self.spawner
     }
 
-    /// A global setting of the window as a string (`None` when unset or blank).
-    pub fn setting(&self, label: &str, key: &str) -> Option<String> {
-        crate::config::global_nonblank(&self.app, label, key)
+    /// The desktop's host, for the one reader of the settings (`features::host_text`).
+    pub fn host(&self) -> TauriHost<R> {
+        TauriHost::for_workspace(&self.app)
     }
 
-    /// The app, for the one reader of the list settings ([`crate::config::global_list`]).
+    #[cfg(test)]
     pub fn app(&self) -> &AppHandle<R> {
         &self.app
+    }
+
+    /// A setting of the window as a string (`None` when unset or blank).
+    pub fn setting(&self, label: &str, key: &str) -> Option<String> {
+        host_text(&self.host(), label, key)
     }
 
     /// The program: the user's own path, else the usual search. Blocking (login shell).
@@ -228,6 +234,7 @@ impl<R: Runtime> Servers<R> {
         let launcher = cli_launcher::shared_dir(&app_data);
         let inherit = Arc::clone(&self.env);
         let vault_root = root.to_path_buf();
+        let host_settings = self.spawner.settings_snapshot().map(Path::to_path_buf);
         let server = OpencodeServer::new(
             io,
             Arc::clone(&self.launcher),
@@ -236,16 +243,16 @@ impl<R: Runtime> Servers<R> {
                 let env = inherit(launcher.as_deref());
                 // `writer` is on the PATH: it reaches this vault from any folder
                 match launcher {
-                    Some(_) => env::with_vault(env, &vault_root),
+                    Some(_) => env::with_vault(env, &vault_root, host_settings.as_deref()),
                     None => env,
                 }
             }),
         );
         // the user's switches, read at every write of the config (a switch applies at the next one)
-        let (app, label) = (self.app.clone(), label.to_string());
+        let (host, label) = (self.host(), label.to_string());
         server.on_switches(Arc::new(move || Stored {
-            mcp_on: crate::config::global_list(&app, &label, config::MCP_SWITCHES.setting),
-            providers_off: crate::config::global_list(&app, &label, config::PROVIDERS_OFF_SETTING),
+            mcp_on: host_list(&host, &label, config::MCP_SWITCHES.setting),
+            providers_off: host_list(&host, &label, config::PROVIDERS_OFF_SETTING),
         }));
         // the settings page reads the models again when the server says they changed
         let app = self.app.clone();
@@ -349,7 +356,7 @@ impl<R: Runtime> Servers<R> {
     ) -> Result<Vec<super::models::ProviderRow>, String> {
         let server = self.ensure_up(label, root)?;
         let client = server.connection().ok_or("OpenCode is not running")?.client;
-        let off = crate::config::global_list(&self.app, label, config::PROVIDERS_OFF_SETTING);
+        let off = host_list(&self.host(), label, config::PROVIDERS_OFF_SETTING);
         let asked = off.clone();
         let (names, key) = (Arc::clone(&self.provider_names), label.to_string());
         server

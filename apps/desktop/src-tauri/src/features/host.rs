@@ -73,7 +73,7 @@ impl HostKind {
     pub fn running() -> HostKind {
         static CHILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if crate::device::host_mode()
-            || *CHILD.get_or_init(|| std::env::var_os(HOST_ENV).is_some_and(|v| v == "1"))
+            || *CHILD.get_or_init(|| Self::is_child(std::env::var_os(HOST_ENV).as_deref()))
         {
             HostKind::Host
         } else {
@@ -85,6 +85,23 @@ impl HostKind {
     #[cfg(test)]
     pub fn running() -> HostKind {
         RUNNING.get()
+    }
+
+    /// Does this value of [`HOST_ENV`] mark a child of a headless host?
+    pub(crate) fn is_child(value: Option<&std::ffi::OsStr>) -> bool {
+        value.is_some_and(|v| v == "1")
+    }
+
+    /// What a refusal says about turning `what` ("it", a parent's name) on, a switch of the Settings
+    /// page `page`: a server has no page to point at, only the config file of its owner. The one
+    /// wording.
+    pub fn turn_on(self, what: &str, page: &str) -> String {
+        match self {
+            HostKind::Desktop => format!("turn {what} on in Writer's Settings > {page}"),
+            HostKind::Host => {
+                format!("only the server's owner can turn {what} on, in its config file")
+            }
+        }
     }
 
     /// May `manifest` run on this host (SPECs/server-mode-spec.md 2.2)? The desktop skips a
@@ -205,6 +222,11 @@ pub trait Host: Send + Sync + Any {
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         None
     }
+    /// The copy of this host's settings its agent children read (`settings_snapshot`); `None` on the
+    /// desktop, whose children read its config file.
+    fn settings_snapshot(&self) -> Option<PathBuf> {
+        None
+    }
     /// A shared clone of this host (for threads and point handlers).
     fn clone_host(&self) -> Arc<dyn Host>;
     /// The per-label workspace state (`WorkspaceState`) this host owns. The desktop reads the
@@ -266,6 +288,27 @@ pub trait Host: Send + Sync + Any {
     fn app_link_port(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
         None
     }
+}
+
+/// The text setting `key` of the window `label`, trimmed; `None` when it is unset, blank or not a
+/// string. With [`host_list`] and [`host_number`] the one reader of a typed setting, on the desktop
+/// and on a headless host: they read at each call, so a change in Settings needs no restart, and a
+/// closed window is never brought back for a read.
+pub fn host_text(host: &dyn Host, label: &str, key: &str) -> Option<String> {
+    host.setting(label, key)?.text()
+}
+
+/// The list setting `key` of the window `label`; empty when it is unset or not a list.
+pub fn host_list(host: &dyn Host, label: &str, key: &str) -> Vec<String> {
+    host.setting(label, key)
+        .map(|v| v.list())
+        .unwrap_or_default()
+}
+
+/// The number setting `key` of the window `label`; `None` when it is unset or not a number. The
+/// caller clamps it.
+pub fn host_number(host: &dyn Host, label: &str, key: &str) -> Option<f64> {
+    host.setting(label, key)?.as_f64()
 }
 
 /// The `AppHandle<R>` behind a Tauri host, or `None` on a headless/test host. Only the feature

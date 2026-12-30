@@ -6432,7 +6432,10 @@ fn a_rejected_message_says_why_without_the_raw_error() {
     use crate::agent::session::AGENT_UNAVAILABLE;
     let mut h = pair_and_ready();
     let (_, room) = new_chat(&mut h, T, "");
-    let off = format!("the opencode {AGENT_UNAVAILABLE}: turn it on in Settings > Features");
+    let off = format!(
+        "the opencode {AGENT_UNAVAILABLE}: {}",
+        crate::features::HostKind::Host.turn_on("it", "Features")
+    );
     for (error, line) in [
         (
             chat_store::handoff_in_progress_message(),

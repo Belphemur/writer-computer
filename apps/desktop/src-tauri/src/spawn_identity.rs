@@ -30,6 +30,10 @@ pub struct SpawnIdentity {
     pub bin_dir: PathBuf,
     /// `/data/agents/skills`, Writer's skill bundle readable by writer-agent.
     pub skills_dir: PathBuf,
+    /// `/data/agents/shared` (0750, the host's, the agent's group): what the host writes for a
+    /// child to read and never to change, such as the rules a program is started with. Asked for
+    /// through [`child_readable_dir`], never joined by hand.
+    pub shared_dir: PathBuf,
     /// The host's private data dir (`/data/writer`), protected by the shell gate on the host.
     pub data_dir: PathBuf,
     /// Environment variables the host identity pins for every agent child.
@@ -161,6 +165,7 @@ impl SpawnIdentity {
         let tmp_dir = root.join("tmp");
         let bin_dir = root.join("bin");
         let skills_dir = root.join("skills");
+        let shared_dir = root.join("shared");
         let env = vec![
             ("HOME".to_string(), path(&home)),
             ("XDG_DATA_HOME".to_string(), path(&data_home(&opencode_dir))),
@@ -186,6 +191,7 @@ impl SpawnIdentity {
             tmp_dir,
             bin_dir: bin_dir.clone(),
             skills_dir,
+            shared_dir,
             data_dir: data_dir.to_path_buf(),
             env,
             extra_path: vec![bin_dir],
@@ -236,6 +242,52 @@ impl SpawnIdentity {
             let _ = cmd;
         }
     }
+}
+
+/// Where [`child_readable_dir`] is, made or not.
+pub fn child_readable_root<'a>(
+    identity: Option<&'a SpawnIdentity>,
+    data_dir: &'a Path,
+) -> &'a Path {
+    identity.map_or(data_dir, |i| &i.shared_dir)
+}
+
+/// The folder for the files Writer writes and a child it starts only reads. With an identity it is
+/// its `shared_dir`, made when missing and always left 0750 with the agent's group: a file in it is
+/// 0640, a program 0750, whatever the umask. The desktop and a bare host have no identity: their
+/// children run as the user, who can read `data_dir` itself.
+pub fn child_readable_dir(
+    identity: Option<&SpawnIdentity>,
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let dir = child_readable_root(identity, data_dir);
+    let Some(identity) = identity else {
+        return Ok(dir.to_path_buf());
+    };
+    let failed = |e: std::io::Error| format!("the agents' shared folder ({})", e.kind());
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err("the agents' shared folder is not a plain folder".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent).map_err(failed)?;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            // never open to the group's writes, not even for a moment
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o750);
+            builder.create(dir).map_err(failed)?;
+        }
+        Err(e) => return Err(failed(e)),
+    }
+    // refused to a process that does not own the folder, so one the agent made is never used
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{chown, PermissionsExt};
+        chown(dir, None, Some(identity.gid)).map_err(failed)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)).map_err(failed)?;
+    }
+    Ok(dir.to_path_buf())
 }
 
 fn path(p: &Path) -> String {
@@ -412,6 +464,7 @@ pub(crate) mod tests_support {
         "apply_sets_the_uid_gid_and_clears_every_capability_set",
         "host_spawn_seams_run_as_writer_agent_with_cleared_capabilities",
         "claude_install_finds_the_host_program_and_runs_as_the_agent_uid",
+        "the_agent_reads_the_shared_folder_and_changes_nothing_in_it",
     ];
 
     /// A host identity that runs the test child as the current uid/gid (only the capability
@@ -643,6 +696,7 @@ mod tests {
         assert_eq!(id.tmp_dir, Path::new("/data/agents/tmp"));
         assert_eq!(id.bin_dir, Path::new("/data/agents/bin"));
         assert_eq!(id.skills_dir, Path::new("/data/agents/skills"));
+        assert_eq!(id.shared_dir, Path::new("/data/agents/shared"));
         assert_eq!(id.data_dir, Path::new("/data/writer"));
         assert_eq!(id.extra_path, [PathBuf::from("/data/agents/bin")]);
         let env: std::collections::HashMap<_, _> = id.env.iter().cloned().collect();
@@ -707,6 +761,80 @@ mod tests {
             Ok(false)
         );
         assert!(decide_host_identity(inputs(false, true, 1001, 1000, 0xc0)).is_err());
+    }
+
+    /// Without an identity a child is the user, so what it reads stays in the data folder.
+    #[test]
+    fn with_no_identity_a_child_reads_the_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("writer");
+        assert_eq!(child_readable_dir(None, &data).unwrap(), data);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shared_folder_is_made_and_kept_0750_with_the_agents_group() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let id = tests_support::identity_for_current_user(&tmp.path().join("writer"));
+        let rule = || {
+            let m = std::fs::symlink_metadata(&id.shared_dir).unwrap();
+            (m.is_dir(), m.mode() & 0o7777, m.uid(), m.gid())
+        };
+        let made = child_readable_dir(Some(&id), &id.data_dir).unwrap();
+        assert_eq!(made, id.shared_dir);
+        assert_eq!(rule(), (true, 0o750, id.uid, id.gid));
+        // a mode someone widened goes back, and what the folder holds stays
+        std::fs::write(made.join("rules.json"), "{}").unwrap();
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o777)).unwrap();
+        child_readable_dir(Some(&id), &id.data_dir).unwrap();
+        assert_eq!(rule(), (true, 0o750, id.uid, id.gid));
+        assert!(made.join("rules.json").is_file());
+        // a link in its place is refused, not followed
+        std::fs::remove_dir_all(&made).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&elsewhere, &made).unwrap();
+        assert!(child_readable_dir(Some(&id), &id.data_dir).is_err());
+        assert_eq!(std::fs::metadata(&elsewhere).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_reads_the_shared_folder_and_changes_nothing_in_it() {
+        use std::os::unix::fs::{chown, PermissionsExt};
+        if !tests_support::skip_unless_host_ids(
+            "the_agent_reads_the_shared_folder_and_changes_nothing_in_it",
+        ) {
+            return;
+        }
+        let tmp = tests_support::host_test_tempdir();
+        let id = SpawnIdentity::for_host_data_dir(&tmp.path().join("writer"));
+        let dir = child_readable_dir(Some(&id), &id.data_dir).unwrap();
+        let file = dir.join("rules.json");
+        std::fs::write(&file, "rules").unwrap();
+        chown(&file, None, Some(id.gid)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let agent = |script: &str| {
+            let args = [file.as_os_str(), dir.as_os_str()];
+            run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap()
+        };
+        assert_eq!(agent("cat \"$1\"").stdout, b"rules");
+        // SAFETY: geteuid is an always-safe libc call.
+        if unsafe { libc::geteuid() } == id.uid {
+            return; // the agent itself runs the test: it owns the folder
+        }
+        for script in [
+            "echo x >> \"$1\"",
+            "rm -f \"$1\"",
+            "echo x > \"$2/new\"",
+            "chmod 0777 \"$2\"",
+        ] {
+            assert!(!agent(script).status.success(), "{script}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rules");
     }
 
     #[cfg(target_os = "linux")]
