@@ -413,3 +413,13 @@ Where this addendum and the body disagree, the addendum holds.
 8. **`git::location` is the only place that spells the git dir**, pinned by a source scan, with `in_parent_repo` and the nested-repository check as the two named exceptions.
 9. **One launcher-folder helper for a host** (OpenCode's `cli_launcher::shared_dir` is unreadable to the agent; the gateway uses `identity.bin_dir`). **A bare host has no `SpawnIdentity`**: `shared_dir` and the skills bundle home are in its data dir there, since the uid is the same.
 10. **Changing a switch or a setting on a server from the desktop is not in this phase.** No control command writes one today; the owner edits the server's config and restarts. The refusal text on a host must not point to a Settings page that does not exist. A typed `settings.get` / `settings.set` over the host plan's schema is a follow-up.
+
+## Addendum 3, 2026-12-30: the maintainer's ruling on the review list
+
+The maintainer, 2026-12-30, on the decisions above that traded capability for a narrower trust boundary: "Let's focus on UX for those, it's okay the gateway gets the same access to data as would the desktop client." This is the maintainer's decision, not an auto-mode one. It overrides addendum 1 item 3 and addendum 2 items 2 and 10:
+
+1. **OpenCode on a server gets the chat-bound Writer tools** (`run_python`, secrets, `temp_*`, skills), as on the desktop. The host serves its tool channel to its agent children with the chat keys the desktop already uses, and `cli::mcp::cut_off` goes away once that channel is live. What stays is the boundary around the host's own secrets and keys (the 0700 data dir, the spawn identity): the ruling is about access to the vault's data and Writer's tools, not about the host's credentials.
+2. **Cards are shown in the room.** A skill create or update review, a skill run, a secret-using or online Python run are asked in the Matrix room with the approval gesture the gateway already uses for commands, and the answer is the result of the same call (`.agents/skills/writer-cards/SKILL.md`). Nothing that has a card on the desktop is refused on a server for lack of one.
+3. **A server's feature switches and settings are changed from the desktop**: typed `settings.get` / `settings.set` control commands over the host plan's schema, and a place for them in the server's row.
+
+Lanes: G (cards in the room, after lane C), H (the tool channel for agent children, after lane B), and lane E grows the settings commands and their UI. A deploy key (a new package in the image) and what a mounted clone does (addendum 2 item 6) are asked of the maintainer separately.
