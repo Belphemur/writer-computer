@@ -66,6 +66,8 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/link-activation", () => ({ openExternal }));
+const copyText = vi.hoisted(() => vi.fn(async (_text: string) => true));
+vi.mock("@/lib/copy-text", () => ({ copyText }));
 const confirmAction = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => true));
 vi.mock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
@@ -76,6 +78,7 @@ import { createFeatureHost } from "@/lib/features/registry";
 import { settingsSectionContributions } from "@/lib/features/settings-sections";
 import { syncBuiltinFeatures } from "@/lib/features/builtin";
 import { useFeatureHealth } from "@/stores/feature-health-store";
+import { COPY_FEEDBACK_MS } from "@/lib/copy-button";
 import { useFeatureSections } from "@/hooks/use-feature-sections";
 import { FeatureSectionContent } from "@/components/settings-panel/feature-section-content";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -2671,6 +2674,39 @@ describe("server feature", () => {
     await click("[data-test=server-gateway-login]");
     await click("[data-test=server-gateway-pair]");
     expect(at("[data-test=server-gateway-pairing]")!.textContent).toContain("to @new:x");
+  });
+
+  it("copies the whole pairing command and shows it for a moment, a new code included", async () => {
+    vi.useFakeTimers();
+    try {
+      await openGateway();
+      const selector =
+        "[data-test=server-gateway-pairing] button[aria-label='Copy pairing command']";
+      const shown = () => at("[data-test=server-gateway-pairing-code]")!.textContent;
+      const copied = () => at(selector)!.classList.contains("is-copied");
+      expect(at(selector)).toBeNull();
+      await click("[data-test=server-gateway-pair]");
+      copyText.mockClear().mockResolvedValueOnce(false);
+      await click(selector);
+      expect(copied()).toBe(false);
+      await click(selector);
+      expect(copyText.mock.calls).toEqual([["!pair ABCD-EFGH"], ["!pair ABCD-EFGH"]]);
+      expect(shown()).toBe("!pair ABCD-EFGH");
+      expect(copied()).toBe(true);
+      expect(at(selector)!.title).toBe("Copied");
+      await act(async () => void (await vi.advanceTimersByTimeAsync(COPY_FEEDBACK_MS)));
+      expect(copied()).toBe(false);
+      await click(selector);
+      // another code: the check was for the one before it
+      ipc.gatewayPairingCode.mockResolvedValue({ code: "NEXT-CODE", expiresAt: 123 });
+      await click("[data-test=server-gateway-pair]");
+      expect(copied()).toBe(false);
+      await click(selector);
+      expect(copyText).toHaveBeenLastCalledWith("!pair NEXT-CODE");
+      expect(shown()).toBe("!pair NEXT-CODE");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("settings that load slowly hold the actions back and leave typed fields alone", async () => {

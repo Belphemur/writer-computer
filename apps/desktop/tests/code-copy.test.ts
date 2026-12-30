@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The copy button of the note editor's code blocks (`CodeCopyWidget`) and the shared button piece
-// (`lib/code-copy-button.ts`), which the agent chat uses too (`agent-copy-selection.test.tsx`).
+// (`lib/copy-button.ts`), which the agent chat uses too (`agent-copy-selection.test.tsx`).
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -13,7 +13,7 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText }));
 import { codeBlockDecorationsExtension } from "../src/lib/prosemark-core/codeFenceExtension";
 import { frontmatterMarkdownSyntaxExtension } from "../src/lib/prosemark-core/markdown/frontmatter";
 import { mermaidDecorations } from "../src/components/editor-area/mermaid-decorations";
-import { CODE_COPY_FEEDBACK_MS } from "../src/lib/code-copy-button";
+import { COPY_FEEDBACK_MS } from "../src/lib/copy-button";
 import { withFullParse } from "./helpers/parsed-state";
 
 let cleanups: Array<() => void> = [];
@@ -189,7 +189,7 @@ describe("code block copy button", () => {
       button!.click();
       await vi.waitFor(() => expect(button!.classList.contains("is-copied")).toBe(true));
       expect(button!.title).toBe("Copied");
-      vi.advanceTimersByTime(CODE_COPY_FEEDBACK_MS);
+      vi.advanceTimersByTime(COPY_FEEDBACK_MS);
       expect(button!.classList.contains("is-copied")).toBe(false);
       expect(button!.title).toBe("Copy");
     } finally {

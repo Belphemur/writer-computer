@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.12.13
+version: 0.12.14
 author: Writer maintainers
 license: MIT
 platforms: [linux]
@@ -71,6 +71,7 @@ campaign current so any session resumes from the file, not from context. The fil
   join does. Nothing in it can be proven without a real second machine: tests use fake `ssh` and `docker` programs, and the ADR's last
   verification line (a real remote machine, a real update between two image versions) is the owner's, before a release.
 - **Phase 11 (added 2026-12-28, owner-requested) = dev server image + commit-stamped version.** Owner rulings 2026-12-28: a `:dev` Docker image is built and pushed on every green push to the default branch (never `latest`); every build carries its commit id in the version (`0.16.0+<sha>` for a dev build, the release tag ref for a release build) and `scripts/rebuild.sh`, CI and the release workflow stamp it the same way; dev builds use `:dev` automatically and release builds use the release tag automatically (no setting). ADR `docs/decisions/2026-12-28-give-dev-builds-a-dev-image-tag-and-stamp-the-commit-id-into-every-version.md` is the brief's contract (spec §5.1/§5.3/§9.2 Phase 11). It is small and lands before the final PR; a `:dev` push must be gated on the `ldd` + `verify-container.sh` checks like the release one, and the image build steps live in one shared workflow definition.
+- **Phase 13 (added 2026-12-30, owner-requested, issue #125) = better Matrix gateway onboarding.** The owner's three points: a one-click copy of the pairing text in the desktop gateway step (the whole `!pair <code>` line), a welcome with the control-room command list right after a direct pairing, and `!help` answered in any room of an allowlisted verified user (the unpaired pairing room stays silent). ADR `docs/decisions/2026-12-30-welcome-and-help-everywhere-on-the-matrix-gateway.md` (decided in auto mode, review); landed shapes in `references/matrix-gateway.md` "Onboarding (phase 13)". Small, its own branch `feat/phase-13-gateway-onboarding` and PR, independent of phase 12.
 - A PR-wide review answered by parallel fix lanes (the round-3 review of PR #122): load `references/review-fix-lanes.md`.
 
 ## Procedure

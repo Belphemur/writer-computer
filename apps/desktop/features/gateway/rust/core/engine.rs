@@ -32,7 +32,7 @@ use crate::agent::events::{
 };
 use crate::control::protocol::OwnershipRefusal;
 pub use crate::control::protocol::{GatewayStatusData, SasInfo};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -57,8 +57,8 @@ const PAIRED_DEVICE_LINE: &str = "The paired phone cannot read the bot's message
 /// `gateway.status` after a valid `/pair` code whose device the homeserver has not named yet.
 const PAIR_AGAIN_LINE: &str =
     "The phone that sent the pairing code is not known yet. Send the /pair message again.";
-/// The messages of a pairing room that are looked at for the code.
-const PAIRING_MESSAGES_MAX: usize = 10;
+/// The messages kept from a room whose join is not through, and looked at for a pairing code.
+const EARLY_MESSAGES_MAX: usize = 10;
 /// The line after an answer the agent was no longer waiting for.
 const ANSWER_LOST_LINE: &str =
     "The agent is no longer waiting for this answer. Send your message again.";
@@ -678,6 +678,13 @@ struct OwnerAsk {
     open: Option<(String, String)>,
 }
 
+/// A join of an allowlisted user's new control room under way.
+struct PendingControlJoin {
+    room_id: RoomId,
+    /// What the user said in it before the join answered.
+    early: Vec<MessageEvent>,
+}
+
 #[derive(Clone)]
 struct LivePairingRoom {
     room_id: RoomId,
@@ -724,8 +731,8 @@ pub struct Engine {
     state: GatewayState,
     mode: ConnectionMode,
     pairing_live: Option<LivePairingRoom>,
-    /// The pairing room whose leave is queued.
-    pairing_leave: Option<RoomId>,
+    /// The pairing rooms whose leave is queued.
+    pairing_leaves: BTreeSet<RoomId>,
     /// A `/pair` setting write is queued; a second `/pair` message in the same batch is ignored
     /// until it applies.
     pairing_pending: bool,
@@ -768,8 +775,8 @@ pub struct Engine {
     /// The last sync failed: nothing for a room is attempted until one succeeds. Not the same as
     /// `!synced`, which is also true between a login and its first sync.
     sync_down: bool,
-    /// `user -> room` of the control-room joins under way.
-    pending_control_joins: HashMap<String, RoomId>,
+    /// The control-room joins under way, by user.
+    pending_control_joins: HashMap<String, PendingControlJoin>,
     /// The chats asked back from their owner, by chat: one ask at a time each.
     owner_asks: HashMap<String, OwnerAsk>,
     /// Rooms with no binding that were told so in this process.
@@ -852,10 +859,10 @@ impl Engine {
         // back without using up an attempt
         let mut outbox = Outbox::default();
         // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21)
-        let pairing_leave = state.pairing_room.clone();
-        if let Some(room) = pairing_leave.clone() {
+        let pairing_leaves = state.pairing_rooms.clone();
+        for room in &pairing_leaves {
             outbox.push(EngineAction::LeaveRoom {
-                room,
+                room: room.clone(),
                 attempts: 0,
                 hook: LeaveHook::Pairing,
             });
@@ -905,7 +912,7 @@ impl Engine {
             state,
             mode: ConnectionMode::Idle,
             pairing_live: None,
-            pairing_leave,
+            pairing_leaves,
             pairing_pending: false,
             pair_attempts: WindowCounter::default(),
             pair_joins: WindowCounter::default(),
@@ -1150,7 +1157,6 @@ impl Engine {
                 }
                 self.pairing_live = None;
                 if is_direct {
-                    self.state.pairing_room = None;
                     self.replace_control_room(&sender, &room_id);
                     self.outbox.push(EngineAction::SetRoomTag {
                         room: room_id.clone(),
@@ -1172,7 +1178,13 @@ impl Engine {
                 self.save_state();
                 // a group room is not bound to its user
                 let to = Reader::User(sender);
-                self.queue_for(&room_id, to, "Paired.", DeliverHook::Plain);
+                let mut parts = vec!["Paired.".to_string()];
+                if is_direct {
+                    parts.push(commands::welcome_text());
+                }
+                // one action, two messages: a full outbox never trades the first for the second
+                self.outbox
+                    .push(message(&room_id, to, parts, DeliverHook::Plain));
                 if !is_direct {
                     // only a direct room becomes the control room; the group pairing room is left
                     self.request_pairing_leave(&room_id);
@@ -1186,6 +1198,8 @@ impl Engine {
     fn replace_control_room(&mut self, user: &str, room: &str) {
         let previous = self.state.control_room_of(user).map(str::to_string);
         self.state.bind_control(user, room);
+        // no pairing room to be left any more
+        self.state.pairing_rooms.remove(room);
         if let Some(old) = previous.filter(|old| old != room) {
             self.queue_leave(&old, LeaveHook::Plain);
         }
@@ -1600,15 +1614,23 @@ impl Engine {
 
     /// Leave a pairing room while keeping it in persisted state until the leave succeeds (G21).
     fn request_pairing_leave(&mut self, room: &str) {
-        if self.state.pairing_room.as_deref() != Some(room) {
-            self.state.pairing_room = Some(room.to_string());
+        if self.state.pairing_rooms.insert(room.to_string()) {
             self.save_state();
         }
         self.outbox.withdraw_pairing_join(room);
-        if self.pairing_leave.as_deref() != Some(room) {
-            self.pairing_leave = Some(room.to_string());
+        self.arm_pairing_leave(room);
+    }
+
+    fn arm_pairing_leave(&mut self, room: &str) {
+        if self.pairing_leaves.insert(room.to_string()) {
             self.queue_leave(room, LeaveHook::Pairing);
         }
+    }
+
+    fn is_live_pairing_room(&self, room: &str) -> bool {
+        self.pairing_live
+            .as_ref()
+            .is_some_and(|live| live.room_id == room)
     }
 
     fn queue_decline(&mut self, room: &str) {
@@ -2283,12 +2305,11 @@ impl Engine {
             LeaveHook::Plain => {}
             LeaveHook::Notice { chat_id } => self.finish_notice(&chat_id, room),
             LeaveHook::Pairing => {
-                if self.pairing_leave.as_deref() == Some(room) {
-                    self.pairing_leave = None;
-                }
-                // a room the bot could not leave stays persisted for the next login or start
-                if left && self.state.pairing_room.as_deref() == Some(room) {
-                    self.state.pairing_room = None;
+                self.pairing_leaves.remove(room);
+                // a room the bot could not leave stays persisted, and silent, until a later leave
+                // succeeds; so does one that a new pairing is about to join again
+                if left && !self.is_live_pairing_room(room) && self.state.pairing_rooms.remove(room)
+                {
                     self.save_state();
                 }
             }
@@ -2454,7 +2475,7 @@ impl Engine {
             JoinHook::Control {
                 room_id, sender, ..
             } => {
-                self.pending_control_joins.remove(&sender);
+                let join = self.pending_control_joins.remove(&sender);
                 match result {
                     Ok(JoinedRoom {
                         messages,
@@ -2469,6 +2490,11 @@ impl Engine {
                             // and feed the invite's first messages (G19)
                             self.replace_control_room(&sender, &room_id);
                             self.save_state();
+                            // what a sync brought before the join answered; the join may bring it
+                            // again, and then it was seen
+                            for msg in join.into_iter().flat_map(|join| join.early) {
+                                self.route_message(msg, now);
+                            }
                             for msg in messages {
                                 self.handle_message(msg, now);
                             }
@@ -2508,7 +2534,7 @@ impl Engine {
                     }
                     let mut wrong = false;
                     let mut paired = false;
-                    for msg in said.into_iter().take(PAIRING_MESSAGES_MAX) {
+                    for msg in said.into_iter().take(EARLY_MESSAGES_MAX) {
                         if msg.sender != sender || msg.room_id != room_id || !msg.encrypted {
                             continue;
                         }
@@ -2535,13 +2561,9 @@ impl Engine {
                 Err(e) => {
                     self.last_error = Some(e.kind.class().to_string());
                     self.counters.ignored += 1;
-                    if self
-                        .pairing_live
-                        .as_ref()
-                        .is_some_and(|p| p.room_id == room)
-                    {
+                    if self.is_live_pairing_room(&room) {
                         self.pairing_live = None;
-                        self.state.pairing_room = None;
+                        self.state.pairing_rooms.remove(&room);
                         self.save_state();
                     }
                     self.queue_decline(&room_id);
@@ -2641,29 +2663,23 @@ impl Engine {
             }
         }
         if self.mode != ConnectionMode::Idle {
-            self.rearm_pairing_leave();
+            self.rearm_pairing_leaves();
         }
     }
 
-    /// Re-arm a persisted pairing-room leave that earlier retries gave up on, once a session can
-    /// actually leave the room. Never touches one already armed; the attempt cap still bounds
+    /// Re-arm the persisted pairing-room leaves that earlier retries gave up on, once a session can
+    /// actually leave the rooms. Never touches one already armed; the attempt cap still bounds
     /// genuine network failures while logged in.
-    fn rearm_pairing_leave(&mut self) {
-        if self.pairing_leave.is_some() || !self.transport.status().logged_in {
+    fn rearm_pairing_leaves(&mut self) {
+        if !self.transport.status().logged_in {
             return;
         }
-        if let Some(room) = self.state.pairing_room.clone() {
+        for room in self.state.pairing_rooms.clone() {
             // the live pairing room is persisted while pairing is in progress; only an orphaned
             // room (no live pairing bound to it) needs a leave re-armed
-            if self
-                .pairing_live
-                .as_ref()
-                .is_some_and(|live| live.room_id == room)
-            {
-                return;
+            if !self.is_live_pairing_room(&room) {
+                self.arm_pairing_leave(&room);
             }
-            self.pairing_leave = Some(room.clone());
-            self.queue_leave(&room, LeaveHook::Pairing);
         }
     }
 
@@ -2816,7 +2832,7 @@ impl Engine {
         self.synced = false;
         self.sync_down = false;
         self.sync_mode(now);
-        self.rearm_pairing_leave();
+        self.rearm_pairing_leaves();
         self.queue_pairing_trusts();
     }
 
@@ -3233,6 +3249,11 @@ impl Engine {
         if !self.admit(&m) {
             return;
         }
+        self.route_message(m, now);
+    }
+
+    /// Where an admitted message goes, by what its room is now.
+    fn route_message(&mut self, m: MessageEvent, now: u64) {
         let Some(kind) = self.known_room(&m.room_id) else {
             self.tell_unbound(&m);
             return;
@@ -3257,10 +3278,21 @@ impl Engine {
     }
 
     /// A room this gateway has no chat for (its state was lost, or its user was removed and added
-    /// back) says so once per process, to an allowed and verified sender only.
+    /// back) says so once per process, to an allowed and verified sender only. Their `/help` is
+    /// answered each time.
     fn tell_unbound(&mut self, m: &MessageEvent) {
-        // the room is about to become the sender's control room
-        if self.pending_control_joins.get(&m.sender) == Some(&m.room_id) {
+        // the room is about to become the sender's control room: read once it is
+        if let Some(join) = self.pending_control_joins.get_mut(&m.sender) {
+            if join.room_id == m.room_id {
+                if join.early.len() < EARLY_MESSAGES_MAX {
+                    join.early.push(m.clone());
+                }
+                return;
+            }
+        }
+        // the bot is still on its way out of a pairing room, whose other members are nobody it
+        // answers
+        if self.state.pairing_rooms.contains(&m.room_id) {
             return;
         }
         if !policy::sender_allowed(
@@ -3268,18 +3300,24 @@ impl Engine {
             &m.sender,
             m.sender_device.as_deref(),
             m.device_verified,
-        ) || !self.unbound_told.insert(m.room_id.clone())
-        {
+        ) {
             return;
         }
-        let next = if self.state.control_room_of(&m.sender).is_some() {
-            "Use !chats in the control room."
+        let has_control_room = self.state.control_room_of(&m.sender).is_some();
+        let text = if commands::parse(&m.body) == Parsed::Command(Ok(Command::Help)) {
+            commands::unbound_help_text(has_control_room)
+        } else if self.unbound_told.insert(m.room_id.clone()) {
+            let next = if has_control_room {
+                "Use !chats in the control room."
+            } else {
+                commands::NO_CONTROL_ROOM
+            };
+            format!("This room is no longer linked to a chat. {next}")
         } else {
-            "Invite the bot to a new direct chat."
+            return;
         };
-        let line = format!("This room is no longer linked to a chat. {next}");
         let to = Reader::User(m.sender.clone());
-        self.queue_for(&m.room_id, to, &line, DeliverHook::Plain);
+        self.queue_for(&m.room_id, to, &text, DeliverHook::Plain);
     }
 
     fn handle_pairing_message(&mut self, m: &MessageEvent, now: u64) {
@@ -3291,7 +3329,7 @@ impl Engine {
             return;
         }
         if let Some(early) = &mut live.early {
-            if early.len() < PAIRING_MESSAGES_MAX {
+            if early.len() < EARLY_MESSAGES_MAX {
                 early.push(m.clone());
             }
             return;
@@ -3374,7 +3412,10 @@ impl Engine {
             return;
         }
         // an invite reported again while its join is under way
-        let joining = self.pending_control_joins.get(&invite.sender) == Some(&invite.room_id)
+        let joining = self
+            .pending_control_joins
+            .get(&invite.sender)
+            .is_some_and(|join| join.room_id == invite.room_id)
             || self
                 .pairing_live
                 .as_ref()
@@ -3394,8 +3435,12 @@ impl Engine {
                 return;
             }
             let room_id = invite.room_id.clone();
+            let join = PendingControlJoin {
+                room_id: room_id.clone(),
+                early: Vec::new(),
+            };
             self.pending_control_joins
-                .insert(invite.sender.clone(), room_id.clone());
+                .insert(invite.sender.clone(), join);
             self.outbox.push(EngineAction::JoinRoom {
                 room: invite.room_id.clone(),
                 attempts: 0,
@@ -3449,7 +3494,7 @@ impl Engine {
             is_direct: invite.is_direct,
             early: Some(Vec::new()),
         });
-        self.state.pairing_room = Some(invite.room_id.clone());
+        self.state.pairing_rooms.insert(invite.room_id.clone());
         self.save_state();
         self.outbox.push(EngineAction::JoinRoom {
             room: invite.room_id.clone(),
@@ -5196,7 +5241,7 @@ impl Engine {
     /// feature glue to decide whether the worker must keep ticking.
     pub fn has_live_state(&self) -> bool {
         self.pairing_live.is_some()
-            || self.pairing_leave.is_some()
+            || !self.pairing_leaves.is_empty()
             || !self.pending_turns.is_empty()
             || !self.pending_approvals.is_empty()
             || !self.pending_questions.is_empty()
