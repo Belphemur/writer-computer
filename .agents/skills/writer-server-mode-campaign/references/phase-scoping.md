@@ -110,3 +110,63 @@ its contract goes straight to the impl job's brief, which quotes the ADR path an
 beside the base SHA, with a `## What this phase is (and is not)` section naming every file it must NOT
 touch (the earlier phase's residuals are follow-ups, not part of the new phase) and its
 `## Task board (required)` + finish-marker lines grepped before `job create`.
+
+## Phases added after the first PR (state on 2026-12-30)
+
+The first pull request (#122) closed campaign phases 1 to 11. Later phases are appended, each with its
+own ADR, spec §9.2 bullet, ledger row and bullet in SKILL.md:
+
+| Phase | What                                                                           | Issue             | Ledger row | State on 2026-12-30                        |
+| ----- | ------------------------------------------------------------------------------ | ----------------- | ---------- | ------------------------------------------ |
+| 12    | Host capability parity: the whole host feature plan, Git included              | #124              | 20         | in progress, PR #127 with stacked lane PRs |
+| 13    | Matrix gateway onboarding: copy the pairing command, welcome, `!help` anywhere | #125              | 21         | merged, #126                               |
+| 14    | Sync over SSH with a deploy key, set up from the desktop, GitHub included      | owner, in session | 22         | ADR being drafted                          |
+
+Check `state.py show` for the next free row: issue texts guess it and are wrong once another phase
+was appended first (issue #124 said row 17, the next free one was 20).
+
+## Scoping a phase that is too big for one job (phase 12's shape)
+
+A phase whose issue lists many features is cut into lanes before any brief is written:
+
+1. **A design scout first** (read-only, writes only the ADR and a `references/` file): it inventories
+   every window-shaped spot per feature with file and symbol, proposes the port methods, and splits
+   the work into lanes with the files each owns and the files they share. Its "where the code
+   contradicts the issue" list is the most useful part of its report: phase 12's found that the
+   vault's own `.git` cannot be written safely on a host, that no clone engine existed and that
+   fetch is not gix.
+2. **A foundation lane alone**, which lands the one pin every later lane edits (`SHIPPED_HOST_PLAN`)
+   and the real-composition test harness (`serve/feature_tests.rs`), then a small **shared-seams
+   lane** for helpers two later lanes would otherwise both invent. Review the foundation and the ADR
+   in one blind pass before cutting the parallel lanes: that pass found the design gaps (an agent
+   child's `writer` ignoring the owner's switches) before three lanes were built on them.
+3. **Parallel lanes, each in its own worktree and branch cut from the phase branch**, never several
+   agents compiling in one worktree. All share `.claude/worktrees/.target`; cap it at three building
+   lanes. Each lane's brief names the shared pins and says "keep your edits there minimal"; the lead
+   unions them at merge time.
+4. **One pull request for the phase branch to the default branch, opened as soon as the foundation
+   is pushed, plus one stacked pull request per lane against the phase branch**, so the bots review
+   each lane under their file limit while work continues (owner, 2026-12-30). Trigger CodeRabbit on
+   each.
+5. **Every decision gets its own ADR through the adr-skill** (owner, 2026-12-30: "be sure to have
+   /adr-skill for everything"): a lane that needs a decision the phase ADR does not hold gets a
+   scout that drafts that ADR with the owner's words quoted as the captured intent. Addenda written
+   by hand on the phase ADR (phase 12 has three) were the wrong shape; use them only for a small
+   refinement of the same decision.
+
+## Flipping a `host` flag: what the brief must say
+
+- Grep the tests that relied on the feature being off on a host. A gateway test that named
+  `opencode` as a backend that was not live started the machine's real CLI once `opencode` became a
+  host feature. Test builds now refuse to launch a program outside the temp folder; the brief still
+  tells the job to look.
+- The places one more id touches: the feature's `feature.json`, `SHIPPED_HOST_PLAN`
+  (`features/host.rs`), the exact `host: true` set in `features/contract_tests.rs`, the refused
+  example in `cli/mcp.rs`'s host test, a row in `serve/feature_tests.rs`, and the spec rows.
+- An agent child reads the host's settings from the snapshot named by `WRITER_HOST_SETTINGS`, and
+  only chats started on the owning feature's scope spawner carry it: `Spawner::detached()` and
+  `for_host()` do not, and a `writer` under them is refused on a host.
+- Owner rulings that shape every host lane (2026-12-30): UX first, "it's okay the gateway gets the
+  same access to data as would the desktop client"; "consider that all features are enabled, no
+  reason to have gating on them for now"; cards are shown in the room with their reactions already
+  on them. The boundary that stays is the host's own secrets and keys.
