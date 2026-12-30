@@ -282,6 +282,32 @@ pub fn help_text(control_room: bool) -> String {
     }
 }
 
+/// What a user reads right after pairing in their new control room (SPEC §6.4). Fixed text: it
+/// names no vault, path, chat or note.
+pub fn welcome_text() -> String {
+    format!(
+        "Welcome to Writer. Commands work once your device is verified.\n\n{}",
+        help_text(true)
+    )
+}
+
+/// How a user with no control room gets one.
+pub const NO_CONTROL_ROOM: &str = "Invite the bot to a new direct chat.";
+
+/// The `/help` text of a room that is bound to nothing (SPEC §6.5): the control room's list, and
+/// where it works.
+pub fn unbound_help_text(has_control_room: bool) -> String {
+    let mut text = format!(
+        "{}\n\nCommands work in the control room, your direct chat with the bot.",
+        help_text(true)
+    );
+    if !has_control_room {
+        text.push(' ');
+        text.push_str(NO_CONTROL_ROOM);
+    }
+    text
+}
+
 /// Parsed answers to one question card (SPEC §6.7): option numbers (`1 2` for multi-select) on
 /// a single question, or `<question><letter>` (`1a 2b`) when there are several questions.
 #[derive(Debug, Clone, PartialEq, Eq)]

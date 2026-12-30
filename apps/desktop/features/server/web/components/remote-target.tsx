@@ -3,7 +3,7 @@
 // time; its reply ends it, never an event, and closing the dialog stops it.
 import { useEffect, useRef, useState } from "react";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
-import { copyText } from "@/lib/copy-text";
+import { CopyButton } from "@/components/copy-button";
 import { errorMessage } from "@/lib/error-message";
 import { openExternal } from "@/lib/link-activation";
 import shared from "@shared/remote-setup-vectors.json";
@@ -248,9 +248,7 @@ export function Command({ text }: { text: string }) {
       <code className="min-w-0 overflow-x-auto rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[12px]">
         {text}
       </code>
-      <button type="button" className={LINK} onClick={() => void copyText(text)}>
-        Copy
-      </button>
+      <CopyButton text={text} label="Copy command" className="shrink-0" />
     </span>
   );
 }

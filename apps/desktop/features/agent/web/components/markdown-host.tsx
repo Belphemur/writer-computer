@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
-import { createCodeCopyButton } from "@/lib/code-copy-button";
+import { createCopyButton } from "@/lib/copy-button";
 import { MD_SKIP_ATTR, setMarkdownSource } from "@features/agent/web/lib/selection-markdown";
 import { useMarkdownLinks } from "./agent-links";
 
@@ -7,10 +7,10 @@ import { useMarkdownLinks } from "./agent-links";
 const codeText = (pre: HTMLElement) =>
   (pre.querySelector("code") ?? pre).textContent?.replace(/\n$/, "") ?? "";
 
-/** The shared copy button (`lib/code-copy-button.ts`), put into a rendered code block. */
+/** The shared copy button (`lib/copy-button.ts`), put into a rendered code block. */
 function CodeCopyButton({ pre }: { pre: HTMLElement }) {
   useLayoutEffect(() => {
-    const button = createCodeCopyButton(() => codeText(pre), "agent-code-copy");
+    const button = createCopyButton(() => codeText(pre), "agent-code-copy");
     button.setAttribute(MD_SKIP_ATTR, "");
     button.setAttribute("data-agent-copy-code", "");
     pre.append(button);

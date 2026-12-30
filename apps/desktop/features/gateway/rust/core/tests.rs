@@ -2,7 +2,9 @@ use super::agent::AgentNotification;
 use super::config::GatewayConfig;
 use super::policy::{PAIRING_ROOM_MAX_MS, PAIRING_TTL_MS};
 use super::render::ChangeEntry;
-use super::test_support::{pair_alice, sample_question, sample_sas, Harness, SyncGate};
+use super::test_support::{
+    pair_alice, paired_and_welcome, pairing_rooms, sample_question, sample_sas, Harness, SyncGate,
+};
 use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportEvent};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
 use crate::agent::events::{PermissionDecision, Question, QuestionOption, TurnFinishReason};
@@ -404,7 +406,7 @@ fn settings_failures_are_reported_roll_back_and_keep_the_code_live() {
         super::test_support::Harness::bound_message(&room, ALICE, &format!("/pair {code}")),
         T + 2,
     );
-    assert_eq!(h.sent(&room).last().unwrap(), "Paired.");
+    assert!(h.sent(&room).ends_with(&paired_and_welcome()));
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert_eq!(
         h.fresh_settings().get("gateway.allowlist"),
@@ -559,7 +561,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
     h.transport.set_join_messages("!pre", vec![msg]);
     h.push(Harness::invite("!pre", ALICE, true), T + 2);
     assert_eq!(h.transport.joined(), vec!["!pre"]);
-    assert_eq!(sent_in(&h, "!pre"), vec!["Paired.".to_string()]);
+    assert_eq!(sent_in(&h, "!pre"), paired_and_welcome());
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
 
     // a join that fails for the network keeps the invite and is tried again by itself
@@ -587,7 +589,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
     h.tick(T + 1_000);
     assert!(h.transport.declined().is_empty());
     assert_eq!(h.transport.joined(), vec!["!retry"]);
-    assert_eq!(sent_in(&h, "!retry"), vec!["Paired.".to_string()]);
+    assert_eq!(sent_in(&h, "!retry"), paired_and_welcome());
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
 }
 
@@ -629,11 +631,11 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
     assert_eq!(sent_in(&h, "!group"), vec!["Paired.".to_string()]);
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert!(h.engine.state().control_room_of(ALICE).is_none());
-    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.state().pairing_rooms.is_empty());
     assert!(super::store::GatewayState::load(h.engine.gateway_dir())
         .unwrap()
-        .pairing_room
-        .is_none());
+        .pairing_rooms
+        .is_empty());
     assert!(h.transport.left().contains(&"!group".to_string()));
     // the group room is not a control room: /chats and /new are refused there
     h.push(Harness::bound_message("!group", ALICE, "/chats"), T + 2);
@@ -697,7 +699,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
     h.push(Harness::invite("!second", BOB, true), T + 2);
     assert_eq!(h.transport.joined(), vec!["!ctrl"]);
     // Paired once, allowlist updated, pairing file consumed, mode becomes Full
-    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
+    assert_eq!(sent_in(&h, "!ctrl"), paired_and_welcome());
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert_eq!(h.transport.allowlist(), vec![ALICE]);
     assert_eq!(h.transport.mode(), ConnectionMode::Full);
@@ -856,7 +858,7 @@ fn a_wrong_then_valid_pair_batch_pairs_without_leaving_the_room() {
         h.transport.left()
     );
     assert_eq!(h.engine.state().control_room_of(ALICE), Some("!pair"));
-    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.state().pairing_rooms.is_empty());
     assert!(h.engine.config().allowed(ALICE));
     let sent = sent_in(&h, "!pair");
     assert_eq!(
@@ -4015,8 +4017,8 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         .unwrap();
         assert!(transport.status().logged_in, "the session is logged in");
         assert_eq!(
-            engine.state().pairing_room.as_deref(),
-            Some("!orphan"),
+            pairing_rooms(engine.state()),
+            ["!orphan"],
             "the persisted room stays until the leave succeeds"
         );
         assert!(
@@ -4051,15 +4053,12 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         if fail_first_leave {
             assert!(transport.left().is_empty(), "the first leave failed");
             assert_eq!(
-                engine.lock().state().pairing_room.as_deref(),
-                Some("!orphan"),
+                pairing_rooms(engine.lock().state()),
+                ["!orphan"],
                 "a failed leave keeps the room persisted"
             );
-            let saved: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(data.path().join("gateway/state.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(saved["pairing_room"], "!orphan");
+            let saved = super::store::GatewayState::load(&data.path().join("gateway")).unwrap();
+            assert_eq!(pairing_rooms(&saved), ["!orphan"]);
             assert!(
                 engine.lock().wants_worker(1_000),
                 "the pending retry keeps the worker wanted"
@@ -4072,12 +4071,12 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
             vec!["!orphan".to_string()],
             "the orphan leave ran on the next start with a session"
         );
-        assert!(engine.lock().state().pairing_room.is_none());
+        assert!(engine.lock().state().pairing_rooms.is_empty());
         assert!(
             super::store::GatewayState::load(&data.path().join("gateway"))
                 .unwrap()
-                .pairing_room
-                .is_none()
+                .pairing_rooms
+                .is_empty()
         );
         assert!(
             !engine.lock().wants_worker(1_500),
@@ -4155,8 +4154,8 @@ fn an_exhausted_pairing_leave_rearms_on_a_later_login() {
         "logged-in network failures are capped (NOTICE_RETRY_MAX)"
     );
     assert_eq!(
-        engine.state().pairing_room.as_deref(),
-        Some("!orphan"),
+        pairing_rooms(engine.state()),
+        ["!orphan"],
         "the persisted room survives the exhausted leave"
     );
     // a later login re-arms the leave and it succeeds once the network is back
@@ -4178,7 +4177,7 @@ fn an_exhausted_pairing_leave_rearms_on_a_later_login() {
         vec!["!orphan".to_string()],
         "the re-armed leave runs after login"
     );
-    assert!(engine.state().pairing_room.is_none());
+    assert!(engine.state().pairing_rooms.is_empty());
 }
 
 #[test]
@@ -4249,8 +4248,8 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
     );
     assert!(transport.left().is_empty());
     assert_eq!(
-        engine.state().pairing_room.as_deref(),
-        Some("!orphan"),
+        pairing_rooms(engine.state()),
+        ["!orphan"],
         "the persisted room stays until the leave succeeds"
     );
     assert!(
@@ -4306,12 +4305,12 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
     engine.lock().pump_local(200_000);
     rt.sync_pass(&engine, 200_000);
     assert_eq!(transport.left(), vec!["!orphan".to_string()]);
-    assert!(engine.lock().state().pairing_room.is_none());
+    assert!(engine.lock().state().pairing_rooms.is_empty());
     assert!(
         super::store::GatewayState::load(&data.path().join("gateway"))
             .unwrap()
-            .pairing_room
-            .is_none()
+            .pairing_rooms
+            .is_empty()
     );
     rt.shutdown();
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
@@ -4380,7 +4379,7 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
         notify,
     )
     .unwrap();
-    assert_eq!(engine.state().pairing_room.as_deref(), Some("!orphan"));
+    assert_eq!(pairing_rooms(engine.state()), ["!orphan"]);
     assert!(
         !engine.wants_worker(1_000),
         "logged out with no session, the pending leave does not spin the worker"
@@ -4411,15 +4410,12 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
     });
     rt.sync_pass(&engine, 1_000);
     assert_eq!(
-        engine.lock().state().pairing_room.as_deref(),
-        Some("!orphan"),
+        pairing_rooms(engine.lock().state()),
+        ["!orphan"],
         "a leave with no client is not a successful leave"
     );
-    let saved: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(data.path().join("gateway/state.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(saved["pairing_room"], "!orphan");
+    let saved = super::store::GatewayState::load(&data.path().join("gateway")).unwrap();
+    assert_eq!(pairing_rooms(&saved), ["!orphan"]);
     assert!(
         !engine.lock().wants_worker(1_000),
         "the pending leave retry stays armed while logged out but does not want a worker"
@@ -5390,10 +5386,14 @@ fn the_first_model_command_asks_the_program_and_answers_when_it_returns() {
 
 /// A `/pair` message as a phone sends it: encrypted, from a named device nobody verified yet.
 fn pair_message(room: &str, code: &str) -> MessageEvent {
+    pair_message_from(room, ALICE, code)
+}
+
+fn pair_message_from(room: &str, user: &str, code: &str) -> MessageEvent {
     MessageEvent {
         room_id: room.into(),
         event_id: "$pair".into(),
-        sender: ALICE.into(),
+        sender: user.into(),
         sender_device: Some("PHONE".into()),
         sender_key: Some("key-PHONE".into()),
         device_verified: false,
@@ -5421,8 +5421,8 @@ fn pairing_trusts_only_the_device_that_sent_the_code_and_before_the_answer() {
     h.transport
         .set_join_messages("!ctrl", vec![pair_message("!ctrl", &code)]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
-    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
-    let sent_before = h.transport.sent().len() - 1;
+    assert_eq!(sent_in(&h, "!ctrl"), paired_and_welcome());
+    let sent_before = h.transport.sent().len() - paired_and_welcome().len();
     assert_eq!(
         h.transport.trusted(),
         vec![(ALICE.to_string(), "PHONE".to_string(), sent_before)],
@@ -5944,7 +5944,7 @@ fn a_pairing_room_the_bot_is_no_longer_in_is_not_left_for_ever() {
     h.pump(T + 2);
     h.run_for(T + 2, 30);
     assert_eq!(h.transport.leave_attempts(), 1);
-    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.state().pairing_rooms.is_empty());
 }
 
 #[test]
@@ -6679,7 +6679,7 @@ fn a_user_removed_while_someone_pairs_stays_removed() {
         assert_eq!(h.settings.listed(), vec![ALICE], "before: {before}");
         assert_eq!(h.engine.config().allowlist, vec![ALICE]);
         assert_eq!(h.transport.allowlist(), vec![ALICE]);
-        assert_eq!(sent_in(&h, "!pair"), vec!["Paired.".to_string()]);
+        assert_eq!(sent_in(&h, "!pair"), paired_and_welcome());
     }
 }
 
@@ -7069,6 +7069,8 @@ fn pairing_again_leaves_the_old_control_room() {
     h.push(Harness::invite("!dm2", ALICE, true), T + 3);
     assert_eq!(h.engine.state().control_room_of(ALICE), Some("!dm2"));
     assert_eq!(h.transport.left(), vec!["!ctrl"]);
+    // another pairing is told again what works
+    assert_eq!(sent_in(&h, "!dm2"), paired_and_welcome());
 }
 
 #[test]
@@ -7114,7 +7116,7 @@ fn a_device_that_could_not_be_trusted_is_reported_and_tried_after_a_restart() {
     h.push(Harness::invite("!ctrl", ALICE, true), T + 1);
     assert!(sent_in(&h, "!ctrl").is_empty(), "it could not be read yet");
     let now = h.run_for(T + 1, 400);
-    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired."]);
+    assert_eq!(sent_in(&h, "!ctrl"), paired_and_welcome());
     assert!(h.engine.status(now).last_error.is_some());
     h.transport.fail_next_trusts(0);
     h.restart();
@@ -7905,4 +7907,231 @@ fn a_take_and_its_question_have_the_same_deadline() {
     ];
     let secs = format!("from_secs({})", one.as_secs());
     assert!(source.iter().all(|text| !text.contains(&secs)));
+}
+
+/// Every spelling of the help command.
+const HELPS: [&str; 3] = ["!help", "/help", "//help"];
+
+#[test]
+fn help_is_answered_in_every_room_of_a_paired_user() {
+    let mut h = pair_and_ready();
+    let (_, chat_room) = new_chat(&mut h, T, "");
+    let control = super::commands::help_text(true);
+    let place = "Commands work in the control room, your direct chat with the bot.";
+    let unbound = format!("{control}\n\n{place}");
+    for (room, expected) in [
+        ("!ctrl", control.clone()),
+        (chat_room.as_str(), super::commands::help_text(false)),
+        ("!old", unbound.clone()),
+    ] {
+        h.transport.take_sent();
+        for body in HELPS {
+            h.push(Harness::bound_message(room, ALICE, body), T + 1);
+        }
+        assert_eq!(sent_in(&h, room), vec![expected; HELPS.len()], "{room}");
+    }
+    // the help does not use up the one line of an unbound room, and nothing else is answered twice
+    h.transport.take_sent();
+    for body in ["hi", "/chats", "!help me", "/new", "!help"] {
+        h.push(Harness::bound_message("!old", ALICE, body), T + 2);
+    }
+    let told = "This room is no longer linked to a chat. Use !chats in the control room.";
+    assert_eq!(sent_in(&h, "!old"), vec![told.to_string(), unbound.clone()]);
+
+    // the same after a restart, and with the control room gone from the state
+    h.restart();
+    h.transport.take_sent();
+    h.push(Harness::bound_message("!old", ALICE, "!help"), T + 3);
+    assert_eq!(sent_in(&h, "!old"), vec![unbound.clone()]);
+    let mut h = Harness::new(GatewayConfig {
+        allowlist: vec![ALICE.into()],
+        ..h.engine.config().clone()
+    });
+    h.login();
+    h.push(Harness::bound_message("!old", ALICE, "!help"), T);
+    assert_eq!(
+        sent_in(&h, "!old"),
+        vec![format!("{unbound} Invite the bot to a new direct chat.")]
+    );
+}
+
+#[test]
+fn help_is_not_answered_to_anyone_else() {
+    let mut h = pair_and_ready();
+    set_allowlist(&mut h, &[ALICE, BOB], T);
+    h.transport.take_sent();
+    let unverified = |room: &str, body: &str| match Harness::bound_message(room, ALICE, body) {
+        TransportEvent::Message(m) => TransportEvent::Message(MessageEvent {
+            device_verified: false,
+            ..m
+        }),
+        _ => unreachable!(),
+    };
+    for body in HELPS {
+        h.push(Harness::bound_message("!old", "@eve:m.example", body), T);
+        h.push(unverified("!old", body), T);
+        h.push(unverified("!ctrl", body), T);
+        // another user's control room
+        h.push(Harness::bound_message("!ctrl", BOB, body), T);
+    }
+    assert_eq!(h.transport.sent(), vec![]);
+}
+
+#[test]
+fn a_pairing_room_never_answers_help() {
+    // before the code, also from a verified device
+    let mut h = Harness::configured();
+    h.login();
+    let code = h.engine.issue_pairing_code(T).unwrap().code;
+    h.push(Harness::invite_direct("!group", ALICE, true, false), T);
+    for body in HELPS {
+        h.push(Harness::bound_message("!group", ALICE, body), T + 1);
+    }
+    assert_eq!(h.transport.sent(), vec![]);
+    assert_eq!(h.engine.pairing_live_room(), Some("!group"));
+    // after it, while the bot is not out of a group room yet
+    h.transport.fail_next_leaves(usize::MAX);
+    h.push(
+        Harness::bound_message("!group", ALICE, &format!("!pair {code}")),
+        T + 2,
+    );
+    assert_eq!(pairing_rooms(h.engine.state()), ["!group"]);
+    let say_everything = |h: &mut Harness| {
+        for body in HELPS.into_iter().chain(["hi", "/chats"]) {
+            h.push(Harness::bound_message("!group", ALICE, body), T + 3);
+        }
+        assert_eq!(sent_in(h, "!group"), vec!["Paired.".to_string()]);
+    };
+    say_everything(&mut h);
+    // the next pairing room comes and becomes a control room; the bot is still in the old one
+    let code = h.engine.issue_pairing_code(T + 3).unwrap().code;
+    h.push(Harness::invite("!bob", BOB, true), T + 3);
+    assert_eq!(pairing_rooms(h.engine.state()), ["!bob", "!group"]);
+    say_everything(&mut h);
+    h.push(
+        Harness::bound_message("!bob", BOB, &format!("!pair {code}")),
+        T + 3,
+    );
+    assert_eq!(pairing_rooms(h.engine.state()), ["!group"]);
+    say_everything(&mut h);
+}
+
+#[test]
+fn every_group_pairing_room_is_silent_until_the_bot_is_out_of_it() {
+    let mut h = Harness::configured();
+    h.login();
+    h.transport.fail_next_leaves(usize::MAX);
+    for (room, user) in [("!old", ALICE), ("!newer", BOB)] {
+        let code = h.engine.issue_pairing_code(T).unwrap().code;
+        h.transport
+            .set_join_messages(room, vec![pair_message_from(room, user, &code)]);
+        h.push(Harness::invite_direct(room, user, true, false), T + 1);
+    }
+    assert_eq!(h.engine.config().allowlist, vec![ALICE, BOB]);
+    let silent = |h: &mut Harness, now: u64| {
+        for body in ["!help", "hi", "/chats"] {
+            for (room, user) in [("!old", ALICE), ("!newer", BOB)] {
+                h.push(Harness::bound_message(room, user, body), now);
+            }
+        }
+        for room in ["!old", "!newer"] {
+            assert_eq!(sent_in(h, room), vec!["Paired.".to_string()], "{room}");
+        }
+        let saved = super::store::GatewayState::load(h.engine.gateway_dir()).unwrap();
+        for state in [h.engine.state(), &saved] {
+            assert_eq!(pairing_rooms(state), ["!newer", "!old"]);
+        }
+    };
+    silent(&mut h, T + 2);
+    // the retries of both are used up, and the host starts again
+    let attempts = h.transport.leave_attempts();
+    let now = h.run_for(T + 2, 600);
+    assert!(
+        h.transport.leave_attempts() - attempts
+            >= 2 * (super::outbox::RETRY_ROUNDS_MAX - 1) as usize
+    );
+    silent(&mut h, now);
+    h.restart();
+    silent(&mut h, now + 1);
+
+    // each room goes with its own leave
+    h.transport.fail_next_leaves(1);
+    h.restart();
+    h.tick(now + 2);
+    assert_eq!(pairing_rooms(h.engine.state()).len(), 1);
+    assert_eq!(h.transport.left().len(), 1);
+    h.run_for(now + 2, 10);
+    assert!(h.engine.state().pairing_rooms.is_empty());
+    let saved = super::store::GatewayState::load(h.engine.gateway_dir()).unwrap();
+    assert!(saved.pairing_rooms.is_empty());
+    let mut left = h.transport.left();
+    left.sort();
+    assert_eq!(left, ["!newer", "!old"]);
+}
+
+#[test]
+fn the_single_pairing_room_of_an_earlier_build_is_read() {
+    let read = |json: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), json).unwrap();
+        super::store::GatewayState::load(dir.path()).unwrap()
+    };
+    let state = read(r#"{"pairing_room": "!one"}"#);
+    assert_eq!(pairing_rooms(&state), ["!one"]);
+    let written = serde_json::to_string(&state).unwrap();
+    assert!(written.contains(r#""pairing_rooms":["!one"]"#), "{written}");
+    assert_eq!(read(&written), state);
+    assert!(read(r#"{"pairing_room": null}"#).pairing_rooms.is_empty());
+    assert!(read("{}").pairing_rooms.is_empty());
+}
+
+#[test]
+fn a_nearly_full_outbox_never_loses_the_paired_line_to_the_welcome() {
+    use super::outbox::OUTBOX_MAX;
+    let mut h = pairing_under_way(false);
+    // the allowlist write leaves the queue, the room's tag and the device's trust come in: one
+    // place is left
+    for n in 0..OUTBOX_MAX - 3 {
+        let room = format!("!r{n}");
+        h.engine
+            .handle_transport_event(Harness::bound_message(&room, BOB, "!help"), T + 1);
+    }
+    h.pump(T + 2);
+    assert_eq!(sent_in(&h, "!pair"), paired_and_welcome());
+    let lost = super::outbox::OUTBOX_FULL_LINE;
+    assert!(!h.transport.sent().iter().any(|(_, body)| body == lost));
+}
+
+#[test]
+fn what_is_said_while_a_new_control_room_is_joined_is_read_after_it() {
+    for crowd in [false, true] {
+        let mut h = pair_and_ready();
+        h.transport.take_sent();
+        if crowd {
+            h.transport.set_shared_room("!new");
+        }
+        h.transport.fail_next_member_checks(1);
+        h.push(Harness::invite("!new", ALICE, true), T + 1);
+        let said: Vec<MessageEvent> = ["!help", "!stop"]
+            .into_iter()
+            .map(|body| match Harness::bound_message("!new", ALICE, body) {
+                TransportEvent::Message(m) => m,
+                _ => unreachable!(),
+            })
+            .collect();
+        h.push(TransportEvent::Message(said[0].clone()), T + 2);
+        assert_eq!(sent_in(&h, "!new"), Vec::<String>::new());
+        // the join brings the first one again, with a newer one
+        h.transport.set_join_messages("!new", said);
+        h.run_for(T + 2, 10);
+        let answers = if crowd {
+            vec![]
+        } else {
+            vec![
+                super::commands::help_text(true),
+                "That command works in a chat room.".to_string(),
+            ]
+        };
+        assert_eq!(sent_in(&h, "!new"), answers, "crowd: {crowd}");
+    }
 }

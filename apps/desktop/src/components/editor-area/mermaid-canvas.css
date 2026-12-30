@@ -278,7 +278,7 @@
   color: var(--text-primary);
 }
 
-/* The shared copy button (lib/code-copy-button.ts) in the canvas look. */
+/* The shared copy button (lib/copy-button.ts) in the canvas look. */
 .cm-mermaid-canvas .code-copy.cm-mermaid-canvas-icon-btn {
   padding: 0;
   justify-content: center;
