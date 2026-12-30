@@ -12,7 +12,7 @@ use super::registry::CommandSpec;
 use super::{CliError, Ctx};
 use crate::agent::gate_source::DiskGateSource;
 use crate::agent::session::SessionOrigin;
-use crate::agent::shell_gate::{is_gated_pattern, GateSource, OriginGateSource, ShellGate};
+use crate::agent::shell_gate::{GateSource, OriginGateSource, ShellGate};
 use crate::settings_snapshot::HostFacts;
 use crate::spawn_identity::SpawnIdentity;
 use std::sync::Arc;
@@ -45,14 +45,12 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
         }
     };
     let data_dir = ctx.env.data_dir().ok();
-    // Python is rewritten only while a Writer tool replaces it: the features' denied commands
-    // name it, read the way `writer mcp` reads them
+    // read the way `writer mcp` reads them
     let guidance = data_dir
         .as_deref()
-        .filter(|_| !ctx.env.cut_off())
         .map(|dir| crate::features::agent_guidance(dir, &super::mcp::mcp_finder(ctx.env)))
-        .unwrap_or_default();
-    let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
+        .unwrap_or_default()
+        .for_agent(ctx.env.cut_off());
     let source: Arc<dyn GateSource> = match crate::settings_snapshot::host() {
         None => Arc::new(DiskGateSource {
             data_dir,
@@ -69,10 +67,13 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
             })
         }
     };
-    Ok(
-        ShellGate::new(source, root, cwd, python, guidance.shell_patterns())
-            .without_skill_run(ctx.env.cut_off()),
-    )
+    Ok(ShellGate::for_agent(
+        source,
+        root,
+        cwd,
+        &guidance,
+        ctx.env.cut_off(),
+    ))
 }
 
 #[cfg(test)]
@@ -130,15 +131,14 @@ mod tests {
                 host_identity: None,
                 protect_data_dir: false,
             };
-            let gate = ShellGate::new(
+            let gate = ShellGate::for_agent(
                 std::sync::Arc::new(source),
                 root.clone(),
                 root.clone(),
-                false,
-                Vec::new(),
+                &Default::default(),
+                gone,
             );
             let answer = gate
-                .without_skill_run(gone)
                 .decide("python3 .agents/skills/x/scripts/run.py")
                 .to_json();
             assert_eq!(answer.contains("skill_run"), !gone, "{answer}");

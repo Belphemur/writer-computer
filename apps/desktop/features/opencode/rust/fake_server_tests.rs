@@ -79,7 +79,7 @@ impl Shared {
     }
 }
 
-pub(crate) struct FakeServer {
+pub(super) struct FakeServer {
     pub port: u16,
     pub(super) shared: Arc<Shared>,
 }
@@ -101,6 +101,19 @@ impl FakeServer {
     pub fn prompts(&self) -> Vec<String> {
         let sent = self.find("POST", "/prompt");
         sent.iter().map(|r| r.body.to_string()).collect()
+    }
+
+    /// The model of every session it was asked for and of every later switch, as `provider/model`.
+    pub fn models(&self) -> Vec<String> {
+        let asked = self.requests().into_iter();
+        asked
+            .filter(|r| r.method == "POST")
+            .filter_map(|r| {
+                let m = &r.body["model"];
+                let (provider, model) = (m["providerID"].as_str()?, m["id"].as_str()?);
+                Some(format!("{provider}/{model}"))
+            })
+            .collect()
     }
 
     /// `items`: the prompt ids the server holds (shared by a launcher across restarts, as

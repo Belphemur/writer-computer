@@ -722,8 +722,8 @@ pub(crate) mod tests_support {
             ("serve/tests.rs", include_str!("serve/tests.rs")),
             ("serve/agents.rs", include_str!("serve/agents.rs")),
             (
-                "serve/opencode_tests.rs",
-                include_str!("serve/opencode_tests.rs"),
+                "features/opencode/rust/server_tests.rs",
+                include_str!("../../features/opencode/rust/server_tests.rs"),
             ),
             ("control/tests.rs", include_str!("control/tests.rs")),
         ];

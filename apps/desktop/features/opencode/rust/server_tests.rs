@@ -7,6 +7,7 @@ use super::opencode_api as api;
 use super::plugin_tools;
 use super::server::*;
 use crate::features::scope::Spawner;
+use crate::features::HostKind;
 use crate::spawn_identity::ChildFiles;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -37,6 +38,7 @@ pub(super) fn harness_with(version: &str, waits: ServerWaits) -> Harness {
         shell_wrapper: dir.path().join("opencode/writer-shell"),
         files: ChildFiles::of_the_user(dir.path()),
         app_data: dir.path().to_path_buf(),
+        host: HostKind::Desktop,
         waits,
     };
     let inherited: Box<dyn Fn() -> Vec<(String, String)> + Send + Sync> = Box::new(|| {
@@ -97,6 +99,7 @@ fn the_environment_drops_every_inherited_opencode_variable_and_keeps_the_home() 
         shell_wrapper: "/w/opencode/writer-shell".into(),
         files: ChildFiles::of_the_user("/w".as_ref()),
         app_data: "/w".into(),
+        host: HostKind::Desktop,
         waits: ServerWaits::default(),
     };
     let env = isolated_env(
@@ -170,6 +173,7 @@ fn settings_in(dir: &std::path::Path) -> ServerSettings {
         shell_wrapper: dir.join("opencode/writer-shell"),
         files: ChildFiles::of_the_user(dir),
         app_data: dir.to_path_buf(),
+        host: HostKind::Desktop,
         waits: ServerWaits::default(),
     }
 }
@@ -1012,6 +1016,7 @@ fn a_config_home_that_is_not_writers_own_is_never_deleted() {
         shell_wrapper: h.dir.path().join("opencode/writer-shell"),
         files: ChildFiles::of_the_user(h.dir.path()),
         app_data: h.dir.path().to_path_buf(),
+        host: HostKind::Desktop,
         waits: ServerWaits::default(),
     };
     assert!(!settings.config_home_is_ours());
@@ -1715,4 +1720,119 @@ fn a_reload_the_server_refuses_stops_it_so_the_next_start_reads_the_file() {
 pub(super) fn is_a_tests_own(program: &std::path::Path) -> bool {
     let temp = std::env::temp_dir().canonicalize();
     matches!((program.canonicalize(), temp), (Ok(p), Ok(t)) if p.starts_with(&t))
+}
+
+/// A server of `id`'s host as `Servers::make` builds it, started and stopped again, and its folder:
+/// Writer's own files, with the plugin the config names and the launcher both start.
+#[cfg(unix)]
+fn files_of_a_host(id: &crate::spawn_identity::SpawnIdentity) -> std::path::PathBuf {
+    let bin = crate::agent::cli_launcher::dir_for(Some(id), &id.data_dir).unwrap();
+    let files = ChildFiles::new(Some(id), &id.data_dir).unwrap();
+    let dir = files.dir().join(FOLDER);
+    let settings = ServerSettings {
+        files,
+        app_data: id.data_dir.clone(),
+        host: HostKind::Host,
+        config_file: dir.join("vault.json"),
+        config_home: dir.join(CONFIG_HOME_NAME),
+        shell_wrapper: dir.join(SHELL_WRAPPER_NAME),
+        ..settings_in(&id.data_dir)
+    };
+    let io = Io::start(&Spawner::detached()).unwrap();
+    let launcher = FakeLauncher::new(api::MIN_VERSION);
+    let agents_own = id.env.clone();
+    let server = OpencodeServer::new(
+        io,
+        launcher.clone(),
+        settings,
+        Box::new(move || agents_own.clone()),
+    );
+    let entry = json!({"type": "local", "command": [bin.join("writer"), "mcp"],
+        "environment": {"WRITER_VAULT": "/v"}});
+    let config = json!({"mcp": {"servers": {"writer": entry}}});
+    server.apply_config(&config.to_string()).unwrap();
+    server.ensure_started().unwrap();
+    // the config home the agent writes is not the one it is started with
+    assert_eq!(server.global_config(), Some(GlobalConfig::SkippedOnServer));
+    let spec = launcher.specs.lock()[0].clone();
+    let home = spec.env.iter().filter(|(k, _)| k == "XDG_CONFIG_HOME");
+    let home: Vec<&str> = home.map(|(_, v)| v.as_str()).collect();
+    assert_eq!(home, [dir.join(CONFIG_HOME_NAME).to_str().unwrap()]);
+    // the tools are the host's, not those of the thread that writes them (this one is no host's)
+    let plugin = std::fs::read_to_string(dir.join("vault.tools/server.js")).unwrap();
+    assert!(plugin.contains("const TOOLS = [];"), "{plugin}");
+    assert!(!dir.join("vault.tools/tool-key").exists());
+    server.shutdown();
+    dir
+}
+
+/// What the program of a host reads, in the folder [`files_of_a_host`] gives, as a shell sees it.
+#[cfg(unix)]
+const READS: [&str; 5] = [
+    "cat \"$1/vault.json\"",
+    "cat \"$1/vault.tools/server.js\"",
+    "test -x \"$1/writer-shell\" && cat \"$1/writer-shell\"",
+    "ls \"$1/xdg-config/opencode\"",
+    "test -L \"$1/../bin/writer\"",
+];
+
+/// Every file of a host's server is where its user reads it (the uids are the next test's).
+#[cfg(unix)]
+#[test]
+fn a_hosts_server_has_its_files_where_its_user_reads_them() {
+    use crate::spawn_identity::{run_as_agent, tests_support};
+    let tmp = tests_support::host_test_tempdir();
+    let id = tests_support::identity_for_current_user(&tmp.path().join("writer"));
+    tests_support::host_identity_dirs(&id).unwrap();
+    let dir = files_of_a_host(&id);
+    assert_eq!(dir, id.shared_dir.join("opencode"));
+    for script in READS {
+        let out = run_as_agent(&id, script, &[dir.as_os_str()], Duration::from_secs(30)).unwrap();
+        assert!(out.status.success(), "{script}");
+    }
+}
+
+/// The program's user reads every file Writer gave it and changes none (the image's own users).
+#[cfg(unix)]
+#[test]
+fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
+    use crate::spawn_identity::{run_as_agent, tests_support, SpawnIdentity};
+    if !tests_support::skip_unless_host_ids(
+        "the_agent_reads_opencodes_files_and_changes_none_of_them",
+    ) {
+        return;
+    }
+    let tmp = tests_support::host_test_tempdir();
+    let id = SpawnIdentity::for_host_data_dir(&tmp.path().join("writer"));
+    let dir = files_of_a_host(&id);
+    let files = [
+        dir.join("vault.json"),
+        dir.join("vault.tools/server.js"),
+        dir.join("writer-shell"),
+    ];
+    for file in files {
+        // the host's own group on the image; root runs this test with another
+        std::os::unix::fs::chown(file, None, Some(id.gid)).unwrap();
+    }
+    let args = [dir.as_os_str()];
+    let agent = |script: &str| run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap();
+    for script in READS {
+        assert!(agent(script).status.success(), "{script}");
+    }
+    // SAFETY: geteuid is an always-safe libc call.
+    if unsafe { libc::geteuid() } == id.uid {
+        return; // the agent itself runs the test: it owns the folder
+    }
+    for script in [
+        "echo x >> \"$1/vault.json\"",
+        "echo x >> \"$1/vault.tools/server.js\"",
+        "echo x >> \"$1/writer-shell\"",
+        "echo x > \"$1/xdg-config/opencode/opencode.json\"",
+        "rm -f \"$1/vault.json\"",
+        "echo x > \"$1/new\"",
+        "ln -sfn /bin/sh \"$1/../bin/writer\"",
+        "mv \"$1\" \"$1.old\"",
+    ] {
+        assert!(!agent(script).status.success(), "{script}");
+    }
 }

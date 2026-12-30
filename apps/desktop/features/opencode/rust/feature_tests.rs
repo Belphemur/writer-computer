@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use super::fake_server_tests::{wait_for, FakeLauncher};
-use super::servers::{vault_id, Env, Servers, BINARY_SETTING};
+use super::servers::{vault_id, Env, Servers};
 use super::*;
 use crate::agent::api::BACKENDS;
 use crate::config::{ConfigValue, Settings};
@@ -388,7 +388,7 @@ fn the_users_own_program_path_is_the_one_that_runs() {
     let state = r.app.state::<AppState>().get_or_create("main");
     let (dir, mut s) = settings(None);
     s.set_global(
-        BINARY_SETTING,
+        &super::config::setting_keys().binary_path,
         ConfigValue::String(program.to_string_lossy().into_owned()),
     )
     .unwrap();

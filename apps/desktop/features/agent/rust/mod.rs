@@ -681,6 +681,7 @@ mod tests {
             },
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
+            app_data: None,
             skills_bundle: None,
             user_skills: None,
             denied_skills: Vec::new(),

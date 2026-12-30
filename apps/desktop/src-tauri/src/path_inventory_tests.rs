@@ -23,7 +23,7 @@ const CONTENT: Table = &[
         &[
             ("agent/cli_launcher.rs", 3),
             ("agent/mcp_wiring.rs", 1),
-            ("agent/model_cache.rs", 3),
+            ("agent/model_cache.rs", 4),
             ("agent/pending_delete.rs", 4),
             ("agent/route_memory.rs", 3),
             ("agent/vault_identity.rs", 2),

@@ -34,6 +34,7 @@ const CONFIG_SKIPPED: Record<Exclude<GlobalConfig, "loaded">, string> = {
   "skipped-mcp-policy":
     "Your OpenCode config sets an MCP policy, so Writer uses its own config only.",
   "skipped-slow": "Your OpenCode config took too long to load, so Writer uses its own config only.",
+  "skipped-on-server": "Writer uses its own OpenCode config only on a server.",
 };
 
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));

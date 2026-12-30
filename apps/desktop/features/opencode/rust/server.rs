@@ -37,6 +37,7 @@ use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
 use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
+use crate::features::HostKind;
 use crate::spawn_identity::ChildFiles;
 use crate::version::parse as parse_version;
 use parking_lot::Mutex;
@@ -62,6 +63,9 @@ pub enum GlobalConfig {
     /// Not loaded: reading it took longer than [`CONFIG_READ_WAIT`] (a server of the user's that
     /// does not start), so this server runs on Writer's configuration alone.
     SkippedSlow,
+    /// Not loaded: on a Writer server the agent writes in its own config folder, and what it puts
+    /// there (a plugin, a permission) would count over Writer's rules at the next start.
+    SkippedOnServer,
 }
 
 impl GlobalConfig {
@@ -186,6 +190,8 @@ impl std::fmt::Display for ServerError {
 
 /// The folder of Writer's OpenCode files, below [`ServerSettings::files`].
 pub const FOLDER: &str = "opencode";
+/// The folder OpenCode keeps in its config home (its own name for it, not Writer's).
+const OPENCODE_CONFIG_FOLDER: &str = "opencode";
 
 /// What a server is started with. The config file is written by [`OpencodeServer::apply_config`]
 /// (the policy builds its text); the config home and the shell wrapper are recreated on every
@@ -196,8 +202,8 @@ pub struct ServerSettings {
     /// The vault root: the server's working directory.
     pub root: PathBuf,
     pub config_file: PathBuf,
-    /// Writer's own empty `XDG_CONFIG_HOME`: `<files>/opencode/xdg-config`. Only the fallback
-    /// ([`GlobalConfig::SkippedMcpPolicy`]) runs on it (recreated empty for that start); any other
+    /// Writer's own empty `XDG_CONFIG_HOME`: `<files>/opencode/xdg-config`. Only a start without the
+    /// user's config ([`GlobalConfig::is_skipped`]) runs on it (recreated empty for that start); any other
     /// start removes it, which also clears the one the first version kept
     /// (see [`ServerSettings::config_home_is_ours`]).
     pub config_home: PathBuf,
@@ -210,6 +216,9 @@ pub struct ServerSettings {
     pub files: ChildFiles,
     /// The app data directory: the switches that say which tools are in force.
     pub app_data: PathBuf,
+    /// Whose server this is: the tools of its plugin are the ones that host serves, whichever thread
+    /// writes the config.
+    pub host: HostKind,
     pub waits: ServerWaits,
 }
 
@@ -270,7 +279,8 @@ const USER_XDG_VAR: &str = "WRITER_USER_XDG_CONFIG_HOME";
 /// `opencode.json` and `.opencode/` switched off, no Claude Code compatibility and no self-update.
 /// The real `HOME` and `XDG_CONFIG_HOME` stay: the user's own OpenCode config loads, held off by
 /// Writer's file (`config::overrides`), and their logins live in OpenCode's data directory.
-/// Only for [`GlobalConfig::SkippedMcpPolicy`] the config home is Writer's empty one.
+/// Where that config is not loaded ([`GlobalConfig::is_skipped`]) the config home is Writer's empty
+/// one.
 ///
 /// `SHELL` is Writer's wrapper ([`shell_wrapper`]); the shell the user had goes to the wrapper
 /// under `WRITER_USER_SHELL`, which gives it back (and the user's `XDG_CONFIG_HOME` under
@@ -735,7 +745,11 @@ impl OpencodeServer {
     }
 
     fn start(&self) -> Result<Connection, ServerError> {
-        let mode = (*self.inner.skip_global.lock()).unwrap_or(GlobalConfig::Loaded);
+        let own = match self.inner.settings.files.for_another_user() {
+            true => GlobalConfig::SkippedOnServer,
+            false => GlobalConfig::Loaded,
+        };
+        let mode = (*self.inner.skip_global.lock()).unwrap_or(own);
         self.start_in(mode)
     }
 
@@ -748,7 +762,7 @@ impl OpencodeServer {
         // whenever a plugin is declared: a start whose config names no plugin yet still has its
         // key ready for the write that declares one later. In no process's environment.
         *inner.tool_key.lock() = Some(crate::agent::tool_keys::random_key());
-        // the config home is Writer's, empty, for the fallback alone; any other start removes it
+        // the config home is Writer's, empty, for a start without the user's config; any other start removes it
         // (the first version kept one for every start). Never a folder that is not Writer's own
         if !inner.settings.config_home_is_ours() {
             return Err(ServerError::Failed(
@@ -765,7 +779,7 @@ impl OpencodeServer {
                 // OpenCode makes its folder in its config home; a program of another user may not,
                 // and finds it made
                 .and_then(|()| match files.for_another_user() {
-                    true => files.make_folder(&home.join(FOLDER)),
+                    true => files.make_folder(&home.join(OPENCODE_CONFIG_FOLDER)),
                     false => Ok(()),
                 })
                 .map_err(|_| {
@@ -1197,6 +1211,7 @@ impl OpencodeServer {
         let settings = &self.inner.settings;
         let mut env = crate::cli::Env::system();
         env.app_data_dir = Some(settings.app_data.clone());
+        env.host = settings.host;
         let _ = env.mcp.set(crate::cli::AgentCall {
             native_chat_bound: true,
             ..Default::default()

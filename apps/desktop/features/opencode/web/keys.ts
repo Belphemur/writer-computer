@@ -1,6 +1,7 @@
 // The settings keys of the feature's fragment (`../settings.schema.json`), built from the
 // manifest's namespace once: the backend entry (`index.ts`) and the settings panel read them here.
 import manifest from "../feature.json";
+import settingKeys from "../setting-keys.json";
 
 const NS = manifest.settingsNamespace;
 
@@ -8,9 +9,8 @@ const NS = manifest.settingsNamespace;
 export const OPENCODE_BACKEND_ID = "opencode";
 
 export const OPENCODE_KEYS = {
-  binaryPath: `${NS}.binary-path`,
-  model: `${NS}.model`,
-  effort: `${NS}.effort`,
+  // the program, the model and the effort: the file Rust reads too (`rust/config.rs`)
+  ...settingKeys,
   disabledModels: `${NS}.disabled-models`,
   disabledProviders: `${NS}.disabled-providers`,
   tiers: {

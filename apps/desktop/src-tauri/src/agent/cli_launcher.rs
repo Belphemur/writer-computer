@@ -43,15 +43,21 @@ pub fn ensure(dir: &Path, exe: &Path) -> std::io::Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
-/// The directory holding the launcher for the agent children of this process, made once per run;
+/// Where the launcher of the agent children is, made or not: `bin` in the folder a child reads
+/// (`spawn_identity::ChildFiles`), which is the app data folder, or the agents' shared folder when
+/// they run as another user (`identity`): that user enters it and cannot put another program in the
+/// launcher's place. The one place the folder is decided, for every backend, every host and the
+/// shell gate that recognises it.
+pub fn folder(identity: Option<&SpawnIdentity>, app_data: &Path) -> PathBuf {
+    child_readable_root(identity, app_data).join("bin")
+}
+
+/// [`folder`] holding the launcher for the agent children of this process, made once per run;
 /// `None` (logged once) when it could not be made, so an agent is told there is no `writer` command
-/// instead of being promised one. The one place the directory is decided, for every backend and
-/// every host: `bin` in the folder a child reads (`spawn_identity::ChildFiles`), which is the app
-/// data folder, or the agents' shared folder when they run as another user (`identity`): that user
-/// enters it and cannot put another program in the launcher's place. Blocking: file IO.
+/// instead of being promised one. Blocking: file IO.
 pub fn dir_for(identity: Option<&SpawnIdentity>, app_data: &Path) -> Option<PathBuf> {
     static MADE: Mutex<BTreeMap<PathBuf, Option<PathBuf>>> = Mutex::new(BTreeMap::new());
-    let dir = child_readable_root(identity, app_data).join("bin");
+    let dir = folder(identity, app_data);
     let made = |dir: &Path| {
         ChildFiles::new(identity, app_data)?.make_folder(dir)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;

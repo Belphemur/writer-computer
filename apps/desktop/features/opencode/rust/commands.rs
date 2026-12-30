@@ -67,7 +67,7 @@ pub async fn opencode_status<R: Runtime>(
         let override_path = binary_override
             .map(|o| o.trim().to_string())
             .filter(|o| !o.is_empty())
-            .or_else(|| servers.setting(&label, super::servers::BINARY_SETTING));
+            .or_else(|| servers.setting(&label, &super::config::setting_keys().binary_path));
         let info = super::driver::detect(servers.spawner(), override_path.as_deref());
         let policy = super::driver::version_policy_for(info.version.as_deref());
         let version_issue = policy

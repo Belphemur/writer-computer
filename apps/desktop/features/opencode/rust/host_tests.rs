@@ -1,4 +1,4 @@
-//! OpenCode on a headless host, over a real [`super::ServeHost`] composed as `writer serve` composes
+//! OpenCode on a headless host, over a real [`crate::serve::ServeHost`] composed as `writer serve` composes
 //! it: the backend behind the gateway's own agent port, a process only once something asks, the files
 //! and the environment that process gets, Writer's tools as its `writer` commands see them, and the
 //! end of the process with the vault and with the host. The program is a script in a temporary
@@ -6,23 +6,23 @@
 //! tests. No real CLI and no network.
 #![cfg(unix)]
 
-use super::feature_tests::{wait_for, Served};
-use super::SERVE_LABEL;
+use super::fake_server_tests::FakeServer;
+use super::opencode_api::MIN_VERSION;
 use crate::cli::{Env, Outcome, EXIT_FAIL, EXIT_OK};
 use crate::config::ConfigValue;
 use crate::features::gateway::core::agent::{AgentOpen, AgentPort};
 use crate::features::gateway::host_agent::HostAgent;
 use crate::features::host::Host;
 use crate::features::lifecycle;
-use crate::features::opencode::fake_server_tests::FakeServer;
-use crate::features::opencode::opencode_api::MIN_VERSION;
 use crate::features::scope::FeatureScope;
+use crate::serve::feature_tests::{wait_for, Served};
+use crate::serve::SERVE_LABEL;
 use crate::settings_snapshot::SNAPSHOT_ENV;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 type Vars = Vec<(String, String)>;
 
@@ -177,8 +177,18 @@ fn is_an_agent_of(s: &Served, env: &Vars) {
     assert_eq!(var(env, "WRITER_MCP_NATIVE"), Some("chat-bound"));
     let published = s.host.settings_snapshot().unwrap();
     assert_eq!(var(env, SNAPSHOT_ENV), published.to_str());
-    for (name, value) in s.host.spawn_identity().into_iter().flat_map(|i| i.env) {
-        assert_eq!(var(env, &name), Some(value.as_str()), "{name}");
+    let Some(identity) = s.host.spawn_identity() else {
+        return;
+    };
+    for (name, value) in &identity.env {
+        // its config home is the one folder of the agents' the program is not given: the agent
+        // writes there, and what it writes would count over Writer's config
+        let own = identity.shared_dir.join("opencode/xdg-config");
+        let value = match name == "XDG_CONFIG_HOME" {
+            true => own.to_str().unwrap(),
+            false => value,
+        };
+        assert_eq!(var(env, name), Some(value), "{name}");
     }
 }
 
@@ -256,14 +266,10 @@ fn a_model_list_starts_it_as_an_agent_of_the_host_and_the_vaults_close_ends_it()
     }
 }
 
-/// `/new <project> opencode` and a first message: the chat's own start, with the skills of the host,
-/// and the prompt reaches the program. It ends when the host does.
-#[test]
-fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
-    let (s, program) = served(true);
-    let serving = program.serve();
-    let gateway = gateway(&s);
-    let chat = uuid::Uuid::new_v4().to_string();
+/// Opens a chat of the gateway on OpenCode; what it says ends in the list.
+fn open_chat(s: &Served, gateway: &Gateway, model: Option<&str>) -> (String, Said) {
+    let (chat, said) = (uuid::Uuid::new_v4().to_string(), Said::default());
+    let heard = Arc::clone(&said);
     gateway.open(
         AgentOpen {
             root: s.root.clone(),
@@ -271,10 +277,31 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
             chat_id: chat.clone(),
             project_path: None,
             backend: Some("opencode".into()),
-            model: None,
+            model: model.map(str::to_string),
         },
-        Arc::new(|_| {}),
+        Arc::new(move |n| heard.lock().push(format!("{n:?}"))),
     );
+    (chat, said)
+}
+
+type Said = Arc<parking_lot::Mutex<Vec<String>>>;
+
+/// A list the plugin's file declares (`const <name> = [...]`).
+fn plugin_const(plugin: &Path, name: &str) -> Value {
+    let text = std::fs::read_to_string(plugin.join("server.js")).unwrap();
+    let (_, list) = text.split_once(&format!("const {name} = ")).unwrap();
+    let mut values = serde_json::Deserializer::from_str(list).into_iter();
+    values.next().unwrap().unwrap()
+}
+
+/// `/new <project> opencode` and a first message: the chat's own start, with the skills of the host,
+/// and the prompt reaches the program. It ends when the host does.
+#[test]
+fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
+    let (s, program) = served(true);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let (chat, _said) = open_chat(&s, &gateway, None);
     assert!(!program.was_started(), "an open chat starts nothing");
     gateway.send(&chat, "water the plants").unwrap();
     let (env, server) = serving.join().unwrap();
@@ -292,6 +319,12 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     assert!(!plugin.join("tool-key").exists(), "no route, no key to it");
     let config = std::fs::read_to_string(config).unwrap();
     let config: Value = serde_json::from_str(&config).unwrap();
+    // every `writer` it is told to start is the one it cannot replace
+    let launcher = s.host.spawn_identity().unwrap().shared_dir;
+    let launcher = json!(launcher.join("bin/writer"));
+    assert_eq!(config["mcp"]["servers"]["writer"]["command"][0], launcher);
+    assert_eq!(plugin_const(&plugin, "WRITER")[0], launcher);
+    assert_eq!(plugin_const(&plugin, "TOOLS"), json!([]));
     let bundle = s.host.skills_bundle_home().unwrap();
     let skills: Vec<PathBuf> = serde_json::from_value(config["skills"].clone()).unwrap();
     let ours: Vec<_> = skills.iter().filter(|p| p.starts_with(&bundle)).collect();
@@ -314,8 +347,97 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     assert!(!config.to_string().contains("run_python"));
     gateway.shutdown();
     assert!(program.runs(), "the server is the vault's, not the chat's");
+    // the last hold on the chat goes on a thread that is no host's (tests keep the kind per thread):
+    // what is written then stays the host's
+    std::thread::spawn(move || drop(gateway)).join().unwrap();
+    assert_eq!(plugin_const(&plugin, "TOOLS"), json!([]));
     lifecycle::exit_until(&s.host, Instant::now() + crate::close::CLOSE_TOTAL);
     wait_for("the program ends", || !program.runs());
+}
+
+/// A chat runs on the backend's own settings, never Claude's: its program, its model, and with none
+/// named the first model that is on (here the server's own default is not).
+#[test]
+fn a_chat_of_the_gateway_runs_on_opencodes_own_settings() {
+    for named in [true, false] {
+        let (s, program) = served(false);
+        let text = |v: &str| ConfigValue::String(v.into());
+        s.set("agent.binary-path", text("/no/such/claude"));
+        s.set("agent.model", text("opus"));
+        s.set("agent.effort", text("max"));
+        let serving = program.serve();
+        let gateway = gateway(&s);
+        let listed = gateway.fetch_models("opencode").unwrap();
+        let expected = if named {
+            s.set("agent.opencode.model", text(&listed[2].id));
+            listed[2].id.clone()
+        } else {
+            let off = listed[..2].iter().map(|m| m.id.clone()).collect();
+            s.set("agent.opencode.disabled-models", ConfigValue::List(off));
+            listed[2].id.clone()
+        };
+        let (chat, _said) = open_chat(&s, &gateway, None);
+        gateway.send(&chat, "water the plants").unwrap();
+        let (_env, server) = serving.join().unwrap();
+        wait_for("the prompt arrives", || !server.prompts().is_empty());
+        let ran = server.models();
+        assert!(
+            !ran.is_empty() && ran.iter().all(|m| *m == expected),
+            "{ran:?}"
+        );
+        // back to the agent's default: the same rule, never the server's own default
+        gateway.set_model(&chat, Some(&listed[3].id)).unwrap();
+        gateway.set_model(&chat, None).unwrap();
+        gateway.send(&chat, "and the garden").unwrap();
+        wait_for("the second prompt", || server.prompts().len() > 1);
+        assert_eq!(server.models().last(), Some(&expected));
+        gateway.shutdown();
+        close(&s);
+    }
+}
+
+/// A server has no Settings page: a chat on a model that is off says who can switch it on.
+#[test]
+fn a_chat_on_a_model_that_is_off_is_refused_in_the_hosts_words() {
+    let (s, program) = served(true);
+    let (_env, _server) = started(&s, &program);
+    let gateway = gateway(&s);
+    let off = gateway.list_models(Some("opencode"))[0].id.clone();
+    s.set(
+        "agent.opencode.disabled-models",
+        ConfigValue::List(vec![off.clone()]),
+    );
+    let (chat, said) = open_chat(&s, &gateway, Some(&off));
+    let sent = gateway.send(&chat, "water the plants");
+    let told = || format!("{sent:?} {:?}", said.lock());
+    wait_for("the refusal", || told().contains("is switched off"));
+    assert!(told().contains("config file"), "{}", told());
+    assert!(!told().contains("Settings"), "{}", told());
+    gateway.shutdown();
+}
+
+/// Switched off while it runs, its program ends.
+#[test]
+fn switching_opencode_off_ends_its_program() {
+    let (s, program) = served(true);
+    let (_env, _server) = started(&s, &program);
+    assert!(program.runs());
+    s.switch("opencode", false);
+    wait_for("the program ends", || !program.runs());
+}
+
+/// With no launcher (a file of someone's in its place) a `writer` it finds elsewhere still answers
+/// as the host's: never by a desktop's rules.
+#[test]
+fn a_program_with_no_launcher_still_knows_whose_it_is() {
+    let (s, program) = served(true);
+    let bin = s.host.spawn_identity().unwrap().shared_dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("writer"), "someone's").unwrap();
+    let (env, _server) = started(&s, &program);
+    is_an_agent_of(&s, &env);
+    let out = shell(&s, &env, &["run_python"]);
+    assert!(out.stderr.contains(CUT_OFF), "{}", out.stderr);
 }
 
 /// A model switched off in the host's settings is not offered, live or from the kept list.
@@ -330,9 +452,12 @@ fn a_model_that_is_off_is_not_in_the_gateways_list() {
         "agent.opencode.disabled-models",
         ConfigValue::List(vec![off.clone()]),
     );
-    let after = gateway.fetch_models("opencode").unwrap();
+    // from the kept list, with nothing asked again
+    let after = gateway.list_models(Some("opencode"));
     assert_eq!(after, before[1..], "only {off} is gone");
-    assert_eq!(gateway.list_models(Some("opencode")), after);
+    assert_eq!(gateway.fetch_models("opencode").unwrap(), after);
+    s.set("agent.opencode.disabled-models", ConfigValue::List(vec![]));
+    assert_eq!(gateway.list_models(Some("opencode")), before);
     gateway.shutdown();
 }
 
@@ -430,19 +555,7 @@ fn the_gate_of_its_shell_answers_as_the_host_does() {
         serde_json::from_str(&out.stdout).unwrap()
     };
     let host = |command: &str| -> Value {
-        let source = crate::agent::shell_gate::OriginGateSource {
-            inner: s.host.gate_source(),
-            origin: crate::agent::session::SessionOrigin::HostGateway,
-        };
-        let (root, cwd) = (s.root.clone(), s.root.clone());
-        let gate = crate::agent::shell_gate::ShellGate::new(
-            Arc::new(source),
-            root,
-            cwd,
-            false,
-            Vec::new(),
-        );
-        serde_json::from_str(&gate.decide(command).to_json()).unwrap()
+        serde_json::from_str(&s.chat_gate().decide(command).to_json()).unwrap()
     };
     let secret = format!("cat {}/secrets.json", s.data.display());
     let commands = [
@@ -465,46 +578,5 @@ fn the_gate_of_its_shell_answers_as_the_host_does() {
         for (command, answer) in commands.iter().zip(&got).skip(1).take(3) {
             assert_eq!(answer["kind"], "deny", "{command}: {answer}");
         }
-    }
-}
-
-/// The program's user reads every file Writer gave it and changes none (the image's own users).
-#[test]
-fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
-    use crate::spawn_identity::{run_as_agent, tests_support, ChildFiles, SpawnIdentity};
-    if !tests_support::skip_unless_host_ids(
-        "the_agent_reads_opencodes_files_and_changes_none_of_them",
-    ) {
-        return;
-    }
-    let tmp = tests_support::host_test_tempdir();
-    let id = SpawnIdentity::for_host_data_dir(&tmp.path().join("writer"));
-    let files = ChildFiles::new(Some(&id), &id.data_dir).unwrap();
-    let dir = files.dir().join("opencode");
-    files.make_folder(&dir).unwrap();
-    for (name, mode) in [
-        ("vault.json", files.file_mode()),
-        ("writer-shell", files.program_mode()),
-    ] {
-        crate::plugins::write_atomic_mode(&dir, name, b"#!/bin/sh\necho ran\n", mode).unwrap();
-        // the host's own group on the image; root runs this test with another
-        std::os::unix::fs::chown(dir.join(name), None, Some(id.gid)).unwrap();
-    }
-    let args = [dir.as_os_str()];
-    let agent = |script: &str| run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap();
-    assert!(agent("cat \"$1/vault.json\"").status.success());
-    assert_eq!(agent("\"$1/writer-shell\"").stdout, b"ran\n");
-    // SAFETY: geteuid is an always-safe libc call.
-    if unsafe { libc::geteuid() } == id.uid {
-        return; // the agent itself runs the test: it owns the folder
-    }
-    for script in [
-        "echo x >> \"$1/vault.json\"",
-        "echo x >> \"$1/writer-shell\"",
-        "rm -f \"$1/vault.json\"",
-        "echo x > \"$1/new\"",
-        "mv \"$1\" \"$1.old\"",
-    ] {
-        assert!(!agent(script).status.success(), "{script}");
     }
 }

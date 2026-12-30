@@ -519,11 +519,10 @@ fn guidance_text_of(
     features: &[&'static dyn crate::features::Feature],
     env: &Env,
 ) -> Option<String> {
-    if env.cut_off() {
-        return None;
-    }
     let dir = env.data_dir().ok()?;
-    crate::features::guidance::collect(features, &dir, &mcp_finder(env)).text()
+    crate::features::guidance::collect(features, &dir, &mcp_finder(env))
+        .for_agent(env.cut_off())
+        .text()
 }
 
 /// How a tool looks a program up. In the `writer` process: over this process's own PATH (already

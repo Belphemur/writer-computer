@@ -136,11 +136,13 @@ impl<R: Runtime> TauriFeature<R> for Opencode {
 #[cfg(test)]
 mod events_tests;
 #[cfg(test)]
-pub(crate) mod fake_server_tests;
+mod fake_server_tests;
 #[cfg(test)]
 mod feature_tests;
 #[cfg(test)]
 mod fixtures_tests;
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod import_graph_tests;
 #[cfg(test)]

@@ -12,7 +12,8 @@ use super::server::{version_ok, OpencodeServer};
 use super::servers::{delete_session, Servers, PROGRAM};
 use super::transport::{agents_when_loaded, OpencodeTransport, Policy};
 use crate::agent::backend::{
-    AgentModel, Backend, BackendOps, ForgetCtx, HelperCtx, ModelsFailure, VersionPolicy,
+    AgentModel, Backend, BackendOps, ForgetCtx, HelperCtx, ModelsCtx, ModelsFailure, SettingKeys,
+    VersionPolicy,
 };
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
@@ -73,6 +74,7 @@ impl Driver {
         let disabled = listed(DISABLED_MODELS_SETTING);
         let providers_off = listed(config::PROVIDERS_OFF_SETTING);
         ModePolicy::new(adapter::table())
+            .on_host(self.servers.kind())
             .with_disabled(disabled)
             .with_providers_off(providers_off)
     }
@@ -103,8 +105,8 @@ pub fn session_id_ok(id: &str) -> bool {
 }
 
 impl BackendOps for Driver {
-    fn binary_setting(&self) -> &'static str {
-        super::servers::BINARY_SETTING
+    fn setting_keys(&self) -> &'static SettingKeys {
+        config::setting_keys()
     }
 
     fn find(&self, spawner: &Spawner, override_path: Option<&str>) -> Option<PathBuf> {
@@ -192,27 +194,18 @@ impl BackendOps for Driver {
         )))
     }
 
-    /// What a chat of the host's vault may run: the server's models less the ones it has off and
-    /// the ones the user switched off (`refuse_model`, the rule of a chat's start). The list
-    /// belongs to the server of a vault, so with none open there is no answer.
-    fn models(
-        &self,
-        _spawner: &Spawner,
-        _program: &Path,
-        _injected: &[(String, String)],
-    ) -> Result<Vec<AgentModel>, ModelsFailure> {
+    /// The server's models less the ones it has off. The list belongs to the server of a vault, so
+    /// with none open there is no answer.
+    fn models(&self, ctx: &ModelsCtx<'_>) -> Result<Vec<AgentModel>, ModelsFailure> {
         let failed = |why: &str| {
             log::warn!(target: "opencode", "opencode: no model list: {why}");
             ModelsFailure::Failed
         };
-        let windows = self.servers.host().open_windows();
-        let (label, root) = windows.first().ok_or_else(|| failed("no vault is open"))?;
+        let (label, root) = ctx.vault.ok_or_else(|| failed("no vault is open"))?;
         let rows = self.servers.models(label, root).map_err(|e| failed(&e))?;
-        let policy = self.switch_policy(label);
         Ok(rows
             .into_iter()
             .filter(|m| m.available)
-            .filter(|m| ModelRef::parse(&m.id).is_some_and(|r| policy.refuse_model(&r).is_none()))
             .map(|m| AgentModel {
                 id: m.id,
                 resolves_to: None,
@@ -222,6 +215,14 @@ impl BackendOps for Driver {
                 effort_levels: m.variants,
             })
             .collect())
+    }
+
+    /// The rule of a chat's start.
+    fn refuse_model(&self, label: &str, id: &str) -> Option<String> {
+        match ModelRef::parse(id) {
+            Some(model) => self.switch_policy(label).refuse_model(&model),
+            None => Some(format!("{id} is not a model of OpenCode")),
+        }
     }
 
     fn titler<'a>(&self, ctx: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>> {

@@ -1761,7 +1761,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(set["permissionMode"], "acceptEdits");
     assert_eq!(set["homeserver"], "https://m.example", "nothing else moved");
     assert_eq!(
-        super::host_agent::host_agent_settings(&host).permission_mode,
+        super::host_agent::host_permission_mode(&host),
         crate::agent::events::AgentPermissionMode::AcceptEdits
     );
     let err = crate::features::control_call(
@@ -1773,7 +1773,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
     assert_eq!(
-        super::host_agent::host_agent_settings(&host).permission_mode,
+        super::host_agent::host_permission_mode(&host),
         crate::agent::events::AgentPermissionMode::AcceptEdits,
         "a refused value changes nothing"
     );
@@ -2811,7 +2811,8 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     let root = vault.path().canonicalize().unwrap();
     let host = bare_host(data.path(), &root);
     // the schema defaults are the one source: the empty lookup and the host settings agree
-    let defaults = agent_settings_from(|_| None);
+    let keys = crate::agent::backend::claude().ops().setting_keys();
+    let defaults = agent_settings_from(keys, |_| None);
     assert_eq!(defaults.effort, None);
     assert_eq!(defaults.permission_mode, AgentPermissionMode::Manual);
     assert_eq!(defaults.memory, AgentMemory::Vault);
@@ -2820,7 +2821,7 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
         .allowed_tools
         .contains(&"Bash(writer bases)".to_string()));
     assert!(defaults.disallowed_tools.is_empty());
-    assert_eq!(host_agent_settings(&host), defaults);
+    assert_eq!(host_agent_settings(&host, keys), defaults);
     // the live backend list of a host is Claude and the features of its plan that answer the point
     let points = host.points().unwrap();
     let live = vec!["claude".to_string(), "opencode".to_string()];
@@ -2831,7 +2832,7 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     let registered = crate::features::registered_agent_backends();
     assert!(registered.contains(&"claude".to_string()));
     assert!(registered.contains(&"opencode".to_string()));
-    assert_eq!(host_agent_settings(&host).effort, None);
+    assert_eq!(host_agent_settings(&host, keys).effort, None);
     let _ = root;
 }
 
@@ -4266,7 +4267,8 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
 #[test]
 fn a_single_line_agent_tool_setting_on_a_host_parses_as_a_list_entry() {
     use crate::config::ConfigValue;
-    let settings = super::host_agent::agent_settings_from(|key| match key {
+    let keys = crate::agent::backend::claude().ops().setting_keys();
+    let settings = super::host_agent::agent_settings_from(keys, |key| match key {
         "agent.disallowed-tools" => Some(ConfigValue::String("Bash(rm *)".into())),
         "agent.allowed-tools" => Some(ConfigValue::String("Bash(writer search *)".into())),
         _ => None,

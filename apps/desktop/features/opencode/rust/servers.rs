@@ -43,8 +43,6 @@ pub const PROGRAM: Program = Program {
 };
 /// The event the web half listens to: the server's list of models changed.
 pub const MODELS_EVENT: &str = "opencode:models-updated";
-/// The setting with the user's own path to it.
-pub const BINARY_SETTING: &str = "agent.opencode.binary-path";
 
 pub(super) type Env = Arc<dyn Fn(Option<&Path>, &Path) -> Vec<(String, String)> + Send + Sync>;
 
@@ -66,6 +64,8 @@ pub struct Servers {
     env: Env,
     entries: Mutex<HashMap<String, Entry>>,
     stopped: AtomicBool,
+    /// Whose servers these are, the desktop's or a headless host's.
+    kind: HostKind,
     /// The names of the providers each window's server listed, so one that is switched off (and no
     /// longer listed) keeps its tab under the name it had.
     provider_names: Arc<Mutex<HashMap<String, std::collections::BTreeMap<String, String>>>>,
@@ -85,11 +85,12 @@ impl Servers {
         // with the vault `writer` reaches from any folder; on a Writer server the spawn identity
         // pins the agents' folders
         let env_spawner = spawner.clone();
+        let kind = HostKind::running();
         let env: Env = Arc::new(move |launcher, root| {
             let mut env = env::for_chat(&env_spawner, &[], launcher, root);
             // on a Writer server every `writer` below OpenCode (its MCP server, its shell) knows
             // whose it is: the tools it cannot have there are the CLI's one rule (`mcp::cut_off`)
-            if HostKind::running() == HostKind::Host {
+            if kind == HostKind::Host {
                 env.push((mcp::NATIVE_ENV.into(), mcp::NATIVE_CHAT_BOUND.into()));
             }
             env
@@ -114,11 +115,16 @@ impl Servers {
             entries: Mutex::new(HashMap::new()),
             provider_names: Arc::default(),
             stopped: AtomicBool::new(false),
+            kind: HostKind::running(),
             pending: app_data
                 .as_ref()
                 .map(|d| Arc::new(PendingDeletes::new(d.join(super::driver::ID)))),
             app_data,
         }
+    }
+
+    pub fn kind(&self) -> HostKind {
+        self.kind
     }
 
     pub fn spawner(&self) -> &Spawner {
@@ -140,7 +146,8 @@ impl Servers {
         binary::find_with(
             &self.spawner,
             &PROGRAM,
-            self.setting(label, BINARY_SETTING).as_deref(),
+            self.setting(label, &config::setting_keys().binary_path)
+                .as_deref(),
         )
     }
 
@@ -234,6 +241,7 @@ impl Servers {
             shell_wrapper: home.join(SHELL_WRAPPER_NAME),
             files,
             app_data: app_data.clone(),
+            host: self.kind,
             waits: ServerWaits::default(),
         };
         let io = Io::start(&self.spawner)?;
