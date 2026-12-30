@@ -63,7 +63,8 @@ impl Rig {
 
     fn over(dir: Arc<tempfile::TempDir>) -> Rig {
         let store = FileBackend::new(dir.path().join("writer").join(SECRETS_FILE));
-        let s = Served::over(dir, Some(PluginSecrets::new(Box::new(store))));
+        let secrets = PluginSecrets::new(Box::new(store));
+        let s = Served::at(dir, Some(secrets), true, |_| {});
         let told = Arc::new(Mutex::new(Vec::new()));
         let heard = told.clone();
         let listen = move |a: &SyncAttention| heard.lock().push(a.state);
@@ -390,6 +391,7 @@ fn a_turn_of_a_chat_session_is_one_version() {
         request,
         inject_agents_md: crate::agent::ports::InjectAgentsMd::Auto,
         cli_dir: None,
+        app_data: None,
         skills_bundle: None,
         user_skills: None,
         denied_skills: Vec::new(),

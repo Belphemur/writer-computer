@@ -25,16 +25,11 @@ const DRAWING: &str =
     r#"{"nodes":[{"id":"api","text":"API"},{"id":"db","text":"Store"}],"edges":[["api","db"]]}"#;
 
 /// A running host over a made-up vault, closed when dropped.
-pub(super) struct Served {
-    pub(super) host: ServeHost,
-    pub(super) data: PathBuf,
-    pub(super) root: PathBuf,
-    pub(super) dir: Arc<tempfile::TempDir>,
 pub(crate) struct Served {
     pub(crate) host: ServeHost,
     pub(crate) data: PathBuf,
     pub(crate) root: PathBuf,
-    _dir: tempfile::TempDir,
+    pub(super) dir: Arc<tempfile::TempDir>,
     // what a host's features set for the whole process
     _icons: parking_lot::MutexGuard<'static, ()>,
     _device: crate::device::GlobalsGuard,
@@ -42,7 +37,6 @@ pub(crate) struct Served {
 }
 
 impl Served {
-    fn new() -> Self {
     pub(crate) fn new() -> Self {
         Self::over(true, |_| {})
     }
@@ -50,9 +44,6 @@ impl Served {
     /// A host in the container (with its agents' own identity and folders) or on a bare machine;
     /// `before` prepares the data folder it starts over.
     pub(crate) fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
-        let icons = crate::icons::TEST_SWITCH.lock();
-        let device = crate::device::GlobalsGuard::new();
-        let kind = HostGuard::host();
         let dir = crate::spawn_identity::tests_support::host_test_tempdir();
         let vault = dir.path().join("vault");
         std::fs::create_dir_all(vault.join("Projects")).unwrap();
@@ -65,13 +56,16 @@ impl Served {
         ] {
             std::fs::write(vault.join(rel), text).unwrap();
         }
-        Self::over(Arc::new(dir), None)
+        Self::at(Arc::new(dir), None, container, before)
     }
 
-    /// A host over what `dir` holds: its `vault`, and in `writer` the data of an earlier run, if any.
-    pub(super) fn over(
+    /// The same over what `dir` holds: its `vault`, and in `writer` the data of an earlier run, if
+    /// any.
+    pub(super) fn at(
         dir: Arc<tempfile::TempDir>,
         secrets: Option<crate::plugin_secrets::PluginSecrets>,
+        container: bool,
+        before: impl FnOnce(&Path),
     ) -> Self {
         let icons = crate::icons::TEST_SWITCH.lock();
         let device = crate::device::GlobalsGuard::new();
@@ -92,8 +86,6 @@ impl Served {
             root.clone(),
             settings,
             secrets,
-            Some(identity),
-            None,
             container.then_some(identity),
         )
         .unwrap();
@@ -159,9 +151,6 @@ impl Served {
             .collect()
     }
 
-    /// `writer <line>` in the agent's shell, with the host's own data folder.
-    pub(super) fn shell(&self, line: &[&str]) -> Outcome {
-        let env = Env::for_tests(Some(self.data.clone()));
     /// The environment of a chat's process, and so of its shell: made by the function every
     /// backend's process gets it from, on a spawner made as the lifecycle makes an agent feature's.
     pub(crate) fn child_env(&self) -> Vec<(String, String)> {
@@ -180,7 +169,7 @@ impl Served {
     }
 
     /// `writer <line>` in the agent's shell: a process with that environment and nothing else.
-    fn shell(&self, line: &[&str]) -> Outcome {
+    pub(super) fn shell(&self, line: &[&str]) -> Outcome {
         let (env, _settings) = Env::for_child(&self.child_env());
         assert_ne!(env.data_dir().unwrap(), self.data, "the host's is private");
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
@@ -234,7 +223,6 @@ impl Served {
         self.host.write_global_setting(key, value).unwrap();
     }
 
-    pub(super) fn switch(&self, id: &str, on: bool) {
     pub(crate) fn switch(&self, id: &str, on: bool) {
         self.set(&format!("features.{id}.enabled"), ConfigValue::Bool(on));
     }
@@ -259,7 +247,6 @@ impl Drop for Served {
     }
 }
 
-pub(super) fn wait_for(what: &str, cond: impl Fn() -> bool) {
 pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !cond() {

@@ -17,8 +17,8 @@ pub const SERVE_LABEL: &str = "serve";
 #[cfg(test)]
 pub(crate) mod feature_tests;
 #[cfg(test)]
-mod setting_tests;
-#[cfg(test)]
 mod git_tests;
+#[cfg(test)]
+mod setting_tests;
 #[cfg(test)]
 mod tests;
