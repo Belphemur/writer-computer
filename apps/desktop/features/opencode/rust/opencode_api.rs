@@ -307,6 +307,7 @@ pub const READS: &[Read] = &[
     read(&MESSAGES, "data[].content[].state.error.type", "string"),
     read(&MESSAGES, "data[].content[].state.metadata", "object"),
     read(&SESSION_CREATE, "data.id", "string"),
+    read(&SESSION_GET, "data.location.directory", "string"),
     read(&GENERATE, "data.text", "string"),
 ];
 
@@ -486,6 +487,10 @@ pub struct WireEvent {
     pub kind: String,
     #[serde(default)]
     pub data: Value,
+    /// Where the session stands when it says this (absent on some events). A session can be moved
+    /// (`session.move`, since 2.7.0), and a relative path of a request is relative to this folder.
+    #[serde(default)]
+    pub location: Option<Location>,
 }
 
 impl WireEvent {

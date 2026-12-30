@@ -53,7 +53,7 @@
     {
       "key": "agent.permission-mode",
       "label": "Permission mode",
-      "description": "What the agent may do without asking. manual asks before edits and commands (labelled Ask before edit in the pane), acceptEdits auto-edits files in the project, plan only plans, auto approves routine actions and still asks for risky ones (Claude chats: its classifier decides; other backends: Writer answers except destructive tools, overwrites, edits outside the vault, and shell commands its check refuses outright), dontAsk never asks: Claude refuses what it would ask about, other agents ask like manual. bypassPermissions is never offered.",
+      "description": "What the agent may do without asking. manual asks before edits and commands (labelled Ask before edit in the pane), acceptEdits auto-edits files in the project, plan only plans, auto approves actions by itself (Claude chats: its classifier decides and still asks for risky ones; other agents: everything they ask for is accepted, except shell commands Writer's check refuses; Writer's own approvals for skills, online Python and secrets always ask), dontAsk never asks: Claude refuses what it would ask about, other agents ask like manual. bypassPermissions is never offered.",
       "category": "Agent",
       "type": "enum",
       "options": ["manual", "acceptEdits", "plan", "auto", "dontAsk"],

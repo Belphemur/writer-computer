@@ -21,7 +21,7 @@ SCENARIOS = [
 GLOBAL_SCENARIOS = [
     "s38_global_mcp_timing", "s39_mcp_off_levers", "s40_mcp_runtime_switch", "s41_global_agents", "s42_permission_merge",
     "s43_pinned_scalars", "s44_provider_switch", "s45_server_names", "s46_global_plugin",
-    "s47_outside_session_folder", "s48_policy_actions", "s49_code_mode_web", "s50_plugin_shell_order",
+    "s47_outside_session_folder", "s48_policy_actions", "s49_code_mode_web", "s50_plugin_shell_order", "s51_api_and_shell_gate",
 ]
 
 
@@ -34,7 +34,7 @@ def main():
     p.add_argument("--nologin-model", default="", help="provider/model of a configured provider with no login (optional)")
     p.add_argument("--openapi", default="", help="the pinned contract/openapi.json, to check the served one against")
     p.add_argument("--scenarios", default="all")
-    p.add_argument("--fixtures", default="", help="where the global-config scenarios (s38 to s50, `--scenarios global`) write their scrubbed fact files")
+    p.add_argument("--fixtures", default="", help="where the global-config scenarios (s38 to s51, `--scenarios global`) write their scrubbed fact files")
     p.add_argument("--list", action="store_true")
     a = p.parse_args()
     if a.list:

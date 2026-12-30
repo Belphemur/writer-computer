@@ -241,9 +241,10 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 **Reviews: decisions made in auto mode, waiting for the maintainer**
 
 - [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
-- [ ] Review: Plan and web pages on OpenCode 2.7.0: the `webfetch` tool is gone and a page is read with `fetch()` inside an `execute` script, which Plan denies, so Plan can search the web but not open a page (two earlier decisions now exclude each other: Plan keeps web fetch, and `execute` is denied in Plan). Recommended: allow `execute` in Plan with `webfetch` on ask, so each address is a card; the catch is that `fetch` takes any method (`features/opencode/rust/modes.rs`, `plan_rules`)
-- [ ] Review: OpenCode 2.7.0 lets scripts call OpenCode's own API (`opencode_api`); Writer denies it (decided in auto mode, review; `features/opencode/rust/config.rs`, `deny_api`)
-- [ ] Review: OpenCode 2.7.0 worktree create went from denied to a card in every mode, and the card says "edit", not that the project's start command will run; refuse it in the plugin hook or name it on the card (`features/opencode/rust/plugin_tools.rs`)
+- [ ] Review: OpenCode in auto (ruled 2026-12-30: Writer's auto is OpenCode's own auto) still asks for Python online without a secret, an existing Writer card kept because the ruling named skills and Python with secrets; say if it should stop asking too (`features/opencode/rust/modes.rs`, `asks_every_time`)
+- [ ] Review: OpenCode, decided in auto mode: Plan allows `execute` with `webfetch` on ask, one card per address, and a redirect to another site is not asked about again; a gateway chat in auto still leaves shell commands, `.obsidian`/`.git` edits, worktrees and non-GET API calls to the gateway's own approvals (`left_to_the_gateway`); outside auto, approving `POST /api/session` lets a script open a session with looser rules (the shell gate's refusals still apply)
+- [ ] Review: OpenCode's own API is allowed to scripts except one route, refused by the plugin's `permission.evaluate` hook: `PATCH /api/project/{id}` sets a project's start command, which a new worktree then runs with no hook seeing it (capture `features/opencode/fixtures/global-c15-api-and-shell-gate.json`)
+- [ ] OpenCode: not proven without a window or a real model: the wording of the worktree and web cards, whether the new prompt makes a model use Writer's tools more, the Changes card's paths after a session move
 
 **Needs the maintainer (a real window, a Linux box, GitHub, a decision)**
 

@@ -66,8 +66,11 @@ type ToolSpec = {
   /** What the opened row says when the call returned no text ("Advice not shown"). */
   emptyOutput?: string;
   role?: ToolRole;
-  /** The input keys of an edit (`old`, `new`, `content`), when the table names them. */
-  args?: { old?: string; new?: string; content?: string };
+  /** What the permission card says the agent wants to do, when "use <tool>" does not say it. */
+  ask?: string;
+  /** The input keys of an edit (`old`, `new`, `content`) and of a web request's `method`, when the
+   *  table names them. */
+  args?: { old?: string; new?: string; content?: string; method?: string };
 };
 
 /** A row of a table: the fields a row may leave to the table's `fallback`. */
@@ -80,7 +83,8 @@ type TableRow = {
   noun?: [string, string];
   readsFile?: boolean;
   emptyOutput?: string;
-  args?: { primary?: string[]; old?: string; new?: string; content?: string };
+  ask?: string;
+  args?: { primary?: string[]; old?: string; new?: string; content?: string; method?: string };
 };
 
 type ToolTable = {
@@ -104,6 +108,7 @@ function specOf(row: TableRow, fallback: TableRow): ToolSpec {
     ...(row.readsFile ? { readsFile: true } : {}),
     ...(row.emptyOutput ? { emptyOutput: row.emptyOutput } : {}),
     ...(row.role ? { role: row.role } : {}),
+    ...(row.ask ? { ask: row.ask } : {}),
     ...(row.args ? { args: row.args } : {}),
   };
 }
@@ -333,9 +338,14 @@ function firstOf(keys: readonly string[], input: unknown): string {
   return "";
 }
 
-/** The one-line argument shown next to the verb: the command, path, pattern or URL. */
-export const primaryArg = (ref: ToolRef, input: unknown): string =>
-  firstOf(toolSpec(ref).primary, input);
+/** The one-line argument shown next to the verb: the command, path, pattern or URL. A web request
+ *  that is not a plain read says its method first ("POST https://…"). */
+export function primaryArg(ref: ToolRef, input: unknown): string {
+  const spec = toolSpec(ref);
+  const arg = firstOf(spec.primary, input);
+  const method = spec.args?.method ? firstOf([spec.args.method], input).toUpperCase() : "";
+  return arg && method && method !== "GET" ? `${method} ${arg}` : arg;
+}
 
 export function firstLine(text: string): string {
   return text.split("\n", 1)[0]!.trim();
@@ -529,6 +539,8 @@ export function permissionSummary(req: PermissionView): string {
   const { kind, arg } = permissionKind(req);
   // a sub-agent's request names its role ("Worker wants to edit ...")
   const who = req.by ? roleLabelOf(req.by) : "The agent";
+  const { ask } = toolSpec(req);
+  if (ask) return `${who} wants to ${ask}${arg ? `: ${truncate(arg, 140)}` : ""}`;
   switch (kind) {
     case "execute":
       return `${who} wants to run ${name}${arg ? `: ${truncate(arg, 140)}` : ""}`;

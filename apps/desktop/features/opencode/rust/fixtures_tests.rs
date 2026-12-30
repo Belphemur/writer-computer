@@ -198,56 +198,161 @@ fn variant(file: &str, label: &str) -> serde_json::Value {
         .clone()
 }
 
-/// What a real 2.7.0 server asks for a codemode script's calls, against Writer's own answers (C13):
-/// a page is read under the `webfetch` permission (answered in `auto` alone); creating a worktree,
-/// which runs the project's start command, asks for an `edit` of the project's folder and is a card
-/// in **every** mode; OpenCode's own API is refused by the server, so nothing is asked.
+/// What a real 2.7.0 server asks for a codemode script's calls, against Writer's own answers (C13): a
+/// page, OpenCode's own API and a worktree (asked for as an `edit` of the project's folder) are each a
+/// card outside `auto`, and nothing is in `auto`.
 #[test]
 fn the_asks_of_a_script_since_2_7_0() {
     const FILE: &str = "global-c13-code-mode-web.json";
     let policy = ModePolicy::new(table());
-    let answered = |label: &str, action: &str, mode: AgentPermissionMode| {
+    let root = tempfile::tempdir().unwrap();
+    for (label, action, count) in [
+        ("fetch, no session rules", "webfetch", 1),
+        ("two pages at once, no session rules", "webfetch", 2),
+        ("opencode api, no session rules", "opencode_api", 1),
+        ("worktree create, no session rules", "edit", 1),
+    ] {
         let v = variant(FILE, label);
         let asks = v["asks"].as_array().unwrap();
-        assert_eq!(asks.len(), 1, "{label}");
-        assert_eq!(asks[0]["action"], action, "{label}");
-        let resources: Vec<String> = serde_json::from_value(asks[0]["resources"].clone()).unwrap();
-        let root = std::path::Path::new("/vault");
-        policy.auto_allow(&Ask {
-            from: Asker::Own,
-            mode,
-            action,
-            resources: &resources,
-            root,
-            cwd: root,
-            memory: None,
-            via: Some("execute"),
-            input: None,
-            args: asks[0]["metadata"].get("input"),
+        assert_eq!(asks.len(), count, "{label}");
+        for ask in asks {
+            assert_eq!(ask["action"], action, "{label}");
+            let resources: Vec<String> = serde_json::from_value(ask["resources"].clone()).unwrap();
+            for mode in [
+                AgentPermissionMode::Manual,
+                AgentPermissionMode::AcceptEdits,
+                AgentPermissionMode::Plan,
+                AgentPermissionMode::Auto,
+                AgentPermissionMode::DontAsk,
+            ] {
+                let asked = Ask {
+                    from: Asker::Own,
+                    mode,
+                    action,
+                    resources: &resources,
+                    root: root.path(),
+                    cwd: root.path(),
+                    memory: None,
+                    via: Some("execute"),
+                    input: None,
+                    args: ask["metadata"].get("input"),
+                    unattended: false,
+                };
+                assert_eq!(
+                    policy.auto_allow(&asked),
+                    mode == AgentPermissionMode::Auto,
+                    "{label} {mode:?}"
+                );
+                assert_eq!(
+                    policy.asks_every_time(&asked).is_some(),
+                    label.starts_with("worktree"),
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+/// Plan as the server applies it (C13, Writer's own rules): a script reads notes, each request to the
+/// web asks, and nothing that changes something runs or is even asked about.
+#[test]
+fn a_script_in_plan_reads_and_asks_for_the_web_and_changes_nothing() {
+    let v = variant("global-c13-code-mode-web.json", "every side effect, Plan");
+    let offered = v["offered"].as_array().unwrap();
+    assert!(offered.contains(&"execute".into()), "{offered:?}");
+    let asks: Vec<_> = v["asks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["action"].as_str().unwrap(),
+                a["metadata"]["method"].as_str(),
+            )
         })
-    };
-    for mode in [
-        AgentPermissionMode::Manual,
-        AgentPermissionMode::AcceptEdits,
-        AgentPermissionMode::Plan,
-        AgentPermissionMode::Auto,
-        AgentPermissionMode::DontAsk,
-    ] {
+        .collect();
+    assert_eq!(
+        asks,
+        [("webfetch", Some("GET")), ("webfetch", Some("POST"))]
+    );
+    let out: serde_json::Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    for (what, ran) in out.as_object().unwrap() {
+        let refused = ran.as_str().unwrap().starts_with("refused: ");
         assert_eq!(
-            answered("fetch, no session rules", "webfetch", mode),
-            mode == AgentPermissionMode::Auto,
-            "{mode:?}"
-        );
-        assert!(
-            !answered("worktree create, no session rules", "edit", mode),
-            "a worktree is a card in {mode:?}"
+            refused,
+            !["read", "fetch", "post"].contains(&what.as_str()),
+            "{what}: {ran}"
         );
     }
-    let api = variant(FILE, "opencode api, no session rules");
-    assert_eq!(api["asks"], serde_json::json!([]));
-    assert_eq!(api["rows"][0]["status"], "error");
-    let open = variant(FILE, "opencode api without Writer's deny");
-    assert_eq!(open["asks"][0]["action"], "opencode_api");
+    assert_eq!(out.as_object().unwrap().len(), 9);
+    assert_eq!(v["files"], serde_json::json!(["note.md"]));
+    assert_eq!(v["note"], "one\n");
+}
+
+/// Python stays on its one route (C15, Writer's real plugin on a real server): whatever a session's
+/// own rules allow, no script starts a program Writer's gate did not see, but the start command the
+/// user gave the project, which a worktree runs after it was asked for.
+#[test]
+fn no_script_starts_a_program_the_shell_gate_did_not_see() {
+    const FILE: &str = "global-c15-api-and-shell-gate.json";
+    let all: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixtures_dir().join(FILE)).unwrap()).unwrap();
+    let mut unseen = Vec::new();
+    for v in all["variants"].as_array().unwrap() {
+        // a script that broke off would start nothing either
+        assert_eq!(v["turn"], "session.execution.succeeded", "{v}");
+        if v["started"] == true && v["the_gate_saw_it"] == false {
+            unseen.push((
+                v["variant"].as_str().unwrap(),
+                v["evaluate"].as_bool().unwrap(),
+                v["asks"].as_array().unwrap().len(),
+            ));
+        }
+    }
+    let route = "a script sets the start command and creates a worktree";
+    let worktree = "a worktree when every edit is allowed";
+    // without the plugin's permission hook both run unasked; with it the first is refused, and the
+    // second is the one ask Writer shows as a worktree (or answers, in `auto`)
+    assert_eq!(
+        unseen,
+        [(route, false, 0), (worktree, false, 0), (worktree, true, 1)]
+    );
+    assert_eq!(
+        variant(FILE, "a worktree the user refuses")["started"],
+        false
+    );
+    // nothing started because each way was refused, not because it was not tried
+    let said = |label: &str| {
+        variant(FILE, label)["result"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let by_route = |label: &str| {
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(&said(label)).unwrap()
+    };
+    let spellings = by_route("the start command under other spellings of its route");
+    assert!(spellings.len() > 6);
+    for (route, answer) in spellings {
+        assert!(
+            answer.contains("Writer keeps a project's settings to the user")
+                || answer.contains("Invalid opencode URI"),
+            "{route}: {answer}"
+        );
+    }
+    let direct = by_route("the routes that start a program directly");
+    assert_eq!(direct.len(), 5);
+    for (route, answer) in direct {
+        assert!(answer.contains("does not expose"), "{route}: {answer}");
+    }
+    assert!(said("an automation with a shell action").contains("Automations are disabled"));
+    for label in [
+        "the shell of a session whose rules allow everything",
+        "a script's shell in such a session",
+    ] {
+        assert_eq!(variant(FILE, label)["the_gate_saw_it"], true, "{label}");
+    }
 }
 
 /// The shell gate rests on what the plugin's `execute.before` hook may do (C14, a real server): it

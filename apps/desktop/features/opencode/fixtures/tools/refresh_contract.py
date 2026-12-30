@@ -30,7 +30,7 @@ On success it writes DIR/openapi.json (the document, stamped with `info["x-openc
 
 Self-checks: `python3 -I refresh_contract_selfcheck.py`.
 """
-import argparse, json, os, sys, tempfile, urllib.request
+import argparse, json, os, re, sys, tempfile, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -367,7 +367,13 @@ def assert_isolated(server, work):
 PUBLISHED = "https://raw.githubusercontent.com/anomalyco/opencode/v{}/packages/protocol/openapi.json"
 
 
+PINNED = os.path.normpath(os.path.join(HERE, "..", "..", "contract", "openapi.json"))
+
+
 def published(version):
+    """The document published with a release's tag, or an error that says what is wrong with the version or the tag."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        sys.exit(f"--published takes a release as X.Y.Z, not {version!r}")
     request = urllib.request.Request(PUBLISHED.format(version), headers={"User-Agent": "release-check"})
     with urllib.request.urlopen(request, timeout=60) as reply:
         return json.load(reply)
@@ -388,28 +394,48 @@ def served(work):
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--out", required=True)
+    p.add_argument("--out", default="", help="the contract folder to write (required, but for --published)")
     p.add_argument("--bin", default=None)
     p.add_argument("--previous", default="", help="the old openapi.json (default: OUT/openapi.json when it exists)")
     p.add_argument("--work", default="", help="folder for the private server's config, home and logs (default: a temp dir)")
     p.add_argument("--accept", action="store_true", help="write the new contract although Writer-used parts changed")
     p.add_argument("--first", action="store_true", help="there is no previous contract (the very first pin): nothing to compare, the reads are still checked")
-    p.add_argument("--published", default="", metavar="X.Y.Z", help="read the document published with this tag, start nothing")
+    p.add_argument("--published", default="", metavar="X.Y.Z", help="look ahead: report what the document published with this tag changes against the pinned contract (or --previous); starts nothing and writes nothing")
     a = p.parse_args(argv)
+    if a.published:
+        return preview(published(a.published), a.previous or PINNED)
+    if not a.out:
+        p.error("--out is required")
     work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="oc-contract-")
     os.environ["OC_WORK"] = work  # before oc is imported: it reads its folders at import time
     if a.bin:
         os.environ["OC_BIN"] = a.bin
-    version, doc = (a.published, published(a.published)) if a.published else served(work)
+    version, doc = served(work)
     doc.setdefault("info", {})["x-opencode-version"] = version  # the API reports "0.0.1": the stamp says which release this is
     return decide(doc, version, a.out, a.previous, a.accept, a.first)
+
+
+def used_list():
+    with open(os.path.join(HERE, "used.json")) as f:
+        return json.load(f)
+
+
+def preview(doc, prev_path):
+    """The report alone, nothing written. Returns 0, 1 with a breaking line, 2 when there is nothing to compare with."""
+    if not os.path.exists(prev_path):
+        print(f"--previous {prev_path}: no such file")
+        return 2
+    with open(prev_path) as f:
+        flagged = report(json.load(f), doc, used_list())
+    print("report only: nothing written")
+    return 1 if flagged else 0
 
 
 def decide(doc, version, out_dir, previous, accept, first=False):
     """Compare, then write (or not). Returns the exit code: 0 written, 1 breaking (nothing written), 2 usage."""
     default = os.path.join(out_dir, "openapi.json")
     prev_path = previous or default
-    used = json.load(open(os.path.join(HERE, "used.json")))
+    used = used_list()
     if os.path.exists(prev_path):
         prev = json.load(open(prev_path))  # read first: it may be the file that is written below
         flagged = report(prev, doc, used)

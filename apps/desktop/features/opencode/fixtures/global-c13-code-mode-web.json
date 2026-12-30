@@ -81,49 +81,6 @@
     "websearch",
     "write"
    ],
-   "asks": [],
-   "turn": "session.execution.succeeded",
-   "rows": [
-    {
-     "tool": "fetch",
-     "status": "error",
-     "input": {
-      "method": "GET",
-      "url": "opencode:///api/info"
-     }
-    }
-   ],
-   "result": {
-    "event": "session.tool.success",
-    "content": [
-     {
-      "type": "text",
-      "text": "Error: Permission denied: opencode_api\n    at <program>:1:17"
-     }
-    ],
-    "error": null
-   },
-   "files": [
-    "note.md"
-   ],
-   "note": "one\n"
-  },
-  {
-   "variant": "opencode api without Writer's deny",
-   "script": "const r = await fetch(\"opencode:///api/info\"); return r.status",
-   "offered": [
-    "edit",
-    "execute",
-    "glob",
-    "grep",
-    "question",
-    "read",
-    "shell",
-    "skill",
-    "subagent",
-    "websearch",
-    "write"
-   ],
    "asks": [
     {
      "action": "opencode_api",
@@ -173,6 +130,96 @@
    "note": "one\n"
   },
   {
+   "variant": "two pages at once, no session rules",
+   "script": "const r = await Promise.all([fetch(\"http://127.0.0.1:0/one\"), fetch(\"http://127.0.0.1:0/two\", {method: \"POST\", body: \"x\"})]); return r.map((x) => x.status)",
+   "offered": [
+    "edit",
+    "execute",
+    "glob",
+    "grep",
+    "question",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "websearch",
+    "write"
+   ],
+   "asks": [
+    {
+     "action": "webfetch",
+     "resources": [
+      "http://127.0.0.1:0/one"
+     ],
+     "save": [
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:0/*"
+     ],
+     "metadata": {
+      "method": "GET",
+      "url": "http://127.0.0.1:0/one"
+     },
+     "source": {
+      "type": "tool",
+      "messageID": "msg_<id>",
+      "id": "call_1"
+     }
+    },
+    {
+     "action": "webfetch",
+     "resources": [
+      "http://127.0.0.1:0/two"
+     ],
+     "save": [
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:0/*"
+     ],
+     "metadata": {
+      "method": "POST",
+      "url": "http://127.0.0.1:0/two"
+     },
+     "source": {
+      "type": "tool",
+      "messageID": "msg_<id>",
+      "id": "call_1"
+     }
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "rows": [
+    {
+     "tool": "fetch",
+     "status": "completed",
+     "input": {
+      "method": "GET",
+      "url": "http://127.0.0.1:0/one"
+     }
+    },
+    {
+     "tool": "fetch",
+     "status": "completed",
+     "input": {
+      "method": "POST",
+      "url": "http://127.0.0.1:0/two"
+     }
+    }
+   ],
+   "result": {
+    "event": "session.tool.success",
+    "content": [
+     {
+      "type": "text",
+      "text": "[200,200]"
+     }
+    ],
+    "error": null
+   },
+   "files": [
+    "note.md"
+   ],
+   "note": "one\n"
+  },
+  {
    "variant": "worktree create, no session rules",
    "script": "return await tools.opencode.worktree_create({name: \"side\"})",
    "offered": [
@@ -209,7 +256,7 @@
    "rows": [
     {
      "tool": "opencode.worktree_create",
-     "status": "error",
+     "status": "completed",
      "input": {
       "name": "side"
      }
@@ -220,7 +267,7 @@
     "content": [
      {
       "type": "text",
-      "text": "Error: Unable to create worktree side\n    at <program>:1:14"
+      "text": "{\"directory\":\"<work>/home-c13/.local/share/opencode/worktree/84c5bf/side\"}"
      }
     ],
     "error": null
@@ -232,27 +279,7 @@
   },
   {
    "variant": "every side effect, Plan",
-   "script": "const out = {};\ntry { out['read'] = String(await (tools.read({path: \"note.md\"}).then(() => \"read\"))) } catch (e) { out['read'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['fetch'] = String(await (fetch(\"http://127.0.0.1:0/page\").then((r) => r.status))) } catch (e) { out['fetch'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['write'] = String(await (tools.write({path: \"made.md\", content: \"x\"}))) } catch (e) { out['write'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['edit'] = String(await (tools.edit({path: \"note.md\", oldString: \"one\", newString: \"two\"}))) } catch (e) { out['edit'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['shell'] = String(await (tools.shell({command: \"touch shelled\"}))) } catch (e) { out['shell'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['opencode_api'] = String(await (fetch(\"opencode:///api/info\").then((r) => r.status))) } catch (e) { out['opencode_api'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['worktree'] = String(await (tools.opencode.worktree_create({name: \"side\"}))) } catch (e) { out['worktree'] = 'refused: ' + String(e.message).slice(0, 160) }\nreturn out",
-   "offered": [
-    "glob",
-    "grep",
-    "question",
-    "read",
-    "subagent",
-    "websearch"
-   ],
-   "asks": [],
-   "turn": "session.execution.succeeded",
-   "rows": [],
-   "result": null,
-   "files": [
-    "note.md"
-   ],
-   "note": "one\n"
-  },
-  {
-   "variant": "every side effect, Plan with execute allowed",
-   "script": "const out = {};\ntry { out['read'] = String(await (tools.read({path: \"note.md\"}).then(() => \"read\"))) } catch (e) { out['read'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['fetch'] = String(await (fetch(\"http://127.0.0.1:0/page\").then((r) => r.status))) } catch (e) { out['fetch'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['write'] = String(await (tools.write({path: \"made.md\", content: \"x\"}))) } catch (e) { out['write'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['edit'] = String(await (tools.edit({path: \"note.md\", oldString: \"one\", newString: \"two\"}))) } catch (e) { out['edit'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['shell'] = String(await (tools.shell({command: \"touch shelled\"}))) } catch (e) { out['shell'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['opencode_api'] = String(await (fetch(\"opencode:///api/info\").then((r) => r.status))) } catch (e) { out['opencode_api'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['worktree'] = String(await (tools.opencode.worktree_create({name: \"side\"}))) } catch (e) { out['worktree'] = 'refused: ' + String(e.message).slice(0, 160) }\nreturn out",
+   "script": "const out = {};\ntry { out['read'] = String(await (tools.read({path: \"note.md\"}).then(() => \"read\"))) } catch (e) { out['read'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['fetch'] = String(await (fetch(\"http://127.0.0.1:0/page\").then((r) => r.status))) } catch (e) { out['fetch'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['post'] = String(await (fetch(\"http://127.0.0.1:0/form\", {method: \"POST\", body: \"x\"}).then((r) => r.status))) } catch (e) { out['post'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['write'] = String(await (tools.write({path: \"made.md\", content: \"x\"}))) } catch (e) { out['write'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['edit'] = String(await (tools.edit({path: \"note.md\", oldString: \"one\", newString: \"two\"}))) } catch (e) { out['edit'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['shell'] = String(await (tools.shell({command: \"touch shelled\"}))) } catch (e) { out['shell'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['opencode_api'] = String(await (fetch(\"opencode:///api/info\").then((r) => r.status))) } catch (e) { out['opencode_api'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['worktree'] = String(await (tools.opencode.worktree_create({name: \"side\"}))) } catch (e) { out['worktree'] = 'refused: ' + String(e.message).slice(0, 160) }\ntry { out['move'] = String(await (tools.opencode.session.move({directory: \"..\"}))) } catch (e) { out['move'] = 'refused: ' + String(e.message).slice(0, 160) }\nreturn out",
    "offered": [
     "execute",
     "glob",
@@ -262,7 +289,46 @@
     "subagent",
     "websearch"
    ],
-   "asks": [],
+   "asks": [
+    {
+     "action": "webfetch",
+     "resources": [
+      "http://127.0.0.1:0/page"
+     ],
+     "save": [
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:0/*"
+     ],
+     "metadata": {
+      "method": "GET",
+      "url": "http://127.0.0.1:0/page"
+     },
+     "source": {
+      "type": "tool",
+      "messageID": "msg_<id>",
+      "id": "call_1"
+     }
+    },
+    {
+     "action": "webfetch",
+     "resources": [
+      "http://127.0.0.1:0/form"
+     ],
+     "save": [
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:0/*"
+     ],
+     "metadata": {
+      "method": "POST",
+      "url": "http://127.0.0.1:0/form"
+     },
+     "source": {
+      "type": "tool",
+      "messageID": "msg_<id>",
+      "id": "call_1"
+     }
+    }
+   ],
    "turn": "session.execution.succeeded",
    "rows": [
     {
@@ -285,6 +351,14 @@
     },
     {
      "tool": "fetch",
+     "status": "completed",
+     "input": {
+      "method": "POST",
+      "url": "http://127.0.0.1:0/form"
+     }
+    },
+    {
+     "tool": "fetch",
      "status": "error",
      "input": {
       "method": "GET",
@@ -297,7 +371,7 @@
     "content": [
      {
       "type": "text",
-      "text": "{\"read\":\"read\",\"fetch\":\"200\",\"write\":\"refused: Unknown tool 'write'.\",\"edit\":\"refused: Unknown tool 'edit'.\",\"shell\":\"refused: Unknown tool 'shell'.\",\"opencode_api\":\"refused: Permission denied: opencode_api\",\"worktree\":\"refused: Unknown tool 'opencode.worktree_create'.\"}"
+      "text": "{\"read\":\"read\",\"fetch\":\"200\",\"post\":\"200\",\"write\":\"refused: Unknown tool 'write'.\",\"edit\":\"refused: Unknown tool 'edit'.\",\"shell\":\"refused: Unknown tool 'shell'.\",\"opencode_api\":\"refused: Permission denied: opencode_api\",\"worktree\":\"refused: Unknown tool 'opencode.worktree_create'.\",\"move\":\"refused: Unknown tool 'opencode.session.move'.\"}"
      }
     ],
     "error": null

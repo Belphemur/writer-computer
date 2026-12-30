@@ -1,4 +1,4 @@
-"""Helpers shared by the s38..s46 captures of the global config and the MCP menu (spec 4.13). Standard library only.
+"""Helpers shared by the captures from s38 on (the global config, the MCP menu, Code Mode; spec 4.13). Standard library only.
 
 Everything runs against OpenCode's own private server through `oc.Server` with a SYNTHETIC global config
 (`global_config=`): HOME and the XDG homes are moved into the work folder, providers point at the local fake model
@@ -32,9 +32,20 @@ def fake(name, call=None, args=None, reply="ok", keep_body=True):
 
 def version():
     """What `opencode --version` prints, run like every server here: HOME and the XDG homes in the work folder. Even that
-    command opens a log file in OpenCode's data folder, so it must never see the user's."""
+    command opens a log file in OpenCode's data folder, so it must never see the user's. Raises when the program fails or
+    says nothing: a capture never records an empty version."""
     s = Server("version", cfg={}, global_config={})
-    return subprocess.run([BIN, "--version"], env=s.build_env(), cwd=s.cwd, capture_output=True, text=True, timeout=30).stdout.strip()
+    r = subprocess.run([BIN, "--version"], env=s.build_env(), cwd=s.cwd, capture_output=True, text=True, timeout=30)
+    if r.returncode or not r.stdout.strip():
+        raise RuntimeError(f"`{BIN} --version` said nothing (exit {r.returncode}): {r.stderr.strip()[-200:]}")
+    return r.stdout.strip()
+
+
+def git_repo(folder):
+    """Makes `folder` a Git repository with one commit of what is in it: a worktree can be created from it."""
+    env = {"PATH": os.environ["PATH"], "HOME": WORK, "GIT_CONFIG_NOSYSTEM": "1", **{f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "a"), ("EMAIL", "a@b.invalid"))}}
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+        subprocess.run(["git", *args], cwd=folder, env=env, check=True, capture_output=True)
 
 
 def requests(rec):
@@ -134,7 +145,8 @@ def agents(s):
 
 
 # -- scrub ---------------------------------------------------------------------------------------------
-_ID = re.compile(r"\b(ses|msg|prm|psv|frm|job|prt|pty)_[0-9A-Za-z]{10,}\b")
+_ID = re.compile(r"\b(ses|msg|prm|per|psv|frm|job|prt|pty|aut)_[0-9A-Za-z]{10,}\b")
+_HASH = re.compile(r"\b[0-9a-f]{20,40}\b")  # a project's id, whole or cut
 _B64 = re.compile(r"[A-Za-z0-9+/=_-]{60,}")
 
 
@@ -146,6 +158,7 @@ def scrub_text(t):
     t = re.sub(r"/private/var/folders/[^\"' ]+", "<tmp>", t)
     t = re.sub(r"/var/folders/[^\"' ]+", "<tmp>", t)
     t = _ID.sub(lambda m: m.group(1) + "_<id>", t)
+    t = _HASH.sub("<hash>", t)
     t = _B64.sub("<blob>", t)
     # words the fixtures check (rust/fixtures_tests.rs) refuses: the at-sign is JSON-escaped, the others renamed
     t = t.replace("@", "\\u0040")

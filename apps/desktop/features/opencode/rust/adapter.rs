@@ -74,10 +74,9 @@ fn launch_label() -> &'static str {
 /// `<server>_<tool>` (the table's `mcp.prefix`), takes the server in its config file under
 /// `mcp.servers` (a fragment the config builder merges), with codemode on (2026-12-07: Code
 /// Mode is a proper path for Writer's tools too, nested in the pane; U4's token observation of
-/// 2026-12-04 stands as the accepted cost, and a session that denies `execute` — Plan, a
-/// read-only role — gets these tools listed direct instead, per OpenCode), and lets a tool run
-/// without a prompt through an allow rule of that name. The config also denies OpenCode's own API
-/// to scripts (`config::deny_api`). A user-enabled MCP server keeps its own codemode setting:
+/// 2026-12-04 stands as the accepted cost, and a session that denies `execute` — a role's — gets
+/// these tools listed direct instead, per OpenCode), and lets a tool run
+/// without a prompt through an allow rule of that name. A user-enabled MCP server keeps its own codemode setting:
 /// on, its tools are inner calls of `execute` scripts; off, direct calls — both paths are
 /// answered and shown (`modes.rs`, the pane's nested `execute` rows).
 impl ToolsAdapter for OpencodeAdapter {
@@ -89,6 +88,16 @@ impl ToolsAdapter for OpencodeAdapter {
     /// the vault, so a call through it names none.
     fn native_chat_bound(&self) -> bool {
         true
+    }
+
+    /// Captured with 2.7.0: beside `execute` no tool of Writer's is offered by name, and a direct
+    /// call of one fails. The roles deny `execute` and are offered them.
+    fn script_tool(&self) -> Option<&'static str> {
+        table().name_of(Role::Codemode)
+    }
+
+    fn own_search(&self) -> Vec<&'static str> {
+        table().names_of_kind(Kind::Search)
     }
 
     fn launch(&self, server: &WriterServer) -> Launch {
@@ -247,6 +256,66 @@ impl RoleAdapter for OpencodeAdapter {
 
 #[cfg(test)]
 mod tests {
+    /// The whole of what Writer tells an OpenCode chat about the vault, as it is sent (the session's
+    /// instruction entry), so a change of the shared text is read as OpenCode's model reads it.
+    #[test]
+    fn golden_the_writer_block_an_opencode_chat_gets() {
+        use crate::agent::tool_route::Route;
+        use crate::agent::writer_prompt::{
+            render, MemoryNote, Place, PromptInput, GUIDANCE_MAX_CHARS, MAX_CHARS_SCRIPT,
+        };
+        let input = PromptInput {
+            writer_cli: true,
+            orchestration: None,
+            memory: Some(MemoryNote::Vault),
+            place: Place {
+                vault: "Notes",
+                project: None,
+            },
+            tools: &OpencodeAdapter,
+            route: Route::Mcp,
+            route_note: None,
+            guidance: None,
+            stamps: true,
+        };
+        let text = render(&input);
+        // the native tools it replaces, how a call is written, and no bare name as if it were direct
+        assert!(
+            text.contains("not `glob`, `grep`, shell grep or find"),
+            "{text}"
+        );
+        assert!(text.contains("tools.writer.search("));
+        assert!(!text.contains("`writer_"));
+        crate::agent::golden_tests::check_file(
+            &crate::features::opencode::events_tests::feature_dir().join("goldens/config"),
+            "writer-block.txt",
+            &text,
+        );
+        // the longest it gets: names, folders and guidance at their limits
+        let (name, folder) = ("n".repeat(60), "p".repeat(100));
+        let index = format!("{}/MEMORY.md", "d".repeat(190));
+        let guidance = "g".repeat(GUIDANCE_MAX_CHARS);
+        let roles = OpencodeAdapter.render(&RenderInput {
+            writer_cli: true,
+            tier_models: &Default::default(),
+            flags: &Flags::current().with("changes-coverage", true),
+        });
+        let worst = render(&PromptInput {
+            orchestration: Some(&roles),
+            memory: Some(MemoryNote::Project {
+                vault_index: &index,
+            }),
+            place: Place {
+                vault: &name,
+                project: Some((&name, &folder)),
+            },
+            guidance: Some(&guidance),
+            ..input
+        });
+        let n = worst.chars().count();
+        assert!(n <= MAX_CHARS_SCRIPT, "worst case is {n} chars");
+    }
+
     use super::*;
     use crate::agent::mcp_wiring::wiring;
     use crate::agent::roles::{registry, Flags};
