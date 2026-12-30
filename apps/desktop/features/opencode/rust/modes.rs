@@ -106,7 +106,8 @@ fn plan_child_rules(plan: &[Value], codemode: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-/// Does `resource` name a folder that exists, not a file?
+/// Does `resource` name a folder that exists, not a file? A link to a folder is one too: a yes only
+/// makes Writer ask, and what is no folder still has to pass `confine_with`, which follows no link.
 fn is_folder(ask: &Ask<'_>, resource: &str) -> bool {
     matches!(
         Path::new(resource).components().next_back(),
@@ -1766,12 +1767,17 @@ mod tests {
         std::fs::write(project.join("a.md"), "x").unwrap();
         let p = ModePolicy::new(table());
         let absolute = project.to_string_lossy().into_owned();
+        // a link does not make a file of the folder it leads to
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let link = link.to_string_lossy().into_owned();
         for mode in MODES {
             for cwd in [&project, &root] {
                 for (action, resource) in [
                     ("edit", "."),
                     ("edit", ".."),
                     ("edit", absolute.as_str()),
+                    ("edit", link.as_str()),
                     (API_ACTION, "POST /api/worktree"),
                 ] {
                     let r = [resource.to_string()];
