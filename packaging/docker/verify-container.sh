@@ -188,8 +188,12 @@ writable=$({
 # with no host it prints its usage and fails, and asks the network nothing
 keyscan=FAIL
 case "$(ssh-keyscan 2>&1)" in "usage: ssh-keyscan"*) keyscan=ok ;; esac
-keysign=plain
-if [ -u /usr/lib/openssh/ssh-keysign ]; then keysign=setuid; fi
+# found, not assumed: a helper that moved must not read as one without the bit
+keysign=missing
+for f in $(find ${SSH_HELPERS:-/usr/lib /usr/libexec} -name ssh-keysign 2>/dev/null); do
+  if [ -u "$f" ]; then keysign=setuid; break; fi
+  keysign=plain
+done
 # what ssh would do for a host and for the names systemd has its own settings for: every different
 # answer, so one that is off shows
 config=$(for h in host.invalid vsock%2 unix/x machine/x; do ssh -G "$h" 2>/dev/null; done)
@@ -433,6 +437,7 @@ $good_opencode"
   for edit in uv=ok:uv=FAIL uvx=ok:uvx=FAIL python=3.15:python=3.9 python=3.15:python= \
     managed=yes:managed=no other=none:other=found modules=ok:modules=FAIL run=1:run= \
     venv=ok:venv=FAIL pip=ok:pip=FAIL writable=none:writable=/usr/local/bin keysign=plain:keysign=setuid \
+    keysign=plain:keysign=missing \
     second=refused:second=allowed writable=none:writable=/usr/local/bin/uv ssh=ok:ssh=FAIL \
     keygen=ok:keygen=FAIL keyscan=ok:keyscan=FAIL agent=ok:agent=FAIL hostkeys=ask:hostkeys=false \
     hostkeys=ask:hostkeys=ask,false \
@@ -548,7 +553,9 @@ MODES
   # its first start, which takes seconds): what the probe reports is what the programs do.
   tools="$probe_tmp/usr/bin"
   pythons="$probe_tmp/usr/share/uv/python"
-  mkdir -p "$tools" "$pythons/cpython"
+  helpers="$probe_tmp/usr/lib"
+  mkdir -p "$tools" "$pythons/cpython" "$helpers/openssh"
+  : > "$helpers/openssh/ssh-keysign"
   cat > "$tools/uv" <<'FAKE'
 #!/bin/sh
 case "${0##*/} $*" in
@@ -567,7 +574,7 @@ FAKE
   chmod 0755 "$tools/uv"
   chmod -R a-w "$probe_tmp/usr"
   probe_programs() {
-    PATH="$tools:$PATH" UV_PYTHON_INSTALL_DIR="$pythons" \
+    PATH="$tools:$PATH" UV_PYTHON_INSTALL_DIR="$pythons" SSH_HELPERS="$helpers" \
       DISTRO_PYTHON="$probe_tmp/none" sh -c "$(programs_probe)"
   }
   # root may write a read-only file, so there the probe rightly names one
@@ -575,9 +582,10 @@ FAKE
     assert_programs "$(id -u)" "$(probe_programs)"
   fi
   chmod -R u+w "$probe_tmp/usr"
+  chmod u+s "$helpers/openssh/ssh-keysign"
   printf 'echo "error while loading shared libraries" >&2\nexit 127\n' > "$tools/uv"
   case "$(probe_programs)" in
-    *" uv=FAIL uvx=FAIL "*" venv=FAIL pip=FAIL second=allowed writable=$tools ssh=FAIL keygen=FAIL keyscan=FAIL agent=FAIL "*) ;;
+    *" uv=FAIL uvx=FAIL "*" venv=FAIL pip=FAIL second=allowed writable=$tools ssh=FAIL keygen=FAIL keyscan=FAIL agent=FAIL keysign=setuid "*) ;;
     *) fail "self-check: programs that cannot start, in a folder the user can write, passed the probe" ;;
   esac
   # The fakes are valid scripts, and the fake installer leaves the program where the vendors do:
