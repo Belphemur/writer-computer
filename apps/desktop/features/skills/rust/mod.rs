@@ -56,7 +56,7 @@ mod write;
 use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, SKILL_SCRIPT, USER_SKILLS};
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
-use crate::features::{lifecycle, points, Feature, Host, InvokeHandler, TauriFeature};
+use crate::features::{lifecycle, points, Feature, Host, HostKind, InvokeHandler, TauriFeature};
 use crate::git::api::{IgnoreAnswer, IGNORE_LINES};
 use crate::managed_skills::{BundledFile, BundledSkill};
 use std::path::{Path, PathBuf};
@@ -127,7 +127,7 @@ impl Feature for Skills {
         // secrets seam; in the scope for a host that names its features itself (`ipc::running`)
         let app = ipc::App {
             data_dir: data_dir.clone(),
-            home: home_of(&*host),
+            home: home_for(HostKind::running()),
             secrets: secrets::of(&host),
             allow: Arc::clone(&allow),
         };
@@ -149,7 +149,7 @@ impl Feature for Skills {
         );
         start_claude_folder(&host, scope)?;
         start_trust(&host, scope, allow)?;
-        let for_script = data_dir.clone();
+        let (for_script, home) = (data_dir.clone(), home_for(HostKind::running()));
         points::provide(&*host, &USER_SKILLS, ID, move |ask| {
             Some(crate::skills_state::read_switches(
                 &ask.root,
@@ -169,7 +169,7 @@ impl Feature for Skills {
         });
         // a `run_python` call that is a skill's script goes through `skill_run` (`script.rs`)
         points::provide(&*host, &SKILL_SCRIPT, ID, move |ask| {
-            script::answer(for_script.as_deref(), ask)
+            script::answer(for_script.as_deref(), home.as_deref(), ask)
         });
         Ok(())
     }
@@ -207,12 +207,12 @@ fn state_of<T: Send + Sync + 'static>(host: &dyn Host) -> Option<Arc<T>> {
     lifecycle::state_of::<T>(&*host.features()?, ID)
 }
 
-/// The home whose skills and folders count: the user's. An agent user of a headless host has its own,
-/// which the host cannot read.
-fn home_of(host: &dyn Host) -> Option<PathBuf> {
-    match host.spawn_identity() {
-        Some(_) => None,
-        None => crate::plugin_env::home_dir(),
+/// The home whose skills and folders count: the user's. A headless host has none: the agent user's
+/// is one the host cannot read, and on a bare machine it is not a home the vault's chats are about.
+fn home_for(kind: HostKind) -> Option<PathBuf> {
+    match kind {
+        HostKind::Desktop => crate::plugin_env::home_dir(),
+        HostKind::Host => None,
     }
 }
 
@@ -238,7 +238,7 @@ fn start_trust(
             }
         }
     });
-    let (data_dir, home) = (host.app_data_dir(), home_of(&**host));
+    let (data_dir, home) = (host.app_data_dir(), home_for(HostKind::running()));
     scope
         .spawn("skills-trust", move |token| {
             trust::work(

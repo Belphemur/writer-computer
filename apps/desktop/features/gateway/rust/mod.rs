@@ -223,8 +223,7 @@ impl GatewayRuntime {
         let data_dir = host
             .app_data_dir()
             .ok_or_else(|| "the host has no data directory".to_string())?;
-        let device_id = crate::device::existing_id(&data_dir)
-            .or_else(|| crate::device::id(&data_dir).ok())
+        let device_id = crate::device::host_id(&data_dir)
             .ok_or_else(|| "the host identity is missing".to_string())?;
         let host_name = self.host_name();
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));

@@ -448,11 +448,11 @@ impl Host for ServeHost {
     fn skills_bundle_home(&self) -> Option<PathBuf> {
         // Agent-readable artifacts live outside the 0700 data dir (SPECs/server-mode-spec.md §5.1):
         // the bundle under `<data>/../agents/skills` (`/data/agents/skills` in the image).
-        // Bare-machine hosts have no agent layout and no bundle outside the data dir.
-        self.inner
-            .identity
-            .as_ref()
-            .map(|identity| identity.skills_dir.clone())
+        // On a bare machine the agents run as the host's own user: the data dir, as on the desktop.
+        Some(match &self.inner.identity {
+            Some(identity) => identity.skills_dir.clone(),
+            None => self.inner.data_dir.clone(),
+        })
     }
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {

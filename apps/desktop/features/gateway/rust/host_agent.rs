@@ -81,24 +81,33 @@ impl HostAgent {
         #[cfg(test)]
         self.shutdowns
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.end(|_| true);
-        self.opens.lock().clear();
+        // taken out first: a send that is on its way sees that its room is gone (`Self::send`)
+        let opens = std::mem::take(&mut *self.opens.lock());
+        self.end(opens.into_values().map(|(open, _)| open));
+    }
+
+    /// The room is gone, as [`Self::shutdown`] leaves it for a send its end did not see.
+    #[cfg(test)]
+    pub(crate) fn forget_room(&self, chat_id: &str) {
+        self.opens.lock().remove(chat_id);
     }
 
     /// The window or vault closed: its chats with a room end. The rooms stay.
     pub fn end_window(&self, label: &str) {
-        self.end(|open| open.label == label);
+        let opens: Vec<AgentOpen> = self
+            .opens
+            .lock()
+            .values()
+            .filter(|(open, _)| open.label == label)
+            .map(|(open, _)| open.clone())
+            .collect();
+        self.end(opens);
     }
 
-    fn end(&self, which: impl Fn(&AgentOpen) -> bool) {
+    fn end(&self, opens: impl IntoIterator<Item = AgentOpen>) {
         let mut by_label: HashMap<String, Vec<String>> = HashMap::new();
-        for (open, _) in self.opens.lock().values() {
-            if which(open) {
-                by_label
-                    .entry(open.label.clone())
-                    .or_default()
-                    .push(open.chat_id.clone());
-            }
+        for open in opens {
+            by_label.entry(open.label).or_default().push(open.chat_id);
         }
         let Some(agent) = self.running() else {
             return;
@@ -214,14 +223,21 @@ impl AgentPort for HostAgent {
             SessionOrigin::HostGateway,
             Some(room_sink(sink)),
             text,
-        )
+        )?;
+        if !self.is_open(chat_id) {
+            // the gateway stopped or the chat was closed before the agent knew of this message
+            agent.close(&open.label, chat_id);
+            return Err("chat is not open".into());
+        }
+        Ok(())
     }
 
     fn close_chat(&self, chat_id: &str) {
-        if let Some(agent) = self.running() {
-            agent.close(&self.label(chat_id), chat_id);
-        }
+        let label = self.label(chat_id);
         self.opens.lock().remove(chat_id);
+        if let Some(agent) = self.running() {
+            agent.close(&label, chat_id);
+        }
     }
 
     fn cancel(&self, chat_id: &str) -> Result<bool, String> {
@@ -268,15 +284,13 @@ impl AgentPort for HostAgent {
                 return Err("invalid model name".into());
             }
         }
+        // switched off, nothing can keep the choice in the chat's note: it is not made
+        let agent = self.agent()?;
         let open = self.opens.lock().get_mut(chat_id).map(|(open, _)| {
             open.model = model.map(str::to_string);
             open.clone()
         });
-        match (open, self.running()) {
-            (Some(open), Some(agent)) => agent.set_model(&open),
-            // the next session of the chat starts with it
-            _ => Ok(()),
-        }
+        open.map_or(Ok(()), |open| agent.set_model(&open))
     }
 
     fn permission_mode(&self) -> String {

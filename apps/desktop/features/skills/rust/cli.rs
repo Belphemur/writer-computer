@@ -71,7 +71,7 @@ const RUN_TIMEOUT: ParamSpec = p(
         crate::pysandbox::default_timeout_secs!(),
         ", at most ",
         crate::pysandbox::max_timeout_secs!(),
-        ": set it when a script needs longer, every skill_run then gets it; left as it is when absent. The user sees it on the card"
+        ": set it when a script needs longer, every run then gets it; left as it is when absent. The user sees it on the card"
     ),
 );
 
@@ -413,7 +413,7 @@ fn skill_list(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> 
         .map(|v| v.into_iter().map(|p| p.info.path).collect())
         .unwrap_or_default();
     let switches = skills_state::read_switches(&root, data_dir.as_deref());
-    let home = crate::plugin_env::home_dir();
+    let home = super::home_for(ctx.env.host);
     let found = skills::inventory(&root, &projects, home.as_deref(), None, &switches)
         .map_err(|e| CliError::fail(e.to_string()))?;
     let rows: Vec<Value> = found

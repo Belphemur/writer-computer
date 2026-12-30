@@ -21,6 +21,7 @@ use crate::state::IndexRegistry;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,9 @@ const NOTE_DELAY: Duration = Duration::from_millis(500);
 
 /// What [`HostChats::send`] answers when the backend dropped the message.
 pub const NOT_ACCEPTED: &str = "the agent did not accept the message";
+
+/// What it answers when the chat was ended while the message was on its way.
+const ENDED: &str = "the chat ended before the message was sent";
 
 /// One host chat: where it lives and which backend, project and model it uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +145,13 @@ struct AcceptedSend {
     line: SentLine,
 }
 
+/// A [`HostChats::send`] under way. An end of its chat marks it, so a session it starts after that
+/// is ended by the send itself: the end never waits for a start, and none outlives it.
+struct Sending {
+    chat_id: String,
+    ended: AtomicBool,
+}
+
 /// What a chat's event sink shares with [`HostChats`]: never the sessions, which hold the sink.
 #[derive(Default)]
 struct Told {
@@ -199,6 +210,10 @@ pub struct HostChats {
     /// The open vault's note writer (a slot per chat), built with the first chat operation: an idle
     /// host has no writer thread.
     writer: Mutex<Option<(PathBuf, Arc<ChatNoteWriter>)>>,
+    sending: Mutex<Vec<Arc<Sending>>>,
+    /// Test seam: runs in a send before it starts a session (an end that overtakes it).
+    #[cfg(test)]
+    start_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Test seam: runs after the busy check and before `queue_line` (a session-terminal race).
     #[cfg(test)]
     queue_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -212,6 +227,9 @@ impl HostChats {
             spawner,
             told: Arc::default(),
             writer: Mutex::new(None),
+            sending: Mutex::default(),
+            #[cfg(test)]
+            start_hook: Mutex::new(None),
             #[cfg(test)]
             queue_hook: Mutex::new(None),
         }
@@ -224,6 +242,11 @@ impl HostChats {
     #[cfg(test)]
     pub(crate) fn set_queue_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.queue_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_start_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.start_hook.lock() = hook;
     }
 
     /// Write notes through `writer` (tests: another delay). The one before it is flushed.
@@ -361,9 +384,36 @@ impl HostChats {
         sink: Option<ChatSink>,
         text: &str,
     ) -> Result<(), String> {
+        let sending = Arc::new(Sending {
+            chat_id: chat.chat_id.clone(),
+            ended: AtomicBool::new(false),
+        });
+        self.sending.lock().push(Arc::clone(&sending));
+        let sent = self.send_unless_ended(chat, origin, sink, text, &sending);
+        self.sending.lock().retain(|s| !Arc::ptr_eq(s, &sending));
+        if sent.is_err() && sending.ended.load(Ordering::SeqCst) {
+            // what this send opened after the end: its session, its note's slot, its listener
+            self.close_ended(&chat.label, &chat.chat_id);
+        }
+        sent
+    }
+
+    fn send_unless_ended(
+        &self,
+        chat: &HostChat,
+        origin: SessionOrigin,
+        sink: Option<ChatSink>,
+        text: &str,
+        sending: &Sending,
+    ) -> Result<(), String> {
         let chat_id = chat.chat_id.as_str();
         if let Some(sink) = sink {
-            self.told.sinks.lock().insert(chat.chat_id.clone(), sink);
+            let before = self.told.sinks.lock().insert(chat.chat_id.clone(), sink);
+            // the first to listen may have missed it (a model chosen before the first message); one
+            // that takes over from another has been told
+            if before.is_none() {
+                self.writer(&chat.root).repeat_unsaved(chat_id);
+            }
         }
         let writer = self.open_note(chat);
         self.told_unsent(chat_id);
@@ -440,7 +490,19 @@ impl HostChats {
             .by_chat(chat_id)
             .is_none_or(|s| s.is_terminal())
         {
+            #[cfg(test)]
+            {
+                let hook = self.start_hook.lock().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             self.start(chat, origin, &writer)?;
+        }
+        // an end marks the sends before it looks for sessions: one that did not see this session is
+        // seen here
+        if sending.ended.load(Ordering::SeqCst) {
+            return Err(ENDED.into());
         }
         let handoff = self
             .sessions
@@ -614,7 +676,14 @@ impl HostChats {
         self.close_ended(label, chat_id);
     }
 
+    fn end_sends(&self, which: impl Fn(&str) -> bool) {
+        for sending in self.sending.lock().iter().filter(|s| which(&s.chat_id)) {
+            sending.ended.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn close_ended(&self, label: &str, chat_id: &str) {
+        self.end_sends(|id| id == chat_id);
         let writer = self.existing_writer();
         if let Ok(answer) = self.sessions.close(label, chat_id) {
             self.told.record_unsent(writer.as_deref(), &answer.dropped);
@@ -637,6 +706,8 @@ impl HostChats {
 
     /// The vault of `label` closes: its chats end, and the writer of its notes with them.
     pub fn close_vault(&self, label: &str) {
+        // a first message on its way has no session yet
+        self.end_sends(|_| true);
         self.end(label, &self.sessions.chats_of(label));
         self.sessions.kill_window(label);
         self.drop_writer();

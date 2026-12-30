@@ -35,6 +35,7 @@ pub(crate) struct Served {
     _icons: parking_lot::MutexGuard<'static, ()>,
     _device: crate::device::GlobalsGuard,
     _kind: HostGuard,
+    _policy: crate::code_files::TestPolicyGuard,
 }
 
 impl Served {
@@ -56,6 +57,7 @@ impl Served {
         let icons = crate::icons::TEST_SWITCH.lock();
         let device = crate::device::GlobalsGuard::new();
         let kind = HostGuard::host();
+        let policy = crate::code_files::test_policy_guard(Default::default());
         let dir = crate::spawn_identity::tests_support::host_test_tempdir();
         let (data, vault) = (dir.path().join("writer"), dir.path().join("vault"));
         std::fs::create_dir_all(&data).unwrap();
@@ -103,6 +105,7 @@ impl Served {
             _icons: icons,
             _device: device,
             _kind: kind,
+            _policy: policy,
         }
     }
 
@@ -804,4 +807,24 @@ fn no_command_of_the_plan_reads_through_a_link_out_of_the_vault() {
         std::fs::read_to_string(&theirs).unwrap(),
         format!("- [ ] {secret}\n")
     );
+}
+
+/// What a host of a test does with the code-files policy is that test's own: the tests that run
+/// beside it read the policy of the process, and another host's settings do not reach this one.
+#[test]
+fn a_hosts_code_files_policy_stays_in_its_test() {
+    let code = || crate::code_files::with_policy(|p| p.code);
+    let s = Served::new();
+    s.switch("code-files", false);
+    assert!(!code());
+    let beside = std::thread::spawn(move || {
+        let before = code();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        crate::features::apply_settings(&settings);
+        (before, code())
+    });
+    assert_eq!(beside.join().unwrap(), (true, true));
+    s.set("files.show-images", ConfigValue::Bool(false));
+    assert!(crate::code_files::with_policy(|p| !p.code && !p.show_images));
 }

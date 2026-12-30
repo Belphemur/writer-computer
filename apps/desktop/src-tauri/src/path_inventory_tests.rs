@@ -134,7 +134,7 @@ const CONTENT: Table = &[
     (
         "the opened folder itself: its form off Unix, and its walk from `/`",
         &[
-            ("open_folder.rs", 17),
+            ("open_folder.rs", 18),
             ("pysandbox/nofollow.rs", 3),
             ("pysandbox/tree_walk.rs", 4),
         ],
@@ -149,12 +149,6 @@ const CONTENT: Table = &[
         "a vault file is hashed or judged to be text; its bytes stay in the function (scripts do not run on a host)",
         &[
             ("pysandbox/writeback.rs", 3),
-        ],
-    ),
-    (
-        "makes a link of the user's skills folder (a desktop setting) in a folder checked right before; the system has no call here that would replace anything",
-        &[
-            ("managed_skills/claude_folder.rs", 1),
         ],
     ),
     (

@@ -96,7 +96,41 @@ fn a_room_hears_that_the_agent_is_off_and_goes_on_when_it_is_back() {
     let why = agent.send(&chat.chat_id, "hello").unwrap_err();
     assert_eq!(SendFailure::of(&why), SendFailure::AgentOff, "{why}");
     assert!(agent.turn_state(&chat.chat_id) == Default::default());
+    // no note could keep the choice, so it is not said to be made
+    let note = h.note(&chat);
+    let why = agent.set_model(&chat.chat_id, Some("haiku")).unwrap_err();
+    assert_eq!(SendFailure::of(&why), SendFailure::AgentOff, "{why}");
+    assert_eq!(h.note(&chat), note);
     h.served.switch("agent", true);
     agent.send(&chat.chat_id, "hello again").unwrap();
     h.written(&chat, "FAKE-CLAUDE-REPLY: hello again");
+}
+
+/// The gateway stops while a chat's first message is about to start its session: the message is
+/// refused and no session is left, whether the stop saw the send or came before the agent knew it.
+#[test]
+fn a_first_message_a_stopping_gateway_overtakes_leaves_no_session() {
+    let Some(h) = agent_host() else { return };
+    h.served.switch("gateway", true);
+    let agent = gateway(&h);
+    let chats = h.chats();
+    let stops: [fn(&HostAgent, &str); 2] = [
+        |agent, _| agent.shutdown(),
+        |agent, chat_id| agent.forget_room(chat_id),
+    ];
+    for stop in stops {
+        let chat = h.chat();
+        agent.open(chat.clone(), room().0);
+        let (weak, id) = (Arc::downgrade(&agent), chat.chat_id.clone());
+        chats.set_start_hook(Some(Arc::new(move || stop(&weak.upgrade().unwrap(), &id))));
+        assert!(agent.send(&chat.chat_id, "too late").is_err());
+        chats.set_start_hook(None);
+        wait_for("no session is left", || {
+            chats.sessions().by_chat(&chat.chat_id).is_none()
+        });
+        // and the chat goes on when it has a room again
+        agent.open(chat.clone(), room().0);
+        agent.send(&chat.chat_id, "in time").unwrap();
+        h.written(&chat, "FAKE-CLAUDE-REPLY: in time");
+    }
 }

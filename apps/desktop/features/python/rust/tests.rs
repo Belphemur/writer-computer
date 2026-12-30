@@ -3007,7 +3007,7 @@ mod secrets {
         let data = skills::wire();
         h.points
             .provide_raw(&crate::agent::api::SKILL_SCRIPT, "skills", move |ask| {
-                answer(Some(&data), ask)
+                answer(Some(&data), None, ask)
             });
         skills::skill(&h.vault, "", "echo hello\n");
         let run = json!({"code": "echo hello", "chat": "chat-1"});

@@ -744,8 +744,9 @@ pub fn chat_user_skills(
             );
             (set.folder, set.denied)
         }
-        Err(e) => {
-            log::warn!("user skills: {e}");
+        Err(_) => {
+            // the error may name a path
+            log::warn!("user skills: they could not be read, the chat starts without them");
             none
         }
     }

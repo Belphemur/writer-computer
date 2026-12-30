@@ -139,6 +139,13 @@ fn trash_by(
     to_trash(path)
 }
 
+/// Makes `path`, where nothing may be, a link that says `target` (written as it is, never followed).
+#[cfg(unix)]
+pub fn symlink(target: &Path, path: &Path) -> Result<()> {
+    let (folder, name) = Folder::of(path)?;
+    folder.symlink(target, name)
+}
+
 /// Gives the file or folder at `from` the path `to`, whose folder must be there.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     let ((folder, name), (into, as_name)) = (Folder::of(from)?, Folder::of(to)?);
@@ -293,6 +300,13 @@ mod imp {
             let (name, to) = (c(name)?, c(to)?);
             // SAFETY: names we own, relative to open descriptors
             done(unsafe { libc::linkat(self.fd(), name.as_ptr(), other.fd(), to.as_ptr(), 0) })
+        }
+
+        /// Makes `name`, which must not exist, a link that says `target`.
+        pub fn symlink(&self, target: &Path, name: &OsStr) -> Result<()> {
+            let (target, name) = (c(target.as_os_str())?, c(name)?);
+            // SAFETY: names we own, relative to an open descriptor
+            done(unsafe { libc::symlinkat(target.as_ptr(), self.fd(), name.as_ptr()) })
         }
 
         /// Removes the file `name`.

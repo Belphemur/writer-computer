@@ -2505,6 +2505,22 @@ pub(crate) mod tests {
                 call.join().unwrap(),
                 KeepData::Discarded(crate::features::skills::keep::CHAT_ENDED.into())
             );
+            // the chat has nobody to ask: refused, and no card is left to answer
+            h.chat.waited.lock().unwrap().clear();
+            let call = keep_in_thread(&h, keep_ask(&h, false));
+            let id = waiting_id(&h);
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Said {
+                    text: crate::ipc::NO_CARDS_TEXT.into(),
+                    ok: false,
+                });
+            }
+            assert_eq!(
+                call.join().unwrap(),
+                KeepData::Discarded(crate::features::skills::keep::NO_CARD.into())
+            );
+            let left = review::global().get(&id, &h.vault, Some("chat-w"), Instant::now());
+            assert!(left.is_err());
         }
 
         /// A Keep recorded in the instant before a Stop released the wait: the run still keeps

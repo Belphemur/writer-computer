@@ -24,6 +24,14 @@ pub(crate) struct AgentHost {
     pub(crate) served: Served,
     log: PathBuf,
     child_env: PathBuf,
+    /// The cards its chats showed ([`AgentHost::send`]).
+    cards: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+/// This machine lacks what a test needs. CI has it all: there it is a failure, never a silent pass.
+fn skip(why: &str) {
+    assert!(std::env::var_os("CI").is_none(), "cannot run on CI: {why}");
+    eprintln!("skipped: {why}");
 }
 
 /// `None`: the fake agent needs `node`, which is not installed.
@@ -34,7 +42,7 @@ pub(crate) fn agent_host() -> Option<AgentHost> {
 fn agent_host_in(container: bool, before: impl FnOnce(&Path)) -> Option<AgentHost> {
     let node = std::process::Command::new("node").arg("--version").output();
     if !node.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: node not installed");
+        skip("node is not installed");
         return None;
     }
     let mut made = None;
@@ -73,6 +81,7 @@ fn agent_host_in(container: bool, before: impl FnOnce(&Path)) -> Option<AgentHos
         served,
         log,
         child_env,
+        cards: Arc::default(),
     })
 }
 
@@ -114,8 +123,16 @@ impl AgentHost {
     /// Send `text` to the chat; what the chat says from then on is the answer, an error in it too.
     pub(crate) fn send(&self, chat: &HostChat, text: &str) -> Arc<parking_lot::Mutex<String>> {
         let said = Arc::new(parking_lot::Mutex::new(String::new()));
-        let into = Arc::clone(&said);
+        let (into, cards) = (Arc::clone(&said), Arc::clone(&self.cards));
         let sink: ChatSink = Arc::new(move |news| match news {
+            ChatNews::Event {
+                event:
+                    event @ (AgentEvent::PermissionRequest { .. }
+                    | AgentEvent::SecretRequest { .. }
+                    | AgentEvent::SecretRunRequest { .. }
+                    | AgentEvent::CardWaiting { .. }),
+                ..
+            } => cards.lock().push(format!("{event:?}")),
             ChatNews::Event {
                 event: AgentEvent::Error { kind, message, .. },
                 ..
@@ -299,10 +316,19 @@ fn a_chat_of_the_host_is_written_followed_and_handed_over_with_the_gateway_off()
 fn switching_the_agent_off_ends_its_chats_with_their_notes_whole() {
     let Some(h) = agent_host() else { return };
     let chat = h.chat();
+    let writer = crate::agent::chat_note_writer::ChatNoteWriter::new(
+        h.served.root.clone(),
+        Duration::from_secs(600),
+        crate::agent::host_chats::host_writes_for(FeatureHost::clone_host(&h.served.host)),
+        Some(h.device()),
+    );
+    h.chats().set_note_writer(&h.served.root, Arc::new(writer));
     let said = h.send(&chat, "[fake:slow] half an answer");
     // said, and not in the note yet: the turn goes on, and a note waits before it is written
     let reply = "FAKE-CLAUDE-REPLY: half an answer";
     wait_for("the agent said it", || said.lock().contains(reply));
+    assert!(h.chats().turn(&chat.chat_id).running);
+    assert!(!h.note(&chat).contains(reply));
     let first = Arc::downgrade(&h.chats());
     h.served.switch("agent", false);
     assert!(first.upgrade().is_none(), "nothing keeps the store");
@@ -496,6 +522,7 @@ fn a_call_that_needs_a_card_is_refused_at_once_on_a_host() {
     };
     let points = &h.served.host.features().unwrap().points;
     assert_eq!(points.ask(&crate::agent::api::CARDS_OPEN, &ask), None);
+    assert_eq!(*h.cards.lock(), [""; 0], "no card was shown");
     assert!(!h.served.root.join(".agents/skills/water").exists());
     let after = std::fs::read_to_string(h.served.root.join(TIDY).join("SKILL.md")).unwrap();
     assert_eq!(before, after);
@@ -545,7 +572,7 @@ fn python_runs() -> bool {
     let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
     let runs = crate::pysandbox::available(&Default::default(), &find);
     if !runs {
-        eprintln!("skipped in part: no sandbox or no python3 on this machine");
+        skip("no sandbox or no python3 (the part with scripts)");
     }
     runs
 }
@@ -570,6 +597,19 @@ fn no_script_runs_on_a_host_whose_agents_are_another_user() {
         assert!(s.call(tool, json!({})).is_err(), "{tool}");
     }
     assert!(tools.iter().any(|t| t == "skill_list"));
+    let silent = |what: &str, text: &str| {
+        for tool in ["run_python", "skill_run"] {
+            assert!(!text.contains(tool), "{what} names {tool}: {text}");
+        }
+    };
+    let served = s.message("tools/list", json!({}));
+    for tool in served["result"]["tools"].as_array().unwrap() {
+        silent(tool["name"].as_str().unwrap(), &tool.to_string());
+    }
+    let hello = s.message("initialize", json!({}));
+    let told = hello["result"]["instructions"].as_str().unwrap();
+    assert!(told.contains("skill_create"), "{told}");
+    silent("the server", told);
     wait_for("the bundle", || {
         s.skills().iter().any(|n| n == "writer-skills")
     });
@@ -587,7 +627,118 @@ fn no_script_runs_on_a_host_whose_agents_are_another_user() {
         |dir: &Path| crate::features::agent_guidance(dir, &find, crate::features::HostKind::Host);
     let rules = said(&s.data);
     assert!(rules.shell_denied.is_empty(), "{:?}", rules.shell_denied);
-    assert!(!rules.instructions.iter().any(|l| l.contains("run_python")));
+    assert!(!rules.shell_instructions.is_empty());
+    silent("the rules", &rules.instructions.join(" "));
+    silent("the shell's rules", &rules.shell_instructions.join(" "));
+    silent("the late route", &rules.shell_route.join(" "));
     let (child, _settings) = crate::cli::Env::for_child(&s.child_env());
     assert!(said(&child.data_dir().unwrap()).shell_denied.is_empty());
+}
+
+/// On a bare machine too a chat is handed Writer's bundle and the vault's skills, from the data
+/// folder as on the desktop.
+#[test]
+fn a_chat_of_a_bare_host_has_the_bundle_and_the_vaults_skills() {
+    let Some(h) = agent_host_in(false, |_| {}) else {
+        return;
+    };
+    assert!(FeatureHost::spawn_identity(&h.served.host).is_none());
+    tidy(&h);
+    wait_for("the bundle", || {
+        h.served.skills().iter().any(|n| n == "writer-skills")
+    });
+    let chat = h.chat();
+    h.send(&chat, "hello");
+    h.written(&chat, "FAKE-CLAUDE-REPLY: hello");
+    let (argv, _) = h.launch();
+    let plugins = values_of(&argv, "--plugin-dir");
+    for skill in ["writer-skills", "tidy"] {
+        let held = plugins.iter().any(|p| {
+            Path::new(p).starts_with(&h.served.data)
+                && Path::new(p)
+                    .join("skills")
+                    .join(skill)
+                    .join("SKILL.md")
+                    .is_file()
+        });
+        assert!(held, "{skill}: {plugins:?}");
+    }
+}
+
+/// The skills of a home folder are the desktop's: a host hands none over, so it lists none.
+#[test]
+fn a_host_lists_no_skill_of_a_home_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".agents/skills/attic");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "---\nname: attic\ndescription: Sorts the attic when asked.\n---\nSort.\n";
+    std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    crate::plugin_env::with_home(home.path(), || {
+        let s = Served::over(false, |_| {});
+        let listed = s.ok("skill_list", json!({}));
+        assert!(!listed.contains("attic"), "{listed}");
+        // the same call of the desktop finds it: the skill is one that would be listed
+        let env = crate::cli::Env {
+            host: crate::features::HostKind::Desktop,
+            ..crate::cli::Env::for_child(&s.child_env()).0
+        };
+        let line = ["skill_list".to_string()];
+        let out = crate::cli::execute(&line, &s.root, &env);
+        assert!(out.stdout.contains("attic"), "{}{}", out.stdout, out.stderr);
+    });
+}
+
+/// A chat whose note cannot be read says so to whoever listens first, even when that was known
+/// before anyone did, and once to each.
+#[test]
+fn who_listens_first_hears_that_the_chat_is_not_saved() {
+    let Some(h) = agent_host() else { return };
+    let chat = HostChat {
+        chat_id: uuid::Uuid::new_v4().to_string(),
+        ..h.chat()
+    };
+    h.chats().set_model(&chat).unwrap();
+    let unsaved = || {
+        let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let into = Arc::clone(&told);
+        let sink: ChatSink = Arc::new(move |news| {
+            if let ChatNews::Saving(failed) = news {
+                into.lock().push(failed.is_some());
+            }
+        });
+        (told, sink)
+    };
+    for _ in 0..2 {
+        let (told, sink) = unsaved();
+        for text in ["one", "two"] {
+            let origin = SessionOrigin::HostControl;
+            let sent = h.chats().send(&chat, origin, Some(Arc::clone(&sink)), text);
+            sent.unwrap();
+        }
+        assert_eq!(*told.lock(), [true]);
+        h.chats().close(SERVE_LABEL, &chat.chat_id);
+    }
+}
+
+/// The agent stops while a chat's first message is about to start its session: the message is
+/// refused, never taken with no note to keep it.
+#[test]
+fn a_first_message_the_stopping_agent_overtakes_is_refused() {
+    let Some(h) = agent_host() else { return };
+    let (chat, chats) = (h.chat(), h.chats());
+    let weak = Arc::downgrade(&chats);
+    chats.set_start_hook(Some(Arc::new(move || {
+        weak.upgrade().unwrap().close_vault(SERVE_LABEL);
+    })));
+    let sent = chats.send(&chat, SessionOrigin::HostControl, None, "too late");
+    chats.set_start_hook(None);
+    assert_eq!(
+        sent,
+        Err("the chat ended before the message was sent".into())
+    );
+    wait_for("no session is left", || {
+        chats.sessions().by_chat(&chat.chat_id).is_none()
+    });
+    h.send(&chat, "in time");
+    h.written(&chat, "FAKE-CLAUDE-REPLY: in time");
 }
