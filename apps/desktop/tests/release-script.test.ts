@@ -569,6 +569,38 @@ describe("server image container verification", () => {
     );
   });
 
+  test("uv is copied from its own image by exact version and digest, and brings the one Python", () => {
+    const docker = read("packaging/docker/Dockerfile")
+      .split("\n")
+      .filter((line: string) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    // the form Renovate's dockerfile manager reads: tag and digest
+    expect(docker.match(/astral-sh\/uv\S*/g)).toHaveLength(1);
+    expect(docker).toMatch(
+      /^COPY --from=ghcr\.io\/astral-sh\/uv:\d+\.\d+\.\d+@sha256:[0-9a-f]{64} \/uv \/uvx \/usr\/local\/bin\/$/m,
+    );
+    // no distribution Python beside it, no Python version of its own to fall behind uv's
+    expect(docker).not.toMatch(/^\s+python3\S* \\$/m);
+    const install = /uv python install([^\\\n]*)/.exec(docker)?.[1] ?? "";
+    expect(install).toContain("--default");
+    expect(install).not.toMatch(/\d/);
+    expect(docker.indexOf("UV_PYTHON_DOWNLOADS=never")).toBeGreaterThan(
+      docker.indexOf("uv python install"),
+    );
+  });
+
+  test("a pull request cannot merge an image change whose programs do not run", () => {
+    const ci = parseYaml(read(".github/workflows/ci.yml")) as {
+      jobs: Record<string, { needs?: string[]; steps: { run?: string }[] }>;
+    };
+    expect(ci.jobs.gate?.needs).toContain("server-image");
+    const runs = (ci.jobs["server-image"]?.steps ?? []).map((step) => step.run ?? "").join("\n");
+    expect(runs).toContain("docker build --target runtime");
+    expect(runs).toContain("verify-container.sh --programs");
+    expect(runs).toMatch(/git diff [^\n]*-- packaging\/docker /);
+    expect(read("packaging/docker/Dockerfile")).toMatch(/^FROM \S+ AS runtime$/m);
+  });
+
   test("release.yml parses as YAML with the version-pinned image job and its handoff", () => {
     const workflow = parseYaml(read(".github/workflows/release.yml")) as {
       on: { push: { tags: string[] } };

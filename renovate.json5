@@ -1,5 +1,5 @@
 // Renovate (docs.renovatebot.com) keeps the dependencies fresh: the pnpm workspace, the Rust
-// workspace (Tauri and every cargo crate), the GitHub Actions and both lockfiles. It runs
+// workspace (Tauri and every cargo crate), the GitHub Actions, the server image and both lockfiles. It runs
 // through the Mend Renovate GitHub app — no token or secret lives in the repo — and this file
 // is read from the default branch once the app is installed.
 {
@@ -54,7 +54,11 @@
     },
   ],
 
-  // The managers are Renovate's defaults (npm/pnpm, cargo, github-actions) and need no extra
-  // configuration: Tauri rides cargo (`tauri`, `tauri-build`, the plugin crates) and
-  // `@tauri-apps/*` rides npm. best-practices pins every action to its commit SHA.
+  // The managers are Renovate's defaults (npm/pnpm, cargo, github-actions, dockerfile) and need no
+  // extra configuration: Tauri rides cargo (`tauri`, `tauri-build`, the plugin crates) and
+  // `@tauri-apps/*` rides npm. best-practices pins every action to its commit SHA and
+  // every image to its digest. `dockerfile` reads the FROM and COPY --from lines of
+  // packaging/docker/Dockerfile; uv's version there also decides the image's Python (ADR
+  // 2026-12-30-carry-uv-and-a-uv-managed-python-in-the-server-image), and CI's "Server image
+  // programs" job runs both before the update merges itself.
 }

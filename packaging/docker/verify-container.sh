@@ -4,12 +4,15 @@
 # capability sets, the entrypoint's /data layout, no file capabilities, the protected data dir,
 # pairing-file ownership/mode, agent spawns with cleared capabilities and a refused setuid(1001),
 # launcher/skills access, stable identity across a container recreate, and the vault group-write
-# contract through verify-vault-group-write.sh.
+# contract through verify-vault-group-write.sh; and the programs the image carries for the agent and
+# for Git: uv, its Python and the OpenSSH client.
 #
 # Every docker exec names a non-root --user (writer-host:writer-agent for host commands,
 # writer-agent:writer-agent for agent children); a bare `docker exec` never runs as root.
 #
 # Usage: packaging/docker/verify-container.sh [image]
+#        packaging/docker/verify-container.sh --programs <image>   the programs only, which the
+#          Dockerfile's `runtime` stage already has (CI on a pull request, with no Writer binary)
 #        packaging/docker/verify-container.sh --self-check
 set -eu
 
@@ -129,6 +132,76 @@ PROBE_FN='probe_agent_artifacts() {
   git=FAIL
   if git -C "$3" status >/dev/null 2>&1; then git=ok; fi
 }'
+
+# Run in the image as one user: one line of what uv, Python and ssh do there. Every value comes from
+# running the program, and `writable` names what that user could change of them. Needs a HOME it can
+# write (uv's cache).
+programs_probe() {
+  cat <<'PROBE'
+works() { if "$@" >/dev/null 2>&1; then echo ok; else echo FAIL; fi; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+python=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)
+prefix=$(python3 -c 'import sys; print(sys.base_prefix)' 2>/dev/null)
+managed=no
+case "$prefix" in "${UV_PYTHON_INSTALL_DIR:?}"/*) managed=yes ;; esac
+other=none
+if [ -e "${DISTRO_PYTHON:-/usr/bin/python3}" ]; then other=found; fi
+run=$(uv run --offline --no-project python -c 'print(1)' 2>/dev/null)
+# not offline: a download must be refused by the setting, which asks the network nothing
+second=allowed
+case "$(uv run --no-project --python 3.12 python -V 2>&1)" in *"set to 'never'"*) second=refused ;; esac
+writable=$(find "$(command -v uv)" "$(command -v uvx)" "$UV_PYTHON_INSTALL_DIR" ! -type l \
+  -exec sh -c 'for f; do if [ -w "$f" ]; then echo "$f"; fi; done' sh {} + | head -n 1)
+config=$(ssh -G host.invalid 2>/dev/null)
+option() { printf '%s\n' "$config" | sed -n "s/^$1 //p"; }
+printf 'uid=%s uv=%s uvx=%s python=%s managed=%s other=%s modules=%s run=%s second=%s writable=%s ssh=%s keygen=%s keyscan=%s agent=%s hostkeys=%s forward=%s\n' \
+  "$(id -u)" "$(works uv --version)" "$(works uvx --version)" "$python" "$managed" "$other" \
+  "$(works python3 -c 'import ctypes, lzma, sqlite3, ssl')" "$run" "$second" "${writable:-none}" \
+  "$(works ssh -V)" "$(works ssh-keygen -q -t ed25519 -N '' -f "$tmp/throwaway")" \
+  "$(works command -v ssh-keyscan)" "$(works ssh-agent true)" \
+  "$(option stricthostkeychecking)" "$(option forwardagent)"
+PROBE
+}
+
+# A floor, not the current version: uv's pin in the Dockerfile says which Python the image has.
+PYTHON_FLOOR=3.15
+
+# Usage: assert_programs <uid> <the line of programs_probe>
+assert_programs() {
+  version=
+  for want in "uid=$1" uv=ok uvx=ok managed=yes other=none modules=ok run=1 second=refused writable=none \
+    ssh=ok keygen=ok keyscan=ok agent=ok forward=no; do
+    case " $2 " in
+      *" $want "*) ;;
+      *) fail "the image's programs as uid $1: expected $want in '$2'" ;;
+    esac
+  done
+  # `ask` refuses an unknown host when nobody can answer; `yes` refuses it always
+  case " $2 " in
+    *" hostkeys=ask "* | *" hostkeys=yes "* | *" hostkeys=true "*) ;;
+    *) fail "ssh accepts unknown hosts as uid $1: '$2'" ;;
+  esac
+  for field in $2; do
+    case "$field" in python=[0-9]*.[0-9]*) version=${field#python=} ;; esac
+  done
+  [ -n "$version" ] || fail "python3 has no version as uid $1: '$2'"
+  if [ "${version%%.*}" -lt "${PYTHON_FLOOR%%.*}" ] ||
+    { [ "${version%%.*}" -eq "${PYTHON_FLOOR%%.*}" ] && [ "${version#*.}" -lt "${PYTHON_FLOOR#*.}" ]; }; then
+    fail "python3 is $version as uid $1, older than $PYTHON_FLOOR"
+  fi
+}
+
+# The programs of an image that is not running. HOME is a folder of the run: the users' own homes
+# are made by the entrypoint.
+verify_programs() {
+  for uid in 1000 1001; do
+    line=$(docker run --rm --user "$uid:1000" -e HOME=/tmp --entrypoint sh "$1" -c "$(programs_probe)") ||
+      fail "the programs could not be checked as uid $uid"
+    assert_programs "$uid" "$line"
+  done
+  ok "uv, its Python and the OpenSSH client work for both users, and neither can change uv or Python"
+}
 
 # The zone the container runs in and one whose name only tzdata-legacy has. Both are west of UTC
 # the whole year, so UTC is never their offset.
@@ -308,6 +381,28 @@ $good_opencode"
       fail "self-check: the offset '$offset' passed"
     fi
   done
+  good_programs='uid=1000 uv=ok uvx=ok python=3.15 managed=yes other=none modules=ok run=1 second=refused writable=none ssh=ok keygen=ok keyscan=ok agent=ok hostkeys=ask forward=no'
+  assert_programs 1000 "$good_programs"
+  # without `sed`: these are many, and a program start is slow on a Mac
+  edited() { printf '%s %s %s' "${good_programs%% "$1" *}" "$2" "${good_programs#* "$1" }"; }
+  for edit in python=3.15:python=3.16 python=3.15:python=4.0 hostkeys=ask:hostkeys=yes; do
+    assert_programs 1000 "$(edited "${edit%%:*}" "${edit#*:}")"
+  done
+  if (assert_programs 1001 "$good_programs") 2>/dev/null; then
+    fail "self-check: the programs of another user passed"
+  fi
+  for edit in uv=ok:uv=FAIL uvx=ok:uvx=FAIL python=3.15:python=3.9 python=3.15:python= \
+    managed=yes:managed=no other=none:other=found modules=ok:modules=FAIL run=1:run= \
+    second=refused:second=allowed writable=none:writable=/usr/local/bin/uv ssh=ok:ssh=FAIL \
+    keygen=ok:keygen=FAIL keyscan=ok:keyscan=FAIL agent=ok:agent=FAIL hostkeys=ask:hostkeys=no \
+    hostkeys=ask:hostkeys=accept-new hostkeys=ask:hostkeys=; do
+    if (assert_programs 1000 "$(edited "${edit%%:*}" "${edit#*:}")") 2>/dev/null; then
+      fail "self-check: broken programs fixture '$edit' passed"
+    fi
+  done
+  if (assert_programs 1000 "${good_programs%forward=no}forward=yes") 2>/dev/null; then
+    fail "self-check: a forwarded SSH agent passed"
+  fi
   uuid_fixture='3f9c2b6e-7a41-4d8e-9a10-5b6c7d8e9f01'
   got=$(printf '%s\n%s\n%s\n' "$uuid_fixture" writer-server '' | first_line)
   [ "$got" = "$uuid_fixture" ] || fail "self-check: first_line returned '$got'"
@@ -402,6 +497,36 @@ MODES
   [ "$skills" = "FAIL" ] ||
     fail "self-check: a missing SKILL.md passed the skills probe"
   [ "$git" = "FAIL" ] || fail "self-check: a missing repository passed the Git probe"
+  # The programs probe itself, over one stand-in with every name (macOS checks each new program at
+  # its first start, which takes seconds): what the probe reports is what the programs do.
+  tools="$probe_tmp/tools"
+  mkdir -p "$tools" "$probe_tmp/pythons/cpython"
+  cat > "$tools/uv" <<'FAKE'
+#!/bin/sh
+case "${0##*/} $*" in
+  "uv run --offline"*) echo 1 ;;
+  "uv run --no-project"*) echo "hint: Python downloads are set to 'never'" >&2; exit 2 ;;
+  "python3 "*version_info*) echo 3.15 ;;
+  "python3 "*base_prefix*) echo "$UV_PYTHON_INSTALL_DIR/cpython" ;;
+  "ssh -G"*) echo 'stricthostkeychecking ask'; echo 'forwardagent no' ;;
+esac
+FAKE
+  for tool in uvx python3 ssh ssh-keygen ssh-keyscan ssh-agent; do ln -s uv "$tools/$tool"; done
+  chmod 0555 "$tools/uv" "$probe_tmp/pythons/cpython" "$probe_tmp/pythons"
+  probe_programs() {
+    PATH="$tools:$PATH" UV_PYTHON_INSTALL_DIR="$probe_tmp/pythons" \
+      DISTRO_PYTHON="$probe_tmp/none" sh -c "$(programs_probe)"
+  }
+  # root may write a read-only file, so there the probe rightly names one
+  if [ "$(id -u)" != 0 ]; then
+    assert_programs "$(id -u)" "$(probe_programs)"
+  fi
+  chmod 0755 "$tools/uv" "$probe_tmp/pythons" "$probe_tmp/pythons/cpython"
+  printf 'exit 1\n' > "$tools/uv"
+  case "$(probe_programs)" in
+    *" uv=FAIL "*" second=allowed writable=$tools/uv ssh=FAIL "*) ;;
+    *) fail "self-check: a uv that cannot run and can be written passed the probe" ;;
+  esac
   # The fakes are valid scripts, and the fake installer leaves the program where the vendors do:
   # under HOME, behind a folder of its owner only.
   fake_claude > "$probe_tmp/claude.fake"
@@ -433,10 +558,19 @@ MODES
   exit 0
 fi
 
+programs_only=0
+if [ "${1:-}" = "--programs" ]; then
+  programs_only=1
+  shift
+  [ -n "${1:-}" ] || fail "--programs needs an image"
+fi
 image="${1:-writer-server:test}"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v docker >/dev/null 2>&1 || fail "docker is required"
 docker info >/dev/null 2>&1 || fail "no reachable Docker daemon"
+
+verify_programs "$image"
+if [ "$programs_only" = 1 ]; then exit 0; fi
 
 tmp=$(mktemp -d)
 container=""
@@ -560,6 +694,12 @@ agent_exec sh -c 'head -c 1 /data/agents/shared/host-settings.json >/dev/null' |
 assert_shared_modes /data/agents/shared host_exec
 host_exec rm -f /data/agents/shared/verify.json
 ok "agent reads /data/agents/shared and changes nothing in it"
+
+# 5c. The agent's own uv folders: a cache and a tool folder it can write, the programs on its PATH.
+[ "$(agent_exec uv tool dir --bin)" = "/data/agents/bin" ] || fail "uv would put its programs off the agent's PATH"
+agent_exec sh -c 'uv run --offline --no-project python -c "print(1)" >/dev/null && [ -w "$(uv cache dir)" ]' ||
+  fail "the agent cannot use uv with its own home"
+ok "uv keeps its cache and its programs in the agent's own folders"
 
 # 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/Git/token for every spawn.
 # OpenCode is there from the start; Claude is installed over the control channel (step 8) by the

@@ -249,6 +249,10 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 **Reviews: decisions made in auto mode, waiting for the maintainer**
 
 - [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
+- [ ] Review: server image (decided in auto mode, review; [ADR](docs/decisions/2026-12-30-carry-uv-and-a-uv-managed-python-in-the-server-image.md)): Ubuntu's own `python3` is removed so the uv-managed Python is the only one; `UV_PYTHON_DOWNLOADS=never`, so a script that asks for another Python version gets uv's error instead of a silent download; a new CI job `server-image` is required by the CI gate
+- [ ] Git sync with the Forgejo CLI login (reported 2026-12-30, investigate later): on the desktop, sync stops with "Writer won't send your Git login: this repository's config runs programs or redirects requests (credential.helper)". Find how the Forgejo CLI login reaches the repository's config, why `git/guard.rs` `refusal_from` refuses it, and whether Writer can neutralize a repository's credential helper for its own call instead of refusing the sync
+- [ ] Server image, before a key can be mounted (Phase 14): the entrypoint's `chown -R` on `/data/writer` stops the container on a read-only mount and changes the owner of a writable one on the Docker host (`packaging/docker/entrypoint.sh`); mount below a root-only folder and let the entrypoint copy the key
+- [ ] Server image: tick the last verification box of the [ADR](docs/decisions/2026-12-30-carry-uv-and-a-uv-managed-python-in-the-server-image.md) once `run_python` with a dependency works on a server; confirm on CI's first build that the unmodified `verify-container.sh` passes on this branch's binary and that Renovate's dashboard lists `ghcr.io/astral-sh/uv`
 
 **Needs the maintainer (a real window, a Linux box, GitHub, a decision)**
 
