@@ -3,7 +3,7 @@ use super::config::GatewayConfig;
 use super::policy::{PAIRING_ROOM_MAX_MS, PAIRING_TTL_MS};
 use super::render::ChangeEntry;
 use super::test_support::{
-    pair_alice, paired_and_welcome, sample_question, sample_sas, Harness, SyncGate,
+    pair_alice, paired_and_welcome, pairing_rooms, sample_question, sample_sas, Harness, SyncGate,
 };
 use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportEvent};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
@@ -631,11 +631,11 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
     assert_eq!(sent_in(&h, "!group"), vec!["Paired.".to_string()]);
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert!(h.engine.state().control_room_of(ALICE).is_none());
-    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.state().pairing_rooms.is_empty());
     assert!(super::store::GatewayState::load(h.engine.gateway_dir())
         .unwrap()
-        .pairing_room
-        .is_none());
+        .pairing_rooms
+        .is_empty());
     assert!(h.transport.left().contains(&"!group".to_string()));
     // the group room is not a control room: /chats and /new are refused there
     h.push(Harness::bound_message("!group", ALICE, "/chats"), T + 2);
@@ -858,7 +858,7 @@ fn a_wrong_then_valid_pair_batch_pairs_without_leaving_the_room() {
         h.transport.left()
     );
     assert_eq!(h.engine.state().control_room_of(ALICE), Some("!pair"));
-    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.state().pairing_rooms.is_empty());
     assert!(h.engine.config().allowed(ALICE));
     let sent = sent_in(&h, "!pair");
     assert_eq!(
@@ -4017,8 +4017,8 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         .unwrap();
         assert!(transport.status().logged_in, "the session is logged in");
         assert_eq!(
-            engine.state().pairing_room.as_deref(),
-            Some("!orphan"),
+            pairing_rooms(engine.state()),
+            ["!orphan"],
             "the persisted room stays until the leave succeeds"
         );
         assert!(
@@ -4053,15 +4053,12 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
         if fail_first_leave {
             assert!(transport.left().is_empty(), "the first leave failed");
             assert_eq!(
-                engine.lock().state().pairing_room.as_deref(),
-                Some("!orphan"),
+                pairing_rooms(engine.lock().state()),
+                ["!orphan"],
                 "a failed leave keeps the room persisted"
             );
-            let saved: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(data.path().join("gateway/state.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(saved["pairing_room"], "!orphan");
+            let saved = super::store::GatewayState::load(&data.path().join("gateway")).unwrap();
+            assert_eq!(pairing_rooms(&saved), ["!orphan"]);
             assert!(
                 engine.lock().wants_worker(1_000),
                 "the pending retry keeps the worker wanted"
@@ -4074,12 +4071,12 @@ fn a_persisted_pairing_room_is_left_on_the_next_start() {
             vec!["!orphan".to_string()],
             "the orphan leave ran on the next start with a session"
         );
-        assert!(engine.lock().state().pairing_room.is_none());
+        assert!(engine.lock().state().pairing_rooms.is_empty());
         assert!(
             super::store::GatewayState::load(&data.path().join("gateway"))
                 .unwrap()
-                .pairing_room
-                .is_none()
+                .pairing_rooms
+                .is_empty()
         );
         assert!(
             !engine.lock().wants_worker(1_500),
@@ -4157,8 +4154,8 @@ fn an_exhausted_pairing_leave_rearms_on_a_later_login() {
         "logged-in network failures are capped (NOTICE_RETRY_MAX)"
     );
     assert_eq!(
-        engine.state().pairing_room.as_deref(),
-        Some("!orphan"),
+        pairing_rooms(engine.state()),
+        ["!orphan"],
         "the persisted room survives the exhausted leave"
     );
     // a later login re-arms the leave and it succeeds once the network is back
@@ -4180,7 +4177,7 @@ fn an_exhausted_pairing_leave_rearms_on_a_later_login() {
         vec!["!orphan".to_string()],
         "the re-armed leave runs after login"
     );
-    assert!(engine.state().pairing_room.is_none());
+    assert!(engine.state().pairing_rooms.is_empty());
 }
 
 #[test]
@@ -4251,8 +4248,8 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
     );
     assert!(transport.left().is_empty());
     assert_eq!(
-        engine.state().pairing_room.as_deref(),
-        Some("!orphan"),
+        pairing_rooms(engine.state()),
+        ["!orphan"],
         "the persisted room stays until the leave succeeds"
     );
     assert!(
@@ -4308,12 +4305,12 @@ fn a_logged_out_restart_keeps_the_pairing_leave_and_a_later_login_leaves_the_roo
     engine.lock().pump_local(200_000);
     rt.sync_pass(&engine, 200_000);
     assert_eq!(transport.left(), vec!["!orphan".to_string()]);
-    assert!(engine.lock().state().pairing_room.is_none());
+    assert!(engine.lock().state().pairing_rooms.is_empty());
     assert!(
         super::store::GatewayState::load(&data.path().join("gateway"))
             .unwrap()
-            .pairing_room
-            .is_none()
+            .pairing_rooms
+            .is_empty()
     );
     rt.shutdown();
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
@@ -4382,7 +4379,7 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
         notify,
     )
     .unwrap();
-    assert_eq!(engine.state().pairing_room.as_deref(), Some("!orphan"));
+    assert_eq!(pairing_rooms(engine.state()), ["!orphan"]);
     assert!(
         !engine.wants_worker(1_000),
         "logged out with no session, the pending leave does not spin the worker"
@@ -4413,15 +4410,12 @@ fn an_unconfigured_matrix_transport_keeps_the_persisted_pairing_room() {
     });
     rt.sync_pass(&engine, 1_000);
     assert_eq!(
-        engine.lock().state().pairing_room.as_deref(),
-        Some("!orphan"),
+        pairing_rooms(engine.lock().state()),
+        ["!orphan"],
         "a leave with no client is not a successful leave"
     );
-    let saved: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(data.path().join("gateway/state.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(saved["pairing_room"], "!orphan");
+    let saved = super::store::GatewayState::load(&data.path().join("gateway")).unwrap();
+    assert_eq!(pairing_rooms(&saved), ["!orphan"]);
     assert!(
         !engine.lock().wants_worker(1_000),
         "the pending leave retry stays armed while logged out but does not want a worker"
@@ -5392,10 +5386,14 @@ fn the_first_model_command_asks_the_program_and_answers_when_it_returns() {
 
 /// A `/pair` message as a phone sends it: encrypted, from a named device nobody verified yet.
 fn pair_message(room: &str, code: &str) -> MessageEvent {
+    pair_message_from(room, ALICE, code)
+}
+
+fn pair_message_from(room: &str, user: &str, code: &str) -> MessageEvent {
     MessageEvent {
         room_id: room.into(),
         event_id: "$pair".into(),
-        sender: ALICE.into(),
+        sender: user.into(),
         sender_device: Some("PHONE".into()),
         sender_key: Some("key-PHONE".into()),
         device_verified: false,
@@ -5946,7 +5944,7 @@ fn a_pairing_room_the_bot_is_no_longer_in_is_not_left_for_ever() {
     h.pump(T + 2);
     h.run_for(T + 2, 30);
     assert_eq!(h.transport.leave_attempts(), 1);
-    assert!(h.engine.state().pairing_room.is_none());
+    assert!(h.engine.state().pairing_rooms.is_empty());
 }
 
 #[test]
@@ -7994,7 +7992,7 @@ fn a_pairing_room_never_answers_help() {
         Harness::bound_message("!group", ALICE, &format!("!pair {code}")),
         T + 2,
     );
-    assert_eq!(h.engine.state().pairing_room.as_deref(), Some("!group"));
+    assert_eq!(pairing_rooms(h.engine.state()), ["!group"]);
     let say_everything = |h: &mut Harness| {
         for body in HELPS.into_iter().chain(["hi", "/chats"]) {
             h.push(Harness::bound_message("!group", ALICE, body), T + 3);
@@ -8002,17 +8000,86 @@ fn a_pairing_room_never_answers_help() {
         assert_eq!(sent_in(h, "!group"), vec!["Paired.".to_string()]);
     };
     say_everything(&mut h);
-    // the next pairing takes the record over, then clears it; the bot is still in the old room
+    // the next pairing room comes and becomes a control room; the bot is still in the old one
     let code = h.engine.issue_pairing_code(T + 3).unwrap().code;
     h.push(Harness::invite("!bob", BOB, true), T + 3);
-    assert_eq!(h.engine.state().pairing_room.as_deref(), Some("!bob"));
+    assert_eq!(pairing_rooms(h.engine.state()), ["!bob", "!group"]);
     say_everything(&mut h);
     h.push(
         Harness::bound_message("!bob", BOB, &format!("!pair {code}")),
         T + 3,
     );
-    assert_eq!(h.engine.state().pairing_room, None);
+    assert_eq!(pairing_rooms(h.engine.state()), ["!group"]);
     say_everything(&mut h);
+}
+
+#[test]
+fn every_group_pairing_room_is_silent_until_the_bot_is_out_of_it() {
+    let mut h = Harness::configured();
+    h.login();
+    h.transport.fail_next_leaves(usize::MAX);
+    for (room, user) in [("!old", ALICE), ("!newer", BOB)] {
+        let code = h.engine.issue_pairing_code(T).unwrap().code;
+        h.transport
+            .set_join_messages(room, vec![pair_message_from(room, user, &code)]);
+        h.push(Harness::invite_direct(room, user, true, false), T + 1);
+    }
+    assert_eq!(h.engine.config().allowlist, vec![ALICE, BOB]);
+    let silent = |h: &mut Harness, now: u64| {
+        for body in ["!help", "hi", "/chats"] {
+            for (room, user) in [("!old", ALICE), ("!newer", BOB)] {
+                h.push(Harness::bound_message(room, user, body), now);
+            }
+        }
+        for room in ["!old", "!newer"] {
+            assert_eq!(sent_in(h, room), vec!["Paired.".to_string()], "{room}");
+        }
+        let saved = super::store::GatewayState::load(h.engine.gateway_dir()).unwrap();
+        for state in [h.engine.state(), &saved] {
+            assert_eq!(pairing_rooms(state), ["!newer", "!old"]);
+        }
+    };
+    silent(&mut h, T + 2);
+    // the retries of both are used up, and the host starts again
+    let attempts = h.transport.leave_attempts();
+    let now = h.run_for(T + 2, 600);
+    assert!(
+        h.transport.leave_attempts() - attempts
+            >= 2 * (super::outbox::RETRY_ROUNDS_MAX - 1) as usize
+    );
+    silent(&mut h, now);
+    h.restart();
+    silent(&mut h, now + 1);
+
+    // each room goes with its own leave
+    h.transport.fail_next_leaves(1);
+    h.restart();
+    h.tick(now + 2);
+    assert_eq!(pairing_rooms(h.engine.state()).len(), 1);
+    assert_eq!(h.transport.left().len(), 1);
+    h.run_for(now + 2, 10);
+    assert!(h.engine.state().pairing_rooms.is_empty());
+    let saved = super::store::GatewayState::load(h.engine.gateway_dir()).unwrap();
+    assert!(saved.pairing_rooms.is_empty());
+    let mut left = h.transport.left();
+    left.sort();
+    assert_eq!(left, ["!newer", "!old"]);
+}
+
+#[test]
+fn the_single_pairing_room_of_an_earlier_build_is_read() {
+    let read = |json: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), json).unwrap();
+        super::store::GatewayState::load(dir.path()).unwrap()
+    };
+    let state = read(r#"{"pairing_room": "!one"}"#);
+    assert_eq!(pairing_rooms(&state), ["!one"]);
+    let written = serde_json::to_string(&state).unwrap();
+    assert!(written.contains(r#""pairing_rooms":["!one"]"#), "{written}");
+    assert_eq!(read(&written), state);
+    assert!(read(r#"{"pairing_room": null}"#).pairing_rooms.is_empty());
+    assert!(read("{}").pairing_rooms.is_empty());
 }
 
 #[test]

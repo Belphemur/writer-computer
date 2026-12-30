@@ -32,7 +32,7 @@ use crate::agent::events::{
 };
 use crate::control::protocol::OwnershipRefusal;
 pub use crate::control::protocol::{GatewayStatusData, SasInfo};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -731,8 +731,8 @@ pub struct Engine {
     state: GatewayState,
     mode: ConnectionMode,
     pairing_live: Option<LivePairingRoom>,
-    /// The pairing room whose leave is queued.
-    pairing_leave: Option<RoomId>,
+    /// The pairing rooms whose leave is queued.
+    pairing_leaves: BTreeSet<RoomId>,
     /// A `/pair` setting write is queued; a second `/pair` message in the same batch is ignored
     /// until it applies.
     pairing_pending: bool,
@@ -859,10 +859,10 @@ impl Engine {
         // back without using up an attempt
         let mut outbox = Outbox::default();
         // a restart mid-pairing keeps the room id persisted until its leave succeeds (G21)
-        let pairing_leave = state.pairing_room.clone();
-        if let Some(room) = pairing_leave.clone() {
+        let pairing_leaves = state.pairing_rooms.clone();
+        for room in &pairing_leaves {
             outbox.push(EngineAction::LeaveRoom {
-                room,
+                room: room.clone(),
                 attempts: 0,
                 hook: LeaveHook::Pairing,
             });
@@ -912,7 +912,7 @@ impl Engine {
             state,
             mode: ConnectionMode::Idle,
             pairing_live: None,
-            pairing_leave,
+            pairing_leaves,
             pairing_pending: false,
             pair_attempts: WindowCounter::default(),
             pair_joins: WindowCounter::default(),
@@ -1157,7 +1157,6 @@ impl Engine {
                 }
                 self.pairing_live = None;
                 if is_direct {
-                    self.state.pairing_room = None;
                     self.replace_control_room(&sender, &room_id);
                     self.outbox.push(EngineAction::SetRoomTag {
                         room: room_id.clone(),
@@ -1199,6 +1198,8 @@ impl Engine {
     fn replace_control_room(&mut self, user: &str, room: &str) {
         let previous = self.state.control_room_of(user).map(str::to_string);
         self.state.bind_control(user, room);
+        // no pairing room to be left any more
+        self.state.pairing_rooms.remove(room);
         if let Some(old) = previous.filter(|old| old != room) {
             self.queue_leave(&old, LeaveHook::Plain);
         }
@@ -1613,15 +1614,23 @@ impl Engine {
 
     /// Leave a pairing room while keeping it in persisted state until the leave succeeds (G21).
     fn request_pairing_leave(&mut self, room: &str) {
-        if self.state.pairing_room.as_deref() != Some(room) {
-            self.state.pairing_room = Some(room.to_string());
+        if self.state.pairing_rooms.insert(room.to_string()) {
             self.save_state();
         }
         self.outbox.withdraw_pairing_join(room);
-        if self.pairing_leave.as_deref() != Some(room) {
-            self.pairing_leave = Some(room.to_string());
+        self.arm_pairing_leave(room);
+    }
+
+    fn arm_pairing_leave(&mut self, room: &str) {
+        if self.pairing_leaves.insert(room.to_string()) {
             self.queue_leave(room, LeaveHook::Pairing);
         }
+    }
+
+    fn is_live_pairing_room(&self, room: &str) -> bool {
+        self.pairing_live
+            .as_ref()
+            .is_some_and(|live| live.room_id == room)
     }
 
     fn queue_decline(&mut self, room: &str) {
@@ -2296,12 +2305,11 @@ impl Engine {
             LeaveHook::Plain => {}
             LeaveHook::Notice { chat_id } => self.finish_notice(&chat_id, room),
             LeaveHook::Pairing => {
-                if self.pairing_leave.as_deref() == Some(room) {
-                    self.pairing_leave = None;
-                }
-                // a room the bot could not leave stays persisted for the next login or start
-                if left && self.state.pairing_room.as_deref() == Some(room) {
-                    self.state.pairing_room = None;
+                self.pairing_leaves.remove(room);
+                // a room the bot could not leave stays persisted, and silent, until a later leave
+                // succeeds; so does one that a new pairing is about to join again
+                if left && !self.is_live_pairing_room(room) && self.state.pairing_rooms.remove(room)
+                {
                     self.save_state();
                 }
             }
@@ -2553,13 +2561,9 @@ impl Engine {
                 Err(e) => {
                     self.last_error = Some(e.kind.class().to_string());
                     self.counters.ignored += 1;
-                    if self
-                        .pairing_live
-                        .as_ref()
-                        .is_some_and(|p| p.room_id == room)
-                    {
+                    if self.is_live_pairing_room(&room) {
                         self.pairing_live = None;
-                        self.state.pairing_room = None;
+                        self.state.pairing_rooms.remove(&room);
                         self.save_state();
                     }
                     self.queue_decline(&room_id);
@@ -2659,29 +2663,23 @@ impl Engine {
             }
         }
         if self.mode != ConnectionMode::Idle {
-            self.rearm_pairing_leave();
+            self.rearm_pairing_leaves();
         }
     }
 
-    /// Re-arm a persisted pairing-room leave that earlier retries gave up on, once a session can
-    /// actually leave the room. Never touches one already armed; the attempt cap still bounds
+    /// Re-arm the persisted pairing-room leaves that earlier retries gave up on, once a session can
+    /// actually leave the rooms. Never touches one already armed; the attempt cap still bounds
     /// genuine network failures while logged in.
-    fn rearm_pairing_leave(&mut self) {
-        if self.pairing_leave.is_some() || !self.transport.status().logged_in {
+    fn rearm_pairing_leaves(&mut self) {
+        if !self.transport.status().logged_in {
             return;
         }
-        if let Some(room) = self.state.pairing_room.clone() {
+        for room in self.state.pairing_rooms.clone() {
             // the live pairing room is persisted while pairing is in progress; only an orphaned
             // room (no live pairing bound to it) needs a leave re-armed
-            if self
-                .pairing_live
-                .as_ref()
-                .is_some_and(|live| live.room_id == room)
-            {
-                return;
+            if !self.is_live_pairing_room(&room) {
+                self.arm_pairing_leave(&room);
             }
-            self.pairing_leave = Some(room.clone());
-            self.queue_leave(&room, LeaveHook::Pairing);
         }
     }
 
@@ -2834,7 +2832,7 @@ impl Engine {
         self.synced = false;
         self.sync_down = false;
         self.sync_mode(now);
-        self.rearm_pairing_leave();
+        self.rearm_pairing_leaves();
         self.queue_pairing_trusts();
     }
 
@@ -3293,9 +3291,8 @@ impl Engine {
             }
         }
         // the bot is still on its way out of a pairing room, whose other members are nobody it
-        // answers; a later pairing may have taken the persisted record over
-        let leaving = [&self.state.pairing_room, &self.pairing_leave];
-        if leaving.iter().any(|r| r.as_deref() == Some(&m.room_id)) {
+        // answers
+        if self.state.pairing_rooms.contains(&m.room_id) {
             return;
         }
         if !policy::sender_allowed(
@@ -3497,7 +3494,7 @@ impl Engine {
             is_direct: invite.is_direct,
             early: Some(Vec::new()),
         });
-        self.state.pairing_room = Some(invite.room_id.clone());
+        self.state.pairing_rooms.insert(invite.room_id.clone());
         self.save_state();
         self.outbox.push(EngineAction::JoinRoom {
             room: invite.room_id.clone(),
@@ -5244,7 +5241,7 @@ impl Engine {
     /// feature glue to decide whether the worker must keep ticking.
     pub fn has_live_state(&self) -> bool {
         self.pairing_live.is_some()
-            || self.pairing_leave.is_some()
+            || !self.pairing_leaves.is_empty()
             || !self.pending_turns.is_empty()
             || !self.pending_approvals.is_empty()
             || !self.pending_questions.is_empty()

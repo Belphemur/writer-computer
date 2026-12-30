@@ -4418,8 +4418,8 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
     assert_ne!(second["code"], first["code"], "the new code was issued");
     assert!(transport.left().is_empty(), "the first leave failed");
     assert_eq!(
-        engine.lock().state().pairing_room.as_deref(),
-        Some("!pair-old"),
+        super::core::test_support::pairing_rooms(engine.lock().state()),
+        ["!pair-old"],
         "the old room stays persisted until its leave succeeds"
     );
     // the next tick retries the persisted leave and it succeeds
@@ -4430,7 +4430,7 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
         "the old pairing room was left on the retry: {:?}",
         transport.left()
     );
-    assert!(engine.lock().state().pairing_room.is_none());
+    assert!(engine.lock().state().pairing_rooms.is_empty());
     assert_eq!(engine.lock().pairing_live_room(), None);
     rt.shutdown();
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;

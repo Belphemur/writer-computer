@@ -1372,6 +1372,11 @@ pub fn paired_and_welcome() -> Vec<String> {
     ]
 }
 
+/// The pairing rooms the bot has not left yet, in order.
+pub fn pairing_rooms(state: &super::store::GatewayState) -> Vec<&str> {
+    state.pairing_rooms.iter().map(String::as_str).collect()
+}
+
 /// Standard sample pairing: issue a code, join the pairing room and consume it, leaving
 /// `@alice` allowed with `!ctrl` as her control room. Returns the pairing code.
 pub fn pair_alice(h: &mut Harness, now: u64) -> String {

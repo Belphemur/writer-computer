@@ -92,8 +92,6 @@
 
 ## Up Next
 
-- Matrix gateway, pairing rooms (low, phase 13 review): `pairing_leave` in `features/gateway/rust/core/engine.rs` holds one room, so when two group pairing rooms are both still being left the older one loses the silence guard of `tell_unbound`; keep a set of rooms being left.
-
 - Review (server mode phase 13, decided in auto mode 2026-12-30): the copy button copies the whole `!pair <code>` line; the bot welcomes once per direct pairing with a fixed line ("Commands work once your device is verified.") and its commands, never in a group; `!help` in a room bound to nothing gets the control room's list and where it works, everything else there keeps its one line; pairing rooms stay silent. [ADR](docs/decisions/2026-12-30-welcome-and-help-everywhere-on-the-matrix-gateway.md)
 - Review (server mode, decided in auto mode 2026-12-27): the whole list, thirteen decisions with why and what each costs, is "Decided in auto mode, review (2026-12-27)" in [the ADR of 2026-12-26](docs/decisions/2026-12-26-give-the-pairing-device-room-keys-before-verification-and-settle-the-server-setup-defaults.md#decided-in-auto-mode-review-2026-12-27); its entries 1 to 4 are the rules for the vault's files on a host. Entries 5, 7 and 8 have their own lines below; entry 6 is answered (the ADR's "Answered by the maintainer")
 - Idea (approved 2026-12-27): split a local full Rust test run into pure modules at full parallel and process-starting modules (agent, server, opencode, git, pysandbox, skills) at two threads. Every process start costs about 250 ms on the maintainer's Mac, so the full run takes 54 minutes there against 6 on CI.
