@@ -556,6 +556,9 @@ pub struct StartParams {
     pub inject_agents_md: InjectAgentsMd,
     /// Directory with the `writer` launcher (`cli_launcher`), `None` when none could be made.
     pub cli_dir: Option<PathBuf>,
+    /// Writer's app data folder: the memory of the tool routes, the chats' temp folders and what an
+    /// in-process tool reads. `None` when there is none.
+    pub app_data: Option<PathBuf>,
     /// Writer's skill bundle as written for this run (`managed_skills::Bundle::open`), `None`
     /// when there is none: the backend's adapter says how it is handed over.
     pub skills_bundle: Option<Bundle>,
@@ -607,28 +610,31 @@ impl AgentSessions {
         backend: &Backend,
         override_path: Option<&str>,
         data_dir: Option<&Path>,
+        vault: Option<(&str, &Path)>,
     ) -> Result<Vec<backend::AgentModel>, String> {
         let kept = || data_dir.and_then(|dir| super::model_cache::read(dir, backend.id));
         // two callers that meet share one probe of the same program (`Probes`)
-        let listed = self
-            .model_probes()
-            .run(override_path.unwrap_or(""), kept, || {
-                let spawner = self.spawner();
-                let program = backend
-                    .ops()
-                    .find(&spawner, override_path)
-                    .ok_or_else(|| "the program was not found".to_string())?;
-                let injected = self.ports().credentials().injected_env_for(backend.id);
-                super::model_cache::ask_and_keep(
-                    backend.ops(),
-                    &spawner,
-                    &program,
-                    data_dir,
-                    backend.id,
-                    &injected,
-                )
-                .map_err(|failure| failure.describe().to_string())
-            });
+        let asked = format!("{}:{}", backend.id, override_path.unwrap_or(""));
+        let listed = self.model_probes().run(&asked, kept, || {
+            let spawner = self.spawner();
+            let program = backend
+                .ops()
+                .find(&spawner, override_path)
+                .ok_or_else(|| "the program was not found".to_string())?;
+            let injected = self.ports().credentials().injected_env_for(backend.id);
+            super::model_cache::ask_and_keep(
+                backend.ops(),
+                &backend::ModelsCtx {
+                    spawner: &spawner,
+                    program: &program,
+                    vault,
+                    injected_env: &injected,
+                },
+                data_dir,
+                backend.id,
+            )
+            .map_err(|failure| failure.describe().to_string())
+        });
         match &listed {
             Ok(models) => log::debug!(target: "agent", "agent: {} models listed", models.len()),
             Err(why) => log::warn!(target: "agent", "agent: model list failed: {why}"),
@@ -870,7 +876,7 @@ impl AgentSessions {
                 .detect(&self.shared.spawn, override_path.as_deref(), &injected);
         // a probe that read no version (a slow start) is not "too old": the last version this same
         // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
-        if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {
+        if let Some(app_data) = p.app_data.as_deref() {
             info.version = route_memory::known_version(
                 self.shared.spawn.identity().as_deref(),
                 app_data,
@@ -984,11 +990,17 @@ impl AgentSessions {
         };
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
+        // Nothing is told of tools this backend is not offered here.
+        let cut_off = crate::cli::mcp::cut_off(
+            crate::features::HostKind::running(),
+            backend.mcp().native_chat_bound(),
+        );
         let guidance = if mcp.is_some() {
             self.shared.ports.guidance().guidance()
         } else {
             Guidance::default()
-        };
+        }
+        .for_agent(cut_off);
         let mcp = mcp.map(|w| {
             // the shell is the route when Claude's `init` says Writer's server is not connected:
             // the forms its note names are the tools in force now, read off any lock
@@ -1001,20 +1013,16 @@ impl AgentSessions {
                 .with_shell_forms(forms)
                 .with_shell_hint(guidance.shell_route_text())
         });
-        // the one decision about every shell call; Python is rewritten only while a Writer tool
-        // replaces it (the features' denied commands name it)
-        let shell_gate = super::shell_gate::ShellGate::new(
+        // the one decision about every shell call
+        let shell_gate = super::shell_gate::ShellGate::for_agent(
             Arc::new(super::shell_gate::OriginGateSource {
                 inner: self.shared.ports.shell_gate(),
                 origin: p.origin,
             }),
             p.root.clone(),
             cwd.to_path_buf(),
-            guidance
-                .shell_denied
-                .iter()
-                .any(|c| super::shell_gate::is_gated_pattern(c)),
-            guidance.shell_patterns(),
+            &guidance,
+            cut_off,
         )
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
@@ -1027,7 +1035,7 @@ impl AgentSessions {
         // machine for this transport (`route_memory`), MCP when none is known, at once (ADR
         // 2026-12-15: no startup check). Only where the shell can be the route (the server is per
         // chat).
-        let app_data = p.cli_dir.as_deref().and_then(route_memory::dir_of);
+        let app_data = p.app_data.as_deref();
         let chat_bound = mcp.as_ref().is_some_and(|w| w.chat.is_some());
         let remembered = app_data
             .zip(mcp.as_ref())
@@ -1114,6 +1122,7 @@ impl AgentSessions {
                 add_dirs,
                 agents,
                 cli_dir: p.cli_dir.clone(),
+                app_data: p.app_data.clone(),
                 memory_dir,
                 mcp,
                 skills,
@@ -1155,6 +1164,7 @@ impl AgentSessions {
             add_dirs: Vec::new(),
             agents: None,
             cli_dir: None,
+            app_data: None,
             memory_dir: None,
             mcp: None,
             skills: Vec::new(),
@@ -1203,7 +1213,8 @@ impl AgentSessions {
                 .ask(&BACKENDS, &id.to_string())
                 .ok_or_else(|| {
                     Rejected(format!(
-                        "the {id} {AGENT_UNAVAILABLE}: turn it on in Settings > Features"
+                        "the {id} {AGENT_UNAVAILABLE}: {}",
+                        crate::features::HostKind::running().turn_on("it", "Features")
                     ))
                 }),
         }
@@ -1310,17 +1321,13 @@ impl AgentSessions {
         // before the launch that names it; the session owns it from `session_for` on
         let made = match &existing {
             Some(_) => None,
-            None => p
-                .cli_dir
-                .as_deref()
-                .and_then(route_memory::dir_of)
-                .and_then(|data| {
-                    crate::pysandbox::chat_tmp::ChatTemp::make(data)
-                        .inspect_err(|e| {
-                            log::warn!(target: "agent", "agent: no temp folder for a chat: {e}")
-                        })
-                        .ok()
-                }),
+            None => p.app_data.as_deref().and_then(|data| {
+                crate::pysandbox::chat_tmp::ChatTemp::make(data)
+                    .inspect_err(
+                        |e| log::warn!(target: "agent", "agent: no temp folder for a chat: {e}"),
+                    )
+                    .ok()
+            }),
         };
         let (config, missing) = match self.config_for(&backend, &p, &cwd) {
             Ok(c) => c,
@@ -1373,6 +1380,7 @@ impl AgentSessions {
             add_dirs: Vec::new(),
             agents: None,
             cli_dir: None,
+            app_data: None,
             memory_dir: None,
             mcp: None,
             skills: Vec::new(),
@@ -2085,8 +2093,8 @@ mod tests {
     }
 
     impl crate::agent::backend::BackendOps for RecordingOps {
-        fn binary_setting(&self) -> &'static str {
-            "agent.recording.binary-path"
+        fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+            crate::agent::backend::SettingKeys::of_a_test()
         }
         fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
             None
@@ -2174,6 +2182,7 @@ mod tests {
             },
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
+            app_data: None,
             skills_bundle: None,
             user_skills: None,
             denied_skills: Vec::new(),

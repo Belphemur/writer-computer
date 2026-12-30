@@ -77,7 +77,10 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
-    assert_eq!(sent_in(&h, "!ctrl"), vec!["Paired.".to_string()]);
+    assert_eq!(
+        sent_in(&h, "!ctrl"),
+        super::core::test_support::paired_and_welcome()
+    );
     assert_eq!(h.engine.config().allowlist, vec![ALICE]);
     assert_eq!(h.engine.state().control_room_of(ALICE), Some("!ctrl"));
     assert_eq!(h.transport.mode(), ConnectionMode::Full);
@@ -442,9 +445,15 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
             crate::config::ConfigValue::String("opencode".into()),
         )
         .unwrap();
+    settings
+        .set_global(
+            "features.opencode.enabled",
+            crate::config::ConfigValue::Bool(false),
+        )
+        .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let points = host.points().unwrap();
@@ -565,7 +574,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
     assert!(meta.updated_at > 0);
     assert_eq!(meta.session_id.as_deref(), Some(chat_id.as_str()));
-    // the default backend is opencode on this host, but opencode is not live: /new used claude
+    // the default backend is opencode on this host, but opencode is switched off: /new used claude
     assert_eq!(meta.backend.as_deref(), Some("claude"));
     assert!(text.contains("hello"));
     assert!(text.contains("FAKE-CLAUDE-REPLY: hello"));
@@ -1562,7 +1571,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
 
     // default off: config.get round-trips defaults and status is off.
@@ -1752,7 +1761,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(set["permissionMode"], "acceptEdits");
     assert_eq!(set["homeserver"], "https://m.example", "nothing else moved");
     assert_eq!(
-        super::host_agent::host_agent_settings(&host).permission_mode,
+        super::host_agent::host_permission_mode(&host),
         crate::agent::events::AgentPermissionMode::AcceptEdits
     );
     let err = crate::features::control_call(
@@ -1764,10 +1773,17 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
     assert_eq!(
-        super::host_agent::host_agent_settings(&host).permission_mode,
+        super::host_agent::host_permission_mode(&host),
         crate::agent::events::AgentPermissionMode::AcceptEdits,
         "a refused value changes nothing"
     );
+
+    // the store its chats run on names them the settings the host publishes: without that every
+    // `writer` in a chat's shell is refused
+    let sessions = crate::features::control_chat_sessions(&host).expect("the gateway's store");
+    let copy = crate::features::Host::settings_snapshot(&host).unwrap();
+    assert_eq!(sessions.spawner().settings_snapshot(), Some(copy.as_path()));
+    assert!(copy.is_file());
 
     // disabling stops the feature and status goes back to off
     let agent = {
@@ -2795,7 +2811,8 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     let root = vault.path().canonicalize().unwrap();
     let host = bare_host(data.path(), &root);
     // the schema defaults are the one source: the empty lookup and the host settings agree
-    let defaults = agent_settings_from(|_| None);
+    let keys = crate::agent::backend::claude().ops().setting_keys();
+    let defaults = agent_settings_from(keys, |_| None);
     assert_eq!(defaults.effort, None);
     assert_eq!(defaults.permission_mode, AgentPermissionMode::Manual);
     assert_eq!(defaults.memory, AgentMemory::Vault);
@@ -2804,23 +2821,18 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
         .allowed_tools
         .contains(&"Bash(writer bases)".to_string()));
     assert!(defaults.disallowed_tools.is_empty());
-    assert_eq!(host_agent_settings(&host), defaults);
-    // the live backend list on a host with no feature started is Claude; the desktop list of
-    // registered manifests includes opencode (which is not live here)
+    assert_eq!(host_agent_settings(&host, keys), defaults);
+    // the live backend list of a host is Claude and the features of its plan that answer the point
     let points = host.points().unwrap();
-    assert_eq!(
-        crate::features::live_agent_backends(&host, &points),
-        vec!["claude".to_string()]
-    );
-    assert_eq!(
-        super::host_agent::HostAgent::new(host.clone_host(), Spawner::detached(), points.clone())
-            .list_agents(),
-        vec!["claude".to_string()]
-    );
+    let live = vec!["claude".to_string(), "opencode".to_string()];
+    assert_eq!(crate::features::live_agent_backends(&host, &points), live);
+    let agent =
+        super::host_agent::HostAgent::new(host.clone_host(), Spawner::detached(), points.clone());
+    assert_eq!(agent.list_agents(), live);
     let registered = crate::features::registered_agent_backends();
     assert!(registered.contains(&"claude".to_string()));
     assert!(registered.contains(&"opencode".to_string()));
-    assert_eq!(host_agent_settings(&host).effort, None);
+    assert_eq!(host_agent_settings(&host, keys).effort, None);
     let _ = root;
 }
 
@@ -2888,7 +2900,7 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let chat_id = uuid::Uuid::new_v4().to_string();
@@ -3552,7 +3564,7 @@ fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
         .unwrap();
     let host =
         crate::serve::ServeHost::new(data.path().to_path_buf(), root.clone(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let set = crate::features::control_call(
         &host,
@@ -4255,7 +4267,8 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
 #[test]
 fn a_single_line_agent_tool_setting_on_a_host_parses_as_a_list_entry() {
     use crate::config::ConfigValue;
-    let settings = super::host_agent::agent_settings_from(|key| match key {
+    let keys = crate::agent::backend::claude().ops().setting_keys();
+    let settings = super::host_agent::agent_settings_from(keys, |key| match key {
         "agent.disallowed-tools" => Some(ConfigValue::String("Bash(rm *)".into())),
         "agent.allowed-tools" => Some(ConfigValue::String("Bash(writer search *)".into())),
         _ => None,
@@ -4375,8 +4388,8 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
     assert_ne!(second["code"], first["code"], "the new code was issued");
     assert!(transport.left().is_empty(), "the first leave failed");
     assert_eq!(
-        engine.lock().state().pairing_room.as_deref(),
-        Some("!pair-old"),
+        super::core::test_support::pairing_rooms(engine.lock().state()),
+        ["!pair-old"],
         "the old room stays persisted until its leave succeeds"
     );
     // the next tick retries the persisted leave and it succeeds
@@ -4387,7 +4400,7 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
         "the old pairing room was left on the retry: {:?}",
         transport.left()
     );
-    assert!(engine.lock().state().pairing_room.is_none());
+    assert!(engine.lock().state().pairing_rooms.is_empty());
     assert_eq!(engine.lock().pairing_live_room(), None);
     rt.shutdown();
     let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;

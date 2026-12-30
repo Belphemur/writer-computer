@@ -64,6 +64,7 @@ mod secret_confirm;
 mod secret_consumers;
 mod secret_entry;
 pub mod serve;
+mod settings_snapshot;
 pub mod skills_edit;
 pub mod skills_run;
 pub mod skills_script;

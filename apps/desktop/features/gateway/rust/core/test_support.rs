@@ -1361,6 +1361,22 @@ impl Harness {
     }
 }
 
+/// What a room gets from a pairing in a direct chat, and the one place the welcome is spelled out.
+pub fn paired_and_welcome() -> Vec<String> {
+    vec![
+        "Paired.".to_string(),
+        format!(
+            "Welcome to Writer. Commands work once your device is verified.\n\n{}",
+            super::commands::help_text(true)
+        ),
+    ]
+}
+
+/// The pairing rooms the bot has not left yet, in order.
+pub fn pairing_rooms(state: &super::store::GatewayState) -> Vec<&str> {
+    state.pairing_rooms.iter().map(String::as_str).collect()
+}
+
 /// Standard sample pairing: issue a code, join the pairing room and consume it, leaving
 /// `@alice` allowed with `!ctrl` as her control room. Returns the pairing code.
 pub fn pair_alice(h: &mut Harness, now: u64) -> String {
@@ -1449,7 +1465,7 @@ pub fn bare_host_with(
     }
     let host =
         crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
-    host.start_features(crate::features::Boot::none());
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, root).unwrap();
     host
 }

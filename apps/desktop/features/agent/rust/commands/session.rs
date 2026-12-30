@@ -21,6 +21,7 @@ use crate::agent::session::{Sink, StartedIds};
 use crate::agent::start_assembly::{assemble_start, StartInput};
 use crate::commands::blocking;
 use crate::error::AppError;
+use crate::features::{host_text, TauriHost};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,7 +40,12 @@ fn sink_for<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Sink {
 /// (or any unknown value) is `auto`.
 fn inject_setting<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> InjectAgentsMd {
     InjectAgentsMd::parse(
-        crate::config::global_string(app, label, "agent.inject-agents-md").as_deref(),
+        host_text(
+            &TauriHost::for_workspace(app),
+            label,
+            "agent.inject-agents-md",
+        )
+        .as_deref(),
     )
 }
 
@@ -117,8 +123,13 @@ pub async fn agent_detect_binary<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<AgentBinaryInfo, AppError> {
-    let override_path = binary_override
-        .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
+    let override_path = binary_override.or_else(|| {
+        host_text(
+            &TauriHost::for_workspace(&app),
+            webview.label(),
+            "agent.binary-path",
+        )
+    });
     let sessions = super::super::sessions(&app)?;
     let spawner = sessions.spawner();
     let injected = sessions
@@ -147,16 +158,25 @@ pub async fn agent_list_models<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<AgentModel>, AppError> {
     let label = webview.label().to_string();
+    let root = root_of(&app, &webview).ok();
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let backend = sessions
             .backend_for(backend.as_deref())
             .map_err(AppError::from)?;
-        let override_path =
-            crate::config::global_string(&app, &label, backend.ops().binary_setting());
+        let override_path = host_text(
+            &TauriHost::for_workspace(&app),
+            &label,
+            backend.ops().binary_setting(),
+        );
         let data_dir = app.path().app_data_dir().ok();
         sessions
-            .list_models(&backend, override_path.as_deref(), data_dir.as_deref())
+            .list_models(
+                &backend,
+                override_path.as_deref(),
+                data_dir.as_deref(),
+                root.as_deref().map(|root| (label.as_str(), root)),
+            )
             .map_err(AppError::Refused)
     })
     .await
@@ -252,6 +272,7 @@ pub async fn agent_start<R: Runtime>(
                 request,
                 inject_agents_md,
                 cli_dir: launcher_dir(&app),
+                app_data: app.path().app_data_dir().ok(),
                 skills_bundle: skills_bundle(&app),
                 user_skills,
                 denied_skills,

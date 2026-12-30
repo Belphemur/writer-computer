@@ -19,7 +19,7 @@ import { StreamLanguage } from "@codemirror/language";
 import { markdown } from "@codemirror/lang-markdown";
 import { GFM } from "@lezer/markdown";
 import { baseSyntaxHighlights, generalSyntaxHighlights } from "@/lib/prosemark-core/main";
-import { createCodeCopyButton } from "@/lib/code-copy-button";
+import { createCopyButton } from "@/lib/copy-button";
 import { detectPlatform, type Platform } from "@/lib/platform";
 import { wheelFactor } from "@/lib/viewer-zoom";
 import type { RenderError, RenderResult } from "./mermaid-renderer";
@@ -160,7 +160,7 @@ export function mountMermaidCanvas(
   };
 
   if (opts.copySource) {
-    topCluster.append(createCodeCopyButton(opts.copySource, "cm-mermaid-canvas-icon-btn"));
+    topCluster.append(createCopyButton(opts.copySource, "cm-mermaid-canvas-icon-btn"));
   }
 
   if (editingEnabled) {

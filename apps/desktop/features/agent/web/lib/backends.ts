@@ -72,6 +72,10 @@ export const DEFAULT_BACKEND_ID: string = backendsSpec.defaultBackendId;
 /** The backend ids whose chat id doubles as the CLI session id (shared with the Rust fold). */
 export const SESSION_BACKEND_IDS: ReadonlySet<string> = new Set(backendsSpec.sessionBackendIds);
 
+/** What a blank model means to a backend (shared with the headless host's start). */
+const blankModelOf = (id: string): AgentBackendDescriptor["blankModel"] =>
+  backendsSpec.ownDefaultModelIds.includes(id) ? "backend-default" : "first-listed";
+
 /** Claude's model as the shared list row: the effort levels it names, else all of them when it
  *  says it takes effort, else none (an absent `supportsEffort` is no). */
 export const claudeModelRow = (m: AgentModel): BackendModel => ({
@@ -114,15 +118,13 @@ const CLAUDE: AgentBackendDescriptor = {
   minVersion: "2.1.325",
   signIn: { hint: "Run `claude` in a terminal and type /login, then retry.", command: "claude" },
   keys: {
-    binaryPath: "agent.binary-path",
-    model: "agent.model",
-    effort: "agent.effort",
+    ...backendsSpec.claudeKeys,
     disabledModels: "agent.claude.disabled-models",
     customModels: "agent.claude.custom-models",
     tiers: Object.fromEntries(AGENT_TIERS.map((t) => [t, claudeTierSettingKey(t)])),
   },
   modelsSource: "live",
-  blankModel: "backend-default",
+  blankModel: blankModelOf(CLAUDE_BACKEND_ID),
   models: listClaudeModels,
   known: knownClaudeModels,
   chatIdIsSession: SESSION_BACKEND_IDS.has(CLAUDE_BACKEND_ID),
@@ -141,7 +143,7 @@ const CODEX: AgentBackendDescriptor = {
   signIn: { hint: "", command: "codex" },
   keys: { ...CLAUDE.keys, tiers: {} },
   modelsSource: "none",
-  blankModel: "first-listed",
+  blankModel: blankModelOf("codex"),
   chatIdIsSession: SESSION_BACKEND_IDS.has("codex"),
   effortRestarts: false,
 };
@@ -159,7 +161,7 @@ const fromContribution = (c: OwnedAgentBackend): AgentBackendDescriptor => ({
   signIn: c.signIn,
   shellNote: c.shellNote,
   modelsSource: "live",
-  blankModel: "first-listed",
+  blankModel: blankModelOf(c.backendId),
   chatIdIsSession: SESSION_BACKEND_IDS.has(c.backendId),
   effortRestarts: false,
   detect: c.detect,

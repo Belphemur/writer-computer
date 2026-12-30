@@ -95,7 +95,7 @@ pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
-pub use host::{Host, HostKind, TauriHost, HOST_ENV};
+pub use host::{host_list, host_number, host_text, Host, HostKind, TauriHost, HOST_ENV};
 #[cfg(test)]
 pub(crate) use host::{HostGuard, SHIPPED_HOST_PLAN};
 #[allow(unused_imports)]
@@ -1352,7 +1352,7 @@ pub fn default_agent_backend(
     };
     let wanted = host
         .global_setting("agent.default-backend")
-        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .and_then(|v| v.text())
         .unwrap_or_default();
     if !wanted.is_empty() && live.iter().any(|id| id == &wanted) {
         wanted
@@ -1577,6 +1577,10 @@ pub fn cli_off(data_dir: Option<&Path>, id: &str, host: HostKind) -> Option<Off>
 }
 
 fn cli_switch(data_dir: Option<&Path>, manifest: &Manifest) -> bool {
+    // the settings of a host that cannot be read are not the defaults
+    if crate::settings_snapshot::unreadable().is_some() {
+        return false;
+    }
     switch_bool(
         data_dir.and_then(|d| crate::config::read_global_bool(d, &manifest.enabled_key())),
         manifest,

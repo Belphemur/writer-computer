@@ -257,16 +257,35 @@ pub struct GatewayState {
     pub users: BTreeMap<String, String>,
     #[serde(default)]
     pub rooms: BTreeMap<String, String>,
-    /// A pairing room joined by the bot before a restart (issue #121 G21): left on the next
-    /// start so the bot never stays in an orphaned pairing room.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_room: Option<String>,
+    /// Every pairing room the bot joined, or is joining, and has not left (issue #121 G21), until
+    /// its own leave succeeds or it becomes a control room: the bot never stays in an orphaned
+    /// one, and says nothing in it. `pairing_room` with one id is the form of earlier builds.
+    #[serde(
+        default,
+        alias = "pairing_room",
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub pairing_rooms: BTreeSet<String>,
     /// `user_id -> the device they paired with`, dropped when the user leaves the allowlist.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paired_devices: BTreeMap<String, PairedDevice>,
     /// `(user, device)` whose pairing trust is still to be taken back: kept until it is.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub forget_devices: BTreeSet<(String, String)>,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<String>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Rooms {
+        One(Option<String>),
+        Many(BTreeSet<String>),
+    }
+    Ok(match serde::Deserialize::deserialize(d)? {
+        Rooms::One(room) => room.into_iter().collect(),
+        Rooms::Many(rooms) => rooms,
+    })
 }
 
 impl GatewayState {

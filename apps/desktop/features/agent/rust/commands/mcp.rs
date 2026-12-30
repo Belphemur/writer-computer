@@ -9,8 +9,8 @@ use crate::agent::backend::{Backend, HelperCtx};
 use crate::agent::mcp_menu::{McpMenu, Snapshot, Switches};
 use crate::agent::session::AgentSessions;
 use crate::commands::blocking;
-use crate::config;
 use crate::error::AppError;
+use crate::features::{host_list, host_text, TauriHost};
 use std::path::Path;
 use tauri::{Runtime, Webview};
 
@@ -24,7 +24,11 @@ fn with_ctx<R: Runtime, T>(
     root: &Path,
     f: impl FnOnce(&HelperCtx<'_>) -> T,
 ) -> Option<T> {
-    let override_path = config::global_string(app, label, backend.ops().binary_setting());
+    let override_path = host_text(
+        &TauriHost::for_workspace(app),
+        label,
+        backend.ops().binary_setting(),
+    );
     let spawner = sessions.spawner();
     let program = backend.ops().find(&spawner, override_path.as_deref())?;
     let injected = sessions.ports().credentials().injected_env_for(backend.id);
@@ -69,7 +73,10 @@ pub async fn agent_mcp_servers<R: Runtime>(
         } else {
             sessions.mcp().snapshot(backend.id, &root)
         };
-        let switches = Switches::new(&spec, config::global_list(&app, &label, spec.setting));
+        let switches = Switches::new(
+            &spec,
+            host_list(&TauriHost::for_workspace(&app), &label, spec.setting),
+        );
         log::debug!(target: "agent", "agent: mcp menu, {} servers", snap.servers.len());
         Ok(Some(McpMenu::build(backend.id, &spec, &switches, &snap)))
     })

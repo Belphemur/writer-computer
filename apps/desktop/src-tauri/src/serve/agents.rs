@@ -717,8 +717,8 @@ mod tests {
     struct PolicyOps(VersionPolicy);
 
     impl crate::agent::backend::BackendOps for PolicyOps {
-        fn binary_setting(&self) -> &'static str {
-            "agent.fake.binary-path"
+        fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+            crate::agent::backend::SettingKeys::of_a_test()
         }
         fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
             None

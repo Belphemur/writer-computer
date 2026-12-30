@@ -315,6 +315,7 @@ fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
         add_dirs: Vec::new(),
         agents: None,
         cli_dir: None,
+        app_data: None,
         memory_dir: None,
         mcp: None,
         skills: Vec::new(),

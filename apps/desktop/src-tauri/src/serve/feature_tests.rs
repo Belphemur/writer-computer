@@ -9,8 +9,8 @@ use crate::cli::{Env, Outcome, EXIT_FAIL, EXIT_OK};
 use crate::config::{ConfigValue, Settings};
 use crate::control::commands::ControlHost;
 use crate::features::host::Host as FeatureHost;
-use crate::features::scope::{Kind, Spawner};
-use crate::features::{lifecycle, Boot, HostGuard, HostKind, SHIPPED_HOST_PLAN};
+use crate::features::scope::{FeatureScope, Kind, Spawner};
+use crate::features::{lifecycle, HostGuard, HostKind, SHIPPED_HOST_PLAN};
 use crate::managed_skills::Bundle;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,11 @@ pub(super) struct Served {
     pub(super) data: PathBuf,
     pub(super) root: PathBuf,
     pub(super) dir: Arc<tempfile::TempDir>,
+pub(crate) struct Served {
+    pub(crate) host: ServeHost,
+    pub(crate) data: PathBuf,
+    pub(crate) root: PathBuf,
+    _dir: tempfile::TempDir,
     // what a host's features set for the whole process
     _icons: parking_lot::MutexGuard<'static, ()>,
     _device: crate::device::GlobalsGuard,
@@ -38,6 +43,16 @@ pub(super) struct Served {
 
 impl Served {
     fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        Self::over(true, |_| {})
+    }
+
+    /// A host in the container (with its agents' own identity and folders) or on a bare machine;
+    /// `before` prepares the data folder it starts over.
+    pub(crate) fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
+        let icons = crate::icons::TEST_SWITCH.lock();
+        let device = crate::device::GlobalsGuard::new();
+        let kind = HostGuard::host();
         let dir = crate::spawn_identity::tests_support::host_test_tempdir();
         let vault = dir.path().join("vault");
         std::fs::create_dir_all(vault.join("Projects")).unwrap();
@@ -69,16 +84,20 @@ impl Served {
         let identity = crate::spawn_identity::tests_support::identity_for_current_user(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         crate::control::identity::load_or_create(&data).unwrap();
-        let settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
+        before(&data);
+        let mut settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
+        let boot = crate::features::boot(&data, &mut settings);
         let host = ServeHost::with_spawn_identity_for_tests(
             data.clone(),
             root.clone(),
             settings,
             secrets,
             Some(identity),
+            None,
+            container.then_some(identity),
         )
         .unwrap();
-        host.start_features(Boot::none());
+        host.start_features(boot).unwrap();
         // open means scanned, as the host's own readiness does
         let (_, opened) = crate::workspace::open_host_tracked(&host, SERVE_LABEL, &root).unwrap();
         opened
@@ -143,6 +162,27 @@ impl Served {
     /// `writer <line>` in the agent's shell, with the host's own data folder.
     pub(super) fn shell(&self, line: &[&str]) -> Outcome {
         let env = Env::for_tests(Some(self.data.clone()));
+    /// The environment of a chat's process, and so of its shell: made by the function every
+    /// backend's process gets it from, on a spawner made as the lifecycle makes an agent feature's.
+    pub(crate) fn child_env(&self) -> Vec<(String, String)> {
+        let scope = lifecycle::for_agents(FeatureScope::new("a-chat", None), &self.host);
+        let bin = self.data.with_file_name("bin");
+        crate::agent::env::for_chat(&scope.spawner(), &[], Some(&bin), &self.root)
+    }
+
+    /// The copy of the settings that environment names.
+    fn published(&self) -> PathBuf {
+        let env = self.child_env();
+        let named = env
+            .iter()
+            .find(|(k, _)| k == crate::settings_snapshot::SNAPSHOT_ENV);
+        PathBuf::from(&named.unwrap().1)
+    }
+
+    /// `writer <line>` in the agent's shell: a process with that environment and nothing else.
+    fn shell(&self, line: &[&str]) -> Outcome {
+        let (env, _settings) = Env::for_child(&self.child_env());
+        assert_ne!(env.data_dir().unwrap(), self.data, "the host's is private");
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         crate::cli::execute(&argv, &self.root, &env)
     }
@@ -180,15 +220,26 @@ impl Served {
             .map(crate::cli::cmd_app::wire_to_json)
     }
 
-    fn set(&self, key: &str, value: ConfigValue) {
+    /// The gate of a chat of this host, as the host itself asks it.
+    pub(crate) fn chat_gate(&self) -> crate::agent::shell_gate::ShellGate {
+        let source = crate::agent::shell_gate::OriginGateSource {
+            inner: self.host.gate_source(),
+            origin: crate::agent::session::SessionOrigin::HostGateway,
+        };
+        let (root, cwd) = (self.root.clone(), self.root.clone());
+        crate::agent::shell_gate::ShellGate::new(Arc::new(source), root, cwd, false, Vec::new())
+    }
+
+    pub(crate) fn set(&self, key: &str, value: ConfigValue) {
         self.host.write_global_setting(key, value).unwrap();
     }
 
     pub(super) fn switch(&self, id: &str, on: bool) {
+    pub(crate) fn switch(&self, id: &str, on: bool) {
         self.set(&format!("features.{id}.enabled"), ConfigValue::Bool(on));
     }
 
-    fn read(&self, rel: &str) -> String {
+    pub(crate) fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.root.join(rel)).unwrap()
     }
 
@@ -209,6 +260,7 @@ impl Drop for Served {
 }
 
 pub(super) fn wait_for(what: &str, cond: impl Fn() -> bool) {
+pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !cond() {
         assert!(Instant::now() < end, "timed out: {what}");
@@ -373,6 +425,189 @@ fn a_switch_turns_each_feature_off_and_on_again_on_the_host() {
         s.ok(tool, args);
     }
     assert_eq!(s.info()["features"], json!(SHIPPED_HOST_PLAN));
+}
+
+/// A setting the host writes is what the next command in the shell follows, in the container and on
+/// a bare machine, whatever a config file in the child's own folder says.
+#[test]
+fn the_agents_shell_follows_the_hosts_settings_and_not_a_file_of_its_own() {
+    for container in [true, false] {
+        let s = Served::over(container, |_| {});
+        let (child, _settings) = Env::for_child(&s.child_env());
+        let own = child.data_dir().unwrap();
+        if container {
+            // the agent's folder is a made-up one there; on a bare machine it is the user's own
+            std::fs::create_dir_all(&own).unwrap();
+            let planted = "tasks.inbox = Planted.md\nfeatures.lint.enabled = true\n";
+            std::fs::write(own.join("config"), planted).unwrap();
+        }
+        s.set("tasks.inbox", ConfigValue::String("Inbox.md".into()));
+        s.switch("lint", false);
+        let read = |key: &str| crate::config::read_global_value(&own, key);
+        assert_eq!(
+            read("tasks.inbox"),
+            Some(ConfigValue::String("Inbox.md".into()))
+        );
+        assert_eq!(
+            read("features.lint.enabled"),
+            Some(ConfigValue::Bool(false))
+        );
+        assert_eq!(read("tasks.no-such"), None);
+        if container {
+            let out = s.shell(&["task:add", "text=Water the plants"]);
+            assert_eq!(out.code, EXIT_OK, "{}", out.stderr);
+            assert!(s.read("Inbox.md").contains("Water the plants"));
+            assert!(!s.root.join("Planted.md").exists());
+            let out = s.shell(&["lint", "path=Words.md"]);
+            assert_eq!(
+                (out.code, out.stderr.as_str()),
+                (
+                    EXIT_FAIL,
+                    "writer: lint: the lint feature is turned off (features.lint.enabled); only the server's owner can turn it on, in its config file\n"
+                )
+            );
+        }
+    }
+}
+
+/// Settings that cannot be read are not the defaults: every command is refused, a core one too, no
+/// tool is offered, and the next write of a setting brings them back.
+#[test]
+fn a_copy_of_the_settings_that_cannot_be_read_refuses_every_command() {
+    let s = Served::new();
+    let copy = s.published();
+    let refused = |line: &[&str]| {
+        let out = s.shell(line);
+        let why = "the Writer server's settings cannot be read, so nothing was run";
+        assert_eq!(out.code, EXIT_FAIL, "{line:?}");
+        assert!(out.stdout.is_empty(), "{line:?}");
+        assert_eq!(out.stderr, format!("writer: {}: {why}\n", line[0]));
+    };
+    for broken in [
+        Some("{oops"),
+        Some("{}"),
+        Some(""),
+        Some(r#"{"version":2,"settings":{}}"#),
+        None,
+    ] {
+        match broken {
+            Some(text) => std::fs::write(&copy, text).unwrap(),
+            None => std::fs::remove_file(&copy).unwrap(),
+        }
+        refused(&["lint", "path=Words.md"]);
+        refused(&["read", "path=Words.md"]);
+        let (env, _settings) = Env::for_child(&s.child_env());
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let reply = crate::cli::mcp::handle_in_band(&list, &s.root, &env, "").unwrap();
+        assert_eq!(reply["result"]["tools"], json!([]));
+        assert!(!crate::features::cli_enabled(&s.data, "lint"));
+    }
+    s.set("tasks.inbox", ConfigValue::String("Inbox.md".into()));
+    assert_eq!(s.shell(&["read", "path=Words.md"]).code, EXIT_OK);
+    // a child the host names no copy to knows nothing either
+    let mut vars = s.child_env();
+    vars.retain(|(k, _)| k != crate::settings_snapshot::SNAPSHOT_ENV);
+    let (env, _settings) = Env::for_child(&vars);
+    let line = ["read".to_string(), "path=Words.md".to_string()];
+    assert_eq!(crate::cli::execute(&line, &s.root, &env).code, EXIT_FAIL);
+}
+
+/// The agent may read the copy: settings both hosts know, no secret, and nothing of the gateway's.
+#[test]
+fn the_copy_of_the_settings_holds_settings_only() {
+    let s = Served::new();
+    let secret = "sentinel-Zp42";
+    let secrets = crate::serve::secrets::FileBackend::new(s.data.join("secrets.json"));
+    crate::plugin_secrets::PluginSecrets::new(Box::new(secrets))
+        .feature_set("features.git.token", secret)
+        .unwrap();
+    s.set(
+        "gateway.homeserver",
+        ConfigValue::String("https://m.example".into()),
+    );
+    s.set("tasks.inbox", ConfigValue::String("Inbox.md".into()));
+    let text = std::fs::read_to_string(s.published()).unwrap();
+    assert!(text.contains("Inbox.md"));
+    // the failure names the position, never the value: the first one stands for a secret
+    for (nth, absent) in [
+        secret,
+        "m.example",
+        "gateway.homeserver",
+        "gateway.allowlist",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!text.contains(absent), "value {nth} is in the copy");
+    }
+    let copy: Value = serde_json::from_str(&text).unwrap();
+    let schema = crate::config::settings_schema_with(HostKind::Host);
+    for key in copy["settings"].as_object().unwrap().keys() {
+        assert!(schema.iter().any(|d| d.key == *key), "{key}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(s.published())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o640);
+    }
+}
+
+/// A host whose last run died in a feature starts without it: `boot` turns the switch off before
+/// the settings are applied, so the feature, its core state and its commands are all off.
+#[test]
+fn a_feature_the_last_run_crashed_in_is_off_from_the_start() {
+    let s = Served::over(true, |data| {
+        crate::features::recovery::Files::new(data).write_inside(
+            &crate::features::recovery::Marker {
+                id: "icons".into(),
+                boundary: "setup".into(),
+                pid: std::process::id().wrapping_add(100_000),
+                at: 1,
+                setting: None,
+                run: "previous-run".into(),
+            },
+        );
+    });
+    let features = s.host.features().unwrap();
+    let started = lifecycle::started_ids(&features);
+    let mut rest = SHIPPED_HOST_PLAN.to_vec();
+    rest.retain(|id| *id != "icons");
+    assert_eq!(started, rest);
+    assert!(!crate::icons::enabled(), "its core state is off");
+    let off = "the icons feature is turned off";
+    let err = s.call("icon_get", json!({"path":"Words.md"})).unwrap_err();
+    assert!(err.contains(off), "{err}");
+    let out = s.shell(&["icon:get", "path=Words.md"]);
+    assert!(out.stderr.contains(off), "{}", out.stderr);
+}
+
+/// The agent can make a file as large as it likes without filling the disk; the host does not read
+/// it into memory for any command that names it.
+#[test]
+fn a_huge_file_is_refused_by_every_command_that_reads_one() {
+    let s = Served::new();
+    for (tool, name) in [
+        ("lint", "Huge.md"),
+        ("lint_fix", "Huge.md"),
+        ("check", "Huge.md"),
+        ("base_query", "Huge.base"),
+        ("chart_read", "Huge.chart"),
+        ("excalidraw_read", "Huge.excalidraw"),
+    ] {
+        let file = std::fs::File::create(s.root.join(name)).unwrap();
+        file.set_len(crate::code_files::max_read_bytes() + 1)
+            .unwrap();
+        let err = s.call(tool, json!({"path":name})).unwrap_err();
+        assert!(err.contains("large"), "{tool}: {err}");
+    }
+    let err = s
+        .call("task_edit", json!({"ref":"Huge.md:1","status":"done"}))
+        .unwrap_err();
+    assert!(err.contains("large"), "{err}");
 }
 
 /// Drawing an image takes a window: refused in words on both routes and not offered as a tool, and

@@ -130,10 +130,55 @@ pub struct ForgetCtx<'a> {
     pub session_id: &'a str,
 }
 
+/// The settings a backend reads for its program and the model and effort of a new chat. Data the
+/// web reads too: Claude's in `shared/agent-backends.json`, a feature's in its own folder.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingKeys {
+    /// The user's own path to the program.
+    pub binary_path: String,
+    pub model: String,
+    pub effort: String,
+}
+
+impl SettingKeys {
+    /// A backend's own data file (compiled in).
+    pub fn parse(json: &str) -> Self {
+        serde_json::from_str(json).expect("a backend's setting keys are valid")
+    }
+
+    /// The keys of a backend a test brings.
+    #[cfg(test)]
+    pub fn of_a_test() -> &'static SettingKeys {
+        static KEYS: std::sync::LazyLock<SettingKeys> = std::sync::LazyLock::new(|| SettingKeys {
+            binary_path: "agent.fake.binary-path".into(),
+            model: "agent.fake.model".into(),
+            effort: "agent.fake.effort".into(),
+        });
+        &KEYS
+    }
+}
+
+/// Where the model list of a backend is asked.
+pub struct ModelsCtx<'a> {
+    pub spawner: &'a Spawner,
+    pub program: &'a Path,
+    /// The window and its vault root (canonical), for a backend that keeps a server per window and
+    /// vault; `None` with no vault open.
+    pub vault: Option<(&'a str, &'a Path)>,
+    /// Credential variables injected by the host's `CredentialsPort` (empty on the desktop).
+    pub injected_env: &'a [(String, String)],
+}
+
 /// Everything about a backend that touches its program.
 pub trait BackendOps: Send + Sync {
+    /// The settings this backend is started with.
+    fn setting_keys(&self) -> &'static SettingKeys;
+
     /// The setting that holds the user's own path to the program (`agent.binary-path`).
-    fn binary_setting(&self) -> &'static str;
+    fn binary_setting(&self) -> &'static str {
+        &self.setting_keys().binary_path
+    }
 
     /// The program alone, without any probe. Blocking (login shell). `spawner` supplies the host
     /// program directories (`/data/agents/bin`) when it carries a spawn identity.
@@ -198,14 +243,16 @@ pub trait BackendOps: Send + Sync {
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String>;
 
     /// The models the program says it can run, asked once with no chat and no turn. Blocking.
-    /// A backend with a list of its own elsewhere (a server) leaves the default.
-    fn models(
-        &self,
-        _spawner: &Spawner,
-        _program: &Path,
-        _injected: &[(String, String)],
-    ) -> Result<Vec<AgentModel>, ModelsFailure> {
+    /// The whole list, whatever is switched off: it is kept (`model_cache`), and what is offered
+    /// from it is asked at each use ([`BackendOps::refuse_model`]).
+    fn models(&self, _ctx: &ModelsCtx<'_>) -> Result<Vec<AgentModel>, ModelsFailure> {
         Err(ModelsFailure::NotListed)
+    }
+
+    /// Why a chat of the window `label` may not run on the model `id` (the user switched it off);
+    /// `None` when it may. Reads the settings now.
+    fn refuse_model(&self, _label: &str, _id: &str) -> Option<String> {
+        None
     }
 
     /// The one-shot call behind the automatic title; `None` when this backend cannot make one.
@@ -252,6 +299,13 @@ impl Backend {
         self.roles.tool_table()
     }
 
+    /// Whether a chat with no model named runs on a default of the program's own; any other backend
+    /// takes the first model switched on (shared with the web, `shared/agent-backends.json`).
+    pub fn blank_is_own_default(&self) -> bool {
+        let shared = super::chat_fold::agent_backends();
+        shared.own_default_model_ids.iter().any(|id| id == self.id)
+    }
+
     pub fn ops(&self) -> &dyn BackendOps {
         &*self.ops
     }
@@ -282,8 +336,8 @@ pub(crate) const FAKE_SWITCHES: SwitchSpec = SwitchSpec {
 struct ClaudeOps;
 
 impl BackendOps for ClaudeOps {
-    fn binary_setting(&self) -> &'static str {
-        "agent.binary-path"
+    fn setting_keys(&self) -> &'static SettingKeys {
+        &super::chat_fold::agent_backends().claude_keys
     }
 
     fn find(&self, spawner: &Spawner, override_path: Option<&str>) -> Option<PathBuf> {
@@ -344,23 +398,18 @@ impl BackendOps for ClaudeOps {
 
     /// The `initialize` answer of a one-shot process in the temp folder (no chat, no turn, no
     /// project or user setting files): its `models`.
-    fn models(
-        &self,
-        spawner: &Spawner,
-        program: &Path,
-        injected: &[(String, String)],
-    ) -> Result<Vec<AgentModel>, ModelsFailure> {
+    fn models(&self, ctx: &ModelsCtx<'_>) -> Result<Vec<AgentModel>, ModelsFailure> {
         // the answer is the first line: a program that answers and then does not end still gave
         // the list (its exit status says nothing)
         let stdout = binary::run_capture_partial(
-            spawner,
-            program,
+            ctx.spawner,
+            ctx.program,
             &build_models_args(),
             &std::env::temp_dir(),
             Some(&encode_models_request()),
             MODELS_TIMEOUT,
             MODELS_MAX_BYTES,
-            injected,
+            ctx.injected_env,
         )
         .ok_or(ModelsFailure::Failed)?;
         parse_models(&stdout)
@@ -408,6 +457,15 @@ pub fn claude_shared() -> Arc<Backend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ctx_of<'a>(spawner: &'a Spawner, program: &'a Path) -> ModelsCtx<'a> {
+        ModelsCtx {
+            spawner,
+            program,
+            vault: None,
+            injected_env: &[],
+        }
+    }
 
     #[test]
     fn a_name_finds_the_model_the_web_side_finds() {
@@ -562,7 +620,7 @@ mod tests {
         ]);
         let program = fake_models_program(dir.path(), &answer_line(rows), false);
         let models = ClaudeOps
-            .models(&Spawner::detached(), &program, &[])
+            .models(&ctx_of(&Spawner::detached(), &program))
             .unwrap();
         let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["default", "fable"]);
@@ -584,7 +642,7 @@ mod tests {
         .to_string();
         let program = fake_models_program(dir.path(), &none, false);
         assert_eq!(
-            ClaudeOps.models(&Spawner::detached(), &program, &[]),
+            ClaudeOps.models(&ctx_of(&Spawner::detached(), &program)),
             Err(ModelsFailure::NotListed)
         );
     }
@@ -597,7 +655,7 @@ mod tests {
         let program = fake_models_program(dir.path(), "", true);
         let began = std::time::Instant::now();
         assert_eq!(
-            ClaudeOps.models(&Spawner::detached(), &program, &[]),
+            ClaudeOps.models(&ctx_of(&Spawner::detached(), &program)),
             Err(ModelsFailure::Failed)
         );
         assert!(began.elapsed() < std::time::Duration::from_secs(10));
@@ -619,7 +677,7 @@ mod tests {
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         let program = fake_models_program(dir.path(), &answer_line(rows), true);
         let models = ClaudeOps
-            .models(&Spawner::detached(), &program, &[])
+            .models(&ctx_of(&Spawner::detached(), &program))
             .unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "opus");
@@ -653,7 +711,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let began = std::time::Instant::now();
         let models = ClaudeOps
-            .models(&Spawner::detached(), &program, &[])
+            .models(&ctx_of(&Spawner::detached(), &program))
             .unwrap();
         assert_eq!(models.len(), 1);
         assert!(
@@ -693,11 +751,9 @@ mod tests {
         let spawner = Spawner::detached();
         let got = super::super::model_cache::ask_and_keep(
             &ClaudeOps,
-            &spawner,
-            &program,
+            &ctx_of(&spawner, &program),
             Some(data.path()),
             "claude",
-            &[],
         )
         .unwrap();
         assert_eq!(got.len(), 1);
@@ -710,11 +766,9 @@ mod tests {
         // a program that cannot answer later leaves the last list in place
         let failed = super::super::model_cache::ask_and_keep(
             &ClaudeOps,
-            &spawner,
-            Path::new("/no/such/claude"),
+            &ctx_of(&spawner, Path::new("/no/such/claude")),
             Some(data.path()),
             "claude",
-            &[],
         );
         assert_eq!(failed, Err(ModelsFailure::Failed));
         assert_eq!(
@@ -725,7 +779,7 @@ mod tests {
 
     #[test]
     fn a_program_that_cannot_start_fails_quietly() {
-        let got = ClaudeOps.models(&Spawner::detached(), Path::new("/no/such/claude"), &[]);
+        let got = ClaudeOps.models(&ctx_of(&Spawner::detached(), Path::new("/no/such/claude")));
         assert_eq!(got, Err(ModelsFailure::Failed));
     }
 
@@ -734,8 +788,8 @@ mod tests {
     fn the_default_is_no_list() {
         struct Bare;
         impl BackendOps for Bare {
-            fn binary_setting(&self) -> &'static str {
-                "x"
+            fn setting_keys(&self) -> &'static SettingKeys {
+                SettingKeys::of_a_test()
             }
             fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
                 None
@@ -772,7 +826,7 @@ mod tests {
             }
         }
         assert_eq!(
-            Bare.models(&Spawner::detached(), Path::new("/x"), &[]),
+            Bare.models(&ctx_of(&Spawner::detached(), Path::new("/x"))),
             Err(ModelsFailure::NotListed)
         );
     }

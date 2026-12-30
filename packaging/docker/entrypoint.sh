@@ -58,8 +58,9 @@ if [ "$group_set" = 0 ]; then
 fi
 
 # Agent-readable artifacts, outside the 0700 data dir. /data/agents itself is traversable by both
-# identities; the agent-owned dirs are 0700 writer-agent, bin is 0775 group writer-agent, and
-# skills is owned writer-host:writer-agent 0755 (files 0644).
+# identities; the agent-owned dirs are 0700 writer-agent, bin is 0775 group writer-agent, skills is
+# owned writer-host:writer-agent 0755 (files 0644), and shared, what Writer writes for the agent to
+# read and never to change, is writer-host:writer-agent 0750 (files 0640, programs 0750).
 step="the agents' folder (/data/agents) could not be prepared"
 install -d -o writer-host -g writer-agent -m 0755 /data/agents
 for dir in claude opencode tmp home; do
@@ -74,6 +75,9 @@ install -d -o writer-host -g writer-agent -m 0755 /data/agents/skills
 chown -R writer-host:writer-agent /data/agents/skills
 find /data/agents/skills -type d -exec chmod 0755 {} +
 find /data/agents/skills -type f -exec chmod 0644 {} +
+install -d -o writer-host -g writer-agent -m 0750 /data/agents/shared
+chown -R writer-host:writer-agent /data/agents/shared
+chmod -R u=rwX,g=rX,o= /data/agents/shared
 # bin belongs to writer-agent, which may have put a folder in the launcher's place: `ln -sfn` would
 # link inside it. `rm -rf` never follows a link.
 rm -rf /data/agents/bin/writer

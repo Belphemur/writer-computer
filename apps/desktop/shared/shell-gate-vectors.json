@@ -4355,7 +4355,7 @@
     "cwd": "/data/vault",
     "home": "/data/agents/home",
     "dataDir": "/data/writer",
-    "agentBinDir": "/data/agents/bin",
+    "launcherDir": "/data/agents/shared/bin",
     "skills": [],
     "networkOn": false,
     "python": true,
@@ -4472,10 +4472,17 @@
       }
     },
     {
-      "name": "host: /data/agents/bin/writer help is the launcher symlink and is allowed",
-      "input": "/data/agents/bin/writer help",
+      "name": "host: /data/agents/shared/bin/writer help is the launcher symlink and is allowed",
+      "input": "/data/agents/shared/bin/writer help",
       "expect": {
         "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a writer in the folder the agent writes is a program like any other",
+      "input": "/data/agents/bin/writer help",
+      "expect": {
+        "kind": "ask"
       }
     },
     {

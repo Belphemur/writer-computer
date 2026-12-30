@@ -178,6 +178,9 @@ pub struct LaunchConfig {
     /// Directory holding the `writer` launcher, put first on the child's PATH (`cli_launcher`);
     /// `None` when there is none.
     pub cli_dir: Option<PathBuf>,
+    /// Writer's app data folder: the memory of the tool routes, the chats' temp folders and what an
+    /// in-process tool reads. `None` when there is none.
+    pub app_data: Option<PathBuf>,
     /// The memory folder of this chat (`agent.memory` = `vault`), created already.
     pub memory_dir: Option<PathBuf>,
     /// Writer's own MCP server for the chat (`mcp_wiring`), `None` without a launcher.

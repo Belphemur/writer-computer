@@ -24,6 +24,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` (DRY > SOLID > KISS) firs
 
 ## Defaults that predict their answers
 
+- **UX first; record the security conflict, then choose the better experience** (maintainer, 2026-12-30: "we should focus on great UX, security matters but UX is paramount and we need to record issue that conflict, but decide on the better UX"; on the server gateway: "it's okay the gateway gets the same access to data as would the desktop client"). When an option gives a better experience and another a narrower security boundary, take the better experience. Write the conflict down in the ADR and the `TODOS.md` review list: the safer option, the risk accepted, what would reduce it later. Never cut, refuse or hide a capability on security grounds alone. The user's own secrets, keys and tokens stay protected, and the hard limits at the end still hold.
 - **Use what the user already has, never a copy of it.** Use their CLI logins (`gh`, `fj`, OpenCode's own logins), git's config for signing, `~/.cargo` and Homebrew tools. Read the secret at the moment of use; never store a second copy.
 - **"Config decides, the rest suggests."** When a system has an explicit setting (git `commit.gpgsign`), follow it. Signals (signed commits in history, a forge that rejects unsigned pushes) only suggest, in the UI.
 - **Fail closed, retry later.** If a step can't be done safely (signing fails, a baseline can't be vouched for), don't do a weaker version: say so and retry or degrade visibly ("listed without a diff", "Signing failed: unlock your key").

@@ -11,19 +11,22 @@ use super::opencode_api::{self as api, CreateSessionBody, GenerateBody, Location
 use super::server::{version_ok, OpencodeServer};
 use super::servers::{delete_session, Servers, PROGRAM};
 use super::transport::{agents_when_loaded, OpencodeTransport, Policy};
-use crate::agent::backend::{Backend, BackendOps, ForgetCtx, HelperCtx, VersionPolicy};
+use crate::agent::backend::{
+    AgentModel, Backend, BackendOps, ForgetCtx, HelperCtx, ModelsCtx, ModelsFailure, SettingKeys,
+    VersionPolicy,
+};
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
 use crate::agent::mcp_menu::SwitchSpec;
 use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
+use crate::features::host_list;
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::Runtime;
 
 /// The id of the backend: the chat note's `writer-chat-backend`, the settings' namespace.
 pub const ID: &str = "opencode";
@@ -55,35 +58,35 @@ impl Default for TitleWaits {
     }
 }
 
-pub struct Driver<R: Runtime> {
-    servers: Arc<Servers<R>>,
+pub struct Driver {
+    servers: Arc<Servers>,
     title_waits: TitleWaits,
 }
 
-impl<R: Runtime> Driver<R> {
+impl Driver {
     /// The policy with the user's switches (models and providers off, read at each use) for the
     /// window `label`: the one rule of a chat's start and of a title call.
     fn switch_policy(&self, label: &str) -> ModePolicy {
-        let (app, window) = (self.servers.app().clone(), label.to_string());
-        let disabled: Disabled =
-            Arc::new(move || crate::config::global_list(&app, &window, DISABLED_MODELS_SETTING));
-        let (app, window) = (self.servers.app().clone(), label.to_string());
-        let providers_off: Disabled = Arc::new(move || {
-            crate::config::global_list(&app, &window, config::PROVIDERS_OFF_SETTING)
-        });
+        let listed = |setting: &'static str| -> Disabled {
+            let (host, window) = (Arc::clone(self.servers.host()), label.to_string());
+            Arc::new(move || host_list(&*host, &window, setting))
+        };
+        let disabled = listed(DISABLED_MODELS_SETTING);
+        let providers_off = listed(config::PROVIDERS_OFF_SETTING);
         ModePolicy::new(adapter::table())
+            .on_host(self.servers.kind())
             .with_disabled(disabled)
             .with_providers_off(providers_off)
     }
 }
 
 /// The backend value the feature answers `agent.backends` with.
-pub fn backend<R: Runtime>(servers: Arc<Servers<R>>) -> Arc<Backend> {
+pub fn backend(servers: Arc<Servers>) -> Arc<Backend> {
     backend_with(servers, TitleWaits::default())
 }
 
 /// [`backend`] whose title calls wait `title_waits`.
-pub fn backend_with<R: Runtime>(servers: Arc<Servers<R>>, title_waits: TitleWaits) -> Arc<Backend> {
+pub fn backend_with(servers: Arc<Servers>, title_waits: TitleWaits) -> Arc<Backend> {
     Arc::new(Backend::new(
         ID,
         &OpencodeAdapter,
@@ -101,9 +104,9 @@ pub fn session_id_ok(id: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
-impl<R: Runtime> BackendOps for Driver<R> {
-    fn binary_setting(&self) -> &'static str {
-        super::servers::BINARY_SETTING
+impl BackendOps for Driver {
+    fn setting_keys(&self) -> &'static SettingKeys {
+        config::setting_keys()
     }
 
     fn find(&self, spawner: &Spawner, override_path: Option<&str>) -> Option<PathBuf> {
@@ -189,6 +192,37 @@ impl<R: Runtime> BackendOps for Driver<R> {
             server,
             Arc::new(policy),
         )))
+    }
+
+    /// The server's models less the ones it has off. The list belongs to the server of a vault, so
+    /// with none open there is no answer.
+    fn models(&self, ctx: &ModelsCtx<'_>) -> Result<Vec<AgentModel>, ModelsFailure> {
+        let failed = |why: &str| {
+            log::warn!(target: "opencode", "opencode: no model list: {why}");
+            ModelsFailure::Failed
+        };
+        let (label, root) = ctx.vault.ok_or_else(|| failed("no vault is open"))?;
+        let rows = self.servers.models(label, root).map_err(|e| failed(&e))?;
+        Ok(rows
+            .into_iter()
+            .filter(|m| m.available)
+            .map(|m| AgentModel {
+                id: m.id,
+                resolves_to: None,
+                label: m.name,
+                description: Some(m.provider),
+                supports_effort: m.reasoning,
+                effort_levels: m.variants,
+            })
+            .collect())
+    }
+
+    /// The rule of a chat's start.
+    fn refuse_model(&self, label: &str, id: &str) -> Option<String> {
+        match ModelRef::parse(id) {
+            Some(model) => self.switch_policy(label).refuse_model(&model),
+            None => Some(format!("{id} is not a model of OpenCode")),
+        }
     }
 
     fn titler<'a>(&self, ctx: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>> {

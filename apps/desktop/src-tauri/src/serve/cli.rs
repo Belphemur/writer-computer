@@ -522,7 +522,10 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         };
     // before a vault opens; a start that was refused above changes nothing in this process
     crate::agent::vault_identity::use_data_dir(&options.data_dir);
-    let features = host.start_features(boot);
+    let features = match host.start_features(boot) {
+        Ok(features) => features,
+        Err(why) => return refuse(options, Some(&host), &why),
+    };
 
     // The control identity (self-signed TLS pair + hostId) exists from first start; a partial or
     // corrupt pair is an error, never a silent rotation.

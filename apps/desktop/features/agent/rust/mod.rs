@@ -33,7 +33,7 @@ use crate::agent::session::{AgentSessions, Timing};
 use crate::cli::registry::CommandSpec;
 use crate::error::AppError;
 use crate::features::scope::{FeatureScope, Kind};
-use crate::features::{self, Feature, Host, InvokeHandler, TauriFeature};
+use crate::features::{self, Feature, Host, InvokeHandler, TauriFeature, TauriHost};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -44,11 +44,11 @@ struct WindowSettings<R: Runtime>(AppHandle<R>);
 
 impl<R: Runtime> SettingsPort for WindowSettings<R> {
     fn list(&self, label: &str, key: &str) -> Vec<String> {
-        crate::config::global_list(&self.0, label, key)
+        features::host_list(&TauriHost::for_workspace(&self.0), label, key)
     }
 
     fn number(&self, label: &str, key: &str) -> Option<f64> {
-        crate::config::global_number(&self.0, label, key)
+        features::host_number(&TauriHost::for_workspace(&self.0), label, key)
     }
 }
 
@@ -681,6 +681,7 @@ mod tests {
             },
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
+            app_data: None,
             skills_bundle: None,
             user_skills: None,
             denied_skills: Vec::new(),

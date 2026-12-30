@@ -928,6 +928,13 @@ impl std::fmt::Debug for CredentialsPutArgs {
     }
 }
 
+/// What `backend` can run changed (its login, its program): its list is asked again at the next use.
+fn forget_models(host: &dyn IpcHost, backend: &str) {
+    if let Some(dir) = host.data_dir() {
+        crate::agent::model_cache::forget(&dir, backend);
+    }
+}
+
 pub struct CredentialsPutCmd;
 
 impl Rpc for CredentialsPutCmd {
@@ -972,6 +979,7 @@ impl Rpc for CredentialsPutCmd {
                         ));
                     }
                 }
+                forget_models(&*host, &args.backend);
                 Ok(EmptyReply {})
             })
             .await
@@ -1079,8 +1087,10 @@ impl Rpc for CredentialsDeleteCmd {
                     host.spawn_identity().as_ref(),
                     secrets,
                     &args.backend,
-                )
-                .map_err(|why| IpcError::new(ErrorCode::Internal, why))?;
+                );
+                // even when it failed part way
+                forget_models(&*host, &args.backend);
+                let note = note.map_err(|why| IpcError::new(ErrorCode::Internal, why))?;
                 Ok(CredentialsDeleteReply {
                     note: note.map(str::to_string),
                 })
@@ -1157,8 +1167,10 @@ impl Rpc for AgentsInstallCmd {
                     host.secrets(),
                     &backend,
                     update,
-                )
-                .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
+                );
+                // even when it failed part way
+                forget_models(&*host, &backend);
+                let version = version.map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 Ok(AgentsInstallReply { version })
             })
             .await

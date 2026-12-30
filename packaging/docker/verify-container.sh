@@ -241,6 +241,15 @@ assert_skills_modes() {
   [ -z "$skills_wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $skills_wrong_modes"
 }
 
+# What the agent reads and never changes: 0750 folders, files 0640 or (a program) 0750, so nothing is
+# writable by its group or open to anyone else. `assert_shared_modes <dir> [command prefix...]`.
+assert_shared_modes() {
+  shared_dir="$1"
+  shift
+  shared_wrong_modes=$("$@" find "$shared_dir" -type f ! -perm 0640 ! -perm 0750; "$@" find "$shared_dir" -type d ! -perm 0750)
+  [ -z "$shared_wrong_modes" ] || fail "shared folder modes differ from 0640/0750 files / 0750 dirs: $shared_wrong_modes"
+}
+
 if [ "${1:-}" = "--self-check" ]; then
   good_host='Name:	writer
 Uid:	1001	1001	1001	1001
@@ -337,6 +346,29 @@ $good_opencode"
   fi
   chmod 0755 "$skills_tmp/sub"
   assert_skills_modes "$skills_tmp"
+  shared_tmp="$skills_tmp/shared"
+  mkdir -p "$shared_tmp/bin"
+  printf 'rules\n' > "$shared_tmp/rules.json"
+  printf '#!/bin/sh\n' > "$shared_tmp/bin/shell"
+  chmod 0750 "$shared_tmp" "$shared_tmp/bin" "$shared_tmp/bin/shell"
+  chmod 0640 "$shared_tmp/rules.json"
+  assert_shared_modes "$shared_tmp"
+  while read -r mode back name; do
+    chmod "$mode" "$shared_tmp/$name"
+    if (assert_shared_modes "$shared_tmp") 2>/dev/null; then
+      fail "self-check: a shared $name of mode $mode passed"
+    fi
+    chmod "$back" "$shared_tmp/$name"
+  done <<'MODES'
+0660 0640 rules.json
+0644 0640 rules.json
+0600 0640 rules.json
+0770 0750 bin
+0755 0750 bin
+0700 0750 bin
+0755 0750 bin/shell
+MODES
+  assert_shared_modes "$shared_tmp"
   # L7: the probe the fake agent CLIs run (`$PROBE_FN`, written into both scripts) executes the
   # target (a crashing or non-executable target fails) and reads one SKILL.md (an unreadable or
   # missing one fails). The fixtures call the exact snippet written into the container scripts.
@@ -489,7 +521,9 @@ ok "no file capabilities on writer binaries or /data/agents"
   fail "/data/agents/bin ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/bin)"
 [ "$(host_exec stat -c '%u %g %a' /data/agents/skills)" = "1001 1000 755" ] ||
   fail "/data/agents/skills ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/skills)"
-ok "/data layout: host 0700, vault owner kept and group-writable, agent bin 0775, skills 0755"
+[ "$(host_exec stat -c '%u %g %a' /data/agents/shared)" = "1001 1000 750" ] ||
+  fail "/data/agents/shared ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/shared)"
+ok "/data layout: host 0700, vault owner kept and group-writable, agent bin 0775, skills 0755, shared 0750"
 
 # 4. /data/writer is untraversable by writer-agent (EACCES, not just an absent file).
 if out=$(agent_exec sh -c 'ls /data/writer' 2>&1); then
@@ -510,6 +544,22 @@ agent_exec /data/agents/bin/writer --version >/dev/null ||
   fail "/data/agents/bin/writer could not be executed by writer-agent"
 assert_skills_modes /data/agents/skills host_exec
 ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
+
+# 5b. What the host writes in the shared folder, the agent reads and cannot change.
+host_exec sh -c 'umask 0027 && echo rules > /data/agents/shared/verify.json'
+[ "$(agent_exec cat /data/agents/shared/verify.json)" = "rules" ] ||
+  fail "writer-agent cannot read a file of /data/agents/shared"
+for change in 'echo x >> /data/agents/shared/verify.json' 'rm -f /data/agents/shared/verify.json' \
+  'echo x > /data/agents/shared/new.json' 'chmod 0777 /data/agents/shared'; do
+  if agent_exec sh -c "$change" 2>/dev/null; then
+    fail "writer-agent could change /data/agents/shared: $change"
+  fi
+done
+agent_exec sh -c 'head -c 1 /data/agents/shared/host-settings.json >/dev/null' ||
+  fail "writer-agent cannot read the server's settings in /data/agents/shared"
+assert_shared_modes /data/agents/shared host_exec
+host_exec rm -f /data/agents/shared/verify.json
+ok "agent reads /data/agents/shared and changes nothing in it"
 
 # 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/Git/token for every spawn.
 # OpenCode is there from the start; Claude is installed over the control channel (step 8) by the

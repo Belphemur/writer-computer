@@ -18,6 +18,7 @@ use crate::agent::title;
 use crate::commands::blocking;
 use crate::error::AppError;
 use crate::features;
+use crate::features::{host_text, TauriHost};
 use crate::state::AppState;
 #[cfg(test)]
 use crate::state::WorkspaceState;
@@ -655,8 +656,11 @@ pub async fn agent_regenerate_title<R: Runtime>(
         let Ok(backend) = sessions.backend_for(note_backend.as_deref()) else {
             return refused(RegenerateRefusal::Unavailable);
         };
-        let override_path =
-            crate::config::global_string(&app, &label, backend.ops().binary_setting());
+        let override_path = host_text(
+            &TauriHost::for_workspace(&app),
+            &label,
+            backend.ops().binary_setting(),
+        );
         let spawner = sessions.spawner();
         let Some(program) = backend.ops().find(&spawner, override_path.as_deref()) else {
             return refused(RegenerateRefusal::NoBinary);
@@ -740,8 +744,11 @@ pub async fn agent_branch_summary<R: Runtime>(
         let spawner = sessions.spawner();
         let backend = sessions.backend_for(note_backend.as_deref()).ok();
         let program = backend.as_ref().and_then(|b| {
-            let override_path =
-                crate::config::global_string(&app, &label, b.ops().binary_setting());
+            let override_path = host_text(
+                &TauriHost::for_workspace(&app),
+                &label,
+                b.ops().binary_setting(),
+            );
             b.ops().find(&spawner, override_path.as_deref())
         });
         let injected = backend
@@ -1040,8 +1047,8 @@ mod tests {
     struct Recorder(Arc<Mutex<Vec<String>>>);
 
     impl BackendOps for Recorder {
-        fn binary_setting(&self) -> &'static str {
-            "agent.fake.binary-path"
+        fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+            crate::agent::backend::SettingKeys::of_a_test()
         }
         fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
             None
