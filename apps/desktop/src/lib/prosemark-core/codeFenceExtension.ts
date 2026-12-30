@@ -4,7 +4,7 @@ import { type EditorState, RangeSetBuilder } from "@codemirror/state";
 import type { DecorationSet } from "@codemirror/view";
 import { WidgetType } from "@codemirror/view";
 import { type Extension } from "@codemirror/state";
-import { createCodeCopyButton } from "@/lib/code-copy-button";
+import { createCopyButton } from "@/lib/copy-button";
 import { isFrontmatterNode } from "./markdown/frontmatter";
 import { codeBlockText } from "./codeBlockText";
 import {
@@ -126,7 +126,7 @@ class CodeCopyWidget extends WidgetType {
     slot.setAttribute("contenteditable", "false");
     if (this.active) slot.classList.add(CODE_COPY_VISIBLE_CLASS);
     slot.append(
-      createCodeCopyButton(() => {
+      createCopyButton(() => {
         const line = view.state.doc.lineAt(view.posAtDOM(slot));
         const block = codeBlockAt(view.state, line.to);
         return block && block.from <= line.to ? codeBlockText(view.state, block) : "";

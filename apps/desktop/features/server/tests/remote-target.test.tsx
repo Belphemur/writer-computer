@@ -260,9 +260,10 @@ describe("a machine that is checked", () => {
     for (const part of ["does not know", "Connect once", "Host key verification failed."]) {
       expect(row.textContent).toContain(part);
     }
-    const copy = Array.from(row.querySelectorAll("button")).find((b) => b.textContent === "Copy")!;
-    act(() => copy.click());
+    const copy = row.querySelector<HTMLButtonElement>("button[aria-label='Copy command']")!;
+    await act(async () => copy.click());
     expect(copyText).toHaveBeenCalledWith("ssh me@homeserver");
+    expect(copy.title).toBe("Copied");
     await check();
     expect(ipc.remoteCheck).toHaveBeenCalledTimes(2);
     expect(states()).toEqual(Array(5).fill("waiting"));

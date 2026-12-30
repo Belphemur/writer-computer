@@ -7989,14 +7989,79 @@ fn a_pairing_room_never_answers_help() {
     assert_eq!(h.transport.sent(), vec![]);
     assert_eq!(h.engine.pairing_live_room(), Some("!group"));
     // after it, while the bot is not out of a group room yet
-    h.transport.fail_next_leaves(1);
+    h.transport.fail_next_leaves(usize::MAX);
     h.push(
         Harness::bound_message("!group", ALICE, &format!("!pair {code}")),
         T + 2,
     );
     assert_eq!(h.engine.state().pairing_room.as_deref(), Some("!group"));
-    for body in HELPS {
-        h.push(Harness::bound_message("!group", ALICE, body), T + 2);
+    let say_everything = |h: &mut Harness| {
+        for body in HELPS.into_iter().chain(["hi", "/chats"]) {
+            h.push(Harness::bound_message("!group", ALICE, body), T + 3);
+        }
+        assert_eq!(sent_in(h, "!group"), vec!["Paired.".to_string()]);
+    };
+    say_everything(&mut h);
+    // the next pairing takes the record over, then clears it; the bot is still in the old room
+    let code = h.engine.issue_pairing_code(T + 3).unwrap().code;
+    h.push(Harness::invite("!bob", BOB, true), T + 3);
+    assert_eq!(h.engine.state().pairing_room.as_deref(), Some("!bob"));
+    say_everything(&mut h);
+    h.push(
+        Harness::bound_message("!bob", BOB, &format!("!pair {code}")),
+        T + 3,
+    );
+    assert_eq!(h.engine.state().pairing_room, None);
+    say_everything(&mut h);
+}
+
+#[test]
+fn a_nearly_full_outbox_never_loses_the_paired_line_to_the_welcome() {
+    use super::outbox::OUTBOX_MAX;
+    let mut h = pairing_under_way(false);
+    // the allowlist write leaves the queue, the room's tag and the device's trust come in: one
+    // place is left
+    for n in 0..OUTBOX_MAX - 3 {
+        let room = format!("!r{n}");
+        h.engine
+            .handle_transport_event(Harness::bound_message(&room, BOB, "!help"), T + 1);
     }
-    assert_eq!(sent_in(&h, "!group"), vec!["Paired.".to_string()]);
+    h.pump(T + 2);
+    assert_eq!(sent_in(&h, "!pair"), paired_and_welcome());
+    let lost = super::outbox::OUTBOX_FULL_LINE;
+    assert!(!h.transport.sent().iter().any(|(_, body)| body == lost));
+}
+
+#[test]
+fn what_is_said_while_a_new_control_room_is_joined_is_read_after_it() {
+    for crowd in [false, true] {
+        let mut h = pair_and_ready();
+        h.transport.take_sent();
+        if crowd {
+            h.transport.set_shared_room("!new");
+        }
+        h.transport.fail_next_member_checks(1);
+        h.push(Harness::invite("!new", ALICE, true), T + 1);
+        let said: Vec<MessageEvent> = ["!help", "!stop"]
+            .into_iter()
+            .map(|body| match Harness::bound_message("!new", ALICE, body) {
+                TransportEvent::Message(m) => m,
+                _ => unreachable!(),
+            })
+            .collect();
+        h.push(TransportEvent::Message(said[0].clone()), T + 2);
+        assert_eq!(sent_in(&h, "!new"), Vec::<String>::new());
+        // the join brings the first one again, with a newer one
+        h.transport.set_join_messages("!new", said);
+        h.run_for(T + 2, 10);
+        let answers = if crowd {
+            vec![]
+        } else {
+            vec![
+                super::commands::help_text(true),
+                "That command works in a chat room.".to_string(),
+            ]
+        };
+        assert_eq!(sent_in(&h, "!new"), answers, "crowd: {crowd}");
+    }
 }

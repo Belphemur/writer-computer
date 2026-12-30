@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
-import { createCodeCopyButton } from "@/lib/code-copy-button";
+import { createCopyButton } from "@/lib/copy-button";
 
-/** The shared copy button (`lib/code-copy-button.ts`) for React: copies `text`, with a check for a
+/** The shared copy button (`lib/copy-button.ts`) for React: copies `text`, with a check for a
  *  moment. A new `text` starts with no check. */
 export function CopyButton({
   text,
@@ -14,7 +14,7 @@ export function CopyButton({
 }) {
   const slot = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
-    slot.current?.replaceChildren(createCodeCopyButton(() => text, undefined, label));
+    slot.current?.replaceChildren(createCopyButton(() => text, undefined, label));
   }, [text, label]);
   return <span ref={slot} className={`inline-flex align-middle ${className}`} />;
 }

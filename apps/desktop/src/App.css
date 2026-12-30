@@ -804,7 +804,7 @@ body.tree-dragging [data-tree-path] {
   padding: 0;
 }
 /* The copy button of a code block, one look for the chat and the note editor
-   (lib/code-copy-button.ts); each surface places and reveals it. */
+   (lib/copy-button.ts); each surface places and reveals it. */
 .code-copy {
   display: inline-flex;
   align-items: center;

@@ -78,7 +78,7 @@ import { createFeatureHost } from "@/lib/features/registry";
 import { settingsSectionContributions } from "@/lib/features/settings-sections";
 import { syncBuiltinFeatures } from "@/lib/features/builtin";
 import { useFeatureHealth } from "@/stores/feature-health-store";
-import { CODE_COPY_FEEDBACK_MS } from "@/lib/code-copy-button";
+import { COPY_FEEDBACK_MS } from "@/lib/copy-button";
 import { useFeatureSections } from "@/hooks/use-feature-sections";
 import { FeatureSectionContent } from "@/components/settings-panel/feature-section-content";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -2694,7 +2694,7 @@ describe("server feature", () => {
       expect(shown()).toBe("!pair ABCD-EFGH");
       expect(copied()).toBe(true);
       expect(at(selector)!.title).toBe("Copied");
-      await act(async () => void (await vi.advanceTimersByTimeAsync(CODE_COPY_FEEDBACK_MS)));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(COPY_FEEDBACK_MS)));
       expect(copied()).toBe(false);
       await click(selector);
       // another code: the check was for the one before it

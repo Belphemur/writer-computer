@@ -57,8 +57,8 @@ const PAIRED_DEVICE_LINE: &str = "The paired phone cannot read the bot's message
 /// `gateway.status` after a valid `/pair` code whose device the homeserver has not named yet.
 const PAIR_AGAIN_LINE: &str =
     "The phone that sent the pairing code is not known yet. Send the /pair message again.";
-/// The messages of a pairing room that are looked at for the code.
-const PAIRING_MESSAGES_MAX: usize = 10;
+/// The messages kept from a room whose join is not through, and looked at for a pairing code.
+const EARLY_MESSAGES_MAX: usize = 10;
 /// The line after an answer the agent was no longer waiting for.
 const ANSWER_LOST_LINE: &str =
     "The agent is no longer waiting for this answer. Send your message again.";
@@ -678,6 +678,13 @@ struct OwnerAsk {
     open: Option<(String, String)>,
 }
 
+/// A join of an allowlisted user's new control room under way.
+struct PendingControlJoin {
+    room_id: RoomId,
+    /// What the user said in it before the join answered.
+    early: Vec<MessageEvent>,
+}
+
 #[derive(Clone)]
 struct LivePairingRoom {
     room_id: RoomId,
@@ -768,8 +775,8 @@ pub struct Engine {
     /// The last sync failed: nothing for a room is attempted until one succeeds. Not the same as
     /// `!synced`, which is also true between a login and its first sync.
     sync_down: bool,
-    /// `user -> room` of the control-room joins under way.
-    pending_control_joins: HashMap<String, RoomId>,
+    /// The control-room joins under way, by user.
+    pending_control_joins: HashMap<String, PendingControlJoin>,
     /// The chats asked back from their owner, by chat: one ask at a time each.
     owner_asks: HashMap<String, OwnerAsk>,
     /// Rooms with no binding that were told so in this process.
@@ -1172,11 +1179,14 @@ impl Engine {
                 self.save_state();
                 // a group room is not bound to its user
                 let to = Reader::User(sender);
-                self.queue_for(&room_id, to.clone(), "Paired.", DeliverHook::Plain);
+                let mut parts = vec!["Paired.".to_string()];
                 if is_direct {
-                    let welcome = commands::welcome_text();
-                    self.queue_for(&room_id, to, &welcome, DeliverHook::Plain);
-                } else {
+                    parts.push(commands::welcome_text());
+                }
+                // one action, two messages: a full outbox never trades the first for the second
+                self.outbox
+                    .push(message(&room_id, to, parts, DeliverHook::Plain));
+                if !is_direct {
                     // only a direct room becomes the control room; the group pairing room is left
                     self.request_pairing_leave(&room_id);
                 }
@@ -2457,7 +2467,7 @@ impl Engine {
             JoinHook::Control {
                 room_id, sender, ..
             } => {
-                self.pending_control_joins.remove(&sender);
+                let join = self.pending_control_joins.remove(&sender);
                 match result {
                     Ok(JoinedRoom {
                         messages,
@@ -2472,6 +2482,11 @@ impl Engine {
                             // and feed the invite's first messages (G19)
                             self.replace_control_room(&sender, &room_id);
                             self.save_state();
+                            // what a sync brought before the join answered; the join may bring it
+                            // again, and then it was seen
+                            for msg in join.into_iter().flat_map(|join| join.early) {
+                                self.route_message(msg, now);
+                            }
                             for msg in messages {
                                 self.handle_message(msg, now);
                             }
@@ -2511,7 +2526,7 @@ impl Engine {
                     }
                     let mut wrong = false;
                     let mut paired = false;
-                    for msg in said.into_iter().take(PAIRING_MESSAGES_MAX) {
+                    for msg in said.into_iter().take(EARLY_MESSAGES_MAX) {
                         if msg.sender != sender || msg.room_id != room_id || !msg.encrypted {
                             continue;
                         }
@@ -3236,6 +3251,11 @@ impl Engine {
         if !self.admit(&m) {
             return;
         }
+        self.route_message(m, now);
+    }
+
+    /// Where an admitted message goes, by what its room is now.
+    fn route_message(&mut self, m: MessageEvent, now: u64) {
         let Some(kind) = self.known_room(&m.room_id) else {
             self.tell_unbound(&m);
             return;
@@ -3263,8 +3283,19 @@ impl Engine {
     /// back) says so once per process, to an allowed and verified sender only. Their `/help` is
     /// answered each time.
     fn tell_unbound(&mut self, m: &MessageEvent) {
-        // the room is about to become the sender's control room
-        if self.pending_control_joins.get(&m.sender) == Some(&m.room_id) {
+        // the room is about to become the sender's control room: read once it is
+        if let Some(join) = self.pending_control_joins.get_mut(&m.sender) {
+            if join.room_id == m.room_id {
+                if join.early.len() < EARLY_MESSAGES_MAX {
+                    join.early.push(m.clone());
+                }
+                return;
+            }
+        }
+        // the bot is still on its way out of a pairing room, whose other members are nobody it
+        // answers; a later pairing may have taken the persisted record over
+        let leaving = [&self.state.pairing_room, &self.pairing_leave];
+        if leaving.iter().any(|r| r.as_deref() == Some(&m.room_id)) {
             return;
         }
         if !policy::sender_allowed(
@@ -3277,10 +3308,6 @@ impl Engine {
         }
         let has_control_room = self.state.control_room_of(&m.sender).is_some();
         let text = if commands::parse(&m.body) == Parsed::Command(Ok(Command::Help)) {
-            // the group room of a pairing, until the bot is out of it: its other members get no list
-            if self.state.pairing_room.as_deref() == Some(m.room_id.as_str()) {
-                return;
-            }
             commands::unbound_help_text(has_control_room)
         } else if self.unbound_told.insert(m.room_id.clone()) {
             let next = if has_control_room {
@@ -3305,7 +3332,7 @@ impl Engine {
             return;
         }
         if let Some(early) = &mut live.early {
-            if early.len() < PAIRING_MESSAGES_MAX {
+            if early.len() < EARLY_MESSAGES_MAX {
                 early.push(m.clone());
             }
             return;
@@ -3388,7 +3415,10 @@ impl Engine {
             return;
         }
         // an invite reported again while its join is under way
-        let joining = self.pending_control_joins.get(&invite.sender) == Some(&invite.room_id)
+        let joining = self
+            .pending_control_joins
+            .get(&invite.sender)
+            .is_some_and(|join| join.room_id == invite.room_id)
             || self
                 .pairing_live
                 .as_ref()
@@ -3408,8 +3438,12 @@ impl Engine {
                 return;
             }
             let room_id = invite.room_id.clone();
+            let join = PendingControlJoin {
+                room_id: room_id.clone(),
+                early: Vec::new(),
+            };
             self.pending_control_joins
-                .insert(invite.sender.clone(), room_id.clone());
+                .insert(invite.sender.clone(), join);
             self.outbox.push(EngineAction::JoinRoom {
                 room: invite.room_id.clone(),
                 attempts: 0,

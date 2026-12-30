@@ -46,12 +46,12 @@ Everything in this table was **decided in auto mode, review**: the maintainer wa
 | Decision                                                                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The desktop's copy button copies the whole line `!pair <code>`, not the code alone. It is an icon with a check for a moment, the same button code blocks have.                                                                           |
-| The bot sends the welcome once for each successful pairing in a direct chat, as a second message after "Paired.". Pairing again is a pairing and gets it again.                                                                          |
+| The bot sends the welcome once for each successful pairing in a direct chat, as a second message after "Paired." (one delivery, so both arrive or neither). Pairing again is a pairing and gets it again.                                |
 | The welcome is one fixed line and the control room's list: "Welcome to Writer. Commands work once your device is verified." The device that has just paired is not verified yet, and until it is the bot ignores every command it lists. |
 | A group pairing room gets no welcome: the bot leaves it, and its other members are not paired. A control room made without a pairing gets none either.                                                                                   |
 | `!help` (also `/help` and `//help`) in a room bound to no chat and no control room gets the control room's list and one line that says where the commands work. When the user has no control room, the line also says how to get one.    |
 | Only `!help` is answered there each time. Plain text and other commands keep the one line per room.                                                                                                                                      |
-| The pairing room stays silent for everything but the code, also `!help`, and a group pairing room stays silent for `!help` until the bot is out of it.                                                                                   |
+| The pairing room stays silent for everything but the code, also `!help`, and a group pairing room stays silent for `!help` until the bot is out of it; there it then says nothing at all, not the one line either.                       |
 
 ### Consequences
 
@@ -62,7 +62,7 @@ Everything in this table was **decided in auto mode, review**: the maintainer wa
 
 ## Implementation Plan
 
-- **Affected paths**: `apps/desktop/features/gateway/rust/core/commands.rs` (`help_text`, `welcome_text`, `unbound_help_text`), `apps/desktop/features/gateway/rust/core/engine.rs` (`finish_setting_ok`, `tell_unbound`), `apps/desktop/features/server/web/components/gateway-step.tsx`, `apps/desktop/src/components/copy-button.tsx`, `apps/desktop/src/lib/code-copy-button.ts`.
+- **Affected paths**: `apps/desktop/features/gateway/rust/core/commands.rs` (`help_text`, `welcome_text`, `unbound_help_text`), `apps/desktop/features/gateway/rust/core/engine.rs` (`finish_setting_ok`, `tell_unbound`), `apps/desktop/features/server/web/components/gateway-step.tsx`, `apps/desktop/src/components/copy-button.tsx`, `apps/desktop/src/lib/copy-button.ts`.
 - **Dependencies**: none.
 - **Patterns to follow**: a text to a user goes through `queue_for` with that user as its reader; a new command is one line in `help_text`.
 - **Patterns to avoid**: a second command list; a vault name, path, title or message text in any of these texts; a second "copied" state in React.
@@ -106,5 +106,5 @@ Also rejected: copying only the code, because the phone has to send the whole co
 ## More Information
 
 - Not changed: who is answered, the pairing room's rules and the verification.
-- Known, older than this change and read from the code, not tested: a message that arrives while the bot's join of a new control room is being tried again is dropped, `!help` too. The user sends it again.
+- Fixed with this change: a message that arrived while the join of a new control room was being tried again was dropped. It is held and read after the join.
 - Revisit when a second gateway adapter exists: the texts are in the core and name nothing of Matrix.
