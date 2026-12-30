@@ -165,6 +165,7 @@ pub(crate) const SHIPPED_HOST_PLAN: &[&str] = &[
     "excalidraw",
     "icons",
     "lint",
+    "opencode",
     "python",
     "skills",
     "spellcheck",

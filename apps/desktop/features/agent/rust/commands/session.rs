@@ -48,12 +48,12 @@ fn inject_setting<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> InjectA
     )
 }
 
-/// The `writer` launcher (`agent::cli_launcher::shared`). Blocking: file IO.
+/// The `writer` launcher (`agent::cli_launcher::given`). Blocking: file IO.
 fn launcher<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<cli_launcher::Launcher> {
     app.path()
         .app_data_dir()
         .ok()
-        .and_then(|d| cli_launcher::shared(&d))
+        .and_then(|d| cli_launcher::given(None, &d))
 }
 
 /// Writer's skill bundle as written for this run (`features::refresh_skills_bundle`), `None`
@@ -106,6 +106,7 @@ pub async fn agent_list_models<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<AgentModel>, AppError> {
     let label = webview.label().to_string();
+    let root = root_of(&app, &webview).ok();
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let backend = sessions
@@ -118,7 +119,12 @@ pub async fn agent_list_models<R: Runtime>(
         );
         let data_dir = app.path().app_data_dir().ok();
         sessions
-            .list_models(&backend, override_path.as_deref(), data_dir.as_deref())
+            .list_models(
+                &backend,
+                override_path.as_deref(),
+                data_dir.as_deref(),
+                root.as_deref().map(|root| (label.as_str(), root)),
+            )
             .map_err(AppError::Refused)
     })
     .await

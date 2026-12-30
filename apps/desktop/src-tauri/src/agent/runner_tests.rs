@@ -5435,8 +5435,8 @@ struct ListingOps(Arc<std::sync::atomic::AtomicUsize>, Option<TransportSlot>);
 type TransportSlot = Arc<Mutex<Option<Arc<super::stdio_transport::StdioTransport>>>>;
 
 impl super::backend::BackendOps for ListingOps {
-    fn binary_setting(&self) -> &'static str {
-        "agent.listing.binary-path"
+    fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+        crate::agent::backend::SettingKeys::of_a_test()
     }
     fn find(&self, s: &crate::features::scope::Spawner, o: Option<&str>) -> Option<PathBuf> {
         super::binary::find_with(s, &super::binary::CLAUDE, o)
@@ -5706,8 +5706,8 @@ fn a_process_that_goes_away_ends_its_running_sub_agent_cards_as_interrupted() {
 pub(super) struct FakeBackendOps;
 
 impl super::backend::BackendOps for FakeBackendOps {
-    fn binary_setting(&self) -> &'static str {
-        "agent.fake.binary-path"
+    fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+        crate::agent::backend::SettingKeys::of_a_test()
     }
     fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
         None
@@ -8619,7 +8619,7 @@ impl super::shell_gate::GateSource for TestGate {
             }],
             network_on: true,
             protected_data_dir: false,
-            agent_bin_dir: None,
+            launcher_dir: None,
             gateway_command_approvals: false,
             policy: super::shell_gate::ShellPolicy::Normal,
         }

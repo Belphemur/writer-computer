@@ -200,6 +200,16 @@ impl Served {
         crate::cli::cmd_app::wire_to_json(reply)
     }
 
+    /// The gate of a chat of this host, as the host itself asks it.
+    pub(crate) fn chat_gate(&self) -> crate::agent::shell_gate::ShellGate {
+        let source = crate::agent::shell_gate::OriginGateSource {
+            inner: self.host.gate_source(),
+            origin: crate::agent::session::SessionOrigin::HostGateway,
+        };
+        let (root, cwd) = (self.root.clone(), self.root.clone());
+        crate::agent::shell_gate::ShellGate::new(Arc::new(source), root, cwd, false, Vec::new())
+    }
+
     pub(crate) fn set(&self, key: &str, value: ConfigValue) {
         self.host.write_global_setting(key, value).unwrap();
     }
@@ -506,13 +516,17 @@ fn the_copy_of_the_settings_holds_settings_only() {
     s.set("tasks.inbox", ConfigValue::String("Inbox.md".into()));
     let text = std::fs::read_to_string(s.published()).unwrap();
     assert!(text.contains("Inbox.md"));
-    for absent in [
+    // the failure names the position, never the value: the first one stands for a secret
+    for (nth, absent) in [
         secret,
         "m.example",
         "gateway.homeserver",
         "gateway.allowlist",
-    ] {
-        assert!(!text.contains(absent), "{absent}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!text.contains(absent), "value {nth} is in the copy");
     }
     let copy: Value = serde_json::from_str(&text).unwrap();
     let schema = crate::config::settings_schema_with(HostKind::Host);

@@ -10,9 +10,9 @@ use super::core::agent::{
 use crate::agent::backend::AgentModel;
 use crate::agent::events::{PermissionDecision, QuestionAnswer};
 use crate::agent::host_chats::{ChatNews, ChatSink, HostChats};
-use crate::agent::host_settings::host_agent_settings;
+use crate::agent::host_settings::host_permission_mode;
 use crate::agent::session::{AgentSessions, SessionOrigin, AGENT_UNAVAILABLE};
-use crate::features::host::{host_text, Host};
+use crate::features::host::Host;
 use crate::features::points::Points;
 use crate::serve::SERVE_LABEL;
 use crate::text_diff::DiffRowKind;
@@ -294,10 +294,7 @@ impl AgentPort for HostAgent {
     }
 
     fn permission_mode(&self) -> String {
-        host_agent_settings(&*self.host)
-            .permission_mode
-            .as_cli_arg()
-            .to_string()
+        host_permission_mode(&*self.host).as_cli_arg().to_string()
     }
 
     fn apply_permission_mode(&self) {
@@ -305,7 +302,7 @@ impl AgentPort for HostAgent {
             return;
         };
         let sessions = agent.sessions();
-        let mode = host_agent_settings(&*self.host).permission_mode;
+        let mode = host_permission_mode(&*self.host);
         let opens: Vec<AgentOpen> = self.opens.lock().values().map(|(o, _)| o.clone()).collect();
         for open in opens {
             // a chat without a session starts with the setting
@@ -342,24 +339,13 @@ impl AgentPort for HostAgent {
     }
 
     fn list_models(&self, backend: Option<&str>) -> Vec<AgentModel> {
-        let Some(dir) = self.host.app_data_dir() else {
-            return Vec::new();
-        };
-        let backend = backend
-            .map(str::to_string)
-            .unwrap_or_else(|| self.default_agent());
-        crate::agent::model_cache::read(&dir, &backend).unwrap_or_default()
+        let backend = backend.map_or_else(|| self.default_agent(), str::to_string);
+        self.running()
+            .map(|agent| agent.kept_models(&backend))
+            .unwrap_or_default()
     }
 
     fn fetch_models(&self, backend: &str) -> Result<Vec<AgentModel>, String> {
-        let agent = self.agent()?;
-        let sessions = agent.sessions();
-        let backend = sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
-        let override_path = host_text(&*self.host, SERVE_LABEL, backend.ops().binary_setting());
-        sessions.list_models(
-            &backend,
-            override_path.as_deref(),
-            self.host.app_data_dir().as_deref(),
-        )
+        self.agent()?.fetch_models(backend)
     }
 }

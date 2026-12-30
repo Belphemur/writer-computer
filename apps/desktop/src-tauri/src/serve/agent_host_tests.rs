@@ -371,9 +371,10 @@ fn a_chat_of_the_host_starts_with_the_bundle_the_guidance_and_the_agents_own_fol
     has("CLAUDE_CONFIG_DIR", &identity.claude_dir);
     let copy = FeatureHost::settings_snapshot(&h.served.host).unwrap();
     has(crate::settings_snapshot::SNAPSHOT_ENV, &copy);
+    let launcher = crate::agent::cli_launcher::folder(Some(&identity), &h.served.data);
     assert!(env
         .lines()
-        .any(|l| l.starts_with(&format!("PATH={}:", identity.bin_dir.display()))));
+        .any(|l| l.starts_with(&format!("PATH={}:", launcher.display()))));
 
     let agents = identity.bin_dir.parent().unwrap();
     assert!(
@@ -400,7 +401,8 @@ fn the_hosts_agent_settings_are_the_schemas() {
     let s = Served::over(true, |data| {
         std::fs::write(data.join("config"), line).unwrap();
     });
-    let read = || crate::agent::host_settings::host_agent_settings(&s.host);
+    let keys = crate::agent::backend::claude().ops().setting_keys();
+    let read = || crate::agent::host_settings::host_agent_settings(&s.host, keys);
     assert!(read()
         .allowed_tools
         .contains(&"Bash(writer bases)".to_string()));

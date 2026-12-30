@@ -23,7 +23,7 @@ const CONTENT: Table = &[
         &[
             ("agent/cli_launcher.rs", 3),
             ("agent/mcp_wiring.rs", 1),
-            ("agent/model_cache.rs", 3),
+            ("agent/model_cache.rs", 4),
             ("agent/pending_delete.rs", 4),
             ("agent/route_memory.rs", 3),
             ("agent/vault_identity.rs", 2),
@@ -38,8 +38,8 @@ const CONTENT: Table = &[
             ("device.rs", 3),
             ("features/gateway/rust/core/store.rs", 6),
             ("features/gateway/rust/matrix/matrix_transport.rs", 22),
-            ("features/opencode/rust/plugin_tools.rs", 9),
-            ("features/opencode/rust/server.rs", 7),
+            ("features/opencode/rust/plugin_tools.rs", 7),
+            ("features/opencode/rust/server.rs", 4),
             ("features/recovery.rs", 4),
             ("features/server/rust/store.rs", 2),
             ("features/skills/rust/manifests.rs", 3),
@@ -64,7 +64,7 @@ const CONTENT: Table = &[
             ("serve/secrets.rs", 2),
             ("settings_snapshot.rs", 3),
             // one of them the system's own `/proc/self/status`
-            ("spawn_identity.rs", 4),
+            ("spawn_identity.rs", 5),
             ("skills_state.rs", 3),
             ("spellcheck/dictionaries.rs", 12),
             ("spellcheck/ignored.rs", 3),

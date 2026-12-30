@@ -9,7 +9,12 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({ get: async () => undefined, set: async () => {} })),
 }));
 vi.mock("@shared/agent-backends.json", () => ({
-  default: { defaultBackendId: "other", sessionBackendIds: ["claude"] },
+  default: {
+    defaultBackendId: "other",
+    sessionBackendIds: ["claude"],
+    ownDefaultModelIds: ["claude"],
+    claudeKeys: { binaryPath: "b", model: "m", effort: "e" },
+  },
 }));
 
 import {

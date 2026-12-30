@@ -13,10 +13,8 @@ use crate::error::AppError;
 use crate::features;
 use crate::state::AppState;
 use serde::Serialize;
-use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{Manager, Runtime};
 
 /// Where the program is and whether Writer can use it.
@@ -41,8 +39,8 @@ pub struct OpencodeStatus {
     pub global_config: Option<super::server::GlobalConfig>,
 }
 
-fn servers<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Arc<Servers<R>>, AppError> {
-    features::state_of::<R, Servers<R>>(app, "opencode")
+fn servers<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Arc<Servers>, AppError> {
+    features::state_of::<R, Servers>(app, super::driver::ID)
         .ok_or_else(|| AppError::FeatureUnavailable("opencode".into()))
 }
 
@@ -69,7 +67,7 @@ pub async fn opencode_status<R: Runtime>(
         let override_path = binary_override
             .map(|o| o.trim().to_string())
             .filter(|o| !o.is_empty())
-            .or_else(|| servers.setting(&label, super::servers::BINARY_SETTING));
+            .or_else(|| servers.setting(&label, &super::config::setting_keys().binary_path));
         let info = super::driver::detect(servers.spawner(), override_path.as_deref());
         let policy = super::driver::version_policy_for(info.version.as_deref());
         let version_issue = policy
@@ -101,38 +99,7 @@ pub async fn opencode_models<R: Runtime>(
     let servers = servers(&app)?;
     let label = webview.label().to_string();
     let root = root_of(&app, &webview)?;
-    blocking(move || {
-        let server = servers.ensure_up(&label, &root).map_err(AppError::Io)?;
-        let conn = server
-            .connection()
-            .ok_or_else(|| AppError::Io("OpenCode is not running".into()))?;
-        let client = conn.client.clone();
-        let reply = server.io().call(
-            async move {
-                let mut rows = Vec::new();
-                for attempt in 0..16 {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    let Ok(models) = client.get(&api::MODELS, &[]).await else {
-                        continue;
-                    };
-                    let providers = client
-                        .get(&api::PROVIDERS, &[])
-                        .await
-                        .unwrap_or(Value::Null);
-                    rows = models::from_replies(&models, &providers);
-                    if !rows.is_empty() {
-                        break;
-                    }
-                }
-                rows
-            },
-            Duration::from_secs(12),
-        );
-        reply.ok_or_else(|| AppError::Io("OpenCode did not answer".into()))
-    })
-    .await
+    blocking(move || servers.models(&label, &root).map_err(AppError::Io)).await
 }
 
 /// The rules the user saved with "Always allow" in OpenCode for this vault's project. A project

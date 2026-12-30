@@ -4,11 +4,12 @@
 //! for it and whatever else is switched off. The gateway is a caller: it registers what it wants to
 //! hear of a chat ([`ChatSink`]) with every message it sends. Tauri-free.
 
+use super::backend::{AgentModel, Backend};
 use super::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use super::chat_note_writer::{ChatNoteWriter, WritesFor};
 use super::chat_store::{self, ChatStoreError, WindowWrites, Writes};
 use super::cli_launcher::{self, Launcher};
-use super::events::{AgentEvent, StartSessionRequest};
+use super::events::{AgentEvent, AgentSettings, Effort, StartSessionRequest};
 use super::host_settings::host_agent_settings;
 use super::ports::{CredentialsPort, DesktopChats, InjectAgentsMd};
 use super::project_context::{QueryHits, SourceIndex, SourceQuery};
@@ -516,17 +517,9 @@ impl HostChats {
         Ok(())
     }
 
-    /// The launcher a host chat's shell gets. With an agent user of its own the folder is that
-    /// user's (`SpawnIdentity::bin_dir`), never the app data folder it cannot read.
     fn launcher(&self) -> Option<Launcher> {
         let app_data = self.host.app_data_dir()?;
-        match self.host.spawn_identity() {
-            Some(identity) => Some(Launcher {
-                dir: identity.bin_dir,
-                app_data,
-            }),
-            None => cli_launcher::shared(&app_data),
-        }
+        cli_launcher::given(self.host.spawn_identity().as_ref(), &app_data)
     }
 
     fn event_sink(&self, chat_id: &str, writer: &Arc<ChatNoteWriter>) -> Sink {
@@ -576,10 +569,12 @@ impl HostChats {
         origin: SessionOrigin,
         writer: &Arc<ChatNoteWriter>,
     ) -> Result<(), String> {
-        let mut settings = host_agent_settings(&*self.host);
-        if let Some(model) = chat.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            settings.model = Some(model.to_string());
-        }
+        // the one `start` takes for a chat with no live session, as this one is
+        let backend = self
+            .sessions
+            .backend_for(chat.backend.as_deref())
+            .map_err(|e| e.0)?;
+        let settings = self.chat_settings(&backend, chat.model.as_deref())?;
         // resume the CLI session the note records, if any (a fresh note starts fresh)
         let resume_session_id = chat_store::load(&chat.root, &chat.chat_id)
             .ok()
@@ -659,14 +654,87 @@ impl HostChats {
     pub fn set_model(&self, chat: &HostChat) -> Result<(), String> {
         self.open_note(chat)
             .set_chosen_model(&chat.chat_id, Some(chat.model.clone()));
-        if self.sessions.by_chat(&chat.chat_id).is_none() {
+        let Some(session) = self.sessions.by_chat(&chat.chat_id) else {
             return Ok(());
-        }
+        };
+        let backend = session.backend();
         // keep the host's configured effort: a set_model with `None` effort would clear it
-        let effort = host_agent_settings(&*self.host).effort;
+        let settings = self.chat_settings(backend, chat.model.as_deref())?;
+        let model = if backend.blank_is_own_default() {
+            chat.model.clone()
+        } else {
+            settings.model
+        };
         self.sessions
-            .set_model(&chat.label, &chat.chat_id, chat.model.clone(), effort)
+            .set_model(&chat.label, &chat.chat_id, model, settings.effort)
             .map_err(|e| e.0)
+    }
+
+    /// The models of `backend` last heard of that are switched on now; nothing is started.
+    pub fn kept_models(&self, backend: &str) -> Vec<AgentModel> {
+        let Some(dir) = self.host.app_data_dir() else {
+            return Vec::new();
+        };
+        let kept = super::model_cache::read(&dir, backend).unwrap_or_default();
+        self.sessions
+            .backend_for(Some(backend))
+            .map(|b| self.offered(&b, kept))
+            .unwrap_or_default()
+    }
+
+    /// The models of `backend` that are switched on, asked of its program. Blocking.
+    pub fn fetch_models(&self, backend: &str) -> Result<Vec<AgentModel>, String> {
+        let backend = self.sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
+        let override_path = host_text(&*self.host, SERVE_LABEL, backend.ops().binary_setting());
+        let vault = self.host.open_windows().into_iter().next();
+        let listed = self.sessions.list_models(
+            &backend,
+            override_path.as_deref(),
+            self.host.app_data_dir().as_deref(),
+            vault
+                .as_ref()
+                .map(|(label, root)| (label.as_str(), root.as_path())),
+        )?;
+        Ok(self.offered(&backend, listed))
+    }
+
+    /// The models of `listed` that are switched on now.
+    fn offered(&self, backend: &Backend, mut listed: Vec<AgentModel>) -> Vec<AgentModel> {
+        listed.retain(|m| backend.ops().refuse_model(SERVE_LABEL, &m.id).is_none());
+        listed
+    }
+
+    /// The settings a chat of `backend` runs with: the host's own for that backend, on `chosen`
+    /// when the chat names a model. A blank model of a backend with no default of its own is the
+    /// first one switched on, and an effort its model does not take is left out (as the pane does,
+    /// `resolveStartModel` in `live-models.ts`). Blocking: it may ask for the list.
+    fn chat_settings(
+        &self,
+        backend: &Backend,
+        chosen: Option<&str>,
+    ) -> Result<AgentSettings, String> {
+        let mut settings = host_agent_settings(&*self.host, backend.ops().setting_keys());
+        let named = |m: &str| !m.trim().is_empty();
+        if let Some(model) = chosen.filter(|m| named(m)) {
+            settings.model = Some(model.to_string());
+        }
+        if backend.blank_is_own_default() {
+            return Ok(settings);
+        }
+        let mut listed = self.kept_models(backend.id);
+        if !settings.model.as_deref().is_some_and(named) {
+            if listed.is_empty() {
+                listed = self.fetch_models(backend.id)?;
+            }
+            let first = listed.first().ok_or("no model is switched on")?;
+            settings.model = Some(first.id.clone());
+        }
+        let running = settings.model.as_deref().and_then(|m| m.split('#').next());
+        if let Some(row) = listed.iter().find(|m| Some(m.id.as_str()) == running) {
+            let takes = |e: &Effort| row.effort_levels.iter().any(|l| l == e.as_cli_arg());
+            settings.effort = settings.effort.filter(takes);
+        }
+        Ok(settings)
     }
 
     /// Close a chat that is over here (archived, deleted, moved away): its turn is stopped, its

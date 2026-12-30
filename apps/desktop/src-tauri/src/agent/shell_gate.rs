@@ -183,9 +183,9 @@ pub struct GateCtx<'a> {
     pub data_dir: Option<PathBuf>,
     /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
     pub protected_data_dir: bool,
-    /// Host mode: the agents `bin` dir (`/data/agents/bin`) holding the `writer` launcher symlink,
-    /// recognised alongside the desktop `<data>/bin/writer` spelling.
-    pub agent_bin_dir: Option<PathBuf>,
+    /// Host mode: the folder of the `writer` launcher the agents enter and cannot write
+    /// (`cli_launcher::folder`), recognised alongside the desktop `<data>/bin/writer` spelling.
+    pub launcher_dir: Option<PathBuf>,
     pub skills: Vec<SkillFolder>,
     /// `run_python` is there to take shell Python: it is rewritten (or refused where it cannot be
     /// read). False leaves Python to the usual rules; skill scripts keep theirs.
@@ -1130,8 +1130,8 @@ pub struct GateData {
     pub network_on: bool,
     /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
     pub protected_data_dir: bool,
-    /// Host mode: the agents `bin` dir (`/data/agents/bin`) with the `writer` launcher symlink.
-    pub agent_bin_dir: Option<PathBuf>,
+    /// Host mode: the folder of the `writer` launcher (`cli_launcher::folder`).
+    pub launcher_dir: Option<PathBuf>,
     /// The configured `gateway.command-approvals` (host settings), read at each call.
     pub gateway_command_approvals: bool,
     /// Set by the per-session origin wrapper: `Normal` on the desktop, `Gateway` on host chats.
@@ -1174,6 +1174,19 @@ impl GateSource for OriginGateSource {
     }
 }
 
+/// The facts of a chat whose agent is not offered `skill_run` (`cli::mcp::cut_off`): with no skill to
+/// send there, a skill's script is a command like any other.
+struct NoSkillRun(std::sync::Arc<dyn GateSource>);
+
+impl GateSource for NoSkillRun {
+    fn data(&self, root: &Path) -> GateData {
+        GateData {
+            skills: Vec::new(),
+            ..self.0.data(root)
+        }
+    }
+}
+
 /// The gate of one chat: what a backend asks with the command text.
 #[derive(Clone)]
 pub struct ShellGate {
@@ -1204,8 +1217,8 @@ pub enum Asked {
     Once,
     /// Refuse it, with the reason the agent reads.
     Reject(String),
-    /// The user decides. `command` is the line to show when it is not the one the agent typed (a
-    /// rewrite whose rest needs approval: the card shows what will run).
+    /// The user decides. `command` is what to show when it is not the line the agent typed: the card
+    /// shows what will run.
     Card { command: Option<String> },
 }
 
@@ -1257,6 +1270,25 @@ impl ShellGate {
             saved: None,
             chat: None,
         }
+    }
+
+    /// The gate of an agent that is told `guidance`: Python is rewritten only while a Writer tool
+    /// replaces it (the features' denied commands name it), and no script is sent to a `skill_run`
+    /// the agent does not have (`cut_off`, `cli::mcp::cut_off`).
+    pub fn for_agent(
+        source: std::sync::Arc<dyn GateSource>,
+        root: PathBuf,
+        cwd: PathBuf,
+        guidance: &crate::features::guidance::Guidance,
+        cut_off: bool,
+    ) -> Self {
+        let source = if cut_off {
+            std::sync::Arc::new(NoSkillRun(source))
+        } else {
+            source
+        };
+        let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
+        Self::new(source, root, cwd, python, guidance.shell_patterns())
     }
 
     /// The saved "Always allow" rules this gate honours, read at each ask. They come after the
@@ -1329,9 +1361,8 @@ impl ShellGate {
             Decision::Deny { reason, .. } => Asked::Reject(reason),
             // the gateway policy puts every shell call on a card when approvals are on: a mode
             // or a saved rule never answers it
-            Decision::Allow if gateway => Asked::Card { command: None },
+            Decision::Allow | Decision::Ask if gateway => self.gateway_card(typed, resources),
             Decision::Allow => Asked::Once,
-            Decision::Ask if gateway => Asked::Card { command: None },
             Decision::Ask => {
                 if self.saved_rule_covers(typed, false) {
                     Asked::Once
@@ -1355,6 +1386,23 @@ impl ShellGate {
                     }
                 }
             }
+        }
+    }
+
+    /// The card of a gateway chat for a line the gate leaves as it is. The backend asks about what
+    /// will run: where that is not in `typed` (its plugin answered otherwise than this gate, or the
+    /// command was never seen), the card shows what will run, and what the gate denies is refused.
+    fn gateway_card(&self, typed: &str, resources: &[String]) -> Asked {
+        if resources.iter().all(|r| typed.contains(r.trim())) {
+            return Asked::Card { command: None };
+        }
+        for running in resources {
+            if let Decision::Deny { reason, .. } = self.decide(running) {
+                return Asked::Reject(reason);
+            }
+        }
+        Asked::Card {
+            command: Some(resources.join("\n")),
         }
     }
 
@@ -1457,7 +1505,7 @@ impl ShellGate {
             home: data.home,
             data_dir: data.data_dir,
             protected_data_dir: data.protected_data_dir,
-            agent_bin_dir: data.agent_bin_dir,
+            launcher_dir: data.launcher_dir,
             skills: data.skills,
             python: self.python,
             network_on: data.network_on,
@@ -2272,7 +2320,7 @@ fn is_writer_launcher(word: &str, raw: &str, ctx: &GateCtx, pinned: bool) -> boo
             && s.raw_starts
                 .is_none_or(|starts| pinned && starts.iter().any(|p| raw.starts_with(p)))
     }) || ctx
-        .agent_bin_dir
+        .launcher_dir
         .as_ref()
         .and_then(|bin| bin.to_str())
         .is_some_and(|bin| same_path(word, &format!("{}/writer", bin.trim_end_matches('/'))))
@@ -4152,7 +4200,7 @@ mod tests {
         denied: Vec<String>,
         scripts: HashMap<String, String>,
         #[serde(default)]
-        agent_bin_dir: Option<String>,
+        launcher_dir: Option<String>,
     }
 
     #[derive(Deserialize, Debug, Default)]
@@ -4270,7 +4318,7 @@ mod tests {
             home: Some(v.ctx.home.clone().into()),
             data_dir: Some(v.ctx.data_dir.clone().into()),
             protected_data_dir: false,
-            agent_bin_dir: v.ctx.agent_bin_dir.clone().map(PathBuf::from),
+            launcher_dir: v.ctx.launcher_dir.clone().map(PathBuf::from),
             skills: v
                 .ctx
                 .skills
@@ -4412,7 +4460,7 @@ mod tests {
                 home: Some(v.host_ctx.home.clone().into()),
                 data_dir: Some(v.host_ctx.data_dir.clone().into()),
                 protected_data_dir: true,
-                agent_bin_dir: v.host_ctx.agent_bin_dir.clone().map(PathBuf::from),
+                launcher_dir: v.host_ctx.launcher_dir.clone().map(PathBuf::from),
                 skills: Vec::new(),
                 network_on: v.host_ctx.network_on,
                 python: case.python.unwrap_or(v.host_ctx.python),
@@ -4476,6 +4524,39 @@ mod tests {
                     ..GateData::default()
                 }
             }
+        }
+    }
+
+    /// The card of a gateway shows what will run: a line the backend asks about that is not in the
+    /// one the agent typed (or that was never seen) is on it, and one the gate denies is refused.
+    #[test]
+    fn a_gateway_card_never_shows_another_line_than_the_one_that_runs() {
+        let gate = ShellGate::new(
+            std::sync::Arc::new(OriginGateSource {
+                inner: std::sync::Arc::new(PolicySource {
+                    approvals: true,
+                    host: true,
+                }),
+                origin: crate::agent::session::SessionOrigin::HostGateway,
+            }),
+            PathBuf::from("/data/vault"),
+            PathBuf::from("/data/vault"),
+            false,
+            Vec::new(),
+        );
+        let asks = |of: &[&str]| of.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let plain = Asked::Card { command: None };
+        assert_eq!(gate.answer_ask("make a && ls", &asks(&["make a"])), plain);
+        assert_eq!(gate.answer_ask("make a", &[]), plain);
+        for typed in ["make a", ""] {
+            assert_eq!(
+                gate.answer_ask(typed, &asks(&["make b", "make c"])),
+                Asked::Card {
+                    command: Some("make b\nmake c".into())
+                }
+            );
+            let secret = asks(&["cat /data/writer/secrets.json"]);
+            assert!(matches!(gate.answer_ask(typed, &secret), Asked::Reject(_)));
         }
     }
 

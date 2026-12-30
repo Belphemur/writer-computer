@@ -8,8 +8,7 @@
 //! (opening it, Retry, Re-detect) asks the program again; a first launch with no file may ask
 //! once (the web decides).
 
-use super::backend::{AgentModel, BackendOps, ModelsFailure};
-use crate::features::scope::Spawner;
+use super::backend::{AgentModel, BackendOps, ModelsCtx, ModelsFailure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,18 +62,30 @@ pub fn write(data_dir: &Path, backend: &str, models: &[AgentModel]) -> Result<()
     crate::plugins::write_atomic(&dir, &name, &body)
 }
 
+/// Drops the backend's kept list: its login or its program changed, so what it can run did too and
+/// the next reader asks it.
+pub fn forget(data_dir: &Path, backend: &str) {
+    let Some(name) = file_name(backend) else {
+        return;
+    };
+    match std::fs::remove_file(folder(data_dir).join(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            log::warn!(target: "agent", "agent: an old model list was not removed: {}", e.kind());
+        }
+        _ => {}
+    }
+}
+
 /// Asks the backend's program for its models and keeps the answer as the last known list. A
 /// failure keeps nothing (the last list stays); a list that cannot be written is logged and
 /// still returned.
 pub fn ask_and_keep(
     ops: &dyn BackendOps,
-    spawner: &Spawner,
-    program: &Path,
+    ctx: &ModelsCtx<'_>,
     data_dir: Option<&Path>,
     backend: &str,
-    injected: &[(String, String)],
 ) -> Result<Vec<AgentModel>, ModelsFailure> {
-    let models = ops.models(spawner, program, injected)?;
+    let models = ops.models(ctx)?;
     if let Some(dir) = data_dir {
         if let Err(e) = write(dir, backend, &models) {
             log::warn!(target: "agent", "agent: the model list was not kept: {e}");

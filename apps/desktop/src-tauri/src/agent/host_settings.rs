@@ -1,6 +1,7 @@
 //! The host's `agent.*` settings as a chat the host starts itself takes them (the pane reads the same
 //! keys on the desktop and sends them with `agent_start`). Tauri-free.
 
+use super::backend::SettingKeys;
 use super::events::{AgentMemory, AgentPermissionMode, AgentSettings, Effort};
 use crate::config::ConfigValue;
 use crate::features::host::Host;
@@ -22,18 +23,27 @@ pub fn permission_mode(get: impl Fn(&str) -> Option<ConfigValue>) -> AgentPermis
 }
 
 /// The host's `agent.*` settings as the agent core's `AgentSettings` (the same keys the desktop
-/// pane sends in `agent_start`). Nothing overrides the host's permission mode.
-pub fn host_agent_settings(host: &dyn Host) -> AgentSettings {
-    agent_settings_from(|key| host.global_setting(key))
+/// pane sends in `agent_start`; the program, the model and the effort are the backend's own,
+/// `keys`). Nothing overrides the host's permission mode.
+pub fn host_agent_settings(host: &dyn Host, keys: &SettingKeys) -> AgentSettings {
+    agent_settings_from(keys, |key| host.global_setting(key))
+}
+
+/// The host's permission mode, the same for every backend.
+pub fn host_permission_mode(host: &dyn Host) -> AgentPermissionMode {
+    permission_mode(|key| host.global_setting(key))
 }
 
 /// Build [`AgentSettings`] from a settings lookup, which answers an absent key with the default of
 /// the agent feature's schema (`Host::global_setting`: `agent.*` is in the host's schema).
-pub fn agent_settings_from(get: impl Fn(&str) -> Option<ConfigValue>) -> AgentSettings {
+pub fn agent_settings_from(
+    keys: &SettingKeys,
+    get: impl Fn(&str) -> Option<ConfigValue>,
+) -> AgentSettings {
     let string = |key: &str| get(key).and_then(|v| v.text());
     let list = |key: &str| get(key).map(|v| v.list()).unwrap_or_default();
     let boolean = |key: &str| get(key).and_then(|v| v.as_bool()).unwrap_or(false);
-    let effort = string("agent.effort").and_then(|s| match s.as_str() {
+    let effort = string(&keys.effort).and_then(|s| match s.as_str() {
         "low" => Some(Effort::Low),
         "medium" => Some(Effort::Medium),
         "high" => Some(Effort::High),
@@ -47,8 +57,8 @@ pub fn agent_settings_from(get: impl Fn(&str) -> Option<ConfigValue>) -> AgentSe
         _ => AgentMemory::Default,
     };
     AgentSettings {
-        binary_path: string("agent.binary-path"),
-        model: string("agent.model"),
+        binary_path: string(&keys.binary_path),
+        model: string(&keys.model),
         effort,
         permission_mode: permission_mode(&get),
         allowed_tools: list("agent.allowed-tools"),

@@ -608,28 +608,31 @@ impl AgentSessions {
         backend: &Backend,
         override_path: Option<&str>,
         data_dir: Option<&Path>,
+        vault: Option<(&str, &Path)>,
     ) -> Result<Vec<backend::AgentModel>, String> {
         let kept = || data_dir.and_then(|dir| super::model_cache::read(dir, backend.id));
         // two callers that meet share one probe of the same program (`Probes`)
-        let listed = self
-            .model_probes()
-            .run(override_path.unwrap_or(""), kept, || {
-                let spawner = self.spawner();
-                let program = backend
-                    .ops()
-                    .find(&spawner, override_path)
-                    .ok_or_else(|| "the program was not found".to_string())?;
-                let injected = self.ports().credentials().injected_env_for(backend.id);
-                super::model_cache::ask_and_keep(
-                    backend.ops(),
-                    &spawner,
-                    &program,
-                    data_dir,
-                    backend.id,
-                    &injected,
-                )
-                .map_err(|failure| failure.describe().to_string())
-            });
+        let asked = format!("{}:{}", backend.id, override_path.unwrap_or(""));
+        let listed = self.model_probes().run(&asked, kept, || {
+            let spawner = self.spawner();
+            let program = backend
+                .ops()
+                .find(&spawner, override_path)
+                .ok_or_else(|| "the program was not found".to_string())?;
+            let injected = self.ports().credentials().injected_env_for(backend.id);
+            super::model_cache::ask_and_keep(
+                backend.ops(),
+                &backend::ModelsCtx {
+                    spawner: &spawner,
+                    program: &program,
+                    vault,
+                    injected_env: &injected,
+                },
+                data_dir,
+                backend.id,
+            )
+            .map_err(|failure| failure.describe().to_string())
+        });
         match &listed {
             Ok(models) => log::debug!(target: "agent", "agent: {} models listed", models.len()),
             Err(why) => log::warn!(target: "agent", "agent: model list failed: {why}"),
@@ -985,11 +988,17 @@ impl AgentSessions {
         };
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
+        // Nothing is told of tools this backend is not offered here.
+        let cut_off = crate::cli::mcp::cut_off(
+            crate::features::HostKind::running(),
+            backend.mcp().native_chat_bound(),
+        );
         let guidance = if mcp.is_some() {
             self.shared.ports.guidance().guidance()
         } else {
             Guidance::default()
-        };
+        }
+        .for_agent(cut_off);
         let mcp = mcp.map(|w| {
             // the shell is the route when Claude's `init` says Writer's server is not connected:
             // the forms its note names are the tools in force now, read off any lock
@@ -1002,20 +1011,16 @@ impl AgentSessions {
                 .with_shell_forms(forms)
                 .with_shell_hint(guidance.shell_route_text())
         });
-        // the one decision about every shell call; Python is rewritten only while a Writer tool
-        // replaces it (the features' denied commands name it)
-        let shell_gate = super::shell_gate::ShellGate::new(
+        // the one decision about every shell call
+        let shell_gate = super::shell_gate::ShellGate::for_agent(
             Arc::new(super::shell_gate::OriginGateSource {
                 inner: self.shared.ports.shell_gate(),
                 origin: p.origin,
             }),
             p.root.clone(),
             cwd.to_path_buf(),
-            guidance
-                .shell_denied
-                .iter()
-                .any(|c| super::shell_gate::is_gated_pattern(c)),
-            guidance.shell_patterns(),
+            &guidance,
+            cut_off,
         )
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
@@ -2106,8 +2111,8 @@ mod tests {
     }
 
     impl crate::agent::backend::BackendOps for RecordingOps {
-        fn binary_setting(&self) -> &'static str {
-            "agent.recording.binary-path"
+        fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+            crate::agent::backend::SettingKeys::of_a_test()
         }
         fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
             None
