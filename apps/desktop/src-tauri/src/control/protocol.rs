@@ -238,6 +238,74 @@ pub struct GatewayStatusData {
     pub last_error: Option<String>,
 }
 
+/// What a server's vault is to its version history (ADR 2026-12-30, decision 6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostGitKind {
+    /// `git.setup` never ran: nothing is versioned.
+    #[default]
+    NotSetUp,
+    /// The host keeps the history, in a repository of its own outside the vault.
+    Private,
+    /// The folder came as a Git clone: its state is shown, and nothing is committed or synced.
+    Clone,
+}
+
+/// The `git.status` facts. No file path, no title and no URL as it was typed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostGitStatus {
+    pub kind: HostGitKind,
+    /// The remote as `host/owner/repo`, `None` without one.
+    pub remote: Option<String>,
+    pub branch: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Seconds since the epoch of the last successful sync since the host started.
+    pub last_sync: Option<f64>,
+    /// The remote's history is on its way into the vault.
+    pub cloning: bool,
+    pub syncing: bool,
+    /// The last failure (a clone, a version or a sync), one line.
+    pub error: Option<String>,
+    /// How many files the user has to settle.
+    pub conflicts: u32,
+    /// There is no name and email for the versions, so none is made.
+    pub identity_error: bool,
+    /// One line about the vault that needs the user's eye: a clone that is only shown, a folder that
+    /// came up empty, ignore rules that keep notes out of versions.
+    pub attention: Option<String>,
+}
+
+/// The arguments of `git.setup`. The token never travels here: `secrets.put` has it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitSetupArgs {
+    /// An `https://` remote without a login in it; absent, the history stays on the server (or the
+    /// remote there is, stays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The name and email of the versions; absent, the ones there are stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// The stored token (`features.git.token`) is for the host of `url`, or of the remote there is.
+    #[serde(default)]
+    pub token_for_url: bool,
+}
+
+impl std::fmt::Debug for GitSetupArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitSetupArgs")
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("name", &self.name.as_ref().map(|_| "<redacted>"))
+            .field("email", &self.email.as_ref().map(|_| "<redacted>"))
+            .field("token_for_url", &self.token_for_url)
+            .finish()
+    }
+}
+
 /// The flow-bound verification args (issue #121 M9): the SAS flow the desktop showed must be
 /// named, so a confirmation can never answer a flow the user did not see.
 #[derive(Debug, Clone, Serialize, Deserialize)]

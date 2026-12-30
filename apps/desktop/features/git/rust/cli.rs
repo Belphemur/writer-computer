@@ -17,11 +17,14 @@ use crate::git::{self, device, message, resolve, Change, Error};
 use serde_json::json;
 
 const FEATURE: Option<&str> = Some(super::runtime::ID);
+/// On a server the shell of an agent is not where the history can be read.
+const GATE: Option<fn(&crate::cli::Env) -> Option<String>> = Some(super::host::shell_gate);
 const GROUP: &str = "Git";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Checked version history", "Checking version history"),
         ..cmd!(
             "git:status",
@@ -37,6 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Listed versions of", "Listing versions of"),
         ..cmd!(
             "git:log",
@@ -56,6 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Compared versions of", "Comparing versions of"),
         ..cmd!(
             "git:diff",
@@ -76,6 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Showed a version of", "Showing a version of"),
         ..cmd!(
             "git:show",
@@ -91,6 +97,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Restored a version of", "Restoring a version of"),
         ..cmd!(
             "git:restore",
@@ -106,6 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         // without a remote it only saves a version: words true for both outcomes
         row: words("Ran version history sync", "Running version history sync"),
         ..cmd!(
@@ -122,6 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Resolved a conflict in", "Resolving a conflict in"),
         ..cmd!(
             "git:resolve",
@@ -137,6 +146,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: GATE,
         row: words("Saved a version", "Saving a version"),
         ..cmd!(
             "git:commit",
@@ -666,12 +676,8 @@ const NOT_OPEN_IN_APP: &str = "Writer's version history is not running for this 
 /// A headless sync runs with the user's own git setup only. When the remote is reached over
 /// https and Writer holds a login for it (a saved token, or a forge CLI source) the sync needs
 /// Writer's helper, which only the running app vouches for: refused, before git starts.
-fn headless_login_check(
-    root: &std::path::Path,
-    service: String,
-    token_saved: bool,
-) -> Result<(), CliError> {
-    match Helper::for_vault(root, std::path::PathBuf::new(), service, token_saved) {
+fn headless_login_check(root: &std::path::Path, token_saved: bool) -> Result<(), CliError> {
+    match Helper::for_vault(root, std::path::PathBuf::new(), token_saved) {
         Some(_) => Err(CliError::fail(crate::git::transport::LOGIN_NEEDS_APP)),
         None => Ok(()),
     }
@@ -710,12 +716,11 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
     let service =
         crate::plugin_secrets::PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER);
     // only whether the token is set, never its value
-    let token_saved = crate::plugin_secrets::PluginSecrets::new(crate::plugin_secrets::os_backend(
-        service.clone(),
-    ))
-    .feature_keys_set(&[super::sync::TOKEN_KEY.to_string()])
-    .is_ok_and(|k| !k.is_empty());
-    headless_login_check(root, service, token_saved)?;
+    let token_saved =
+        crate::plugin_secrets::PluginSecrets::new(crate::plugin_secrets::os_backend(service))
+            .feature_keys_set(&[super::sync::TOKEN_KEY.to_string()])
+            .is_ok_and(|k| !k.is_empty());
+    headless_login_check(root, token_saved)?;
     let outcome = engine::sync(
         root,
         &engine::Options {
@@ -794,11 +799,11 @@ mod login_tests {
         }
         let https = repo_with_remote("https://example.invalid/o/r.git");
         let root = https.path().join("v");
-        let err = headless_login_check(&root, "svc".into(), true).unwrap_err();
+        let err = headless_login_check(&root, true).unwrap_err();
         assert_eq!(err.text(), "Open Writer to sync with your login");
-        assert!(headless_login_check(&root, "svc".into(), false).is_ok());
+        assert!(headless_login_check(&root, false).is_ok());
         let ssh = repo_with_remote("git@example.invalid:o/r.git");
-        assert!(headless_login_check(&ssh.path().join("v"), "svc".into(), true).is_ok());
+        assert!(headless_login_check(&ssh.path().join("v"), true).is_ok());
     }
 
     /// ADR 2026-12-15, review fix 5: a feature's command that panics inside the app answers a

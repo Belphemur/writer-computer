@@ -497,15 +497,19 @@ impl FeatureScope {
         parts.threads.retain(|(_, h)| !h.is_finished());
         let token = self.0.token.clone();
         let wrap = self.0.wrap.clone();
-        let handle = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
+        let handle = std::thread::Builder::new().name(name.into()).spawn({
+            let body = move || {
                 let run: Box<dyn FnOnce() + Send> = Box::new(move || f(token));
                 match wrap {
                     Some(w) => w(name, run),
                     None => run(),
                 }
-            })?;
+            };
+            // a test's thread says which host it plays; its feature's threads play the same
+            #[cfg(test)]
+            let body = crate::features::HostGuard::carried(body);
+            body
+        })?;
         parts.threads.push((kind, handle));
         Ok(())
     }

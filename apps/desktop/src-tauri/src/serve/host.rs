@@ -100,6 +100,8 @@ impl ServeHost {
         // than rotate its id across restarts.
         crate::device::identity_pinned(&data_dir)
             .map_err(|e| AppError::Io(format!("the host identity could not be stored ({e})")))?;
+        // before anything opens the vault: the repository Writer keeps of it is the host's own
+        crate::git::location::serve(&vault, &data_dir);
         let state = AppState::new();
         let window = state.get_or_create(crate::serve::SERVE_LABEL);
         *window.settings.write() = Some(settings);
@@ -340,6 +342,11 @@ impl IpcHost for ServeLinkHost {
     ) -> Option<Result<Value, IpcError>> {
         self.host()
             .and_then(|h| crate::features::control_call(&h, command, args))
+    }
+
+    fn feature_host(&self) -> Option<Arc<dyn crate::features::host::Host>> {
+        self.host()
+            .map(|h| Arc::new(h) as Arc<dyn crate::features::host::Host>)
     }
 }
 

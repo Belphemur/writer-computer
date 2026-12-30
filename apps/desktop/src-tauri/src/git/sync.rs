@@ -250,6 +250,40 @@ fn recover_with(
     Ok(Some(report))
 }
 
+/// Writes the files of the last version back into a vault that lost them all (`host::opened`): the
+/// recovery of a sync that moved the branch from nothing to it, so a file that is there after all is
+/// merged and never replaced.
+pub(super) fn bring_back(root: &Path, device: &str) -> Result<(), Error> {
+    let Some(head) = Repo::open(root)?.and_then(|r| r.head_id_string()) else {
+        return Ok(());
+    };
+    write_progress(
+        root,
+        &Progress {
+            old_head: None,
+            new_head: head,
+            skip: Vec::new(),
+        },
+    )?;
+    recover(root, None, device)?;
+    Ok(())
+}
+
+/// Removes the file a failed clone wrote for `added`, when the disk still holds exactly that version
+/// (or the content of its large file); returns whether it did.
+pub(super) fn take_back(repo: &Repo, root: &Path, added: &TreeChange) -> bool {
+    let Some((at, entry)) = place(root, &added.path).zip(added.after.as_ref()) else {
+        return false;
+    };
+    let same = |bytes: &[u8]| read_disk(&at.abs).is_some_and(|disk| disk == bytes);
+    let ours = repo.blob(&entry.id).is_ok_and(|b| same(&b))
+        || repo.pointer_of_blob(&entry.id).is_some_and(|p| {
+            read_disk(&at.abs).is_some_and(|d| d.len() as u64 == p.size)
+                && lfs::pointer_of_file(&at.abs).is_ok_and(|found| found == p)
+        });
+    ours && vault_ops::remove_file(&at.abs).is_ok()
+}
+
 // ---- the working tree ---------------------------------------------------------------------------
 
 fn read_disk(path: &Path) -> Option<Vec<u8>> {
@@ -1169,8 +1203,8 @@ pub struct Outcome {
 }
 
 fn run(root: &Path, opts: &Options<'_>, report: &mut Report) -> Result<(), Error> {
-    // first: a fetch writes in `.git` too, through the git that is installed
-    repo::writable()?;
+    // first: a fetch writes in the git dir too, through the git that is installed
+    super::location::of(root).writable()?;
     if let Some(op) = super::operation(root) {
         return Err(Error::Operation(op.label().into()));
     }

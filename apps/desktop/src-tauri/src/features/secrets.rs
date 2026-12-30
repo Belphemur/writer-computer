@@ -180,6 +180,11 @@ pub(crate) fn keys_set_in(
     store.feature_keys_set(&keys).map_err(io)
 }
 
+/// [`secret_keys_set`] from an explicit store: for a feature's code that has a `Host` and no app.
+pub fn keys_set(store: &PluginSecrets, id: &str) -> Result<Vec<String>, AppError> {
+    keys_set_in(store, all_manifests(), id)
+}
+
 fn store<R: Runtime>(app: &AppHandle<R>) -> Result<tauri::State<'_, PluginSecrets>, AppError> {
     app.try_state::<PluginSecrets>()
         .ok_or_else(|| io("EIO: the secret store is not available".into()))
@@ -209,7 +214,7 @@ pub fn delete_secret<R: Runtime>(app: &AppHandle<R>, id: &str, key: &str) -> Res
 }
 
 pub fn secret_keys_set<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Vec<String>, AppError> {
-    keys_set_in(&*store(app)?, all_manifests(), id)
+    keys_set(&*store(app)?, id)
 }
 
 #[cfg(test)]

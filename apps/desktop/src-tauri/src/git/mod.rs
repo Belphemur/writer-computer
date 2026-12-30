@@ -34,12 +34,16 @@ pub mod forgejo;
 pub mod github;
 pub mod guard;
 pub mod history;
+pub mod host;
+#[cfg(test)]
+pub(crate) mod host_rig;
 pub mod ignore;
 pub mod lfs;
 #[cfg(test)]
 mod lfs_tests;
+pub mod location;
 #[cfg(test)]
-mod log_tests;
+pub(crate) mod log_tests;
 pub mod merge;
 mod merge_chat;
 pub mod message;
@@ -81,7 +85,11 @@ pub const LOCAL_DIR: &str = ".writer/git";
 
 /// The one write of a device-local file: atomic (`vault_ops::write_bytes`), the folder made first.
 pub fn write_local(root: &Path, name: &str, text: &str) -> std::io::Result<()> {
-    crate::vault_ops::write_settings(root, &format!("{LOCAL_DIR}/{name}"), text.as_bytes())
+    let at = location::of(root);
+    // one is never written for a folder the host only reads
+    at.writable().map_err(std::io::Error::other)?;
+    let (base, rel) = at.local(name);
+    crate::vault_ops::write_settings(base, &rel, text.as_bytes())
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
@@ -98,9 +106,13 @@ fn read_local<T: serde::de::DeserializeOwned>(
     name: &str,
 ) -> std::io::Result<Option<T>> {
     static TOLD: crate::told_once::ToldOnce = crate::told_once::ToldOnce::new();
-    let rel = format!("{LOCAL_DIR}/{name}");
-    let read = crate::vault_ops::read_json_settings(root, &rel, MAX_LOCAL_BYTES);
-    TOLD.read(&root.join(&rel), read, |e| {
+    let at = location::of(root);
+    let (base, rel) = at.local(name);
+    if at.kind != location::Kind::Vault && !base.exists() {
+        return Ok(None);
+    }
+    let read = crate::vault_ops::read_json_settings(base, &rel, MAX_LOCAL_BYTES);
+    TOLD.read(&base.join(&rel), read, |e| {
         log::warn!(target: "git", "git: a file of the version history cannot be read: {e}");
     })
     .map_err(|e| std::io::Error::other(format!("{e}: fix it or delete it")))
@@ -126,7 +138,12 @@ pub fn write_rules(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
 
 /// Removes a device-local file; one already gone is fine.
 pub fn remove_local(root: &Path, name: &str) -> std::io::Result<()> {
-    crate::vault_ops::settle_own(root, &format!("{LOCAL_DIR}/{name}"))
+    let at = location::of(root);
+    let (base, rel) = at.local(name);
+    if at.kind != location::Kind::Vault && !base.exists() {
+        return Ok(());
+    }
+    crate::vault_ops::settle_own(base, &rel)
         .and_then(|abs| crate::vault_ops::remove_file(&abs))
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
@@ -150,6 +167,8 @@ pub enum Operation {
     Rebase,
     Bisect,
     DetachedHead,
+    /// A headless host found the vault empty where the history holds notes (`host::opened`).
+    EmptyVault,
 }
 
 impl Operation {
@@ -162,6 +181,7 @@ impl Operation {
             Operation::Rebase => "rebase in progress",
             Operation::Bisect => "bisect in progress",
             Operation::DetachedHead => "detached HEAD",
+            Operation::EmptyVault => "the vault folder is empty",
         }
     }
 }
@@ -171,9 +191,13 @@ impl Operation {
 /// `BISECT_LOG`) and from a `HEAD` that names no branch. `None` when it is idle (or not a
 /// repository with its own `.git` folder).
 pub fn operation(root: &Path) -> Option<Operation> {
-    let dir = root.join(".git");
+    let at = location::of(root);
+    let dir = &at.git_dir;
     if !dir.is_dir() {
         return None;
+    }
+    if at.kind == location::Kind::Private && state::emptied(root) {
+        return Some(Operation::EmptyVault);
     }
     const MARKERS: [(&str, Operation); 6] = [
         ("MERGE_HEAD", Operation::Merge),
@@ -192,12 +216,20 @@ pub fn operation(root: &Path) -> Option<Operation> {
     (!head.is_empty() && !head.starts_with("ref:")).then_some(Operation::DetachedHead)
 }
 
-/// A vault is set up when it is a repository holding Writer's managed ignore block.
-/// and the user has not chosen "Stop version history" for it.
+/// A vault is set up when it is a repository holding Writer's managed ignore block and the user has
+/// not chosen "Stop version history" for it. In a vault a headless host serves the block is in the
+/// agent's reach, so what counts there is that the host's own repository was made (and is not still
+/// being filled by a clone); the block is put back before each version ([`before_commit`]).
 pub fn is_set_up(root: &Path) -> bool {
-    root.join(".git").exists()
-        && read_rules(root, ignore::FILE).is_ok_and(|t| ignore::has_block(&t))
-        && !state::stopped(root)
+    let at = location::of(root);
+    let made = match at.kind {
+        location::Kind::ReadOnly => false,
+        location::Kind::Private => at.exists() && !state::cloning(root),
+        location::Kind::Vault => {
+            at.exists() && read_rules(root, ignore::FILE).is_ok_and(|t| ignore::has_block(&t))
+        }
+    };
+    made && !state::stopped(root)
 }
 
 /// A folder above the vault is a repository (a docs folder in a code repo): Writer never sets
@@ -219,6 +251,9 @@ pub enum Auto {
     InParentRepo,
     /// A merge, rebase or the like is under way in the repository: nothing is written.
     Paused,
+    /// The vault came to a headless host as a clone, or `git.setup` never ran for it: nothing is
+    /// written.
+    ReadOnly,
     /// The vault is now set up. `committed` is false when git has no identity (the first commit
     /// comes with the first commit after the user sets one) or when the vault was already a
     /// repository (no extra commit until there are changes).
@@ -230,7 +265,20 @@ pub enum Auto {
 /// inside another repository is left for the user to choose; any other gets `git init`, the ignore
 /// block and the first commit `chore(setup)`. No identity: the repository and the block are made
 /// but no commit, and the "Set your git name and email" state follows.
+///
+/// A headless host makes no history by itself: `git.setup` does ([`host::setup`]), because it brings
+/// the name the versions carry. A vault it has set up is looked at as it opens ([`host::opened`]).
 pub fn auto_setup(root: &Path, device: &str) -> Result<Auto> {
+    match location::of(root).kind {
+        location::Kind::ReadOnly => return Ok(Auto::ReadOnly),
+        location::Kind::Private => {
+            if let Some(repo) = Repo::open(root)? {
+                host::opened(root, &repo)?;
+            }
+            return Ok(Auto::Already);
+        }
+        location::Kind::Vault => {}
+    }
     if state::stopped(root) {
         return Ok(Auto::Stopped);
     }
@@ -333,6 +381,9 @@ fn before_commit(root: &Path, device: &str) -> Result<Option<Repo>> {
     let Some(repo) = Repo::open(root)? else {
         return Ok(None);
     };
+    if location::of(root).kind == location::Kind::Private && operation(root).is_none() {
+        host::restore_rules(root)?;
+    }
     conflicts::forget_settled(root, &repo.changes()?)?;
     Ok(Some(repo))
 }
@@ -356,6 +407,13 @@ fn committable(
     changes: Vec<Change>,
     blocked: &[String],
 ) -> (Vec<Change>, Vec<plugin_scan::Held>) {
+    // what the managed block names stays out of a host's versions whatever the vault's other rules
+    // say: the agent can write a `!` line after the block
+    let private = location::of(root).kind == location::Kind::Private;
+    let changes: Vec<Change> = changes
+        .into_iter()
+        .filter(|c| !private || matches!(c, Change::Delete(_)) || !ignore::device_local(c.path()))
+        .collect();
     let scan = has_remote(repo);
     let held = if scan {
         plugin_scan::held_among(
@@ -391,7 +449,8 @@ pub fn ensure_lfs(
     root: &Path,
     lfs: Lfs,
 ) -> std::result::Result<(), transport::TransportError> {
-    if !lfs.enabled {
+    // its filters and hooks are for the user's own git, and nobody has one in a host's repository
+    if !lfs.enabled || location::hosted(root) {
         return Ok(());
     }
     let configured = Repo::open(root)

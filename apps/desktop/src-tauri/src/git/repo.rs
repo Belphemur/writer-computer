@@ -10,6 +10,7 @@
 //! index and the working tree stays as it was.
 
 use super::lfs::{self, Lfs, Pointer};
+use super::location::{self, Kind, Location};
 use super::message::{self, Change, Message};
 use super::signing::{self, Signing};
 use super::transport::Exec;
@@ -359,16 +360,26 @@ fn installation_config() -> Option<InstallConfig> {
 /// there is one, as an explicit path (so gix never runs `git` to look for it); one option set for
 /// the identity, the config writes and the status reads.
 ///
-/// On a headless host no config names a program (`filter.<name>.clean`, a signer, an external diff):
+/// On a headless host ([`Kind::ReadOnly`]) no config names a program (`filter.<name>.clean`, a signer, an external diff):
 /// the repository's own is the agent's to write, so gix trusts no section of it
 /// ([`of_the_machine`]), and an attribute the agent writes would call up a filter the machine
 /// defines (`filter=lfs`), so the machine's (the system's, the user's, the environment's) is not
-/// read at all. What it holds is for commits, and a host makes none ([`writable`]).
-fn open_options() -> gix::open::Options {
-    if on_host() {
-        return gix::open::Options::isolated().filter_config_section(of_the_machine);
+/// read at all. What it holds is for commits, and none is made there ([`Location::writable`]).
+///
+/// A host's own repository ([`Kind::Private`]) holds what Writer wrote and nothing else, so its config
+/// is the one that counts, and the machine's still is not read. Trust is stated, not asked: gix
+/// lowers it for a work tree of another user (a mounted vault), drops `core.worktree` with the rest of
+/// the config, and would take the folder beside the git dir for the work tree. Who may write the git
+/// dir is checked before ([`Location::check_private`]), and that the work tree is the vault after
+/// ([`open_gix`]).
+fn open_options(kind: Kind) -> gix::open::Options {
+    match kind {
+        Kind::Vault => machine_options(),
+        Kind::ReadOnly => gix::open::Options::isolated().filter_config_section(of_the_machine),
+        Kind::Private => {
+            gix::open::Options::isolated().with_enforced_trust(Some(gix::sec::Trust::Full))
+        }
     }
-    machine_options()
 }
 
 /// Does a config section come from this machine (the system's, the user's, the environment's) and
@@ -402,27 +413,14 @@ fn on_host() -> bool {
     HostKind::running() == HostKind::Host
 }
 
-/// gix writes in `.git` by its path (objects, refs, their logs, the index, the config), so a link
-/// put there would take the write elsewhere. On a headless host, where the agent can put one, Writer
-/// writes no repository; the one refusal, asked by everything here that writes.
-pub(super) fn writable() -> Result<()> {
-    if on_host() {
-        return Err(Error::Operation(
-            "a Writer server reads this repository and does not write to it".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// On a headless host the repository must be a plain one: `.git` is a folder of the vault, not a
 /// link or a file that names another place, it names no other common folder and no other object store,
 /// and the files gix reads whole are files. gix opens them by path and would read whatever a link
 /// leads to.
-fn plain_repository(root: &Path) -> Result<()> {
+fn plain_repository(dir: &Path) -> Result<()> {
     let refused =
         || Error::Git("this repository is not a plain one; Writer does not open it".into());
-    let dir = root.join(".git");
-    crate::open_folder::Folder::open(&dir).map_err(|_| refused())?;
+    crate::open_folder::Folder::open(dir).map_err(|_| refused())?;
     let kind = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok();
     let plain = ["HEAD", "config", "config.worktree", "index", "packed-refs"]
         .iter()
@@ -441,10 +439,15 @@ fn plain_repository(root: &Path) -> Result<()> {
 /// The one place a repository is opened: every read and write of the engine goes through it (and
 /// [`Repo::init`], which makes one first).
 pub(super) fn open_gix(root: &Path) -> Result<gix::Repository> {
-    if on_host() {
-        plain_repository(root)?;
-    }
-    let repo = gix::open_opts(root, open_options()).map_err(git)?;
+    let at = location::of(root);
+    let repo = match at.kind {
+        Kind::Private => return open_private(root, &at),
+        Kind::ReadOnly => {
+            plain_repository(&at.git_dir)?;
+            gix::open_opts(root, open_options(at.kind)).map_err(git)?
+        }
+        Kind::Vault => gix::open_opts(root, open_options(at.kind)).map_err(git)?,
+    };
     #[cfg(test)]
     let repo = if ISOLATED.with(|i| i.get()) {
         with_test_global(repo)
@@ -452,6 +455,53 @@ pub(super) fn open_gix(root: &Path) -> Result<gix::Repository> {
         repo
     };
     Ok(repo)
+}
+
+/// A host's own repository of the vault at `root`. It must say that its work tree is that vault: one
+/// that says anything else (or nothing: gix then takes the folder the git dir is in) would have
+/// Writer compare, commit and write another folder.
+fn open_private(root: &Path, at: &Location) -> Result<gix::Repository> {
+    at.check_private()?;
+    let repo = gix::open_opts(at.git_dir.as_path(), open_options(at.kind)).map_err(git)?;
+    let tree = root.canonicalize()?;
+    if repo.workdir().is_none_or(|dir| dir != tree) {
+        return Err(Error::Git(
+            "the server's own repository is not of this vault".into(),
+        ));
+    }
+    Ok(repo)
+}
+
+/// Makes the host's own repository of the vault at `root`: made whole beside its place and given it
+/// by one rename, so a start that is cut short leaves none.
+fn init_private(root: &Path, at: &Location) -> Result<()> {
+    let base = at.private().ok_or(Error::NotARepo)?;
+    let fresh = base.join(format!("new-{}", uuid::Uuid::new_v4()));
+    crate::open_folder::create_dir(&fresh)?;
+    let made = (|| -> Result<()> {
+        let repo: gix::Repository = gix::ThreadSafeRepository::init_opts(
+            &fresh,
+            gix::create::Kind::WithWorktree,
+            Default::default(),
+            open_options(at.kind),
+        )
+        .map_err(git)?
+        .into();
+        let path = repo.config_path(gix::config::Source::Local).map_err(git)?;
+        let mut config = repo.config_file_mut(path).map_err(git)?;
+        let mut core = config
+            .section_mut_or_create_new("core", None)
+            .map_err(git)?;
+        let tree = root.canonicalize()?;
+        core.set("bare", "false").map_err(git)?;
+        let tree = gix::path::into_bstr(tree).map_err(git)?;
+        core.set("worktree", tree).map_err(git)?;
+        config.commit().map_err(git)?;
+        crate::open_folder::rename(&Location::made_in(&fresh), &at.git_dir)?;
+        Ok(())
+    })();
+    let _ = crate::open_folder::remove_tree(&fresh);
+    made
 }
 
 /// Test-only: a test's global git config (`GIT_CONFIG_GLOBAL` of its runner), which an isolated
@@ -504,7 +554,7 @@ fn rel_of(p: &BStr) -> String {
 impl Repo {
     /// The repository whose working tree is exactly `root` (never one above it), if there is one.
     pub fn open(root: &Path) -> Result<Option<Repo>> {
-        if !root.join(".git").exists() {
+        if !location::of(root).exists() {
             return Ok(None);
         }
         let repo = open_gix(root)?;
@@ -527,15 +577,21 @@ impl Repo {
         if let Some(repo) = Repo::open(root)? {
             return Ok(repo);
         }
-        writable()?;
-        // through the one option set, so init reads the same global and system config as every open
-        gix::ThreadSafeRepository::init_opts(
-            root,
-            gix::create::Kind::WithWorktree,
-            Default::default(),
-            open_options(),
-        )
-        .map_err(git)?;
+        let at = location::of(root);
+        at.writable()?;
+        if at.kind == Kind::Private {
+            init_private(root, &at)?;
+        } else {
+            // through the one option set, so init reads the same global and system config as every
+            // open
+            gix::ThreadSafeRepository::init_opts(
+                root,
+                gix::create::Kind::WithWorktree,
+                Default::default(),
+                open_options(at.kind),
+            )
+            .map_err(git)?;
+        }
         Ok(Repo {
             root: root.to_path_buf(),
             repo: open_gix(root)?,
@@ -995,6 +1051,16 @@ impl Repo {
             .collect()
     }
 
+    /// What is at `path`, a link itself and not what it leads to. In a vault a host serves, one that is
+    /// reached through a link is not there, as for git: the agent could have linked the folder to one of
+    /// the host's own.
+    fn look(&self, path: &Path) -> Option<std::fs::Metadata> {
+        if location::served(&self.root) {
+            crate::open_folder::Folder::of(path).ok()?;
+        }
+        std::fs::symlink_metadata(path).ok()
+    }
+
     /// The vault's changes against HEAD, files only: what the worktree and the index differ in,
     /// classified by comparing the file with HEAD's version. A delete and an add of the same
     /// content are one move. Sorted by path. Untracked files count unless ignored.
@@ -1086,10 +1152,10 @@ impl Repo {
             }
             let head = self.head_blob(tree.as_ref(), &rel);
             let path = self.root.join(&rel);
-            let meta = std::fs::symlink_metadata(&path)
-                .ok()
-                .filter(|m| m.is_file());
-            if meta.is_none() && std::fs::symlink_metadata(&path).is_ok() && !path.is_dir() {
+            let there = self.look(&path);
+            let is_dir = there.is_some() && path.is_dir();
+            let meta = there.clone().filter(|m| m.is_file());
+            if meta.is_none() && there.is_some() && !is_dir {
                 non_files.push(rel.clone());
             }
             match (head, meta) {
@@ -1101,7 +1167,7 @@ impl Repo {
                     }
                 }
                 (None, Some(m)) => adds.push((rel, m.len())),
-                (Some(h), None) if !path.is_dir() => deletes.push((rel, h)),
+                (Some(h), None) if !is_dir => deletes.push((rel, h)),
                 _ => {}
             }
         }
@@ -1299,6 +1365,56 @@ impl Repo {
             .ok()
     }
 
+    /// Would a new file at `rel` be left out by the ignore rules?
+    pub(super) fn ignores(&self, rel: &str) -> bool {
+        self.excludes_stack()
+            .is_none_or(|mut stack| ignored(&mut stack, rel))
+    }
+
+    /// Those of `files` that are on disk, in no version, and would be in none: ignored, or in a
+    /// folder that is not the vault's to version.
+    pub(super) fn unversioned<'f>(&self, files: &'f [String]) -> Vec<&'f str> {
+        let tree = self.head_tree();
+        files
+            .iter()
+            .map(String::as_str)
+            .filter(|rel| {
+                self.look(&self.root.join(rel)).is_some_and(|m| m.is_file())
+                    && (self.not_ours(rel)
+                        || (self.head_blob(tree.as_ref(), rel).is_none() && self.ignores(rel)))
+            })
+            .collect()
+    }
+
+    /// Does the last version hold anything a user would see: a file or folder whose name does not
+    /// start with a dot?
+    pub(super) fn holds_notes(&self) -> bool {
+        self.head_tree().is_some_and(|tree| {
+            tree.iter()
+                .flatten()
+                .any(|e| !e.filename().starts_with(b"."))
+        })
+    }
+
+    /// Names the branch the first version of a new repository will be on.
+    pub(super) fn start_branch(&self, name: &str) -> Result<()> {
+        use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
+        location::of(&self.root).writable()?;
+        let branch: gix::refs::FullName = format!("refs/heads/{name}").try_into().map_err(git)?;
+        self.repo
+            .edit_reference(RefEdit {
+                change: Change::Update {
+                    log: LogChange::default(),
+                    expected: PreviousValue::Any,
+                    new: gix::refs::Target::Symbolic(branch),
+                },
+                name: "HEAD".try_into().map_err(git)?,
+                deref: false,
+            })
+            .map_err(git)?;
+        Ok(())
+    }
+
     /// Under `node_modules`, or inside a folder that is a repository of its own: Writer never
     /// versions it, so a commit says nothing about it.
     pub(crate) fn not_ours(&self, rel: &str) -> bool {
@@ -1318,7 +1434,7 @@ impl Repo {
     }
 
     fn commit_prerequisites(&self) -> Result<(Option<Exec>, Identities)> {
-        writable()?;
+        location::of(&self.root).writable()?;
         if let Some(op) = super::operation(&self.root) {
             return Err(Error::Operation(op.label().into()));
         }
@@ -2118,14 +2234,14 @@ impl Repo {
     }
 
     pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
-        writable()?;
+        location::of(&self.root).writable()?;
         Ok(self.repo.write_blob(bytes).map_err(git)?.to_string())
     }
 
     /// A tree: the one of `base` (`None`: empty) with `edits` applied. Returns its id.
     pub fn write_tree(&self, base: Option<&str>, edits: &[TreeEdit]) -> Result<String> {
         use gix::object::tree::EntryKind;
-        writable()?;
+        location::of(&self.root).writable()?;
         let tree = self.tree_of(base)?;
         let mut editor = self.repo.edit_tree(tree.id).map_err(git)?;
         for e in edits {
@@ -2159,7 +2275,7 @@ impl Repo {
         author: &Sig,
         committer: &Sig,
     ) -> Result<String> {
-        writable()?;
+        location::of(&self.root).writable()?;
         let mut commit = self.build_commit(tree, parents, message, author, committer)?;
         if let Some(exec) = signer {
             commit = self.sign_commit(exec, commit)?;
@@ -2251,7 +2367,7 @@ impl Repo {
     /// [`Repo::move_head`] with the reflog's reason (`writer: <what>`).
     fn move_head_as(&self, new: &str, old: Option<&str>, what: &str) -> Result<()> {
         use gix::refs::transaction::PreviousValue;
-        writable()?;
+        location::of(&self.root).writable()?;
         let name = self
             .repo
             .head_name()
@@ -2279,7 +2395,7 @@ impl Repo {
         skip: &[&str],
         edit: impl FnOnce(&mut gix::index::State, &mut Option<Rules<'_>>) -> Result<()>,
     ) -> Result<gix::index::File> {
-        writable()?;
+        location::of(&self.root).writable()?;
         let started_at = gix::date::Time::now_utc().seconds;
         let mut file: gix::index::File = (**self.repo.index_or_empty().map_err(git)?).clone();
         let loaded_at = file.timestamp().unix_seconds();
@@ -2345,7 +2461,7 @@ impl Repo {
     /// Re-stages `paths` from the working tree (their stat data too) or drops their entries when
     /// the file is gone, so the next status sees them as unchanged.
     pub fn refresh_index(&self, paths: &[String]) -> Result<()> {
-        writable()?;
+        location::of(&self.root).writable()?;
         let tree = self.repo.empty_tree();
         let mut editor = self.repo.edit_tree(tree.id).map_err(git)?;
         let head = self.head_tree();
@@ -2357,7 +2473,7 @@ impl Repo {
                     index.remove_entries(|_, p, _| p == rel.as_bytes());
                     continue;
                 };
-                if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                if !self.look(&path).is_some_and(|m| m.is_file()) {
                     index.remove_entries(|_, p, _| p == rel.as_bytes());
                     continue;
                 }

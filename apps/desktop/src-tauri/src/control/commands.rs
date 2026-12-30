@@ -8,7 +8,8 @@
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
 //! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
 //! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
-//! `gateway.verification.accept` / `.reject`). Anything else is refused as `unknown_command`. The reply
+//! `gateway.verification.accept` / `.reject`) and the version history's (`git.status`, `git.setup`,
+//! `git.sync`, `git.remote.remove`). Anything else is refused as `unknown_command`. The reply
 //! shapes shared with the desktop `server` feature are `HostInfo`, `GatewayStatus`, `HostAgent`,
 //! `CredentialsStatusReply` and `AgentsInstallReply` (no second copy).
 
@@ -17,8 +18,8 @@ use super::identity;
 use super::protocol::{
     ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView,
     ControlArgs, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs,
-    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
-    OwnershipTakeCancelReply, OwnershipTakeReply,
+    GitSetupArgs, HostGitStatus, OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs,
+    OwnershipTakeCancelArgs, OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -143,8 +144,15 @@ impl IpcHost for ControlHost {
         self.inner.secrets()
     }
 
+    /// Asked at every call: a feature that was switched on after the start declares its own then.
     fn declared_host_secrets(&self) -> Vec<String> {
-        self.declared_secrets.clone()
+        let mut names = self.declared_secrets.clone();
+        if let Some(host) = self.feature_host() {
+            names.extend(crate::features::declared_host_keys(&*host));
+        }
+        names.sort();
+        names.dedup();
+        names
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
@@ -265,7 +273,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 27] = [
+static TABLE: [&'static dyn Endpoint; 31] = [
     &HOST_INFO,
     &VAULT_INFO,
     &LOGS_TAIL,
@@ -286,6 +294,10 @@ static TABLE: [&'static dyn Endpoint; 27] = [
     &GATEWAY_STATUS,
     &GATEWAY_VERIFICATION_ACCEPT,
     &GATEWAY_VERIFICATION_REJECT,
+    &GIT_STATUS,
+    &GIT_SETUP,
+    &GIT_SYNC,
+    &GIT_REMOTE_REMOVE,
     &FOLLOW_SUBSCRIBE,
     &FOLLOW_UNSUBSCRIBE,
     &CHAT_READ,
@@ -1190,13 +1202,23 @@ fn gateway_call(
     command: &str,
     args: &ControlArgs,
 ) -> Result<serde_json::Value, IpcError> {
-    match host.control_call(command, args) {
-        Some(result) => result,
-        None => Err(IpcError::new(
+    feature_call(host, "gateway", command, args)
+}
+
+/// `command` answered by the feature that handles it (`Feature::control_call`), `feature` naming the
+/// one that is missing when none does.
+fn feature_call(
+    host: &dyn crate::ipc::host::Host,
+    feature: &str,
+    command: &str,
+    args: &ControlArgs,
+) -> Result<serde_json::Value, IpcError> {
+    host.control_call(command, args).unwrap_or_else(|| {
+        Err(IpcError::new(
             ErrorCode::Unavailable,
-            "the gateway feature is not available",
-        )),
-    }
+            format!("the {feature} feature is not available"),
+        ))
+    })
 }
 
 pub struct GatewayConfigGetCmd;
@@ -1413,6 +1435,77 @@ static GATEWAY_STATUS: Adapted<GatewayStatusCmd> = Adapted::new(
         feature: None,
         tools: &[],
     },
+);
+
+// ----- git.* (SPECs/server-mode-spec.md §4.3, SPECs/git-sync-spec.md "On a server") -----
+
+/// The four commands of the version history. Each answers with the status there is when it returns:
+/// a clone and a sync go on in the feature's scope, and `git.status` says how they do.
+async fn git_call(
+    ctx: Call,
+    command: &'static str,
+    args: ControlArgs,
+) -> Result<HostGitStatus, IpcError> {
+    let host = ctx.host.clone();
+    blocking(move || {
+        let v = feature_call(&*host, "git", command, &args)?;
+        serde_json::from_value(v)
+            .map_err(|_| IpcError::new(ErrorCode::Internal, "the git status reply was invalid"))
+    })
+    .await
+}
+
+/// `git.status`, `git.sync` and `git.remote.remove`: no arguments.
+pub struct GitCmd {
+    name: &'static str,
+}
+
+impl Rpc for GitCmd {
+    type Args = NoArgs;
+    type Reply = HostGitStatus;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        let none = ControlArgs::Json(serde_json::json!({}));
+        Box::pin(git_call(ctx, self.name, none))
+    }
+}
+
+pub struct GitSetupCmd;
+
+impl Rpc for GitSetupCmd {
+    type Args = GitSetupArgs;
+    type Reply = HostGitStatus;
+
+    fn name(&self) -> &'static str {
+        "git.setup"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: GitSetupArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let args = serde_json::to_value(args)
+                .map_err(|_| IpcError::invalid_args("the setup could not be read"))?;
+            git_call(ctx, "git.setup", ControlArgs::Json(args)).await
+        })
+    }
+}
+
+static GIT_STATUS: Adapted<GitCmd> =
+    Adapted::new(GitCmd { name: "git.status" }, DEFAULT_DESCRIPTOR);
+static GIT_SETUP: Adapted<GitSetupCmd> = Adapted::new(GitSetupCmd, DEFAULT_DESCRIPTOR);
+static GIT_SYNC: Adapted<GitCmd> = Adapted::new(GitCmd { name: "git.sync" }, DEFAULT_DESCRIPTOR);
+static GIT_REMOTE_REMOVE: Adapted<GitCmd> = Adapted::new(
+    GitCmd {
+        name: "git.remote.remove",
+    },
+    DEFAULT_DESCRIPTOR,
 );
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]

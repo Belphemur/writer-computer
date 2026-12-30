@@ -52,6 +52,7 @@ use super::forge::Forge;
 use super::guard::Watched;
 use super::transport::{Exec, Helper};
 use crate::features::scope::Spawner;
+use crate::features::{Host, HostKind};
 use crate::ipc::peer::{self, PeerId, Processes};
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
@@ -93,27 +94,18 @@ pub trait Secrets: Send + Sync {
     fn cli(&self, forge: &Forge, host: &str) -> Option<String>;
 }
 
-/// The real source: the keychain of this build and the forge CLIs, run detached from any feature
-/// scope (a stop of the scope must not leave a credential read half done).
-pub struct Keychain {
-    store: crate::plugin_secrets::PluginSecrets,
+/// The real source: the store of the process that starts git (the desktop's keychain document, a
+/// headless host's own file), read when git asks and never before, and on the desktop the forge
+/// CLIs, run detached from any feature scope (a stop of the scope must not leave a credential read
+/// half done). A server's machine is nobody's login: no forge CLI is asked there.
+struct HostSecrets {
+    host: Arc<dyn Host>,
     exec: Exec,
 }
 
-impl Keychain {
-    /// The keychain under `service` (the build's: `Helper::service`).
-    pub fn new(service: &str) -> Keychain {
-        use crate::plugin_secrets::{os_backend, PluginSecrets};
-        Keychain {
-            store: PluginSecrets::new(os_backend(service.to_string())),
-            exec: Exec::new(Spawner::detached()),
-        }
-    }
-}
-
-impl Secrets for Keychain {
+impl Secrets for HostSecrets {
     fn token(&self) -> Option<String> {
-        crate::features::secrets::secret_with(&self.store, "git", "features.git.token")
+        crate::features::secrets::secret_with(self.host.secrets()?, "git", "features.git.token")
             .ok()
             .flatten()
             .map(|v| v.expose().to_string())
@@ -121,7 +113,10 @@ impl Secrets for Keychain {
     }
 
     fn cli(&self, forge: &Forge, host: &str) -> Option<String> {
-        (forge.token)(&self.exec, host)
+        match HostKind::running() {
+            HostKind::Desktop => (forge.token)(&self.exec, host),
+            HostKind::Host => None,
+        }
     }
 }
 
@@ -133,35 +128,15 @@ pub struct Ports {
 }
 
 impl Ports {
-    /// The machine's: the keychain of `helper`'s build and the system process table. In tests it
-    /// holds no secret (a test never reaches the real keychain: it gives its own fake with
-    /// `Exec::with_vouch_ports`).
-    pub fn system(helper: &Helper) -> Ports {
-        #[cfg(test)]
-        let secrets: Arc<dyn Secrets> = {
-            let _ = helper;
-            Arc::new(NoSecrets)
-        };
-        #[cfg(not(test))]
-        let secrets: Arc<dyn Secrets> = Arc::new(Keychain::new(&helper.service));
+    /// `host`'s store and the system process table.
+    pub fn of(host: &dyn Host) -> Ports {
         Ports {
-            secrets,
+            secrets: Arc::new(HostSecrets {
+                host: host.clone_host(),
+                exec: Exec::new(Spawner::detached()),
+            }),
             procs: Arc::new(peer::SystemProcesses),
         }
-    }
-}
-
-/// The test default: nothing to read.
-#[cfg(test)]
-struct NoSecrets;
-
-#[cfg(test)]
-impl Secrets for NoSecrets {
-    fn token(&self) -> Option<String> {
-        None
-    }
-    fn cli(&self, _: &Forge, _: &str) -> Option<String> {
-        None
     }
 }
 

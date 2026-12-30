@@ -71,6 +71,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         5,
         "the host-local Matrix store swap and rollback under <data-dir>/gateway/matrix on login (never a vault note)",
     ),
+    (
+        "git/repo.rs",
+        1,
+        "a server's own repository given its place in the data dir (never a vault note)",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",

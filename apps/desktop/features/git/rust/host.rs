@@ -1,0 +1,275 @@
+//! The feature on a headless host (ADR 2026-12-30 "make the host feature plan complete", decisions 6
+//! and 8): the control commands `git.status`, `git.setup`, `git.sync` and `git.remote.remove`. There is
+//! no window and no page, so what the desktop's settings do by a click is asked here, and every answer
+//! is the status. What takes time (a clone, the first version, a sync) runs on a thread of the
+//! feature's scope: a call only starts it. The engine is `crate::git::host`.
+
+use super::runtime::{self, Vaults};
+use super::sync::{self, Mode, Ran, Skip};
+use crate::control::protocol::{ControlArgs, GitSetupArgs, HostGitKind, HostGitStatus};
+use crate::features::Host;
+use crate::git::host::{self as engine, Next};
+use crate::git::location::{self, Decided};
+use crate::git::{self, conflicts, transport};
+use crate::ipc::protocol::{ErrorCode, IpcError};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a call waits for a commit that holds the repository, well inside a call's 10 seconds.
+const LOCK_WAIT: Duration = Duration::from_secs(4);
+/// The most of a name read from somebody's clone that is shown.
+const MAX_SHOWN: usize = 200;
+
+/// The host's one vault, as the window it is open in.
+fn vault_of(host: &dyn Host) -> Option<(String, PathBuf)> {
+    let (label, root) = host.open_windows().into_iter().next()?;
+    Some((label, root.canonicalize().ok()?))
+}
+
+pub(super) fn control(
+    host: &dyn Host,
+    command: &str,
+    args: &ControlArgs,
+) -> Option<Result<serde_json::Value, IpcError>> {
+    let done = match (command, args) {
+        ("git.status", _) => Ok(()),
+        ("git.setup", ControlArgs::Json(args)) => {
+            serde_json::from_value::<GitSetupArgs>(args.clone())
+                .map_err(|_| refused("the setup could not be read"))
+                .and_then(|args| setup(host, &args))
+        }
+        ("git.sync", _) => sync_now(host),
+        ("git.remote.remove", _) => remove_remote(host),
+        _ => return None,
+    };
+    Some(done.and_then(|()| {
+        serde_json::to_value(status(host))
+            .map_err(|_| IpcError::new(ErrorCode::Internal, "the git status could not be written"))
+    }))
+}
+
+/// What was asked for cannot be, in one line.
+fn refused(line: impl Into<String>) -> IpcError {
+    IpcError::invalid_args(line)
+}
+
+/// It can, but not now.
+fn not_now(line: impl Into<String>) -> IpcError {
+    IpcError::new(ErrorCode::Unavailable, line)
+}
+
+/// The vault and the running feature, or why there is none.
+fn running(host: &dyn Host) -> Result<(Arc<Vaults>, String, PathBuf), IpcError> {
+    let v = runtime::vaults(host)
+        .filter(|v| !v.stopped())
+        .ok_or_else(|| IpcError::new(ErrorCode::FeatureOff, Skip::Stopped.line()))?;
+    let (label, root) = vault_of(host).ok_or_else(|| not_now("The vault is not open"))?;
+    Ok((v, label, root))
+}
+
+fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
+    let (v, label, root) = running(host)?;
+    if !v.begin_sync(&label) {
+        return Err(not_now(Skip::Busy.line()));
+    }
+    let want = engine::Setup {
+        url: args.url.as_deref().map(str::trim).filter(|u| !u.is_empty()),
+        name: args.name.as_deref(),
+        email: args.email.as_deref(),
+        token_for_url: args.token_for_url,
+    };
+    let lock = v.write_lock(&root);
+    let next = match lock.try_lock_for(LOCK_WAIT) {
+        Some(_write) => engine::setup(&root, &want).map_err(|e| refused(e.line)),
+        None => Err(not_now(Skip::Busy.line())),
+    };
+    v.identity.forget(&root);
+    let next = match next {
+        Ok(next) if next != Next::Shown => next,
+        other => {
+            v.end_sync(&label, |_| {});
+            if other.is_ok() {
+                log::info!(target: "git", "git: {}", engine::ONLY_SHOWN);
+            }
+            return other.map(|_| ());
+        }
+    };
+    log::info!(target: "git", "git: version history set up");
+    v.set_error(&label, None);
+    v.forget_failure(&label);
+    begun(host, &v, &label, move |host, label| {
+        if next == Next::Clone {
+            return sync::clone(host, label);
+        }
+        runtime::first_version(host, label);
+        sync::go_on(host, label);
+    })
+}
+
+/// Does what takes time (`work`) on a thread of the feature. The caller has begun the sync
+/// ([`Vaults::begin_sync`]), so that a second call is refused and the status says so at once.
+fn begun(
+    host: &dyn Host,
+    v: &Vaults,
+    label: &str,
+    work: impl FnOnce(&dyn Host, &str) + Send + 'static,
+) -> Result<(), IpcError> {
+    let failed = |v: &Vaults| {
+        v.end_sync(label, |_| {});
+        not_now("Could not start")
+    };
+    let scope = sync::scope_of(host).ok_or_else(|| failed(v))?;
+    let (handle, name) = (host.clone_host(), label.to_string());
+    scope
+        .spawn("git-control", move |_| work(&*handle, &name))
+        .map_err(|_| failed(v))
+}
+
+/// A clone the last run of the host did not finish goes on when the vault opens.
+pub(super) fn resume(host: &dyn Host, v: &Vaults, label: &str, root: &Path) {
+    if git::state::cloning(root) && v.begin_sync(label) {
+        if let Err(e) = begun(host, v, label, sync::clone) {
+            log::warn!(target: "git", "git: the clone did not go on: {}", e.message);
+        }
+    }
+}
+
+fn sync_now(host: &dyn Host) -> Result<(), IpcError> {
+    let (v, label, root) = running(host)?;
+    if !sync::ready(&root, true) {
+        let line = match (location::decided(&root), git::operation(&root)) {
+            (Some(Decided::Clone), _) => engine::ONLY_SHOWN.to_string(),
+            (_, Some(op)) => format!("Cannot sync now: {}", op.label()),
+            _ => "Add a remote to sync".into(),
+        };
+        return Err(not_now(line));
+    }
+    match v.begin_sync(&label) {
+        true => begun(host, &v, &label, sync::go_on),
+        // the one that runs is as good
+        false => Ok(()),
+    }
+}
+
+fn remove_remote(host: &dyn Host) -> Result<(), IpcError> {
+    let (v, label, root) = running(host)?;
+    let lock = v.write_lock(&root);
+    let Some(_write) = lock.try_lock_for(LOCK_WAIT) else {
+        return Err(not_now(Skip::Busy.line()));
+    };
+    git::config_write::remove_remote(&root, transport::REMOTE)
+        .map_err(|e| refused(runtime::error_line(&e)))?;
+    v.forget_failure(&label);
+    log::info!(target: "git", "git: remote unlinked");
+    runtime::announce_changed(host, &label);
+    Ok(())
+}
+
+/// Text out of a clone's own files, which the agent can write: one short line of it.
+fn shown(text: String) -> String {
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    text.chars().take(MAX_SHOWN).collect()
+}
+
+/// The status; also with the feature off, from what the host's folder and the vault say. It reads no
+/// note and compares none, so a large vault answers in the time of a small one.
+pub(super) fn status(host: &dyn Host) -> HostGitStatus {
+    let Some((label, root)) = vault_of(host) else {
+        return HostGitStatus::default();
+    };
+    let kind = match location::decided(&root) {
+        None => HostGitKind::NotSetUp,
+        Some(Decided::Private) => HostGitKind::Private,
+        Some(Decided::Clone) => HostGitKind::Clone,
+    };
+    let v = runtime::vaults(host);
+    let record = v.as_ref().map(|v| v.record_of(&label)).unwrap_or_default();
+    let failure = v.as_ref().and_then(|v| v.failure_of(&label));
+    let remote = git::sync::remote_info(&root);
+    let named = || {
+        git::Repo::open(&root)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.identities().is_ok())
+    };
+    HostGitStatus {
+        kind,
+        remote: remote.url.as_deref().map(transport::display_url).map(shown),
+        branch: remote.branch.map(shown),
+        ahead: remote.ahead as u32,
+        behind: remote.behind as u32,
+        last_sync: record.last_at.map(|t| t as f64),
+        cloning: kind == HostGitKind::Private && git::state::cloning(&root),
+        syncing: record.syncing,
+        error: record
+            .failure
+            .map(|f| f.line)
+            .or_else(|| failure.map(|e| e.line)),
+        conflicts: conflicts::read(&root).map_or(0, |b| b.files.len() as u32),
+        identity_error: kind != HostGitKind::Clone && !named(),
+        attention: engine::attention(&root, v.map_or(0, |v| v.kept_out(&label))),
+    }
+}
+
+/// `git:sync` for an agent of the host: there is no window to ask, so the run is this feature's.
+pub(super) fn sync_for_agent(host: &dyn Host, root: &Path) -> super::ipc::SyncReply {
+    let label = vault_of(host)
+        .filter(|(_, r)| Some(r) == root.canonicalize().ok().as_ref())
+        .map(|(label, _)| label);
+    let Some(label) = label else {
+        return Default::default();
+    };
+    if !sync::ready(root, true) {
+        // without a remote it saves a version, as everywhere
+        return match runtime::commit_user_now(host, &label) {
+            Ok(_) => super::ipc::SyncReply {
+                open: true,
+                ..Default::default()
+            },
+            Err(e) => super::ipc::SyncReply::failed(runtime::error_line(&e)),
+        };
+    }
+    match sync::run(host, &label, Mode::Manual) {
+        Ran::Skipped(skip) => super::ipc::SyncReply::failed(skip.line().into()),
+        Ran::Done(Err(e)) => super::ipc::SyncReply::failed(e.line),
+        Ran::Done(Ok(())) => {
+            let record = runtime::vaults(host).map(|v| v.record_of(&label));
+            let info = git::sync::remote_info(root);
+            super::ipc::SyncReply {
+                open: true,
+                pushed: record.as_ref().map(|r| r.pushed as u64),
+                pulled: record.as_ref().map(|r| r.pulled as u64),
+                conflicted: conflicts::paths(root).ok(),
+                ahead: Some(info.ahead as u64),
+                behind: Some(info.behind as u64),
+                error: None,
+            }
+        }
+    }
+}
+
+/// `git:resolve` for an agent of the host, as the merge view's own buttons do it.
+pub(super) fn resolve_for_agent(
+    host: &dyn Host,
+    root: &Path,
+    args: &super::ipc::ResolveArgs,
+) -> super::ipc::ResolveReply {
+    let label = vault_of(host).filter(|(_, r)| Some(r) == root.canonicalize().ok().as_ref());
+    let Some((label, _)) = label else {
+        return Default::default();
+    };
+    super::ipc::ResolveReply {
+        open: true,
+        error: super::commands::take_side(host, &label, &args.path, &args.take)
+            .err()
+            .map(|e| e.to_string()),
+    }
+}
+
+/// `writer git:*` in the agent's shell on a server: that process is another user than the host, and
+/// the history is in the host's own folder. The tools run in the host.
+pub(super) fn shell_gate(env: &crate::cli::Env) -> Option<String> {
+    let away = env.host == crate::features::HostKind::Host && !env.in_app();
+    away.then(|| "the version history is the server's own; use Writer's tools for this".into())
+}

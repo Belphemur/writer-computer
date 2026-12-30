@@ -338,6 +338,21 @@ Planned, not built. A "Clone from Git…" button on the welcome screen and the p
 - The managed `writer-cli` skill documents them.
 - An agent chat's changes are committed as their own commit when the turn ends, `agent(<kind>): <chat title>` (the Changes card already knows the files).
 
+## On a server
+
+On a headless host (`writer serve`) the feature runs with the same engine, cadence, messages and merge, set up over the control channel. Where its repository is, how its `git` child is hardened, the clone and the control commands are [Server mode](server-mode-spec.md) §5.5 and §4.3. What differs from a desktop for this spec:
+
+- Nothing is set up by itself when a vault opens: `git.setup` does it, once.
+- "Not set up" means that the host's private repository is not there. The managed block of `.gitignore` says nothing about it (on a desktop it does).
+- `writer git:sync` and `git:resolve` as an agent's tools run in the host: there is no window to ask. `git_resolve` settles a conflict that no merge view can.
+
+**Security: a `.gitignore` the agent edits.** The file is the user's, syncs, and must stay in the vault, so an agent (or a note that talked it into it) can write rules that keep its own work out of the history. The user would then trust a history with holes. What the host does:
+
+- Writer's block is put back before each version. Until then `git.status` says "Writer's lines in .gitignore were changed: the next version restores them".
+- What the block names (device-local files, the trash, caches) stays out of a version even when a later line un-ignores it.
+- A rule outside the block is obeyed: it may be the user's. It is never silent: a rule that hides every new note, and files of the last agent turn that a rule kept out, are each said in `git.status`. A note that has a version already keeps being versioned whatever the rules say, as in Git.
+- A `.gitignore` that is a link is removed and written again as a file. Git reads none through a link, and the host writes none through one.
+
 ## Privacy and logging
 
 Log operation names, durations and outcomes only. Never tokens, remote URLs with credentials, file contents or file paths.

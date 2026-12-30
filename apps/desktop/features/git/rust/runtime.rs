@@ -10,17 +10,18 @@ use crate::agent::api::{
     Baseline, FileChange, FileChangeKind, TurnBaseline, TurnFinished, TurnStarted,
     BASELINE_MAX_BYTES,
 };
+use crate::features::{lifecycle, Host, HostKind};
+use crate::git::api::{SyncAttention, SyncState, SYNC_ATTENTION};
 use crate::git::scheduler::{Action, AgentTurn, Cadence, SyncTimer};
 use crate::git::transport::Exec;
 use crate::git::{self, device, ignore, state as pause_state};
-use crate::state::AppState;
+use crate::told_once::ToldOnce;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// The feature id (the manifest's `id`, the key of its scope, state and points).
 pub const ID: &str = "git";
@@ -48,8 +49,11 @@ pub struct Applying<'a> {
 }
 
 /// Tells `label`'s window which files are about to be written (`done: false`) or were (`true`).
-pub fn emit_applying<R: Runtime>(app: &AppHandle<R>, label: &str, paths: &[String], done: bool) {
-    let _ = app.emit_to(label, APPLYING_EVENT, Applying { paths, done });
+pub fn emit_applying(host: &dyn Host, label: &str, paths: &[String], done: bool) {
+    match serde_json::to_value(Applying { paths, done }) {
+        Ok(payload) => host.emit_to(label, APPLYING_EVENT, payload),
+        Err(e) => log::warn!(target: "git", "git: could not say which files a sync writes: {e}"),
+    }
 }
 
 /// The settings the cadence reads, per window, every time they are needed (a change applies at once).
@@ -124,6 +128,8 @@ pub struct SyncRecord {
     pub pulled: usize,
     /// The last failure, `None` when the last sync went through.
     pub failure: Option<SyncFailure>,
+    /// The remote refused the login there is, or there is none: true until a sync goes through.
+    pub needs_login: bool,
 }
 
 /// A failed sync: one line for the status and the sanitized git output for "Details".
@@ -153,6 +159,9 @@ struct Vault {
     ignore_seen: Option<Option<u64>>,
     /// The last failure (never a path or text of the vault).
     error: Option<VaultError>,
+    /// On a headless host: how many files of the last agent turn the vault's own ignore rules keep
+    /// out of versions.
+    kept_out: usize,
 }
 
 /// A failed commit: the line for the status and git's sanitized message for "Details".
@@ -190,8 +199,59 @@ pub struct Vaults {
     /// the agent's `turn-baseline` question is answered from (`git::baseline`). Memory only; a
     /// chat's next turn, its vault closing and `shutdown` drop it.
     pub(super) turn_starts: Mutex<HashMap<(PathBuf, String), StoredStart>>,
+    /// What `git.sync-attention` was told ([`Attention`]).
+    attention: Attention,
     /// Repositories `git lfs install --local` was run for (or found done) since the feature started.
     lfs_installed_in: Mutex<std::collections::HashSet<PathBuf>>,
+}
+
+/// What the vaults' syncs said through `git.sync-attention`: each state once, until it is over.
+struct Attention {
+    conflicts: ToldOnce,
+    login: ToldOnce,
+    clear: ToldOnce,
+}
+
+impl Default for Attention {
+    fn default() -> Self {
+        Attention {
+            conflicts: ToldOnce::new(),
+            login: ToldOnce::new(),
+            clear: ToldOnce::new(),
+        }
+    }
+}
+
+/// Tells who asked to know (`git.sync-attention`) what the vault at `root` needs of the user after a
+/// sync: `needs_login` as the sync found it, the conflicts as they stand. Said once when it begins
+/// and once when all of it is over.
+pub(super) fn attend(host: &dyn Host, v: &Vaults, root: &Path, needs_login: bool) {
+    let count = git::conflicts::paths(root).map_or(0, |files| files.len());
+    let mut states = Vec::new();
+    for (holds, told, state) in [
+        (
+            count > 0,
+            &v.attention.conflicts,
+            SyncState::Conflicts { count },
+        ),
+        (needs_login, &v.attention.login, SyncState::NeedsLogin),
+        (
+            count == 0 && !needs_login,
+            &v.attention.clear,
+            SyncState::Clear,
+        ),
+    ] {
+        if !holds {
+            told.over(root);
+        } else if told.first(root) {
+            states.push(state);
+        }
+    }
+    let points = host.points().unwrap_or_default();
+    for state in states {
+        let root = root.to_path_buf();
+        points.emit(&SYNC_ATTENTION, &SyncAttention { root, state });
+    }
 }
 
 /// A recorded turn start and the agent's turn sequence it belongs to.
@@ -217,6 +277,10 @@ impl Drop for Busy<'_> {
 pub fn error_line(e: &git::Error) -> String {
     match e {
         git::Error::Signing { .. } => e.to_string(),
+        // on a server git's own advice names the wrong machine
+        git::Error::NoIdentity if HostKind::running() == HostKind::Host => {
+            "Set a name and email for the server's versions".into()
+        }
         git::Error::NoIdentity => e.to_string(),
         git::Error::Operation(_) => e.to_string(),
         git::Error::NotARepo => "Not a Git repository".into(),
@@ -331,6 +395,7 @@ impl Vaults {
                 ignore_dirty: true,
                 ignore_seen: None,
                 error: None,
+                kept_out: 0,
             },
         );
     }
@@ -379,6 +444,10 @@ impl Vaults {
         }
     }
 
+    pub(super) fn kept_out(&self, label: &str) -> usize {
+        self.with(label, |v| v.kept_out).unwrap_or(0)
+    }
+
     pub fn record_of(&self, label: &str) -> SyncRecord {
         self.inner
             .lock()
@@ -409,7 +478,7 @@ impl Vaults {
     }
 
     /// Forgets the last sync's failure (a new remote or other credentials start clean).
-    pub(super) fn end_sync_record_reset(&self, label: &str) {
+    pub(super) fn forget_failure(&self, label: &str) {
         self.with(label, |v| v.record.failure = None);
     }
 
@@ -520,10 +589,10 @@ impl Vaults {
 
 /// The LFS settings that apply to `label`'s vault: on only when the setting is on and `git-lfs` is
 /// installed; the feature being off gives LFS off (no probe, no work).
-pub fn lfs_of<R: Runtime>(app: &AppHandle<R>, label: &str, fresh: bool) -> git::Lfs {
-    let cfg = config_of(app, label);
+pub fn lfs_of(host: &dyn Host, label: &str, fresh: bool) -> git::Lfs {
+    let cfg = config_of(host, label);
     let installed = cfg.lfs_on
-        && match (vaults(app), super::sync::exec_of(app)) {
+        && match (vaults(host), super::sync::exec_of(host)) {
             (Some(v), Some(exec)) => v.lfs_available(&exec, fresh),
             _ => false,
         };
@@ -533,16 +602,11 @@ pub fn lfs_of<R: Runtime>(app: &AppHandle<R>, label: &str, fresh: bool) -> git::
 /// With LFS on, the repository gets `git lfs install --local` once (filters and hooks in its own
 /// config, for the user's own git; Writer records pointers itself). A failure is logged and kept
 /// off the commit: versions still work, the status line says what happened.
-pub(super) fn ensure_lfs_installed<R: Runtime>(
-    app: &AppHandle<R>,
-    v: &Vaults,
-    root: &Path,
-    lfs: git::Lfs,
-) {
+pub(super) fn ensure_lfs_installed(host: &dyn Host, v: &Vaults, root: &Path, lfs: git::Lfs) {
     if !lfs.enabled || v.lfs_installed_in.lock().contains(root) {
         return;
     }
-    let Some(exec) = super::sync::exec_of(app) else {
+    let Some(exec) = super::sync::exec_of(host) else {
         return;
     };
     if let Err(e) = git::ensure_lfs(&exec, root, lfs) {
@@ -552,34 +616,37 @@ pub(super) fn ensure_lfs_installed<R: Runtime>(
     v.lfs_installed_in.lock().insert(root.to_path_buf());
 }
 
-pub fn config_of<R: Runtime>(app: &AppHandle<R>, label: &str) -> Config {
-    let state = app.state::<AppState>().get_or_create(label);
-    let guard = state.settings.read();
-    match guard.as_ref() {
-        Some(s) => Config::from_lookup(|k| s.get(k).cloned()),
-        None => Config::from_lookup(|_| None),
-    }
+pub fn config_of(host: &dyn Host, label: &str) -> Config {
+    Config::from_lookup(|key| host.setting(label, key))
 }
 
 /// The runtime of the started feature (kept in its scope), `None` while it is off.
-pub(crate) fn vaults<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<Vaults>> {
-    crate::features::state_of::<R, Vaults>(app, ID)
+pub(crate) fn vaults(host: &dyn Host) -> Option<Arc<Vaults>> {
+    let features = host.features()?;
+    lifecycle::state_of(&features, ID)
 }
 
-fn announce<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    announce_changed(app, label);
+/// The index of `label`'s vault reads again whether outside edits are stamped.
+pub(super) fn stamp_switch_changed(host: &dyn Host, label: &str) {
+    if let Some(indices) = host.index_registry() {
+        crate::commands::index::stamp_switch_changed_in(&indices, label);
+    }
+}
+
+fn announce(host: &dyn Host, label: &str) {
+    announce_changed(host, label);
 }
 
 /// Tells the window its status changed (`git:changed`).
-pub(super) fn announce_changed<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    let _ = app.emit_to(label, CHANGED_EVENT, ());
+pub(super) fn announce_changed(host: &dyn Host, label: &str) {
+    host.emit_to(label, CHANGED_EVENT, serde_json::Value::Null);
 }
 
 /// Commits the user's pending changes of `label`'s vault now. `Ok(true)` when a commit was made.
 /// While a sync runs nothing is committed (the sync commits first and owns the repository until it
 /// is done): the cadence tries again at its next pass.
-pub fn commit_user_now<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<bool, git::Error> {
-    commit_user_with(app, label, git::ChatNotes::Commit, None)
+pub fn commit_user_now(host: &dyn Host, label: &str) -> Result<bool, git::Error> {
+    commit_user_with(host, label, git::ChatNotes::Commit, None)
 }
 
 /// How long the whole of `agent.turn-started` may take (the repository's lock, the save, the
@@ -590,8 +657,8 @@ const TURN_START_BUDGET: Duration = crate::agent::api::TURN_STARTED_BUDGET;
 /// The runner a commit's git children (the signer) go through: the feature's scope, so turning the
 /// feature off kills a signer that waits, cut to `budget` when one is given. `None` while the
 /// feature is off.
-fn commit_exec<R: Runtime>(app: &AppHandle<R>, budget: Option<Duration>) -> Option<Exec> {
-    let exec = super::sync::exec_of(app)?;
+fn commit_exec(host: &dyn Host, budget: Option<Duration>) -> Option<Exec> {
+    let exec = super::sync::exec_of(host)?;
     Some(match budget {
         Some(b) => exec.with_deadline(Instant::now() + b),
         None => exec,
@@ -600,13 +667,13 @@ fn commit_exec<R: Runtime>(app: &AppHandle<R>, budget: Option<Duration>) -> Opti
 
 /// [`commit_user_now`] under a chat-note policy (`Hold`: before a turn, whose commit takes its
 /// chat's note) and an optional time budget for the signer.
-pub(super) fn commit_user_with<R: Runtime>(
-    app: &AppHandle<R>,
+pub(super) fn commit_user_with(
+    host: &dyn Host,
     label: &str,
     chats: git::ChatNotes,
     budget: Option<Duration>,
 ) -> Result<bool, git::Error> {
-    let Some(v) = vaults(app) else {
+    let Some(v) = vaults(host) else {
         return Ok(false);
     };
     // a sync holds the repository lock while it replays and writes (not while a large-file
@@ -619,21 +686,21 @@ pub(super) fn commit_user_with<R: Runtime>(
         log::info!(target: "git", "git: a sync holds the repository, the commit waits");
         return Ok(false);
     }
-    commit_user_checked(app, &v, label, chats, budget)
+    commit_user_checked(host, &v, label, chats, budget)
 }
 
 /// [`commit_user_now`] without the sync check: the sync's own first step.
-pub(super) fn commit_user_unchecked<R: Runtime>(
-    app: &AppHandle<R>,
+pub(super) fn commit_user_unchecked(
+    host: &dyn Host,
     v: &Vaults,
     label: &str,
     budget: Option<Duration>,
 ) -> Result<bool, git::Error> {
-    commit_user_checked(app, v, label, git::ChatNotes::Commit, budget)
+    commit_user_checked(host, v, label, git::ChatNotes::Commit, budget)
 }
 
-fn commit_user_checked<R: Runtime>(
-    app: &AppHandle<R>,
+fn commit_user_checked(
+    host: &dyn Host,
     v: &Vaults,
     label: &str,
     chats: git::ChatNotes,
@@ -642,7 +709,7 @@ fn commit_user_checked<R: Runtime>(
     let Some(root) = v.root_of(label) else {
         return Ok(false);
     };
-    if commit_exec(app, None).is_none() {
+    if commit_exec(host, None).is_none() {
         return Ok(false);
     }
     let _busy = Busy::new(&v.committing);
@@ -664,7 +731,7 @@ fn commit_user_checked<R: Runtime>(
     // what is left of the budget is the signer's (when one runs): too little of it would cut a
     // signer that was never given the time to answer, and record a failure that did not happen
     let left = budget.map(|b| b.saturating_sub(waited.elapsed()));
-    let Some(mut exec) = commit_exec(app, left) else {
+    let Some(mut exec) = commit_exec(host, left) else {
         return Ok(false);
     };
     if exec.too_short_to_sign() && git::signs_commits(&root) {
@@ -675,11 +742,11 @@ fn commit_user_checked<R: Runtime>(
     if budget.is_some() && chats == git::ChatNotes::Hold {
         exec = exec.as_cutoff();
     }
-    let cfg = config_of(app, label);
+    let cfg = config_of(host, label);
     let dev = device::name();
-    recover_now(app, label, &root, &dev);
-    let lfs = lfs_of(app, label, false);
-    ensure_lfs_installed(app, v, &root, lfs);
+    recover_now(host, label, &root, &dev);
+    let lfs = lfs_of(host, label, false);
+    ensure_lfs_installed(host, v, &root, lfs);
     let result = git::commit_user_with(
         &root,
         &cfg.template,
@@ -701,10 +768,10 @@ fn commit_user_checked<R: Runtime>(
             v.set_error(label, None);
             v.with(label, |vault| vault.sync.on_commit(Instant::now()));
             log::info!(target: "git", "git: committed the user's changes");
-            announce(app, label);
+            announce(host, label);
         }
         Ok(None) => v.set_error(label, None),
-        Err(git::Error::Operation(_)) => announce(app, label),
+        Err(git::Error::Operation(_)) => announce(host, label),
         Err(e) => {
             log::warn!(target: "git", "git: commit failed: {}", failure_log(e));
             v.set_error(label, Some(e));
@@ -715,34 +782,40 @@ fn commit_user_checked<R: Runtime>(
                 });
             }
             v.identity.forget(&root);
-            announce(app, label);
+            announce(host, label);
         }
     }
     result.map(|c| c.is_some())
 }
 
-fn commit_agent<R: Runtime>(app: &AppHandle<R>, label: &str, turn: &AgentTurn) {
-    let Some(v) = vaults(app) else { return };
+fn commit_agent(host: &dyn Host, label: &str, turn: &AgentTurn) {
+    let Some(v) = vaults(host) else { return };
     let Some(root) = v.root_of(label) else { return };
     let _busy = Busy::new(&v.committing);
     let lock = v.write_lock(&root);
     let _write = lock.lock();
     let dev = device::name();
-    recover_now(app, label, &root, &dev);
-    let lfs = lfs_of(app, label, false);
-    ensure_lfs_installed(app, &v, &root, lfs);
-    let Some(exec) = commit_exec(app, None) else {
+    recover_now(host, label, &root, &dev);
+    let lfs = lfs_of(host, label, false);
+    ensure_lfs_installed(host, &v, &root, lfs);
+    let Some(exec) = commit_exec(host, None) else {
         return;
     };
-    match git::commit_agent_with(&root, turn, "Agent turn", &dev, lfs, Some(&exec)) {
+    let made = git::commit_agent_with(&root, turn, "Agent turn", &dev, lfs, Some(&exec));
+    let kept_out = git::host::kept_out(&root, &turn.files);
+    v.with(label, |vault| vault.kept_out = kept_out);
+    if kept_out > 0 {
+        log::warn!(target: "git", "git: {kept_out} file(s) of an agent turn are kept out of versions by the vault's ignore rules");
+    }
+    match made {
         Ok(Some(_)) => {
             v.set_error(label, None);
             v.with(label, |vault| vault.sync.on_commit(Instant::now()));
             log::info!(target: "git", "git: committed an agent turn");
-            announce(app, label);
+            announce(host, label);
         }
         Ok(None) => {}
-        Err(git::Error::Operation(_)) => announce(app, label),
+        Err(git::Error::Operation(_)) => announce(host, label),
         Err(e) => {
             log::warn!(target: "git", "git: agent commit failed: {}", failure_log(&e));
             v.set_error(label, Some(&e));
@@ -755,7 +828,7 @@ fn commit_agent<R: Runtime>(app: &AppHandle<R>, label: &str, turn: &AgentTurn) {
                 });
             }
             v.identity.forget(&root);
-            announce(app, label);
+            announce(host, label);
         }
     }
 }
@@ -763,13 +836,13 @@ fn commit_agent<R: Runtime>(app: &AppHandle<R>, label: &str, turn: &AgentTurn) {
 /// Finishes a sync that was interrupted after it moved the branch, telling the window's editors
 /// which files it writes. The caller holds the write lock; every commit runs it first (the
 /// engine's commits run it too, without the editors, and refuse while its record exists).
-pub(super) fn recover_now<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path, device: &str) {
-    let announce = |paths: &[String]| emit_applying(app, label, paths, false);
+pub(super) fn recover_now(host: &dyn Host, label: &str, root: &Path, device: &str) {
+    let announce = |paths: &[String]| emit_applying(host, label, paths, false);
     match git::sync::recover(root, Some(&announce), device) {
         Ok(Some(report)) => {
-            emit_applying(app, label, &report.written, true);
+            emit_applying(host, label, &report.written, true);
             log::info!(target: "git", "git: finished an interrupted sync");
-            announce_changed(app, label);
+            announce_changed(host, label);
         }
         Ok(None) => {}
         Err(e) => {
@@ -786,7 +859,7 @@ fn active(root: &Path) -> bool {
 
 /// Sets the vault of `label` up by default, once per open (spec "Setup": the user, 2026-11-20).
 /// The first pass of the ticker after the vault opened does it, on the feature's own thread.
-fn auto_setup_once<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
+fn auto_setup_once(host: &dyn Host, v: &Vaults, label: &str) {
     let Some(root) = v
         .with(label, |vault| {
             (!std::mem::replace(&mut vault.auto_done, true)).then(|| vault.root.clone())
@@ -795,24 +868,45 @@ fn auto_setup_once<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
     else {
         return;
     };
-    let _busy = Busy::new(&v.committing);
+    let busy = Busy::new(&v.committing);
     let lock = v.write_lock(&root);
-    let _write = lock.lock();
+    let write = lock.lock();
     // a sync interrupted by a crash or a quit is finished when the vault opens
-    recover_now(app, label, &root, &device::name());
+    recover_now(host, label, &root, &device::name());
     match git::auto_setup(&root, &device::name()) {
         Ok(git::Auto::Done { committed }) => {
             log::info!(target: "git", "git: set up version history (first commit: {committed})");
             v.identity.forget(&root);
-            announce(app, label);
+            announce(host, label);
         }
         Ok(_) => {}
         Err(e) => {
             log::warn!(target: "git", "git: automatic setup failed: {}", error_line(&e));
             v.set_error(label, Some(&e));
-            announce(app, label);
+            announce(host, label);
         }
     }
+    drop((write, busy));
+    super::host::resume(host, v, label, &root);
+}
+
+/// The version `git.setup` ends with on a headless host (`git::host::first_version`), on a thread of
+/// the feature. The sync the setup began goes on (`sync::first`).
+pub(super) fn first_version(host: &dyn Host, label: &str) {
+    let Some(v) = vaults(host) else { return };
+    let Some(root) = v.root_of(label) else { return };
+    {
+        let _busy = Busy::new(&v.committing);
+        let lock = v.write_lock(&root);
+        let _write = lock.lock();
+        let made = git::host::first_version(&root, &device::name());
+        if let Err(e) = &made {
+            log::warn!(target: "git", "git: the first version failed: {}", failure_log(e));
+        }
+        v.set_error(label, made.as_ref().err());
+        v.identity.forget(&root);
+    }
+    announce(host, label);
 }
 
 /// Writes the lines other features ask to keep out of sync (`git.ignore-lines`) into the managed
@@ -821,7 +915,7 @@ fn auto_setup_once<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
 /// last written, or something under `.claude/skills` changed. A contributor that is not ready
 /// (`NotYet`) leaves the block as it is and the next pass asks again; no contributor clears the
 /// lines. The one write of those lines.
-pub fn sync_ignore_lines<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
+pub fn sync_ignore_lines(host: &dyn Host, v: &Vaults, label: &str) {
     let Some((root, dirty, seen)) = v
         .with(label, |vault| {
             active(&vault.root).then(|| (vault.root.clone(), vault.ignore_dirty, vault.ignore_seen))
@@ -830,14 +924,10 @@ pub fn sync_ignore_lines<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str
     else {
         return;
     };
-    let answer = app
-        .try_state::<std::sync::Arc<crate::features::Features>>()
-        .map(|f| f.points.clone())
-        .unwrap_or_default()
-        .ask(
-            &git::api::IGNORE_LINES,
-            &git::api::IgnoreLines { root: root.clone() },
-        );
+    let answer = host.points().unwrap_or_default().ask(
+        &git::api::IGNORE_LINES,
+        &git::api::IgnoreLines { root: root.clone() },
+    );
     let (lines, now) = match answer {
         Some(git::api::IgnoreAnswer::NotYet) => return,
         Some(git::api::IgnoreAnswer::Lines { lines, generation }) => (lines, Some(generation)),
@@ -867,14 +957,14 @@ pub fn sync_ignore_lines<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str
 /// holds the write lock while it stamps, so a sync or a commit never meets a half-stamped
 /// vault. It also tells the stamper whether outside edits are stamped now, which the index reads
 /// (`note_stamp::index_kept`) and re-reads when it changes. Costs nothing while it holds nothing.
-fn stamp_pass<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
+fn stamp_pass(host: &dyn Host, v: &Vaults, label: &str) {
     let Some(root) = v.root_of(label) else { return };
     let Some(stamper) = crate::note_stamp::stamper::of(&root) else {
         return;
     };
     let live = crate::note_stamp::keeps(&root) && active(&root);
     if stamper.set_live(live) {
-        crate::commands::index::stamp_switch_changed(app, label);
+        stamp_switch_changed(host, label);
     }
     if stamper.is_empty() {
         return;
@@ -911,26 +1001,26 @@ fn stamp_gate(
 }
 
 /// One pass of the ticker over every window.
-pub fn tick<R: Runtime>(app: &AppHandle<R>, now: Instant) {
-    let Some(v) = vaults(app) else { return };
+pub fn tick(host: &dyn Host, now: Instant) {
+    let Some(v) = vaults(host) else { return };
     for label in v.labels() {
-        auto_setup_once(app, &v, &label);
-        sync_ignore_lines(app, &v, &label);
-        stamp_pass(app, &v, &label);
-        let cfg = config_of(app, &label);
+        auto_setup_once(host, &v, &label);
+        sync_ignore_lines(host, &v, &label);
+        stamp_pass(host, &v, &label);
+        let cfg = config_of(host, &label);
         let action = v.with(&label, |vault| {
             let paused = !active(&vault.root);
             vault.cadence.tick(now, cfg.quiet, paused)
         });
         match action {
             Some(Action::CommitUser) => {
-                let _ = commit_user_now(app, &label);
+                let _ = commit_user_now(host, &label);
             }
             Some(Action::CommitAgent(turn)) if v.is_syncing(&label) => {
                 // the sync owns the repository: the turn's commit goes at the next pass
                 v.with(&label, |vault| vault.cadence.requeue(turn));
             }
-            Some(Action::CommitAgent(turn)) => commit_agent(app, &label, &turn),
+            Some(Action::CommitAgent(turn)) => commit_agent(host, &label, &turn),
             _ => {}
         }
         if let Some(n) = v
@@ -948,30 +1038,30 @@ pub fn tick<R: Runtime>(app: &AppHandle<R>, now: Instant) {
         });
         if due == Some(true) {
             // on its own thread: the ticker never waits on the network
-            let _ = super::sync::spawn(app, &label, super::sync::Mode::Background);
+            let _ = super::sync::spawn(host, &label, super::sync::Mode::Background);
         }
     }
 }
 
 /// Starts the ticker once (a thread of the feature, contained).
-pub fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
-    let Some(v) = vaults(app) else { return };
+pub fn start_ticker(host: &dyn Host) {
+    let Some(v) = vaults(host) else { return };
     if v.ticker.swap(true, Ordering::SeqCst) {
         return;
     }
-    let Some(scope) = crate::features::scope_of(app, ID) else {
+    let Some(scope) = super::sync::scope_of(host) else {
         v.ticker.store(false, Ordering::SeqCst);
         return;
     };
-    let handle = app.clone();
+    let handle = host.clone_host();
     let started = scope.spawn("git-cadence", move |token| {
         while token.sleep(Duration::from_secs(1)) {
-            match vaults(&handle) {
+            match vaults(&*handle) {
                 Some(v) if !v.stopped() => {}
                 _ => break,
             }
-            if crate::features::is_live(&handle, ID) {
-                tick(&handle, Instant::now());
+            if crate::features::is_live_host(&*handle, ID) {
+                tick(&*handle, Instant::now());
             }
         }
     });
@@ -983,8 +1073,8 @@ pub fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
 
 /// The window is closing or the app is exiting: save what is pending (short, no agent commit
 /// waits and nothing while a turn runs: its commit comes at the turn's end).
-pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    let Some(v) = vaults(app) else { return };
+pub fn flush(host: &dyn Host, label: &str) {
+    let Some(v) = vaults(host) else { return };
     let Some(root) = v.root_of(label) else { return };
     if !active(&root) || v.turn_running(label) {
         return;
@@ -992,13 +1082,13 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
     // on a scope thread, waited for the budget at most: a signer that waits for the user is
     // killed at the deadline (the commit fails closed, the change stays pending) and never holds
     // the caller's (the main) thread
-    let scope = crate::features::scope_of(app, ID).filter(|_| !v.held(label));
+    let scope = super::sync::scope_of(host).filter(|_| !v.held(label));
     if let Some(scope) = scope {
         let (tx, rx) = std::sync::mpsc::channel();
-        let (handle, name) = (app.clone(), label.to_string());
+        let (handle, name) = (host.clone_host(), label.to_string());
         let started = scope.spawn("git-flush", move |_| {
             let _ = commit_user_with(
-                &handle,
+                &*handle,
                 &name,
                 git::ChatNotes::Commit,
                 Some(super::sync::CLOSE_BUDGET),
@@ -1016,7 +1106,7 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
     // a short sync so the other devices have it (spec "Cadence"): on a scope thread with one
     // deadline, waited for a few seconds at most, never on the caller's (the main) thread
     if super::sync::ready(&root, false) && !v.is_syncing(label) {
-        super::sync::run_bounded(app, label);
+        super::sync::run_bounded(host, label);
     }
 }
 
@@ -1027,17 +1117,13 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
 /// state for the chat (`git::baseline`), so a file a shell command changes can be compared with
 /// what it was; nothing is noted when the commit above could not run (the chat's earlier note is
 /// dropped either way).
-pub fn turn_started<R: Runtime>(app: &AppHandle<R>, args: &TurnStarted) {
-    turn_started_within(app, args, TURN_START_BUDGET);
+pub fn turn_started(host: &dyn Host, args: &TurnStarted) {
+    turn_started_within(host, args, TURN_START_BUDGET);
 }
 
 /// [`turn_started`] with its time budget as a parameter (tests shorten it).
-pub(super) fn turn_started_within<R: Runtime>(
-    app: &AppHandle<R>,
-    args: &TurnStarted,
-    budget: Duration,
-) {
-    let Some(v) = vaults(app).filter(|v| !v.stopped()) else {
+pub(super) fn turn_started_within(host: &dyn Host, args: &TurnStarted, budget: Duration) {
+    let Some(v) = vaults(host).filter(|v| !v.stopped()) else {
         return;
     };
     let root = args
@@ -1072,7 +1158,7 @@ pub(super) fn turn_started_within<R: Runtime>(
                 false
             } else {
                 let saved = commit_user_with(
-                    app,
+                    host,
                     &label,
                     git::ChatNotes::Hold,
                     Some(deadline.saturating_duration_since(Instant::now())),
@@ -1101,7 +1187,7 @@ pub(super) fn turn_started_within<R: Runtime>(
         });
     }
     if let (true, Some(label)) = (vouchable && !v.stopped(), first_label) {
-        let lfs = lfs_of(app, &label, false);
+        let lfs = lfs_of(host, &label, false);
         // under the repository's write lock: no commit, sync or restore moves the branch or the
         // files between the commit that was read and the status that was taken
         let lock = v.write_lock(&root);
@@ -1134,11 +1220,8 @@ pub(super) fn turn_started_within<R: Runtime>(
 /// history can vouch for (`git::baseline::answer`), positionally; no answer for a turn it did not
 /// record (a message queued during a turn starts one `turn-started` does not announce) and for
 /// anything it cannot vouch for.
-pub fn turn_baseline<R: Runtime>(
-    app: &AppHandle<R>,
-    query: &TurnBaseline,
-) -> Option<Vec<Option<Baseline>>> {
-    let v = vaults(app).filter(|v| !v.stopped())?;
+pub fn turn_baseline(host: &dyn Host, query: &TurnBaseline) -> Option<Vec<Option<Baseline>>> {
+    let v = vaults(host).filter(|v| !v.stopped())?;
     let root = query
         .root
         .canonicalize()
@@ -1173,8 +1256,8 @@ fn touched(files: &[FileChange]) -> Vec<String> {
 }
 
 /// `agent.turn-finished`: queue the turn's commit (the ticker runs it first, before the quiet timer).
-pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
-    let Some(v) = vaults(app).filter(|v| !v.stopped()) else {
+pub fn turn_finished(host: &dyn Host, args: &TurnFinished) {
+    let Some(v) = vaults(host).filter(|v| !v.stopped()) else {
         return;
     };
     let root = args
@@ -1191,7 +1274,7 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
         }
     }
     for label in v.labels_of(&root) {
-        let cfg = config_of(app, &label);
+        let cfg = config_of(host, &label);
         let commit = (cfg.agent_commits && !args.files.is_empty()).then(|| AgentTurn {
             chat_id: args.chat_id.clone(),
             turn_id: args.turn_id.clone(),
@@ -1211,6 +1294,7 @@ pub fn turn_finished<R: Runtime>(app: &AppHandle<R>, args: &TurnFinished) {
 #[cfg(test)]
 mod stamper_tests {
     use super::*;
+    use crate::features::TauriHost;
     use crate::note_stamp::stamper;
 
     fn root() -> (tempfile::TempDir, PathBuf) {
@@ -1288,7 +1372,7 @@ mod stamper_tests {
             0,
         );
         let app = tauri::test::mock_app();
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         assert!(s.is_empty());
         assert_eq!(std::fs::read_to_string(r.join("a.md")).unwrap(), "x\n");
     }
@@ -1342,11 +1426,11 @@ mod stamper_tests {
         let app = tauri::test::mock_app();
         std::fs::write(r.join("a.md"), "---\ntitle: A\n---\nv1, edited elsewhere\n").unwrap();
         s.observe(vec![observed(&r, "a.md")], quiet_ago());
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         let text = std::fs::read_to_string(r.join("a.md")).unwrap();
         assert!(text.contains("updated_at: "), "{text}");
         assert!(text.ends_with("v1, edited elsewhere\n"));
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         assert_eq!(std::fs::read_to_string(r.join("a.md")).unwrap(), text);
         assert!(s.is_empty());
     }
@@ -1365,13 +1449,13 @@ mod stamper_tests {
         let msg = git::message::Message::chore(git::message::Scope::Setup, "remote version", "T");
         repo.commit(&[change], &msg).unwrap();
         s.observe(vec![observed(&r, "a.md")], quiet_ago());
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         assert_eq!(std::fs::read_to_string(r.join("a.md")).unwrap(), v2);
         assert!(s.is_empty(), "forgotten, not kept for later");
         // an uncommitted edit on top is still stamped
         std::fs::write(r.join("a.md"), "---\ntitle: A\n---\nv3, typed elsewhere\n").unwrap();
         s.observe(vec![observed(&r, "a.md")], quiet_ago());
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         assert!(std::fs::read_to_string(r.join("a.md"))
             .unwrap()
             .contains("updated_at: "));
@@ -1408,7 +1492,7 @@ mod stamper_tests {
         let (_d, r, s) = live_vault(&v);
         let app = tauri::test::mock_app();
         s.set_live(false);
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         assert!(s.is_live(), "set up, not paused, the switch on");
         std::fs::write(
             r.join(".writer/config"),
@@ -1416,7 +1500,7 @@ mod stamper_tests {
         )
         .unwrap();
         crate::note_stamp::forget_switch(&r);
-        stamp_pass(app.handle(), &v, "a");
+        stamp_pass(&TauriHost::for_workspace(app.handle()), &v, "a");
         assert!(!s.is_live());
     }
 

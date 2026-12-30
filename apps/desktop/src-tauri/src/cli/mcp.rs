@@ -1063,11 +1063,14 @@ mod tests {
         };
         let desktop = listed(&in_band(HostKind::Desktop));
         let host = listed(&in_band(HostKind::Host));
+        // the version history is in the host's own folder, out of reach of the agent's shell
+        let in_shell = |n: &&String| !n.starts_with("git_");
         assert_eq!(
-            host,
+            host.iter().filter(in_shell).cloned().collect::<Vec<_>>(),
             listed(&shell(HostKind::Host)),
             "one gate, both routes"
         );
+        assert!(host.iter().any(|n| n == "git_log"));
         // the tools the desktop lists and the host must not, by name
         let gone: Vec<String> = registry()
             .iter()
@@ -1075,7 +1078,7 @@ mod tests {
             .filter(|c| c.feature.is_some_and(|id| !runs(id)))
             .map(tool_name)
             .collect();
-        for name in ["git_log", "run_python", "temp_read"] {
+        for name in ["project_archive", "run_python", "temp_read"] {
             assert!(gone.iter().any(|g| g == name), "{name} is in {gone:?}");
         }
         assert!(!host.iter().any(|n| gone.contains(n)), "{host:?}");
@@ -1114,22 +1117,22 @@ mod tests {
         for spec in registry().iter().flat_map(|x| x.cli_commands()) {
             assert_eq!(
                 feature_off(spec, &shell(HostKind::Host)).is_some(),
-                spec.feature.is_some_and(|id| !runs(id))
+                spec.feature.is_some_and(|id| !runs(id) || id == "git")
                     || WINDOW_TOOLS.contains(&tool_name(spec).as_str()),
                 "{}",
                 spec.name
             );
         }
         let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"git_log","arguments":{}}});
+            "params":{"name":"project_archive","arguments":{}}});
         let reply =
             handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
         assert_eq!(
             reply["error"],
-            json!({"code":INVALID_PARAMS,"message":"git:log: the git feature does not run on a Writer server"})
+            json!({"code":INVALID_PARAMS,"message":"project:archive: the agent feature does not run on a Writer server"})
         );
         let out = crate::cli::execute(
-            &[format!("vault={vault}"), "git:log".into()],
+            &[format!("vault={vault}"), "project:archive".into()],
             f.vault.path(),
             &shell(HostKind::Host),
         );
@@ -1144,7 +1147,7 @@ mod tests {
         assert_eq!(Env::system().host, HostKind::Host);
         assert_eq!(
             listed(&Env::for_tests(Some(f.data.path().to_path_buf()))),
-            host
+            listed(&shell(HostKind::Host))
         );
     }
 

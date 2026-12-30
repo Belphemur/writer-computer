@@ -28,6 +28,9 @@
 //!   Decided in auto mode, review (ADR addendum). The key is named in the answer by its section and
 //!   key only, never its subsection (a URL there could hold a credential).
 //!
+//! **A headless host** ([`super::location::served`]) hardens every call, a login or not: its git gets an
+//! environment of its own (`transport::Exec::host_git`), and the same pins and refusals.
+//!
 //! Not covered: a same-user shell that replaces a binary Writer runs (a `git` in a user-writable
 //! directory on the `PATH` Writer resolves) or attaches a debugger to Writer; that is the shell
 //! gate's job (ADR 2026-12-02, D5/D6).
@@ -48,6 +51,27 @@ pub const PINS: &[&str] = &[
     "fetch.recurseSubmodules=false",
     "push.recurseSubmodules=no",
 ];
+
+/// [`PINS`] as git's arguments.
+pub fn pin_args() -> impl Iterator<Item = &'static str> {
+    PINS.iter().flat_map(|pin| ["-c", *pin])
+}
+
+/// The vaults of tests whose remote is a bare repository on this disk. Production has no such thing:
+/// a host refuses every `file://` URL ([`super::transport::check_host_url`]).
+#[cfg(test)]
+static FILE_REMOTES: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn allow_file_remotes(root: &Path) {
+    FILE_REMOTES.lock().push(root.canonicalize().unwrap());
+}
+
+#[cfg(test)]
+pub(super) fn file_remotes(root: &Path) -> bool {
+    let known = FILE_REMOTES.lock();
+    !known.is_empty() && root.canonicalize().is_ok_and(|r| known.contains(&r))
+}
 
 /// Variables that are not `GIT_*` and still decide what git runs or trusts.
 const SCRUBBED: &[&str] = &[

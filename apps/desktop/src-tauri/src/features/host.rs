@@ -145,6 +145,7 @@ pub(crate) const SHIPPED_HOST_PLAN: &[&str] = &[
     "code-files",
     "dataview",
     "excalidraw",
+    "git",
     "icons",
     "lint",
     "spellcheck",
