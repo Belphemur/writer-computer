@@ -249,6 +249,8 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 **Reviews: decisions made in auto mode, waiting for the maintainer**
 
 - [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
+- [ ] Review: SSH deploy-key sync on a server (Phase 14, decided in auto mode, review): the ten rows of "Security conflicts recorded" in the [ADR](docs/decisions/2026-12-30-sync-a-servers-vault-over-ssh-with-a-deploy-key-set-up-from-the-desktop.md), each decided for the better UX: no passphrase or end date on the key, write access, a published host key accepted by the same click as "Check and sync", "Trust this key" for other hosts, the desktop's forge login used to add the key, a personal mounted key warned about and not refused, a mounted clone's data trusted, one `git rev-list` run on the clone as the agent's user, two histories until the folder is reset, the LFS address chosen by the forge
+- [ ] Review: SSH deploy-key ADR, not verified before the build: the forges' deploy-key pages and read-only wording, whether the default `gh`/`fj` login scopes can add a deploy key, `git-lfs` with an `ssh://` address in `lfs.url`, the engine and `core.autocrlf`, every `ssh` option on the image's OpenSSH, Docker restarting a container whose key file was deleted
 
 **Needs the maintainer (a real window, a Linux box, GitHub, a decision)**
 
