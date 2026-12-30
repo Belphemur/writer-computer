@@ -161,7 +161,11 @@ impl ServeHost {
             self.inner.identity.as_ref(),
             &self.inner.data_dir,
         )?;
-        crate::settings_snapshot::write(&dir, settings)
+        let facts = crate::settings_snapshot::HostFacts {
+            data_dir: self.inner.data_dir.clone(),
+            own_user: self.inner.identity.is_some(),
+        };
+        crate::settings_snapshot::write(&dir, facts, settings)
     }
 
     /// The composition root's runtime, once composed.
@@ -181,13 +185,10 @@ impl ServeHost {
     /// spec.md` §5.4); container mode also uses the child HOME `/data/agents/home` and the
     /// agent bin dir, while a bare-machine host keeps the desktop HOME and has no agent bin dir.
     pub fn gate_source(&self) -> Arc<dyn crate::agent::shell_gate::GateSource> {
-        let source = match &self.inner.identity {
-            Some(identity) => crate::agent::gate_source::DiskGateSource::for_host(identity.clone()),
-            None => crate::agent::gate_source::DiskGateSource::for_bare_host(
-                self.inner.data_dir.clone(),
-            ),
-        };
-        Arc::new(source)
+        Arc::new(crate::agent::gate_source::DiskGateSource::of_the_host(
+            self.inner.identity.clone(),
+            self.inner.data_dir.clone(),
+        ))
     }
 
     /// The host's secret store shared for a host port (the agent `CredentialsPort`).

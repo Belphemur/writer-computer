@@ -44,6 +44,16 @@ impl Guidance {
             && self.shell_route.is_empty()
     }
 
+    /// What an agent whose chat-bound tools are out of reach (`cli::mcp::cut_off`) is told: nothing,
+    /// as all of this is about them.
+    pub fn for_agent(self, cut_off: bool) -> Self {
+        if cut_off {
+            Self::default()
+        } else {
+            self
+        }
+    }
+
     /// The shell-route sentences as one text, empty without any.
     pub fn shell_route_text(&self) -> String {
         self.shell_route.join(" ")

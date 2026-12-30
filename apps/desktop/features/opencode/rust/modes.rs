@@ -47,6 +47,7 @@ use crate::agent::shell_readonly;
 use crate::agent::tool_table::{is_plan_tool, Kind, Role, ToolTable};
 use crate::agent::transport::LaunchConfig;
 use crate::cli::mcp::{self, ToolSpec};
+use crate::features::HostKind;
 use crate::vault_ops;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -196,6 +197,8 @@ pub struct ModePolicy {
     /// The models the user switched off (read when a chat starts, so a change applies to the next
     /// start of a running chat too).
     disabled: Disabled,
+    /// Who the user is told can switch one on: a server has no Settings page.
+    host: HostKind,
     /// The providers the user switched off (`agent.opencode.disabled-providers`), asked at each
     /// start: a turn on one fails in the server with a code, so the chat is refused earlier with
     /// the reason.
@@ -228,6 +231,7 @@ impl ModePolicy {
         Self {
             plan: plan_rules(table, &mcp::tools()),
             disabled: Arc::new(Vec::new),
+            host: HostKind::Desktop,
             providers_off: Arc::new(Vec::new),
             table,
             edit_action: table.name_of(Role::Replace).map(String::from),
@@ -237,6 +241,12 @@ impl ModePolicy {
             writer_risky,
             root: None,
         }
+    }
+
+    /// The host the chats run on, for what a refusal says.
+    pub fn on_host(mut self, host: HostKind) -> Self {
+        self.host = host;
+        self
     }
 
     /// The models switched off in Settings (`agent.opencode.disabled-models`), asked at each start.
@@ -260,6 +270,12 @@ impl ModePolicy {
 }
 
 impl ModePolicy {
+    /// Why a chat may not run on `what`, which the user switched off.
+    fn switched_off(&self, what: &str) -> String {
+        let on = self.host.turn_on("it", "Agent > OpenCode");
+        format!("{what} is switched off: {on}")
+    }
+
     /// A shell command that only reads (`shell_readonly`, over the vault root), whoever asks: it
     /// has no side effect, so it needs no mode. Plan never gets here (the server denies shell
     /// there), and is refused anyway. Both must read: every resource of the request **and** the
@@ -402,10 +418,8 @@ impl Policy for ModePolicy {
 
     fn refuse_provider(&self, model: &ModelRef) -> Option<String> {
         (self.providers_off)().contains(&model.providerID).then(|| {
-            format!(
-                "The provider of {} is switched off in Settings > Agent > OpenCode",
-                model.slug()
-            )
+            let what = format!("The provider of {}", model.slug());
+            self.switched_off(&what)
         })
     }
 
@@ -416,7 +430,7 @@ impl Policy for ModePolicy {
         }
         (self.disabled)()
             .contains(&slug)
-            .then(|| format!("The model {slug} is switched off in Settings > Agent > OpenCode"))
+            .then(|| self.switched_off(&format!("The model {slug}")))
     }
 
     fn known_agents(&self) -> Vec<String> {

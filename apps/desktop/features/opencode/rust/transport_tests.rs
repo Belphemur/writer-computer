@@ -46,6 +46,7 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         add_dirs: vec![],
         agents: None,
         cli_dir: None,
+        app_data: None,
         memory_dir: None,
         mcp: None,
         skills: Vec::new(),
@@ -4029,4 +4030,25 @@ fn gateway_policy_cards_every_shell_call_with_approvals_on() {
     shell_ask(&fake2, "per_ls", "call_2", "ls", &["ls"]);
     r2.until("the card", |l| carded(l, "per_ls"));
     assert!(!replied(&fake2, "per_ls"));
+}
+
+/// The card shows the line that will run, not the one the agent typed, when the two differ, and
+/// what is asked about when the call was never seen.
+#[test]
+fn a_gateway_card_shows_the_line_that_runs() {
+    let (r, fake) = gateway_chat(AgentPermissionMode::Manual, true);
+    let shown = |id: &str| {
+        r.until("the card", |l| carded(l, id));
+        let input = r.events().into_iter().find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                request_id, input, ..
+            } if request_id == id => Some(input),
+            _ => None,
+        });
+        input.unwrap()
+    };
+    shell_ask(&fake, "per_other", "call_1", "make a", &["make b"]);
+    assert_eq!(shown("per_other")["command"], "make b");
+    fake.emit(&asked_via("per_unseen", "shell", "make c", "call_unseen"));
+    assert!(shown("per_unseen").to_string().contains("make c"));
 }

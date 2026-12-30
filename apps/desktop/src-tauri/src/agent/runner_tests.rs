@@ -448,6 +448,12 @@ impl Harness {
         dir
     }
 
+    /// `p` started the way the app starts a chat: with the launcher and the app data folder.
+    fn give_launcher(&self, p: &mut StartParams) {
+        p.cli_dir = Some(self.cli_dir());
+        p.app_data = Some(self.app_data());
+    }
+
     fn params(&self, chat_id: &str, label: &str, project: Option<&str>) -> StartParams {
         StartParams {
             label: label.into(),
@@ -462,6 +468,7 @@ impl Harness {
             },
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
+            app_data: None,
             skills_bundle: None,
             user_skills: None,
             denied_skills: Vec::new(),
@@ -1806,7 +1813,7 @@ fn without_the_hook_a_saved_rule_never_answers_a_command_the_gate_would_rewrite(
         .push((h.root.clone(), vec!["python3 -c 'print(1)'".to_string()]));
     h.sessions.ports().set_approvals(approvals);
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
     let write = match h.next(CHAT, "the write's card", |e| {
@@ -3455,7 +3462,7 @@ fn one_spawn_builds_the_project_manifest_once_for_both_routes() {
         .set_project(Arc::new(super::project_context::ProjectLibrary));
     let index = Arc::new(CountingIndex::default());
     let mut p = h.params(CHAT, "w", Some("Projects/P"));
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     p.sources = Some(index.clone());
     h.sessions.start(p).unwrap();
     // the argv is one long write: wait for the whole of it (`spawned_argvs`)
@@ -4341,7 +4348,7 @@ fn a_start_needs_no_vault_trust_and_no_consent() {
 fn the_launcher_dir_is_first_on_the_spawned_path() {
     let h = Harness::new(&["ok-turn"], "normal");
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.wait_until("process", || !h.lines("path.log").is_empty());
     let path = &h.lines("path.log")[0];
@@ -4360,7 +4367,7 @@ fn the_vault_variable_is_in_the_spawned_env_only_with_the_launcher() {
     h.wait_until("first process", || !h.lines("vaultenv.log").is_empty());
     assert_eq!(h.lines("vaultenv.log")[0], "unset");
     let mut p = h.params("6a2f41a2-9b7c-4d52-8c36-2f1c4ee0a111", "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.wait_until("second process", || h.lines("vaultenv.log").len() == 2);
     assert_eq!(
@@ -4380,7 +4387,7 @@ fn the_system_block_claims_writer_only_when_the_launcher_is_on_the_path() {
     h.sessions.start(h.params(CHAT, "w", None)).unwrap();
     let other = "6a2f41a2-9b7c-4d52-8c36-2f1c4ee0a111";
     let mut p = h.params(other, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     assert_eq!(*seen.0.lock(), vec![false, true]);
 }
@@ -4421,7 +4428,9 @@ fn a_start_hands_the_bundle_to_the_backend_and_the_block_follows_it() {
     let bundle_path = "/app data/agent-skills/writer-0badc0de";
     let params = |chat: &str, launcher: bool, bundle: bool| {
         let mut p = h.params(chat, "w", None);
-        p.cli_dir = launcher.then(|| h.cli_dir());
+        if launcher {
+            h.give_launcher(&mut p);
+        }
         p.skills_bundle = bundle.then(|| Bundle::at(bundle_path, &["writer-cli", "writer-search"]));
         p
     };
@@ -4483,7 +4492,7 @@ fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server(
     let spawns = |n: usize, what: &str| h.spawned_argvs(n, what);
     let launcher = |chat: &str| {
         let mut p = h.params(chat, "w", None);
-        p.cli_dir = Some(h.cli_dir());
+        h.give_launcher(&mut p);
         p
     };
     // the real project library builds the Writer block the guidance goes into
@@ -5432,8 +5441,8 @@ struct ListingOps(Arc<std::sync::atomic::AtomicUsize>, Option<TransportSlot>);
 type TransportSlot = Arc<Mutex<Option<Arc<super::stdio_transport::StdioTransport>>>>;
 
 impl super::backend::BackendOps for ListingOps {
-    fn binary_setting(&self) -> &'static str {
-        "agent.listing.binary-path"
+    fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+        crate::agent::backend::SettingKeys::of_a_test()
     }
     fn find(&self, s: &crate::features::scope::Spawner, o: Option<&str>) -> Option<PathBuf> {
         super::binary::find_with(s, &super::binary::CLAUDE, o)
@@ -5703,8 +5712,8 @@ fn a_process_that_goes_away_ends_its_running_sub_agent_cards_as_interrupted() {
 pub(super) struct FakeBackendOps;
 
 impl super::backend::BackendOps for FakeBackendOps {
-    fn binary_setting(&self) -> &'static str {
-        "agent.fake.binary-path"
+    fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+        crate::agent::backend::SettingKeys::of_a_test()
     }
     fn find(&self, _: &crate::features::scope::Spawner, _: Option<&str>) -> Option<PathBuf> {
         None
@@ -7965,7 +7974,7 @@ fn a_request_for_a_chat_without_a_live_agent_opens_nothing() {
 /// agent's shell carries `WRITER_CHAT`), through the fake `claude`.
 fn start_wired_chat(h: &Harness) {
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
 }
 
@@ -8616,7 +8625,7 @@ impl super::shell_gate::GateSource for TestGate {
             }],
             network_on: true,
             protected_data_dir: false,
-            agent_bin_dir: None,
+            launcher_dir: None,
             gateway_command_approvals: false,
             policy: super::shell_gate::ShellPolicy::Normal,
         }
@@ -8651,7 +8660,7 @@ fn hook_round_in(
         .set_guidance(python_says(&["python", "uv run"]));
     let mut p = h.params(CHAT, "w", None);
     p.request.settings.permission_mode = mode;
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
@@ -8834,7 +8843,7 @@ fn ungated_restart(mode: &str) {
         .ports()
         .set_guidance(python_says(&["python", "python *", "uv run *"]));
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
@@ -8909,7 +8918,7 @@ fn gated_chat(
         });
     let mut p = h.params(CHAT, "w", None);
     p.request.backend = Some("capture".into());
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     let t = slot
         .lock()
@@ -9120,7 +9129,7 @@ fn tool_hook_round_by(
     }));
     let mut p = h.params(CHAT, "w", None);
     p.request.settings.permission_mode = mode;
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
@@ -9282,7 +9291,7 @@ impl Harness {
     /// A chat with the launcher and the skills bundle (so the block names Writer's tools).
     fn start_rendered(&self, chat: &str) {
         let mut p = self.params(chat, "w", None);
-        p.cli_dir = Some(self.cli_dir());
+        self.give_launcher(&mut p);
         p.skills_bundle = Some(crate::managed_skills::Bundle::at(
             "/app data/agent-skills/writer-0badc0de",
             &["writer-cli", "writer-search"],
@@ -9535,7 +9544,7 @@ fn a_read_only_sub_agent_can_search_and_cannot_run_what_writes_in_any_mode() {
         }));
         let mut p = h.params(CHAT, "w", None);
         p.request.settings.permission_mode = mode;
-        p.cli_dir = Some(h.cli_dir());
+        h.give_launcher(&mut p);
         h.sessions.start(p).unwrap();
         h.send(CHAT, "x");
         h.turn_finished(CHAT);
@@ -9578,7 +9587,7 @@ fn hook_outputs(fixture: &str, n: u32) -> Vec<serde_json::Value> {
         root: h.root.clone(),
     }));
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
@@ -10019,7 +10028,7 @@ fn each_chats_in_process_call_reaches_the_app_as_that_chat() {
     let app = h.probe_app(ProbeMode::Answer);
     start_wired_chat(&h);
     let mut p = h.params(CHAT2, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     h.sessions.start(p).unwrap();
     h.send(CHAT, "a");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
@@ -10599,7 +10608,7 @@ fn hook_round_host(
         .ports()
         .set_shell_gate(Arc::new(GatewayTestGate { approvals }));
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     p.origin = super::session::SessionOrigin::HostGateway;
     p.request.settings.permission_mode = mode;
     h.sessions.start(p).unwrap();
@@ -10715,7 +10724,7 @@ fn gateway_start_error(version: &str, mode: &str) -> (Harness, String) {
         .ports()
         .set_shell_gate(Arc::new(GatewayTestGate { approvals: true }));
     let mut p = h.params(CHAT, "w", None);
-    p.cli_dir = Some(h.cli_dir());
+    h.give_launcher(&mut p);
     p.origin = super::session::SessionOrigin::HostGateway;
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
