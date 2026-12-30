@@ -13,7 +13,7 @@ use super::outcome::Outcome;
 use super::outcome::Status;
 use super::review;
 use super::run_allow::Allowances;
-use super::secrets::{self, AgentSecrets};
+use super::secrets::AgentSecrets;
 use super::write::{self, Approved, Env, RunArgs, RunDecision, Write};
 use crate::ipc::{
     boxed, identity, Adapted, BoxFuture, Call, CardAnswer, ChatHandle, CommandDescriptor,
@@ -29,8 +29,11 @@ use std::time::{Duration, Instant};
 
 /// What the handlers know of the running app that a socket call does not carry: set when the
 /// feature starts (`install`), read by every call.
+#[derive(Clone)]
 pub(crate) struct App {
     pub data_dir: Option<PathBuf>,
+    /// The home of the global skills and of a skill's folders (`~/…`), when there is one here.
+    pub home: Option<PathBuf>,
     pub secrets: Arc<dyn AgentSecrets>,
     pub allow: Arc<dyn Allowances>,
 }
@@ -53,10 +56,13 @@ fn app() -> Option<Arc<App>> {
     APP.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// The app these handlers are wired to, or why they cannot be: read once by the call, on its own
-/// thread, and handed down.
-fn running() -> Result<Arc<App>, IpcError> {
-    app().ok_or_else(|| {
+/// The Writer these handlers are wired to, or why they cannot be: read once by the call, on its own
+/// thread, and handed down. A headless host names its features itself.
+fn running(host: &Arc<dyn crate::ipc::Host>) -> Result<Arc<App>, IpcError> {
+    let own = host
+        .feature_host()
+        .and_then(|host| super::state_of::<App>(&*host));
+    own.or_else(app).ok_or_else(|| {
         IpcError::new(
             crate::ipc::ErrorCode::Unavailable,
             "the Skills feature is not running",
@@ -248,10 +254,9 @@ fn with_env<T>(
         .as_deref()
         .and_then(|d| crate::config::read_global_string(d, "agent.skills.auto-create"))
         .is_some_and(|v| v.trim() == "automatic");
-    let home = crate::plugin_env::home_dir();
     let env = Env {
         data_dir: app.data_dir.as_deref(),
-        home: home.as_deref(),
+        home: app.home.as_deref(),
         secrets: app.secrets.as_ref(),
         allow: app.allow.as_ref(),
         reviews: review::global(),
@@ -332,7 +337,13 @@ pub(super) async fn wait_on_card(
     // (`finish_later`) holds it, so the card is never without a waiter between the two
     match waiter.wait_keeping(limit).await {
         Ok(CardAnswer::Approved) => Reviewed::Approved,
-        Ok(CardAnswer::Said { text, ok }) => Reviewed::Said { text, ok },
+        Ok(CardAnswer::Said { text, ok }) => {
+            if text == crate::ipc::NO_CARDS_TEXT {
+                // no answer can come: nothing is left open for one
+                review::global().withdraw(review_id);
+            }
+            Reviewed::Said { text, ok }
+        }
         Err(waiter) => Reviewed::Pending(waiter),
     }
 }
@@ -697,7 +708,7 @@ fn write(
     // the chat the call comes from: a ticket is spent only there
     let chat = handle.id();
     let project = handle.project();
-    let app = running()?;
+    let app = running(&call.host)?;
     let layer = crate::pysandbox::app_run::layer(call.host.as_ref(), &root);
     with_env(
         &app,
@@ -746,7 +757,7 @@ pub(crate) async fn run_checked(
     tool_call: Option<String>,
     run: RunArgs,
 ) -> Result<Reply, IpcError> {
-    let app = running()?;
+    let app = running(host)?;
     // the project the run is in: a secret limited to other projects is refused here
     let project = handle.project();
     let decide = |owner: bool| {
@@ -1204,11 +1215,6 @@ impl Reply {
     }
 }
 
-/// The store the app wires for the secrets seam; one place for `start` and the commands.
-pub(crate) fn secrets_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<dyn AgentSecrets> {
-    secrets::of(app)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1407,6 +1413,7 @@ pub(crate) mod tests {
         fn fixture(limit_ms: u64) -> (tempfile::TempDir, Arc<WaitHost>) {
             install(App {
                 data_dir: None,
+                home: None,
                 secrets: Arc::new(crate::features::skills::secrets::fake::Recording::default()),
                 allow: Arc::new(PluginSecrets::new(Box::new(MemoryBackend::default()))),
             });

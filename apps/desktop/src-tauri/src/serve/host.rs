@@ -161,7 +161,9 @@ impl ServeHost {
             self.inner.identity.as_ref(),
             &self.inner.data_dir,
         )?;
-        crate::settings_snapshot::write(&dir, settings)
+        let no_scripts =
+            crate::pysandbox::on_host::note(&self.inner.data_dir, self.inner.identity.as_ref());
+        crate::settings_snapshot::write(&dir, settings, no_scripts)
     }
 
     /// The composition root's runtime, once composed.
@@ -219,16 +221,21 @@ impl ServeHost {
         self.inner.features.read().clone()
     }
 
+    /// This host as its agents' tools see it.
+    pub(super) fn ipc_host(&self) -> Arc<dyn IpcHost> {
+        Arc::new(ServeLinkHost {
+            inner: Arc::downgrade(&self.inner),
+            secrets: self.inner.secrets.clone(),
+        })
+    }
+
     /// The app-link port for agent sessions: Writer's in-process tools dispatch through the same
     /// `ipc::Host`/`Dispatcher` (and the same registry) the socket uses, without Tauri.
     fn app_link(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
         if let Some(port) = self.inner.app_link.get() {
             return Some(Arc::clone(port));
         }
-        let link_host: Arc<dyn IpcHost> = Arc::new(ServeLinkHost {
-            inner: Arc::downgrade(&self.inner),
-            secrets: self.inner.secrets.clone(),
-        });
+        let link_host = self.ipc_host();
         let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
         let dispatcher = Arc::new(crate::ipc::server::Dispatcher::new(registry, link_host));
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -316,6 +323,10 @@ impl IpcHost for ServeLinkHost {
         self.inner.upgrade().map(|i| i.data_dir.clone())
     }
 
+    fn feature_host(&self) -> Option<Arc<dyn crate::features::host::Host>> {
+        self.host()?.feature_host()
+    }
+
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         self.inner.upgrade().and_then(|i| i.identity.clone())
     }
@@ -331,18 +342,13 @@ impl IpcHost for ServeLinkHost {
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        self.host().and_then(|h| {
-            crate::ipc::chat::live_chat_with_host(h.features_arc().as_deref(), &h, chat_id)
-        })
+        self.host()
+            .and_then(|h| crate::ipc::chat::live_chat(h.features_arc().as_deref(), chat_id))
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
         self.host().and_then(|h| {
-            crate::ipc::chat::live_chat_for_session_with_host(
-                h.features_arc().as_deref(),
-                &h,
-                session,
-            )
+            crate::ipc::chat::live_chat_for_session(h.features_arc().as_deref(), session)
         })
     }
 
@@ -389,8 +395,8 @@ impl Host for ServeHost {
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
         let window = self.inner.state.get(label)?;
         let settings = window.settings.read();
-        // a feature this host does not run is not in its schema, and its settings are still read
-        // (`agent.*` by the gateway): their default is the one the feature's own schema says
+        // the settings of a feature this host does not run are not in its schema: whoever still
+        // reads one gets the default the feature's own schema says
         settings
             .as_ref()?
             .get(key)
@@ -637,15 +643,11 @@ impl IpcHost for ServeHost {
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn ChatHandle>> {
-        crate::ipc::chat::live_chat_with_host(self.features_arc().as_deref(), self, chat_id)
+        crate::ipc::chat::live_chat(self.features_arc().as_deref(), chat_id)
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn ChatHandle>> {
-        crate::ipc::chat::live_chat_for_session_with_host(
-            self.features_arc().as_deref(),
-            self,
-            session,
-        )
+        crate::ipc::chat::live_chat_for_session(self.features_arc().as_deref(), session)
     }
 
     fn control_call(
@@ -673,7 +675,7 @@ impl IpcHost for ServeHost {
     }
 
     fn existing_chat_sessions(&self) -> Option<Arc<crate::agent::session::AgentSessions>> {
-        crate::ipc::chat::agent_sessions_with_host(self.features_arc().as_deref(), self)
+        crate::ipc::chat::agent_sessions(self.features_arc().as_deref())
     }
 
     fn host_workspace_state(&self, label: &str) -> Option<Arc<crate::state::WorkspaceState>> {

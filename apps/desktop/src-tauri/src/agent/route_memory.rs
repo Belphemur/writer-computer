@@ -54,12 +54,6 @@ fn load(app_data: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// The app data folder of the launcher folder `<app data>/bin` (`cli_launcher::shared_dir`): the one
-/// place that says where the memory lives and the app data an in-process tool reads.
-pub fn dir_of(cli_dir: &Path) -> Option<&Path> {
-    cli_dir.parent()
-}
-
 /// The remembered route of `backend` for `transport`; `None` when nothing (or nothing readable, or
 /// nothing of that transport) is there.
 pub fn read(app_data: &Path, backend: &str, transport: &str) -> Option<Remembered> {

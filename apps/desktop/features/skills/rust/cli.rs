@@ -255,6 +255,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
         agent_only: true,
+        gate: Some(crate::cli::scripts_refused),
         row: row(Kind::Execute, "Ran skill", "Running skill").titled(&["skill", "script"]).counted("skill run", "skill runs").reports(),
         ..cmd!(
             "skill_run",

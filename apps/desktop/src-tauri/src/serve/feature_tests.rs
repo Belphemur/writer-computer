@@ -12,6 +12,7 @@ use crate::features::host::Host as FeatureHost;
 use crate::features::scope::{FeatureScope, Kind, Spawner};
 use crate::features::{lifecycle, HostGuard, HostKind, SHIPPED_HOST_PLAN};
 use crate::managed_skills::Bundle;
+use crate::spawn_identity::SpawnIdentity;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,10 +26,10 @@ const DRAWING: &str =
     r#"{"nodes":[{"id":"api","text":"API"},{"id":"db","text":"Store"}],"edges":[["api","db"]]}"#;
 
 /// A running host over a made-up vault, closed when dropped.
-struct Served {
-    host: ServeHost,
-    data: PathBuf,
-    root: PathBuf,
+pub(crate) struct Served {
+    pub(crate) host: ServeHost,
+    pub(crate) data: PathBuf,
+    pub(crate) root: PathBuf,
     _dir: tempfile::TempDir,
     // what a host's features set for the whole process
     _icons: parking_lot::MutexGuard<'static, ()>,
@@ -37,13 +38,21 @@ struct Served {
 }
 
 impl Served {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::over(true, |_| {})
     }
 
     /// A host in the container (with its agents' own identity and folders) or on a bare machine;
     /// `before` prepares the data folder it starts over.
-    fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
+    pub(crate) fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
+        Self::as_identity(before, |identity| container.then_some(identity))
+    }
+
+    /// [`Self::over`] with the identity its agents get made from the current user's.
+    pub(crate) fn as_identity(
+        before: impl FnOnce(&Path),
+        identity: impl FnOnce(SpawnIdentity) -> Option<SpawnIdentity>,
+    ) -> Self {
         let icons = crate::icons::TEST_SWITCH.lock();
         let device = crate::device::GlobalsGuard::new();
         let kind = HostGuard::host();
@@ -61,18 +70,22 @@ impl Served {
             std::fs::write(vault.join(rel), text).unwrap();
         }
         let root = vault.canonicalize().unwrap();
-        let identity = crate::spawn_identity::tests_support::identity_for_current_user(&data);
-        crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+        let own = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        crate::spawn_identity::tests_support::host_identity_dirs(&own).unwrap();
+        let identity = identity(own);
         crate::control::identity::load_or_create(&data).unwrap();
         before(&data);
         let mut settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
         let boot = crate::features::boot(&data, &mut settings);
+        let secrets = crate::plugin_secrets::PluginSecrets::new(Box::new(
+            crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
+        ));
         let host = ServeHost::with_spawn_identity_for_tests(
             data.clone(),
             root.clone(),
             settings,
-            None,
-            container.then_some(identity),
+            Some(secrets),
+            identity,
         )
         .unwrap();
         host.start_features(boot).unwrap();
@@ -95,7 +108,7 @@ impl Served {
 
     /// One message to Writer's tools as the agent's own process sends it: the environment and the
     /// link `agent::stdio_transport` makes for a chat.
-    fn message(&self, method: &str, params: Value) -> Value {
+    pub(crate) fn message(&self, method: &str, params: Value) -> Value {
         let link = self.host.app_link_port().unwrap().link(InAppCall {
             chat: CHAT.into(),
             tool_call: None,
@@ -107,7 +120,7 @@ impl Served {
         crate::cli::mcp::handle_in_band(&message, &self.root, &env, &vault).unwrap()
     }
 
-    fn call(&self, tool: &str, args: Value) -> Result<String, String> {
+    pub(crate) fn call(&self, tool: &str, args: Value) -> Result<String, String> {
         let reply = self.message("tools/call", json!({"name":tool,"arguments":args}));
         // a tool that is not served is refused by the protocol, with the reason
         if let Some(why) = reply["error"]["message"].as_str() {
@@ -123,12 +136,12 @@ impl Served {
         }
     }
 
-    fn ok(&self, tool: &str, args: Value) -> String {
+    pub(crate) fn ok(&self, tool: &str, args: Value) -> String {
         self.call(tool, args)
             .unwrap_or_else(|e| panic!("{tool}: {e}"))
     }
 
-    fn tools(&self) -> Vec<String> {
+    pub(crate) fn tools(&self) -> Vec<String> {
         self.message("tools/list", json!({}))["result"]["tools"]
             .as_array()
             .unwrap()
@@ -139,14 +152,14 @@ impl Served {
 
     /// The environment of a chat's process, and so of its shell: made by the function every
     /// backend's process gets it from, on a spawner made as the lifecycle makes an agent feature's.
-    fn child_env(&self) -> Vec<(String, String)> {
+    pub(crate) fn child_env(&self) -> Vec<(String, String)> {
         let scope = lifecycle::for_agents(FeatureScope::new("a-chat", None), &self.host);
         let bin = self.data.with_file_name("bin");
         crate::agent::env::for_chat(&scope.spawner(), &[], Some(&bin), &self.root)
     }
 
     /// The copy of the settings that environment names.
-    fn published(&self) -> PathBuf {
+    pub(crate) fn published(&self) -> PathBuf {
         let env = self.child_env();
         let named = env
             .iter()
@@ -155,14 +168,14 @@ impl Served {
     }
 
     /// `writer <line>` in the agent's shell: a process with that environment and nothing else.
-    fn shell(&self, line: &[&str]) -> Outcome {
+    pub(crate) fn shell(&self, line: &[&str]) -> Outcome {
         let (env, _settings) = Env::for_child(&self.child_env());
         assert_ne!(env.data_dir().unwrap(), self.data, "the host's is private");
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         crate::cli::execute(&argv, &self.root, &env)
     }
 
-    fn info(&self) -> Value {
+    pub(crate) fn info(&self) -> Value {
         let host = Arc::new(ControlHost::new(
             Arc::new(self.host.clone()),
             self.data.clone(),
@@ -184,19 +197,19 @@ impl Served {
         crate::cli::cmd_app::wire_to_json(reply)
     }
 
-    fn set(&self, key: &str, value: ConfigValue) {
+    pub(crate) fn set(&self, key: &str, value: ConfigValue) {
         self.host.write_global_setting(key, value).unwrap();
     }
 
-    fn switch(&self, id: &str, on: bool) {
+    pub(crate) fn switch(&self, id: &str, on: bool) {
         self.set(&format!("features.{id}.enabled"), ConfigValue::Bool(on));
     }
 
-    fn read(&self, rel: &str) -> String {
+    pub(crate) fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.root.join(rel)).unwrap()
     }
 
-    fn skills(&self) -> Vec<String> {
+    pub(crate) fn skills(&self) -> Vec<String> {
         let home = FeatureHost::skills_bundle_home(&self.host).unwrap();
         Bundle::open(&home).map_or_else(Vec::new, |b| b.skills().to_vec())
     }
@@ -212,15 +225,17 @@ impl Drop for Served {
     }
 }
 
-fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    // long enough for a real sandboxed script on a loaded machine
+    let end = Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// One read of each feature that has commands: its tool, the arguments, and the same call in the
+/// One read of each feature that has commands both routes serve (the ones of `agent` and its
+/// children are for a chat or a project: `agent_host_tests`): its tool, the arguments, and the same call in the
 /// shell. The files they name are made by [`made`].
 fn reads() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
     let line = |s: &'static str| s.split(' ').collect::<Vec<_>>();
@@ -299,7 +314,6 @@ fn a_host_reports_starts_and_lists_every_feature_of_its_plan() {
         assert!(SHIPPED_HOST_PLAN.contains(&id));
         assert!(tools.iter().any(|t| t == tool), "{tool} is in {tools:?}");
     }
-    assert!(!tools.iter().any(|t| t == "git_log"));
 }
 
 #[test]
@@ -338,7 +352,8 @@ fn an_agent_of_the_host_reads_and_writes_what_each_feature_understands() {
     assert!(s.read("Tasks.md").contains("- [x] Call the printer"));
 }
 
-/// The shell route, and the control case: a feature the host does not run is still refused there.
+/// The shell route, and the control case: a feature the host does not run is still refused there
+/// (whichever those are: `cli::mcp` pins the same for every route).
 #[test]
 fn each_command_runs_in_the_agents_shell_and_one_of_another_feature_does_not() {
     let s = Served::new();
@@ -348,13 +363,22 @@ fn each_command_runs_in_the_agents_shell_and_one_of_another_feature_does_not() {
         assert_eq!(out.code, EXIT_OK, "{tool}: {}", out.stderr);
         assert!(!out.stdout.trim().is_empty(), "{tool}");
     }
-    let refused = "git:log: the git feature does not run on a Writer server";
-    let out = s.shell(&["git:log"]);
-    assert_eq!(
-        (out.code, out.stderr.as_str()),
-        (EXIT_FAIL, format!("writer: {refused}\n").as_str())
-    );
-    assert_eq!(s.call("git_log", json!({})), Err(refused.into()));
+    let not_here = crate::features::registry()
+        .iter()
+        .filter(|f| !f.manifest().unwrap().host)
+        .flat_map(|f| f.cli_commands());
+    for spec in not_here {
+        let (name, id) = (spec.name, spec.feature.unwrap());
+        let refused = format!("{name}: the {id} feature does not run on a Writer server");
+        let out = s.shell(&[name]);
+        assert_eq!(
+            (out.code, out.stderr),
+            (EXIT_FAIL, format!("writer: {refused}\n"))
+        );
+        let tool = crate::cli::mcp::tool_name(spec);
+        assert!(!s.tools().contains(&tool), "{tool}");
+        assert_eq!(s.call(&tool, json!({})), Err(refused));
+    }
 }
 
 #[test]

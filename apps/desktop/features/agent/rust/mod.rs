@@ -25,63 +25,26 @@
 mod bindings;
 mod cli;
 mod commands;
+mod host_ports;
 mod temp;
 
-use crate::agent::ports::{ApprovalsPort, DesktopChats, GuidancePort, SettingsPort};
+use crate::agent::chat_store::ChatStoreError;
+use crate::agent::host_chats::HostChats;
+use crate::agent::ports::{ApprovalsPort, DesktopChats};
 use crate::agent::project_context::ProjectLibrary;
 use crate::agent::session::{AgentSessions, Timing};
 use crate::cli::registry::CommandSpec;
+use crate::commands::confirm::ConfirmPort;
 use crate::error::AppError;
 use crate::features::scope::{FeatureScope, Kind};
-use crate::features::{self, Feature, Host, InvokeHandler, TauriFeature, TauriHost};
+use crate::features::{self, Feature, Host, HostKind, InvokeHandler, TauriFeature};
+use crate::plugin_secrets::PluginSecrets;
+use host_ports::{project_key, Allowed};
+use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
 pub struct Agent;
-
-/// [`SettingsPort`] over the app's per-window settings.
-struct WindowSettings<R: Runtime>(AppHandle<R>);
-
-impl<R: Runtime> SettingsPort for WindowSettings<R> {
-    fn list(&self, label: &str, key: &str) -> Vec<String> {
-        features::host_list(&TauriHost::for_workspace(&self.0), label, key)
-    }
-
-    fn number(&self, label: &str, key: &str) -> Option<f64> {
-        features::host_number(&TauriHost::for_workspace(&self.0), label, key)
-    }
-}
-
-/// [`GuidancePort`] over the features that are on (`features::agent_guidance`), read from the
-/// global settings in the app data folder, the way the `writer` MCP process reads them.
-struct FeatureGuidance<R: Runtime>(AppHandle<R>);
-
-impl<R: Runtime> GuidancePort for FeatureGuidance<R> {
-    fn guidance(&self) -> features::guidance::Guidance {
-        self.0
-            .path()
-            .app_data_dir()
-            .map(|dir| {
-                // the app's lookup: the login shell's PATH, cached after the first call
-                features::agent_guidance(&dir, &|n| crate::plugin_env::which(n).ok().flatten())
-            })
-            .unwrap_or_default()
-    }
-}
-
-/// What the shell gate reads at each call (`agent::gate_source`), over the app data folder.
-struct AppGateData<R: Runtime>(AppHandle<R>);
-
-impl<R: Runtime> crate::agent::shell_gate::GateSource for AppGateData<R> {
-    fn data(&self, root: &std::path::Path) -> crate::agent::shell_gate::GateData {
-        let source = crate::agent::gate_source::DiskGateSource {
-            data_dir: self.0.path().app_data_dir().ok(),
-            host_identity: None,
-            protect_data_dir: false,
-        };
-        crate::agent::shell_gate::GateSource::data(&source, root)
-    }
-}
 
 /// [`ApprovalsPort`] over the secrets store: the user's "Always allow" for a call that uses
 /// secrets, per secret and per project, kept in the Keychain document and nowhere else. A store
@@ -90,84 +53,63 @@ impl<R: Runtime> crate::agent::shell_gate::GateSource for AppGateData<R> {
 struct KeychainApprovals<R: Runtime>(AppHandle<R>);
 
 impl<R: Runtime> KeychainApprovals<R> {
-    fn project(project: &std::path::Path) -> String {
-        project.to_string_lossy().into_owned()
+    fn store(&self) -> Option<&PluginSecrets> {
+        self.0.try_state::<PluginSecrets>().map(|s| s.inner())
+    }
+
+    fn store_or_refuse(&self) -> Result<&PluginSecrets, String> {
+        self.store()
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())
+    }
+
+    /// The native dialog an "Always allow" is confirmed in first: a plugin can reach the commands
+    /// that ask for one, and cannot press it.
+    fn dialog(&self) -> Result<&ConfirmPort, String> {
+        self.0
+            .try_state::<ConfirmPort>()
+            .map(|c| c.inner())
+            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())
     }
 }
 
+/// Each choice is confirmed in the native dialog, naming what it allows; a store, or a dialog, that
+/// is not there refuses.
 impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
-    fn approved(&self, project: &std::path::Path, names: &[String]) -> bool {
-        self.0
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .is_some_and(|s| s.approved(&Self::project(project), names).unwrap_or(false))
+    fn approved(&self, project: &Path, names: &[String]) -> bool {
+        Allowed(self.store()).approved(project, names)
     }
 
-    /// "Always allow" is confirmed in a native dialog first (a plugin can reach the commands that
-    /// call this); a store, or a dialog, that is not there refuses.
-    fn approve(&self, project: &std::path::Path, names: &[String]) -> Result<(), String> {
-        let store = self
-            .0
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
-        let confirm = self
-            .0
-            .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
-        crate::secret_confirm::approve_always(&store, &*confirm.0, &Self::project(project), names)
+    fn approve(&self, project: &Path, names: &[String]) -> Result<(), String> {
+        let store = self.store_or_refuse()?;
+        let dialog = &*self.dialog()?.0;
+        crate::secret_confirm::approve_always(store, dialog, &project_key(project), names)
     }
 
-    fn shell_rules(&self, project: &std::path::Path) -> Vec<String> {
-        self.0
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .and_then(|s| s.shell_rules(&Self::project(project)).ok())
-            .unwrap_or_default()
+    fn shell_rules(&self, project: &Path) -> Vec<String> {
+        Allowed(self.store()).shell_rules(project)
     }
 
-    /// "Always allow" of shell rules is confirmed in the same native dialog, naming the rules.
-    fn allow_shell(&self, project: &std::path::Path, rules: &[String]) -> Result<(), String> {
-        let store = self
-            .0
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
-        let confirm = self
-            .0
-            .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
-        crate::secret_confirm::approve_shell_always(
-            &store,
-            &*confirm.0,
-            &Self::project(project),
-            rules,
-        )
+    fn allow_shell(&self, project: &Path, rules: &[String]) -> Result<(), String> {
+        let store = self.store_or_refuse()?;
+        let dialog = &*self.dialog()?.0;
+        crate::secret_confirm::approve_shell_always(store, dialog, &project_key(project), rules)
     }
 
     fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
-        self.0
-            .try_state::<crate::plugin_secrets::PluginSecrets>()
-            .and_then(|s| s.folder_choices().ok())
-            .unwrap_or_default()
+        Allowed(self.store()).folder_choices()
     }
 
     fn confirm_shell_chat(&self, rules: &[String]) -> Result<(), String> {
-        let confirm = self
-            .0
-            .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
-        crate::secret_confirm::approve_shell_for_chat(&*confirm.0, rules)
+        crate::secret_confirm::approve_shell_for_chat(&*self.dialog()?.0, rules)
     }
 
-    /// "Allow for this chat" is confirmed in the same native dialog.
     fn approve_for_chat(
         &self,
         names: &[String],
         folders: &[crate::pysandbox::grants::Folder],
         online: bool,
     ) -> Result<(), String> {
-        let confirm = self
-            .0
-            .try_state::<crate::commands::confirm::ConfirmPort>()
-            .ok_or_else(|| crate::secret_confirm::UNAVAILABLE.to_string())?;
-        crate::secret_confirm::approve_for_chat(&*confirm.0, names, folders, online)
+        crate::secret_confirm::approve_for_chat(&*self.dialog()?.0, names, folders, online)
     }
 }
 
@@ -201,23 +143,78 @@ impl Feature for Agent {
         temp::IPC
     }
 
+    /// The one assembly of the sessions, on both hosts; then what only this kind of host has: the
+    /// desktop's dialogs and dispatcher, or the headless host's own chats and their note writer.
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(start, host, "agent", app => start_in(app, host, scope))
+        let kind = host.features().map_or(HostKind::Desktop, |f| f.host_kind);
+        let sessions = start_sessions(host, kind, scope)?;
+        match kind {
+            HostKind::Host => {
+                start_host_chats(host, sessions, scope);
+                Ok(())
+            }
+            HostKind::Desktop => crate::features::with_tauri_app!(
+                start,
+                host,
+                "agent",
+                app => {
+                    install_desktop_ports(app, &sessions);
+                    Ok(())
+                }
+            ),
+        }
     }
 
     /// The window closed or left its vault: its chats' CLI processes go with it.
     fn on_workspace_close(&self, host: &dyn Host, label: &str) {
-        crate::features::with_tauri_app!(
-            "on_workspace_close",
-            host,
-            "agent",
-            app => on_close_in(app, label)
-        )
+        let Some(features) = host.features() else {
+            return;
+        };
+        if let Some(chats) = features::host_chats(&features) {
+            chats.close_vault(label);
+        } else if let Some(s) = features::agent_sessions(&features) {
+            s.kill_window(label);
+        }
+    }
+
+    /// Switched off: a host's own chats end while their processes and the note writer still run, so
+    /// what a turn had said is in its note. (The feature is no longer started here: its state comes
+    /// from the scope, and `on_workspace_close` found none.)
+    fn stop(&self, _host: &dyn Host, scope: &FeatureScope) {
+        if let Some(chats) = scope.state::<HostChats>() {
+            chats.shutdown();
+        }
     }
 
     /// `RunEvent::Exit`: no CLI process outlives the app.
     fn on_exit(&self, host: &dyn Host) {
-        crate::features::with_tauri_app!("on_exit", host, "agent", app => on_exit_in(app))
+        let Some(features) = host.features() else {
+            return;
+        };
+        if let Some(chats) = features::host_chats(&features) {
+            chats.shutdown();
+        } else if let Some(s) = features::agent_sessions(&features) {
+            s.kill_all();
+        }
+    }
+
+    fn control_chat_sessions(&self, host: &dyn Host) -> Option<Arc<AgentSessions>> {
+        // a store with no note writer beside it could move no chat here: its turns would be lost
+        host.features()
+            .and_then(|f| features::host_chats(&f))
+            .map(|c| Arc::clone(c.sessions()))
+    }
+
+    fn close_host_chat(&self, host: &dyn Host, chat_id: &str) {
+        if let Some(chats) = host.features().and_then(|f| features::host_chats(&f)) {
+            chats.close(crate::serve::SERVE_LABEL, chat_id);
+        }
+    }
+
+    fn flush_host_chat(&self, host: &dyn Host, chat_id: &str) -> Result<(), ChatStoreError> {
+        host.features()
+            .and_then(|f| features::host_chats(&f))
+            .map_or(Ok(()), |chats| chats.flush(chat_id))
     }
 }
 
@@ -237,39 +234,39 @@ pub(crate) fn desktop_chats<R: Runtime>(app: &AppHandle<R>) -> DesktopChats {
     )
 }
 
-fn start_in<R: Runtime>(
-    app: &AppHandle<R>,
+/// The session store with every port that is the same wherever Writer runs.
+fn start_sessions(
     host: &dyn Host,
+    kind: HostKind,
     scope: &FeatureScope,
-) -> Result<(), String> {
-    // Agent projects: the runner resolves cwd and the appended system prompt through this port.
+) -> Result<Arc<AgentSessions>, String> {
     let points = host
         .points()
         .ok_or_else(|| "points are not installed".to_string())?;
     let state = AgentSessions::with_spawner(Timing::default(), scope.spawner(), points)?;
-    state.ports().set_project(Arc::new(ProjectLibrary));
-    // the desktop chat store port is installed by the shared launch assembly (`assemble_start`)
-    // on every `agent_start`, not here
-    // the MCP servers switched off are read from the window's settings at each spawn
-    state
-        .ports()
-        .set_settings(Arc::new(WindowSettings(app.clone())));
+    let host = host.clone_host();
+    let ports = state.ports();
+    // the runner resolves cwd and the appended system prompt through the project library
+    ports.set_project(Arc::new(ProjectLibrary));
+    // the chat store port is installed by the shared launch assembly (`assemble_start`) at every
+    // start, not here; the MCP servers switched off are read from the settings at each spawn
+    ports.set_settings(Arc::new(host_ports::Settings(Arc::clone(&host))));
     // what the features on tell every agent about their tools, read at each session start
-    state
-        .ports()
-        .set_guidance(Arc::new(FeatureGuidance(app.clone())));
-    state
-        .ports()
-        .set_approvals(Arc::new(KeychainApprovals(app.clone())));
+    ports.set_guidance(Arc::new(host_ports::Guidance {
+        host: Arc::clone(&host),
+        kind,
+    }));
+    ports.set_approvals(Arc::new(host_ports::Approvals(Arc::clone(&host))));
     // the shell gate's facts (ADR 2026-12-02), read at each shell call
-    state
-        .ports()
-        .set_shell_gate(Arc::new(AppGateData(app.clone())));
-    // the tools Writer serves a chat in-process reach the app through its dispatcher (ADR
-    // 2026-12-15)
-    state
-        .ports()
-        .set_app_link(Arc::new(crate::commands::ipc::AppDispatch(app.clone())));
+    ports.set_shell_gate(Arc::new(host_ports::Gate {
+        host: Arc::clone(&host),
+        kind,
+    }));
+    // the tools Writer serves a chat in-process reach the running Writer through its dispatcher
+    // (ADR 2026-12-15); the desktop's is installed with its other ports
+    if let Some(link) = host.app_link_port() {
+        ports.set_app_link(link);
+    }
     let sessions = scope.manage(state);
     // What the scope counts, stops and reports, without keeping the state alive past its stop.
     let weak = Arc::downgrade(&sessions);
@@ -300,19 +297,26 @@ fn start_in<R: Runtime>(
                 s.paths_changed(label, root, paths, own);
             }
         }))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(sessions)
 }
 
-fn on_close_in<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    if let Some(s) = sessions_if_started(app) {
-        s.kill_window(label);
-    }
+fn install_desktop_ports<R: Runtime>(app: &AppHandle<R>, sessions: &AgentSessions) {
+    let ports = sessions.ports();
+    ports.set_approvals(Arc::new(KeychainApprovals(app.clone())));
+    ports.set_app_link(Arc::new(crate::commands::ipc::AppDispatch(app.clone())));
 }
 
-fn on_exit_in<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(s) = sessions_if_started(app) {
-        s.kill_all();
-    }
+/// The chats a headless host runs itself, with the writer of their notes (`agent::host_chats`).
+fn start_host_chats(host: &dyn Host, sessions: Arc<AgentSessions>, scope: &FeatureScope) {
+    sessions.ports().set_cards(Arc::new(host_ports::Cards));
+    let chats = scope.manage(HostChats::new(host.clone_host(), sessions, scope.spawner()));
+    let weak = Arc::downgrade(&chats);
+    scope.on_stop(move || {
+        if let Some(chats) = weak.upgrade() {
+            chats.shutdown();
+        }
+    });
 }
 
 impl<R: Runtime> TauriFeature<R> for Agent {
@@ -354,7 +358,10 @@ mod tests {
     fn the_manifest_names_the_hooks_the_feature_implements() {
         let m: Manifest = serde_json::from_str(include_str!("../feature.json")).unwrap();
         assert_eq!(m.id, "agent");
-        assert_eq!(m.rust.hooks, ["start", "onWorkspaceClose", "onExit"]);
+        assert_eq!(
+            m.rust.hooks,
+            ["start", "stop", "onWorkspaceClose", "onExit"]
+        );
         let raw: serde_json::Value = serde_json::from_str(include_str!("../feature.json")).unwrap();
         let cli: Vec<_> = cli::COMMANDS.iter().map(|c| c.name).collect();
         assert_eq!(raw["rust"]["cliCommands"], serde_json::json!(cli));

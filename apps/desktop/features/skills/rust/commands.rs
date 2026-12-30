@@ -12,12 +12,14 @@ use super::trust;
 use crate::agent::skills::{TwinRelation, AGENTS_DIR, CLAUDE_DIR};
 use crate::commands::blocking;
 use crate::error::AppError;
+use crate::features::{Host, TauriHost};
 use crate::open_folder;
 use crate::skills_state;
 use crate::skills_store;
 use crate::state::AppState;
 use crate::vault_ops;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::{Manager, Runtime};
 
 fn root_of<R: Runtime>(
@@ -27,6 +29,10 @@ fn root_of<R: Runtime>(
     let state = app.state::<AppState>().get_or_create(webview.label());
     let (root, _) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
     root.canonicalize().map_err(|e| AppError::Io(e.to_string()))
+}
+
+fn host_of<R: Runtime>(app: &tauri::AppHandle<R>) -> Arc<dyn Host> {
+    Arc::new(TauriHost::for_workspace(app))
 }
 
 fn data_dir<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, AppError> {
@@ -83,7 +89,7 @@ pub async fn skills_inventory<R: Runtime>(
     let root = root_of(&app, &webview)?;
     let data = data_dir(&app).ok();
     let backend = default_backend(&app, data.as_deref());
-    let allow = secrets::allowances_of(&app);
+    let allow = secrets::allowances_of(&host_of(&app));
     blocking(move || {
         // one read of the allowances for every row
         let runs = allow.runs().unwrap_or_default();
@@ -161,7 +167,7 @@ pub async fn skills_create<R: Runtime>(
 ) -> Result<Created, AppError> {
     let root = root_of(&app, &webview)?;
     let data = data_dir(&app)?;
-    let choices = secrets::allowances_of(&app).folder_choices();
+    let choices = secrets::allowances_of(&host_of(&app)).folder_choices();
     blocking(move || {
         let home = crate::plugin_env::home_dir();
         let layered = crate::pysandbox::app_run::layer_of(None, Some(data.clone()), &root)
@@ -190,7 +196,7 @@ pub async fn skills_form_folders<R: Runtime>(
 ) -> Result<Vec<crate::pysandbox::grants::Folder>, AppError> {
     let root = root_of(&app, &webview)?;
     let data = data_dir(&app)?;
-    let choices = secrets::allowances_of(&app).folder_choices();
+    let choices = secrets::allowances_of(&host_of(&app)).folder_choices();
     blocking(move || {
         let home = crate::plugin_env::home_dir();
         let layered = crate::pysandbox::app_run::layer_of(None, Some(data.clone()), &root)
@@ -219,7 +225,7 @@ pub async fn skills_set_enabled<R: Runtime>(
     name: String,
     on: bool,
 ) -> Result<(), AppError> {
-    let allow = secrets::allowances_of(&app);
+    let allow = secrets::allowances_of(&host_of(&app));
     // the vault this window has open: what is trusted is per vault, so a global skill's switch
     // records it here
     let root = root_of(&app, &webview);
@@ -230,7 +236,7 @@ pub async fn skills_set_enabled<R: Runtime>(
             skills_state::set_global(&data, &name, on).map_err(AppError::Io)?;
             if !on {
                 // the chats' allowances for a global skill are in every vault
-                secrets::drop_chat_allowances(&app, &|r| r.folder == dir);
+                secrets::drop_chat_allowances(&*host_of(&app), &|r| r.folder == dir);
             }
             if let Some(root) = root {
                 let home = crate::plugin_env::home_dir();
@@ -267,7 +273,7 @@ pub async fn skills_set_enabled<R: Runtime>(
         vault_ops::confine(&root, &dir).map_err(|e| invalid(e.to_string()))?;
         skills_state::set_vault(&root, &dir, on).map_err(AppError::Io)?;
         if !on {
-            secrets::drop_chat_allowances(&app, &secrets::under(&root, &dir));
+            secrets::drop_chat_allowances(&*host_of(&app), &secrets::under(&root, &dir));
         }
         let home = crate::plugin_env::home_dir();
         trust::switched(
@@ -297,7 +303,7 @@ pub async fn skills_delete<R: Runtime>(
         // the folder's own entry goes to the trash: a skill that is a link costs the link only
         skills_store::delete(&root, &dir, |p| open_folder::trash_in(&root, p))
             .map_err(|e| invalid(e.to_string()))?;
-        secrets::drop_chat_allowances(&app, &secrets::under(&root, &dir));
+        secrets::drop_chat_allowances(&*host_of(&app), &secrets::under(&root, &dir));
         skills_state::forget_vault(&root, &dir).map_err(AppError::Io)
     })
     .await
@@ -345,7 +351,7 @@ pub async fn skills_secret_names<R: Runtime>(
     app: tauri::AppHandle<R>,
     chat_id: Option<String>,
 ) -> Result<Vec<String>, AppError> {
-    let store = secrets::of(&app);
+    let store = secrets::of(&host_of(&app));
     let label = webview.label().to_string();
     blocking(move || {
         let Some(chat_id) = chat_id else {
@@ -419,7 +425,7 @@ pub async fn skills_review_answer<R: Runtime>(
     answer: ReviewAnswer,
 ) -> Result<core::ReviewAnswered, AppError> {
     let root = root_of(&app, &webview)?;
-    let allow = secrets::allowances_of(&app);
+    let allow = secrets::allowances_of(&host_of(&app));
     let confirm = app
         .state::<crate::commands::confirm::ConfirmPort>()
         .0
@@ -471,7 +477,7 @@ pub async fn skills_allowances<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<Allowance>, AppError> {
     let root = root_of(&app, &webview)?;
-    let allow = secrets::allowances_of(&app);
+    let allow = secrets::allowances_of(&host_of(&app));
     // a skill trusted because it uses no secret (`trust.rs`) is no "Always allow": its row says so
     blocking(move || {
         allow
@@ -493,7 +499,7 @@ pub async fn skills_allowance_revoke<R: Runtime>(
     app: tauri::AppHandle<R>,
     key: String,
 ) -> Result<(), AppError> {
-    let allow = secrets::allowances_of(&app);
+    let allow = secrets::allowances_of(&host_of(&app));
     blocking(move || allow.revoke_allowance(&key).map_err(AppError::Io)).await
 }
 
@@ -563,8 +569,7 @@ pub async fn skills_claude_folder_plan<R: Runtime>(
 ) -> Result<super::ClaudeFolderPending, AppError> {
     let root = root_of(&app, &webview)?;
     blocking(move || {
-        let q = app
-            .try_state::<super::claude_folder::Queue>()
+        let q = super::state_of::<super::claude_folder::Queue>(&*host_of(&app))
             .ok_or_else(|| AppError::Io(NOT_RUNNING.into()))?;
         Ok(q.status(&root))
     })
@@ -617,8 +622,7 @@ pub async fn skills_claude_folder_apply<R: Runtime>(
         roots.push(root.clone());
     }
     blocking(move || {
-        let q = app
-            .try_state::<super::claude_folder::Queue>()
+        let q = super::state_of::<super::claude_folder::Queue>(&*host_of(&app))
             .ok_or_else(|| AppError::Io(NOT_RUNNING.into()))?;
         let mut mine = super::ClaudeFolderPending::default();
         for r in &roots {

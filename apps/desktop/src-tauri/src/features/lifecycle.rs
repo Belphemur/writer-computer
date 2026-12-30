@@ -288,7 +288,7 @@ fn stop_locked(features: &Features, host: &dyn Host, id: &str, graceful: bool) {
             });
         }
         let _ = guard_with(features, host, id, Boundary::Stop, || {
-            live.feature.stop(host)
+            live.feature.stop(host, &live.scope)
         });
     }
     release(features, id, &live.scope);

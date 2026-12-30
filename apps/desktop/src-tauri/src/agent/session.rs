@@ -14,6 +14,7 @@ use super::api::BACKENDS;
 use super::backend::{self, is_uuid, Backend};
 use super::card_note::CardNote;
 use super::changes::ChangeStore;
+use super::cli_launcher::Launcher;
 use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
 use super::events::*;
 use super::files::{self, Outgoing};
@@ -554,8 +555,8 @@ pub struct StartParams {
     pub root: PathBuf,
     pub request: StartSessionRequest,
     pub inject_agents_md: InjectAgentsMd,
-    /// Directory with the `writer` launcher (`cli_launcher`), `None` when none could be made.
-    pub cli_dir: Option<PathBuf>,
+    /// The `writer` launcher (`cli_launcher`), `None` when none could be made.
+    pub cli_dir: Option<Launcher>,
     /// Writer's skill bundle as written for this run (`managed_skills::Bundle::open`), `None`
     /// when there is none: the backend's adapter says how it is handed over.
     pub skills_bundle: Option<Bundle>,
@@ -870,7 +871,7 @@ impl AgentSessions {
                 .detect(&self.shared.spawn, override_path.as_deref(), &injected);
         // a probe that read no version (a slow start) is not "too old": the last version this same
         // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
-        if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {
+        if let Some(app_data) = p.cli_dir.as_ref().map(|l| l.app_data.as_path()) {
             info.version = route_memory::known_version(
                 self.shared.spawn.identity().as_deref(),
                 app_data,
@@ -896,10 +897,10 @@ impl AgentSessions {
         // path the backend can be given. Built first: what the features tell every agent about
         // their tools is only true while this server serves them, and a backend with its own tool
         // route leaves the CLI skills out only while it is wired (ADR 2026-12-01, 2026-12-08).
-        let mcp = p.cli_dir.as_ref().and_then(|dir| {
+        let mcp = p.cli_dir.as_ref().and_then(|launcher| {
             mcp_wiring::wiring_for_chat(
                 backend.mcp(),
-                &dir.join(super::cli_launcher::LAUNCHER_NAME),
+                &launcher.dir.join(super::cli_launcher::LAUNCHER_NAME),
                 &p.root,
                 Some(&req.chat_id),
             )
@@ -1027,7 +1028,7 @@ impl AgentSessions {
         // machine for this transport (`route_memory`), MCP when none is known, at once (ADR
         // 2026-12-15: no startup check). Only where the shell can be the route (the server is per
         // chat).
-        let app_data = p.cli_dir.as_deref().and_then(route_memory::dir_of);
+        let app_data = p.cli_dir.as_ref().map(|l| l.app_data.as_path());
         let chat_bound = mcp.as_ref().is_some_and(|w| w.chat.is_some());
         let remembered = app_data
             .zip(mcp.as_ref())
@@ -1311,17 +1312,13 @@ impl AgentSessions {
         // before the launch that names it; the session owns it from `session_for` on
         let made = match &existing {
             Some(_) => None,
-            None => p
-                .cli_dir
-                .as_deref()
-                .and_then(route_memory::dir_of)
-                .and_then(|data| {
-                    crate::pysandbox::chat_tmp::ChatTemp::make(data)
-                        .inspect_err(|e| {
-                            log::warn!(target: "agent", "agent: no temp folder for a chat: {e}")
-                        })
-                        .ok()
-                }),
+            None => p.cli_dir.as_ref().and_then(|l| {
+                crate::pysandbox::chat_tmp::ChatTemp::make(&l.app_data)
+                    .inspect_err(
+                        |e| log::warn!(target: "agent", "agent: no temp folder for a chat: {e}"),
+                    )
+                    .ok()
+            }),
         };
         let (config, missing) = match self.config_for(&backend, &p, &cwd) {
             Ok(c) => c,
@@ -1648,16 +1645,39 @@ impl AgentSessions {
     /// The messages that waited for the turn are told undelivered on the same stream, so the note
     /// keeps them as not sent. `true`: a turn was stopped.
     pub fn quiesce(&self, label: &str, chat_id: &str) -> bool {
-        let Ok(Some(session)) = self.find(label, chat_id) else {
-            return false;
-        };
-        let answer = session.cancel();
-        session.report_dropped(answer.dropped);
-        let until = Instant::now() + self.shared.timing.cancel_grace + Duration::from_secs(1);
-        while (session.is_working() || !session.log.delivered()) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
+        self.quiesce_all(label, &[chat_id])
+    }
+
+    /// [`Self::quiesce`] for several chats of a window under one deadline: all are interrupted, then
+    /// all are waited for. Whether a turn ran in one of them.
+    pub fn quiesce_all<S: AsRef<str>>(&self, label: &str, chat_ids: &[S]) -> bool {
+        let chats: Vec<Arc<Session>> = chat_ids
+            .iter()
+            .filter_map(|id| self.find(label, id.as_ref()).ok().flatten())
+            .collect();
+        let mut stopped = false;
+        for session in &chats {
+            let answer = session.cancel();
+            session.report_dropped(answer.dropped);
+            stopped |= answer.stopped;
         }
-        answer.stopped
+        let until = Instant::now() + self.shared.timing.cancel_grace + Duration::from_secs(1);
+        for session in &chats {
+            while (session.is_working() || !session.log.delivered()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        stopped
+    }
+
+    /// The ids of a window's chats that have a session.
+    pub fn chats_of(&self, label: &str) -> Vec<String> {
+        self.shared
+            .all()
+            .iter()
+            .filter(|s| s.label == label)
+            .map(|s| s.chat_id.clone())
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments, one line each

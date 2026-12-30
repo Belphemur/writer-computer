@@ -16,15 +16,7 @@ use std::sync::Arc;
 
 /// One registered chat launch: where the chat lives and which backend/project it uses. Called on
 /// `/new` and `/open`; the real port starts no process until the first message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentOpen {
-    pub root: std::path::PathBuf,
-    pub label: String,
-    pub chat_id: String,
-    pub project_path: Option<String>,
-    pub backend: Option<String>,
-    pub model: Option<String>,
-}
+pub use crate::agent::host_chats::HostChat as AgentOpen;
 
 /// Events the agent sends the gateway for one chat (the final text only, never streaming deltas).
 #[derive(Debug, Clone, PartialEq)]
@@ -210,7 +202,7 @@ pub struct ProjectChoice {
 }
 
 /// What [`AgentPort::send`] answers when the backend dropped the message.
-pub const NOT_ACCEPTED: &str = "the agent did not accept the message";
+pub use crate::agent::host_chats::NOT_ACCEPTED;
 
 /// Why the agent took no message, as far as the room can use it. The agent's own error text may
 /// hold a path, so it is never shown or logged: only the fixed line and the class are.
@@ -325,15 +317,8 @@ pub struct ModelAsk {
     pub turn: u64,
 }
 
-/// What a chat's agent is doing now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TurnState {
-    pub running: bool,
-    /// A message is waiting for the running turn: it is lost when the chat closes now.
-    pub waiting: bool,
-    /// The last message waited for a turn that was ended for it, and was given back.
-    pub unsent: bool,
-}
+/// What a chat's agent is doing now. A waiting message is lost when the chat closes now.
+pub use crate::agent::host_chats::Turn as TurnState;
 
 /// The agent operations the gateway uses. Implemented by the feature glue over
 /// `AgentSessions` and by the fake in the tests.

@@ -14,8 +14,10 @@ pub use host::{ServeHost, ServeIpcHost};
 /// `StartParams.label`, `AgentSessions`, the git runtime's vault map and the watcher).
 pub const SERVE_LABEL: &str = "serve";
 
+#[cfg(all(test, unix))]
+pub(crate) mod agent_host_tests;
 #[cfg(test)]
-mod feature_tests;
+pub(crate) mod feature_tests;
 #[cfg(test)]
 mod setting_tests;
 #[cfg(test)]

@@ -9,6 +9,16 @@
 
 use std::path::{Path, PathBuf};
 
+/// A chat's `writer` launcher: the folder put first on the child's PATH, and the app data folder of
+/// the Writer it belongs to (what an in-process tool reads its settings from, and where the route
+/// memory and the chat's temp folder live). Two facts, not one: a host with its own agent user keeps
+/// the launcher where that user reaches it, outside the app data folder it must not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launcher {
+    pub dir: PathBuf,
+    pub app_data: PathBuf,
+}
+
 /// The launcher's file name; `main.rs` runs the CLI when argv[0]'s basename is this.
 pub const LAUNCHER_NAME: &str = "writer";
 
@@ -38,6 +48,14 @@ pub fn ensure(dir: &Path, exe: &Path) -> std::io::Result<PathBuf> {
     }
     std::os::unix::fs::symlink(exe, &link)?;
     Ok(dir.to_path_buf())
+}
+
+/// The desktop's launcher (and a bare host's), in `<app data>/bin` ([`shared_dir`]).
+pub fn shared(app_data: &Path) -> Option<Launcher> {
+    shared_dir(app_data).map(|dir| Launcher {
+        dir,
+        app_data: app_data.to_path_buf(),
+    })
 }
 
 /// The directory holding the launcher, made once per run in `<app data>/bin`; `None` (logged once)

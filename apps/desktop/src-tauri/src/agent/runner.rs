@@ -22,7 +22,7 @@ use super::events::*;
 use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::{allow_rules, updated_permissions};
-use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
+use super::ports::{AgentPorts, CardAsk, CardKind, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
@@ -2093,7 +2093,7 @@ impl Session {
                 .launch
                 .cli_dir
                 .as_ref()
-                .map(|d| d.join(super::cli_launcher::LAUNCHER_NAME));
+                .map(|l| l.dir.join(super::cli_launcher::LAUNCHER_NAME));
             *writer_command = g
                 .tool_names
                 .get(tool_call_id)
@@ -2465,11 +2465,7 @@ impl Session {
     /// for it already, `g.launch.cli_version`). Off the chat's lock.
     fn remember_cli_version(&self, g: &Inner) {
         let (Some(dir), Some(program), Some(version)) = (
-            g.launch
-                .cli_dir
-                .as_deref()
-                .and_then(route_memory::dir_of)
-                .map(std::path::Path::to_path_buf),
+            g.launch.cli_dir.as_ref().map(|l| l.app_data.clone()),
             g.launch.program.clone(),
             g.launch.cli_version.clone(),
         ) else {
@@ -2496,9 +2492,8 @@ impl Session {
         let Some((dir, transport)) = g
             .launch
             .cli_dir
-            .as_deref()
-            .and_then(route_memory::dir_of)
-            .map(std::path::Path::to_path_buf)
+            .as_ref()
+            .map(|l| l.app_data.clone())
             .zip(g.launch.mcp.as_ref().map(|w| w.transport()))
         else {
             return;
@@ -4248,6 +4243,7 @@ impl Session {
         if rows.is_empty() {
             return Err("no secret named".into());
         }
+        self.can_open(&g, CardKind::Secret)?;
         // the same request again while its card is open (the agent repeats it, or two calls ask
         // at once): it waits on that card and takes no slot of the limits, as a repeated approval
         // of a run keeps one card
@@ -4443,6 +4439,7 @@ impl Session {
             });
             return Ok(Approval::Granted { read_only, sockets });
         }
+        self.can_open(&g, CardKind::Run)?;
         let same = g
             .run_open
             .as_ref()
@@ -4940,6 +4937,16 @@ impl Session {
         true
     }
 
+    /// Asks who shows this chat's cards ([`super::ports::CardsPort`]) before one is opened.
+    fn can_open(&self, g: &Inner, kind: CardKind) -> Result<(), String> {
+        let ask = CardAsk {
+            chat_id: &self.chat_id,
+            origin: g.launch.origin,
+            kind,
+        };
+        self.ports.cards().open(&ask).map_err(str::to_string)
+    }
+
     /// A call of a feature waits on its card `card` (a skill's review): registered now, and the
     /// pane told which card the running call waits on. The answer reaches it through
     /// [`Self::note_card`].
@@ -4955,6 +4962,9 @@ impl Session {
                 text: crate::ipc::CHAT_ENDED_TEXT.into(),
                 ok: false,
             });
+        }
+        if let Err(text) = self.can_open(&g, CardKind::Review) {
+            return CardWaiter::answered(CardAnswer::Said { text, ok: false });
         }
         self.register_wait(&mut g, card, Some(command.to_string()), tool_call)
     }

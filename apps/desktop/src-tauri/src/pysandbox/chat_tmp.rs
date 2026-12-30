@@ -594,6 +594,18 @@ pub fn sweep_earlier_starts(data_dir: &Path) {
     }
 }
 
+/// [`sweep_earlier_starts`] on a thread of its own: at the start of the app and of a headless host.
+/// Core's start, not the agent's: safe mode starts no feature and must clear them too.
+pub fn sweep_in_background(data_dir: &Path) {
+    let dir = data_dir.to_path_buf();
+    if let Err(e) = std::thread::Builder::new()
+        .name("chat-temp-sweep".into())
+        .spawn(move || sweep_earlier_starts(&dir))
+    {
+        log::warn!("chat temp folders: no sweep: {e}");
+    }
+}
+
 /// Is there room in the chat's temp folder `dir` for a run? One walk, no link followed, bounded by
 /// [`CAP_BYTES`] and [`MAX_ENTRIES`]: it stops as soon as either is passed. The `Err` is the one
 /// line the run is refused with. What it found that the sandbox must know is the answer

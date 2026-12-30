@@ -211,6 +211,7 @@ pub(crate) mod tests {
             }
         });
         wire_for_tests(App {
+            home: crate::plugin_env::home_dir(),
             data_dir: Some(s.data.clone()),
             secrets: s.store.clone(),
             allow: s.store.clone(),

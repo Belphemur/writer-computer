@@ -1093,15 +1093,10 @@ impl StdioTransport {
             .as_ref()
             .filter(|w| w.in_band())
             .and_then(|w| w.chat.as_ref())
-            .zip(
-                launch
-                    .cli_dir
-                    .as_deref()
-                    .and_then(super::route_memory::dir_of),
-            )
-            .map(|(chat, app_data)| InBand {
+            .zip(launch.cli_dir.as_ref())
+            .map(|(chat, launcher)| InBand {
                 chat: chat.id.clone(),
-                app_data: app_data.to_path_buf(),
+                app_data: launcher.app_data.clone(),
             });
         // the hook is how the gate reaches a call in every permission mode: a CLI older than the
         // verified one is not asked for it, and the deny patterns stay as the only guard
@@ -1145,7 +1140,7 @@ impl StdioTransport {
             env::for_chat(
                 &self.spawner,
                 &launch.injected_env,
-                launch.cli_dir.as_deref(),
+                launch.cli_dir.as_ref().map(|l| l.dir.as_path()),
                 &self.root,
             ),
             launch.settings.memory,

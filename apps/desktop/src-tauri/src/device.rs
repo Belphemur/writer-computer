@@ -299,6 +299,11 @@ pub fn id(app_dir: &Path) -> std::io::Result<String> {
     identity(app_dir).map(|i| i.id)
 }
 
+/// The headless host's id: the pinned one, minted when there is none yet.
+pub fn host_id(app_dir: &Path) -> Option<String> {
+    existing_id(app_dir).or_else(|| id(app_dir).ok())
+}
+
 /// The desktop's identity: resolved once through [`id`] — minted on the first run and rotated
 /// once when the stored host name is not this host (the pinned headless host keeps it). Every
 /// desktop Tauri path (the agent commands, the desktop chat port, relocate/retitle) resolves its

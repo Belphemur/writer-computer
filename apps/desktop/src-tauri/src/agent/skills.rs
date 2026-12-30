@@ -700,6 +700,57 @@ pub fn user_skills_folder(
     })
 }
 
+/// The user skills of a chat about to start (ADR 2026-12-02): what the Skills feature says is on, as
+/// the folder of links the backend is handed, and the names it must refuse. Nothing
+/// while the feature is off (nothing answers the point), when no skill is on, and when the folder
+/// cannot be made (logged: the chat starts without them). `bundle_home` is where the bundle and the
+/// folder live (`Host::skills_bundle_home`), `home` the user's home with the global skills, when it
+/// can be read. Blocking: file IO.
+pub fn chat_user_skills(
+    sessions: &super::session::AgentSessions,
+    bundle_home: &Path,
+    root: &Path,
+    project: Option<&str>,
+    home: Option<&Path>,
+    backend: Option<&str>,
+) -> (Option<crate::managed_skills::UserSkills>, Vec<String>) {
+    let none = (None, Vec::new());
+    let Ok(backend) = sessions.backend_for(backend) else {
+        return none;
+    };
+    let Some(switches) = sessions.points().ask(
+        &super::api::USER_SKILLS,
+        &super::api::UserSkillsAsk {
+            root: root.to_path_buf(),
+        },
+    ) else {
+        return none;
+    };
+    let Ok(root) = root.canonicalize() else {
+        return none;
+    };
+    match user_skills_folder(
+        bundle_home,
+        &root,
+        project,
+        home,
+        &switches,
+        backend.skills(),
+    ) {
+        Ok(set) => {
+            log::info!(
+                "user skills handed to a chat: {}",
+                set.folder.as_ref().map_or(0, |f| f.skills().len())
+            );
+            (set.folder, set.denied)
+        }
+        Err(e) => {
+            log::warn!("user skills: {e}");
+            none
+        }
+    }
+}
+
 /// Gives the user skills of `list` the name their backend takes (`SkillsAdapter::user_skill_name`):
 /// what the `/` menu inserts and matches the backend's own row by.
 pub fn name_user_skills(list: &mut [DiskSkill], names: &dyn SkillsAdapter) {

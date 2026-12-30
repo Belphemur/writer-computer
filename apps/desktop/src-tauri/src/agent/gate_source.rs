@@ -62,11 +62,13 @@ impl GateSource for DiskGateSource {
         });
         // where the tool that runs a skill's script is not served, the script is a command like any
         // other, never one the agent is sent to a missing tool for
-        let served = crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
-            tool.feature.is_none_or(|id| {
-                features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
-            })
-        });
+        let scripts_run = crate::pysandbox::on_host::refusal(data_dir.as_deref()).is_none();
+        let served = scripts_run
+            && crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
+                tool.feature.is_none_or(|id| {
+                    features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
+                })
+            });
         let listed = if served {
             let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
             let projects: Vec<String> = super::project::list(root, false)
@@ -132,8 +134,8 @@ mod tests {
     use super::*;
     use crate::agent::shell_gate::GateSource;
 
-    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server, and
-    /// with the feature switched off.
+    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server whose
+    /// scripts would be another user's, and with the feature switched off.
     #[test]
     fn no_skill_is_named_where_skill_run_is_not_served() {
         let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -154,7 +156,13 @@ mod tests {
         assert!(named());
         {
             let _host = crate::features::HostGuard::host();
+            assert!(named(), "a server serves it");
+            let mut other = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+            other.uid = u32::MAX;
+            crate::pysandbox::on_host::note(data.path(), Some(&other));
             assert!(!named());
+            crate::pysandbox::on_host::note(data.path(), None);
+            assert!(named());
         }
         std::fs::write(
             data.path().join("config"),

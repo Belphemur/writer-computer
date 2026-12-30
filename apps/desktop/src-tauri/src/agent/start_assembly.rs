@@ -2,6 +2,7 @@
 //! `StartParams` used by both the desktop `agent_start` command and tests, installing the
 //! desktop `ChatPort` on the sessions' ports.
 
+use super::cli_launcher::Launcher;
 use super::events::StartSessionRequest;
 use super::ports::{AgentPorts, ChatPort, CredentialsPort, InjectAgentsMd};
 use super::project_context::SourceIndex;
@@ -16,7 +17,7 @@ pub struct StartInput {
     pub root: PathBuf,
     pub request: StartSessionRequest,
     pub inject_agents_md: InjectAgentsMd,
-    pub cli_dir: Option<PathBuf>,
+    pub cli_dir: Option<Launcher>,
     pub skills_bundle: Option<Bundle>,
     pub user_skills: Option<UserSkills>,
     pub denied_skills: Vec<String>,

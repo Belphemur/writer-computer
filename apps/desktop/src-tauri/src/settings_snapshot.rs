@@ -30,11 +30,14 @@ const UNREADABLE: &str = "the Writer server's settings cannot be read, so nothin
 struct Snapshot {
     version: u32,
     settings: HashMap<String, ConfigValue>,
+    /// This host runs no script (`pysandbox::on_host`): its children offer and send to none.
+    #[serde(default)]
+    no_scripts: bool,
 }
 
 /// Writes the copy of `settings` in `dir`. When it cannot, an older one there is removed: a child is
 /// then refused instead of following a switch that has changed.
-pub fn write(dir: &Path, settings: &Settings) -> Result<(), String> {
+pub fn write(dir: &Path, settings: &Settings, no_scripts: bool) -> Result<(), String> {
     let settings = crate::config::settings_schema_with(HostKind::Host)
         .into_iter()
         .filter(|d| crate::config::schema_default(&d.key).is_some())
@@ -44,7 +47,12 @@ pub fn write(dir: &Path, settings: &Settings) -> Result<(), String> {
         })
         .collect();
     let version = VERSION;
-    serde_json::to_vec(&Snapshot { version, settings })
+    let snapshot = Snapshot {
+        version,
+        settings,
+        no_scripts,
+    };
+    serde_json::to_vec(&snapshot)
         .map_err(|e| e.to_string())
         .and_then(|bytes| crate::plugins::write_atomic_mode(dir, SNAPSHOT_FILE, &bytes, 0o640))
         .map_err(|e| {
@@ -113,11 +121,10 @@ impl Drop for ChildGuard {
     }
 }
 
-fn read(path: Option<&Path>) -> Result<HashMap<String, ConfigValue>, String> {
+fn read(path: Option<&Path>) -> Result<Snapshot, String> {
     path.and_then(|p| std::fs::read(p).ok())
         .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
         .filter(|s| s.version == VERSION)
-        .map(|s| s.settings)
         .ok_or_else(|| UNREADABLE.to_string())
 }
 
@@ -126,7 +133,16 @@ fn read(path: Option<&Path>) -> Result<HashMap<String, ConfigValue>, String> {
 pub fn published() -> Option<Result<HashMap<String, ConfigValue>, String>> {
     match Source::current() {
         Source::Own => None,
-        Source::Host(path) => Some(read(path.as_deref())),
+        Source::Host(path) => Some(read(path.as_deref()).map(|s| s.settings)),
+    }
+}
+
+/// Does the host this process is a child of run no script? `None` for a process that is no host's
+/// child; a copy that cannot be read says it runs none.
+pub fn no_scripts() -> Option<bool> {
+    match Source::current() {
+        Source::Own => None,
+        Source::Host(path) => Some(read(path.as_deref()).map_or(true, |s| s.no_scripts)),
     }
 }
 

@@ -3,11 +3,10 @@
 //! shapes. The feature glue wires a host settings store and the running engine; the control
 //! command table reaches it only through the registry.
 
-use super::config::{
-    approval_timeout_spec, keys, permission_mode, permission_mode_option, GatewayConfig,
-};
+use super::config::{approval_timeout_spec, keys, permission_mode_option, GatewayConfig};
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
+use crate::agent::host_settings::permission_mode;
 use crate::config::ConfigValue;
 use crate::control::protocol::LoginArgs;
 pub use crate::control::protocol::{ConfigSet, ConfigView, GatewayStatusData};

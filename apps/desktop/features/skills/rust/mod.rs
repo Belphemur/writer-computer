@@ -56,11 +56,12 @@ mod write;
 use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, SKILL_SCRIPT, USER_SKILLS};
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
-use crate::features::{points, Feature, Host, InvokeHandler, TauriFeature};
+use crate::features::{lifecycle, points, Feature, Host, InvokeHandler, TauriFeature};
 use crate::git::api::{IgnoreAnswer, IGNORE_LINES};
 use crate::managed_skills::{BundledFile, BundledSkill};
-use std::path::Path;
-use tauri::{AppHandle, Manager, Runtime};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::Runtime;
 
 pub(crate) use claude_folder::Pending as ClaudeFolderPending;
 
@@ -77,6 +78,13 @@ static SKILLS: &[BundledSkill] = &[BundledSkill {
         content: include_str!("../skills/writer-skills/SKILL.md"),
     }],
 }];
+
+/// The user's approval of the skill at `dir` as it is now, as its switch in Settings records it.
+#[cfg(test)]
+pub(crate) fn approve_for_tests(host: &Arc<dyn Host>, root: &Path, dir: &str) {
+    let allow = secrets::allowances_of(host);
+    trust::switched(&*allow, root, None, None, dir, false, true);
+}
 
 impl Feature for Skills {
     fn manifest_source(&self) -> &'static str {
@@ -112,108 +120,100 @@ impl Feature for Skills {
     /// The agent asks "which of the user's skills may this chat be handed" when a chat starts and
     /// when the `/` menu lists skills; the answer is the two switch files, read each time.
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
-        crate::features::with_tauri_app!(start, host, "skills", app => start_in(app, host, scope))
+        let host = host.clone_host();
+        let data_dir = host.app_data_dir();
+        let allow = secrets::allowances_of(&host);
+        // what the socket's handlers know of this Writer (`ipc.rs`): where the settings are, and the
+        // secrets seam; in the scope for a host that names its features itself (`ipc::running`)
+        let app = ipc::App {
+            data_dir: data_dir.clone(),
+            home: home_of(&*host),
+            secrets: secrets::of(&host),
+            allow: Arc::clone(&allow),
+        };
+        ipc::install(app.clone());
+        scope.manage(app);
+        // a skill's move or delete takes its "Always allow" along (the keychain document's typed
+        // field), through the one place every per-path store follows a change
+        crate::vault_events::follow(
+            "skills.allowances",
+            Arc::new(secrets::AllowFollower {
+                allow: Arc::clone(&allow),
+                drop_chat: {
+                    let host = Arc::clone(&host);
+                    Arc::new(move |root, rel| {
+                        secrets::drop_chat_allowances(&*host, &secrets::under(root, rel))
+                    })
+                },
+            }),
+        );
+        start_claude_folder(&host, scope)?;
+        start_trust(&host, scope, allow)?;
+        let for_script = data_dir.clone();
+        points::provide(&*host, &USER_SKILLS, ID, move |ask| {
+            Some(crate::skills_state::read_switches(
+                &ask.root,
+                data_dir.as_deref(),
+            ))
+        });
+        // "does a card of this chat wait": answered (`true`) only when one does, so the question
+        // goes on to whoever else may hold a card
+        points::provide(&*host, &CARDS_OPEN, ID, |ask| {
+            review::global()
+                .has_open(&ask.root, &ask.chat_id, std::time::Instant::now())
+                .then_some(true)
+        });
+        // a chat that ended can never answer its cards
+        points::extend(&*host, &CHAT_ENDED, ID, |ended| {
+            review::global().close_chat(&ended.root, &ended.chat_id)
+        });
+        // a `run_python` call that is a skill's script goes through `skill_run` (`script.rs`)
+        points::provide(&*host, &SKILL_SCRIPT, ID, move |ask| {
+            script::answer(for_script.as_deref(), ask)
+        });
+        Ok(())
     }
 
     /// A vault was opened (or the feature started with it open): its `.claude/skills` follows the
-    /// setting.
-    fn on_workspace_open(&self, host: &dyn Host, label: &str, root: &Path) {
-        crate::features::with_tauri_app!(
-            "on_workspace_open",
-            host,
-            "skills",
-            app => on_open_in(app, label, root)
-        )
+    /// setting, and the skills that are on the first time a vault opens after no-secret trust
+    /// shipped are trusted.
+    fn on_workspace_open(&self, host: &dyn Host, _label: &str, root: &Path) {
+        if let Some(q) = state_of::<claude_folder::Queue>(host) {
+            q.ask(root);
+        }
+        if let Some(jobs) = state_of::<trust::Jobs>(host) {
+            jobs.send(trust::Job::Seed {
+                root: root.to_path_buf(),
+            });
+        }
     }
 
     /// The feature switches off: what Writer made in `.claude/skills` goes, whatever the setting
     /// says (nothing hands skills over while Skills is off), and no queued refresh runs after.
     /// Not called at app exit, where the links stay: they are for Claude Code outside Writer. What
     /// every end needs (the queues close) is the scope's, registered where each queue starts.
-    fn stop(&self, host: &dyn Host) {
-        crate::features::with_tauri_app!("stop", host, "skills", app => stop_in(app))
+    fn stop(&self, host: &dyn Host, scope: &FeatureScope) {
+        let queue = scope.state::<claude_folder::Queue>();
+        let (Some(data_dir), Some(q)) = (host.app_data_dir(), queue) else {
+            return;
+        };
+        let roots: Vec<PathBuf> = host.open_windows().into_iter().map(|(_, r)| r).collect();
+        q.stop(&roots, &data_dir);
     }
 }
 
-fn start_in<R: Runtime>(
-    app: &AppHandle<R>,
-    host: &dyn Host,
-    scope: &FeatureScope,
-) -> Result<(), String> {
-    let data_dir = app.path().app_data_dir().ok();
-    // what the socket's handlers know of the app (`ipc.rs`): where the settings are, and the
-    // secrets seam
-    ipc::install(ipc::App {
-        data_dir: data_dir.clone(),
-        secrets: ipc::secrets_for(app),
-        allow: secrets::allowances_of(app),
-    });
-    // a skill's move or delete takes its "Always allow" along (the keychain document's typed
-    // field), through the one place every per-path store follows a change
-    crate::vault_events::follow(
-        "skills.allowances",
-        std::sync::Arc::new(secrets::AllowFollower {
-            allow: secrets::allowances_of(app),
-            drop_chat: {
-                let app = app.clone();
-                std::sync::Arc::new(move |root, rel| {
-                    secrets::drop_chat_allowances(&app, &secrets::under(root, rel))
-                })
-            },
-        }),
-    );
-    start_claude_folder(app, host, scope)?;
-    start_trust(app, scope, data_dir.clone())?;
-    let for_script = data_dir.clone();
-    points::provide(host, &USER_SKILLS, ID, move |ask| {
-        Some(crate::skills_state::read_switches(
-            &ask.root,
-            data_dir.as_deref(),
-        ))
-    });
-    // "does a card of this chat wait": answered (`true`) only when one does, so the question
-    // goes on to whoever else may hold a card
-    points::provide(host, &CARDS_OPEN, ID, |ask| {
-        review::global()
-            .has_open(&ask.root, &ask.chat_id, std::time::Instant::now())
-            .then_some(true)
-    });
-    // a chat that ended can never answer its cards
-    points::extend(host, &CHAT_ENDED, ID, |ended| {
-        review::global().close_chat(&ended.root, &ended.chat_id)
-    });
-    // a `run_python` call that is a skill's script goes through `skill_run` (`script.rs`)
-    points::provide(host, &SKILL_SCRIPT, ID, move |ask| {
-        script::answer(for_script.as_deref(), ask)
-    });
-    Ok(())
+/// The state `T` of the started feature.
+fn state_of<T: Send + Sync + 'static>(host: &dyn Host) -> Option<Arc<T>> {
+    lifecycle::state_of::<T>(&*host.features()?, ID)
 }
 
-fn on_open_in<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path) {
-    let _ = label;
-    if let Some(q) = app.try_state::<claude_folder::Queue>() {
-        q.ask(root);
+/// The home whose skills and folders count: the user's. An agent user of a headless host has its own,
+/// which the host cannot read.
+fn home_of(host: &dyn Host) -> Option<PathBuf> {
+    match host.spawn_identity() {
+        Some(_) => None,
+        None => crate::plugin_env::home_dir(),
     }
-    // the skills that are on the first time a vault opens after no-secret trust shipped
-    if let Some(jobs) = app.try_state::<trust::Jobs>() {
-        jobs.send(trust::Job::Seed {
-            root: root.to_path_buf(),
-        });
-    }
-}
-
-fn stop_in<R: Runtime>(app: &AppHandle<R>) {
-    let (Ok(data_dir), Some(q)) = (
-        app.path().app_data_dir(),
-        app.try_state::<claude_folder::Queue>(),
-    ) else {
-        return;
-    };
-    let roots = app
-        .try_state::<crate::state::AppState>()
-        .map(|s| s.open_roots())
-        .unwrap_or_default();
-    q.stop(&roots, &data_dir);
 }
 
 /// Starts the thread that trusts a skill the user saved in Writer, and the observer that feeds it
@@ -221,80 +221,84 @@ fn stop_in<R: Runtime>(app: &AppHandle<R>) {
 /// says which changed paths Writer wrote itself (`own`); a change nobody attributed to the app
 /// reaches the thread as nothing, so an edit by the agent's tools or by another program is never
 /// trusted.
-fn start_trust<R: Runtime>(
-    app: &AppHandle<R>,
+fn start_trust(
+    host: &Arc<dyn Host>,
     scope: &FeatureScope,
-    data_dir: Option<std::path::PathBuf>,
+    allow: Arc<dyn run_allow::Allowances>,
 ) -> Result<(), String> {
-    if app.try_state::<trust::Jobs>().is_none() {
-        app.manage(trust::Jobs::default());
-    }
     let (tx, rx) = std::sync::mpsc::channel();
-    app.state::<trust::Jobs>().start(tx);
-    let handle = app.clone();
-    scope.on_stop(move || handle.state::<trust::Jobs>().stop());
-    let allow = secrets::allowances_of(app);
+    let jobs = scope.manage(trust::Jobs::default());
+    jobs.start(tx);
+    let jobs = Arc::downgrade(&jobs);
+    scope.on_stop({
+        let jobs = jobs.clone();
+        move || {
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.stop();
+            }
+        }
+    });
+    let (data_dir, home) = (host.app_data_dir(), home_of(&**host));
     scope
         .spawn("skills-trust", move |token| {
             trust::work(
                 rx,
                 || token.is_cancelled(),
                 |job| {
-                    let home = crate::plugin_env::home_dir();
                     trust::run_job(allow.as_ref(), data_dir.as_deref(), home.as_deref(), &job);
                 },
             )
         })
         .map_err(|e| e.to_string())?;
-    let handle = app.clone();
+    let host = Arc::clone(host);
     scope
         .observe(Box::new(move |label, root, _paths, own| {
             // what the editor wrote at each path is read now, inside the time it is remembered
-            let state = handle
-                .state::<crate::state::AppState>()
-                .get_or_create(label);
+            let Some(state) = host.ensure_workspace_state(label) else {
+                return;
+            };
             let saves = trust::own_saves(root, &own, |p| crate::watcher::own_write(&state, p));
             if saves.is_empty() {
                 return;
             }
-            if let Some(jobs) = handle.try_state::<trust::Jobs>() {
+            if let Some(jobs) = jobs.upgrade() {
                 jobs.send(trust::Job::Resave {
                     root: root.to_path_buf(),
                     saves,
                 });
             }
         }))
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 /// Starts what keeps `.claude/skills` at the switches: one thread that refreshes the vaults asked
 /// for once a burst of changes is quiet, fed by the watcher's paths and by the vault-open hook, and
 /// the answer to git's `git.ignore-lines`.
-fn start_claude_folder<R: Runtime>(
-    app: &AppHandle<R>,
-    host: &dyn Host,
-    scope: &FeatureScope,
-) -> Result<(), String> {
-    let Ok(data_dir) = app.path().app_data_dir() else {
+fn start_claude_folder(host: &Arc<dyn Host>, scope: &FeatureScope) -> Result<(), String> {
+    let Some(data_dir) = host.app_data_dir() else {
         return Ok(()); // a runtime with no app data folder (tests) has nothing to keep
     };
-    if app.try_state::<claude_folder::Queue>().is_none() {
-        app.manage(claude_folder::Queue::default());
-    }
     let (tx, rx) = std::sync::mpsc::channel();
-    app.state::<claude_folder::Queue>().start(tx.clone());
-    let handle = app.clone();
-    scope.on_stop(move || handle.state::<claude_folder::Queue>().close());
+    let queue = scope.manage(claude_folder::Queue::default());
+    queue.start(tx);
+    let queue = Arc::downgrade(&queue);
+    scope.on_stop({
+        let queue = queue.clone();
+        move || {
+            if let Some(q) = queue.upgrade() {
+                q.close();
+            }
+        }
+    });
     {
-        let handle = app.clone();
+        let (queue, data_dir) = (queue.clone(), data_dir.clone());
         scope
             .spawn("skills-claude-folder", move |token| {
                 claude_folder::work(
                     rx,
                     || token.is_cancelled(),
                     |root| {
-                        if let Some(q) = handle.try_state::<claude_folder::Queue>() {
+                        if let Some(q) = queue.upgrade() {
                             q.refresh(root, &data_dir, &[], false);
                         }
                     },
@@ -302,28 +306,26 @@ fn start_claude_folder<R: Runtime>(
             })
             .map_err(|e| e.to_string())?;
     }
-    let handle = app.clone();
-    scope
-        .observe(Box::new(move |_label, root, paths, _own| {
-            // only a change that can change what is wanted, and only while the setting is on:
-            // turning it off is its own refresh (the page's apply)
-            let Ok(dir) = handle.path().app_data_dir() else {
-                return;
-            };
-            let Some(q) = handle.try_state::<claude_folder::Queue>() else {
-                return;
-            };
-            if paths.iter().any(|p| q.relevant(root, p))
-                && crate::managed_skills::claude_folder::setting_on(&dir)
-            {
-                q.ask(root);
-            }
-        }))
-        .map_err(|e| e.to_string())?;
+    {
+        let queue = queue.clone();
+        scope
+            .observe(Box::new(move |_label, root, paths, _own| {
+                // only a change that can change what is wanted, and only while the setting is on:
+                // turning it off is its own refresh (the page's apply)
+                let Some(q) = queue.upgrade() else {
+                    return;
+                };
+                if paths.iter().any(|p| q.relevant(root, p))
+                    && crate::managed_skills::claude_folder::setting_on(&data_dir)
+                {
+                    q.ask(root);
+                }
+            }))
+            .map_err(|e| e.to_string())?;
+    }
     // the links git keeps out of sync, asked for by git on its own pass
-    let handle = app.clone();
-    points::provide(host, &IGNORE_LINES, ID, move |ask| {
-        let q = handle.try_state::<claude_folder::Queue>()?;
+    points::provide(&**host, &IGNORE_LINES, ID, move |ask| {
+        let q = queue.upgrade()?;
         Some(match q.ignore_lines(&ask.root) {
             Some((lines, generation)) => IgnoreAnswer::Lines { lines, generation },
             // no refresh has looked at this vault yet: git keeps what it has
