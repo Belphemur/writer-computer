@@ -28,6 +28,11 @@ fn emit_point<A: 'static>(
     app.state::<Arc<Features>>().points.emit(point, args);
 }
 
+/// The desktop's host over the mock app: what the feature's functions run on.
+fn desk(app: &tauri::App<MockRuntime>) -> crate::features::TauriHost<MockRuntime> {
+    crate::features::TauriHost::for_workspace(app.handle())
+}
+
 fn manifest() -> Manifest {
     serde_json::from_str(include_str!("../feature.json")).unwrap()
 }
@@ -275,7 +280,7 @@ fn the_agent_commit_goes_first_and_no_user_commit_runs_during_a_turn() {
     write(&root, "mine.md", "1");
     write(&root, "agent.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "Studio").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
 
     // the user's pending edit is committed just before the turn starts
@@ -294,17 +299,17 @@ fn the_agent_commit_goes_first_and_no_user_commit_runs_during_a_turn() {
         &[root.join("agent.md"), root.join("other.md")],
         Instant::now(),
     );
-    runtime::tick(app.handle(), later(600));
+    runtime::tick(&desk(&app), later(600));
     assert_eq!(subjects(&root).len(), 2, "no commit while the turn runs");
 
     // the turn ends: its commit first, then the quiet timer resumes for the rest
     emit_point(&app, &TURN_FINISHED_POINT, &finished(&root, &["agent.md"]));
     assert!(!vaults.turn_running("main"));
-    runtime::tick(app.handle(), later(601));
+    runtime::tick(&desk(&app), later(601));
     let log = subjects(&root);
     assert_eq!(log[0], "agent(edit): Tidy the plan");
     assert_eq!(log.len(), 3);
-    runtime::tick(app.handle(), later(602));
+    runtime::tick(&desk(&app), later(602));
     let log = subjects(&root);
     assert_eq!(log[0], "user(add): other");
     assert_eq!(log[1], "agent(edit): Tidy the plan");
@@ -330,7 +335,7 @@ fn agent_commits_off_leaves_the_agents_files_to_the_users_commit() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    runtime::vaults(app.handle()).unwrap().open("main", &root);
+    runtime::vaults(&desk(&app)).unwrap().open("main", &root);
     // the window's settings turn agent commits off
     {
         let state = app.state::<AppState>().get_or_create("main");
@@ -344,7 +349,7 @@ fn agent_commits_off_leaves_the_agents_files_to_the_users_commit() {
     emit_point(&app, &TURN_STARTED_POINT, &started(&root));
     write(&root, "a.md", "2");
     emit_point(&app, &TURN_FINISHED_POINT, &finished(&root, &["a.md"]));
-    runtime::tick(app.handle(), later(10));
+    runtime::tick(&desk(&app), later(10));
     assert_eq!(subjects(&root).len(), 1, "no agent commit");
 }
 
@@ -357,14 +362,14 @@ fn a_busy_repository_does_not_hold_the_start_of_a_turn_up() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
     let lock = vaults.write_lock(&root);
     let _held = lock.lock();
     let began = Instant::now();
-    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_millis(300));
+    runtime::turn_started_within(&desk(&app), &started(&root), Duration::from_millis(300));
     assert!(
         began.elapsed() < Duration::from_secs(5),
         "the hook waited {:?}",
@@ -389,11 +394,11 @@ fn a_save_that_outlives_its_budget_commits_nothing_and_records_no_failure() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
-    runtime::turn_started_within(app.handle(), &started(&root), Duration::ZERO);
+    runtime::turn_started_within(&desk(&app), &started(&root), Duration::ZERO);
     assert_eq!(subjects(&root).len(), 1, "no commit");
     assert!(vaults.failure_of("main").is_none(), "nothing failed");
     assert!(
@@ -451,13 +456,13 @@ fn a_signer_that_does_not_answer_does_not_hold_the_start_of_a_turn_up() {
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
     let home = tempfile::tempdir().unwrap();
     let pids = hung_signer(&root, home.path());
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     let before = subjects(&root);
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
     let began = Instant::now();
-    runtime::turn_started_within(app.handle(), &started(&root), Duration::from_secs(3));
+    runtime::turn_started_within(&desk(&app), &started(&root), Duration::from_secs(3));
     assert!(
         began.elapsed() < Duration::from_secs(10),
         "the hook waited {:?}",
@@ -481,7 +486,7 @@ fn a_signer_that_does_not_answer_does_not_hold_the_start_of_a_turn_up() {
     // the next turn: the signer is known blocked, nothing waits and nothing is asked
     let again = Instant::now();
     runtime::turn_started_within(
-        app.handle(),
+        &desk(&app),
         &TurnStarted {
             chat_id: "chat-2".into(),
             ..started(&root)
@@ -511,11 +516,11 @@ fn a_commit_stuck_on_the_signer_does_not_hold_the_start_of_a_turn_up() {
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
     let home = tempfile::tempdir().unwrap();
     let pids = hung_signer(&root, home.path());
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     // the cadence's commit: it takes the write lock and waits on the signer
-    let handle = app.handle().clone();
+    let handle = desk(&app);
     let committing = std::thread::spawn(move || runtime::commit_user_now(&handle, "main"));
     let deadline = Instant::now() + Duration::from_secs(20);
     while pids_of(&pids).is_empty() {
@@ -524,7 +529,7 @@ fn a_commit_stuck_on_the_signer_does_not_hold_the_start_of_a_turn_up() {
     }
     // the real budget (8 s): a signer is known to be waiting, so nothing waits for the lock
     let began = Instant::now();
-    runtime::turn_started(app.handle(), &started(&root));
+    runtime::turn_started(&desk(&app), &started(&root));
     assert!(
         began.elapsed() < Duration::from_millis(1500),
         "{:?}",
@@ -554,13 +559,13 @@ fn a_budget_spent_on_the_lock_starts_no_signer_and_records_no_signing_failure() 
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
     let home = tempfile::tempdir().unwrap();
     let pids = hung_signer(&root, home.path());
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     // less than the floor a signer needs, with no waiting at all: nothing here is timed
     let budget = Duration::from_millis(500);
     let saved = runtime::commit_user_with(
-        app.handle(),
+        &desk(&app),
         "main",
         crate::git::ChatNotes::Hold,
         Some(budget),
@@ -580,13 +585,13 @@ fn a_save_with_little_budget_left_still_commits_when_nothing_signs() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     // less than the floor a signer needs, with no waiting at all: nothing here is timed
     let budget = Duration::from_millis(500);
     let saved = runtime::commit_user_with(
-        app.handle(),
+        &desk(&app),
         "main",
         crate::git::ChatNotes::Hold,
         Some(budget),
@@ -602,13 +607,13 @@ fn a_vault_that_is_not_set_up_gets_no_commit_and_no_error_from_any_hook() {
     write(&root, "a.md", "1");
     // "Stop version history": the vault is not set up, and stays so
     crate::git::stop(&root).unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
     emit_point(&app, &TURN_STARTED_POINT, &started(&root));
     emit_point(&app, &TURN_FINISHED_POINT, &finished(&root, &["a.md"]));
-    runtime::tick(app.handle(), later(1000));
-    runtime::flush(app.handle(), "main");
+    runtime::tick(&desk(&app), later(1000));
+    runtime::flush(&desk(&app), "main");
     assert!(!root.join(".git").exists(), "nothing was created");
     assert!(!root.join(".gitignore").exists());
     assert_eq!(vaults.error_of("main"), None);
@@ -620,17 +625,17 @@ fn the_first_tick_after_open_sets_a_plain_vault_up_by_default_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
-    runtime::tick(app.handle(), later(1));
+    runtime::tick(&desk(&app), later(1));
     assert!(root.join(".git").exists(), "git init");
     assert!(crate::git::is_set_up(&root), "the managed block is written");
     // the user stops it: it is not set up again on the next tick, nor on the next open
     crate::git::stop(&root).unwrap();
-    runtime::tick(app.handle(), later(2));
+    runtime::tick(&desk(&app), later(2));
     assert!(!crate::git::is_set_up(&root));
     vaults.open("main", &root);
-    runtime::tick(app.handle(), later(3));
+    runtime::tick(&desk(&app), later(3));
     assert!(!crate::git::is_set_up(&root));
 }
 
@@ -642,9 +647,9 @@ fn a_vault_inside_another_repository_is_not_set_up_by_the_tick() {
     std::fs::create_dir_all(outer_root.join(".git")).unwrap();
     let root = outer_root.join("docs");
     write(&root, "a.md", "1");
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
-    runtime::tick(app.handle(), later(1));
+    runtime::tick(&desk(&app), later(1));
     assert!(!root.join(".git").exists());
     assert!(!root.join(".gitignore").exists());
     assert_eq!(vaults.error_of("main"), None);
@@ -658,12 +663,12 @@ fn a_paused_vault_is_never_committed() {
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
     crate::git::state::set_paused(&root, true).unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
-    runtime::tick(app.handle(), later(1000));
-    runtime::flush(app.handle(), "main");
+    runtime::tick(&desk(&app), later(1000));
+    runtime::flush(&desk(&app), "main");
     assert_eq!(subjects(&root).len(), 1);
 }
 
@@ -673,7 +678,7 @@ fn writes_to_device_local_state_never_reset_the_timer() {
     let dir = vault();
     let root = dir.path().canonicalize().unwrap();
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "1");
     let t0 = Instant::now();
@@ -685,7 +690,7 @@ fn writes_to_device_local_state_never_reset_the_timer() {
         &[root.join(".obsidian/workspace.json")],
         t0 + Duration::from_secs(50),
     );
-    runtime::tick(app.handle(), t0 + Duration::from_secs(61));
+    runtime::tick(&desk(&app), t0 + Duration::from_secs(61));
     assert_eq!(subjects(&root)[0], "user(add): a");
 }
 
@@ -696,13 +701,13 @@ fn a_devices_open_tab_list_never_starts_a_commit_but_rides_along_in_the_next() {
     let root = dir.path().canonicalize().unwrap();
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
     let before = subjects(&root).len();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     let tabs = ".writer/sessions/3f1c-device.json";
     write(&root, tabs, "{}");
     let t0 = Instant::now();
     vaults.written("main", &root, &[root.join(tabs)], t0);
-    runtime::tick(app.handle(), t0 + Duration::from_secs(600));
+    runtime::tick(&desk(&app), t0 + Duration::from_secs(600));
     assert_eq!(
         subjects(&root).len(),
         before,
@@ -717,7 +722,7 @@ fn a_devices_open_tab_list_never_starts_a_commit_but_rides_along_in_the_next() {
         &[root.join("a.md")],
         t0 + Duration::from_secs(700),
     );
-    runtime::tick(app.handle(), t0 + Duration::from_secs(800));
+    runtime::tick(&desk(&app), t0 + Duration::from_secs(800));
     let subjects = subjects(&root);
     assert_eq!(subjects.len(), before + 1);
     assert!(subjects[0].contains("Open tabs"), "{}", subjects[0]);
@@ -733,10 +738,10 @@ fn a_missing_identity_is_an_explicit_error_state_and_nothing_is_committed() {
     // an existing repository with no identity, already set up by an earlier run
     crate::git::Repo::init(&root).unwrap();
     std::fs::write(root.join(".gitignore"), crate::git::ignore::apply("")).unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
-    runtime::tick(app.handle(), later(100));
+    runtime::tick(&desk(&app), later(100));
     let error = vaults.error_of("main").unwrap();
     assert!(error.starts_with("Set your git name and email"), "{error}");
     assert!(error.contains("git config --global user.name"));
@@ -799,7 +804,7 @@ fn baseline_vault(app: &tauri::App<MockRuntime>) -> (tempfile::TempDir, PathBuf)
     write(&root, "a.md", "1");
     write(&root, ".gitignore", "ignored.md\n");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "Studio").unwrap();
-    runtime::vaults(app.handle()).unwrap().open("main", &root);
+    runtime::vaults(&desk(app)).unwrap().open("main", &root);
     (dir, root)
 }
 
@@ -841,7 +846,7 @@ fn a_file_the_commit_could_not_take_or_git_does_not_version_gets_no_answer() {
     }
     // not a text file
     std::fs::write(root.join("bin.dat"), [0u8, 1, 2]).unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.written("main", &root, &[root.join("bin.dat")], Instant::now());
     start_turn(&app, &root, "chat-1");
     assert_eq!(ask(&app, &root, "chat-1", "bin.dat"), None);
@@ -889,7 +894,7 @@ fn the_record_is_dropped_when_the_vault_closes_and_when_git_shuts_down() {
     let (_dir, root) = baseline_vault(&app);
     start_turn(&app, &root, "chat-1");
     assert!(ask(&app, &root, "chat-1", "a.md").is_some());
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.close("main");
     assert_eq!(ask(&app, &root, "chat-1", "a.md"), None);
     vaults.open("main", &root);
@@ -1114,10 +1119,7 @@ fn agent_turn_baseline_is_owned_by_the_agent_provided_by_git_and_retracted_when_
 #[test]
 fn with_the_feature_off_nothing_is_set_up_and_no_point_has_a_subscriber() {
     let app = app_with(vec![&Git], &["features.git.enabled"]);
-    assert!(
-        runtime::vaults(app.handle()).is_none(),
-        "no state, no hooks"
-    );
+    assert!(runtime::vaults(&desk(&app)).is_none(), "no state, no hooks");
     assert!(!app
         .state::<Arc<Features>>()
         .points
@@ -1143,7 +1145,7 @@ fn with_the_agent_off_nothing_is_announced_and_git_still_works_alone() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     // the owner is off, so it announces nothing: no turn is tracked (an owner that is turned
     // off mid-turn still announces the end of that turn, which git hears)
@@ -1151,7 +1153,7 @@ fn with_the_agent_off_nothing_is_announced_and_git_still_works_alone() {
     // the user's own history still works alone
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
-    runtime::tick(app.handle(), later(61));
+    runtime::tick(&desk(&app), later(61));
     assert_eq!(subjects(&root)[0], "user(edit): a");
 }
 
@@ -1186,16 +1188,16 @@ fn nothing_is_committed_during_a_merge_and_it_resumes_when_the_merge_ends() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     let before = subjects(&root).len();
     std::fs::write(root.join(".git/MERGE_HEAD"), "x").unwrap();
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
-    runtime::tick(app.handle(), later(61));
+    runtime::tick(&desk(&app), later(61));
     assert_eq!(subjects(&root).len(), before, "paused");
     std::fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
-    runtime::tick(app.handle(), later(200));
+    runtime::tick(&desk(&app), later(200));
     assert_eq!(subjects(&root).len(), before + 1, "resumed by itself");
 }
 
@@ -1206,7 +1208,7 @@ fn shutdown_releases_everything_the_feature_owns() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     assert!(!vaults.busy());
     // the global points registry is shared with every other test, so only this vault's own
@@ -1217,7 +1219,7 @@ fn shutdown_releases_everything_the_feature_owns() {
     // nothing answers any more: no write is recorded, no turn tracked
     write(&root, "a.md", "2");
     vaults.written("main", &root, &[root.join("a.md")], Instant::now());
-    runtime::tick(app.handle(), later(1000));
+    runtime::tick(&desk(&app), later(1000));
     assert_eq!(subjects(&root).len(), 1);
 }
 
@@ -1544,13 +1546,13 @@ fn a_ticker_commit_and_a_turn_start_on_a_dirty_vault_make_one_commit_and_no_erro
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "Studio").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     for round in 0..5 {
         write(&root, "a.md", &format!("round {round}"));
         vaults.written("main", &root, &[root.join("a.md")], Instant::now());
         let before = subjects(&root).len();
-        let (handle, r2) = (app.handle().clone(), root.clone());
+        let (handle, r2) = (desk(&app), root.clone());
         let ticker = std::thread::spawn(move || {
             runtime::tick(&handle, later(600 + round));
         });
@@ -1602,11 +1604,11 @@ fn a_running_sync_makes_the_feature_busy_and_stopping_the_scope_ends_it() {
     // the push waits, so the sync is observable
     let hook = root.join(".git/hooks/pre-push");
     crate::test_script::write_program(&hook, "#!/bin/sh\nsleep 5\nexit 0\n");
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     let scope = crate::features::scope_of(app.handle(), "git").unwrap();
     assert_eq!(scope.busy_reason(), None);
-    let handle = app.handle().clone();
+    let handle = desk(&app);
     let worker = std::thread::spawn(move || {
         sync::run(&handle, "main", sync::Mode::Manual);
     });
@@ -1692,15 +1694,15 @@ fn the_first_push_fails_when_no_sync_ran_and_succeeds_when_one_did() {
     );
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::Existing, "d").unwrap();
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
 
     // another sync is running: this one cannot run, so the step fails and says why
     assert!(vaults.begin_sync("main"));
-    let err = sync::first_push(app.handle(), "main").unwrap_err();
+    let err = sync::first_push(&desk(&app), "main").unwrap_err();
     assert_eq!(err.line, "A sync is already running: try again");
     assert!(matches!(
-        sync::run(app.handle(), "main", sync::Mode::Manual),
+        sync::run(&desk(&app), "main", sync::Mode::Manual),
         sync::Ran::Skipped(sync::Skip::Busy)
     ));
     // the held sync is untouched by the refused ones
@@ -1709,12 +1711,12 @@ fn the_first_push_fails_when_no_sync_ran_and_succeeds_when_one_did() {
 
     // a vault that cannot sync (a merge under way) fails the step too
     std::fs::write(root.join(".git/MERGE_HEAD"), "0".repeat(40)).unwrap();
-    let err = sync::first_push(app.handle(), "main").unwrap_err();
+    let err = sync::first_push(&desk(&app), "main").unwrap_err();
     assert!(err.line.starts_with("Cannot sync now"), "{}", err.line);
     std::fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
 
     // nothing in the way: the sync ran, and the remote has the history
-    sync::first_push(app.handle(), "main").unwrap();
+    sync::first_push(&desk(&app), "main").unwrap();
     assert!(!vaults.is_syncing("main"));
     let pushed = crate::test_script::git()
         .args(["rev-parse", "--verify", "refs/heads/main"])
@@ -1772,7 +1774,7 @@ fn closing_a_window_waits_for_its_sync_within_one_budget_and_never_runs_git_itse
             crate::test_script::HANG
         ),
     );
-    runtime::vaults(app.handle()).unwrap().open("main", &root);
+    runtime::vaults(&desk(&app)).unwrap().open("main", &root);
     write(&root, "b.md", "pending");
     let start = Instant::now();
     let host = crate::features::TauriHost::from_app(app.handle()).unwrap();
@@ -1801,7 +1803,7 @@ fn a_resolution_is_busy_while_it_writes_tells_the_editors_and_asks_the_sync_to_r
         .get_or_create("main")
         .workspace_root
         .write() = Some(root.clone());
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     let scope = crate::features::scope_of(app.handle(), "git").unwrap();
     assert_eq!(scope.busy_reason(), None);
@@ -1811,7 +1813,7 @@ fn a_resolution_is_busy_while_it_writes_tells_the_editors_and_asks_the_sync_to_r
         sink.lock().push(e.payload().to_string());
     });
     let busy = parking_lot::Mutex::new(None);
-    let status = commands::resolving(app.handle(), "main", &root, |announce| {
+    let status = commands::resolving(&desk(&app), "main", &root, |announce| {
         *busy.lock() = scope.busy_reason();
         announce(&["a.md".to_string()]);
         Ok(())
@@ -1829,7 +1831,7 @@ fn a_resolution_is_busy_while_it_writes_tells_the_editors_and_asks_the_sync_to_r
         ]
     );
     // a failed resolution is refused with its own sentence, and nothing stays busy
-    let err = commands::resolving(app.handle(), "main", &root, |_| {
+    let err = commands::resolving(&desk(&app), "main", &root, |_| {
         Err(crate::git::resolve::Error::NotConflicted)
     })
     .unwrap_err();
@@ -1846,13 +1848,13 @@ fn the_merge_commands_refuse_a_vault_that_is_not_set_up_and_a_path_outside_it() 
         .get_or_create("main")
         .workspace_root
         .write() = Some(root.clone());
-    let err = commands::conflict_target(app.handle(), "main", "a.md").unwrap_err();
+    let err = commands::conflict_target(&desk(&app), "main", "a.md").unwrap_err();
     assert!(err.to_string().contains("not set up"), "{err}");
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::Existing, "d").unwrap();
-    let (_, rel) = commands::conflict_target(app.handle(), "main", "a.md").unwrap();
+    let (_, rel) = commands::conflict_target(&desk(&app), "main", "a.md").unwrap();
     assert_eq!(rel, "a.md");
-    assert!(commands::conflict_target(app.handle(), "main", "../x.md").is_err());
+    assert!(commands::conflict_target(&desk(&app), "main", "../x.md").is_err());
 }
 
 // ---- signing in the runtime -----------------------------------------------------------------------
@@ -1899,11 +1901,11 @@ fn closing_never_waits_on_a_signer_longer_than_its_budget_and_commits_nothing_un
     }
     let app = app_with(vec![&Git], &[]);
     let (_dir, root, _calls) = signing_vault(crate::test_script::HANG);
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     let started = Instant::now();
-    runtime::flush(app.handle(), "main");
+    runtime::flush(&desk(&app), "main");
     let took = started.elapsed();
     assert!(
         took < sync::CLOSE_BUDGET + Duration::from_secs(3),
@@ -1932,7 +1934,7 @@ fn a_commit_at_close_that_takes_longer_than_the_old_five_seconds_still_lands_thr
     let app = app_with(vec![&Git], &[]);
     // a signer slower than the five seconds a close was once cut at, inside git's own budget
     let (_dir, root, calls_file) = signing_vault(&format!("sleep 5.5\n{SIGN_OK}"));
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     let started = Instant::now();
@@ -1964,10 +1966,10 @@ fn stopping_the_feature_kills_a_waiting_signer_and_counts_no_leak() {
     let app = app_with(vec![&Git], &[]);
     crate::features::enforce_settle_for_test(app.handle(), Duration::from_millis(50));
     let (_dir, root, calls_file) = signing_vault("sleep 30");
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
-    let handle = app.handle().clone();
+    let handle = desk(&app);
     let commit = std::thread::spawn(move || runtime::commit_user_now(&handle, "main"));
     let waited = Instant::now();
     while calls(&calls_file) == 0 {
@@ -2019,11 +2021,11 @@ fn while_commits_are_held_a_turn_start_commits_nothing_calls_no_signer_and_recor
     }
     let app = app_with(vec![&Git], &[]);
     let (_dir, root, calls_file) = signing_vault("exit 1");
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");
     // a commit that fails to sign holds the next ones
-    assert!(runtime::commit_user_now(app.handle(), "main").is_err());
+    assert!(runtime::commit_user_now(&desk(&app), "main").is_err());
     assert_eq!(calls(&calls_file), 1);
     assert!(vaults.held("main"));
     write(&root, "a.md", "3");
@@ -2032,7 +2034,7 @@ fn while_commits_are_held_a_turn_start_commits_nothing_calls_no_signer_and_recor
     assert_eq!(subjects(&root).len(), 1, "no commit");
     assert_eq!(ask(&app, &root, "chat-1", "a.md"), None, "no baseline");
     // the sync's own first step is held too, and the cadence does nothing before the retry time
-    runtime::tick(app.handle(), later(30));
+    runtime::tick(&desk(&app), later(30));
     assert_eq!(calls(&calls_file), 1);
     // after the retry time the signer is asked again (and works)
     std::fs::write(
@@ -2044,7 +2046,7 @@ fn while_commits_are_held_a_turn_start_commits_nothing_calls_no_signer_and_recor
         format!("#!/bin/sh\nfor last; do :; done\n{SIGN_OK}\n"),
     )
     .unwrap();
-    runtime::tick(app.handle(), later(3600));
+    runtime::tick(&desk(&app), later(3600));
     assert_eq!(subjects(&root).len(), 2, "committed, signed");
 }
 
@@ -2080,17 +2082,17 @@ fn ignore_text(root: &Path) -> String {
 fn git_writes_the_ignore_lines_it_is_asked_for_only_while_the_vault_is_set_up() {
     let app = app_with(vec![&Git], &[]);
     let (_dir, root) = baseline_vault(&app);
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     let before = ignore_text(&root);
     // no contributor: not a byte changes
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     assert_eq!(ignore_text(&root), before);
     // lines are written on the next pass, with no change on disk to say so
     answer_ignore_lines(
         &app,
         lines(1, &[".claude/skills/a", ".claude/skills/.writer-managed"]),
     );
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     let text = ignore_text(&root);
     assert!(
         text.contains(".claude/skills/a\n") && text.contains(".claude/skills/.writer-managed\n")
@@ -2101,18 +2103,18 @@ fn git_writes_the_ignore_lines_it_is_asked_for_only_while_the_vault_is_set_up() 
     );
     // a new generation is written again; the same one is not asked to be
     answer_ignore_lines(&app, lines(2, &[".claude/skills/b"]));
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     let text = ignore_text(&root);
     assert!(text.contains(".claude/skills/b\n") && !text.contains(".claude/skills/a\n"));
     // the contributor stopped: the lines go with it
     answer_ignore_lines(&app, None);
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     assert!(!ignore_text(&root).contains(".claude/skills"));
     // stopped by the user: git writes nothing, whatever it is asked
     answer_ignore_lines(&app, lines(3, &[".claude/skills/a"]));
     crate::git::stop(&root).unwrap();
     let stopped = ignore_text(&root);
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     assert_eq!(ignore_text(&root), stopped);
 }
 
@@ -2122,19 +2124,19 @@ fn git_writes_the_ignore_lines_it_is_asked_for_only_while_the_vault_is_set_up() 
 fn a_contributor_that_is_not_ready_leaves_the_lines_and_the_next_answer_replaces_them() {
     let app = app_with(vec![&Git], &[]);
     let (_dir, root) = baseline_vault(&app);
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     answer_ignore_lines(&app, lines(1, &[".claude/skills/a"]));
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     assert!(ignore_text(&root).contains(".claude/skills/a\n"));
     // a reopen: the contributor is not ready, however often git asks
     answer_ignore_lines(&app, Some(IgnoreAnswer::NotYet));
     for _ in 0..3 {
-        runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+        runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     }
     assert!(ignore_text(&root).contains(".claude/skills/a\n"), "kept");
     // it refreshed: the new lines, with no write on disk in between
     answer_ignore_lines(&app, lines(2, &[".claude/skills/b"]));
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     let text = ignore_text(&root);
     assert!(text.contains(".claude/skills/b\n") && !text.contains(".claude/skills/a\n"));
 }
@@ -2145,11 +2147,11 @@ fn a_contributor_that_is_not_ready_leaves_the_lines_and_the_next_answer_replaces
 fn git_writes_an_answer_once_per_generation() {
     let app = app_with(vec![&Git], &[]);
     let (_dir, root) = baseline_vault(&app);
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     answer_ignore_lines(&app, lines(1, &[".claude/skills/a"]));
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     answer_ignore_lines(&app, lines(1, &[".claude/skills/b"]));
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     let text = ignore_text(&root);
     assert!(text.contains(".claude/skills/a\n") && !text.contains(".claude/skills/b\n"));
 }
@@ -2187,7 +2189,7 @@ fn git_creates_no_ignore_block_for_a_vault_it_has_not_set_up() {
     let dir = vault();
     let root = dir.path().canonicalize().unwrap();
     write(&root, ".gitignore", "mine\n");
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     answer_ignore_lines(&app, lines(1, &[".claude/skills/a"]));
     vaults.written(
@@ -2196,7 +2198,7 @@ fn git_creates_no_ignore_block_for_a_vault_it_has_not_set_up() {
         &[root.join(".claude/skills/a")],
         Instant::now(),
     );
-    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    runtime::sync_ignore_lines(&desk(&app), &vaults, "main");
     assert_eq!(ignore_text(&root), "mine\n");
 }
 
@@ -2206,7 +2208,7 @@ fn git_creates_no_ignore_block_for_a_vault_it_has_not_set_up() {
 fn a_late_finish_of_an_older_turn_leaves_the_newer_turns_start() {
     let app = app_with(vec![&Git], &[]);
     let (_dir, root) = baseline_vault(&app);
-    let vaults = runtime::vaults(app.handle()).unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
     start_turn_n(&app, &root, "chat-1", 1);
     start_turn_n(&app, &root, "chat-1", 2);
     emit_point(

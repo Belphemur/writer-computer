@@ -103,6 +103,7 @@ pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 #[allow(unused_imports)]
 pub use runtime::{Boot, Containment, Features, Running};
 use scope::FeatureScope;
+pub(crate) use secrets::declared_host_keys;
 #[cfg(test)]
 pub(crate) use skills::approve_for_tests as approve_skill_for_tests;
 
@@ -1854,6 +1855,7 @@ pub fn python_scope(features: &Features) -> Option<FeatureScope> {
 }
 
 /// The started feature's scope.
+#[cfg(test)]
 pub fn scope_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<FeatureScope> {
     app.try_state::<Arc<Features>>()
         .and_then(|f| lifecycle::scope_of(&f, id))

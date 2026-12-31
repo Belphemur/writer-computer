@@ -30,7 +30,7 @@ pub(crate) struct Served {
     pub(crate) host: ServeHost,
     pub(crate) data: PathBuf,
     pub(crate) root: PathBuf,
-    _dir: tempfile::TempDir,
+    pub(super) dir: Arc<tempfile::TempDir>,
     // what a host's features set for the whole process
     _icons: parking_lot::MutexGuard<'static, ()>,
     _device: crate::device::GlobalsGuard,
@@ -54,13 +54,8 @@ impl Served {
         before: impl FnOnce(&Path),
         identity: impl FnOnce(SpawnIdentity) -> Option<SpawnIdentity>,
     ) -> Self {
-        let icons = crate::icons::TEST_SWITCH.lock();
-        let device = crate::device::GlobalsGuard::new();
-        let kind = HostGuard::host();
-        let policy = crate::code_files::test_policy_guard(Default::default());
         let dir = crate::spawn_identity::tests_support::host_test_tempdir();
-        let (data, vault) = (dir.path().join("writer"), dir.path().join("vault"));
-        std::fs::create_dir_all(&data).unwrap();
+        let vault = dir.path().join("vault");
         std::fs::create_dir_all(vault.join("Projects")).unwrap();
         for (rel, text) in [
             ("Projects.base", BASE),
@@ -70,6 +65,24 @@ impl Served {
             ("Words.md", "This is teh first line.   \nAnd more.\n"),
         ] {
             std::fs::write(vault.join(rel), text).unwrap();
+        }
+        Self::at(Arc::new(dir), before, identity)
+    }
+
+    /// The same over what `dir` holds: its `vault`, and in `writer` the data of an earlier run, if
+    /// any.
+    pub(super) fn at(
+        dir: Arc<tempfile::TempDir>,
+        before: impl FnOnce(&Path),
+        identity: impl FnOnce(SpawnIdentity) -> Option<SpawnIdentity>,
+    ) -> Self {
+        let icons = crate::icons::TEST_SWITCH.lock();
+        let device = crate::device::GlobalsGuard::new();
+        let kind = HostGuard::host();
+        let policy = crate::code_files::test_policy_guard(Default::default());
+        let (data, vault) = (dir.path().join("writer"), dir.path().join("vault"));
+        for folder in [&data, &vault] {
+            std::fs::create_dir_all(folder).unwrap();
         }
         let root = vault.canonicalize().unwrap();
         let own = crate::spawn_identity::tests_support::identity_for_current_user(&data);
@@ -101,7 +114,7 @@ impl Served {
             host,
             data,
             root,
-            _dir: dir,
+            dir,
             _icons: icons,
             _device: device,
             _kind: kind,
@@ -179,25 +192,36 @@ impl Served {
     }
 
     pub(crate) fn info(&self) -> Value {
-        let host = Arc::new(ControlHost::new(
+        self.control("host.info", json!({})).unwrap()
+    }
+
+    /// One command of the control channel, as a paired desktop's call runs it.
+    pub(crate) fn control(
+        &self,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, crate::ipc::protocol::IpcError> {
+        let host = Arc::new(ControlHost::over(
             Arc::new(self.host.clone()),
             self.data.clone(),
             self.root.clone(),
-            Vec::new(),
         ));
-        let reply = tokio::runtime::Builder::new_current_thread()
+        let args = match args {
+            Value::Object(m) if m.is_empty() => rmpv::Value::Map(Vec::new()),
+            args => crate::ipc::protocol::to_wire(&args).unwrap(),
+        };
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(crate::control::server::dispatch_endpoint(
-                crate::control::commands::find("host.info").unwrap(),
+                crate::control::commands::find(command).unwrap(),
                 &host,
                 "desk-1",
-                rmpv::Value::Map(Vec::new()),
+                args,
                 crate::test_script::PATIENCE,
             ))
-            .unwrap();
-        crate::cli::cmd_app::wire_to_json(reply)
+            .map(crate::cli::cmd_app::wire_to_json)
     }
 
     /// The chat store of the running agent, with the ports it was started with.
@@ -370,32 +394,16 @@ fn an_agent_of_the_host_reads_and_writes_what_each_feature_understands() {
     assert!(s.read("Tasks.md").contains("- [x] Call the printer"));
 }
 
-/// The shell route, and the control case: a feature the host does not run is still refused there
-/// (whichever those are: `cli::mcp` pins the same for every route).
+/// The shell route. The version history has none on a server (`git_tests.rs`), and what a host does not
+/// run is refused on every route (`cli::mcp`).
 #[test]
-fn each_command_runs_in_the_agents_shell_and_one_of_another_feature_does_not() {
+fn each_command_runs_in_the_agents_shell() {
     let s = Served::new();
     made(&s);
     for (_, tool, _, line) in reads() {
         let out = s.shell(&line);
         assert_eq!(out.code, EXIT_OK, "{tool}: {}", out.stderr);
         assert!(!out.stdout.trim().is_empty(), "{tool}");
-    }
-    let not_here = crate::features::registry()
-        .iter()
-        .filter(|f| !f.manifest().unwrap().host)
-        .flat_map(|f| f.cli_commands());
-    for spec in not_here {
-        let (name, id) = (spec.name, spec.feature.unwrap());
-        let refused = format!("{name}: the {id} feature does not run on a Writer server");
-        let out = s.shell(&[name]);
-        assert_eq!(
-            (out.code, out.stderr),
-            (EXIT_FAIL, format!("writer: {refused}\n"))
-        );
-        let tool = crate::cli::mcp::tool_name(spec);
-        assert!(!s.tools().contains(&tool), "{tool}");
-        assert_eq!(s.call(&tool, json!({})), Err(refused));
     }
 }
 

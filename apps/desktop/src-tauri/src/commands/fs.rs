@@ -570,7 +570,10 @@ fn write_bytes_atomic_gated(
         let _ = folder.remove(&temp);
         return Ok(None);
     }
-    folder.rename(&temp, &folder, name)?;
+    if let Err(e) = folder.rename(&temp, &folder, name) {
+        let _ = folder.remove(&temp);
+        return Err(e.into());
+    }
 
     Ok(Some(WriteResult {
         path: reported_path.to_string(),

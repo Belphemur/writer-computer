@@ -185,7 +185,11 @@ pub fn notes(changes: &[Change]) -> String {
 /// (`agent(chat)` commits, or the turn's commit for its own chat). The one rule, from the one
 /// place that knows where chats live.
 pub fn is_chat_change(change: &Change) -> bool {
-    crate::agent::api::is_chat_note(change.path())
+    is_chat_note(change.path())
+}
+
+pub(super) fn is_chat_note(rel: &str) -> bool {
+    crate::agent::api::is_chat_note(rel)
 }
 
 /// Placeholder values for `git.commit-message`.

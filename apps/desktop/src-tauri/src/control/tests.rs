@@ -730,6 +730,7 @@ struct TestHost {
     version: String,
     secrets: Option<PluginSecrets>,
     live_features: Vec<String>,
+    declared_secrets: Vec<String>,
     spawn_identity: std::sync::Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
     /// (name, chat_id, request_id, project) pending agent secret targets.
     pending_secrets: std::sync::Mutex<Vec<(String, String, String, String)>>,
@@ -809,6 +810,10 @@ impl TestHost {
 }
 
 impl IpcHost for TestHost {
+    fn declared_host_secrets(&self) -> Vec<String> {
+        self.declared_secrets.clone()
+    }
+
     fn app_version(&self) -> String {
         self.version.clone()
     }
@@ -989,6 +994,7 @@ async fn setup_with_live_features(
         version: version.to_string(),
         secrets: Some(store),
         live_features,
+        declared_secrets,
         spawn_identity: std::sync::Mutex::new(Some(spawn_identity)),
         pending_secrets: std::sync::Mutex::new(Vec::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
@@ -997,11 +1003,10 @@ async fn setup_with_live_features(
         open_vaults: std::sync::Mutex::new(vec![vault.clone()]),
         workspace_state: None,
     });
-    let host = Arc::new(ControlHost::new(
+    let host = Arc::new(ControlHost::over(
         test_host.clone(),
         data_dir.clone(),
         vault.clone(),
-        declared_secrets,
     ));
     let server = ControlServer::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -1888,11 +1893,10 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
         let serve_host =
             crate::serve::ServeHost::new(data_dir.clone(), vault.clone(), settings).unwrap();
         let identity = identity::load_or_create(&data_dir).unwrap();
-        let host = Arc::new(ControlHost::new(
+        let host = Arc::new(ControlHost::over(
             Arc::new(serve_host),
             data_dir.clone(),
             vault.clone(),
-            Vec::new(),
         ));
         let reply = dispatch_endpoint(
             commands::find("host.info").unwrap(),
@@ -1945,11 +1949,10 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
             Some(spawn_identity.clone()),
         )
         .unwrap();
-        let host = Arc::new(ControlHost::new(
+        let host = Arc::new(ControlHost::over(
             Arc::new(serve_host),
             data_dir.clone(),
             vault.clone(),
-            Vec::new(),
         ));
         identity::load_or_create(&data_dir).unwrap();
         let opencode = spawn_identity.bin_dir.join("opencode");

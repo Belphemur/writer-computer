@@ -100,6 +100,8 @@ impl ServeHost {
         // than rotate its id across restarts.
         crate::device::identity_pinned(&data_dir)
             .map_err(|e| AppError::Io(format!("the host identity could not be stored ({e})")))?;
+        // before anything opens the vault: the repository Writer keeps of it is the host's own
+        crate::git::location::serve(&vault, &data_dir);
         let state = AppState::new();
         let window = state.get_or_create(crate::serve::SERVE_LABEL);
         *window.settings.write() = Some(settings);
@@ -608,6 +610,11 @@ impl IpcHost for ServeHost {
 
     fn secrets(&self) -> Option<&PluginSecrets> {
         self.inner.secrets.as_deref()
+    }
+
+    /// Asked at every call: a feature that was switched on after the start declares its own then.
+    fn declared_host_secrets(&self) -> Vec<String> {
+        crate::features::declared_host_keys(self)
     }
 
     fn data_dir(&self) -> Option<PathBuf> {

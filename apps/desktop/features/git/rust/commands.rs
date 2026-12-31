@@ -5,6 +5,7 @@
 use super::runtime;
 use crate::commands::blocking;
 use crate::error::AppError;
+use crate::features::{Host, TauriHost};
 use crate::git::forge::{self, Forge, State};
 use crate::git::history::{self, Against, FileDiff};
 use crate::git::merge::{Part, Side};
@@ -16,7 +17,7 @@ use crate::vault_ops;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::PathBuf;
-use tauri::{Emitter, Manager, Runtime};
+use tauri::Runtime;
 
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -199,29 +200,24 @@ fn refused(e: git::Error) -> AppError {
     }
 }
 
-fn window_root<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Result<PathBuf, AppError> {
-    let state = app.state::<crate::state::AppState>().get_or_create(label);
-    let root = state.workspace_root.read().clone();
-    root.ok_or(AppError::NoWorkspace)?
+fn window_root(host: &dyn Host, label: &str) -> Result<PathBuf, AppError> {
+    host.workspace_root(label)
+        .ok_or(AppError::NoWorkspace)?
         .canonicalize()
         .map_err(AppError::from)
 }
 
-fn status_of<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    refresh: bool,
-) -> Result<GitStatus, AppError> {
-    let root = window_root(app, label)?;
-    let vaults = super::runtime::vaults(app);
+fn status_of(host: &dyn Host, label: &str, refresh: bool) -> Result<GitStatus, AppError> {
+    let root = window_root(host, label)?;
+    let vaults = super::runtime::vaults(host);
     let fallback = git::IdentityCache::default();
     let cache = vaults.as_ref().map_or(&fallback, |v| &v.identity);
-    let lfs = runtime::lfs_of(app, label, refresh);
+    let lfs = runtime::lfs_of(host, label, refresh);
     let s = git::status(&root, cache, refresh, lfs).map_err(refused)?;
     let lfs_row = LfsRow {
-        on: runtime::config_of(app, label).lfs_on,
+        on: runtime::config_of(host, label).lfs_on,
         active: lfs.enabled,
-        available: match (vaults.as_ref(), super::sync::exec_of(app)) {
+        available: match (vaults.as_ref(), super::sync::exec_of(host)) {
             (Some(v), Some(exec)) => v.lfs_available(&exec, refresh),
             _ => false,
         },
@@ -316,7 +312,7 @@ pub async fn git_status<R: Runtime>(
     refresh: bool,
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
-    blocking(move || status_of(&app, &label, refresh)).await
+    blocking(move || status_of(&TauriHost::for_workspace(&app), &label, refresh)).await
 }
 
 /// Sets the window's vault up (the repository, the ignore block, the first version).
@@ -328,6 +324,7 @@ pub async fn git_setup<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         let mode = match mode {
             Setup::Local => SetupMode::LocalOnly,
@@ -337,7 +334,7 @@ pub async fn git_setup<R: Runtime>(
         let lock = v.as_ref().map(|v| v.write_lock(&root));
         let _write = lock.as_ref().map(|l| l.lock());
         git::setup(&root, mode, &device::name()).map_err(refused)?;
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, true)
     })
     .await
@@ -351,6 +348,7 @@ pub async fn git_commit_now<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         window_root(&app, &label)?;
         runtime::commit_user_now(&app, &label).map_err(refused)?;
         status_of(&app, &label, true)
@@ -367,9 +365,10 @@ pub async fn git_set_paused<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         git::state::set_paused(&root, paused)?;
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
@@ -384,6 +383,7 @@ pub async fn git_set_signing<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         live_exec(&app)?;
         git::set_signing(&root, on).map_err(AppError::Refused)?;
@@ -392,7 +392,7 @@ pub async fn git_set_signing<R: Runtime>(
             // a failed signature no longer describes the setting just changed
             v.set_error(&label, None);
         }
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, true)
     })
     .await
@@ -406,9 +406,10 @@ pub async fn git_stop<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         git::stop(&root)?;
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
@@ -492,18 +493,18 @@ pub struct RestoredRow {
 
 /// The repository of a set-up vault and its confined, vault-relative path.
 fn history_target(
-    app: &tauri::AppHandle<impl Runtime>,
+    host: &dyn Host,
     label: &str,
     path: &str,
 ) -> Result<(PathBuf, Repo, String), AppError> {
-    let root = window_root(app, label)?;
+    let root = window_root(host, label)?;
     if !git::is_set_up(&root) {
         return Err(AppError::Refused("Version history is not set up".into()));
     }
     let rel = vault_ops::confine(&root, path)
         .map_err(|e| AppError::Refused(e.to_string()))?
         .rel;
-    let repo = Repo::open_with(&root, runtime::lfs_of(app, label, false))
+    let repo = Repo::open_with(&root, runtime::lfs_of(host, label, false))
         .map_err(refused)?
         .ok_or_else(|| AppError::Refused("Not a Git repository".into()))?;
     Ok((root, repo, rel))
@@ -519,6 +520,7 @@ pub async fn git_history<R: Runtime>(
 ) -> Result<Vec<VersionRow>, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (_, repo, rel) = history_target(&app, &label, &path)?;
         let limit = limit.unwrap_or(200) as usize;
         // the per-HEAD cache when the runtime exists (feature on), the plain walk otherwise
@@ -540,6 +542,7 @@ pub async fn git_deleted<R: Runtime>(
 ) -> Result<Vec<DeletedRow>, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         if !git::is_set_up(&root) {
             return Ok(Vec::new());
@@ -572,6 +575,7 @@ pub async fn git_version_diff<R: Runtime>(
 ) -> Result<FileDiff, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (root, repo, rel) = history_target(&app, &label, &path)?;
         let against = match against.as_deref() {
             None | Some("") | Some("parent") => Against::Parent,
@@ -593,6 +597,7 @@ pub async fn git_version_text<R: Runtime>(
 ) -> Result<Option<String>, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (_, repo, rel) = history_target(&app, &label, &path)?;
         let v = history::find(&repo, &rel, &rev).map_err(refused)?;
         let bytes = history::content(&repo, &v).map_err(refused)?;
@@ -611,6 +616,7 @@ pub async fn git_restore<R: Runtime>(
 ) -> Result<RestoredRow, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (root, repo, rel) = history_target(&app, &label, &path)?;
         // the signer, when commits are signed, runs in the feature's scope
         let repo = match super::sync::exec_of(&app) {
@@ -628,7 +634,7 @@ pub async fn git_restore<R: Runtime>(
             refused(e)
         })?;
         log::info!(target: "git", "git: restored a version");
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         Ok(RestoredRow { path: done.path })
     })
     .await
@@ -655,6 +661,7 @@ pub async fn git_turn_commit<R: Runtime>(
 ) -> Result<TurnCommitRow, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let nothing = TurnCommitRow {
             rev: None,
             settled: true,
@@ -686,6 +693,7 @@ pub async fn git_sync_now<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         if !super::sync::ready(&root, true) {
             return Err(AppError::Refused("Add a remote to sync".into()));
@@ -705,26 +713,27 @@ pub async fn git_set_sync_paused<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         git::state::set_sync_paused(&root, paused)?;
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
 }
 
 /// The feature's runner, or why there is none (the feature is off).
-fn live_exec<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<transport::Exec, AppError> {
-    super::sync::exec_of(app)
+fn live_exec(host: &dyn Host) -> Result<transport::Exec, AppError> {
+    super::sync::exec_of(host)
         .ok_or_else(|| AppError::Refused("Version history is turned off".into()))
 }
 
 /// The transport for the window's vault, or why there is none.
-fn transport_of<R: Runtime>(
-    app: &tauri::AppHandle<R>,
+fn transport_of(
+    host: &dyn Host,
     root: &std::path::Path,
 ) -> Result<(transport::Exec, Option<transport::Helper>), AppError> {
-    Ok((live_exec(app)?, super::sync::helper_for(app, root)))
+    Ok((live_exec(host)?, super::sync::helper_for(host, root)))
 }
 
 fn transport_error(e: transport::TransportError) -> AppError {
@@ -741,6 +750,7 @@ pub async fn git_remote_set<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         if !git::is_set_up(&root) {
             return Err(AppError::Refused("Version history is not set up".into()));
@@ -760,12 +770,12 @@ pub async fn git_remote_set<R: Runtime>(
 }
 
 /// After a remote was linked: forget the last sync's failure and sync once, now.
-fn link_done<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Result<GitStatus, AppError> {
-    if let Some(v) = runtime::vaults(app) {
-        v.end_sync_record_reset(label);
+fn link_done(host: &dyn Host, label: &str) -> Result<GitStatus, AppError> {
+    if let Some(v) = runtime::vaults(host) {
+        v.start_clean(label);
     }
-    super::sync::run(app, label, super::sync::Mode::Manual);
-    status_of(app, label, false)
+    super::sync::run(host, label, super::sync::Mode::Manual);
+    status_of(host, label, false)
 }
 
 /// Unlinks the remote: back to local history (nothing is deleted anywhere).
@@ -776,6 +786,7 @@ pub async fn git_remote_remove<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         let (exec, helper) = transport_of(&app, &root)?;
         let t = Transport {
@@ -786,10 +797,10 @@ pub async fn git_remote_remove<R: Runtime>(
         };
         t.remove_remote().map_err(transport_error)?;
         if let Some(v) = runtime::vaults(&app) {
-            v.end_sync_record_reset(&label);
+            v.start_clean(&label);
         }
         log::info!(target: "git", "git: remote unlinked");
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
@@ -845,6 +856,7 @@ fn forge_row(exec: &transport::Exec, f: &Forge) -> ForgeRow {
 #[tauri::command]
 pub async fn git_tools<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Tools, AppError> {
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let exec = super::sync::exec_of(&app)
             .ok_or_else(|| AppError::Refused("Version history is turned off".into()))?;
         let git_ok = exec
@@ -866,6 +878,7 @@ pub async fn git_tools<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Tools, Ap
 #[tauri::command]
 pub async fn git_install_git<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), AppError> {
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         if !cfg!(target_os = "macos") {
             // The words for "how to get git here" are the web table's (`installGit` in
             // `platform-labels`), shown where the button is hidden; this is only the refusal.
@@ -926,6 +939,7 @@ pub async fn git_sign_in<R: Runtime>(
 ) -> Result<SignInResult, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         if !git::is_set_up(&root) {
             return Err(AppError::Refused("Version history is not set up".into()));
@@ -976,7 +990,7 @@ pub async fn git_sign_in<R: Runtime>(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         Ok(SignInResult {
             steps: outcome
                 .steps
@@ -1004,6 +1018,7 @@ pub async fn git_set_credentials<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         let source = Source::parse(&source)
             .ok_or_else(|| AppError::Refused("Choose token or a CLI".into()))?;
@@ -1016,10 +1031,10 @@ pub async fn git_set_credentials<R: Runtime>(
             .and_then(|u| transport::https_host(&u));
         git::state::set_token_host(&root, host)?;
         if let Some(v) = runtime::vaults(&app) {
-            v.end_sync_record_reset(&label);
+            v.start_clean(&label);
             v.request_sync(&label);
         }
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
@@ -1037,6 +1052,7 @@ pub async fn git_plugin_decision<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         if plugin.is_empty() || plugin.contains(['/', '\\']) || plugin.starts_with('.') {
             return Err(AppError::Refused("Unknown plugin".into()));
@@ -1051,7 +1067,7 @@ pub async fn git_plugin_decision<R: Runtime>(
         if let Some(v) = runtime::vaults(&app) {
             v.request_sync(&label);
         }
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
@@ -1065,12 +1081,13 @@ pub async fn git_dismiss_notices<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         let v = runtime::vaults(&app);
         let lock = v.as_ref().map(|v| v.write_lock(&root));
         let _write = lock.as_ref().map(|l| l.lock());
         git::conflicts::dismiss_notices(&root)?;
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await
@@ -1097,6 +1114,7 @@ pub async fn git_merge_text<R: Runtime>(
 ) -> Result<MergedText, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let root = window_root(&app, &label)?;
         merged_text(
             &root,
@@ -1201,11 +1219,11 @@ fn resolve_refused(e: resolve::Error) -> AppError {
 
 /// The confined, vault-relative path of a conflicted file.
 pub(super) fn conflict_target(
-    app: &tauri::AppHandle<impl Runtime>,
+    host: &dyn Host,
     label: &str,
     path: &str,
 ) -> Result<(PathBuf, String), AppError> {
-    let root = window_root(app, label)?;
+    let root = window_root(host, label)?;
     if !git::is_set_up(&root) {
         return Err(AppError::Refused("Version history is not set up".into()));
     }
@@ -1227,6 +1245,7 @@ pub async fn git_conflict_open<R: Runtime>(
 ) -> Result<ConflictViewRow, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (root, rel) = conflict_target(&app, &label, &path)?;
         let v = resolve::open(
             &root,
@@ -1275,24 +1294,24 @@ pub async fn git_conflict_open<R: Runtime>(
 
 /// Runs one resolution under the repository's write lock, counted as busy, with the editors told
 /// which files change first; afterwards the status changed and the sync is asked to resume.
-pub(super) fn resolving<R: Runtime>(
-    app: &tauri::AppHandle<R>,
+pub(super) fn resolving(
+    host: &dyn Host,
     label: &str,
     root: &std::path::Path,
     run: impl FnOnce(resolve::Announce<'_>) -> Result<(), resolve::Error>,
 ) -> Result<GitStatus, AppError> {
-    let v = runtime::vaults(app);
+    let v = runtime::vaults(host);
     let _busy = v.as_ref().map(|v| v.busy_guard());
     let lock = v.as_ref().map(|v| v.write_lock(root));
     let _write = lock.as_ref().map(|l| l.lock());
     let told = parking_lot::Mutex::new(Vec::<String>::new());
     let announce = |paths: &[String]| {
         told.lock().extend(paths.iter().cloned());
-        runtime::emit_applying(app, label, paths, false);
+        runtime::emit_applying(host, label, paths, false);
     };
     let result = run(&announce);
     // the editors release what they held, written or not
-    runtime::emit_applying(app, label, &told.lock(), true);
+    runtime::emit_applying(host, label, &told.lock(), true);
     result.map_err(|e| {
         if let Some(v) = &v {
             v.identity.forget(root);
@@ -1303,8 +1322,8 @@ pub(super) fn resolving<R: Runtime>(
     if let Some(v) = &v {
         v.request_sync(label);
     }
-    let _ = app.emit_to(label, runtime::CHANGED_EVENT, ());
-    status_of(app, label, false)
+    runtime::announce_changed(host, label);
+    status_of(host, label, false)
 }
 
 /// "Save" in the merge view: the result column (and the side taken for each conflicting property,
@@ -1321,6 +1340,7 @@ pub async fn git_conflict_save<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (root, rel) = conflict_target(&app, &label, &path)?;
         let picks: Vec<(String, Side)> = picks
             .into_iter()
@@ -1365,22 +1385,29 @@ pub async fn git_conflict_take<R: Runtime>(
     side: String,
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
-    blocking(move || {
-        let (root, rel) = conflict_target(&app, &label, &path)?;
-        let side = Take::parse(&side)
-            .ok_or_else(|| AppError::Refused("Choose mine, theirs or both".into()))?;
-        resolving(&app, &label, &root, |announce| {
-            resolve::take(
-                &root,
-                &rel,
-                side,
-                &device::name(),
-                &crate::note_stamp::Stamping::system(),
-                Some(announce),
-            )
-        })
+    blocking(move || take_side(&TauriHost::for_workspace(&app), &label, &path, &side)).await
+}
+
+/// [`git_conflict_take`] for whoever asks: the window, or an agent of a headless host.
+pub(super) fn take_side(
+    host: &dyn Host,
+    label: &str,
+    path: &str,
+    side: &str,
+) -> Result<GitStatus, AppError> {
+    let (root, rel) = conflict_target(host, label, path)?;
+    let side =
+        Take::parse(side).ok_or_else(|| AppError::Refused("Choose mine, theirs or both".into()))?;
+    resolving(host, label, &root, |announce| {
+        resolve::take(
+            &root,
+            &rel,
+            side,
+            &device::name(),
+            &crate::note_stamp::Stamping::system(),
+            Some(announce),
+        )
     })
-    .await
 }
 
 /// An open note whose unsaved text overlaps what a sync just wrote (the editor's apply found it,
@@ -1397,6 +1424,7 @@ pub async fn git_conflict_record<R: Runtime>(
 ) -> Result<GitStatus, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
+        let app = TauriHost::for_workspace(&app);
         let (root, rel) = conflict_target(&app, &label, &path)?;
         let v = runtime::vaults(&app);
         let _busy = v.as_ref().map(|v| v.busy_guard());
@@ -1411,7 +1439,7 @@ pub async fn git_conflict_record<R: Runtime>(
         )
             .map_err(|e| AppError::Refused(super::sync::failure_line(&e)))?;
         log::info!(target: "git", "git: an open note kept its text over a synced change (conflict)");
-        let _ = app.emit_to(&label, runtime::CHANGED_EVENT, ());
+        runtime::announce_changed(&app, &label);
         status_of(&app, &label, false)
     })
     .await

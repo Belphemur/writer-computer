@@ -1082,11 +1082,14 @@ mod tests {
         };
         let desktop = listed(&in_band(HostKind::Desktop));
         let host = listed(&in_band(HostKind::Host));
+        // the version history is in the host's own folder, out of reach of the agent's shell
+        let in_shell = |n: &&String| !n.starts_with("git_");
         assert_eq!(
-            host,
+            host.iter().filter(in_shell).cloned().collect::<Vec<_>>(),
             listed(&shell(HostKind::Host)),
             "one gate, both routes"
         );
+        assert!(host.iter().any(|n| n == "git_log"));
         // the tools the desktop lists and the host must not, by name
         let not_here: Vec<_> = registry()
             .iter()
@@ -1133,7 +1136,7 @@ mod tests {
         for spec in registry().iter().flat_map(|x| x.cli_commands()) {
             assert_eq!(
                 feature_off(spec, &shell(HostKind::Host)).is_some(),
-                spec.feature.is_some_and(|id| !runs(id))
+                spec.feature.is_some_and(|id| !runs(id) || id == "git")
                     || WINDOW_TOOLS.contains(&tool_name(spec).as_str())
                     // a tool this machine cannot serve at all (no sandbox) is not there either
                     || feature_off(spec, &shell(HostKind::Desktop)).is_some(),
@@ -1160,12 +1163,24 @@ mod tests {
             assert_eq!(out.code, crate::cli::EXIT_FAIL);
             assert!(out.stderr.contains(&why), "{}", out.stderr);
         }
+        // today no such feature has a command, so the rule is shown on a made-up one of `graph`
+        assert!(!runs("graph"));
+        let window_only = crate::cli::registry::CommandSpec {
+            feature: Some("graph"),
+            ..*crate::cli::registry::find("read").unwrap()
+        };
+        let why = feature_off(&window_only, &shell(HostKind::Host));
+        assert_eq!(
+            why.as_deref(),
+            Some("read: the graph feature does not run on a Writer server")
+        );
+        assert_eq!(feature_off(&window_only, &shell(HostKind::Desktop)), None);
         // the process itself knows what it is: an environment built from nothing follows it
         let _host = crate::features::HostGuard::host();
         assert_eq!(Env::system().host, HostKind::Host);
         assert_eq!(
             listed(&Env::for_tests(Some(f.data.path().to_path_buf()))),
-            host
+            listed(&shell(HostKind::Host))
         );
     }
 

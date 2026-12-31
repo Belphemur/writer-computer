@@ -9,7 +9,6 @@ use crate::agent::events::AgentEvent;
 use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats};
 use crate::agent::session::SessionOrigin;
 use crate::config::ConfigValue;
-use crate::control::commands::{find, ControlHost};
 use crate::features::host::Host as FeatureHost;
 use crate::ipc::protocol::IpcError;
 use serde_json::{json, Value};
@@ -199,25 +198,7 @@ impl AgentHost {
     }
 
     fn control(&self, command: &str, args: Value) -> Result<Value, IpcError> {
-        let host = Arc::new(ControlHost::new(
-            Arc::new(self.served.host.clone()),
-            self.served.data.clone(),
-            self.served.root.clone(),
-            Vec::new(),
-        ));
-        let args = crate::ipc::protocol::to_wire(&args).unwrap();
-        let reply = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(crate::control::server::dispatch_endpoint(
-                find(command).unwrap(),
-                &host,
-                DESK,
-                args,
-                crate::test_script::PATIENCE,
-            ))?;
-        Ok(crate::cli::cmd_app::wire_to_json(reply))
+        self.served.control(command, args)
     }
 }
 

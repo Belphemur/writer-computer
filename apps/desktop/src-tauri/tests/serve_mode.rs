@@ -447,10 +447,11 @@ fn writer_serve_redacts_vault_paths_in_debug_logs() {
         .unwrap();
     wait_health_open(&fx, &mut child);
     // A watcher debug line names the changed note's absolute path; written repeatedly until the
-    // watcher is installed so the test does not depend on the bootstrap timing.
+    // watcher is installed so the test does not depend on the bootstrap timing. (Another file's event
+    // may come first: macOS tells of the ones made just before the watch.)
     let probe = fx.vault.join("redaction-probe.md");
     let start = Instant::now();
-    while !log_text(&fx.data).contains("fs:file-changed") {
+    while !log_text(&fx.data).contains("redaction-probe.md") {
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "timed out waiting for the watcher debug log"
