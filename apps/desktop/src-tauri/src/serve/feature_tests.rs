@@ -200,10 +200,16 @@ impl Served {
         crate::cli::cmd_app::wire_to_json(reply)
     }
 
-    /// The gate of a chat of this host, as the host itself asks it.
+    /// The chat store of the running agent, with the ports it was started with.
+    pub(crate) fn sessions(&self) -> Arc<crate::agent::session::AgentSessions> {
+        let features = self.host.features().unwrap();
+        crate::features::agent_sessions(&features).expect("the agent is on")
+    }
+
+    /// The gate of a chat of this host: the facts its running agent reads.
     pub(crate) fn chat_gate(&self) -> crate::agent::shell_gate::ShellGate {
         let source = crate::agent::shell_gate::OriginGateSource {
-            inner: self.host.gate_source(),
+            inner: self.sessions().ports().shell_gate(),
             origin: crate::agent::session::SessionOrigin::HostGateway,
         };
         let (root, cwd) = (self.root.clone(), self.root.clone());

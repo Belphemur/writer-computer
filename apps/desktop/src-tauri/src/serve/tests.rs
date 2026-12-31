@@ -726,28 +726,18 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     use crate::control::commands::{CredentialsPutArgs, CredentialsPutCmd};
     use crate::control::protocol::SecretWire;
     use crate::ipc::registry::{Call, Origin, Rpc};
-    use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, identity_for_current_user,
-    };
 
-    let tmp = host_test_tempdir();
-    let data = tmp.path().join("writer");
-    std::fs::create_dir_all(&data).unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    let root = vault.path().canonicalize().unwrap();
-    let settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
-    let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
-        crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
-    ));
-    let host = ServeHost::with_secrets(data.clone(), root.clone(), settings, store).unwrap();
-    let identity = identity_for_current_user(&data);
-    host_identity_dirs(&identity).unwrap();
+    let s = super::feature_tests::Served::new();
+    let (host, data, root) = (&s.host, &s.data, &s.root);
+    let identity = FeatureHost::spawn_identity(host).unwrap();
     let sentinel = "sk-ant-sentinel-claude-oauth-p5-Zq93";
     let fake = identity.bin_dir.join("claude");
     crate::test_script::write_program(&fake, &format!(
             "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  if [ \"$CLAUDE_CODE_OAUTH_TOKEN\" = \"{sentinel}\" ]; then\n    echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'\n  else\n    echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'\n  fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n"
         ));
 
+    let port = s.sessions().ports().credentials();
+    assert!(port.injected_env_for("claude").is_empty());
     // credentials.put through the control command Rpc on this ServeHost.
     let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
         std::sync::Arc::new(host.clone()),
@@ -778,8 +768,9 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     ))
     .unwrap();
 
-    // The host port reads the stored token; the probe child sees it in its explicit env.
-    let injected = host.credentials_port().injected_env_for("claude");
+    // The running agent's port reads the stored token, before any chat was started; the probe child
+    // sees it in its explicit env.
+    let injected = port.injected_env_for("claude");
     assert_eq!(
         injected,
         vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
@@ -789,7 +780,7 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     assert_eq!(host_auth.authenticated, Some(true));
     // host.info's agent status reflects the stored login (through the same seam).
     let statuses =
-        crate::serve::agents::statuses(Some(&identity), host.secrets_shared().as_deref(), None);
+        crate::serve::agents::statuses(Some(&identity), FeatureHost::secrets(host), None);
     let claude = statuses.iter().find(|s| s.backend == "claude").unwrap();
     assert!(claude.installed);
     assert_eq!(claude.ok, Some(true));
@@ -855,8 +846,7 @@ cat "{answer}"
     store
         .feature_set(crate::control::commands::CREDENTIAL_CLAUDE_KEY, sentinel)
         .unwrap();
-    let port = crate::serve::agents::HostCredentials::new(Some(std::sync::Arc::new(store)));
-    let injected = crate::agent::ports::CredentialsPort::injected_env_for(&port, "claude");
+    let injected = crate::serve::agents::injected_env_for(Some(&store), "claude");
     assert_eq!(
         injected,
         vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
@@ -1057,30 +1047,21 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     );
 }
 
-/// The host shell gate from `ServeHost`: `/data/writer` (or the temp data dir) is protected and
+/// The shell gate of the host's running agent: `/data/writer` (or the temp data dir) is protected and
 /// read-only commands there are denied, while `~/notes/x.md` under the agent HOME is allowed.
 #[test]
 fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
     use crate::agent::shell_gate::{Decision, ShellGate};
-    let (data, _vault, root) = host_dirs();
-    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let identity = crate::spawn_identity::tests_support::identity_for_current_user(data.path());
-    let host = ServeHost::with_spawn_identity_for_tests(
-        data.path().to_path_buf(),
-        root.clone(),
-        settings,
-        None,
-        Some(identity),
-    )
-    .unwrap();
+    let s = super::feature_tests::Served::new();
+    let data = s.data.as_path();
     let gate = ShellGate::new(
-        host.gate_source(),
-        root.clone(),
-        root.clone(),
+        s.sessions().ports().shell_gate(),
+        s.root.clone(),
+        s.root.clone(),
         false,
         Vec::new(),
     );
-    let data_str = data.path().to_string_lossy().into_owned();
+    let data_str = data.to_string_lossy().into_owned();
     assert!(matches!(
         gate.decide(&format!("cat {data_str}/secrets.json")),
         Decision::Deny { .. }
@@ -1090,13 +1071,8 @@ fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
         Decision::Deny { .. }
     ));
     // `cd data && cat writer/secrets.json` resolves into the data dir.
-    let parent = data.path().parent().unwrap().to_string_lossy().into_owned();
-    let leaf = data
-        .path()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let parent = data.parent().unwrap().to_string_lossy().into_owned();
+    let leaf = data.file_name().unwrap().to_string_lossy().into_owned();
     assert!(matches!(
         gate.decide(&format!("cd {parent} && cat {leaf}/secrets.json")),
         Decision::Deny { .. }
@@ -1110,25 +1086,17 @@ fn serve_host_gate_source_protects_the_data_dir_and_uses_the_agent_home() {
 /// (§5.4 has no container-only qualifier) and keeps `~/...` and `writer help` allowed.
 #[test]
 fn bare_serve_host_spawns_probes_with_the_callers_identity() {
-    let (data, _vault, root) = host_dirs();
-    let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let host = ServeHost::with_spawn_identity_for_tests(
-        data.path().to_path_buf(),
-        root.clone(),
-        settings,
-        None,
-        None,
-    )
-    .unwrap();
-    let identity = FeatureHost::spawn_identity(&host);
+    let s = super::feature_tests::Served::over(false, |_| {});
+    let data = s.data.as_path();
+    let identity = FeatureHost::spawn_identity(&s.host);
     assert!(identity.is_none(), "bare host has no container identity");
     assert_eq!(
-        FeatureHost::skills_bundle_home(&host).as_deref(),
-        Some(data.path())
+        FeatureHost::skills_bundle_home(&s.host).as_deref(),
+        Some(data)
     );
     let spawner = crate::serve::agents::host_spawner(identity.as_ref());
     assert!(spawner.identity().is_none());
-    let probe = data.path().join("probe.sh");
+    let probe = data.join("probe.sh");
     crate::test_script::write_program(&probe, "#!/bin/sh\nprintf '%s' \"$(id -u)\"\n");
     let mut cmd = std::process::Command::new(&probe);
     cmd.stdout(std::process::Stdio::piped());
@@ -1155,13 +1123,13 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
 
     use crate::agent::shell_gate::{Decision, ShellGate};
     let gate = ShellGate::new(
-        host.gate_source(),
-        root.clone(),
-        root.clone(),
+        s.sessions().ports().shell_gate(),
+        s.root.clone(),
+        s.root.clone(),
         false,
         Vec::new(),
     );
-    let data_str = data.path().to_string_lossy().into_owned();
+    let data_str = data.to_string_lossy().into_owned();
     assert!(matches!(
         gate.decide(&format!("cat {data_str}/secrets.json")),
         Decision::Deny { .. }

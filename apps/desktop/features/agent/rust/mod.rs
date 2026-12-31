@@ -309,8 +309,16 @@ fn install_desktop_ports<R: Runtime>(app: &AppHandle<R>, sessions: &AgentSession
 
 /// The chats a headless host runs itself, with the writer of their notes (`agent::host_chats`).
 fn start_host_chats(host: &dyn Host, sessions: Arc<AgentSessions>, scope: &FeatureScope) {
-    sessions.ports().set_cards(Arc::new(host_ports::Cards));
-    let chats = scope.manage(HostChats::new(host.clone_host(), sessions, scope.spawner()));
+    let ports = sessions.ports();
+    ports.set_cards(Arc::new(host_ports::Cards));
+    // before any chat: a model list or a hand-over's summary runs the agent's program too
+    ports.set_credentials(Arc::new(host_ports::Credentials(host.clone_host())));
+    let chats = scope.manage(HostChats::new(
+        host.clone_host(),
+        crate::serve::SERVE_LABEL,
+        sessions,
+        scope.spawner(),
+    ));
     // made as the server starts, not by its first chat: one that cannot be made is in the log then,
     // and the image's check (`verify-container.sh`), which starts no chat, sees the real one
     chats.launcher();

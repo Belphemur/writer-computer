@@ -11,13 +11,12 @@ use super::chat_store::{self, ChatStoreError, WindowWrites, Writes};
 use super::cli_launcher::{self, Launcher};
 use super::events::{AgentEvent, AgentSettings, Effort, StartSessionRequest};
 use super::host_settings::host_agent_settings;
-use super::ports::{CredentialsPort, DesktopChats, InjectAgentsMd};
+use super::ports::{DesktopChats, InjectAgentsMd};
 use super::project_context::{QueryHits, SourceIndex, SourceQuery};
 use super::session::{AgentSessions, SessionOrigin, Sink};
 use super::start_assembly::{assemble_start, StartInput};
 use crate::features::host::{host_text, Host};
 use crate::features::scope::Spawner;
-use crate::serve::SERVE_LABEL;
 use crate::state::IndexRegistry;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -110,16 +109,6 @@ impl SourceIndex for HostVaultIndex {
     }
 }
 
-struct HostCredentials {
-    host: Arc<dyn Host>,
-}
-
-impl CredentialsPort for HostCredentials {
-    fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
-        crate::serve::agents::injected_env_for(self.host.secrets(), backend)
-    }
-}
-
 /// The own-write marks for the host's window label: the watcher records a chat note's writes as
 /// Writer's own, so they are not echoed back as outside changes.
 pub fn host_writes_for(host: Arc<dyn Host>) -> WritesFor {
@@ -205,6 +194,8 @@ impl Told {
 
 pub struct HostChats {
     host: Arc<dyn Host>,
+    /// The host's one window label: its settings, its open vault and its chats are under it.
+    label: &'static str,
     sessions: Arc<AgentSessions>,
     spawner: Spawner,
     told: Arc<Told>,
@@ -221,9 +212,15 @@ pub struct HostChats {
 }
 
 impl HostChats {
-    pub fn new(host: Arc<dyn Host>, sessions: Arc<AgentSessions>, spawner: Spawner) -> Self {
+    pub fn new(
+        host: Arc<dyn Host>,
+        label: &'static str,
+        sessions: Arc<AgentSessions>,
+        spawner: Spawner,
+    ) -> Self {
         Self {
             host,
+            label,
             sessions,
             spawner,
             told: Arc::default(),
@@ -618,7 +615,7 @@ impl HostChats {
                     backend: chat.backend.clone(),
                 },
                 inject_agents_md: InjectAgentsMd::parse(
-                    host_text(&*self.host, SERVE_LABEL, "agent.inject-agents-md").as_deref(),
+                    host_text(&*self.host, self.label, "agent.inject-agents-md").as_deref(),
                 ),
                 cli_dir: self.launcher(),
                 skills_bundle: skills_home
@@ -629,9 +626,6 @@ impl HostChats {
                 sources,
                 sink: self.event_sink(&chat.chat_id, writer),
                 origin,
-                credentials: Arc::new(HostCredentials {
-                    host: Arc::clone(&self.host),
-                }),
                 note_exists: None,
             },
         );
@@ -686,7 +680,7 @@ impl HostChats {
     /// The models of `backend` that are switched on, asked of its program. Blocking.
     pub fn fetch_models(&self, backend: &str) -> Result<Vec<AgentModel>, String> {
         let backend = self.sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
-        let override_path = host_text(&*self.host, SERVE_LABEL, backend.ops().binary_setting());
+        let override_path = host_text(&*self.host, self.label, backend.ops().binary_setting());
         let vault = self.host.open_windows().into_iter().next();
         let listed = self.sessions.list_models(
             &backend,
@@ -701,7 +695,7 @@ impl HostChats {
 
     /// The models of `listed` that are switched on now.
     fn offered(&self, backend: &Backend, mut listed: Vec<AgentModel>) -> Vec<AgentModel> {
-        listed.retain(|m| backend.ops().refuse_model(SERVE_LABEL, &m.id).is_none());
+        listed.retain(|m| backend.ops().refuse_model(self.label, &m.id).is_none());
         listed
     }
 
@@ -784,7 +778,7 @@ impl HostChats {
 
     /// The agent stops: every chat ends, then the note writer.
     pub fn shutdown(&self) {
-        self.close_vault(SERVE_LABEL);
+        self.close_vault(self.label);
         self.sessions.stop();
     }
 

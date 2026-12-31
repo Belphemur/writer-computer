@@ -238,7 +238,6 @@ pub async fn agent_start<R: Runtime>(
                 sources,
                 sink,
                 origin: crate::agent::session::SessionOrigin::Desktop,
-                credentials: Arc::new(crate::agent::ports::NoCredentials),
                 note_exists: Some(note_exists),
             },
         );

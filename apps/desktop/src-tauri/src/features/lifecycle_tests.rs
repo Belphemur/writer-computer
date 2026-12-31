@@ -1032,6 +1032,14 @@ fn a_host_marked_feature_starts_on_a_test_host_without_tauri() {
     assert!(left.is_empty(), "{}", describe(&left));
 }
 
+/// The gateway talks to the agent's chats, so it starts after `agent` and is torn down before it:
+/// its stop, and its part of [`close_host_chat`], still see the chat as it stands.
+#[test]
+fn the_gateway_is_registered_after_the_agent_whose_chats_it_talks_to() {
+    let at = |id: &str| registry().iter().position(|f| id_of(*f) == id).unwrap();
+    assert!(at("agent") < at("gateway"));
+}
+
 /// The host invariant (spec 2.2): after `install_roots(Host)`, every started feature is live,
 /// every planned feature is started-and-live or failed, and a `host: true` child of a non-host
 /// parent is skipped with one info line naming both ids.

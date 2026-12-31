@@ -4,7 +4,7 @@
 
 use crate::agent::gate_source::DiskGateSource;
 use crate::agent::ports::{
-    ApprovalsPort, CardAsk, CardKind, CardsPort, GuidancePort, SettingsPort,
+    ApprovalsPort, CardAsk, CardKind, CardsPort, CredentialsPort, GuidancePort, SettingsPort,
 };
 use crate::agent::session::SessionOrigin;
 use crate::agent::shell_gate::{GateData, GateSource};
@@ -55,12 +55,26 @@ pub(super) struct Gate {
 
 impl GateSource for Gate {
     fn data(&self, root: &Path) -> GateData {
-        DiskGateSource {
-            data_dir: self.host.app_data_dir(),
-            host_identity: self.host.spawn_identity(),
-            protect_data_dir: self.kind == HostKind::Host,
-        }
-        .data(root)
+        let source = match (self.kind, self.host.app_data_dir()) {
+            (HostKind::Host, Some(dir)) => {
+                DiskGateSource::of_the_host(self.host.spawn_identity(), dir)
+            }
+            (_, data_dir) => DiskGateSource {
+                data_dir,
+                ..Default::default()
+            },
+        };
+        source.data(root)
+    }
+}
+
+/// [`CredentialsPort`] of a headless host: the login a paired desktop stored in the host's own secret
+/// store, read at each spawn and never put in the process environment.
+pub(super) struct Credentials(pub Arc<dyn Host>);
+
+impl CredentialsPort for Credentials {
+    fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
+        crate::serve::agents::injected_env_for(self.0.secrets(), backend)
     }
 }
 
