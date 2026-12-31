@@ -122,7 +122,7 @@ pub(super) fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let start = Instant::now();
     while !cond() {
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < crate::test_script::PATIENCE,
             "timed out: {what}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -301,8 +301,11 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
 use super::host::fake_host::TestHost;
 use super::points::{self, Point, Provider};
 
+/// Waits for the release of a feature that failed. It runs on its own thread: the feature leaves the
+/// started ones first and what it extended is retracted last, all under the toggle lock.
 fn wait_stopped(app: &tauri::App<MockRuntime>, id: &str) {
-    wait_for(&format!("{id} released"), || !is_started(app.handle(), id));
+    wait_for(&format!("{id} stopped"), || !is_started(app.handle(), id));
+    lifecycle::under_toggle(&app.state::<Arc<Features>>(), || {});
 }
 
 /// `is_live` is `is_started` and not failed and not safe mode, for every registered feature
@@ -430,20 +433,11 @@ fn a_provider_skips_a_panicking_or_failed_contributor_and_retracts_a_stopped_one
     assert_eq!(points.ask(&ANSWER, &()), Some("answered"));
     assert!(!is_live(app.handle(), "aa-panicker"));
     wait_stopped(&app, "aa-panicker");
-    // the release retracts right after the stop is observable: allow it a moment under load
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while points.extended_by(ANSWER.id, "aa-panicker") && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert!(!points.extended_by(ANSWER.id, "aa-panicker"));
     // a failed contributor is silent at once, then retracted
     fail_for_test(app.handle(), "pt-answerer");
     assert_eq!(points.ask(&ANSWER, &()), None);
     wait_stopped(&app, "pt-answerer");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while points.contributors(ANSWER.id) > 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert_eq!(points.contributors(ANSWER.id), 0);
     // the owner is not consulted: it may be off and still ask
     write_switch(app.handle(), "pt-owner", false);
