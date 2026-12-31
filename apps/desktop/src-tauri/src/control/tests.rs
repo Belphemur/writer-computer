@@ -451,7 +451,7 @@ fn a_key_in_the_store_is_in_no_file_and_pairing_does_not_need_it() {
     let made = identity::load_or_create_in(dir.path(), Some(Arc::clone(&store))).unwrap();
     assert!(!identity::key_path(dir.path()).exists());
     assert_eq!(
-        store.feature_get(crate::host_secret::TLS_KEY.key).unwrap(),
+        store.host_entry(crate::host_secret::TLS_KEY.key).unwrap(),
         Some(made.key_pem.clone())
     );
     let again = identity::load_or_create_in(dir.path(), Some(store)).unwrap();
@@ -5268,6 +5268,46 @@ async fn welcomed(setup: &Setup, hello: Hello) -> ControlClient {
         Ok(Connected::Welcome { client, .. }) => client,
         other => panic!("expected Welcome, got {other:?}"),
     }
+}
+
+/// An update that fails goes back to the old image, which needs the plain secret files: a desktop that
+/// connects and asks, as an update does while it checks, removes none of them, and neither does its
+/// word while the vault is not open.
+#[test]
+fn the_plain_secrets_stay_until_the_desktop_keeps_a_server_whose_vault_is_open() {
+    use crate::host_secret;
+    use crate::plugin_secrets::{MemoryBackend, SecretBackend};
+    use crate::serve::secret_move::{take_files, Removal};
+    rt().block_on(async {
+        let setup = setup().await;
+        let data = tempfile::tempdir().unwrap();
+        let mut files = vec![data.path().join(crate::serve::secrets::SECRETS_FILE)];
+        files.extend(host_secret::ALL.map(|place| data.path().join(place.file)));
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+        let left = || files.iter().filter(|f| f.exists()).count();
+        let store = MemoryBackend::default();
+        let open = || Box::new(store.clone()) as Box<dyn SecretBackend>;
+        take_files(data.path(), &open, 1).unwrap();
+        let removal = Arc::new(Removal::of(data.path()));
+        let said = Arc::clone(&removal);
+        setup.host.when_accepted(move || said.accept());
+
+        let token = paired_token(&setup, "desk");
+        let mut client = welcomed(&setup, Hello::with_token("desk", "Desk", &token)).await;
+        client.call_empty("host.info").await.unwrap();
+        removal.look(true, 2);
+        assert_eq!(left(), 3, "a desktop that connects proves nothing");
+
+        client.call_empty("host.accept").await.unwrap();
+        removal.look(false, 2);
+        assert_eq!(left(), 3, "the vault did not open");
+        removal.look(true, 2);
+        assert_eq!(left(), 0);
+        setup.shutdown().await;
+    });
 }
 
 /// An empty session registry set on the test host.

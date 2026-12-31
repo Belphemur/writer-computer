@@ -26,7 +26,8 @@ To accept connections from that machine only, change the port line to `127.0.0.1
 On the machine of the server:
 
 ```sh
-docker compose exec --user writer-host:writer-agent writer \
+docker compose exec --user writer-host:writer-agent \
+  -e WRITER_PASS_PASSPHRASE= writer \
   writer serve pair --data-dir /data/writer
 ```
 
@@ -40,7 +41,9 @@ It prints one line. In Writer, open Settings > Server, click **Connect to a serv
 | `/data`          | The settings, and the agents with their files | The volume `writer-data`                                |
 | `/data/pass`     | The secrets, encrypted, with their key        | In `writer-data`, or a folder of yours if you mount one |
 
-The server runs as the owner of the notes folder. To choose another user, set `PUID` and `PGID` to its numbers. Files in the notes folder that belong to somebody else then become that user's.
+The server runs as the owner of the notes folder, or as user 1000 when that is root. To choose another user, set `PUID` and `PGID` to its numbers. Files in the notes folder that belong to somebody else become the server's user's at each start. Files that are already that user's are not touched, so a new `PGID` alone does not change the group of your notes.
+
+The secrets need a folder of their own: a server whose secrets folder is also in the notes or in `writer-data` does not start.
 
 ## The secrets
 
@@ -55,7 +58,7 @@ Do this before the first start: a server that already has secrets opens them onl
 
 Do not put the passphrase itself in `environment`. Docker shows those values to everybody who may use Docker on that machine.
 
-## Optional: more protection, and Python with network
+## Optional: a stronger wall around each agent
 
 Each agent is kept out of the server's own folders and secrets. How depends on the machine:
 
@@ -99,4 +102,5 @@ The last line that starts with `writer-server:` is the reason:
 
 - **"the vault folder is not writable by the server"**: mount it read-write, and set `PUID` and `PGID` to its owner.
 - **"the passphrase does not open the secrets"**: give the one the secrets were made with.
+- **"the secrets folder is also in the vault or the data folder"**: mount another folder at `/data/pass`.
 - **"a store and not its key"** or **"a key (gnupg) and no store"**: half of the secrets folder is missing. Put it back from your backup. Empty the folder only if you want to start without secrets.

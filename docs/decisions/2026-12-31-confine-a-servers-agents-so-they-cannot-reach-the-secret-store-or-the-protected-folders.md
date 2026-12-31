@@ -126,3 +126,5 @@ Chosen option: 1, the order the Python sandbox already has. No new crate: `landl
 ## More Information
 
 - Revisit when Landlock covers socket files (then one address serves both), or when Docker's default profile lets an ordinary user make a namespace.
+
+**Note, 2026-12-31 (lane 1 review, consequences).** Landlock does not cover socket files, so under it an agent can still reach gpg-agent's socket. It can make gpg-agent forget the key, and the secrets are then unavailable until the container restarts. It can also ask gpg-agent to use the key, but the encrypted files stay closed to it, so nothing is disclosed. bubblewrap hides the socket. Where nothing confines the agent, the shell gate is not a complete guard: a script that builds a path at run time passes it.

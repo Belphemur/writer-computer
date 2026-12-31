@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -547,7 +556,6 @@ describe("server image container verification", () => {
     const files = [
       ".github/actions/build-server-image/action.yml",
       "packaging/docker/verify-container.sh",
-      "packaging/docker/verify-vault-group-write.sh",
       "packaging/docker/verify-vault-owner.sh",
     ];
     for (const file of files) {
@@ -631,6 +639,44 @@ describe("server image container verification", () => {
     expect(ours[0]?.names).toEqual(JSON.parse(calls ?? "[]"));
     expect(ours[0]?.action).toBe("SCMP_ACT_ALLOW");
     expect(ours[0]?.args).toBeUndefined();
+    // and Docker's part is what Docker published: the sum is of what the generator made
+    const sum = (made: unknown) => createHash("sha256").update(JSON.stringify(made)).digest("hex");
+    const recorded = read("packaging/docker/seccomp.json.sha256").trim();
+    expect(sum(profile)).toBe(recorded);
+    profile.syscalls[0]?.names.pop();
+    expect(sum(profile)).not.toBe(recorded);
+  });
+
+  test("no program of the server's user is started with the variables of docker run", () => {
+    const rootfs = join(ROOT, "packaging/docker/rootfs");
+    const code = (path: string) =>
+      readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line: string) => !/^\s*(#|$)/.test(line));
+    const scripts = (readdirSync(rootfs, { recursive: true }) as string[])
+      .map((path) => join(rootfs, path))
+      .filter((path) => statSync(path).isFile())
+      .filter((path) => readFileSync(path, "utf8").startsWith("#!/bin/sh"));
+    expect(scripts.length).toBeGreaterThan(8);
+    for (const path of scripts) {
+      const lines = code(path);
+      if (!lines.some((line: string) => /\$AS_|setpriv/.test(line))) continue;
+      // the one file that forgets the passphrase comes before everything else
+      expect(lines[0], path).toBe(". /usr/local/lib/writer-server/common.sh");
+    }
+    const common = code(join(rootfs, "usr/local/lib/writer-server/common.sh"));
+    const forgets = common.indexOf("unset WRITER_PASS_PASSPHRASE");
+    expect(forgets).toBeGreaterThan(-1);
+    expect(forgets).toBeLessThan(common.findIndex((line: string) => /setpriv|\$\(/.test(line)));
+    // the two that Docker or s6 start with a full environment clear it before they become the user
+    for (const name of [
+      "usr/local/lib/writer-server/health",
+      "etc/s6-overlay/s6-rc.d/writer/run",
+    ]) {
+      const text = code(join(rootfs, name)).join("\n");
+      expect(text, name).toMatch(/^exec env -i [\s\S]*\$AS_USER/m);
+      expect(text.slice(0, text.indexOf("exec env -i")), name).not.toContain("$AS_USER");
+    }
   });
 
   test("a pull request cannot merge an image change whose programs do not run", () => {

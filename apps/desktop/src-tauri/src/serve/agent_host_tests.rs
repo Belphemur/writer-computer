@@ -318,9 +318,9 @@ fn switching_the_agent_off_ends_its_chats_with_their_notes_whole() {
     h.written(&chat, "FAKE-CLAUDE-REPLY: once more");
 }
 
-/// The launch of a host chat: Writer's bundle, the rules of its tools, the agent's own user and
-/// folders, and the published settings. What Writer keeps for the chat stays in the host's folder,
-/// which the agent's user cannot read, and its tools follow that folder's settings.
+/// The launch of a host chat: Writer's bundle, the rules of its tools, the agent's own folders, and
+/// the published settings. What Writer keeps for the chat stays in the host's folder, which the
+/// agent's confinement closes to it, and its tools follow that folder's settings.
 #[test]
 fn a_chat_of_the_host_starts_with_the_bundle_the_guidance_and_the_agents_own_folders() {
     let Some(h) = agent_host() else { return };
@@ -424,8 +424,8 @@ fn tidy(h: &AgentHost) {
     std::fs::write(dir.join("scripts/run.py"), "print('tidied', 6 * 7)\n").unwrap();
 }
 
-/// The skills of the vault are handed to a host chat, as links the agent's user can follow, and
-/// its tools list them; so do the tools of the chat's temp storage and of the projects.
+/// The skills of the vault are handed to a host chat, as links the agent can follow, and its tools
+/// list them; so do the tools of the chat's temp storage and of the projects.
 #[test]
 fn a_chat_of_the_host_has_the_vaults_skills_its_temp_storage_and_the_projects() {
     let Some(h) = agent_host() else { return };

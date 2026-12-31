@@ -562,9 +562,16 @@ fn keep_vault_open(
     }
 }
 
-/// The service name of a server's document: never that of a desktop app of the same user.
-fn store_service() -> String {
-    let server = format!("{}.server", crate::index::paths::RELEASE_IDENTIFIER);
+/// The service name of a server's entries: never that of a desktop app of the same user, nor that of
+/// another server of the same user, which has another data dir. The folder and not an id kept in it:
+/// on the image it is always the same, so a secrets folder works with a new data volume.
+fn store_service(data_dir: &Path) -> String {
+    let id = crate::hash::sha256_hex(data_dir.as_os_str().as_encoded_bytes());
+    let server = format!(
+        "{}.server.{}",
+        crate::index::paths::RELEASE_IDENTIFIER,
+        &id[..12]
+    );
     PluginSecrets::service_name(&server)
 }
 
@@ -577,7 +584,7 @@ fn open_store(options: &ServeOptions) -> Result<HostStore, String> {
             Ok(PluginSecrets::new(Box::new(backend)).into())
         }
         StoreKind::Keyring => {
-            let open = || crate::plugin_secrets::os_backend(store_service());
+            let open = || crate::plugin_secrets::os_backend(store_service(data_dir));
             secret_move::take_files(data_dir, &open, crate::features::recovery::now_ms())?;
             Ok(HostStore {
                 secrets: PluginSecrets::new(open()),
@@ -587,9 +594,23 @@ fn open_store(options: &ServeOptions) -> Result<HostStore, String> {
     }
 }
 
-/// What the agents of this server start with, with `--agents-dir`.
-fn agents_of(options: &ServeOptions) -> Option<SpawnIdentity> {
-    let root = options.agents.as_deref()?;
+/// What the agents of this server start with, with `--agents-dir`. That folder is theirs, so it is
+/// refused where it holds something they must not see, or is inside such a folder: no confinement can
+/// both open and close it.
+fn agents_of(options: &ServeOptions) -> Result<Option<SpawnIdentity>, String> {
+    let Some(root) = options.agents.as_deref() else {
+        return Ok(None);
+    };
+    let real = |path: &Path| resolve_without_creating(path, &options.vault).0;
+    let theirs = real(root);
+    let closed = std::iter::once(&options.data_dir).chain(&options.protect);
+    for kept in closed.map(|p| real(p)) {
+        if kept.starts_with(&theirs) || theirs.starts_with(&kept) {
+            return Err(
+                "--agents-dir must be apart from --data-dir and from each --protect path".into(),
+            );
+        }
+    }
     let protect = options.protect.clone();
     let mut identity = SpawnIdentity::new(&options.data_dir, root, protect, this_machine());
     if options.store == StoreKind::Keyring {
@@ -597,7 +618,7 @@ fn agents_of(options: &ServeOptions) -> Option<SpawnIdentity> {
             .map(|a| a.to_string_lossy().into_owned());
     }
     log::info!(target: "serve", "agents: {}", identity.rule.label());
-    Some(identity)
+    Ok(Some(identity))
 }
 
 fn run_host(options: &ServeOptions) -> ExitCode {
@@ -612,6 +633,10 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     };
     crate::logging::apply_level_setting(crate::logging::level_setting(&settings).as_deref());
     let boot = crate::features::boot(&options.data_dir, &mut settings);
+    let agents = match agents_of(options) {
+        Ok(agents) => agents,
+        Err(why) => return refuse(options, None, &why),
+    };
     // before anything reads a secret or listens
     let store = match open_store(options) {
         Ok(store) => store,
@@ -622,7 +647,7 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         vault.clone(),
         settings,
         Some(store),
-        agents_of(options),
+        agents,
     ) {
         Ok(host) => host,
         Err(e) => return refuse(options, None, &e.to_string()),
@@ -660,8 +685,12 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         vault.clone(),
     ));
     control_host.set_ask_hub(host.ask_hub());
-    let moved = options.data_dir.clone();
-    control_host.when_a_desktop_connects(move || secret_move::remove_files(&moved));
+    // with the file store the plain files are the secrets
+    let removal = (options.store == StoreKind::Keyring)
+        .then(|| Arc::new(secret_move::Removal::of(&options.data_dir)));
+    if let Some(removal) = removal.clone() {
+        control_host.when_accepted(move || removal.accept());
+    }
     let server = match ControlServer::bind(
         options.listen,
         control_host,
@@ -747,7 +776,11 @@ fn run_host(options: &ServeOptions) -> ExitCode {
             reporter.handle().set_vault(Vault::Failed(why));
         }
     }
+    let health = reporter.handle();
     while !signals::requested() {
+        if let Some(removal) = &removal {
+            removal.look(health.vault_open(), crate::features::recovery::now_ms());
+        }
         if Instant::now() >= ready_at {
             crate::features::mark_ready_host(&host);
         }
@@ -879,6 +912,16 @@ mod tests {
         assert_eq!(std::fs::read(data.join(SECRETS_FILE)).unwrap(), b"{}");
     }
 
+    /// Two servers of one user, on one keychain, have nothing in common; the image's has one name.
+    #[test]
+    fn each_data_folder_has_entries_of_its_own() {
+        let name = |dir: &str| store_service(Path::new(dir));
+        assert_ne!(name("/srv/a"), name("/srv/b"));
+        assert_eq!(name("/data/writer"), name("/data/writer"));
+        let desktop = PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER);
+        assert_ne!(name("/srv/a"), desktop);
+    }
+
     #[test]
     fn the_agents_options_go_together() {
         let read = |args: &[&str]| {
@@ -894,7 +937,7 @@ mod tests {
         else {
             panic!()
         };
-        let identity = agents_of(&o).unwrap();
+        let identity = agents_of(&o).unwrap().unwrap();
         assert_eq!(identity.home, Path::new("/a/home"));
         let protected = ["/d", "/p", "/q"].map(PathBuf::from);
         assert_eq!(identity.rule.protected, protected);
@@ -906,6 +949,86 @@ mod tests {
             Ok(Mode::BusAddress {
                 private: "/r".into()
             })
+        );
+    }
+
+    /// Whatever way the two overlap, and also through a link.
+    #[cfg(unix)]
+    #[test]
+    fn the_agents_folder_is_apart_from_what_they_must_not_see() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for dir in ["data", "agents/shared", "pass", "vault"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("agents/shared"), root.join("link")).unwrap();
+        let ok = |agents: &str, protect: &str| {
+            let options = ServeOptions {
+                vault: root.join("vault"),
+                data_dir: root.join("data"),
+                listen: DEFAULT_LISTEN.parse().unwrap(),
+                store: StoreKind::File,
+                agents: Some(root.join(agents)),
+                protect: vec![root.join(protect)],
+            };
+            agents_of(&options).is_ok()
+        };
+        assert!(ok("agents", "pass") && ok("agents", "agents-notes") && ok("new", "not-there"));
+        for (agents, protect) in [
+            ("data/agents", "pass"),
+            ("data", "pass"),
+            (".", "pass"),
+            ("agents", "agents"),
+            ("agents", "agents/shared"),
+            ("agents", "agents/not-there"),
+            ("agents/shared", "agents"),
+            ("agents", "link"),
+            ("link", "agents"),
+        ] {
+            assert!(!ok(agents, protect), "{agents} beside {protect}");
+        }
+    }
+
+    /// The image starts the server with a script: every option it can pass is one this program takes.
+    #[test]
+    fn the_image_starts_the_server_with_options_it_knows() {
+        let script = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../packaging/docker/rootfs/etc/s6-overlay/s6-rc.d/writer/run"),
+        )
+        .unwrap();
+        let code = script.lines().filter(|l| !l.trim_start().starts_with('#'));
+        let words: Vec<&str> = code.flat_map(str::split_whitespace).collect();
+        let mut options = std::collections::BTreeMap::new();
+        for pair in words.windows(2) {
+            if let Some(name) = pair[0]
+                .strip_prefix("--")
+                .filter(|n| n.contains(char::is_alphabetic))
+            {
+                // what the shell puts there is a path
+                let value = Some(pair[1]).filter(|v| !v.contains('$')).unwrap_or("/x");
+                options.insert(name, value);
+            }
+        }
+        assert!(options.contains_key("agents-dir") && options.contains_key("protect"));
+        let base = ["--vault", "/v", "--data-dir", "/d", "--agents-dir", "/a"];
+        let refused: Vec<_> = options
+            .iter()
+            .filter(|(name, value)| {
+                let one = [format!("--{name}"), value.to_string()];
+                let args = base
+                    .iter()
+                    .map(OsString::from)
+                    .chain(one.map(OsString::from));
+                parse(&args.collect::<Vec<_>>(), Path::new("/")).is_err()
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        // lane 4 of phase 15 (#136) has the parser of this one: with it nothing is refused, and the
+        // exception goes
+        assert!(
+            refused.is_empty() || refused == ["git-key-fd"],
+            "{refused:?}"
         );
     }
 

@@ -19,7 +19,7 @@ type Table = &'static [(&'static str, &'static [(&'static str, usize)])];
 /// Uses that read, write, make, rename or remove what is at the path.
 const CONTENT: Table = &[
     (
-        "Writer's own folders (app data, logs, the agents' programs), which the agent's user cannot write, or a new private entry of the temporary folder",
+        "Writer's own folders (app data, logs, the agents' programs), which a server's agent cannot write (its confinement), or a new private entry of the temporary folder",
         &[
             ("agent/cli_launcher.rs", 3),
             ("agent/mcp_wiring.rs", 1),

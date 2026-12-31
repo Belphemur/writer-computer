@@ -8,6 +8,6 @@ if [ ! -s "$STATE/bus" ]; then
     refuse "the bus of the secret store has no address"
 fi
 rm -f "$PRIVATE/bus"
-# it prints its address when it listens, which is what s6 waits for
+ready_when session-bus "the bus of the secret store does not answer" GetId
 exec $AS_USER env -i PATH="$PATH" dbus-daemon --config-file=/usr/local/lib/writer-server/session-bus.conf \
-  --address="$(cat "$STATE/bus")" --nofork --nopidfile --nosyslog --print-address=3
+  --address="$(cat "$STATE/bus")" --nofork --nopidfile --nosyslog 3>&-

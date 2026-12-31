@@ -238,14 +238,15 @@ pub(crate) mod tests_support {
     }
 
     /// [`host_identity`] with its folders, a secret in its data dir and the confinement this machine
-    /// has. `None`: it has none, said in the output, and the test proves nothing here.
+    /// has. `None`: it has none (`agent_confinement::tests_support::skip`).
     #[cfg(target_os = "linux")]
     pub(crate) fn confined_identity(data_dir: &Path, test: &str) -> Option<SpawnIdentity> {
         let find = |n: &str| crate::plugin_env::which(n).ok().flatten();
         let mut identity = host_identity(data_dir);
         identity.rule.by = Confinement::detect(crate::platform::Os::Linux, &find);
         if identity.rule.by == Confinement::None {
-            eprintln!("SKIP {test}: this machine has neither bubblewrap nor Landlock");
+            let missing = format!("{test}: neither bubblewrap nor Landlock");
+            crate::agent_confinement::tests_support::skip(&missing);
             return None;
         }
         std::fs::create_dir_all(data_dir).unwrap();

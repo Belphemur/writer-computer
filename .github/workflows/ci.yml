@@ -57,6 +57,9 @@ jobs:
       - uses: ./.github/actions/setup-writer
       - name: cargo test
         working-directory: apps/desktop/src-tauri
+        env:
+          # a test of the agents' confinement that finds no sandbox here fails, it is not skipped
+          WRITER_REQUIRE_SANDBOX: "1"
         run: cargo test
 
   # Both feature sets (the e2e build embeds the WebDriver server), then the e2e secrets test,

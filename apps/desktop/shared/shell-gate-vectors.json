@@ -4533,6 +4533,84 @@
       }
     },
     {
+      "name": "host: another name for every path: cat /proc/self/root/data/writer/device-id",
+      "input": "cat /proc/self/root/data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: ls /proc/1/cwd",
+      "input": "ls /proc/1/cwd",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/task/7/root/data/pass/x",
+      "input": "cat /proc/self/task/7/root/data/pass/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/fd/9",
+      "input": "cat /proc/self/fd/9",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cd /proc/self/root && cat data/writer/device-id",
+      "input": "cd /proc/self/root && cat data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/*/ro*t/data/writer/device-id",
+      "input": "cat /proc/*/ro*t/data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/{root,x}/data/writer/device-id",
+      "input": "cat /proc/self/{root,x}/data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: a folder of the vault called proc: cat proc/self/root/a.md",
+      "input": "cat proc/self/root/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: find . -name pass",
+      "input": "find . -name pass",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: find . -name pass -execdir pass show x \\;",
+      "input": "find . -name pass -execdir pass show x \\;",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
       "name": "host: a glob that can match the store's folder",
       "input": "cat /data/pa*/passphrase",
       "expect": {

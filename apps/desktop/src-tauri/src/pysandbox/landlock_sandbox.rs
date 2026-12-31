@@ -363,8 +363,7 @@ mod tests {
         // Skip only where the kernel lacks Landlock; once it has it, Writer's own rules must be
         // enforced in full, so a rule that is only partly enforced fails here instead of skipping.
         if enforce::kernel_has_abi().is_err() {
-            eprintln!("skipped: Landlock is not available on this kernel");
-            return;
+            return crate::agent_confinement::tests_support::skip("no Landlock in this kernel");
         }
         check().unwrap();
         let work = tempfile::tempdir().unwrap().keep();

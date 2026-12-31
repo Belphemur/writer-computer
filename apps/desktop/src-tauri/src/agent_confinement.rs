@@ -88,10 +88,15 @@ impl Confinement {
             Self::Landlock { .. } => "Landlock",
             Self::None => return "not confined".into(),
         };
-        if self.reaches(bus) {
-            return format!("confined ({how}, secret store reachable: kernel older than 6.12)");
-        }
-        format!("confined ({how})")
+        let open = match (self.reaches(bus), self) {
+            (false, _) => "",
+            // the one way the server comes to that by itself
+            (true, Self::Landlock { scoped: false }) => {
+                ", secret store reachable: kernel older than 6.12"
+            }
+            (true, _) => ", secret store reachable",
+        };
+        format!("confined ({how}{open})")
     }
 }
 
@@ -229,6 +234,21 @@ fn allowed(dir: &Path, except: &[PathBuf], out: &mut Vec<PathBuf>) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod tests_support {
+    /// Said by CI, whose machine has a sandbox: there a test of one fails instead of passing unseen.
+    const REQUIRED: &str = "WRITER_REQUIRE_SANDBOX";
+
+    /// The one way a test of the kernel's own confinement is left out.
+    pub(crate) fn skip(missing: &str) {
+        assert!(
+            std::env::var_os(REQUIRED).is_none(),
+            "{REQUIRED} is set and this machine has no sandbox: {missing}"
+        );
+        eprintln!("SKIP: {missing}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,13 +284,25 @@ mod tests {
         // a server with no bus has nothing to reach
         assert_eq!(label(landlock(false), None), "confined (Landlock)");
         assert_eq!(label(Confinement::None, None), "not confined");
-        // the wrong pair is told, never assumed
-        for (by, bus) in [
-            (bwrap(), &abstract_),
-            (landlock(true), &file),
-            (landlock(false), &abstract_),
+        // the wrong pair is told, never assumed, and the kernel is blamed only where it is the reason
+        for (by, bus, want) in [
+            (
+                bwrap(),
+                &abstract_,
+                "confined (bubblewrap, secret store reachable)",
+            ),
+            (
+                landlock(true),
+                &file,
+                "confined (Landlock, secret store reachable)",
+            ),
+            (
+                landlock(false),
+                &abstract_,
+                "confined (Landlock, secret store reachable: kernel older than 6.12)",
+            ),
         ] {
-            assert!(by.label(Some(bus)).contains("secret store reachable"));
+            assert_eq!(label(by, Some(bus)), want);
         }
     }
 
@@ -359,8 +391,8 @@ mod tests {
         assert!(!plan.deny_network && plan.scoped);
     }
 
-    /// Every way in, on a real kernel, under whatever this machine has: skipped with a reason where
-    /// it has nothing.
+    /// Every way in, on a real kernel, under whatever this machine has ([`tests_support::skip`] where
+    /// it has nothing).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_confined_child_reaches_neither_the_folders_nor_the_bus() {
@@ -371,8 +403,7 @@ mod tests {
         }
         for by in all {
             if by == Confinement::None {
-                eprintln!("skipped: this machine has neither bubblewrap nor Landlock");
-                return;
+                return tests_support::skip("neither bubblewrap nor Landlock");
             }
             let (_tmp, mut rule) = folders();
             rule.by = by.clone();

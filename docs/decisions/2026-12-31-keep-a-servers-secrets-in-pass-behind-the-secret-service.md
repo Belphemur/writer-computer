@@ -194,3 +194,5 @@ Then:
 - An open pull request of the bridge (36) locks session keys in memory. It changes nothing here.
 - For the maintainer to answer before the release: whether an agent that can allow itself is accepted on a kernel where the bus stays reachable, or the sealed document is built for it.
 - Revisit when the bridge has no release for a year, or when Writer needs option 2.
+
+**Note, 2026-12-31 (lane 1 review, section 6).** The plain files are removed only while the vault is open, and then when the desktop has said that the server stays (`host.accept`, sent once its record names the new version) or 24 hours after the move. A desktop that only connects removes nothing, because its update can still fail and go back. The control key and the Matrix session are entries of their own beside the document, each up to 64 KiB. The store's entries are named after the server's data dir.

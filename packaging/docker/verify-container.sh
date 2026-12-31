@@ -85,7 +85,7 @@ agent_field() {
 reach_of() {
   case "$1" in
     "confined (bubblewrap)" | "confined (Landlock)") echo "closed closed" ;;
-    "confined (Landlock, secret store reachable"*) echo "closed open" ;;
+    "confined ("*", secret store reachable"*) echo "closed open" ;;
     "not confined") echo "open open" ;;
     *) fail "unknown confinement '$1'" ;;
   esac
@@ -291,9 +291,9 @@ probe() {
   name="$1"
   found=$(python3 -c 'import os, socket
 def reads(path):
+    # bubblewrap puts an empty folder there: what is in it says whether it is the real one
     try:
-        os.listdir(path)
-        return True
+        return bool(os.listdir(path))
     except OSError:
         return False
 folders = any(map(reads, ["/data/writer", "/data/pass", "/run/writer"]))
@@ -625,11 +625,14 @@ if [ "$programs_only" = 1 ]; then exit 0; fi
 
 tmp=$(mktemp -d)
 container=""
+broken=""
 data="writer-verify-data-$$"
 vault="writer-verify-vault-$$"
+secrets="writer-verify-secrets-$$"
 cleanup() {
   if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
-  docker volume rm -f "$data" "$vault" >/dev/null 2>&1 || true
+  if [ -n "$broken" ]; then docker rmi -f "$broken" >/dev/null 2>&1 || true; fi
+  docker volume rm -f "$data" "$vault" "$secrets" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -928,6 +931,11 @@ def main():
     if mode == "hang":
         print("HANG_OK")
         return
+    if mode == "accept":
+        # the last word of the desktop's update: this server stays
+        call(conn, 2, "host.accept", {})
+        print("ACCEPT_OK")
+        return
     agents = {a["backend"]: a for a in info.get("agents", [])}
     if mode == "login":
         # the fake program looks at the stored login it is given
@@ -1015,6 +1023,13 @@ plain_copies() {
   in_volumes "grep -rlF '$STORED' /data || true"
 }
 
+# Usage: assert_plain_files <after what>: what the old image does not start without.
+assert_plain_files() {
+  for file in /data/writer/secrets.json /data/writer/control/tls/key.pem; do
+    host_exec test -e "$file" || fail "$file is gone after $1"
+  done
+}
+
 # ----- an update from an older image, and back -----
 if [ -n "$old_image" ]; then
   start_container old "$old_image"
@@ -1031,9 +1046,12 @@ if [ -n "$old_image" ]; then
   foreign=$(host_exec find /data ! -path /data/pass/passphrase ! -path /data ! -path /data/before.json ! -user writer-host)
   [ -z "$foreign" ] || fail "files that are not the server's after the update: $foreign"
   assert_one_user "${server_ids%:*}" "$(processes)"
-  [ -n "$(plain_copies)" ] || fail "the plain secrets were removed before a desktop connected"
+  # the update looks at the new server and then does not want it: it has connected by then
+  control "$pin" login "$token" "$host_id"
+  sleep 2
+  assert_plain_files "a desktop that only connected"
   stop_container
-  ok "the new image starts on the old one's data, as ${server_ids}, and keeps its plain secrets for now"
+  ok "the new image starts on the old one's data, as ${server_ids}, and keeps its plain secrets when a desktop connects"
 
   # the update did not answer: the old image again, over the same volumes
   start_container back "$old_image"
@@ -1046,10 +1064,12 @@ if [ -n "$old_image" ]; then
   start_container again "$image"
   wait_healthy
   control "$pin" login "$token" "$host_id"
+  assert_plain_files "a desktop that only connected"
+  control "$pin" accept "$token" "$host_id"
   tries=0
   while host_exec test -e /data/writer/secrets.json || host_exec test -e /data/writer/control/tls/key.pem; do
     tries=$((tries + 1))
-    [ "$tries" -lt 20 ] || fail "the plain secrets are still there after a desktop connected"
+    [ "$tries" -lt 20 ] || fail "the plain secrets are still there after the desktop kept the server"
     sleep 1
   done
   [ "$(host_exec cat /data/vault/note.md)" = "# A note" ] || fail "the note is not what it was"
@@ -1130,12 +1150,27 @@ confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
 ok "control channel: pairing, probes, credentials.put import, credentials.status, agents.update/install"
 assert_agent_reports 1500:1600 "$confinement" "$(host_exec cat /data/vault/agent-probe.log)"
 # The same probe outside the confinement finds the folders and the bus, so `closed` above means closed.
-host_exec sh -c 'rm -f /data/vault/agent-probe.log && /data/agents/bin/opencode --version' >/dev/null
-seen=$(host_exec cat /data/vault/agent-probe.log)
-for want in folders=open bus=open memory=closed; do
-  [ "$(agent_field "$seen" "${want%=*}")" = "${want#*=}" ] || fail "outside a confinement the probe says '$seen', expected $want"
-done
-ok "the same probe outside the confinement reaches the folders and the bus, and not the server's memory"
+# Usage: assert_outside <memory> <command that runs the probe...>
+assert_outside() {
+  memory=$1
+  shift
+  host_exec rm -f /data/vault/agent-probe.log
+  host_exec "$@" >/dev/null
+  seen=$(host_exec cat /data/vault/agent-probe.log)
+  for want in folders=open bus=open "memory=$memory"; do
+    [ "$(agent_field "$seen" "${want%=*}")" = "${want#*=}" ] || fail "outside a confinement the probe says '$seen', expected $want"
+  done
+}
+assert_outside closed /data/agents/bin/opencode --version
+# and it can read a process that calls itself the server and is not closed, as long as that one runs
+assert_outside open python3 -c 'import os, subprocess, tempfile
+with tempfile.TemporaryDirectory() as folder:
+    with open(os.path.join(folder, "serve"), "w") as script:
+        script.write("read -r end\n")
+    other = subprocess.Popen(["writer", "serve", "--vault"], executable="/bin/sh", cwd=folder, stdin=subprocess.PIPE)
+    subprocess.run(["/data/agents/bin/opencode", "--version"], check=True)
+    other.communicate()'
+ok "the same probe outside the confinement reaches the folders, the bus and a process that is not closed, and not the server's memory"
 
 # A hanging agent CLI is ended by the server, with everything its confinement put around it.
 printf '#!/bin/sh\nsleep 121 &\necho x > /data/vault/hang\nwait\n' | put_file /data/agents/bin/opencode
@@ -1175,15 +1210,17 @@ ok "a new container on the same data has the login, the pairing and the identity
 # random_seed is GnuPG's own randomness, which every start of it stirs.
 SUMS='cd /data/pass && find . -type f ! -name random_seed | sort | xargs sha256sum'
 # Usage: assert_refused <what> <text of the reason> <change to the volumes> [option of docker run...]
+# In $broken when that is an image.
 assert_refused() {
   what=$1
   reason=$2
   before=$(in_volumes "$3; $SUMS")
   shift 3
-  start_container refused "$image" "$@"
-  code=$(timeout 90 docker wait "$container") || fail "$what: the container did not stop"
-  said=$(docker logs "$container" 2>&1 | sed -n 's/^writer-server: //p; s/^writer serve: //p' | tail -n 1)
+  start_container refused "${broken:-$image}" "$@"
+  code=$(timeout 90 docker wait "$container") || fail "$what: the container did not stop: $(docker logs "$container" 2>&1 | tail -n 5)"
+  said=$(docker logs "$container" 2>&1 | sed -n 's/^writer-server: //p; s/^writer serve: //p')
   stop_container
+  [ "$(printf '%s\n' "$said" | wc -l)" -eq 1 ] || fail "$what: more than one line of reasons: $said"
   [ "$code" != 0 ] || fail "$what: the container ended with 0"
   case "$said" in *"$reason"*) ;; *) fail "$what: the reason is '$said', expected '$reason'" ;; esac
   [ "$(in_volumes "$SUMS")" = "$before" ] || fail "$what: the secrets folder changed"
@@ -1194,31 +1231,56 @@ assert_refused "a store without its key" "a store and not its key" 'mv /data/pas
 assert_refused "a key without its store" "a key (gnupg) and no store" 'mv /data/gnupg.away /data/pass/gnupg; mv /data/pass/store /data/store.away'
 assert_refused "no passphrase" "the passphrase of the secrets is missing" 'mv /data/store.away /data/pass/store; mv /data/pass/passphrase /data/passphrase.away'
 assert_refused "a bad PUID" "PUID must be the number" 'mv /data/passphrase.away /data/pass/passphrase' -e PUID=0
-printf '#!/bin/sh\nexit 1\n' > "$tmp/broken"
-chmod 0755 "$tmp/broken"
-assert_refused "a store that does not answer" "the secret store does not answer" true -v "$tmp/broken:/usr/local/bin/pass-secret-service:ro"
+assert_refused "secrets in the data volume" "also in the vault or the data folder" true -v "$data:/data/pass"
+
+# A program of the image that does something else: an image of one more layer, gone after the check.
+# Usage: assert_broken <what> <program> <what it does> <text of the reason>
+assert_broken() {
+  mkdir -p "$tmp/layer"
+  printf '#!/bin/sh\n%s\n' "$3" > "$tmp/layer/stand-in"
+  printf 'FROM %s\nCOPY --chmod=0755 stand-in %s\n' "$image" "$2" > "$tmp/layer/Dockerfile"
+  # the builder of the Docker in use, named after its context: another one does not know its images
+  broken=$(BUILDX_BUILDER=$(docker context show) docker build -q "$tmp/layer") || fail "$1: the image could not be built"
+  assert_refused "$1" "$4" true
+  docker rmi -f "$broken" >/dev/null
+  broken=""
+}
+assert_broken "a bus that ends at once" /usr/bin/dbus-daemon "exit 1" "the bus of the secret store does not answer"
+assert_broken "a secret store that ends at once" /usr/local/bin/pass-secret-service "exit 1" "the secret store does not answer"
+assert_broken "a secret store that hangs" /usr/local/bin/pass-secret-service "exec sleep 600" "the secret store does not answer"
 start_container after "$image"
 wait_healthy
 control "$pin" login "$token" "$host_id" "$device_id"
 stop_container
 ok "after all of them the server starts with its secrets"
 
-# ----- a passphrase of the user's own, in the order they are looked at -----
+# ----- a passphrase of the user's own, in the order they are looked at, and a volume for the secrets -----
 docker volume rm -f "$data" >/dev/null
 printf 'from-a-file\n' > "$tmp/passphrase"
 start_container file "$image" -e WRITER_PASS_PASSPHRASE=from-a-variable \
-  -e WRITER_PASS_PASSPHRASE_FILE=/run/secrets/writer -v "$tmp/passphrase:/run/secrets/writer:ro"
+  -e WRITER_PASS_PASSPHRASE_FILE=/run/secrets/writer -v "$tmp/passphrase:/run/secrets/writer:ro" \
+  -v "$secrets:/data/pass"
 wait_healthy
 if host_exec test -e /data/pass/passphrase; then fail "a passphrase was made beside the user's own"; fi
-leaks=$(docker exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= "$container" sh -c '
-  grep -l from-a-variable /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null | grep -v "/$$/"
-  grep -rl from-a-variable /run /data 2>/dev/null' || true)
+# CONTROL is in the environment of the look itself, which must find that and nothing else. The word is on
+# no command line of it.
+leaks=$(docker exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= -e CONTROL=from-a-variable "$container" sh -c '
+  look() { echo "from-a""-variable" | env -u CONTROL grep -F -f - "$@" 2>/dev/null; }
+  works=
+  for f in $(look -l /proc/[0-9]*/environ /proc/[0-9]*/cmdline); do
+    [ -e "$f" ] || continue
+    case "$f" in */environ) if tr "\0" "\n" < "$f" 2>/dev/null | grep -q "^CONTROL="; then works=1; continue; fi ;; esac
+    echo "$f"
+  done
+  [ -n "$works" ] || echo "nothing at all: this look does not work"
+  look -rl /run /data' || true)
 [ -z "$leaks" ] || fail "the variable with the passphrase can be read in: $leaks"
 stop_container
-start_container file2 "$image" -e WRITER_PASS_PASSPHRASE=from-a-file
+start_container file2 "$image" -e WRITER_PASS_PASSPHRASE=from-a-file -v "$secrets:/data/pass"
 wait_healthy
+host_exec grep -q ' /data/pass ' /proc/self/mountinfo || fail "the secrets have no volume of their own"
 stop_container
-ok "a mounted passphrase comes before the variable, and the variable is in no process and no file"
+ok "the secrets in a volume of their own: a mounted passphrase comes before the variable, and the variable is in no process and no file"
 
 sh "$script_dir/verify-vault-owner.sh" "$image"
 

@@ -3,6 +3,9 @@
 set -eu
 umask 077
 cd /
+# Docker gives the health check every `-e` variable again. No program of the server's user may have this
+# one, not even for the moment it takes to become that user.
+unset WRITER_PASS_PASSPHRASE
 
 # The system's folders and no other, whatever `docker run -e PATH` says: root's, so no agent can put a
 # program there. It is the PATH of the server and of the `git` and `ssh` it starts. The agents get
@@ -41,4 +44,40 @@ refuse() {
 stop_container() {
   echo "$1" > /run/s6-linux-init-container-results/exitcode
   /run/s6/basedir/bin/halt
+}
+
+# Asks the bus of the secret store, as the server's user. A bus that hangs is one that does not answer.
+# Usage: ask_bus <method> [argument]
+ask_bus() {
+  method=$1
+  shift
+  $AS_USER env -i PATH="$PATH" DBUS_SESSION_BUS_ADDRESS="$(cat "$STATE/bus")" timeout -k 1 2 \
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+    "org.freedesktop.DBus.$method" "$@" >/dev/null 2>&1
+}
+
+# Tells s6 that a service is ready (its file 3) once the bus answers a question. After 30 seconds without
+# that it stops the container, for s6 starts a service that ends again and again, and waits for ever for
+# one that hangs. It runs beside the service, which the script that calls this becomes.
+# Usage: ready_when <service> <why it cannot start> <method> [argument]
+ready_when() {
+  service=$1
+  why=$2
+  shift 2
+  ( (
+    end=$(($(date +%s) + 30))
+    until ask_bus "$@"; do
+      # an earlier start of the service, or the other one, has said it
+      if [ -e "$STATE/refused" ]; then exit 1; fi
+      if [ "$(date +%s)" -ge "$end" ]; then
+        ( refuse "$why" ) || true
+        # it may hang, and the halt waits until this start has failed: then `finish` says so
+        /command/s6-svc -k "/run/service/$service" || true
+        stop_container 1
+        exit 1
+      fi
+      sleep 0.2
+    done
+    echo >&3
+  ) & )
 }

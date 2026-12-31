@@ -203,3 +203,5 @@ The desktop's update stops the container, starts the new image over the same `/d
 - Not verified: the shipped binary in the container (amd64 or arm64), an update from a released image, the stop order under load, and a vault on NFS or SMB. The scripts were run on arm64 with a stand-in for `writer`: a server that ends stops the container with its reason.
 - For the maintainer to look at: the rows of section 5 with nothing but the gate, the default of the user (the vault's owner), and that a server's files may change owner on the disk.
 - Revisit when a server is shared by people who do not trust each other: one user is then the wrong shape.
+
+**Note, 2026-12-31 (lane 1 review).** `verify-vault-group-write.sh` was not rewritten: `verify-vault-owner.sh` replaces it and the old script is removed. A changed `PGID` alone does not change files that already belong to the server's user.

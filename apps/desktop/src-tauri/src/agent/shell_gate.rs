@@ -1260,6 +1260,28 @@ fn followed(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// Each of `paths` and what it leads to: a protected folder may be a link itself.
+fn as_written_and_followed(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .flat_map(|p| [followed(p), p.clone()])
+        .collect()
+}
+
+/// Host mode: does `path` go through a link of `/proc` to a folder or an open file of a process
+/// (`/proc/self/root/data/writer`)? It is another name for every path there is, so none is compared:
+/// it is refused. The names may be globs.
+fn through_proc(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    parts
+        .next()
+        .is_some_and(|p| glob_segment_matches(p, "proc"))
+        && parts.any(|part| {
+            let links = ["root", "cwd", "fd", "map_files"];
+            links.iter().any(|link| glob_segment_matches(part, link))
+        })
+}
+
 impl ShellGate {
     /// The folders and files the server keeps from its agents, for a backend's own permission rules
     /// ([`GateCtx::protected`]: one list for the shell, the file tools and the confinement). Empty on
@@ -1272,11 +1294,7 @@ impl ShellGate {
     /// written or through a link: one is in a protected folder, or is a folder that holds one.
     /// Reads the disk.
     pub fn refuse_files(&self, cwd: &Path, paths: &[String]) -> Option<&'static str> {
-        let protected: Vec<PathBuf> = self
-            .protected()
-            .into_iter()
-            .flat_map(|p| [followed(&p), p])
-            .collect();
+        let protected = as_written_and_followed(&self.protected());
         if protected.is_empty() {
             return None;
         }
@@ -1285,14 +1303,15 @@ impl ShellGate {
                 Some(folder) => (if folder.is_empty() { "/" } else { folder }, true),
                 None => (path.as_str(), false),
             };
-            let written = cwd.join(named);
-            [skills_run::lexical(&written), followed(&written)]
-                .iter()
-                .any(|p| {
-                    protected
-                        .iter()
-                        .any(|kept| p.starts_with(kept) || (whole && kept.starts_with(p)))
-                })
+            let written = skills_run::lexical(&cwd.join(named));
+            if through_proc(&written.to_string_lossy()) {
+                return true;
+            }
+            [followed(&cwd.join(named)), written].iter().any(|p| {
+                protected
+                    .iter()
+                    .any(|kept| p.starts_with(kept) || (whole && kept.starts_with(p)))
+            })
         };
         paths.iter().any(reached).then(|| {
             log::info!(target: "agent", "shell gate: deny by rule protected (a file tool)");
@@ -2498,9 +2517,15 @@ fn runs_secret_program(seg: &Segment, ctx: &Cx) -> bool {
     let secret = |w: &String| HOST_SECRET_PROGRAMS.contains(&basename(w));
     let hands_on =
         is_interpreter(base) || OPAQUE_WRAPPERS.contains(&base) || HANDS_ON.contains(&base);
+    // what `find` looks for is no program (`-name pass`): those come after one of these
+    let runs = |w: &String| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w.as_str());
+    let first = match base {
+        "find" => seg.words.iter().position(runs).unwrap_or(seg.words.len()),
+        _ => p + 1,
+    };
     secret(program)
         || (hands_on
-            && seg.words[p + 1..]
+            && seg.words[first..]
                 .iter()
                 .any(|w| secret(w) || starts_secret_program(w, true)))
 }
@@ -2665,17 +2690,21 @@ fn unresolved_relative(word: &str) -> bool {
 }
 
 /// Host mode: does a word, resolved from `cwd`, lead into a protected folder (`/data/writer`,
-/// read-only commands included)?
+/// read-only commands included), as written or through a link? Reads the disk.
 fn word_in_protected(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     if !ctx.on_host() {
         return false;
     }
+    let folded = |p: &Path| PathBuf::from(fold(&p.to_string_lossy()));
+    let kept = as_written_and_followed(&ctx.protected);
     let value = word.split_once('=').map_or(word, |(_, v)| v);
     [word, value].iter().any(|w| match resolve(w, cwd, ctx) {
         Some(p) => {
-            let p = fold(&p.to_string_lossy());
-            let mut folders = ctx.protected.iter().map(|f| fold(&f.to_string_lossy()));
-            folders.any(|f| Path::new(&p).starts_with(f))
+            through_proc(&p.to_string_lossy())
+                || [followed(&p), p].iter().any(|p| {
+                    let p = folded(p);
+                    kept.iter().any(|f| p.starts_with(folded(f)))
+                })
         }
         None => cwd.is_none() && unresolved_relative(w),
     })
@@ -4737,6 +4766,7 @@ mod tests {
             "{data}/vault/../writer/x",
             "linked/secrets.json",
             "linked/*",
+            "/proc/self/root/anything",
             // a search from above would read it
             "{data}/*",
             "/*",
@@ -4747,6 +4777,28 @@ mod tests {
                 "the desktop keeps nothing: {path}"
             );
         }
+        // the shell the same: also the first step of a `cd` there
+        let shell = |command: &str| {
+            let ctx = GateCtx {
+                root: vault.clone(),
+                cwd: vault.clone(),
+                home: None,
+                data_dir: Some(kept.clone()),
+                protected: vec![kept.clone()],
+                launcher_dir: None,
+                skills: Vec::new(),
+                network_on: false,
+                python: false,
+                denied: Vec::new(),
+                script_text: None,
+                policy: ShellPolicy::Normal,
+            };
+            describe(&decide(command, &ctx)).kind
+        };
+        for command in ["cat linked/secrets.json", "cd linked && cat secrets.json"] {
+            assert_eq!(shell(command), "deny", "{command}");
+        }
+        assert_eq!(shell("cat notes/linked.md"), "allow");
         for path in [
             "a.md",
             "{data}/vault/*",

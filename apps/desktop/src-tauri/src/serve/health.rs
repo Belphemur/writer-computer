@@ -227,6 +227,10 @@ impl HealthHandle {
         }
     }
 
+    pub fn vault_open(&self) -> bool {
+        self.record.lock().vault_open
+    }
+
     /// Is the vault closed because its folder went away?
     pub fn vault_missing(&self) -> bool {
         self.record.lock().vault_error.as_deref() == Some(VAULT_MISSING)

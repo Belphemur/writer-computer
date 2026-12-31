@@ -1,6 +1,6 @@
 //! The secrets a server has for itself, beside those of the user: the control channel's TLS key and
 //! the Matrix session. On a server with an encrypted store (`writer serve --secret-store keyring`)
-//! each is an entry of the store's document; on one without, a private file as before. [`HostSecret`]
+//! each is an entry of the store of its own; on one without, a private file as before. [`HostSecret`]
 //! is the one reader and writer of such a secret, so its owner never asks which of the two it is.
 //! `serve/secret_move.rs` takes the files of [`ALL`] into the store.
 
@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Where one secret is, in each kind of server.
 #[derive(Debug, Clone, Copy)]
 pub struct Place {
-    /// Its key in the store's document.
+    /// Its account in the store, beside the document of the user's secrets.
     pub key: &'static str,
     /// Its file below the data dir.
     pub file: &'static str,
@@ -56,7 +56,7 @@ impl HostSecret {
         let what = self.place.what;
         if let Some(store) = &self.store {
             return store
-                .feature_get(self.place.key)
+                .host_entry(self.place.key)
                 .map_err(|e| format!("{what} is unreadable ({e})"));
         }
         match crate::plugins::plain_file_present(&self.path) {
@@ -72,7 +72,7 @@ impl HostSecret {
         let what = self.place.what;
         if let Some(store) = &self.store {
             return store
-                .feature_set(self.place.key, value)
+                .set_host_entry(self.place.key, value)
                 .map_err(|e| format!("{what} was not stored ({e})"));
         }
         let (Some(dir), Some(name)) = (
@@ -86,7 +86,7 @@ impl HostSecret {
 
     pub fn remove(&self) -> Result<(), String> {
         if let Some(store) = &self.store {
-            return store.feature_delete(self.place.key);
+            return store.delete_host_entry(self.place.key);
         }
         match std::fs::remove_file(&self.path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!(
@@ -117,11 +117,26 @@ mod tests {
             assert_eq!(secret.read().unwrap().as_deref(), Some("KEY"));
             assert_eq!(file.exists(), in_file);
             if let Some(store) = store {
-                assert_eq!(store.feature_get(TLS_KEY.key).unwrap().unwrap(), "KEY");
+                assert_eq!(store.host_entry(TLS_KEY.key).unwrap().unwrap(), "KEY");
+                assert!(store.feature_get(TLS_KEY.key).unwrap().is_none());
             }
             secret.remove().unwrap();
             secret.remove().unwrap();
             assert_eq!(secret.read().unwrap(), None);
         }
+    }
+
+    /// The limits are for what a user types: a Matrix session is as long as its server makes it.
+    #[test]
+    fn a_long_secret_of_the_servers_own_is_kept_and_leaves_the_users_limits_alone() {
+        let store = PluginSecrets::new(Box::new(MemoryBackend::default()));
+        let long = "s".repeat(crate::plugin_secrets::MAX_SECRET_BYTES * 8);
+        assert!(store.feature_set("features.git.token", &long).is_err());
+        let store = Arc::new(store);
+        let secret = HostSecret::new(MATRIX_SESSION, Path::new("/none"), Some(store));
+        secret.write(&long).unwrap();
+        assert_eq!(secret.read().unwrap(), Some(long));
+        let endless = "s".repeat(crate::plugin_secrets::MAX_HOST_ENTRY_BYTES + 1);
+        assert!(secret.write(&endless).is_err());
     }
 }

@@ -5,7 +5,9 @@
 //
 //   node packaging/docker/make-seccomp.mjs
 //
-// The profile is taken by version and SHA-256. A newer one is a new pair here, and a run.
+// The profile is taken by version and SHA-256. A newer one is a new pair here, and a run. The SHA-256
+// of what this makes is in seccomp.json.sha256 (of the JSON without spaces, so a formatter changes
+// nothing), and a test compares the two: an edit by hand of any system call is seen.
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
@@ -28,3 +30,5 @@ profile.syscalls.push({
   comment: "Writer: bubblewrap, for a sandbox of its own around each script and agent",
 });
 await writeFile(new URL("seccomp.json", import.meta.url), JSON.stringify(profile, null, 2) + "\n");
+const made = createHash("sha256").update(JSON.stringify(profile)).digest("hex");
+await writeFile(new URL("seccomp.json.sha256", import.meta.url), `${made}\n`);

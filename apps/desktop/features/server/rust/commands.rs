@@ -2357,10 +2357,13 @@ fn check_mounted_folder(path: &str) -> Result<(), String> {
 }
 
 /// Where the user wants the secrets: a folder of the Docker machine, a volume, or `None` for the
-/// data volume. Never in the vault, which is synced and which the agents read.
+/// data volume. Never in the vault, which is synced and which the agents read, and never the data
+/// volume by its name: the agents see all of that but the folder the secrets are mounted on. (The
+/// image looks at what is really mounted: `init`.)
 pub(crate) fn secrets_target(
     source: Option<String>,
     vault_source: &str,
+    data_volume: &str,
 ) -> Result<Option<String>, String> {
     let source = source.map(|s| s.trim().to_string());
     let Some(source) = source.filter(|s| !s.is_empty()) else {
@@ -2370,6 +2373,9 @@ pub(crate) fn secrets_target(
         validate_volume_name(&source)?;
         if source == vault_source {
             return Err(SECRETS_IN_THE_VAULT.into());
+        }
+        if source == data_volume {
+            return Err("Leave the secrets folder blank to keep them in the data volume".into());
         }
         return Ok(Some(source));
     }
@@ -3016,8 +3022,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_volume_name(&data_volume).map_err(AppError::Refused)?;
         let (vault_source, vault_volume) =
             vault_target(input.vault_path, input.vault_volume).map_err(AppError::Refused)?;
-        let secrets_source =
-            secrets_target(input.secrets_source, &vault_source).map_err(AppError::Refused)?;
+        let secrets_source = secrets_target(input.secrets_source, &vault_source, &data_volume)
+            .map_err(AppError::Refused)?;
         if input.port == 0 {
             return Err(AppError::Refused(
                 "the port must be between 1 and 65535".into(),

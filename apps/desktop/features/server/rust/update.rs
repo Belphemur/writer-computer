@@ -132,7 +132,8 @@ impl Recipe<'_> {
             (None, Some(source))
         };
         let (checked, _) = commands::vault_target(path, volume)?;
-        let secrets = commands::secrets_target(shape.secrets_source.clone(), &checked)?;
+        let source = shape.secrets_source.clone();
+        let secrets = commands::secrets_target(source, &checked, self.data_volume)?;
         if let Some(key) = &shape.git_key {
             commands::check_git_key(key, &checked)?;
         }
@@ -283,6 +284,28 @@ fn ask_host<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<HostInfo,
         return Err(AskFailed::Refused(commands::control_err(error)));
     }
     Ok(info)
+}
+
+/// Tells the new server that it stays: it may remove what only the version before needs. Asked for
+/// once the record names the new version, after which nothing goes back. A server that did not hear it
+/// removes that by itself a day later.
+fn accept<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
+    let said = stored_connection(app, id).and_then(|(host, token, pin, device_id, device_name)| {
+        control::call_typed::<serde_json::Value, ()>(
+            &host.address,
+            &pin,
+            &token,
+            &device_id,
+            &device_name,
+            control::SHORT,
+            "host.accept",
+            None,
+        )
+        .map_err(commands::control_err)
+    });
+    if let Err(e) = said {
+        log::warn!(target: "server", "the updated server was not told that it stays: {e}");
+    }
 }
 
 /// The longest an update runs on with no Stop to cut it: the old container is looked at and stopped,
@@ -624,6 +647,7 @@ pub async fn server_update_host<R: Runtime>(
                 h.last_seen = Some(crate::features::recovery::now_ms() as f64);
             })
             .map_err(io_err)
+            .inspect(|_| accept(&app, &host.id))
             .map(|host| host.filter(|_| start.only.stop.keep())),
             Err(failed) => update.roll_back(failed, &image).map_or(Ok(None), Err),
         };

@@ -597,7 +597,6 @@ async fn authenticate(
                 return None;
             }
             throttle.lock().record_success(peer_ip);
-            host.desktop_connected();
             Some((auth, permit, watch))
         }
         Ok(super::protocol::HelloAuth::PairCode(code)) => {
@@ -772,7 +771,6 @@ async fn authenticate(
                 return None;
             };
             throttle.lock().record_success(peer_ip);
-            host.desktop_connected();
             Some((auth, permit, watch))
         }
     }

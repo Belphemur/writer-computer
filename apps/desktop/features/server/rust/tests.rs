@@ -693,8 +693,13 @@ fn remove_without_docker_metadata_never_invokes_docker() {
 
 #[test]
 fn the_secrets_have_a_folder_or_a_volume_of_their_own_never_in_the_vault() {
-    let target = |source: &str, vault: &str| commands::secrets_target(Some(source.into()), vault);
-    assert_eq!(commands::secrets_target(None, "/srv/notes"), Ok(None));
+    let target = |source: &str, vault: &str| {
+        commands::secrets_target(Some(source.into()), vault, "writer-data")
+    };
+    assert_eq!(
+        commands::secrets_target(None, "/srv/notes", "writer-data"),
+        Ok(None)
+    );
     assert_eq!(target("  ", "/srv/notes"), Ok(None));
     for source in ["/srv/secrets", "writer-secrets"] {
         assert_eq!(target(source, "/srv/notes"), Ok(Some(source.into())));
@@ -704,6 +709,9 @@ fn the_secrets_have_a_folder_or_a_volume_of_their_own_never_in_the_vault() {
         ("/srv/notes/.keys", "/srv/notes"),
         ("/srv", "/srv/notes"),
         ("writer-vault", "writer-vault"),
+        // the agents would see them in the data folder
+        ("writer-data", "/srv/notes"),
+        ("writer-data", "writer-vault"),
         ("/", "writer-vault"),
         ("/srv/a,b", "writer-vault"),
         ("not a volume", "writer-vault"),
@@ -4625,7 +4633,7 @@ pub(super) struct ControlStub {
     /// When set, `host.info` answers `unavailable` with this message.
     pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8607,9 +8615,11 @@ impl ImageStart {
             "run/s6/container_environment",
             "run/writer-server/env",
             "data/pass",
+            "proc/self",
         ] {
             std::fs::create_dir_all(root.at(dir)).unwrap();
         }
+        root.mounts(&[]);
         let from = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../packaging/docker/rootfs")
             .join(Self::SCRIPTS);
@@ -8621,6 +8631,7 @@ impl ImageStart {
                 "/etc/passwd",
                 "/etc/group",
                 "/usr/local/lib",
+                "/proc/self",
             ];
             for path in moved {
                 text = text.replace(path, &format!("%ROOT%{path}"));
@@ -8639,6 +8650,16 @@ impl ImageStart {
 
     fn at(&self, path: &str) -> std::path::PathBuf {
         self.0.path().join(path)
+    }
+
+    /// What the kernel says is mounted: the device, the folder of it, and where in the container.
+    fn mounts(&self, mounts: &[(&str, &str, &str)]) {
+        let line = |(device, from, at): &(&str, &str, &str)| {
+            let at = self.at(at);
+            format!("1 1 {device} {from} {} rw - ext4 /dev/a rw\n", at.display())
+        };
+        let text: String = mounts.iter().map(line).collect();
+        std::fs::write(self.at("proc/self/mountinfo"), text).unwrap();
     }
 
     /// `docker run -e`.
@@ -8767,6 +8788,45 @@ fn a_container_that_cannot_start_always_says_why() {
         said.last().unwrap().contains("not writable by the server"),
         "{said:?}"
     );
+}
+
+/// The secrets are kept from the agents by the name of their folder, so no other mount may show them.
+#[test]
+fn a_start_refuses_secrets_that_are_also_in_the_vault_or_the_data_folder() {
+    let start = |data: &str, vault: &str, secrets: (&str, &str)| {
+        let root = ImageStart::new();
+        root.mounts(&[
+            ("8:1", "/", "etc"),
+            ("8:1", data, "data"),
+            ("8:1", vault, "data/vault"),
+            (secrets.0, secrets.1, "data/pass"),
+        ]);
+        let (ok, said, _) = root.run(Some(&[]));
+        assert_eq!(ok, said.is_empty(), "{said:?}");
+        assert!(ok || said[0].contains("a volume of their own"), "{said:?}");
+        ok
+    };
+    let (data, vault) = ("/volumes/writer-data/_data", "/srv/notes");
+    for secrets in [
+        ("8:1", "/srv/secrets"),
+        ("8:1", "/srv/notes-secrets"),
+        ("8:1", "/volumes/writer-data/_data/pass"),
+        // the same path on another disk
+        ("8:2", "/srv/notes"),
+    ] {
+        assert!(start(data, vault, secrets), "{secrets:?}");
+    }
+    for from in [
+        data,
+        vault,
+        "/srv/notes/.keys",
+        "/srv",
+        "/",
+        "/volumes/writer-data/_data/agents/home",
+    ] {
+        assert!(!start(data, vault, ("8:1", from)), "{from}");
+    }
+    assert!(ImageStart::new().run(Some(&[])).0, "no mount of their own");
 }
 
 /// The user, the variables and the passphrase a start leaves, and a second start that keeps them. On

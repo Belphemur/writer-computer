@@ -1,7 +1,8 @@
 #!/bin/sh
 # Verifies whose the vault is (SPECs/server-mode-spec.md §5.1) against a built writer-server image:
 # the server runs as the owner of the vault folder and changes no file of that owner; a file of
-# somebody else becomes the server's; PUID and PGID choose another user; a new volume is 1000:1000;
+# somebody else becomes the server's; PUID and PGID choose another user, and PGID alone changes no
+# file; a new volume is 1000:1000;
 # and a vault the server cannot write stops the start with one plain line.
 #
 # Usage: sh packaging/docker/verify-vault-owner.sh [image]
@@ -75,6 +76,11 @@ echo "OK: the server runs as the vault's owner, keeps what that owner has, and t
 assert_owners "2000,2100,. 2000 2100 755,notes 2000 2100 755,notes/mine.md 2000 2100 640,notes/theirs.md 2000 2100 644," \
   -v "$vault:/data/vault" -e PUID=2000 -e PGID=2100
 echo "OK: PUID and PGID choose another user"
+
+# what is the user's already is not looked at again, whatever its group: a large vault is not rewritten
+assert_owners "2000,2200,. 2000 2100 755,notes 2000 2100 755,notes/mine.md 2000 2100 640,notes/theirs.md 2000 2100 644," \
+  -v "$vault:/data/vault" -e PUID=2000 -e PGID=2200
+echo "OK: PGID alone changes the server's group and no file"
 
 docker rm -f -v "$container" >/dev/null
 docker volume rm "$vault" >/dev/null

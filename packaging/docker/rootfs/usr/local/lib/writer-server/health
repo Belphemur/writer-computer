@@ -1,5 +1,4 @@
 #!/bin/sh
-# Docker's health check. Docker gives it every `-e` variable again, so they are dropped before it
-# becomes the user.
+# Docker's health check: the variables Docker gives it are dropped before it becomes the user.
 . /usr/local/lib/writer-server/common.sh
-exec $AS_USER env -i PATH="$PATH" HOME=/data/writer writer serve health --data-dir /data/writer
+exec env -i PATH="$PATH" HOME=/data/writer $AS_USER writer serve health --data-dir /data/writer

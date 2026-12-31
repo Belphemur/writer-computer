@@ -3006,7 +3006,7 @@ mod tests {
             MatrixTransport::over(dir.path(), "writer-server".into(), store).unwrap()
         };
         let saved = || {
-            let text = store.feature_get(MATRIX_SESSION.key).unwrap();
+            let text = store.host_entry(MATRIX_SESSION.key).unwrap();
             SavedSession::parse(&text.unwrap()).unwrap()
         };
         let t = open();

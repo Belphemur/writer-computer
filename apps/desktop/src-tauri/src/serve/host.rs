@@ -170,8 +170,11 @@ impl ServeHost {
                 .inner
                 .identity
                 .as_ref()
-                .map(|i| i.rule.protected[1..].to_vec())
-                .unwrap_or_default(),
+                .into_iter()
+                .flat_map(|i| &i.rule.protected)
+                .filter(|p| **p != self.inner.data_dir)
+                .cloned()
+                .collect(),
             no_scripts: crate::pysandbox::on_host::note(
                 &self.inner.data_dir,
                 self.inner.identity.as_ref(),

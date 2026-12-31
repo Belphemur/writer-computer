@@ -5,7 +5,8 @@
 # apps/desktop/features/server/rust/commands.rs; a test compares the two). Start it with
 # `docker compose up -d`, then pair a computer:
 #
-#   docker compose exec --user writer-host:writer-agent writer writer serve pair --data-dir /data/writer
+#   docker compose exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= writer \
+#     writer serve pair --data-dir /data/writer
 
 name: writer-server
 
@@ -51,7 +52,7 @@ services:
     environment:
       # "Today" for the agents.
       TZ: Etc/UTC
-      # The user the server runs as. Without them it is the owner of the vault folder.
+      # The user the server runs as. Without them it is the owner of the vault folder (1000 if root).
       # PUID: "1000"
       # PGID: "1000"
       # A passphrase of your own for the secrets, from the file below. Without it the server makes one
@@ -59,10 +60,10 @@ services:
       # WRITER_PASS_PASSPHRASE_FILE: /run/secrets/writer-passphrase
     # secrets:
     #   - writer-passphrase
-    # Optional. Let the server put each agent and each script in a sandbox of its own (bubblewrap).
-    # The first line allows the seven system calls that needs, the second shows the container all of
-    # /proc, which the sandbox then hides. Without them agents are still kept from the server's own
-    # folders where the kernel has Landlock, and Python scripts run offline only.
+    # Optional. Let the server put each agent in a sandbox of its own (bubblewrap). The first line
+    # allows the seven system calls that needs, the second shows the container all of /proc, which the
+    # sandbox then hides. Without them agents are still kept from the server's own folders where the
+    # kernel has Landlock.
     # Needs seccomp.json, from the same folder as this file. On Debian and Ubuntu, whose Docker also uses
     # AppArmor, the third line is needed too: Docker's profile refuses every mount.
     # security_opt:

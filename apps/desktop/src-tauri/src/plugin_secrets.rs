@@ -38,6 +38,8 @@ pub(crate) const DOC_ACCOUNT: &str = "secrets:v2";
 const DOC_VERSION: u32 = 2;
 pub(crate) const MAX_SECRET_BYTES: usize = 2048;
 const MAX_SECRETS: usize = 256;
+/// A server's own secret is not a token somebody typed: a Matrix session has no size of ours.
+pub(crate) const MAX_HOST_ENTRY_BYTES: usize = 64 * 1024;
 #[cfg(windows)]
 const MAX_DOC_BYTES: usize = 1280;
 #[cfg(not(windows))]
@@ -1220,6 +1222,24 @@ impl PluginSecrets {
     pub fn feature_delete(&self, key: &str) -> Result<(), String> {
         check_feature_key(key)?;
         self.remove(key, Who::Feature)
+    }
+
+    /// A secret a server has for itself (`host_secret.rs`): an entry of the store of its own, beside
+    /// the document of the user's secrets, so neither the limits of that document nor a write of it
+    /// ever touches this one.
+    pub(crate) fn host_entry(&self, account: &str) -> Result<Option<String>, String> {
+        self.backend.get(account)
+    }
+
+    pub(crate) fn set_host_entry(&self, account: &str, value: &str) -> Result<(), String> {
+        if value.len() > MAX_HOST_ENTRY_BYTES {
+            return Err(format!("EINVAL: limited to {MAX_HOST_ENTRY_BYTES} bytes"));
+        }
+        self.backend.set(account, value)
+    }
+
+    pub(crate) fn delete_host_entry(&self, account: &str) -> Result<(), String> {
+        self.backend.delete(account)
     }
 
     /// A host agent's asked secret (`id` is the agent's requested name, never a feature key):

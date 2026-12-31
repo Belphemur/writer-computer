@@ -632,7 +632,8 @@ export function ServerSetupDialog({
                 />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
-                    The server runs as this folder's owner.
+                    Runs as this folder's owner (1000 if root). Files of other owners become its
+                    own.
                   </p>
                 )}
               </label>
@@ -657,7 +658,7 @@ export function ServerSetupDialog({
                   data-test="server-secrets-source"
                 />
                 <p className="text-[12px] text-[var(--text-muted)]">
-                  Who has this folder and its passphrase has the server's secrets.
+                  Not the data volume. Who has this and the passphrase has the server's secrets.
                 </p>
               </label>
               <DataPlace context={context} local={contextLocal(context)} />

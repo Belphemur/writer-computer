@@ -59,6 +59,27 @@ cat "$STATE/passwd" > /etc/passwd
 cat "$STATE/group" > /etc/group
 
 # ----- the folders -----
+# Secrets that are also somewhere in the vault or the data folder are open to the agents there, under
+# another name than the one that is kept from them. What each mount shows is compared, so a link or
+# another spelling hides nothing. (`/data/pass` itself, mounted from the data folder, is what it is
+# without a mount.)
+step="what is mounted on the secrets folder could not be read"
+double=$(awk '
+  function holds(outer, inner) { return outer == "/" || index(inner "/", outer "/") == 1 }
+  { device[$5] = $3; from[$5] = $4 }
+  END {
+    if (!("/data/pass" in from)) exit
+    secrets = from["/data/pass"]
+    split("/data /data/vault", others, " ")
+    for (n in others) {
+      other = others[n]
+      if (!(other in from) || device[other] != device["/data/pass"]) continue
+      if (other == "/data" && secrets == (from[other] == "/" ? "" : from[other]) "/pass") continue
+      if (holds(secrets, from[other]) || holds(from[other], secrets)) { print "yes"; exit }
+    }
+  }' /proc/self/mountinfo)
+[ -z "$double" ] || refuse "the secrets folder is also in the vault or the data folder. Give the secrets a folder or a volume of their own"
+
 # Gives the user what is in `$1` and belongs to somebody else; what is right already is not touched
 # (the files of a large vault, or those of a server of two users after its first start here). A link
 # is changed itself, never what it leads to: an agent can leave one to anywhere.
