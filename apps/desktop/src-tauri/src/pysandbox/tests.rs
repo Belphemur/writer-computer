@@ -2737,16 +2737,13 @@ mod real {
     }
 
     fn run_real(rig: &Rig, code: &str, network: bool) -> Option<Report> {
-        let (sb, py) = (sandbox()?, python()?);
+        run_real_with(python()?, rig, code, network)
+    }
+
+    fn run_real_with(py: PathBuf, rig: &Rig, code: &str, network: bool) -> Option<Report> {
+        let (sb, binary) = (sandbox()?, Some(py.clone()));
         let only_python = move |n: &str| (n == "python3").then(|| py.clone());
-        let ctx = rig.context(
-            sb.as_ref(),
-            &only_python,
-            Settings {
-                binary: python(),
-                network,
-            },
-        );
+        let ctx = rig.context(sb.as_ref(), &only_python, Settings { binary, network });
         Some(run(&ctx, &request(code)).unwrap())
     }
 
@@ -4592,16 +4589,18 @@ attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
     #[cfg(target_os = "macos")]
     #[test]
     fn real_online_run_with_homebrew_python_has_its_ca_certificates() {
-        let homebrew = python()
-            .and_then(|p| p.canonicalize().ok())
-            .is_some_and(|p| p.starts_with("/opt/homebrew"));
-        if sandbox().is_none() || !homebrew {
-            eprintln!("skipped: no sandbox, or python3 is not from Homebrew");
+        // by its name: the first `python3` found may be Apple's
+        let homebrew = PathBuf::from("/opt/homebrew/bin/python3");
+        if sandbox().is_none() || !homebrew.exists() {
+            eprintln!("skipped: no sandbox, or no python3 from Homebrew");
             return;
         }
-        let r = run_real(
+        let r = run_real_with(
+            homebrew,
             &Rig::new(),
-            "import ssl; print('CA', ssl.create_default_context().cert_store_stats()['x509_ca'])",
+            "import ssl, sys\n\
+             print('CA', ssl.create_default_context().cert_store_stats()['x509_ca'])\n\
+             print(ssl.OPENSSL_VERSION, ssl.get_default_verify_paths().openssl_cafile, file=sys.stderr)",
             true,
         )
         .unwrap();
