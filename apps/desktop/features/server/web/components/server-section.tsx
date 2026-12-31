@@ -70,10 +70,9 @@ export function ServerSection() {
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const unusedContexts = useUnusedContexts();
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
-  /** The deploy keys of a removed server that the user has to delete. */
+  /** The deploy keys of removed servers that the user has to delete. */
   const [keysLeft, setKeysLeft] = useState<readonly ipc.KeyLeft[]>([]);
-  /** Goes up when a dialog that may have changed a server's Git was closed. */
-  const [gitRead, setGitRead] = useState(0);
+
   /** What this page is doing, by server: one action on a server never holds another server. */
   const busy = useByKey<Action>();
   const phases = useByKey(serverPhases);
@@ -245,7 +244,8 @@ export function ServerSection() {
           forget: true,
           gone: answer.containerGone,
         });
-      if (answer?.end === "removed") setKeysLeft(answer.keysLeft ?? []);
+      // (those of a server removed before stay until they are dismissed)
+      if (answer?.end === "removed") setKeysLeft((was) => [...was, ...(answer.keysLeft ?? [])]);
       if (answer && answer.end !== "kept") await read(true);
     } catch (e) {
       // refused: this one did nothing, and one that failed before still did
@@ -272,7 +272,6 @@ export function ServerSection() {
 
   const closeDialog = () => {
     setDialog(null);
-    setGitRead((n) => n + 1);
     void read(true);
   };
   /** A new try: what the last one said is over. */
@@ -442,7 +441,7 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
-                {connected && <GitRow host={h} reread={gitRead} />}
+                {connected && <GitRow host={h} />}
                 <UpdateRow
                   host={h}
                   version={check?.version}

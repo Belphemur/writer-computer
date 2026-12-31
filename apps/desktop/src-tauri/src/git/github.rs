@@ -3,6 +3,7 @@
 //! `gh`'s default host.
 
 use super::forge::Forge;
+use super::forge_hosts;
 use super::transport::{Exec, QUICK_TIMEOUT};
 
 pub static FORGE: Forge = Forge {
@@ -16,14 +17,11 @@ pub static FORGE: Forge = Forge {
     expires: false,
     signed_in,
     token,
-    accepts: |host, _| github_host(host),
+    // `gh`'s token is for GitHub's own hosts only
+    accepts: |host, _| forge_hosts::is_of(FORGE.id, host),
     owner,
-    api: |host| match host {
-        "github.com" => "https://api.github.com".into(),
-        // a host of GitHub's own cloud, else a GitHub Enterprise Server
-        h if h.ends_with(".ghe.com") => format!("https://api.{h}"),
-        h => format!("https://{h}/api/v3"),
-    },
+    // any other host is a GitHub Enterprise Server
+    api: |host| forge_hosts::api(host).unwrap_or_else(|| format!("https://{host}/api/v3")),
     default_host: Some("github.com"),
     value_options: &["--hostname", "-R", "--repo"],
     create: |_, name| {
@@ -49,11 +47,6 @@ fn token(exec: &Exec, host: &str) -> Option<String> {
     let out = exec.run(cmd, QUICK_TIMEOUT).ok()?;
     let token = out.stdout.trim();
     (out.ok() && !token.is_empty()).then(|| token.to_string())
-}
-
-/// `gh`'s token is for GitHub's hosts only.
-fn github_host(host: &str) -> bool {
-    host == "github.com" || host.ends_with(".github.com") || host.ends_with(".ghe.com")
 }
 
 /// The login of the account `gh` is signed in as.

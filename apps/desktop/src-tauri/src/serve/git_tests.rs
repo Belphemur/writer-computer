@@ -661,13 +661,6 @@ const READ_ONLY: &str = "case \"$last\" in git-receive-pack*) echo 'ERROR: The k
 const UNKNOWN: &str = "echo 'git@forge.test: Permission denied (publickey).' >&2; exit 255";
 const CHANGED: &str = "echo 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!' >&2; echo 'Host key verification failed.' >&2; exit 255";
 
-/// The machine has OpenSSH's programs for keys; the network's half is played here.
-fn has_ssh() -> bool {
-    ["ssh-keygen", "ssh-agent", "ssh-add"]
-        .iter()
-        .all(|p| test_script::installed(p))
-}
-
 impl Rig {
     /// The host's `ssh`: `first`, then the asked program on this disk. It notes the key it was given.
     fn play_ssh(&self, first: &str) {
@@ -730,7 +723,7 @@ impl Rig {
 
 #[test]
 fn a_server_syncs_over_ssh_with_the_key_it_made() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
@@ -818,7 +811,7 @@ fn a_server_syncs_over_ssh_with_the_key_it_made() {
 
 #[test]
 fn a_new_key_takes_over_only_once_it_works() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
@@ -861,7 +854,7 @@ fn a_new_key_takes_over_only_once_it_works() {
 /// try it; and a clone that could not begin leaves the key.
 #[test]
 fn a_key_that_waits_is_kept_and_not_tried() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[]);
@@ -895,7 +888,7 @@ fn a_key_that_waits_is_kept_and_not_tried() {
 
 #[test]
 fn a_vault_with_notes_waits_for_its_key_without_a_sync() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
@@ -907,7 +900,17 @@ fn a_vault_with_notes_waits_for_its_key_without_a_sync() {
     let refused = r.s.control("git.sync", json!({})).unwrap_err();
     assert_eq!(refused.message, "Add the deploy key first");
     assert!(!sync::ready(&r.s.root, false));
-    // https with a token instead: the key goes
+    // https with a token instead. One that is refused is about the token, not about the key, which
+    // stays for another try
+    r.play(REFUSED);
+    let s = r.setup(json!({"url":URL,"auth":"token"}));
+    assert_eq!(
+        (&s["auth"], &s["errorKind"], &s["ssh"]),
+        (&json!("token"), &json!("auth"), &Value::Null),
+        "{s}"
+    );
+    assert!(r.stored("deploy-key").is_some());
+    // and one that works is the end of the key
     r.play("return 0");
     let s = r.setup(json!({"url":URL,"auth":"token"}));
     assert_eq!(
@@ -927,9 +930,171 @@ fn a_vault_with_notes_waits_for_its_key_without_a_sync() {
     assert_eq!(r.status()["remote"], "forge.test/ada/vault");
 }
 
+const SILENT: &str =
+    "echo 'ssh: connect to host forge.test port 22: Operation timed out' >&2; exit 255";
+
+/// A remote that cannot be reached takes the place of none that works.
+#[test]
+fn a_setup_that_fails_leaves_the_remote_that_works() {
+    if !test_script::openssh() {
+        return;
+    }
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    let (_, url) = r.ssh_remote();
+    r.prepare(json!({"url":url,"key":"made"}));
+    let first = r.setup(json!({"url":url,"hostKeys":r.fingerprints()}));
+    assert_eq!(first["error"], Value::Null, "{first}");
+    let works = |s: &Value| {
+        assert_eq!(
+            (&s["remote"], &s["auth"], &s["ssh"]["verified"]),
+            (&first["remote"], &json!("deploy-key"), &json!(true)),
+            "{s}"
+        );
+        assert!(sync::ready(&r.s.root, false), "it syncs by itself");
+        r.play("return 99");
+        r.play_ssh(":");
+        assert_eq!(r.sync()["error"], Value::Null);
+    };
+    // the same one that does not answer once
+    r.play_ssh(SILENT);
+    let s = r.setup(json!({"auth":"deploy-key"}));
+    assert!(s["error"].is_string(), "{s}");
+    works(&s);
+    // another one, with a token
+    r.play(REFUSED);
+    let s = r.setup(json!({"url":URL,"auth":"token"}));
+    let line = s["error"].as_str().unwrap();
+    assert!(line.contains("The remote is still forge.test"), "{line}");
+    assert_eq!(s["errorKind"], "other", "it is not about this key");
+    works(&s);
+    // another one over SSH: its key waits, and can be tried again
+    let other = "git@forge.test:ada/other.git";
+    r.prepare(json!({"url":other,"key":"made"}));
+    r.play_ssh(UNKNOWN);
+    let s = r.setup(json!({"url":other,"hostKeys":r.fingerprints()}));
+    assert_eq!(
+        (&s["errorKind"], &s["ssh"]["url"]),
+        (&json!("auth"), &json!(other)),
+        "{s}"
+    );
+    assert!(s["ssh"]["nextKey"].is_object());
+    works(&s);
+}
+
+/// What `writer serve` itself runs its programs with, not one a test made for it: a folder of its own
+/// user is not searched, also when it is the first and nobody else may write there.
+#[test]
+fn a_server_runs_only_programs_of_root() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // the folder of this test would be root's
+    }
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    let mine = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(mine.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["ssh-add", "only-mine"] {
+        test_script::write_program(&mine.path().join(name), "#!/bin/sh\nexit 0\n");
+    }
+    let path = format!("{}:/usr/bin:/bin", mine.path().display());
+    let exec = sync::exec_of(&r.s.host).unwrap();
+    let exec = exec.with_env(vec![("PATH".into(), path)]);
+    assert_eq!(exec.host_program(&r.s.root, "only-mine"), None);
+    let found = exec.host_program(&r.s.root, "ssh-add");
+    assert!(found.is_none_or(|p| !p.starts_with(mine.path())));
+}
+
+/// The way back from a key that waits, whether there is a history yet or not.
+#[test]
+fn a_key_that_waits_can_be_forgotten() {
+    if !test_script::openssh() {
+        return;
+    }
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    let (_, url) = r.ssh_remote();
+    let forgotten = || {
+        r.s.control("git.remote.remove", json!({})).unwrap();
+        let s = r.settled();
+        assert_eq!(
+            (&s["ssh"], &s["remote"], &s["error"]),
+            (&Value::Null, &Value::Null, &Value::Null),
+            "{s}"
+        );
+        assert_eq!(r.stored("deploy-key"), None);
+    };
+    r.prepare(json!({"url":url,"key":"made"}));
+    assert!(!r.git_dir().exists());
+    forgotten();
+    r.prepare(json!({"url":url,"key":"made"}));
+    r.play_ssh(UNKNOWN);
+    r.setup(json!({"url":url,"hostKeys":r.fingerprints()}));
+    forgotten();
+    assert_eq!(r.setup(json!({}))["attention"], Value::Null);
+}
+
+/// The new key took over, and the host went down before the store had it at its place.
+#[test]
+fn a_rotation_that_was_cut_short_leaves_a_whole_key_in_use() {
+    use crate::git::ssh::{Known, Slot};
+    if !test_script::openssh() {
+        return;
+    }
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    let (_, url) = r.ssh_remote();
+    r.prepare(json!({"url":url,"key":"made"}));
+    r.setup(json!({"url":url,"hostKeys":r.fingerprints()}));
+    let old = r.stored("deploy-key");
+    let s = r.prepare(json!({"url":url,"key":"made","newKey":true}));
+    let next = s["ssh"]["nextKey"]["public"].clone();
+    Known::update(&r.s.root, |k| k.in_use = Some(Slot::Next)).unwrap();
+    let r = r.restarted();
+    let s = r.settled();
+    assert_eq!(
+        (&s["ssh"]["key"]["public"], &s["ssh"]["nextKey"]),
+        (&next, &Value::Null)
+    );
+    r.held();
+    assert_eq!(r.sync()["error"], Value::Null);
+    assert!(r.held().lines().all(|k| k == next), "one pair");
+    // it is put right before the next one is made
+    let s = r.prepare(json!({"url":url,"key":"made","newKey":true}));
+    assert_eq!(s["ssh"]["key"]["public"], next);
+    assert!(s["ssh"]["nextKey"]["public"].is_string() && r.stored("deploy-key") != old);
+}
+
+/// A clone over SSH that was cut short before its check, and goes on where there is no network.
+#[test]
+fn a_clone_over_ssh_that_goes_on_without_a_network_is_tried_again() {
+    if !test_script::openssh() {
+        return;
+    }
+    let r = Rig::new(&[]);
+    let (bare, url) = r.ssh_remote();
+    let laptop = r.device(&bare, "laptop");
+    r.push(&laptop, &[("Plan.md", "theirs\n")]);
+    r.prepare(json!({"url":url,"key":"made"}));
+    r.play_ssh(HANG);
+    r.try_setup(json!({"url":url,"hostKeys":r.fingerprints()}))
+        .unwrap();
+    r.play_ssh(SILENT);
+    let r = r.restarted();
+    wait_for("the reason", || r.status()["error"].is_string());
+    let s = r.status();
+    assert_eq!(s["cloning"], true, "{s}");
+    r.play_ssh(":");
+    wait_for("the clone", || r.status()["cloning"] == false);
+    let s = r.settled();
+    assert_eq!(
+        (&s["error"], &s["ssh"]["verified"]),
+        (&Value::Null, &json!(true)),
+        "{s}"
+    );
+    assert_eq!(r.note("Plan.md"), "theirs\n");
+}
+
 #[test]
 fn a_host_key_that_changed_stops_the_sync_and_is_said_once() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
@@ -963,7 +1128,7 @@ fn a_host_key_that_changed_stops_the_sync_and_is_said_once() {
 
 #[test]
 fn a_prepare_answers_while_the_host_is_silent() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
@@ -995,7 +1160,7 @@ fn a_prepare_answers_while_the_host_is_silent() {
 
 #[test]
 fn a_mounted_key_is_used_from_memory() {
-    if !has_ssh() {
+    if !test_script::openssh() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);

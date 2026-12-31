@@ -2,7 +2,7 @@
 // delete on a forge. Everything that changes it is in the dialog's Git step.
 import * as ipc from "../ipc";
 import { openExternal } from "@/lib/link-activation";
-import { gitLine, type GitLine } from "../lib/git-state";
+import { gitLine, isBusy, type GitLine } from "../lib/git-state";
 import { LINK, MUTED } from "../lib/ui";
 import { useServerGit } from "../hooks/use-server-git";
 
@@ -28,37 +28,49 @@ export function GitLineText({ line, prefix = "" }: { line: GitLine; prefix?: str
   );
 }
 
-/** `reread`: another number asks the server again. */
-export function GitRow({ host, reread }: { host: ipc.HostRecord; reread: number }) {
-  const { view, error, job, run } = useServerGit(host.id, reread);
-  // a server that does not answer says so in its own row
-  if (!view) return null;
-  const { remote, auth } = view.status;
-  const line = gitLine(view);
+export function GitRow({ host }: { host: ipc.HostRecord }) {
+  const { view, error, readError, job, keysLeft, run, read, dismiss } = useServerGit(host.id);
+  if (!view && !readError) return null;
+  const shownError = error ?? readError;
   return (
     <div
-      className="flex items-center justify-between gap-4 border-t border-[var(--line-subtler)] px-4 py-2"
+      className="space-y-2 border-t border-[var(--line-subtler)] px-4 py-2"
       data-server-git={host.id}
     >
-      <div className="min-w-0">
-        <GitLineText line={line} prefix="Git: " />
-        {error && (
-          <p role="alert" className="text-[12px]">
-            {error}
-          </p>
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          {view && <GitLineText line={gitLine(view)} prefix="Git: " />}
+          {shownError && (
+            <p role="alert" className="text-[12px]">
+              {view ? shownError : `Git: ${shownError}`}
+            </p>
+          )}
+        </div>
+        {readError ? (
+          <button
+            type="button"
+            className={`shrink-0 ${LINK}`}
+            data-server-git-reread={host.id}
+            onClick={() => void read()}
+          >
+            Check again
+          </button>
+        ) : (
+          view?.status.remote &&
+          view.status.auth && (
+            <button
+              type="button"
+              className={`shrink-0 ${LINK}`}
+              disabled={job !== null || isBusy(view)}
+              data-server-git-sync={host.id}
+              onClick={() => void run("sync", () => ipc.gitSync(host.id))}
+            >
+              Sync now
+            </button>
+          )
         )}
       </div>
-      {remote && auth && (
-        <button
-          type="button"
-          className={`shrink-0 ${LINK}`}
-          disabled={job !== null || view.status.syncing}
-          data-server-git-sync={host.id}
-          onClick={() => void run("sync", () => ipc.gitSync(host.id))}
-        >
-          Sync now
-        </button>
-      )}
+      <KeysLeft keys={keysLeft} onDismiss={dismiss} />
     </div>
   );
 }
@@ -74,8 +86,8 @@ export function KeysLeft({
   if (keys.length === 0) return null;
   return (
     <div className="space-y-1" role="status" data-server-keys-left>
-      {keys.map(({ line, page }) => (
-        <div key={line} className="flex items-center justify-between gap-3">
+      {keys.map(({ line, page, public: key }) => (
+        <div key={key} className="flex items-center justify-between gap-3">
           <p className={MUTED}>{line}</p>
           {page && (
             <button

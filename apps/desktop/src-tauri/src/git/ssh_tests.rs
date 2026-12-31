@@ -4,12 +4,12 @@
 //! No host is contacted.
 
 use super::super::host_rig::Rig;
-use super::super::transport::{Access, Fetched, Transport, REMOTE};
+use super::super::transport::{Access, Fetched, Transport, REMOTE, TWO_ADDRESSES};
 use super::super::{config_write, guard, test_child, vouch};
 use super::*;
 use crate::features::scope::Spawner;
 use crate::ipc::peer::SystemProcesses;
-use crate::test_script::{write_program, HANG};
+use crate::test_script::{openssh, write_program, HANG};
 use std::sync::Arc;
 
 const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIFfov8/YijVUvWv1KwWEcflwlW3MEA9/PvxjjCjfZ4Rd";
@@ -36,12 +36,6 @@ struct World {
     url: RemoteUrl,
     private: String,
     exec: Exec,
-}
-
-fn there() -> bool {
-    ["ssh-keygen", "ssh-agent", "ssh-add"]
-        .iter()
-        .all(|p| crate::test_script::installed(p))
 }
 
 fn plain(bin: &Path) -> Exec {
@@ -136,7 +130,7 @@ impl World {
 
 #[test]
 fn a_call_has_the_key_in_an_agent_of_its_own() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();
@@ -173,7 +167,7 @@ fn a_call_has_the_key_in_an_agent_of_its_own() {
 
 #[test]
 fn the_agent_ends_with_a_call_that_fails_or_is_cut() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();
@@ -198,7 +192,7 @@ fn the_agent_ends_with_a_call_that_fails_or_is_cut() {
 /// The feature stops while a call runs.
 #[test]
 fn the_agent_ends_when_the_feature_stops() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let mut w = world();
@@ -232,7 +226,7 @@ fn the_agent_ends_when_the_feature_stops() {
 
 #[test]
 fn the_check_finds_a_key_that_cannot_write_and_changes_nothing() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();
@@ -247,12 +241,21 @@ fn the_check_finds_a_key_that_cannot_write_and_changes_nothing() {
     let err = w.over().check_access(&told).unwrap_err();
     assert_eq!((err.kind, halves.take().len()), (Kind::NotFound, 1));
     let env = test_child::env(w.rig.outside.as_path(), &[]);
-    assert_eq!(test_child::git(&env, &w.bare, &["for-each-ref"]), "");
+    let refs = || test_child::git(&env, &w.bare, &["for-each-ref"]);
+    assert_eq!(refs(), "");
+    // a branch of the check's name that is there says nothing about the key, and stays
+    w.ssh("");
+    w.over().push("main").unwrap();
+    let branch = ["branch", "writer-access-check", "main"];
+    test_child::git(&env, &w.bare, &branch);
+    let before = refs();
+    w.over().check_access(&told).unwrap();
+    assert_eq!(refs(), before);
 }
 
 #[test]
 fn a_host_that_was_not_accepted_or_changed_is_not_talked_to() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();
@@ -267,7 +270,7 @@ fn a_host_that_was_not_accepted_or_changed_is_not_talked_to() {
 
 #[test]
 fn a_config_that_names_an_ssh_command_stops_a_hosts_call() {
-    if !there() {
+    if !openssh() {
         return;
     }
     for (section, sub, key) in [
@@ -295,24 +298,74 @@ fn a_config_that_names_an_ssh_command_stops_a_hosts_call() {
 
 #[test]
 fn a_remote_that_is_read_one_way_and_written_another_is_refused() {
-    if !there() {
+    if !openssh() {
+        return;
+    }
+    // git pushes to every `pushurl`: another scheme, another repository of the same host, and one more
+    // beside the right one
+    let right = world().url.text().to_string();
+    let other = "ssh://git@forge.test:2222/ada/other.git";
+    for urls in [
+        vec!["https://forge.test/ada/notes.git"],
+        vec![other],
+        vec![right.as_str(), other],
+    ] {
+        let w = world();
+        let own = w.url.text().to_string();
+        let lines: String = urls
+            .iter()
+            .map(|u| if *u == right { own.as_str() } else { *u })
+            .map(|u| format!("\tpushurl = {u}\n"))
+            .collect();
+        append(&w, &format!("[remote \"{REMOTE}\"]\n{lines}"));
+        assert_eq!(w.over().push("main").unwrap_err().line, TWO_ADDRESSES);
+        assert_eq!(w.seen("args"), "", "{urls:?}");
+    }
+}
+
+fn append(w: &World, text: &str) {
+    use std::io::Write;
+    let file = w.rig.git_dir().join("config");
+    let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+/// The agent takes a while to start: what was looked at before it is looked at again.
+#[test]
+fn a_config_that_changes_while_the_agent_starts_stops_the_call() {
+    if !openssh() {
         return;
     }
     let w = world();
-    let entry = config_write::Entry {
-        section: "remote",
-        subsection: Some(REMOTE),
-        key: "pushurl",
-        value: "https://forge.test/ada/notes.git",
-    };
-    config_write::set_local(&w.rig.root, &[entry]).unwrap();
-    assert!(w.over().fetch("main").is_err());
-    assert_eq!(w.seen("args"), "");
+    let real = w.exec.host_program(&w.rig.root, "ssh-add").unwrap();
+    let config = w.rig.git_dir().join("config");
+    write_program(
+        &w.bin.join("ssh-add"),
+        &format!(
+            "#!/bin/sh\nprintf '[core]\\n\\tpager = x\\n' >> '{}'\nexec '{}' \"$@\"\n",
+            config.display(),
+            real.display()
+        ),
+    );
+    let err = w.over().fetch("main").unwrap_err();
+    assert!(err.line.contains("config changed"), "{}", err.line);
+    assert_eq!(w.seen("args"), "", "no ssh was started");
+}
+
+/// Where a new key is a file for an instant.
+#[test]
+fn a_server_makes_no_key_on_a_disk() {
+    let shm = Path::new("/dev/shm");
+    assert_eq!(key_folder(Some(shm), true).unwrap(), shm);
+    assert_eq!(key_folder(None, true).unwrap_err().line, NO_MEMORY_DIR);
+    // somebody tries a host on a Mac
+    assert_eq!(key_folder(None, false).unwrap(), std::env::temp_dir());
+    assert_eq!(memory_dir().is_some(), cfg!(target_os = "linux"));
 }
 
 #[test]
 fn a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();
@@ -334,7 +387,7 @@ fn a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints() {
 
 #[test]
 fn a_mounted_key_is_read_by_the_agent_and_a_passphrase_refused() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();
@@ -424,7 +477,7 @@ fn a_scan_is_read_as_data() {
 
 #[test]
 fn a_forges_greeting_tells_an_account_from_a_repository() {
-    if !there() {
+    if !openssh() {
         return;
     }
     let w = world();

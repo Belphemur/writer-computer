@@ -136,9 +136,10 @@ export const commands = {
 	serverGitView: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_view", { id }, options),
 	/**
 	 * The key and the host's keys for the repository at `url`: the server begins, and the view says
-	 * how far it is.
+	 * how far it is. `chosen`: the user confirmed this address in the form, so a key may be added there;
+	 * an address the page only has from the server is none they chose.
 	 */
-	serverGitPrepare: (id: string, url: string, key: GitKeySource, newKey: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_prepare", { id, url, key, newKey }, options),
+	serverGitPrepare: (id: string, url: string, key: GitKeySource, newKey: boolean, chosen: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_prepare", { id, url, key, newKey, chosen }, options),
 	/** Checks the access and syncs. `None`: the user did not trust the host's key, or is being asked. */
 	serverGitSetup: (id: string, setup: GitSetup, options?: InvokeOptions) => __TAURI_INVOKE<GitView | null>("plugin:server|server_git_setup", { id, setup }, options),
 	serverGitSync: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_sync", { id }, options),
@@ -147,13 +148,18 @@ export const commands = {
 	 * repository.
 	 */
 	serverGitCanAdd: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_git_can_add", { id }, options),
-	/** Adds the server's key on the forge, with the user's own login there. */
-	serverGitKeyAdd: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyAdded>("plugin:server|server_git_key_add", { id }, options),
+	/**
+	 * Adds the server's key `public_key` to the repository at `url` on the forge, with the user's own login
+	 * there. Both are what the page showed. A repository the user did not choose here is asked about.
+	 * `None`: they said no, or are being asked.
+	 */
+	serverGitKeyAdd: (id: string, url: string, publicKey: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyAdded | null>("plugin:server|server_git_key_add", { id, url, publicKey }, options),
 	/**
 	 * Once the server works with a new key, or without one: those it had are taken off the forge. The
 	 * key the user added by hand is kept on record, so that they are told of it when it is of no use.
+	 * `dismissed`: the public halves of those they were told of and need to hear no more about.
 	 */
-	serverGitTidy: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_tidy", { id }, options),
+	serverGitTidy: (id: string, dismissed: string[], options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_tidy", { id, dismissed }, options),
 	/** Unlinks the server's vault, on the user's yes. `None`: they said no, or are being asked. */
 	serverGitRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoteRemoved | null>("plugin:server|server_git_remove", { id }, options),
 };
@@ -780,6 +786,8 @@ export type GitSetup = {
 	email?: string | null,
 	/**  The fingerprints the user was shown and accepted. */
 	hostKeys?: string[],
+	/**  Nobody clicked: nothing may be asked about. */
+	byItself?: boolean,
 };
 
 /**  A server's Git with what this desktop knows about its forge. */
@@ -792,6 +800,8 @@ export type GitView = {
 	keysPage?: string | null,
 	addHint: string,
 	hostKey?: HostKeyTrust | null,
+	/**  Which of the scanned keys the forge does not publish, for `Mismatch`. */
+	unpublished: string[],
 	/**  The same repository where port 22 is closed. */
 	otherPort?: string | null,
 	/**  There are deploy keys on the forge that this server does not use any more. */
@@ -1000,6 +1010,7 @@ export type KeyAdded = {
 export type KeyLeft = {
 	line: string,
 	page?: string | null,
+	public: string,
 };
 
 /**  What to do instead. */

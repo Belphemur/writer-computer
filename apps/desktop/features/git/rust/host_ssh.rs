@@ -11,12 +11,12 @@ use crate::control::protocol::{
     HostGitStep,
 };
 use crate::features::{secrets, Host};
-use crate::git::host::ONLY_SHOWN;
+use crate::git::host::{self as engine_host, Route, ONLY_SHOWN};
 use crate::git::location::{self, Decided};
-use crate::git::remote_url::{RemoteUrl, Scheme};
+use crate::git::remote_url::{self, RemoteUrl, Scheme};
 use crate::git::ssh::{self, Key, Known, Slot};
 use crate::git::transport::{self, Access, Exec, Transport, TransportError};
-use crate::git::{config_write, sync as engine};
+use crate::git::{config_write, forge_hosts, sync as engine};
 use crate::ipc::protocol::IpcError;
 use std::path::Path;
 
@@ -27,6 +27,45 @@ pub(super) struct Way {
     /// The key of an SSH remote.
     slot: Option<Slot>,
     host_keys: Vec<String>,
+    /// This key was already seen to open this repository.
+    works: bool,
+}
+
+/// The way to a remote that worked, for when the one that was to take its place does not.
+#[derive(Debug, Clone)]
+pub(super) struct Before {
+    route: Route,
+    known: Known,
+}
+
+impl Before {
+    /// The way there is, when `next` leads to another address and this one worked.
+    pub(super) fn of(root: &Path, next: Option<&Way>) -> Option<Before> {
+        let route = engine_host::route(root)?;
+        if next?.url.text() == route.url || waits(root) {
+            return None;
+        }
+        let known = Known::read(root).ok()?;
+        Some(Before { route, known })
+    }
+
+    /// Puts it back, with everything the other way needs to be tried again. The caller holds the
+    /// repository's write lock.
+    pub(super) fn restore(&self, root: &Path) -> Result<(), TransportError> {
+        engine_host::restore(root, &self.route)?;
+        Known::update(root, |k| *k = self.known.clone()).map(drop)
+    }
+
+    /// What is said of the failure `e` of the other way.
+    pub(super) fn line(&self, e: &TransportError) -> String {
+        let kept = remote_url::display(&self.route.url);
+        format!("{}. The remote is still {kept}.", e.line)
+    }
+
+    /// Is the SSH setup that is shown still the one of `way`, whose key can be added and tried again?
+    pub(super) fn shows(&self, way: &Way) -> bool {
+        self.known.url.as_deref() == Some(way.url.text())
+    }
 }
 
 fn told(e: TransportError) -> IpcError {
@@ -83,10 +122,13 @@ pub(super) fn way(root: &Path, args: &GitSetupArgs) -> Result<Option<Way>, IpcEr
             )
         }
     };
+    let same = |r: RemoteUrl| r.scheme == Scheme::Ssh && r.repo_id() == url.repo_id();
+    let works = known.verified && known.in_use == slot && remote(root).is_some_and(same);
     let way = Way {
         url,
         slot,
         host_keys: args.host_keys.clone(),
+        works,
     };
     way.accept(known)?;
     Ok(Some(way))
@@ -109,6 +151,11 @@ impl Way {
     /// The remote is `self`'s from here on.
     pub(super) fn begin(&self, root: &Path) -> Result<(), IpcError> {
         let Some(slot) = self.slot else {
+            // the SSH setup is no longer what is asked for: it is kept until the token is seen to
+            // work, and not shown
+            if Known::read(root).is_ok_and(|k| k.url.is_some()) {
+                Known::update(root, |k| k.url = None).map_err(told)?;
+            }
             return Ok(());
         };
         let accepted = self.accept(Known::read(root).map_err(told)?)?.accepted;
@@ -117,13 +164,14 @@ impl Way {
             k.url = Some(self.url.text().to_string());
             match slot {
                 // the key there is goes on with its own repository until the new one is seen to work
-                Slot::Next => {
+                Slot::Next if k.in_use != Some(Slot::Next) => {
                     let same = k.keys.get(&Slot::Made);
                     k.verified &= same.is_some_and(|m| m.repo == self.url.repo_id());
                 }
                 slot => {
                     k.in_use = Some(slot);
-                    k.verified = false;
+                    // (a check that gets no answer says nothing against a key that worked)
+                    k.verified = self.works;
                 }
             }
         })
@@ -139,6 +187,7 @@ impl Way {
             url: remote(root)?,
             slot: known.in_use,
             host_keys: Vec::new(),
+            works: false,
         })
     }
 
@@ -187,39 +236,48 @@ impl Way {
         slot: Slot,
         exec: &Exec,
     ) -> Result<(), TransportError> {
-        // a mounted key can be anybody's own: GitHub says whose
-        let github = (crate::git::github::FORGE.accepts)(self.url.host(), None);
-        let greeted = (slot == Slot::Mounted && github)
+        // a mounted key can be anybody's own: a forge that greets says whose
+        let greets = forge_hosts::by_host(self.url.host()).is_some_and(|f| f.greets);
+        let greeted = (slot == Slot::Mounted && greets)
             .then(|| exec.ssh_greeting(root, &self.url))
             .flatten();
-        if slot == Slot::Next {
-            let store = store(host)?;
-            let key = secret(slot);
-            let new = secrets::secret_with(store, runtime::ID, key).map_err(|_| not_kept())?;
-            let new = new.ok_or_else(not_kept)?;
-            save(host, Slot::Made, new.expose())?;
-        }
         Known::update(root, |k| {
-            if let Some(next) = k.keys.remove(&Slot::Next).filter(|_| slot == Slot::Next) {
-                k.keys.insert(Slot::Made, next);
-            }
             if let Some(key) = k.keys.get_mut(&slot) {
                 key.opens_account = greeted.is_some_and(|who| !who.contains('/'));
             }
-            let slot = match slot {
-                Slot::Next => Slot::Made,
-                slot => slot,
-            };
             k.keys.retain(|s, _| *s == slot);
             k.in_use = Some(slot);
             k.verified = true;
         })?;
-        drop_secret(host, Slot::Next);
-        if slot == Slot::Mounted {
-            drop_secret(host, Slot::Made);
+        match slot {
+            Slot::Next => settle(host, root)?,
+            Slot::Mounted => {
+                drop_secret(host, Slot::Next);
+                drop_secret(host, Slot::Made);
+            }
+            Slot::Made => drop_secret(host, Slot::Next),
         }
         Ok(())
     }
+}
+
+/// The new key that took over moves to where the server's key is. Each step leaves a whole pair in use
+/// (`Known::in_use`), so one that a crash cut short is done again before the next key is made.
+fn settle(host: &dyn Host, root: &Path) -> Result<(), TransportError> {
+    if Known::read(root)?.in_use != Some(Slot::Next) {
+        return Ok(());
+    }
+    let kept = secrets::secret_with(store(host)?, runtime::ID, secret(Slot::Next));
+    let new = kept.map_err(|_| not_kept())?.ok_or_else(not_kept)?;
+    save(host, Slot::Made, new.expose())?;
+    Known::update(root, |k| {
+        if let Some(next) = k.keys.remove(&Slot::Next) {
+            k.keys.insert(Slot::Made, next);
+        }
+        k.in_use = Some(Slot::Made);
+    })?;
+    drop_secret(host, Slot::Next);
+    Ok(())
 }
 
 // ---- the store ----------------------------------------------------------------------------------
@@ -326,6 +384,7 @@ fn prepare_now(
     scanning: &dyn Fn(),
 ) -> Result<(), TransportError> {
     let (root, exec, url) = at;
+    settle(host, root)?;
     let known = Known::read(root)?;
     let key = |public| Key {
         public,
@@ -352,6 +411,11 @@ fn prepare_now(
     let mut gone = Vec::new();
     Known::update(root, |k| {
         k.url = Some(url.text().to_string());
+        if let Some((slot, new)) = &made {
+            // another file is mounted now: nothing is known of its key yet
+            let other = k.keys.get(slot).is_some_and(|was| was.public != new.public);
+            k.verified &= !(other && k.in_use == Some(*slot));
+        }
         k.keys.extend(made);
         gone.extend(k.keys.extract_if(.., |slot, key| !stays(*slot, key)));
         // what an earlier scan of another host said is not of this one
@@ -402,7 +466,7 @@ pub(super) fn status(root: &Path) -> Option<HostGitSsh> {
             Some(slot) => key(slot),
             None => key(Slot::Made).or_else(|| key(Slot::Mounted)),
         },
-        next_key: known.in_use.and_then(|used| {
+        next_key: known.in_use.filter(|s| *s != Slot::Next).and_then(|used| {
             let others = [Slot::Next, Slot::Made, Slot::Mounted];
             others.into_iter().filter(|s| *s != used).find_map(key)
         }),

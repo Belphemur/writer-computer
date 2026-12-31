@@ -5,7 +5,7 @@
 //! first version, a sync) runs on a thread of the feature's scope: a call only starts it. The engine is
 //! `crate::git::host`.
 
-use super::host_ssh::{self, Way};
+use super::host_ssh::{self, Before, Way};
 use super::runtime::{self, Needs, Vaults};
 use super::sync::{self, Mode, Ran, Skip};
 use crate::control::protocol::{
@@ -93,15 +93,16 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     let lock = v.write_lock(&root);
     let next = match lock.try_lock_for(LOCK_WAIT) {
         Some(_write) => host_ssh::way(&root, args).and_then(|way| {
+            let before = Before::of(&root, way.as_ref());
             let next = engine::setup(&root, &want).map_err(|e| refused(e.line))?;
             way.as_ref().map_or(Ok(()), |w| w.begin(&root))?;
-            Ok((next, way))
+            Ok((next, way, before))
         }),
         None => Err(not_now(Skip::Busy.line())),
     };
     v.identity.forget(&root);
-    let (next, way) = match next {
-        Ok((next, way)) if next != Next::Shown => (next, way),
+    let (next, way, before) = match next {
+        Ok((next, way, before)) if next != Next::Shown => (next, way, before),
         other => {
             v.end_sync(&label, |_| {});
             if other.is_ok() {
@@ -126,7 +127,11 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
         if !made {
             return sync::ended(host, &v, label);
         }
-        if !reached(host, &v, label, way.as_ref()) {
+        let undo = match before {
+            Some(before) => Undo::Way(Box::new(before)),
+            None => Undo::Clone,
+        };
+        if !reached(host, &v, label, way.as_ref(), undo) {
             return;
         }
         match next {
@@ -136,28 +141,62 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     })
 }
 
+/// What becomes of a setup whose remote cannot be reached.
+enum Undo {
+    /// The way that worked before it is the one again.
+    Way(Box<Before>),
+    /// A vault that was to be cloned is as it was before.
+    Clone,
+    /// The same of a clone that goes on after a start, except that it stays one, and is tried again,
+    /// when what failed passes by itself: nobody is there to set it up again.
+    CloneAgain,
+}
+
 /// Can the remote be read and written the way it was set up? When not, the sync that was begun is over,
-/// with why; and a vault that was to be cloned is as it was before.
-fn reached(host: &dyn Host, v: &Vaults, label: &str, way: Option<&Way>) -> bool {
+/// with why, and `undo` is done.
+fn reached(host: &dyn Host, v: &Vaults, label: &str, way: Option<&Way>, undo: Undo) -> bool {
     let (Some(way), Some(root)) = (way, v.root_of(label)) else {
         return true;
     };
-    let Err(e) = way.check(host, v, label, &root) else {
+    let Err(mut e) = way.check(host, v, label, &root) else {
         v.step(host, label, HostGitStep::Sync);
         return true;
     };
     log::warn!(target: "git", "git: the remote was not reached: {}", e.kind.name());
-    // (a stop of the host: the next start goes on)
-    if git::state::cloning(&root) && e.kind != transport::Kind::Cancelled {
-        let lock = v.write_lock(&root);
-        let _write = lock.lock();
-        if let Err(e) = engine::not_cloned(&root) {
-            log::warn!(target: "git", "git: a setup was not all taken back: {}", e.kind());
+    let mut kept = false;
+    let lock = v.write_lock(&root);
+    let write = lock.lock();
+    match undo {
+        Undo::Way(before) => match before.restore(&root) {
+            Ok(()) => {
+                kept = true;
+                e.line = before.line(&e);
+                if !before.shows(way) {
+                    // it is not about the way that is there
+                    e.kind = transport::Kind::Other;
+                }
+            }
+            Err(e) => {
+                log::warn!(target: "git", "git: the remote before was not put back: {}", e.kind.name())
+            }
+        },
+        _ if !git::state::cloning(&root) => {}
+        Undo::CloneAgain if engine::passes(e.kind) => v.clone_later(label),
+        // (a stop of the host: the next start goes on)
+        _ if e.kind == transport::Kind::Cancelled => {}
+        _ => {
+            if let Err(e) = engine::not_cloned(&root) {
+                log::warn!(target: "git", "git: a setup was not all taken back: {}", e.kind());
+            }
+            v.identity.forget(&root);
         }
-        v.identity.forget(&root);
     }
+    drop(write);
     let e = git::sync::Error::Transport(e);
-    let needs = sync::needs_after(&e, v.record_of(label).needs);
+    let needs = match (kept, v.record_of(label).needs) {
+        (true, before) => before,
+        (false, before) => sync::needs_after(&e, before),
+    };
     v.end_sync(label, |r| {
         r.failure = Some(sync::failure(&e));
         r.needs = needs;
@@ -193,7 +232,7 @@ pub(super) fn resume(host: &dyn Host, v: &Vaults, label: &str, root: &Path) {
     if goes_on && v.begin_sync(label) {
         let way = Way::resumed(root);
         let work = move |host: &dyn Host, label: &str| {
-            let reached = |v: Arc<Vaults>| reached(host, &v, label, way.as_ref());
+            let reached = |v: Arc<Vaults>| reached(host, &v, label, way.as_ref(), Undo::CloneAgain);
             if runtime::vaults(host).is_some_and(reached) {
                 sync::clone_again(host, label);
             }
@@ -232,6 +271,8 @@ fn remove_remote(host: &dyn Host) -> Result<(), IpcError> {
     }
     let lock = v.write_lock(&root);
     let removed = match lock.try_lock_for(LOCK_WAIT) {
+        // a key can wait for a history that is not there yet
+        Some(_write) if !location::of(&root).exists() => Ok(()),
         Some(_write) => git::config_write::remove_remote(&root, transport::REMOTE)
             .map_err(|e| refused(runtime::error_line(&e))),
         None => Err(not_now(Skip::Busy.line())),

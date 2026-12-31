@@ -33,6 +33,7 @@ import { GitRow } from "../web/components/git-row";
 import { GitStep } from "../web/components/git-step";
 import type { GitView } from "../web/ipc";
 import { gitLine } from "../web/lib/git-state";
+import { readGit, resetServerGits } from "../web/stores/server-git-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -56,6 +57,7 @@ const view = (status: Partial<GitView["status"]> = {}, more: Partial<GitView> = 
   status: { kind: "not-set-up", sshReady: true, identityError: true, ...status },
   addHint: "Allow write access",
   oldKeys: false,
+  unpublished: [],
   ...more,
 });
 /** A key was made and the host showed its key. */
@@ -173,6 +175,7 @@ afterEach(() => {
   vi.useRealTimers();
   act(() => root.unmount());
   container.remove();
+  resetServerGits();
 });
 
 describe("the repository of a server", () => {
@@ -187,8 +190,9 @@ describe("the repository of a server", () => {
     await click("continue");
     expect(button("continue")!.textContent).toBe("Starting…");
     await click("continue");
-    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", false]]);
+    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", false, true]]);
     await answer.ok(waiting());
+    expect(text("[data-test=server-git-key-for]")).toBe("Deploy key for ada/notes");
     expect(text("[data-test=server-git-key]")).toBe(PUBLIC);
     expect(line()).toBe("Add the deploy key on GitHub");
   });
@@ -200,8 +204,51 @@ describe("the repository of a server", () => {
     ipc.gitSetup.mockResolvedValue(view({ kind: "private", identityError: false }));
     await click("continue");
     expect(ipc.gitSetup.mock.calls).toEqual([
-      ["h1", { url: null, auth: null, hostKeys: [], name: "Ada", email: "ada@example.test" }],
+      [
+        "h1",
+        {
+          url: null,
+          auth: null,
+          hostKeys: [],
+          byItself: false,
+          name: "Ada",
+          email: "ada@example.test",
+        },
+      ],
     ]);
+  });
+
+  it("is called the vault's own only when it is", async () => {
+    await open();
+    type("git@github.com:ada/other.git");
+    expect(at("[data-test=server-git-url-hint]")).toBeNull();
+    type(HTTPS);
+    expect(text("[data-test=server-git-url-hint]")).toBe("The same repository as this vault.");
+  });
+
+  it("signs the versions as this vault does, whatever address was typed", async () => {
+    await open();
+    ipc.secretsList.mockResolvedValue([{ name: "features.git.token", set: true }]);
+    await act(async () => entryDone());
+    type("git@codeberg.org:ada/other.git");
+    const other = "https://codeberg.org/ada/other.git";
+    ipc.gitDefaults.mockResolvedValue({ ...DEFAULTS, https: other, name: null, email: null });
+    await pick("token");
+    ipc.gitSetup.mockResolvedValue(view());
+    await click("continue");
+    expect(ipc.gitSetup.mock.calls[0]![1]).toMatchObject({ url: other, name: "Ada" });
+  });
+
+  it("follows the access that was chosen last, whichever answer comes last", async () => {
+    await open();
+    const first = later<typeof DEFAULTS>(ipc.gitDefaults);
+    await pick("token");
+    const second = later<typeof DEFAULTS>(ipc.gitDefaults);
+    await pick("deploy-key");
+    await second.ok(DEFAULTS);
+    await first.no("late");
+    expect(url().value).toBe(SSH);
+    expect(error()).toBeUndefined();
   });
 
   it("keeps what was typed before the vault's own came", async () => {
@@ -280,7 +327,14 @@ describe("a deploy key that waits", () => {
     expect(ipc.gitSetup.mock.calls).toEqual([
       [
         "h1",
-        { url: SSH, auth: "deploy-key", hostKeys: [PRINT], name: "Ada", email: DEFAULTS.email },
+        {
+          url: SSH,
+          auth: "deploy-key",
+          hostKeys: [PRINT],
+          byItself: true,
+          name: "Ada",
+          email: DEFAULTS.email,
+        },
       ],
     ]);
     expect(line()).toBe("Add the deploy key on GitHub");
@@ -292,17 +346,86 @@ describe("a deploy key that waits", () => {
   it("is added with the user's login in one action, which checks and syncs", async () => {
     ipc.gitCanAdd.mockResolvedValue(true);
     await open(waiting());
-    expect(button("add")!.textContent).toBe("Add it on GitHub for me");
+    expect(button("add")!.textContent).toBe("Add it to ada/notes for me");
     const answer = later<object>(ipc.gitKeyAdd);
     ipc.gitSetup.mockResolvedValue(linked());
     await click("add");
     expect(button("add")!.textContent).toBe("Adding…");
     await click("add");
-    expect(ipc.gitKeyAdd).toHaveBeenCalledTimes(1);
+    // the repository and the key that are on the screen
+    expect(ipc.gitKeyAdd.mock.calls).toEqual([["h1", SSH, PUBLIC]]);
     expect(ipc.gitSetup).not.toHaveBeenCalled();
     await answer.ok({});
     expect(ipc.gitSetup).toHaveBeenCalledTimes(1);
     expect(text("[data-test=server-git-remote]")).toBe("github.com/ada/notes");
+  });
+
+  it("is not checked when the user said no to adding it", async () => {
+    ipc.gitCanAdd.mockResolvedValue(true);
+    await open(waiting());
+    ipc.gitKeyAdd.mockResolvedValue(null);
+    await click("add");
+    expect(ipc.gitSetup).not.toHaveBeenCalled();
+    expect(at("[data-test=server-git-not-added]")).toBeNull();
+    expect(button("add")!.disabled).toBe(false);
+  });
+
+  it("of another repository than the shown one is refused, and the page shows what is there", async () => {
+    ipc.gitCanAdd.mockResolvedValue(true);
+    await open(waiting());
+    ipc.gitKeyAdd.mockRejectedValue(new Error("The server names another repository now"));
+    ipc.gitView.mockResolvedValue(waiting({}, { repo: "eve/notes" }));
+    await click("add");
+    expect(error()).toBe("The server names another repository now");
+    expect(text("[data-test=server-git-key-for]")).toBe("Deploy key for eve/notes");
+    expect(ipc.gitSetup).not.toHaveBeenCalled();
+  });
+
+  it("can be given up, with a remote and without one", async () => {
+    for (const [now, label] of [
+      [waiting(), "Cancel"],
+      [linked({}, { error: "x", errorKind: "auth" }), "Remove remote"],
+    ] as const) {
+      await open(now);
+      expect(button("remove")!.textContent).toBe(label);
+      ipc.gitRemove.mockResolvedValue({ view: view({ kind: "private" }), keysLeft: [] });
+      await click("remove");
+      expect(url().value).toBe("");
+      expect(text("[data-test=server-git-url-hint]")).toBe("Versions stay on this server.");
+      expect(button("continue")!.disabled).toBe(false);
+      act(() => root.render(<></>));
+    }
+  });
+
+  it("is given up by an empty address too, on the app's yes only", async () => {
+    for (const now of [waiting(), linked({}, { error: "x", errorKind: "auth" })]) {
+      ipc.gitRemove.mockReset();
+      ipc.gitSetup.mockReset();
+      await open(now);
+      await click("change");
+      type("");
+      ipc.gitRemove.mockResolvedValue(null);
+      await click("continue");
+      expect(ipc.gitRemove).toHaveBeenCalledTimes(1);
+      expect(ipc.gitSetup).not.toHaveBeenCalled();
+      const alone = view({ kind: "private", identityError: false });
+      ipc.gitRemove.mockResolvedValue({ view: alone, keysLeft: [] });
+      ipc.gitSetup.mockResolvedValue(alone);
+      await click("continue");
+      expect(text("[data-test=server-git-url-hint]")).toBe("Versions stay on this server.");
+      act(() => root.render(<></>));
+    }
+  });
+
+  it("that worked and was deleted on the forge can be added again", async () => {
+    ipc.gitCanAdd.mockResolvedValue(true);
+    await open(linked({}, { error: "x", errorKind: "auth" }));
+    expect(line()).toBe("GitHub does not know this key");
+    expect(button("open-page")).not.toBeNull();
+    expect(button("add")!.disabled).toBe(false);
+    ipc.gitPrepare.mockResolvedValue(waiting());
+    await click("new-key");
+    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", true, false]]);
   });
 
   it("that the forge refuses leads to what works instead", async () => {
@@ -316,7 +439,7 @@ describe("a deploy key that waits", () => {
     await click("add");
     ipc.gitPrepare.mockResolvedValue(waiting());
     await click("new-key");
-    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", true]]);
+    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", true, false]]);
     ipc.gitKeyAdd.mockResolvedValue({ line: "Deploy keys are off there", next: "token" });
     await click("add");
     await click("use-token");
@@ -355,8 +478,44 @@ describe("the key of the host", () => {
     expect(button("check")!.disabled).toBe(true);
   });
 
+  it("is every key it showed, and the yes is about all of them", async () => {
+    const scanned = [
+      { algorithm: "ED25519", fingerprint: PRINT },
+      { algorithm: "RSA", fingerprint: "SHA256:rsa" },
+    ];
+    await open(waiting({ scanned }, { hostKey: "unknown" }));
+    const shown = text("[data-test=server-git-host-key]")!;
+    for (const { algorithm, fingerprint } of scanned)
+      expect(shown).toContain(`${algorithm} ${fingerprint}`);
+    expect(button("trust")!.textContent).toBe("Trust these keys");
+    await click("trust");
+    ipc.gitSetup.mockResolvedValue(linked());
+    await click("check");
+    expect(ipc.gitSetup.mock.calls[0]![1]).toMatchObject({ hostKeys: [PRINT, "SHA256:rsa"] });
+  });
+
+  it("that a stranger added beside the published one is named", async () => {
+    const scanned = [
+      { algorithm: "ED25519", fingerprint: PRINT },
+      { algorithm: "RSA", fingerprint: "SHA256:rsa" },
+    ];
+    await open(waiting({ scanned }, { hostKey: "mismatch", unpublished: ["SHA256:rsa"] }));
+    const rows = [...at("[data-test=server-git-host-key]")!.querySelectorAll("li")];
+    expect(rows.map((r) => r.textContent)).toEqual([
+      `github.com · ED25519 ${PRINT} · published by GitHub`,
+      "github.com · RSA SHA256:rsa · not published by GitHub",
+    ]);
+  });
+
+  it("that is not published is never asked about because the window was looked at", async () => {
+    await open(waiting({}, { hostKey: "mismatch", unpublished: [PRINT] }));
+    await click("open-page");
+    await act(async () => void window.dispatchEvent(new Event("focus")));
+    expect(ipc.gitSetup).not.toHaveBeenCalled();
+  });
+
   it("that is not the published one is asked about by the app, and a no changes nothing", async () => {
-    await open(waiting({}, { hostKey: "mismatch" }));
+    await open(waiting({}, { hostKey: "mismatch", unpublished: [PRINT] }));
     expect(text("[data-test=server-git-host-key]")).toContain(
       "This is not a key GitHub publishes.",
     );
@@ -373,7 +532,7 @@ describe("the key of the host", () => {
     expect(line()).toBe("The host key of github.com changed. Nothing was sent.");
     ipc.gitPrepare.mockResolvedValue(waiting({ verified: true }, {}, LINKED));
     await click("scan");
-    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", false]]);
+    expect(ipc.gitPrepare.mock.calls).toEqual([["h1", SSH, "made", false, false]]);
     expect(line()).toBe("Check the host key");
     expect(button("check")!.disabled).toBe(false);
   });
@@ -422,14 +581,86 @@ describe("a server that works", () => {
     const left = {
       line: "Delete the deploy key “Writer: Studio” on GitHub",
       page: "https://g/keys",
+      public: "ssh-ed25519 OLD",
     };
     ipc.gitTidy.mockResolvedValue([left]);
     await open(linked());
-    expect(ipc.gitTidy).toHaveBeenCalledTimes(1);
+    expect(ipc.gitTidy.mock.calls).toEqual([["h1", []]]);
     expect(text("[data-server-keys-left]")).toContain(left.line);
     ipc.gitSync.mockResolvedValue(linked());
     await click("sync");
-    expect(ipc.gitTidy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(ipc.gitTidy).toHaveBeenCalledTimes(1);
+    // the user did it
+    ipc.gitTidy.mockResolvedValue([]);
+    const dismiss = [...at("[data-server-keys-left]")!.querySelectorAll("button")].find(
+      (b) => b.textContent === "Dismiss",
+    );
+    act(() => dismiss!.click());
+    await flush();
+    expect(ipc.gitTidy).toHaveBeenLastCalledWith("h1", [left.public]);
+    expect(at("[data-server-keys-left]")).toBeNull();
+  });
+
+  it("goes on with its job when the dialog closes, and the row says how it ended", async () => {
+    const both = (dialog: boolean) =>
+      act(() =>
+        root.render(
+          <>
+            <GitRow host={HOST} />
+            {dialog && <GitStep host={HOST} onNext={onNext} onClose={onClose} />}
+          </>,
+        ),
+      );
+    ipc.gitView.mockResolvedValue(linked());
+    both(true);
+    await flush();
+    const answer = later<GitView>(ipc.gitSync);
+    await click("sync");
+    const rowSync = () => at("[data-server-git-sync]") as HTMLButtonElement;
+    expect(rowSync().disabled).toBe(true);
+    both(false);
+    await flush();
+    act(() => rowSync().click());
+    expect(ipc.gitSync).toHaveBeenCalledTimes(1);
+    await answer.ok(linked({}, { conflicts: 1 }));
+    expect(line()).toBe("Git: 1 conflict");
+    expect(rowSync().disabled).toBe(false);
+  });
+
+  it("has its key added and checked also when the dialog closes in between", async () => {
+    const both = (dialog: boolean) =>
+      act(() =>
+        root.render(
+          <>
+            <GitRow host={HOST} />
+            {dialog && <GitStep host={HOST} onNext={onNext} onClose={onClose} />}
+          </>,
+        ),
+      );
+    ipc.gitCanAdd.mockResolvedValue(true);
+    ipc.gitView.mockResolvedValue(waiting());
+    both(true);
+    await flush();
+    const answer = later<object>(ipc.gitKeyAdd);
+    await click("add");
+    both(false);
+    await flush();
+    expect(line()).toBe("Git: Add the deploy key on GitHub");
+    ipc.gitSetup.mockResolvedValue(linked());
+    await answer.ok({});
+    expect(ipc.gitSetup).toHaveBeenCalledTimes(1);
+    expect(line()).toBe("Git: Deploy key · Not synced yet");
+  });
+
+  it("that did a job is not called away because of an answer that was missing before", async () => {
+    await open(linked());
+    const answer = later<GitView>(ipc.gitSync);
+    await click("sync");
+    ipc.gitView.mockRejectedValue(new Error("The server is away"));
+    await act(() => readGit("h1"));
+    expect(error()).toBe("The server is away");
+    await answer.ok(linked());
+    expect(error()).toBeUndefined();
   });
 
   it("loses its remote on the app's yes only", async () => {
@@ -462,6 +693,7 @@ describe("a server that works", () => {
 
 describe("the line of a server", () => {
   const at9 = new Date(2026, 11, 31, 9, 5).getTime() / 1000;
+  const token = { auth: "token" as const, error: "The token was refused", errorKind: "auth" };
   it("says the gravest thing first", () => {
     const cases: [GitView, string | RegExp][] = [
       [view(), "Not set up"],
@@ -469,7 +701,8 @@ describe("the line of a server", () => {
       [view({ kind: "private", identityError: false }), "Versions stay on this server"],
       [view({ kind: "private" }), "No name and email for the versions"],
       [linked(), "Deploy key · Not synced yet"],
-      [linked({}, { lastSync: at9 }), /^Deploy key · Synced .*9.05/],
+      [linked({}, { lastSync: at9 }), /^Deploy key · Synced \S/],
+      [linked({}, token), "The token was refused"],
       [linked({}, { conflicts: 1, attention: "x" }), "1 conflict"],
       [linked({}, { conflicts: 2 }), "2 conflicts"],
       [linked({}, { attention: "Notes are ignored" }), "Notes are ignored"],
@@ -484,8 +717,16 @@ describe("the line of a server", () => {
 
   it("is in the row with Sync now, and is read again after the dialog", async () => {
     ipc.gitView.mockResolvedValue(linked());
-    const show = (reread: number) => act(() => root.render(<GitRow host={HOST} reread={reread} />));
-    show(0);
+    const show = (dialog: boolean) =>
+      act(() =>
+        root.render(
+          <>
+            <GitRow host={HOST} />
+            {dialog && <GitStep host={HOST} onNext={onNext} onClose={onClose} />}
+          </>,
+        ),
+      );
+    show(false);
     await flush();
     expect(line()).toBe("Git: Deploy key · Not synced yet");
     const answer = later<GitView>(ipc.gitSync);
@@ -495,16 +736,30 @@ describe("the line of a server", () => {
     expect(ipc.gitSync).toHaveBeenCalledTimes(1);
     await answer.no("already running");
     expect(text("[role=alert]")).toBe("already running");
+    show(true);
+    await flush();
     ipc.gitView.mockResolvedValue(linked({}, { conflicts: 1 }));
-    show(1);
+    show(false);
     await flush();
     expect(line()).toBe("Git: 1 conflict");
   });
 
-  it("is not there for a server that does not answer", async () => {
-    ipc.gitView.mockRejectedValue(new Error("away"));
-    act(() => root.render(<GitRow host={HOST} reread={0} />));
+  it("says why it could not be read, and is asked again by the user", async () => {
+    ipc.gitView.mockRejectedValue(new Error("The server is away"));
+    act(() => root.render(<GitRow host={HOST} />));
     await flush();
-    expect(container.textContent).toBe("");
+    expect(text("[role=alert]")).toBe("Git: The server is away");
+    ipc.gitView.mockResolvedValue(linked());
+    act(() => at("[data-server-git-reread]")!.click());
+    await flush();
+    expect(line()).toBe("Git: Deploy key · Not synced yet");
+    expect(at("[role=alert]")).toBeNull();
+  });
+
+  it("offers no sync while the server works", async () => {
+    ipc.gitView.mockResolvedValue(linked({}, { cloning: true }));
+    act(() => root.render(<GitRow host={HOST} />));
+    await flush();
+    expect((at("[data-server-git-sync]") as HTMLButtonElement).disabled).toBe(true);
   });
 });

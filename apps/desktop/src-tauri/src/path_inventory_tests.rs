@@ -262,7 +262,8 @@ const LOOKS: Table = &[
         "the repository and its files: what is there, how big and since when",
         &[
             ("features/git/rust/commands.rs", 1),
-            ("features/git/rust/host.rs", 3),
+            // (the fourth: is the private repository there yet)
+            ("features/git/rust/host.rs", 4),
             ("features/git/rust/runtime.rs", 4),
             ("git/guard.rs", 5),
             ("git/history.rs", 5),

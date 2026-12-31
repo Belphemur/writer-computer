@@ -20,6 +20,7 @@ const ipc = vi.hoisted(() => ({
   updateInfo: vi.fn(),
   updateHost: vi.fn(),
   listenStartProgress: vi.fn(),
+  gitView: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 
@@ -60,6 +61,7 @@ beforeEach(() => {
   serverFailures.keepOnly([]);
   serverPhases.keepOnly([]);
   ipc.setups.mockResolvedValue([]);
+  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
   ipc.listenHostsChanged.mockResolvedValue(() => {});
   ipc.testConnection.mockResolvedValue({ status: "connected", version: "0.16.0", error: null });
   ipc.listenStartProgress.mockImplementation(async (fn: typeof emit) => {

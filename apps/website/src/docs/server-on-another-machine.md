@@ -83,12 +83,12 @@ With a **deploy key**, the server makes its own key, which opens that one reposi
 
 1. Click **Continue**. Writer shows the public half of the key.
 2. Add it to the repository with write access. **Open deploy keys** opens the page. If you are signed in with `gh` or `fj` on this computer, Writer can add it for you.
-3. Check the host key. Writer says when it is one your forge publishes. If your forge publishes none, compare it yourself and click **Trust this key**.
+3. Check the host keys. Writer lists each one and says whether your forge publishes it. If your forge publishes none, compare them yourself and click **Trust this key**. If one is not among the published keys, Writer asks you before it goes on.
 4. Click **Check and sync**.
 
 The private half stays on the server. With a **token**, use one that opens only this repository.
 
-**Remove remote** stops the sync. The notes and versions stay on the server.
+**Remove remote** stops the sync and forgets the key. The notes and versions stay on the server.
 
 ## Where the data is
 

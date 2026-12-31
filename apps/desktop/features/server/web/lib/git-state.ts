@@ -9,17 +9,29 @@ export const isBusy = ({ status }: GitView) =>
 /** The key to put on the forge: the one that is to take over, else the one in use. */
 export const shownKey = ({ status }: GitView) => status.ssh?.nextKey ?? status.ssh?.key ?? null;
 
-/** There is a key that was not seen to work: it waits to be added. */
-export const keyWaits = ({ status: { ssh } }: GitView) =>
-  Boolean(ssh && (ssh.nextKey ?? (ssh.verified ? null : ssh.key)));
+/** The failures of a key that is not on the forge, or not as it has to be. */
+const REFUSED = new Set(["auth", "not-found", "read-only"]);
+
+/** A key that worked, and that the forge refuses now: somebody deleted it there. */
+const keyRefused = ({ status: { auth, errorKind } }: GitView) =>
+  auth !== "token" && REFUSED.has(errorKind ?? "");
+
+/** There is a key that was not seen to work, or does no more: it waits to be added. */
+export const keyWaits = (v: GitView) => {
+  const { ssh } = v.status;
+  return Boolean(ssh && (ssh.nextKey ?? (ssh.verified && !keyRefused(v) ? null : ssh.key)));
+};
 
 /** The host showed a key the user did not accept: nothing goes on before they looked. */
 export const hostKeyWaits = ({ status: { ssh } }: GitView) =>
   Boolean(ssh && ssh.scanned.length > 0 && !ssh.hostKeyAccepted);
 
-/** What is set up works: an older key is of no use any more. */
-export const isSettled = (v: GitView) =>
-  Boolean(v.status.remote) && !isBusy(v) && !v.status.error && !keyWaits(v) && !hostKeyWaits(v);
+/** What is set up works, or nothing is to sync: an older key is of no use any more. */
+export const isSettled = (v: GitView) => {
+  const { remote, kind, ssh, error } = v.status;
+  const alone = kind === "private" && !remote && !ssh;
+  return (Boolean(remote) || alone) && !isBusy(v) && !error && !keyWaits(v) && !hostKeyWaits(v);
+};
 
 export type GitTone = "muted" | "warning" | "danger";
 export interface GitLine {
@@ -51,10 +63,11 @@ const NOT_ADDED = new Set(["auth", "not-found"]);
 
 /** The failure, in the words of what is set up. The server's own line where nothing is known better. */
 function failure(v: GitView): GitLine | null {
-  const { error, errorKind, ssh } = v.status;
+  const { error, errorKind, ssh, auth } = v.status;
   if (!error) return null;
   const danger = (text: string, more?: string): GitLine => ({ text, tone: "danger", more });
-  if (!ssh) return danger(error);
+  // (a key can wait beside a token that is in use)
+  if (!ssh || auth === "token") return danger(error);
   switch (errorKind) {
     case "auth":
       return danger(`${v.site} does not know this key`);

@@ -5,14 +5,15 @@ use super::super::git_setup::Forges;
 use super::super::store::DeployKey;
 use super::*;
 use crate::features::scope::Spawner;
-use crate::git::deploy_keys::tests::FakeForge;
+use crate::git::deploy_keys::{self, tests::FakeForge};
+use crate::git::test_child;
 use crate::git::transport::Exec;
 use crate::test_script;
 use serde_json::Value;
 use std::sync::Arc;
 
 const PUBLIC: &str = "ssh-ed25519 AAAAC3Nz writer-server";
-const OLD: &str = "ssh-ed25519 AAAAC3Nzold writer-server";
+const OLD: &str = "ssh-ed25519 AAAAC3N0 writer-server";
 const SSH: &str = "ssh://git@forge.test:2222/ada/notes.git";
 const SENTINEL: &str = "login-of-the-user";
 const ED25519: &str = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
@@ -80,8 +81,41 @@ impl Rig {
         };
         store::keep_deploy_key(&self.m.data(), &host.host_id, key).unwrap();
         let id = self.forge.keys.lock().len() + 1;
-        let there = json!({"id": id, "key": public, "read_only": false});
+        let there = json!({"id": id, "title": title, "key": public, "read_only": false});
         self.forge.keys.lock().push(there);
+    }
+
+    /// The user chose the repository at `url` in the form.
+    fn choose(&self, url: &str) {
+        self.on_server("git.ssh.prepare", self.server_says());
+        self.prepare(url, true);
+    }
+
+    fn prepare(&self, url: &str, chosen: bool) {
+        let args =
+            json!({"id": "host-1", "url": url, "key": "made", "newKey": false, "chosen": chosen});
+        self.call("server_git_prepare", args).unwrap();
+    }
+
+    fn server_says(&self) -> Value {
+        let replies = self.m.stub.replies.lock().unwrap();
+        replies.get("git.status").cloned().unwrap()
+    }
+
+    /// "Add it for me", of what the page shows.
+    fn add(&self, url: &str, public: &str) -> Result<Value, String> {
+        let args = json!({"id": "host-1", "url": url, "publicKey": public});
+        self.call("server_git_key_add", args)
+    }
+
+    fn posts(&self) -> usize {
+        let asked = self.forge.asked();
+        asked.iter().filter(|a| a.starts_with("POST")).count()
+    }
+
+    fn tidy(&self, dismissed: &[&str]) -> Value {
+        let args = json!({"id": "host-1", "dismissed": dismissed});
+        self.call("server_git_tidy", args).unwrap()
     }
 
     fn on_forge(&self) -> Vec<String> {
@@ -90,6 +124,12 @@ impl Rig {
             .map(|k| k["key"].as_str().unwrap().to_string())
             .collect()
     }
+}
+
+/// `status` with another key of the server's.
+fn with_key(mut status: Value, public: &str) -> Value {
+    status["ssh"]["key"]["public"] = json!(public);
+    status
 }
 
 fn status(url: &str, host: &str, port: u16, verified: bool) -> Value {
@@ -105,13 +145,8 @@ fn status(url: &str, host: &str, port: u16, verified: bool) -> Value {
 }
 
 fn git(root: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{args:?}");
+    let home = tempfile::tempdir().unwrap();
+    test_child::git(&test_child::env(home.path(), &[]), root, args);
 }
 
 /// The repository offered is the one the vault in the window has, in both forms.
@@ -175,6 +210,14 @@ fn the_vaults_own_remote_is_offered() {
     let d = typed("https://git.home.test/ada/notes").unwrap();
     assert_eq!(d["ssh"], "ssh://git@git.home.test:2222/ada/notes.git");
     assert_eq!(d["deployKey"], true);
+
+    // the CLI has the login by the port of the forge's web
+    r.sign_in("git.home.test:8443");
+    let forges = crate::features::state_of::<MockRuntime, Forges>(r.m.app.handle(), "server");
+    forges.unwrap().forget();
+    let d = typed("https://git.home.test:8443/ada/notes").unwrap();
+    assert_eq!(d["deployKey"], true, "{d}");
+    assert_eq!(d["https"], "https://git.home.test:8443/ada/notes");
 }
 
 #[test]
@@ -205,12 +248,14 @@ fn a_published_host_key_is_told_from_one_that_is_not() {
 
     // accepted by the click that syncs
     r.on_server("git.setup", status(github, "github.com", 22, true));
-    let known = status(github, "github.com", 22, false);
+    let mut known = status(github, "github.com", 22, false);
     r.on_server("git.status", known.clone());
-    let setup = |keys: &[&str]| {
-        let setup = json!({"url": github, "auth": "deploy-key", "hostKeys": keys});
+    let try_setup = |keys: &[&str], by_itself: bool| {
+        let setup =
+            json!({"url": github, "auth": "deploy-key", "hostKeys": keys, "byItself": by_itself});
         r.call("server_git_setup", json!({"id": "host-1", "setup": setup}))
     };
+    let setup = |keys: &[&str]| try_setup(keys, false);
     assert_eq!(
         setup(&[ED25519]).unwrap()["status"]["ssh"]["verified"],
         true
@@ -219,20 +264,47 @@ fn a_published_host_key_is_told_from_one_that_is_not() {
     assert_eq!(sent["auth"], "deploy-key");
     assert_eq!(sent["hostKeys"], json!([ED25519]));
 
-    // one GitHub does not publish: its own list is read, then the user is asked, natively
+    // one GitHub does not publish, beside its own: GitHub's list is read, then the user is asked,
+    // natively, about the stranger and not about the genuine one
     let stranger = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let both = [ED25519, stranger];
+    known["ssh"]["scanned"] = json!([
+        {"algorithm": "ED25519", "fingerprint": ED25519},
+        {"algorithm": "RSA", "fingerprint": stranger}
+    ]);
+    let v = view(known.clone());
+    assert_eq!(
+        (&v["hostKey"], &v["unpublished"]),
+        (&json!("mismatch"), &json!([stranger]))
+    );
+    // nobody clicked: nothing is asked, and nothing sent
+    let asked = ask_in(&r.m.app, true, || {});
+    assert_eq!(try_setup(&both, true).unwrap(), Value::Null);
+    assert!(asked.messages.lock().unwrap().is_empty());
     let asked = ask_in(&r.m.app, false, || {});
-    assert_eq!(setup(&[stranger]).unwrap(), Value::Null);
+    assert_eq!(setup(&both).unwrap(), Value::Null);
     assert_eq!(
         r.sent("git.setup").len(),
         1,
         "nothing is sent without a yes"
     );
-    assert!(asked.messages.lock().unwrap()[0].contains("not a key GitHub publishes"));
+    let message = asked.messages.lock().unwrap()[0].clone();
+    assert!(message.contains("not a key GitHub publishes"), "{message}");
+    assert!(message.contains(&format!("RSA {stranger}")), "{message}");
+    assert!(!message.contains(ED25519), "{message}");
     assert_eq!(r.forge.asked(), ["GET api.github.com/meta"]);
     ask_in(&r.m.app, true, || {});
-    assert!(setup(&[stranger]).unwrap().is_object());
+    assert!(setup(&both).unwrap().is_object());
     assert_eq!(r.sent("git.setup").len(), 2);
+
+    // accepted once: these are not asked about again, others are
+    known["ssh"]["hostKeyAccepted"] = json!(true);
+    r.on_server("git.status", known);
+    let asked = ask_in(&r.m.app, false, || {});
+    assert!(setup(&both).unwrap().is_object());
+    assert!(asked.messages.lock().unwrap().is_empty());
+    assert_eq!(setup(&[stranger]).unwrap(), Value::Null);
+    assert_eq!(asked.messages.lock().unwrap().len(), 1);
 }
 
 /// A server from before SSH refuses a field it does not know.
@@ -261,7 +333,8 @@ fn the_key_is_added_with_the_users_own_login_and_no_login_reaches_the_server() {
     r.on_server("git.status", status(SSH, "forge.test", 2222, false));
     let id = json!({"id": "host-1"});
     assert_eq!(r.call("server_git_can_add", id.clone()).unwrap(), false);
-    let e = r.call("server_git_key_add", id.clone()).unwrap_err();
+    r.choose(SSH);
+    let e = r.add(SSH, PUBLIC).unwrap_err();
     assert!(e.contains("not signed in"), "{e}");
     assert!(r.recorded().is_empty());
 
@@ -269,6 +342,7 @@ fn the_key_is_added_with_the_users_own_login_and_no_login_reaches_the_server() {
     // the forge of before is remembered for a while: a new look
     let forges = crate::features::state_of::<MockRuntime, Forges>(r.m.app.handle(), "server");
     forges.unwrap().forget();
+    r.choose(SSH);
     *r.forge.admin.lock() = false;
     let mine = |forge: &FakeForge| {
         // `gh`'s kind of forge has its API on another path
@@ -280,18 +354,29 @@ fn the_key_is_added_with_the_users_own_login_and_no_login_reaches_the_server() {
     r.forge.instead.lock().clear();
     *r.forge.admin.lock() = true;
     assert_eq!(r.call("server_git_can_add", id.clone()).unwrap(), true);
-    let done = r.call("server_git_key_add", id.clone()).unwrap();
+    let done = r.add(SSH, PUBLIC).unwrap();
     assert_eq!(done, json!({"line": null, "next": null}));
     assert_eq!(r.on_forge(), [PUBLIC]);
-    assert_eq!(r.forge.keys.lock()[0]["title"], "Writer: Studio");
-    assert_eq!(r.recorded()[0].title.as_deref(), Some("Writer: Studio"));
+    let title = deploy_keys::title("Studio", PUBLIC);
+    assert_eq!(r.forge.keys.lock()[0]["title"], title);
+    assert_eq!(r.recorded()[0].title.as_ref(), Some(&title));
 
-    // refused: nothing of it is kept, and the page is told what to do instead
-    let why = json!({"message": "Deploy keys are disabled for this repository"});
+    // again, with a login that expired: that says nothing of the key that is there
     let post = "POST forge.test/api/v3/repos/ada/notes/keys";
+    r.forge.answer(post, 401, Value::Null);
+    let no = r.add(SSH, PUBLIC).unwrap();
+    assert!(no["line"].as_str().unwrap().contains("Sign in again"));
+    assert_eq!(r.recorded()[0].title.as_ref(), Some(&title));
+
+    // refused the first time: nothing of it is kept, and the page is told what to do instead
+    let data = r.m.data();
+    let host = store::find(&data, "host-1").unwrap().unwrap();
+    store::forget_deploy_key(&data, &host.host_id, PUBLIC).unwrap();
+    let why = json!({"message": "Deploy keys are disabled for this repository"});
     r.forge.keys.lock().clear();
+    r.forge.instead.lock().clear();
     r.forge.answer(post, 422, why);
-    let no = r.call("server_git_key_add", id).unwrap();
+    let no = r.add(SSH, PUBLIC).unwrap();
     assert_eq!(no["next"], "token");
     assert!(r.recorded().is_empty());
 
@@ -299,6 +384,118 @@ fn the_key_is_added_with_the_users_own_login_and_no_login_reaches_the_server() {
     assert!(!sent.contains(SENTINEL));
     let file = std::fs::read_to_string(store::path(&r.m.data())).unwrap();
     assert!(!file.contains(SENTINEL));
+}
+
+/// A write key goes where the user said, and nowhere a server says.
+#[test]
+fn a_key_is_added_only_to_the_repository_the_user_chose() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let r = Rig::new();
+    r.sign_in("forge.test");
+    r.on_server("git.status", status(SSH, "forge.test", 2222, false));
+    r.choose(SSH);
+    let other = "ssh://git@forge.test:2222/ada/diary.git";
+
+    // the server has another repository, or another key, than the page showed
+    r.on_server("git.status", status(other, "forge.test", 2222, false));
+    let e = r.add(SSH, PUBLIC).unwrap_err();
+    assert!(e.contains("another key or repository"), "{e}");
+    let swapped = with_key(status(SSH, "forge.test", 2222, false), OLD);
+    r.on_server("git.status", swapped);
+    let e = r.add(SSH, PUBLIC).unwrap_err();
+    assert!(e.contains("another key or repository"), "{e}");
+    // it named another one, and the page showed that: not the one chosen here, also when the page asks
+    // the server to scan the host again
+    r.on_server("git.status", status(other, "forge.test", 2222, false));
+    r.prepare(other, false);
+    let e = r.add(other, PUBLIC).unwrap_err();
+    assert!(e.contains("not the repository you chose"), "{e}");
+    assert_eq!((r.posts(), r.recorded().len()), (0, 0));
+
+    // nothing was chosen since the app started: the user is asked, by the repository's name
+    let forges = crate::features::state_of::<MockRuntime, Forges>(r.m.app.handle(), "server");
+    let forges = forges.unwrap();
+    forges.forget();
+    r.on_server("git.status", status(SSH, "forge.test", 2222, false));
+    let asked = ask_in(&r.m.app, false, || {});
+    assert_eq!(r.add(SSH, PUBLIC).unwrap(), Value::Null);
+    let message = asked.messages.lock().unwrap()[0].clone();
+    assert!(
+        message.contains("Add a write key to ada/notes on"),
+        "{message}"
+    );
+    assert_eq!(r.posts(), 0);
+    // what the server has is looked at again after the yes
+    let replies = r.m.stub.replies.clone();
+    ask_in(&r.m.app, true, move || {
+        let swapped = status(other, "forge.test", 2222, false);
+        replies.lock().unwrap().insert("git.status", swapped);
+    });
+    r.add(SSH, PUBLIC).unwrap_err();
+    assert_eq!(r.posts(), 0);
+    r.on_server("git.status", status(SSH, "forge.test", 2222, false));
+    let asked = ask_in(&r.m.app, true, || {});
+    assert_eq!(r.add(SSH, PUBLIC).unwrap()["line"], Value::Null);
+    assert_eq!(r.add(SSH, PUBLIC).unwrap()["line"], Value::Null);
+    assert_eq!(asked.messages.lock().unwrap().len(), 1, "asked once");
+    assert_eq!(r.on_forge(), [PUBLIC]);
+}
+
+/// Forgejo takes no second key of a title.
+#[test]
+fn a_new_key_is_added_beside_the_old_one_which_then_goes() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let r = Rig::new();
+    r.sign_in("forge.test");
+    r.on_server(
+        "git.status",
+        with_key(status(SSH, "forge.test", 2222, true), OLD),
+    );
+    r.choose(SSH);
+    assert_eq!(r.add(SSH, OLD).unwrap()["line"], Value::Null);
+    let mut both = with_key(status(SSH, "forge.test", 2222, true), OLD);
+    both["ssh"]["nextKey"] = json!({"source": "made", "public": PUBLIC, "fingerprint": "SHA256:n"});
+    r.on_server("git.status", both);
+    assert_eq!(r.add(SSH, PUBLIC).unwrap()["line"], Value::Null);
+    assert_eq!(r.on_forge(), [OLD, PUBLIC]);
+    r.on_server("git.status", status(SSH, "forge.test", 2222, true));
+    assert_eq!(r.tidy(&[]), json!([]));
+    assert_eq!(r.on_forge(), [PUBLIC]);
+}
+
+/// A key the user put on the forge themselves is never taken off it.
+#[test]
+fn a_key_added_by_hand_is_not_writers_to_remove() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let r = Rig::new();
+    r.sign_in("forge.test");
+    r.on_server("git.status", status(SSH, "forge.test", 2222, true));
+    r.choose(SSH);
+    let there = json!({"id": 1, "title": "server", "key": PUBLIC, "read_only": false});
+    r.forge.keys.lock().push(there);
+    assert_eq!(r.add(SSH, PUBLIC).unwrap()["line"], Value::Null);
+    assert_eq!(r.recorded()[0].title, None);
+    // one that cannot write stays too, and a new key is what helps
+    r.forge.keys.lock()[0]["read_only"] = json!(true);
+    let no = r.add(SSH, PUBLIC).unwrap();
+    assert_eq!(no["next"], "new-key");
+    assert!(no["line"]
+        .as_str()
+        .unwrap()
+        .contains("without write access"));
+    r.on_server(
+        "git.remote.remove",
+        json!({"kind": "private", "sshReady": true}),
+    );
+    ask_in(&r.m.app, true, || {});
+    let done = r
+        .call("server_git_remove", json!({"id": "host-1"}))
+        .unwrap();
+    assert_eq!(done["keysLeft"].as_array().unwrap().len(), 1);
+    assert_eq!(r.on_forge(), [PUBLIC]);
 }
 
 /// The old key goes once the new one works, and never before.
@@ -314,29 +511,33 @@ fn a_key_that_is_of_no_use_any_more_is_taken_off_its_forge() {
     r.on_server("git.status", status(SSH, "forge.test", 2222, false));
     let v = r.call("server_git_view", id.clone()).unwrap();
     assert_eq!(v["oldKeys"], false, "the new one is not seen to work yet");
-    assert_eq!(r.call("server_git_tidy", id.clone()).unwrap(), json!([]));
+    assert_eq!(r.tidy(&[]), json!([]));
     assert_eq!(r.on_forge(), [OLD, PUBLIC]);
 
     r.on_server("git.status", status(SSH, "forge.test", 2222, true));
-    let v = r.call("server_git_view", id.clone()).unwrap();
+    let v = r.call("server_git_view", id).unwrap();
     assert_eq!(v["oldKeys"], true);
-    assert_eq!(r.call("server_git_tidy", id.clone()).unwrap(), json!([]));
+    assert_eq!(r.tidy(&[]), json!([]));
     assert_eq!(r.on_forge(), [PUBLIC]);
     assert_eq!(r.recorded().len(), 1);
 
-    // one the user added themselves is theirs to delete, and they are told
+    // one the user added themselves is theirs to delete, and they are told until they say they know
     r.keep(OLD, None);
-    let said = r.call("server_git_tidy", id.clone()).unwrap();
-    assert_eq!(
-        said,
-        json!([{"line": "Delete the deploy key on GitHub", "page": "https://forge.test/ada/notes/settings/keys/new"}])
-    );
+    let left = json!([{
+        "line": "Delete the deploy key on GitHub",
+        "page": "https://forge.test/ada/notes/settings/keys/new",
+        "public": OLD
+    }]);
+    assert_eq!(r.tidy(&[]), left);
+    assert_eq!(r.tidy(&[]), left, "the page may have been closed before");
     assert_eq!(r.on_forge(), [PUBLIC, OLD]);
-    assert_eq!(
-        r.call("server_git_tidy", id).unwrap(),
-        json!([]),
-        "said once"
-    );
+    // (the key in use is not forgotten by a word about another)
+    assert_eq!(r.tidy(&[OLD, PUBLIC]), json!([]));
+    assert_eq!(r.recorded().len(), 1);
+    // nor is any while the vault is not open: such a server says nothing
+    r.on_server("git.status", json!({}));
+    assert_eq!(r.tidy(&[]), json!([]));
+    assert_eq!(r.recorded().len(), 1);
 }
 
 #[test]
@@ -347,7 +548,10 @@ fn a_remote_and_a_server_take_their_key_with_them_on_a_yes() {
     r.sign_in("forge.test");
     r.keep(PUBLIC, Some("Writer: Studio"));
     r.on_server("git.status", status(SSH, "forge.test", 2222, true));
-    r.on_server("git.remote.remove", json!({"sshReady": true}));
+    r.on_server(
+        "git.remote.remove",
+        json!({"kind": "private", "sshReady": true}),
+    );
     let id = json!({"id": "host-1"});
     let asked = ask_in(&r.m.app, false, || {});
     let no = r.call("server_git_remove", id.clone()).unwrap();
@@ -359,6 +563,18 @@ fn a_remote_and_a_server_take_their_key_with_them_on_a_yes() {
         message.ends_with("Its deploy key on GitHub is removed too."),
         "{message}"
     );
+
+    // another remote came while the question was open: the yes was not about that one
+    let replies = r.m.stub.replies.clone();
+    ask_in(&r.m.app, true, move || {
+        let mut other = status(SSH, "forge.test", 2222, true);
+        other["remote"] = json!("forge.test/ada/other");
+        replies.lock().unwrap().insert("git.status", other);
+    });
+    let e = r.call("server_git_remove", id.clone()).unwrap_err();
+    assert!(e.contains("another remote"), "{e}");
+    assert!(r.sent("git.remote.remove").is_empty());
+    r.on_server("git.status", status(SSH, "forge.test", 2222, true));
 
     ask_in(&r.m.app, true, || {});
     let done = r.call("server_git_remove", id.clone()).unwrap();

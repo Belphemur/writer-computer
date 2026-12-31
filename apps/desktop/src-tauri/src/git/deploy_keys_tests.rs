@@ -84,6 +84,11 @@ impl Http for FakeForge {
                     let body = json!({"message": "Validation Failed", "errors": [error]});
                     return ok(422, body);
                 }
+                // Forgejo's rule, in its words; GitHub has none
+                if keys.iter().any(|k| k["title"] == key["title"]) {
+                    let line = "A key with the same name already exists";
+                    return ok(422, json!({"message": line}));
+                }
                 key["id"] = json!(keys.len() + 100);
                 keys.push(key.clone());
                 ok(201, key)
@@ -117,6 +122,7 @@ fn at<'a>(token: &'a str) -> ForgeRepo<'a> {
 fn each_forge_has_its_own_address() {
     let api = |id: &str, host: &str| (super::super::forge::by_id(id).unwrap().api)(host);
     assert_eq!(api("gh", "github.com"), "https://api.github.com");
+    assert_eq!(api("gh", "gist.github.com"), "https://api.github.com");
     assert_eq!(api("gh", "acme.ghe.com"), "https://api.acme.ghe.com");
     assert_eq!(api("gh", "git.acme.test"), "https://git.acme.test/api/v3");
     assert_eq!(api("fj", "codeberg.org"), "https://codeberg.org/api/v1");
@@ -136,33 +142,81 @@ fn a_key_is_added_with_write_access_and_taken_away() {
         let other = json!({"id": n, "key": format!("ssh-ed25519 AAAA{n}"), "read_only": false});
         forge.keys.lock().push(other);
     }
-    add(&forge, &at, "Writer: Studio", PUBLIC).unwrap();
+    let mine = title("Studio", PUBLIC);
+    assert_eq!(add(&forge, &at, &mine, PUBLIC), Ok(Owner::Writer));
     {
         let keys = forge.keys.lock();
         let made = keys.last().unwrap();
-        assert_eq!(made["title"], "Writer: Studio");
+        assert_eq!(made["title"], mine);
         assert_eq!(made["key"], PUBLIC.trim());
         assert_eq!(made["read_only"], false);
     }
     // again: it is there, on a later page
-    add(&forge, &at, "Writer: Studio", PUBLIC).unwrap();
-    assert_eq!(forge.keys.lock().len(), 5);
-    // and one that cannot write is made anew
-    forge.keys.lock().last_mut().unwrap()["read_only"] = json!(true);
-    add(&forge, &at, "Writer: Studio", PUBLIC).unwrap();
-    assert_eq!(forge.keys.lock().last().unwrap()["read_only"], false);
+    assert_eq!(add(&forge, &at, &mine, PUBLIC), Ok(Owner::Writer));
     assert_eq!(forge.keys.lock().len(), 5);
 
     // the forge keeps it without its comment
     forge.keys.lock().last_mut().unwrap()["key"] = json!("ssh-ed25519 AAAAC3Nz");
-    remove(&forge, &at, PUBLIC).unwrap();
+    assert_eq!(remove(&forge, &at, &mine, PUBLIC), Ok(Owner::Writer));
     assert_eq!(forge.keys.lock().len(), 4);
-    remove(&forge, &at, PUBLIC).unwrap();
-    assert_eq!(forge.keys.lock().len(), 4, "a key that is gone is done");
+    let gone = remove(&forge, &at, &mine, PUBLIC);
+    assert_eq!(gone, Ok(Owner::Writer), "a key that is gone is done");
+    assert_eq!(forge.keys.lock().len(), 4);
     let asked = forge.asked.lock();
     assert!(asked
         .iter()
         .all(|(_, token)| token.as_deref() == Some("tok")));
+}
+
+/// Writer takes away what it added, and nothing else.
+#[test]
+fn a_key_somebody_added_by_hand_stays_theirs() {
+    let forge = FakeForge::default();
+    let at = at("tok");
+    let mine = title("Studio", PUBLIC);
+    let by_hand = json!({"id": 1, "title": "server", "key": PUBLIC.trim(), "read_only": false});
+    forge.keys.lock().push(by_hand);
+    assert_eq!(add(&forge, &at, &mine, PUBLIC), Ok(Owner::User));
+    assert_eq!(remove(&forge, &at, &mine, PUBLIC), Ok(Owner::User));
+    assert_eq!(forge.keys.lock().len(), 1);
+    // also one that cannot write: it is not taken away to make room
+    forge.keys.lock()[0]["read_only"] = json!(true);
+    let e = add(&forge, &at, &mine, PUBLIC).unwrap_err();
+    assert_eq!(at.line(&e), "This key is on ada/notes without write access");
+    assert_eq!(forge.keys.lock().len(), 1);
+    let asked = forge.asked().join("\n");
+    assert!(!asked.contains("DELETE"), "{asked}");
+}
+
+#[test]
+fn a_title_is_of_one_key() {
+    let other = "ssh-ed25519 AAAAC3N0 writer-server";
+    let (a, b) = (title("Studio", PUBLIC), title("Studio", other));
+    assert!(
+        a.starts_with("Writer: Studio (") && a.ends_with(')') && a.len() == 25,
+        "{a}"
+    );
+    assert_ne!(a, b);
+    let forge = FakeForge::default();
+    let at = at("tok");
+    add(&forge, &at, &a, PUBLIC).unwrap();
+    // Forgejo refuses a second key of a title, and that is not "used elsewhere"
+    let e = add(&forge, &at, &a, other).unwrap_err();
+    assert!(matches!(&e, KeyError::Other(why) if why.contains("same name")));
+    assert_eq!(add(&forge, &at, &b, other), Ok(Owner::Writer));
+}
+
+#[test]
+fn a_list_that_is_too_long_to_read_is_not_a_key_that_is_gone() {
+    let forge = FakeForge::default();
+    for n in 0..MAX_PAGES * 2 {
+        forge
+            .keys
+            .lock()
+            .push(json!({"id": n, "key": format!("ssh-ed25519 AAAA{n}")}));
+    }
+    let gone = remove(&forge, &at("tok"), "Writer: Studio", PUBLIC);
+    assert_eq!(gone, Err(KeyError::Other(TOO_MANY.into())));
 }
 
 #[test]
@@ -201,8 +255,9 @@ fn each_refusal_has_its_line() {
     );
 }
 
-#[test]
-fn a_login_goes_over_https_only() {
+#[tokio::test]
+async fn a_login_goes_over_https_only() {
     let request = Request::get("http://forge.test/api/v1".into());
-    assert_eq!(Net.send(&request).err().unwrap(), "not an https address");
+    let refused = send(&request).await.err().unwrap();
+    assert_eq!(refused, "not an https address");
 }

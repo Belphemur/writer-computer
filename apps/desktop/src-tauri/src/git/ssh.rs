@@ -3,12 +3,19 @@
 //! accepted, and the `ssh` that one `git` call runs with. A desktop has none of this: there SSH is the
 //! user's own setup, untouched. Tauri-free.
 //!
-//! **The private half is never in a file somebody could find.** A made key is in the host's secret store
-//! ([`Slot::secret`]), a mounted one in this process's memory ([`mount`]). For one call it is given to an
-//! `ssh-agent` of that call on standard input ([`Agent`]), which `ssh` is told of by name
-//! (`IdentityAgent`) and nothing else is; the agent ends with the call, also when that fails, is cut
-//! short, or the feature stops, and forgets the key by itself should this process be killed. Making a key
-//! needs a file for an instant ([`make_key`]): in a closed folder in memory where the system has one.
+//! **Where the private half is.** A made key is in the host's secret store ([`Slot::secret`]), a mounted
+//! one in this process's memory ([`mount`]). For one call it is given to an `ssh-agent` of that call on
+//! standard input ([`Agent`]), which `ssh` is told of by name (`IdentityAgent`) and nothing else is; the
+//! agent ends with the call, also when that fails, is cut short, or the feature stops, and forgets the
+//! key by itself should this process be killed. Making a key needs a file for an instant ([`make_key`]):
+//! `ssh-keygen` writes it with mode 0600 into a closed folder of `/dev/shm`, which is in memory and on no
+//! disk, and a Linux host without one makes no key ([`key_folder`]).
+//!
+//! **Who can still reach it.** Other users of the machine cannot: on the server image the agents are one
+//! (`spawn_identity.rs`). A process of the *same* user can, while a call runs: it may read that file, the
+//! pipe to `ssh-add`, or ask the agent at its socket to sign. The agents of a host started by hand run as
+//! its own user, so there none of this keeps the key from them; what limits the harm is that the key
+//! opens one repository.
 //!
 //! **What is kept beside the repository is public** ([`Known`], `ssh.json`): the public halves, the last
 //! scan of the host's keys, the ones the user accepted, and whether the key was seen to read and write.
@@ -78,6 +85,7 @@ const FILE: &str = "ssh.json";
 pub const NO_SSH: &str = "This server has no SSH client. Update it.";
 pub const NO_KEY_FILE: &str = "This server has no key file";
 const NO_KEY: &str = "Make the deploy key first";
+const NO_MEMORY_DIR: &str = "The server cannot make a key: /dev/shm is not in memory";
 pub const HOST_CHANGED: &str = "The host key changed. Check again.";
 
 /// Which key.
@@ -103,6 +111,12 @@ impl Slot {
     }
 }
 
+/// The fingerprint of the public key `line` (`ssh-ed25519 AAAA...`).
+pub fn public_fingerprint(line: &str) -> String {
+    let blob = line.split_whitespace().nth(1).unwrap_or("");
+    fingerprint(&STANDARD.decode(blob).unwrap_or_default())
+}
+
 /// The public half of a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Key {
@@ -117,8 +131,7 @@ pub struct Key {
 
 impl Key {
     pub fn fingerprint(&self) -> String {
-        let blob = self.public.split_whitespace().nth(1).unwrap_or("");
-        fingerprint(&STANDARD.decode(blob).unwrap_or_default())
+        public_fingerprint(&self.public)
     }
 }
 
@@ -188,7 +201,8 @@ pub struct Known {
     pub keys: BTreeMap<Slot, Key>,
     pub scanned: Option<HostKeys>,
     pub accepted: Option<HostKeys>,
-    /// The key the remote is reached with: `Made` or `Mounted`.
+    /// The key the remote is reached with: `Made` or `Mounted`. (`Next` while the store is being told
+    /// that it took over, so that the public and the private half in use are always of one pair.)
     pub in_use: Option<Slot>,
     /// It was seen to read and to write.
     pub verified: bool,
@@ -231,7 +245,8 @@ impl Known {
         scanned.is_none_or(|s| s.keys.iter().all(|k| accepted.keys.contains(k)))
     }
 
-    /// Takes the keys of the last scan as `url`'s host's: exactly those with `fingerprints`.
+    /// Takes the keys of the last scan as `url`'s host's. `fingerprints` are the ones the user was
+    /// shown: they must be all of the scan's and no other, so nothing is accepted that nobody saw.
     pub fn accept(
         &mut self,
         url: &RemoteUrl,
@@ -569,28 +584,39 @@ fn command(
 
 // ---- making and reading keys --------------------------------------------------------------------
 
-/// A folder that is in memory only, where the system has one: what is written there and removed is on
-/// no disk.
-fn memory_dir() -> PathBuf {
+/// The folder that is in memory only, `None` where the system has none.
+fn memory_dir() -> Option<&'static Path> {
     #[cfg(target_os = "linux")]
     {
-        let shm = Path::new("/dev/shm");
         // SAFETY: a NUL-terminated path, and a struct the call fills when it answers 0.
         let in_memory = unsafe {
             let mut stat: libc::statfs = std::mem::zeroed();
-            libc::statfs(c"/dev/shm".as_ptr(), &mut stat) == 0
-                && stat.f_type as i64 == libc::TMPFS_MAGIC as i64
+            libc::statfs(c"/dev/shm".as_ptr(), &mut stat) == 0 && stat.f_type == libc::TMPFS_MAGIC
         };
-        if in_memory {
-            return shm.to_path_buf();
+        in_memory.then_some(Path::new("/dev/shm"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Where a key is a file for an instant: in `memory`, where what is written and removed is on no disk.
+/// `needed`: without it there is no key at all. That is a server, which runs on Linux; a host on a Mac
+/// is somebody trying it out, and has no such folder.
+fn key_folder(memory: Option<&Path>, needed: bool) -> Result<PathBuf, TransportError> {
+    match memory {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None if needed => Err(TransportError::line(NO_MEMORY_DIR)),
+        None => {
+            log::warn!(target: "git", "git: this system has no folder in memory: a new key is on the disk while it is made");
+            Ok(std::env::temp_dir())
         }
     }
-    std::env::temp_dir()
 }
 
 /// A new key: its private half, for the store, and its public one.
 pub fn make_key(exec: &Exec, root: &Path) -> Result<(String, String), TransportError> {
-    let dir = Closed::new(&memory_dir()).map_err(local)?;
+    let within = key_folder(memory_dir(), cfg!(target_os = "linux"))?;
+    let dir = Closed::new(&within).map_err(local)?;
     let file = dir.0.join("key");
     let mut cmd = exec.host_tool(
         root,
@@ -684,7 +710,7 @@ fn host_keys(said: &str) -> Vec<HostKey> {
         }
     }
     keys.truncate(MAX_HOST_KEYS);
-    // the one that is shown comes first
+
     keys.sort_by_key(|k| (k.algorithm() != "ED25519", k.kind.clone()));
     keys
 }

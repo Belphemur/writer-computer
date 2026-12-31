@@ -208,20 +208,31 @@ impl Exec {
         )
     }
 
-    /// Where a headless host looks for `git` and `git-lfs`: the folders of its own `PATH` and the
-    /// system's, each one only its owner may write, and that owner is this user or root. The agent
-    /// is another user of the machine and has a folder of programs there too (its home's `bin`, the
-    /// vault at `root`): a `git` it puts in one is never the one that runs.
+    /// Where a headless host looks for `git`, `git-lfs` and OpenSSH's programs: the system's folders,
+    /// then those of its own `PATH`, each one root's and written by nobody else. The agents of a host
+    /// started by hand run as its own user (on the image they are another), so a folder of that user
+    /// (its home's `bin`, the vault at `root`) is one they can put a `git` in, and is not searched. Only a runner that is not a
+    /// host's takes such a folder, after all the others: there the user is alone, and Homebrew's
+    /// folders are theirs.
     fn host_dirs(&self, root: Option<&Path>) -> Vec<PathBuf> {
         let path = self.var("PATH").unwrap_or_default();
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(&path)
-            .chain(SYSTEM_DIRS.map(PathBuf::from))
-            .filter(|d| {
-                d.is_absolute() && root.is_none_or(|r| !d.starts_with(r)) && nobody_elses(d)
-            })
+        let mut all: Vec<PathBuf> = SYSTEM_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .chain(std::env::split_paths(&path))
+            .filter(|d| d.is_absolute() && root.is_none_or(|r| !d.starts_with(r)))
             .collect();
         let mut seen = std::collections::HashSet::new();
-        dirs.retain(|d| seen.insert(d.clone()));
+        all.retain(|d| seen.insert(d.clone()));
+        let (mut dirs, others): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|d| only_written_by(d, ROOT));
+        if self.kind == HostKind::Desktop {
+            dirs.extend(
+                others
+                    .into_iter()
+                    .filter(|d| only_written_by(d, this_user())),
+            );
+        }
         dirs
     }
 
@@ -354,7 +365,7 @@ impl Exec {
     }
 
     /// Where the program `name` of a headless host is, by the rule of [`Exec::host_dirs`].
-    pub(super) fn host_program(&self, root: &Path, name: &str) -> Option<PathBuf> {
+    pub(crate) fn host_program(&self, root: &Path, name: &str) -> Option<PathBuf> {
         crate::plugin_env::which_in(name, &self.host_path(root))
             .ok()
             .flatten()
@@ -590,9 +601,11 @@ impl Exec {
 
     /// [`Exec::run_git`] on a headless host: the same checks whether Writer has a login or not, since
     /// nothing there is anybody's own setup. The remote must be one a host talks to
-    /// ([`RemoteUrl::for_server`]) as git itself will use it, for both directions the same way, and the
-    /// configuration must run nothing. Over SSH the call has an agent of its own ([`ssh::Session`]),
-    /// started when everything else is ready.
+    /// ([`RemoteUrl::for_server`]) as git itself will use it, the one address for both directions (git
+    /// pushes to every `pushurl` there is), and the configuration must run nothing. Over SSH the call has
+    /// an agent of its own ([`ssh::Session`]), started when everything else is ready; the configuration
+    /// is looked at again right before `git` starts, since that took a while. (What changes after that is
+    /// read by `git`, whose `ssh` still knows only the accepted host and has the one repository's key.)
     fn run_host_git(
         &self,
         root: &Path,
@@ -605,24 +618,32 @@ impl Exec {
             .map_err(|e| config_error(root, &e))?;
         let mut over: Option<RemoteUrl> = None;
         for direction in [
-            &["remote", "get-url", REMOTE][..],
-            &["remote", "get-url", "--push", REMOTE][..],
+            &["remote", "get-url", "--all", REMOTE][..],
+            &["remote", "get-url", "--push", "--all", REMOTE][..],
         ] {
             let out = self.probe(root, helper, direction)?;
             if !out.ok() {
                 return Err(TransportError::new(Kind::Other, "No remote", String::new()));
             }
-            let url = check_host_url(root, out.stdout.trim())?;
-            if over.as_ref().is_some_and(|o| o.scheme != url.scheme) {
-                return Err(TransportError::line(remote_url::SERVER_TAKES));
+            for line in out.stdout.lines() {
+                let url = check_host_url(root, line.trim())?;
+                if over.as_ref().is_some_and(|o| *o != url) {
+                    return Err(TransportError::line(TWO_ADDRESSES));
+                }
+                over.get_or_insert(url);
             }
-            over.get_or_insert(url);
         }
+        let url =
+            over.ok_or_else(|| TransportError::new(Kind::Other, "No remote", String::new()))?;
         let watched = self.checked_config(root, helper, args)?;
-        if let Some(url) = over.filter(|o| o.scheme == Scheme::Ssh) {
+        if url.scheme == Scheme::Ssh {
             let mut cmd = self.git(root, None, args);
             let what = describe(&cmd);
             let _session = self.ssh_session(root, &url, timeout, Some(&mut cmd))?;
+            if !watched.unchanged() {
+                let line = guard::refusal_line("config changed");
+                return Err(TransportError::line(&line));
+            }
             return self.run_named(&what, cmd, timeout, None).map_err(run_error);
         }
         let cmd = self.git(root, helper, args);
@@ -681,7 +702,8 @@ impl Exec {
     ) -> Result<Output, TransportError> {
         let cmd = self.git(root, helper, args);
         let what = describe(&cmd);
-        let timeout = self.budget(QUICK_TIMEOUT).map_err(run_error)?;
+        let limit = crate::process_run::answer_limit(QUICK_TIMEOUT);
+        let timeout = self.budget(limit).map_err(run_error)?;
         let started = Instant::now();
         let result = run_bounded(
             &self.spawner,
@@ -933,20 +955,31 @@ fn log_call(what: &str, took: Duration, result: &Result<Output, RunError>) {
 /// The system dirs a child's `PATH` keeps last ([`join_path`]).
 const SYSTEM_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
 
-/// Is `dir` a folder that only this user or root may put a program in?
-fn nobody_elses(dir: &Path) -> bool {
+const ROOT: u32 = 0;
+
+fn this_user() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    #[cfg(unix)]
+    return unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    ROOT
+}
+
+/// Is `dir` a folder of `user` that nobody else (but root) may put a program in?
+fn only_written_by(dir: &Path, user: u32) -> bool {
     let Ok(meta) = std::fs::metadata(dir) else {
         return false;
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid` has no preconditions.
-        let owned = meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() };
-        meta.is_dir() && owned && meta.mode() & 0o022 == 0
+        meta.is_dir() && meta.uid() == user && meta.mode() & 0o022 == 0
     }
     #[cfg(not(unix))]
-    meta.is_dir()
+    {
+        let _ = user;
+        meta.is_dir()
+    }
 }
 
 fn join_path(prefix: &[PathBuf], dirs: Vec<PathBuf>, system: bool) -> std::ffi::OsString {
@@ -1334,6 +1367,9 @@ pub enum Access {
     Write,
 }
 
+/// The line for a remote that is read at one address and written at another, or at several.
+pub(super) const TWO_ADDRESSES: &str =
+    "This remote has two addresses. Remove it and set it up again.";
 /// How long each of them has.
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// The branch the check says it would push; it never does.
@@ -1357,7 +1393,8 @@ impl Transport<'_> {
             .map_err(failed)?;
         let commit = repo.write_empty_commit().map_err(failed)?;
         let spec = format!("{commit}:{ACCESS_REF}");
-        let args = ["push", "--dry-run", "--porcelain", REMOTE, &spec];
+        // (forced: a branch of this name that is there says nothing about the key)
+        let args = ["push", "--dry-run", "--force", "--porcelain", REMOTE, &spec];
         let out = self.run(&args, ACCESS_TIMEOUT)?;
         match out.ok() {
             true => Ok(()),

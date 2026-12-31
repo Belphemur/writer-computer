@@ -193,17 +193,17 @@ impl RemoteUrl {
         path.strip_suffix(SUFFIX).unwrap_or(path)
     }
 
-    /// The repository, however its URL is written.
+    /// The repository of an SSH address, however it is written. The port is part of it: another one can
+    /// be another forge.
     pub fn repo_id(&self) -> String {
-        format!("{}/{}", self.host(), self.repo_path())
+        format!("{}:{}/{}", self.host(), self.ssh_port(), self.repo_path())
     }
 
     /// Owner and repository of a URL that names just these.
     pub fn owner_repo(&self) -> Option<(&str, &str)> {
         let (owner, repo) = self.repo_path().split_once('/')?;
         let plain = |s: &str| {
-            !s.is_empty()
-                && !s.starts_with('.')
+            !matches!(s, "" | "." | "..")
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         };
@@ -222,8 +222,13 @@ impl RemoteUrl {
     pub fn as_https(&self) -> String {
         match self.scheme {
             Scheme::Https => format!("https://{}{}", self.authority, self.path),
-            _ => format!("https://{}/{}.git", self.host(), self.repo_path()),
+            _ => self.https_at(self.host()),
         }
+    }
+
+    /// The same repository over `https` on the host `web`.
+    pub fn https_at(&self, web: &str) -> String {
+        format!("https://{web}/{}.git", self.repo_path())
     }
 
     /// A short, display-safe name: host and path, no scheme and no user.
@@ -237,10 +242,12 @@ impl RemoteUrl {
     }
 
     /// The LFS server of an HTTPS remote, derived the way git-lfs derives it
-    /// (`<remote>.git/info/lfs`). SSH remotes authenticate through `git-lfs-authenticate` and `file://`
-    /// ones use git-lfs's own local transfer: neither gets an endpoint pinned on a desktop.
+    /// (`<remote>.git/info/lfs`), without the login the URL may have: it becomes an argument, which
+    /// every user of the machine can read. SSH remotes authenticate through `git-lfs-authenticate` and
+    /// `file://` ones use git-lfs's own local transfer: neither gets an endpoint pinned on a desktop.
     pub fn lfs_endpoint(&self) -> Option<String> {
-        let url = self.text.trim_end_matches('/');
+        let url = self.as_https();
+        let url = url.trim_end_matches('/');
         (self.scheme == Scheme::Https).then(|| match url.ends_with(SUFFIX) {
             true => format!("{url}/info/lfs"),
             false => format!("{url}.git/info/lfs"),

@@ -62,6 +62,20 @@ pub(crate) fn installed(program: &str) -> bool {
     on_path(program).is_some()
 }
 
+/// Are OpenSSH's programs here, for a test of a server's own SSH? A test on a computer without them has
+/// nothing to do; on CI that would be a test that passes and looks at nothing, so there it fails.
+pub(crate) fn openssh() -> bool {
+    let missing: Vec<&str> = ["ssh-keygen", "ssh-agent", "ssh-add"]
+        .into_iter()
+        .filter(|p| !installed(p))
+        .collect();
+    assert!(
+        missing.is_empty() || std::env::var_os("CI").is_none(),
+        "CI has no {missing:?}: these tests must not be skipped there"
+    );
+    missing.is_empty()
+}
+
 fn on_path(program: &str) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
     crate::plugin_env::which_in(program, &dirs).unwrap()

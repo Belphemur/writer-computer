@@ -12,6 +12,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY: usize = 1 << 20;
 /// How many pages of keys are read. A forge gives 30 to 100 on one.
 const MAX_PAGES: u32 = 10;
+const TOO_MANY: &str = "it has too many deploy keys to look through";
 
 /// One bounded request to a forge, so that tests give one of their own.
 pub trait Http: Send + Sync {
@@ -43,16 +44,9 @@ pub struct Reply {
     pub body: Value,
 }
 
-/// The network. No redirect is followed: it would carry the login somewhere else.
-pub struct Net;
-
-impl Http for Net {
-    fn send(&self, request: &Request<'_>) -> Result<Reply, String> {
-        tauri::async_runtime::block_on(send(request))
-    }
-}
-
-async fn send(request: &Request<'_>) -> Result<Reply, String> {
+/// The request over the network, for the [`Http`] of whoever has a runtime to wait for it on. No
+/// redirect is followed: it would carry the login somewhere else.
+pub async fn send(request: &Request<'_>) -> Result<Reply, String> {
     if !request.url.starts_with("https:") {
         return Err("not an https address".into());
     }
@@ -121,6 +115,8 @@ pub enum KeyError {
     Disallowed,
     /// The key opens another repository.
     UsedElsewhere,
+    /// Somebody added it here without write access. It is theirs, so it stays.
+    ReadOnly,
     SignIn,
     /// Anything else, with the forge's own words.
     Other(String),
@@ -164,6 +160,10 @@ impl ForgeRepo<'_> {
                 "This organization does not allow deploy keys. Use a token.".into()
             }
             KeyError::UsedElsewhere => "This key is used on another repository".into(),
+            KeyError::ReadOnly => format!(
+                "This key is on {}/{} without write access",
+                self.owner, self.repo
+            ),
             KeyError::SignIn => format!("Sign in again: {}", self.forge.login),
             KeyError::Other(why) if why.is_empty() => {
                 format!("{} did not add the key", self.site)
@@ -189,6 +189,7 @@ pub fn look(http: &dyn Http, at: &ForgeRepo<'_>) -> Result<RepoFacts, KeyError> 
 struct Listed {
     id: u64,
     read_only: bool,
+    title: String,
 }
 
 /// The key `public` as the forge has it here.
@@ -208,26 +209,51 @@ fn listed(http: &dyn Http, at: &ForgeRepo<'_>, public: &str) -> Result<Option<Li
             let id = found["id"].as_u64();
             return id
                 .map(|id| {
-                    let read_only = found["read_only"] != false;
-                    Some(Listed { id, read_only })
+                    Some(Listed {
+                        id,
+                        read_only: found["read_only"] != false,
+                        title: found["title"].as_str().unwrap_or("").to_string(),
+                    })
                 })
                 .ok_or(KeyError::Other(String::new()));
         }
         if keys.is_empty() {
-            break;
+            return Ok(None);
         }
     }
-    Ok(None)
+    // not found is not gone: it may be on the next one
+    Err(KeyError::Other(TOO_MANY.into()))
 }
 
-/// Adds the key with write access. Repeating it is safe: one that is there and can write is a
-/// success, and one that cannot is taken away and added again.
-pub fn add(http: &dyn Http, at: &ForgeRepo<'_>, title: &str, public: &str) -> Result<(), KeyError> {
+/// Whose a key on the forge is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// Writer added it: it has the title Writer gives this one key.
+    Writer,
+    /// It was there before, by somebody's hand.
+    User,
+}
+
+/// The title of a server's key: of this one alone, since Forgejo takes no second key of a title, and
+/// since it is how Writer knows its own again.
+pub fn title(server: &str, public: &str) -> String {
+    let print = super::ssh::public_fingerprint(public);
+    let short: String = print.chars().skip("SHA256:".len()).take(8).collect();
+    format!("Writer: {server} ({short})")
+}
+
+/// Adds the key with write access and says whose it is. Repeating it is safe: one that is there and can
+/// write is a success, and one that cannot is left alone.
+pub fn add(
+    http: &dyn Http,
+    at: &ForgeRepo<'_>,
+    title: &str,
+    public: &str,
+) -> Result<Owner, KeyError> {
     let body = json!({"title": title, "key": public.trim(), "read_only": false});
-    let post = || at.call(http, "POST", "/keys", Some(body.clone()));
-    let reply = post()?;
+    let reply = at.call(http, "POST", "/keys", Some(body))?;
     if reply.status == 201 {
-        return Ok(());
+        return Ok(Owner::Writer);
     }
     let why = refusal(&reply);
     if reply.status != 422 {
@@ -235,23 +261,25 @@ pub fn add(http: &dyn Http, at: &ForgeRepo<'_>, title: &str, public: &str) -> Re
     }
     match listed(http, at, public)? {
         None => Err(why),
-        Some(there) if !there.read_only => Ok(()),
-        Some(there) => {
-            delete(http, at, there.id)?;
-            let again = post()?;
-            match again.status {
-                201 => Ok(()),
-                _ => Err(refusal(&again)),
-            }
-        }
+        Some(there) if there.read_only => Err(KeyError::ReadOnly),
+        // (an answer of before that got lost)
+        Some(there) if there.title == title => Ok(Owner::Writer),
+        Some(_) => Ok(Owner::User),
     }
 }
 
-/// Takes the key away; one that is not there is gone already.
-pub fn remove(http: &dyn Http, at: &ForgeRepo<'_>, public: &str) -> Result<(), KeyError> {
+/// Takes the key away that Writer added as `title`; one that is not there is gone already. `User`: it
+/// is there by somebody's hand, and stays.
+pub fn remove(
+    http: &dyn Http,
+    at: &ForgeRepo<'_>,
+    title: &str,
+    public: &str,
+) -> Result<Owner, KeyError> {
     match listed(http, at, public)? {
-        None => Ok(()),
-        Some(there) => delete(http, at, there.id),
+        Some(there) if there.title != title => Ok(Owner::User),
+        Some(there) => delete(http, at, there.id).map(|()| Owner::Writer),
+        None => Ok(Owner::Writer),
     }
 }
 
@@ -292,7 +320,9 @@ fn refusal(reply: &Reply) -> KeyError {
     ]) {
         return KeyError::Disallowed;
     }
-    if says(&["already in use", "has been used", "already been used"]) {
+    // (Forgejo says the same of a title)
+    let of_the_key = !says(&["title", "same name"]);
+    if of_the_key && says(&["already in use", "has been used", "already been used"]) {
         return KeyError::UsedElsewhere;
     }
     // the most particular of its words, on one line

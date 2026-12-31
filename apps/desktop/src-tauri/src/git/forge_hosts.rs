@@ -1,8 +1,8 @@
-//! What the desktop knows of the forges by their host: the name to show, the page of a repository's
-//! deploy keys, the words for adding one, and the host keys the forge publishes
+//! What Writer knows of the forges by their host: which hosts are a forge's, the name to show, the
+//! page of a repository's deploy keys, the words for adding one, and the host keys the forge publishes
 //! (`forge_hosts.json`, read on the day it names and compared by
-//! `scripts/check-forge-host-keys.py`). Only the desktop compares: an old server never decides with
-//! an old list (ADR 2026-12-30, "sync a server's vault over SSH").
+//! `scripts/check-forge-host-keys.py`). Only the desktop compares host keys: an old server never
+//! decides with an old list (ADR 2026-12-30, "sync a server's vault over SSH").
 
 use super::deploy_keys::{Http, Request};
 use super::forge::{self, Forge};
@@ -29,11 +29,15 @@ pub struct Known {
     /// The [`Forge`] whose login opens it.
     cli: Option<String>,
     hosts: Vec<String>,
-    /// How its other hosts end.
-    suffix: Option<String>,
+    /// How its other hosts end, each with where the API of such a host is (`{host}`: the host).
+    #[serde(default)]
+    domains: BTreeMap<String, String>,
     /// Hosts that only answer SSH, with the one they are of.
     #[serde(default)]
     ssh: BTreeMap<String, String>,
+    /// It greets a key by the name of its account or repository.
+    #[serde(default)]
+    pub greets: bool,
     /// The deploy keys' page, after `https://<host>/<owner>/<repo>/`.
     page: String,
     add_hint: Option<String>,
@@ -61,14 +65,14 @@ static FILE: LazyLock<File> = LazyLock::new(|| {
 });
 
 /// What the scanned keys of a host are to the desktop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {
     /// Each is one the forge publishes.
     Published,
     /// Nobody Writer knows publishes this host's keys.
     Unknown,
-    /// The forge publishes its keys, and one of these is none of them.
-    Mismatch,
+    /// The forge publishes its keys, and these of the scanned ones are none of them.
+    Mismatch(Vec<String>),
 }
 
 impl Known {
@@ -87,8 +91,21 @@ impl Known {
     fn at(&self, host: &str) -> bool {
         self.hosts.iter().any(|h| h == host)
             || self.ssh.contains_key(host)
-            || self.suffix.as_ref().is_some_and(|s| host.ends_with(s))
+            || self.domains.keys().any(|d| host.ends_with(d.as_str()))
     }
+}
+
+/// Is `host` one of the hosts the forge of the CLI `cli` is known by?
+pub fn is_of(cli: &str, host: &str) -> bool {
+    by_host(host).is_some_and(|k| k.cli.as_deref() == Some(cli))
+}
+
+/// Where the API of a known forge's `host` is, when the table says so.
+pub fn api(host: &str) -> Option<String> {
+    let dotted = format!(".{host}");
+    let of = |k: &'static Known| k.domains.iter().find(|(d, _)| dotted.ends_with(d.as_str()));
+    let (_, at) = by_host(host).and_then(of)?;
+    Some(at.replace("{host}", host))
 }
 
 /// The words where the forge is not known.
@@ -158,16 +175,25 @@ pub fn trust(http: Option<&dyn Http>, host: &str, port: u16, scanned: &[&str]) -
     else {
         return Trust::Unknown;
     };
-    let all_in = |list: &[String]| {
-        !scanned.is_empty() && scanned.iter().all(|s| list.iter().any(|p| p == s))
+    let strangers = |list: &[String]| -> Vec<String> {
+        let missing = scanned.iter().filter(|s| !list.iter().any(|p| p == *s));
+        missing.map(|s| s.to_string()).collect()
     };
+    let here = strangers(&published.fingerprints);
+    if scanned.is_empty() || here.is_empty() {
+        return match scanned.is_empty() {
+            true => Trust::Mismatch(here),
+            false => Trust::Published,
+        };
+    }
     let live = || {
         let url = published.live.clone()?;
-        Some(live_keys(http?.send(&Request::get(url)).ok()?.body))
+        let list = live_keys(http?.send(&Request::get(url)).ok()?.body);
+        (!list.is_empty()).then(|| strangers(&list))
     };
-    match all_in(&published.fingerprints) || live().is_some_and(|list| all_in(&list)) {
-        true => Trust::Published,
-        false => Trust::Mismatch,
+    match live().unwrap_or(here) {
+        none if none.is_empty() => Trust::Published,
+        strangers => Trust::Mismatch(strangers),
     }
 }
 

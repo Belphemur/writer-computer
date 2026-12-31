@@ -148,7 +148,8 @@ beforeEach(() => {
   ipc.loginInput.mockResolvedValue(null);
   ipc.loginStop.mockResolvedValue(null);
   // the Git step has its own tests (git-step.test.tsx)
-  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, addHint: "", oldKeys: false });
+  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
+  ipc.gitTidy.mockResolvedValue([]);
   ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
   ipc.secretsList.mockResolvedValue([]);
   ipc.gatewayConfigGet.mockResolvedValue({
@@ -1542,7 +1543,7 @@ describe("server feature", () => {
     await click("[data-server-git-open=h1]");
     expect(at("[data-test=server-step-git]")).not.toBeNull();
     expect(ipc.startAndPair).not.toHaveBeenCalled();
-    ipc.gitView.mockResolvedValue({ status: { kind: "private" }, addHint: "", oldKeys: false });
+    ipc.gitView.mockResolvedValue({ status: { kind: "private" }, unpublished: [] });
     act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
     await flush();
     expect(at("[data-server-git=h1]")!.textContent).toContain("Git: Versions stay on this server");
@@ -1550,11 +1551,24 @@ describe("server feature", () => {
 
   it("names the deploy keys that a removed server leaves on its forge", async () => {
     await showHost();
+    act(() => root.render(<></>));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    render(<ServerSection />);
+    await flush();
     const line = "Delete the deploy key “Writer: Studio” on GitHub";
-    ipc.removeHost.mockResolvedValue({ end: "removed", keysLeft: [{ line, page: null }] });
-    await click("[data-server-remove-menu=h1]");
-    await click("[data-server-remove=h1]");
+    const other = "Delete the deploy key “Writer: Attic” on GitHub";
+    for (const [id, said, key] of [
+      ["h1", line, "ssh-ed25519 A"],
+      ["h2", other, "ssh-ed25519 B"],
+    ]) {
+      const keysLeft = [{ line: said, page: null, public: key }];
+      ipc.removeHost.mockResolvedValue({ end: "removed", keysLeft });
+      await click(`[data-server-remove-menu=${id}]`);
+      await click(`[data-server-remove=${id}]`);
+    }
+    // the first server's stays beside the second's
     expect(at("[data-server-keys-left]")!.textContent).toContain(line);
+    expect(at("[data-server-keys-left]")!.textContent).toContain(other);
     act(() => at("[data-server-keys-left] > button")!.click());
     expect(at("[data-server-keys-left]")).toBeNull();
   });

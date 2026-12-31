@@ -30,23 +30,50 @@ impl Question {
     }
 }
 
-pub(super) fn trust_host_key(site: &str, host: &str, fingerprint: &str) -> Question {
+/// `keys`: every one of the host's that `site` does not publish, as `RSA SHA256:...`.
+pub(super) fn trust_host_key(site: &str, host: &str, keys: &[String]) -> Question {
+    let these = match keys.len() {
+        1 => "This is not a key",
+        _ => "These are not keys",
+    };
     Question {
         title: "Trust it anyway?",
         yes: "Trust",
         message: format!(
-            "This is not a key {site} publishes: {host}, {fingerprint}. Something between the server and {site} may be answering. The server would send the notes to it.",
+            "{these} {site} publishes: {host}, {}. Something between the server and {site} may be answering. The server would send the notes to it.",
+            keys.join(", ")
+        ),
+    }
+}
+
+/// `repo`: `owner/repo`.
+pub(super) fn add_key(host: &HostRecord, repo: &str, site: &str) -> Question {
+    Question {
+        title: "Add a write key?",
+        yes: "Add",
+        message: format!(
+            "Add a write key to {repo} on {site}? \u{201c}{}\u{201d} can then read and change that repository.",
+            host.name
         ),
     }
 }
 
 pub(super) fn remove_remote(host: &HostRecord, remote: Option<&str>) -> Question {
-    let remote = remote.map_or_else(String::new, |r| format!(" from {r}"));
+    let Some(remote) = remote else {
+        return Question {
+            title: "Forget this deploy key?",
+            yes: "Forget",
+            message: format!(
+                "\u{201c}{}\u{201d} forgets its key. Its notes and versions stay on the server.",
+                host.name
+            ),
+        };
+    };
     Question {
         title: "Remove this remote?",
         yes: "Remove",
         message: format!(
-            "\u{201c}{}\u{201d} stops syncing{remote}. Its notes and versions stay on the server.",
+            "\u{201c}{}\u{201d} stops syncing from {remote}. Its notes and versions stay on the server.",
             host.name
         ),
     }

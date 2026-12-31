@@ -1156,6 +1156,11 @@ fn lfs_commands_pin_the_remotes_own_server() {
         lfs_endpoint("https://github.com/me/vault/").as_deref(),
         Some("https://github.com/me/vault.git/info/lfs")
     );
+    // it is an argument of git's, which every user of the computer can read
+    assert_eq!(
+        lfs_endpoint("https://me:s3cret@forge.test:8443/me/vault.git").as_deref(),
+        Some("https://forge.test:8443/me/vault.git/info/lfs")
+    );
     assert_eq!(lfs_endpoint("git@github.com:me/vault.git"), None);
     assert_eq!(lfs_endpoint("file:///tmp/remote.git"), None);
     let exec = Exec::new(crate::features::scope::Spawner::detached());

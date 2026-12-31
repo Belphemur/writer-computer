@@ -5,8 +5,12 @@
       "site": "GitHub",
       "cli": "gh",
       "hosts": ["github.com"],
-      "suffix": ".ghe.com",
+      "domains": {
+        ".github.com": "https://api.github.com",
+        ".ghe.com": "https://api.{host}"
+      },
       "ssh": { "ssh.github.com": "github.com" },
+      "greets": true,
       "page": "settings/keys/new",
       "addHint": "Add it and tick Allow write access.",
       "tokenHint": "Use a fine-grained token for this repository, with Contents: read and write.",

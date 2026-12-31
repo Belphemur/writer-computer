@@ -10,9 +10,10 @@ import { errorMessage } from "@/lib/error-message";
 import { openExternal } from "@/lib/link-activation";
 import { newestQuestion } from "@/lib/newest";
 import * as ipc from "../ipc";
-import { gitLine, hostKeyWaits, isBusy, isSettled, keyWaits, shownKey } from "../lib/git-state";
+import { gitLine, hostKeyWaits, isBusy, keyWaits, shownKey } from "../lib/git-state";
 import { BUTTON, INPUT, LINK, MUTED } from "../lib/ui";
 import { useServerGit } from "../hooks/use-server-git";
+import { showKeysLeft, type GitJob } from "../stores/server-git-store";
 import { GitLineText, KeysLeft } from "./git-row";
 
 const HINT = "text-[12px] text-[var(--text-muted)]";
@@ -27,6 +28,8 @@ const ROWS = [
 
 type Access = ipc.GitAuth;
 
+const formOf = (d: ipc.GitDefaults, way: Access) => (way === "token" ? d.https : d.ssh) ?? "";
+
 export function GitStep({
   host,
   onNext,
@@ -37,8 +40,13 @@ export function GitStep({
   onClose: () => void;
 }) {
   const git = useServerGit(host.id);
-  const { view, job, run } = git;
-  const [defaults, setDefaults] = useState<ipc.GitDefaults | null>(null);
+  const { view, job } = git;
+  /** The remote of the vault in this window, and who signs its versions. */
+  const [own, setOwn] = useState<ipc.GitDefaults | null>(null);
+  /** The same of the address that was typed. */
+  const [typedForms, setTypedForms] = useState<ipc.GitDefaults | null>(null);
+  const defaults = typedForms ?? own;
+  const [formError, setFormError] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [access, setAccess] = useState<Access>("deploy-key");
   /** The user goes back to the address of what is set up. */
@@ -50,7 +58,6 @@ export function GitStep({
   const [notAdded, setNotAdded] = useState<ipc.KeyAdded | null>(null);
   /** The host keys the user said they trust, for a forge that publishes none. */
   const [trusted, setTrusted] = useState<string | null>(null);
-  const [keysLeft, setKeysLeft] = useState<readonly ipc.KeyLeft[]>([]);
   /** The last check came by itself: a key that is not added yet is no failure. */
   const [patient, setPatient] = useState(false);
 
@@ -73,36 +80,28 @@ export function GitStep({
 
   // ---- the address -------------------------------------------------------------------------------
 
-  const [newestForms] = useState(() => newestQuestion());
-  /** Both ways to write `typed`, or this vault's own remote. */
-  const readForms = useCallback(
-    async (typed: string | null) => {
-      const isNewest = newestForms();
-      const next = await ipc.gitDefaults(typed);
-      if (isNewest()) setDefaults(next);
-      return next;
-    },
-    [newestForms],
-  );
-  const formOf = (d: ipc.GitDefaults, way: Access) => (way === "token" ? d.https : d.ssh) ?? "";
+  /** The access the user chose last: an answer to an earlier choice changes nothing. */
+  const [newestChoice] = useState(() => newestQuestion());
+  const chosen = useRef<Access | null>(null);
 
-  const { setError } = git;
   useEffect(() => {
     let open = true;
-    void readForms(null)
+    void ipc
+      .gitDefaults(null)
       .then((d) => {
         if (!open) return;
-        const way: Access = d.deployKey ? "deploy-key" : "token";
+        setOwn(d);
+        // what was chosen and typed meanwhile stays
+        const way = chosen.current ?? (d.deployKey ? "deploy-key" : "token");
         setAccess(way);
-        // what was typed meanwhile stays
         setUrl((was) => was || formOf(d, way));
       })
-      .catch((e) => open && setError(errorMessage(e)));
+      .catch((e) => open && setFormError(errorMessage(e)));
     return () => {
       open = false;
-      newestForms();
+      newestChoice();
     };
-  }, [readForms, newestForms, setError]);
+  }, [newestChoice]);
 
   // a server that knows no SSH takes a token only
   const way: Access = sshReady ? access : "token";
@@ -113,15 +112,19 @@ export function GitStep({
   }, [known, sshReady, defaults]);
 
   const changeAccess = async (next: Access) => {
+    const isNewest = newestChoice();
+    chosen.current = next;
     setAccess(next);
     const typed = url.trim();
     if (!typed) return;
     try {
-      const d = await readForms(typed);
+      const d = await ipc.gitDefaults(typed);
+      if (!isNewest()) return;
+      setTypedForms(d);
       setUrl((was) => (was.trim() === typed ? formOf(d, next) : was));
-      setError(null);
+      setFormError(null);
     } catch (e) {
-      setError(errorMessage(e));
+      if (isNewest()) setFormError(errorMessage(e));
     }
   };
 
@@ -136,29 +139,57 @@ export function GitStep({
 
   // ---- the jobs ----------------------------------------------------------------------------------
 
+  const run = (name: GitJob, work: () => Promise<ipc.GitView | null | void>) => {
+    setFormError(null);
+    return git.run(name, work);
+  };
+
   const setup = (more: Partial<ipc.GitSetup>, address: string | null) =>
     ipc.gitSetup(host.id, {
       url: address,
       auth: null,
       hostKeys: [],
+      byItself: false,
       // the versions are signed as here, and a name that is there already stays
-      name: status?.identityError ? (defaults?.name ?? null) : null,
-      email: status?.identityError ? (defaults?.email ?? null) : null,
+      name: status?.identityError ? (own?.name ?? null) : null,
+      email: status?.identityError ? (own?.email ?? null) : null,
       ...more,
     });
 
-  const prepare = async (address: string, source: ipc.GitKeySource, newKey: boolean) => {
-    const next = await ipc.gitPrepare(host.id, address, source, newKey);
+  /** `ofUser`: the address is the one they confirmed in the form, not one that only the server says. */
+  const prepare = async (
+    address: string,
+    source: ipc.GitKeySource,
+    newKey: boolean,
+    ofUser: boolean,
+  ) => {
+    const next = await ipc.gitPrepare(host.id, address, source, newKey, ofUser);
     setEditing(false);
     setNotAdded(null);
     return next;
+  };
+
+  /** The remote and its key go, on the user's yes to the app. */
+  const unlink = async () => {
+    const done = await ipc.gitRemove(host.id);
+    if (!done) return null;
+    showKeysLeft(host.id, done.keysLeft);
+    setEditing(false);
+    setNotAdded(null);
+    setUrl("");
+    return done.view;
   };
 
   const goOn = () =>
     run("continue", async () => {
       const address = url.trim();
       if (address && way !== "token")
-        return prepare(address, way === "mounted-key" ? "mounted" : "made", false);
+        return prepare(address, way === "mounted-key" ? "mounted" : "made", false, true);
+      if (!address && (linked || waits)) {
+        const alone = await unlink();
+        // (one with a remote has its versions already)
+        if (!alone || linked) return alone;
+      }
       const next = await setup(address ? { auth: "token" } : {}, address || null);
       if (next) setEditing(false);
       return next;
@@ -178,7 +209,7 @@ export function GitStep({
       setPatient(byItself);
       const mounted = shownKey(view!)?.source === "mounted";
       return setup(
-        { auth: mounted ? "mounted-key" : "deploy-key", hostKeys: fingerprints },
+        { auth: mounted ? "mounted-key" : "deploy-key", hostKeys: fingerprints, byItself },
         ssh.url,
       );
     });
@@ -186,9 +217,11 @@ export function GitStep({
   const add = async () => {
     let added = false;
     await run("add", async () => {
-      const done = await ipc.gitKeyAdd(host.id);
-      added = !done.line;
-      setNotAdded(added ? null : done);
+      if (!ssh || !toAdd) return;
+      // null: they said no to the app
+      const done = await ipc.gitKeyAdd(host.id, ssh.url, toAdd);
+      added = done !== null && !done.line;
+      setNotAdded(done?.line ? done : null);
     });
     if (added) await check();
   };
@@ -197,16 +230,10 @@ export function GitStep({
     run(newKey ? "new-key" : "continue", async () => {
       if (!ssh) return null;
       const source = newKey ? "made" : (shownKey(view!)?.source ?? "made");
-      return prepare(ssh.url, source, newKey);
+      return prepare(ssh.url, source, newKey, false);
     });
 
-  const remove = () =>
-    run("remove", async () => {
-      const done = await ipc.gitRemove(host.id);
-      if (!done) return null;
-      setKeysLeft(done.keysLeft);
-      return done.view;
-    });
+  const remove = () => run("remove", unlink);
 
   const enterToken = () =>
     run("token", () => ipc.secretEnter(host.id, TOKEN_SECRET).then(() => {}));
@@ -214,7 +241,7 @@ export function GitStep({
   // ---- the forge ---------------------------------------------------------------------------------
 
   const key = view && shownKey(view);
-  const toAdd = stage === "key" && key?.source === "made" ? key.public : null;
+  const toAdd = stage === "key" && key?.source === "made" ? key.public.trim() : null;
   useEffect(() => {
     setCanAdd(false);
     if (toAdd === null) return;
@@ -246,23 +273,13 @@ export function GitStep({
     void openExternal(page);
   };
 
-  // once what is set up works: the key it has is on record, and one that is of no use any more is
-  // taken off the forge
-  const worksWith =
-    view && job === null && isSettled(view) ? (ssh?.key?.fingerprint ?? "no key") : null;
-  useEffect(() => {
-    if (worksWith === null) return;
-    void ipc
-      .gitTidy(host.id)
-      .then((left) => left.length > 0 && setKeysLeft(left))
-      .catch(() => {});
-  }, [host.id, worksWith]);
-
-  const shownError = git.error ?? git.readError;
+  const shownError = formError ?? git.error ?? git.readError;
   const { read } = git;
   const line = view && gitLine(view, patient);
-  const first = ssh?.scanned[0];
+  const scanned = ssh?.scanned ?? [];
   const site = view?.site ?? "your forge";
+  const repo = view?.repo ?? "this repository";
+  const sameAsHere = url.trim() !== "" && [own?.ssh, own?.https].includes(url.trim());
   const failed = status?.errorKind;
   const button = (label: string, test: string, onClick: () => void, off = false) => (
     <button
@@ -284,7 +301,7 @@ export function GitStep({
           <p role="alert" className="text-[13px]" data-test="server-git-error">
             {shownError}
           </p>
-          {git.readError && !git.error && (
+          {git.readError && !git.error && !formError && (
             // (what was busy when it was last read holds nothing back here)
             <button
               type="button"
@@ -314,9 +331,13 @@ export function GitStep({
               onChange={(e) => setUrl(e.target.value)}
               data-test="server-git-url"
             />
-            <p className={HINT} data-test="server-git-url-hint">
-              {url.trim() ? "The same repository as this vault." : "Versions stay on this server."}
-            </p>
+            {(sameAsHere || !url.trim()) && (
+              <p className={HINT} data-test="server-git-url-hint">
+                {url.trim()
+                  ? "The same repository as this vault."
+                  : "Versions stay on this server."}
+              </p>
+            )}
           </label>
           {url.trim() && (
             <div className="space-y-1">
@@ -366,7 +387,7 @@ export function GitStep({
               job === "continue" ? "Starting…" : "Continue",
               "continue",
               () => void goOn(),
-              url.trim() ? way === "token" && !tokenSet : linked,
+              url.trim() !== "" && way === "token" && !tokenSet,
             )}
           </div>
         </>
@@ -376,7 +397,9 @@ export function GitStep({
         <>
           {key.source === "made" ? (
             <div className="space-y-1">
-              <span className={MUTED}>Deploy key</span>
+              <span className={MUTED} data-test="server-git-key-for">
+                Deploy key for {repo}
+              </span>
               <div className="flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] p-2">
                 <code
                   data-selectable
@@ -390,22 +413,36 @@ export function GitStep({
               <p className={HINT}>{view.addHint}</p>
             </div>
           ) : null}
-          {first && (
+          {scanned.length > 0 && (
+            // every key of the host: what is not shown here is not accepted
             <div className="space-y-1" data-test="server-git-host-key">
-              <p className={`${HINT} break-all`}>
-                {ssh.host} · {first.algorithm} <span data-selectable>{first.fingerprint}</span>
-                {view.hostKey === "published" && ` · the key ${site} publishes`}
-              </p>
+              <ul className={`${HINT} break-all`}>
+                {scanned.map(({ algorithm, fingerprint }) => (
+                  <li key={fingerprint}>
+                    {ssh.host} · {algorithm} <span data-selectable>{fingerprint}</span>
+                    {(view.hostKey === "published" || view.hostKey === "mismatch") &&
+                      ` · ${view.unpublished.includes(fingerprint) ? "not " : ""}published by ${site}`}
+                  </li>
+                ))}
+              </ul>
               {view.hostKey === "mismatch" && !ssh.hostKeyAccepted && (
                 <p role="alert" className="text-[13px]">
-                  This is not a key {site} publishes.
+                  {scanned.length === 1
+                    ? `This is not a key ${site} publishes.`
+                    : `Not all of these are keys ${site} publishes.`}
                 </p>
               )}
               {view.hostKey === "unknown" && !ssh.hostKeyAccepted && (
                 <div className="flex items-center justify-between gap-2">
-                  <p className={HINT}>Compare it with your forge's.</p>
+                  <p className={HINT}>
+                    Compare {scanned.length === 1 ? "it" : "each"} with your forge's.
+                  </p>
                   {button(
-                    accepted ? "Trusted" : "Trust this key",
+                    accepted
+                      ? "Trusted"
+                      : scanned.length === 1
+                        ? "Trust this key"
+                        : "Trust these keys",
                     "trust",
                     () => setTrusted(scan),
                     Boolean(accepted),
@@ -429,21 +466,30 @@ export function GitStep({
             </div>
           )}
           <div className="flex flex-wrap items-center justify-end gap-2">
+            {button(
+              job === "remove" ? "Removing…" : linked ? "Remove remote" : "Cancel",
+              "remove",
+              () => void remove(),
+            )}
             {button("Change", "change", () => {
               setUrl(ssh.url);
               setEditing(true);
             })}
+            {ssh.verified &&
+              !ssh.nextKey &&
+              notAdded?.next !== "new-key" &&
+              button("Make a new key", "new-key", () => void scanAgain(true))}
             {key.source === "made" &&
               view.keysPage &&
               button("Open deploy keys", "open-page", () => openPage(view.keysPage!))}
             {canAdd &&
               button(
-                job === "add" ? "Adding…" : `Add it on ${site} for me`,
+                job === "add" ? "Adding…" : `Add it to ${repo} for me`,
                 "add",
                 () => void add(),
                 !accepted,
               )}
-            {!first || failed === "host-key" || failed === "offline"
+            {scanned.length === 0 || failed === "host-key" || failed === "offline"
               ? button("Check again", "scan", () => void scanAgain(false))
               : button(
                   job === "check" ? "Checking…" : "Check and sync",
@@ -468,8 +514,7 @@ export function GitStep({
             )}
             {button("Change", "change", () => {
               // (the server says where its `https` remote is without the scheme)
-              const own = defaults?.https;
-              const same = own?.includes(`//${status.remote}`) ? own : null;
+              const same = own?.https?.includes(`//${status.remote}`) ? own.https : null;
               setUrl(ssh?.url ?? same ?? `https://${status.remote}`);
               if (status.auth) setAccess(status.auth);
               setEditing(true);
@@ -489,7 +534,7 @@ export function GitStep({
           This key opens your whole account. Use a deploy key.
         </p>
       )}
-      <KeysLeft keys={keysLeft} onDismiss={() => setKeysLeft([])} />
+      <KeysLeft keys={git.keysLeft} onDismiss={git.dismiss} />
 
       <div className="flex items-center justify-between gap-2 border-t border-[var(--line-subtler)] pt-3">
         <button type="button" className={LINK} onClick={onClose}>

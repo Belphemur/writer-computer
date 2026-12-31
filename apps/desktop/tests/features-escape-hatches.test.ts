@@ -77,9 +77,9 @@ const ALLOWED: [string, string, string][] = [
   ["lint/web/editor/linter.ts", "subscribe", MIGRATE],
   ["lint/web/lib/fix.ts", "setTimeout", DEBOUNCE],
   [
-    "server/web/hooks/use-server-git.ts",
+    "server/web/stores/server-git-store.ts",
     "setTimeout",
-    "a React effect that asks a busy server again: its cleanup clears it when the component unmounts",
+    "asks a busy server again while a component shows it: cleared when the last one unmounts",
   ],
   ["spellcheck/web/editor/linter.ts", "subscribe", MIGRATE],
   [

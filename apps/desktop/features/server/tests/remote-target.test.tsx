@@ -94,7 +94,7 @@ beforeEach(() => {
   Object.values(ipc).forEach((f) => f.mockReset());
   useServerWork.setState({ unusedContexts: [] });
   ipc.setups.mockResolvedValue([]);
-  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, addHint: "", oldKeys: false });
+  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
   ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
   ipc.secretsList.mockResolvedValue([]);
   ipc.listenHostsChanged.mockResolvedValue(() => {});

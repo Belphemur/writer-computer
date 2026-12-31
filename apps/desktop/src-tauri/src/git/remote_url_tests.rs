@@ -95,7 +95,13 @@ fn the_parts_and_the_other_form() {
     assert_eq!(scp.display(), "github.com/ada/notes");
     let https = read("https://github.com/ada/notes");
     assert_eq!(https.as_ssh(), "git@github.com:ada/notes.git");
-    assert_eq!(https.repo_id(), scp.repo_id());
+    // one repository however it is written, and another behind another port
+    let id = |u| read(u).repo_id();
+    assert_eq!(id("ssh://git@github.com/ada/notes"), scp.repo_id());
+    assert_eq!(id("ssh://git@github.com:22/ada/notes.git"), scp.repo_id());
+    assert_ne!(id("ssh://git@github.com:2222/ada/notes"), scp.repo_id());
+    let own = read("git@github.com:ada/.github.git");
+    assert_eq!(own.owner_repo(), Some(("ada", ".github")));
     let ported = read("ssh://git@ssh.github.com:443/ada/notes.git");
     assert_eq!(ported.ssh_port(), 443);
     assert_eq!(ported.display(), "ssh.github.com:443/ada/notes");
@@ -108,6 +114,7 @@ fn the_parts_and_the_other_form() {
         "https://x.test/a/b/c",
         "https://x.test/a",
         "https://x.test/a/..",
+        "https://x.test/./a",
         "git@x.test:a/b?c",
     ] {
         assert_eq!(read(not_two).owner_repo(), None, "{not_two}");
@@ -116,26 +123,67 @@ fn the_parts_and_the_other_form() {
     assert_eq!(display("ftp://me:pw@host/x"), "ftp://host/x");
 }
 
-/// Every reader of a remote's URL in the engine goes through this file.
+/// Every reader of a remote's URL goes through this file: in the engine, in the `git` feature and in
+/// the half of the `server` feature that sets a server's Git up.
 #[test]
 fn nothing_else_cuts_a_remote_url() {
+    // (file, how many): what they cut is no remote of a repository
+    let others = [
+        // a login, or an address, in any text
+        ("git/transport.rs", 1),
+        ("git/plugin_scan.rs", 2),
+        ("git/forge.rs", 1),
+        // `user@host` in the list `fj` prints
+        ("git/forgejo.rs", 1),
+        // Docker's endpoints and a server's own address
+        ("rust/commands.rs", 7),
+        ("rust/control.rs", 2),
+    ];
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dirs = ["src/git", "../features/git/rust", "../features/server/rust"];
+    let mut seen = 0;
+    for dir in dirs {
+        for entry in std::fs::read_dir(here.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.contains("tests") || name == "remote_url.rs" || !name.ends_with(".rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            let cut = |l: &&str| {
+                let l = l.trim_start();
+                let at = [
+                    "split('@')",
+                    "split_once('@')",
+                    "splitn(2, '@')",
+                    "replacen(",
+                ];
+                let by_scheme = l.contains("://\"") && !l.contains("format!");
+                !l.starts_with("//") && (by_scheme || at.iter().any(|p| l.contains(p)))
+            };
+            let cuts: Vec<&str> = code.lines().filter(cut).collect();
+            let of = |o: &&(&str, usize)| path.ends_with(o.0);
+            let allowed = others.iter().find(of).map_or(0, |o| o.1);
+            assert!(cuts.len() <= allowed, "{path:?}: {cuts:?}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 40, "{seen} files");
+}
+
+/// The engine serves a desktop, a headless host and the CLI: what needs the app is in a feature.
+#[test]
+fn the_engine_names_no_tauri() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/git");
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.contains("tests") || name == "remote_url.rs" || !name.ends_with(".rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
-        let cuts = code.lines().filter(|l| {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let named = text.lines().find(|l| {
             let l = l.trim_start();
-            !l.starts_with("//") && l.contains("://\"") && !l.contains("format!")
+            !l.starts_with("//") && (l.contains("tauri::async") || l.starts_with("use tauri"))
         });
-        let cuts: Vec<&str> = cuts.collect();
-        // these look for logins, or for an address, in any text
-        let in_text = ["transport.rs", "plugin_scan.rs", "forge.rs"];
-        let allowed = usize::from(in_text.contains(&name.as_str()));
-        assert!(cuts.len() <= allowed, "{name}: {cuts:?}");
+        let own = path.ends_with("remote_url_tests.rs");
+        assert!(own || named.is_none(), "{path:?}: {named:?}");
     }
 }

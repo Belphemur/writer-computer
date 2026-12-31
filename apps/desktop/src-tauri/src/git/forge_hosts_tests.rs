@@ -35,6 +35,10 @@ fn a_forge_is_known_by_its_host() {
     assert_eq!(site("github.com"), Some("GitHub"));
     assert_eq!(site("ssh.github.com"), Some("GitHub"));
     assert_eq!(site("acme.ghe.com"), Some("GitHub"));
+    // the table is also what `gh`'s login may be sent to
+    assert!(is_of("gh", "gist.github.com") && !is_of("fj", "github.com"));
+    assert_eq!(api("codeberg.org"), None);
+    assert!(by_host("github.com").unwrap().greets && !by_host("codeberg.org").unwrap().greets);
     assert_eq!(site("codeberg.org"), Some("Codeberg"));
     assert_eq!(site("notgithub.com"), None);
     assert_eq!(site("forge.test"), None);
@@ -94,21 +98,23 @@ fn every_scanned_key_must_be_published() {
     let rsa = "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s";
     let new = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let of = |host, port, keys: &[&str]| trust(None, host, port, keys);
+    // which ones they are is said
+    let not = |keys: &[&str]| Trust::Mismatch(keys.iter().map(|k| k.to_string()).collect());
     assert_eq!(of("github.com", 22, &[ed, rsa]), Trust::Published);
     assert_eq!(of("ssh.github.com", 443, &[ed]), Trust::Published);
-    assert_eq!(of("github.com", 22, &[ed, new]), Trust::Mismatch);
-    assert_eq!(of("github.com", 22, &[]), Trust::Mismatch);
+    assert_eq!(of("github.com", 22, &[ed, new]), not(&[new]));
+    assert_eq!(of("github.com", 22, &[]), not(&[]));
     // the same keys anywhere else say nothing
     assert_eq!(of("github.com", 2222, &[ed]), Trust::Unknown);
     assert_eq!(of("forge.test", 22, &[ed]), Trust::Unknown);
-    assert_eq!(of("codeberg.org", 22, &[ed]), Trust::Mismatch);
+    assert_eq!(of("codeberg.org", 22, &[ed]), not(&[ed]));
 
     // GitHub's own list, when the one here says no
     let forge = FakeForge::default();
     let live = |keys: &[&str]| trust(Some(&forge), "github.com", 22, keys);
     assert_eq!(live(&[ed]), Trust::Published);
     assert!(forge.asked().is_empty(), "nothing is asked for a known key");
-    assert_eq!(live(&[ed, new]), Trust::Mismatch);
+    assert_eq!(live(&[ed, new]), not(&[new]));
     let bare = |k: &str| k.trim_start_matches("SHA256:").to_string();
     forge.answer(
         "GET api.github.com/meta",

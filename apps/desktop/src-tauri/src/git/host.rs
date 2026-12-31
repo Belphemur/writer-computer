@@ -136,6 +136,32 @@ pub fn setup(root: &Path, want: &Setup<'_>) -> Result<Next, TransportError> {
     })
 }
 
+/// Where a served vault syncs, and the host its token is for.
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub url: String,
+    token_host: Option<String>,
+}
+
+/// The route of the vault at `root`, when it was seen to work: a branch of the remote is known here.
+pub fn route(root: &Path) -> Option<Route> {
+    let url = config_write::remote_url(root, transport::REMOTE).ok()??;
+    let repo = Repo::open(root).ok()??;
+    let branch = repo.head_branch()?;
+    repo.ref_id(&format!("refs/remotes/{}/{branch}", transport::REMOTE))?;
+    Some(Route {
+        url,
+        token_host: state::token_host(root),
+    })
+}
+
+/// Makes `route` the one of the vault again. The caller holds the repository's write lock.
+pub fn restore(root: &Path, route: &Route) -> Result<(), TransportError> {
+    let failed = |e: super::Error| transport::config_error(root, &e);
+    config_write::set_remote(root, transport::REMOTE, &route.url).map_err(failed)?;
+    state::set_token_host(root, route.token_host.clone()).map_err(|e| failed(e.into()))
+}
+
 /// Is there nothing of a user's in the vault: no file but Writer's own `.gitignore` and `.writer`?
 fn is_blank(root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -187,10 +213,13 @@ pub fn clone(root: &Path, opts: &Options<'_>) -> Outcome {
 /// [`clone`] of one that a stop of the host cut short ([`state::cloning`]). Nobody is there to set it up
 /// again: without a network it stays a clone under way, for the next try.
 pub fn clone_again(root: &Path, opts: &Options<'_>) -> Outcome {
+    clone_or(root, opts, &passes)
+}
+
+/// Is it a failure that passes by itself, after which a clone under way stays one?
+pub fn passes(kind: transport::Kind) -> bool {
     use transport::Kind::{Cancelled, LocalNetwork, Offline, Timeout};
-    clone_or(root, opts, &|kind| {
-        matches!(kind, Cancelled | Offline | Timeout | LocalNetwork)
-    })
+    matches!(kind, Cancelled | Offline | Timeout | LocalNetwork)
 }
 
 /// `stays`: after which failures what is here stays, and a later try goes on with it.

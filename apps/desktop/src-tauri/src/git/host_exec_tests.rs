@@ -149,16 +149,20 @@ fn a_hosts_git_gets_an_environment_of_its_own() {
     }
 }
 
-/// A program named `git` in a folder others may write, in the vault or by a relative name, is not
-/// the one that runs.
+/// A program in a folder that somebody but root may write, in the vault or by a relative name, is not
+/// the one that runs on a server: the agents of one started by hand are the host's own user.
 #[test]
-fn a_planted_git_is_never_the_one_that_runs() {
+fn a_planted_program_is_never_the_one_that_runs() {
+    if super::this_user() == super::ROOT {
+        return; // every folder of this test would be root's
+    }
     let f = fixture();
     let vault_bin = f.rig.root.join("bin");
     let open_bin = f.rig.outside.join("open");
     let good_bin = f.rig.outside.join("good");
     for dir in [&vault_bin, &open_bin, &good_bin] {
-        program(&dir.join("git"), "#!/bin/sh\nexit 0\n");
+        program(&dir.join("ssh-add"), "#!/bin/sh\nexit 0\n");
+        program(&dir.join("only-mine"), "#!/bin/sh\nexit 0\n");
     }
     let mode = |dir: &Path, m| {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
@@ -167,33 +171,32 @@ fn a_planted_git_is_never_the_one_that_runs() {
     for open in [0o777, 0o775, 0o757] {
         mode(&open_bin, open);
         let path = std::env::join_paths([
+            &good_bin,
             Path::new("bin"),
             &vault_bin,
             &open_bin,
-            &good_bin,
             Path::new("/usr/bin"),
         ])
         .unwrap()
         .into_string()
         .unwrap();
+        let system = [Path::new("/usr/bin"), Path::new("/bin")];
         let exec = Exec::new(Spawner::detached()).with_env(vec![("PATH".into(), path)]);
-        let cmd = exec.git(&f.rig.root, None, &["fetch"]);
-        assert_eq!(
-            cmd.get_program(),
-            good_bin.join("git").as_os_str(),
-            "{open:o}"
-        );
-        let path = cmd
-            .get_envs()
-            .find(|(k, _)| *k == "PATH")
-            .unwrap()
-            .1
-            .unwrap();
-        let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-        assert_eq!(
-            dirs,
-            [good_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]
-        );
+        let host = exec.clone().on(crate::features::HostKind::Host);
+        // the search itself, and what a child is given
+        assert_eq!(host.host_path(&f.rig.root), system, "{open:o}");
+        let cmd = host.git(&f.rig.root, None, &["fetch"]);
+        let path = cmd.get_envs().find(|(k, _)| *k == "PATH").unwrap().1;
+        let dirs: Vec<PathBuf> = std::env::split_paths(path.unwrap()).collect();
+        assert_eq!(dirs, system);
+        let found = host.host_program(&f.rig.root, "ssh-add");
+        assert!(found.is_none_or(|p| p.starts_with("/usr/bin") || p.starts_with("/bin")));
+        assert_eq!(host.host_program(&f.rig.root, "only-mine"), None);
+        // the user alone on their own computer: after the system's, and never one others may write
+        let own = exec
+            .on(crate::features::HostKind::Desktop)
+            .host_path(&f.rig.root);
+        assert_eq!(own, [system[0], system[1], &good_bin], "{open:o}");
     }
     // none anywhere: "not installed", never a search of the process's own path
     let none = Exec::new(Spawner::detached()).with_only_path(vec![f.rig.root.join("nothing")]);

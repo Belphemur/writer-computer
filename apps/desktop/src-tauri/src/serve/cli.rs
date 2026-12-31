@@ -198,18 +198,63 @@ fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
     }))
 }
 
-/// The key on the inherited descriptor `fd`, which is closed: no child of this process gets it.
+/// The key on the inherited descriptor `fd`, which is closed then: no child of this process gets it.
 #[cfg(unix)]
 fn take_git_key(fd: i32) -> crate::git::ssh::Mounted {
-    use std::os::fd::FromRawFd;
-    // SAFETY: `fcntl(2)` with F_GETFD only asks whether the number is an open descriptor.
-    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+    let Some(file) = own_descriptor(fd) else {
         return crate::git::ssh::Mounted::Unreadable;
+    };
+    let until = std::time::Instant::now() + GIT_KEY_LIMIT;
+    crate::git::ssh::read_mounted(Until { file, until })
+}
+
+/// The inherited descriptor `fd` as a file of this process alone: the image's start script leaves it
+/// open for every child, so that is taken back at once and not only when the file is closed.
+#[cfg(unix)]
+fn own_descriptor(fd: i32) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `fcntl(2)` on a number: it fails for one that is no open descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return None;
     }
     // SAFETY: open (asked above), handed over by name on the command line, and taken once, before
     // this process opened a file of its own.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    crate::git::ssh::read_mounted(file)
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// How long the key on a descriptor may take: a pipe that nobody closes does not hold the start up.
+#[cfg(unix)]
+const GIT_KEY_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// A file or a pipe that is read until a moment.
+#[cfg(unix)]
+struct Until {
+    file: std::fs::File,
+    until: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl std::io::Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let left = self
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        let mut asked = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one `pollfd` that lives through the call, of a descriptor this struct owns.
+        match unsafe { libc::poll(&mut asked, 1, left.as_millis() as libc::c_int) } {
+            // (`read_to_end` asks again after an `EINTR`)
+            n if n < 0 => Err(std::io::Error::last_os_error()),
+            0 => Err(std::io::ErrorKind::TimedOut.into()),
+            // there is something, or the end: this read does not wait
+            _ => self.file.read(buf),
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -795,6 +840,51 @@ mod tests {
         assert!(fd >= 200);
         assert!(matches!(take_git_key(fd), Mounted::Key(k) if k == "a key\n"));
         assert!(matches!(take_git_key(fd), Mounted::Unreadable));
+    }
+
+    /// The image's start script leaves the descriptor open for every child.
+    #[cfg(unix)]
+    #[test]
+    fn no_child_gets_the_descriptor_of_a_mounted_key() {
+        use std::os::fd::AsRawFd;
+        let file = tempfile::tempfile().unwrap();
+        // SAFETY: duplicates a descriptor this test owns to a free high number, open for children.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 300) };
+        assert!(fd >= 300);
+        let child_has_it = || {
+            let path = format!("/dev/fd/{fd}");
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "[ -e \"$1\" ]", "sh", &path]);
+            cmd.status().unwrap().success()
+        };
+        assert!(child_has_it(), "as it is handed over");
+        let taken = own_descriptor(fd).unwrap();
+        assert!(!child_has_it(), "while the key is read");
+        drop(taken);
+        // SAFETY: only asks whether the number is an open descriptor.
+        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0, "and after");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_that_nobody_closes_does_not_hold_the_start_up() {
+        use crate::git::ssh::Mounted;
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"half a key").unwrap();
+        let began = std::time::Instant::now();
+        assert!(matches!(
+            take_git_key(reader.into_raw_fd()),
+            Mounted::Unreadable
+        ));
+        assert!(began.elapsed() < crate::test_script::PATIENCE);
+        // one that is closed is read whole
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"a key\n").unwrap();
+        drop(writer);
+        let key = take_git_key(reader.into_raw_fd());
+        assert!(matches!(key, Mounted::Key(k) if k == "a key\n"));
     }
 
     #[test]
