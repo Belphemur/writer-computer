@@ -286,7 +286,8 @@ pub fn probe_version(
     program: &Path,
     injected: &[(String, String)],
 ) -> Option<String> {
-    probe_version_within(spawner, program, PROBE_TIMEOUT, PROBE_RETRY_AFTER, injected)
+    let timeout = crate::process_run::answer_limit(PROBE_TIMEOUT);
+    probe_version_within(spawner, program, timeout, PROBE_RETRY_AFTER, injected)
 }
 
 /// [`probe_version`] with its limits. An answer is cached for good; a probe that did not finish
@@ -450,7 +451,8 @@ fn env_fingerprint(injected: &[(String, String)]) -> u64 {
 /// `claude auth status --json`, cached for a few seconds per program so "Re-detect" after
 /// signing in is fresh but a burst of calls is one process. Blocking (up to 5 s).
 pub fn probe_auth(spawner: &Spawner, program: &Path, injected: &[(String, String)]) -> AuthStatus {
-    probe_auth_with(spawner, program, PROBE_TIMEOUT, injected)
+    let timeout = crate::process_run::answer_limit(PROBE_TIMEOUT);
+    probe_auth_with(spawner, program, timeout, injected)
 }
 
 fn probe_auth_with(
@@ -767,7 +769,7 @@ mod tests {
             probe_auth_with(
                 &Spawner::detached(),
                 &signed_out,
-                Duration::from_secs(5),
+                crate::test_script::PATIENCE,
                 &[],
             )
             .authenticated,
@@ -781,7 +783,7 @@ mod tests {
         let st = probe_auth_with(
             &Spawner::detached(),
             &signed_in,
-            Duration::from_secs(5),
+            crate::test_script::PATIENCE,
             &[],
         );
         assert_eq!(
@@ -791,18 +793,23 @@ mod tests {
         let garbage = d.path().join("garbage/claude");
         exe(&garbage, "#!/bin/sh\necho 'what'\n");
         assert_eq!(
-            probe_auth_with(&Spawner::detached(), &garbage, Duration::from_secs(5), &[],),
+            probe_auth_with(
+                &Spawner::detached(),
+                &garbage,
+                crate::test_script::PATIENCE,
+                &[],
+            ),
             AuthStatus::default()
         );
         // a hang is killed at the timeout and is unknown
         let hang = d.path().join("hang/claude");
-        exe(&hang, "#!/bin/sh\nsleep 30\n");
+        exe(&hang, &format!("#!/bin/sh\n{}\n", crate::test_script::HANG));
         let t = Instant::now();
         assert_eq!(
             probe_auth_with(&Spawner::detached(), &hang, Duration::from_millis(300), &[],),
             AuthStatus::default()
         );
-        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(t.elapsed() < crate::test_script::PATIENCE);
         // cannot start at all
         assert_eq!(
             probe_auth_with(
@@ -894,8 +901,7 @@ mod tests {
         let bin = home.path().join(".other-agent/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let prog = bin.join("other-agent-cli");
-        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&prog, "#!/bin/sh\n");
         let other = Program {
             name: "other-agent-cli",
             extra_dirs: &[".other-agent/bin"],

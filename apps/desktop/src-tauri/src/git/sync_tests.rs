@@ -8,6 +8,7 @@ use super::*;
 use crate::features::scope::{FeatureScope, Spawner};
 use crate::git::message::TemplateCtx;
 use crate::git::{self, setup, SetupMode};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -41,9 +42,7 @@ pub(crate) mod hooks {
     }
 }
 
-pub(crate) fn have_git() -> bool {
-    Command::new("git").arg("--version").output().is_ok()
-}
+pub(crate) use crate::git::test_child::have_git;
 
 macro_rules! need_git {
     () => {
@@ -68,7 +67,10 @@ pub(crate) fn env(home: &Path) -> Vec<(String, String)> {
         ("HOME".into(), home.clone()),
         ("XDG_CONFIG_HOME".into(), home),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        (
+            "GIT_CONFIG_GLOBAL".into(),
+            crate::git::test_child::GLOBAL_CONFIG.into(),
+        ),
     ]
 }
 
@@ -79,7 +81,7 @@ pub(crate) struct World {
 }
 
 pub(crate) fn run_git(world_env: &[(String, String)], dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = crate::test_script::git()
         .args(args)
         .current_dir(dir)
         .envs(world_env.iter().map(|(k, v)| (k, v)))
@@ -93,14 +95,43 @@ pub(crate) fn run_git(world_env: &[(String, String)], dir: &Path, args: &[&str])
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn user_config(name: &str) -> String {
+    format!("[user]\n\tname = {name}\n\temail = {name}@example.test\n")
+}
+
+/// An empty repository on `main` in `dir` as `git init` makes it, `config` added to its
+/// configuration. Written here: a test starts with up to four of these, and each command it saves
+/// is a program less to start (`test_script`).
+fn init_repo(dir: &Path, bare: bool, config: &str) {
+    for folder in [
+        "objects/info",
+        "objects/pack",
+        "refs/heads",
+        "refs/tags",
+        "info",
+        "hooks",
+    ] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mut core =
+        format!("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = {bare}\n");
+    if !bare {
+        core += "\tlogallrefupdates = true\n";
+    }
+    if cfg!(target_os = "macos") {
+        core += "\tignorecase = true\n\tprecomposeunicode = true\n";
+    }
+    std::fs::write(dir.join("config"), core + config).unwrap();
+}
+
 impl World {
     pub(crate) fn new() -> World {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let remote = tmp.path().join("remote.git");
-        std::fs::create_dir_all(&remote).unwrap();
-        run_git(&env(&home), &remote, &["init", "--bare", "-b", "main"]);
+        init_repo(&remote, true, "");
         World {
             _tmp: tmp,
             home,
@@ -123,40 +154,98 @@ impl World {
     /// A vault: a repository on `main` with the remote linked and Writer's setup commit.
     pub(crate) fn device(&self, name: &str) -> Device {
         let root = self._tmp.path().join(name);
-        std::fs::create_dir_all(&root).unwrap();
-        let e = self.env();
-        run_git(&e, &root, &["init", "-b", "main"]);
-        run_git(&e, &root, &["config", "user.name", name]);
-        run_git(
-            &e,
-            &root,
-            &["config", "user.email", &format!("{name}@example.test")],
+        let remote = format!(
+            "[remote \"origin\"]\n\turl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+            self.url()
         );
-        run_git(&e, &root, &["remote", "add", "origin", &self.url()]);
+        init_repo(
+            &root.join(".git"),
+            false,
+            &format!("{}{remote}", user_config(name)),
+        );
+        self.device_at(name)
+    }
+
+    /// The device whose vault is in the folder `name` of this world.
+    pub(crate) fn device_at(&self, name: &str) -> Device {
         Device {
-            root,
+            root: self._tmp.path().join(name),
             name: name.into(),
             exec: self.exec(),
-            env: e,
+            env: self.env(),
         }
+    }
+
+    /// Puts this new world in the state `build` leaves one in. `build` runs once per test binary
+    /// and `key`; every test gets its own copy of what it left. For a state several
+    /// tests start from that takes syncs to reach: each is some five git processes.
+    pub(crate) fn start_from(&self, key: String, build: impl FnOnce(&World)) {
+        type Made = std::sync::Arc<std::sync::OnceLock<Template>>;
+        static MADE: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, Made>>> =
+            std::sync::LazyLock::new(Default::default);
+        let made = MADE.lock().entry(key).or_default().clone();
+        made.get_or_init(|| {
+            let world = World::new();
+            build(&world);
+            Template::of(world._tmp.path())
+        })
+        .write_to(self._tmp.path());
     }
 
     /// A clone of the remote, set up like a Writer vault.
     pub(crate) fn clone_device(&self, name: &str) -> Device {
         let root = self._tmp.path().join(name);
-        let e = self.env();
-        run_git(&e, self._tmp.path(), &["clone", &self.url(), name]);
-        run_git(&e, &root, &["config", "user.name", name]);
-        run_git(
-            &e,
-            &root,
-            &["config", "user.email", &format!("{name}@example.test")],
-        );
-        Device {
-            root,
-            name: name.into(),
-            exec: self.exec(),
-            env: e,
+        run_git(&self.env(), self._tmp.path(), &["clone", &self.url(), name]);
+        let config = root.join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap() + user_config(name).as_str();
+        std::fs::write(&config, text).unwrap();
+        self.device_at(name)
+    }
+}
+
+/// A folder's files kept in memory (a static has no end at which a temporary folder would go).
+struct Template {
+    root: PathBuf,
+    entries: Vec<(PathBuf, std::fs::Permissions, Option<Vec<u8>>)>,
+}
+
+impl Template {
+    fn of(root: &Path) -> Template {
+        let mut entries = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = path.symlink_metadata().unwrap();
+                assert!(meta.is_dir() || meta.is_file(), "{path:?}");
+                let bytes = meta.is_file().then(|| std::fs::read(&path).unwrap());
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                entries.push((rel, meta.permissions(), bytes));
+                if meta.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+        Template {
+            root: root.to_path_buf(),
+            entries,
+        }
+    }
+
+    /// The same files in `to`; a path into the old folder (the remote's address) is one into `to`.
+    fn write_to(&self, to: &Path) {
+        let (from, dest) = (self.root.to_str().unwrap(), to.to_str().unwrap());
+        for (rel, permissions, bytes) in &self.entries {
+            let path = to.join(rel);
+            let Some(bytes) = bytes else {
+                std::fs::create_dir_all(path).unwrap();
+                continue;
+            };
+            match std::str::from_utf8(bytes) {
+                Ok(text) => std::fs::write(&path, text.replace(from, dest)).unwrap(),
+                Err(_) => std::fs::write(&path, bytes).unwrap(),
+            }
+            std::fs::set_permissions(&path, permissions.clone()).unwrap();
         }
     }
 }
@@ -251,7 +340,7 @@ pub(crate) fn remote_log(w: &World) -> Vec<String> {
 }
 
 pub(crate) fn remote_file(w: &World, path: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::test_script::git()
         .args(["show", &format!("main:{path}")])
         .current_dir(&w.remote)
         .envs(w.env().iter().map(|(k, v)| (k, v)))
@@ -262,20 +351,83 @@ pub(crate) fn remote_file(w: &World, path: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Two devices that share a starting history: A pushed it, B cloned it.
+/// Two devices that share a starting history, as if A pushed it and B cloned it. The files are laid
+/// down as git leaves them: made for real, the history is some thirty processes and nearly every
+/// sync test starts with one (`a_pair_is_what_a_push_and_a_clone_leave` holds the two together).
 pub(crate) fn pair(w: &World, files: &[(&str, &str)]) -> (Device, Device) {
     let a = w.device("A");
     for (p, t) in files {
         a.write(p, t);
     }
     a.setup();
+    let git = a.root.join(".git");
+    let main = std::fs::read(git.join("refs/heads/main")).unwrap();
+    Template::of(&git.join("objects")).write_to(&w.remote.join("objects"));
+    std::fs::write(w.remote.join("refs/heads/main"), &main).unwrap();
+    std::fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
+    std::fs::write(git.join("refs/remotes/origin/main"), &main).unwrap();
+
+    let b = w.device_at("B");
+    std::fs::create_dir_all(&b.root).unwrap();
+    Template::of(&a.root).write_to(&b.root);
+    let config = b.root.join(".git/config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&user_config("A")), "{text}");
+    std::fs::write(
+        &config,
+        text.replace(&user_config("A"), &user_config("B"))
+            + "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
+    )
+    .unwrap();
+    (a, b)
+}
+
+#[test]
+fn a_pair_is_what_a_push_and_a_clone_leave() {
+    need_git!();
+    let files = [("Note.md", "x\n"), ("Folder/Other.md", "y\n")];
+    let state = |w: &World, a: &Device, b: &Device| {
+        let of = |d: &Device| {
+            let refs = d.git(&["for-each-ref", "--format=%(refname) %(tree)"]);
+            assert_eq!(d.git(&["status", "--porcelain"]), "");
+            assert_eq!(d.git(&["rev-list", "--count", "origin/main..main"]), "0\n");
+            // the clone's own pointer to the remote's default branch: nothing here reads it
+            let refs: Vec<String> = refs
+                .lines()
+                .filter(|l| !l.starts_with("refs/remotes/origin/HEAD "))
+                .map(String::from)
+                .collect();
+            let config = d.git(&["config", "--local", "--list"]);
+            let mut config: Vec<String> = config
+                .lines()
+                .map(|l| l.replace(&w.url(), "REMOTE"))
+                .collect();
+            config.sort();
+            let mut writers: Vec<_> = Template::of(&d.root.join(".writer"))
+                .entries
+                .into_iter()
+                .map(|(rel, ..)| rel)
+                .collect();
+            writers.sort();
+            (refs, d.log(), config, writers)
+        };
+        (of(a), of(b), remote_log(w), tree(w))
+    };
+    let made = World::new();
+    let a = made.device("A");
+    for (p, t) in files {
+        a.write(p, t);
+    }
+    a.setup();
     a.ok();
-    let b = w.clone_device("B");
+    let b = made.clone_device("B");
     b.setup();
     b.commit();
     b.ok();
     a.ok();
-    (a, b)
+    let laid = World::new();
+    let (la, lb) = pair(&laid, &files);
+    assert_eq!(state(&laid, &la, &lb), state(&made, &a, &b));
 }
 
 // ---- push and replay ----------------------------------------------------------------------------
@@ -380,20 +532,11 @@ fn a_remote_that_moved_during_the_push_is_fetched_and_replayed_again() {
     c.commit();
     let hook = b.root.join(".git/hooks/pre-push");
     let marker = b.root.join(".git/hook-ran");
-    std::fs::write(
-        &hook,
-        format!(
+    crate::test_script::write_program(&hook, &format!(
             "#!/bin/sh\nif [ ! -e '{m}' ]; then touch '{m}'; cd '{c}' && git push --quiet origin main >/dev/null 2>&1; fi\nexit 0\n",
             m = marker.display(),
             c = c.root.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        ));
     b.write("FromB.md", "b\n");
     b.commit();
     let r = b.ok();
@@ -1224,7 +1367,7 @@ fn a_rename_with_an_edit_here_against_an_edit_there_of_the_same_line_conflicts_a
 /// `git <args>` in `dir` with `input` on stdin.
 fn git_in(w: &World, dir: &Path, args: &[&str], input: &[u8]) -> String {
     use std::io::Write;
-    let mut child = Command::new("git")
+    let mut child = crate::test_script::git()
         .args(args)
         .current_dir(dir)
         .envs(w.env().iter().map(|(k, v)| (k, v)))
@@ -1529,7 +1672,7 @@ fn a_held_token_is_never_pushed_when_the_replay_has_nothing_to_build_on() {
 }
 
 fn remote_log_or_empty(w: &World) -> String {
-    let out = Command::new("git")
+    let out = crate::test_script::git()
         .args(["log", "main", "--format=%s"])
         .current_dir(&w.remote)
         .envs(w.env().iter().map(|(k, v)| (k, v)))

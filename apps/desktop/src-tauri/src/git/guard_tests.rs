@@ -150,7 +150,7 @@ fn git_s_own_listing_is_read_by_scope_and_a_listing_that_does_not_parse_refuses(
         host: Some("github.com".into()),
     };
     let git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = crate::test_script::git()
             .args(args)
             .current_dir(&repo)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -225,7 +225,7 @@ fn the_environment_is_scrubbed_of_what_decides_what_git_runs_and_trusts() {
     ] {
         assert!(scrubbed(name), "{name}");
         // and the command that already carries one loses it
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::test_script::git();
         cmd.env(name, "evil");
         scrub(&mut cmd);
         pin_env(&mut cmd);

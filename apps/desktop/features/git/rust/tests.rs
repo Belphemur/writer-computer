@@ -10,6 +10,7 @@ use crate::cli::registry;
 use crate::config::ConfigValue;
 use crate::features::ipc_tests::{request, test_context, with_main_window};
 use crate::features::{install_features, Features, Manifest};
+use crate::git::test_child::have_git;
 use crate::state::AppState;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -412,18 +413,13 @@ fn a_save_that_outlives_its_budget_commits_nothing_and_records_no_failure() {
 fn hung_signer(root: &Path, dir: &Path) -> std::path::PathBuf {
     let pids = dir.join("signer.pids");
     let program = dir.join("sign-hang");
-    std::fs::write(
+    crate::test_script::write_program(
         &program,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ >> '{}'\nexec sleep 120\n",
             pids.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let cfg = root.join(".git/config");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
     text.push_str(&format!(
@@ -910,12 +906,12 @@ fn the_record_is_dropped_when_the_vault_closes_and_when_git_shuts_down() {
 
 /// Runs the system `git` in `root` with a throwaway HOME and no system config (never the user's).
 fn system_git(root: &Path, home: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = crate::test_script::git()
         .args(args)
         .current_dir(root)
         .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", crate::git::test_child::GLOBAL_CONFIG)
         .env("GIT_AUTHOR_NAME", "Ada")
         .env("GIT_AUTHOR_EMAIL", "ada@example.test")
         .env("GIT_COMMITTER_NAME", "Ada")
@@ -1467,7 +1463,8 @@ mod cli_tests {
 
     #[test]
     fn resolve_takes_a_whole_side_and_status_lists_the_conflict_until_then() {
-        use crate::git::sync::tests::{have_git, pair, World as Remote};
+        use crate::git::sync::tests::{pair, World as Remote};
+        use crate::git::test_child::have_git;
         if !have_git() {
             return;
         }
@@ -1576,17 +1573,16 @@ fn a_ticker_commit_and_a_turn_start_on_a_dirty_vault_make_one_commit_and_no_erro
 #[cfg(unix)]
 #[test]
 fn a_running_sync_makes_the_feature_busy_and_stopping_the_scope_ends_it() {
-    use std::os::unix::fs::PermissionsExt;
     let app = app_with(vec![&Git], &[]);
     let dir = vault();
     let root = dir.path().canonicalize().unwrap();
     let remote = tempfile::tempdir().unwrap();
     let sh = |cwd: &Path, args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = crate::test_script::git()
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", crate::git::test_child::GLOBAL_CONFIG)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1607,8 +1603,7 @@ fn a_running_sync_makes_the_feature_busy_and_stopping_the_scope_ends_it() {
     crate::git::setup(&root, crate::git::SetupMode::Existing, "d").unwrap();
     // the push waits, so the sync is observable
     let hook = root.join(".git/hooks/pre-push");
-    std::fs::write(&hook, "#!/bin/sh\nsleep 5\nexit 0\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&hook, "#!/bin/sh\nsleep 5\nexit 0\n");
     let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     let scope = crate::features::scope_of(app.handle(), "git").unwrap();
@@ -1676,11 +1671,11 @@ fn the_first_push_fails_when_no_sync_ran_and_succeeds_when_one_did() {
     let root = dir.path().canonicalize().unwrap();
     let remote = tempfile::tempdir().unwrap();
     let sh = |cwd: &Path, args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = crate::test_script::git()
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", crate::git::test_child::GLOBAL_CONFIG)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1723,7 +1718,7 @@ fn the_first_push_fails_when_no_sync_ran_and_succeeds_when_one_did() {
     // nothing in the way: the sync ran, and the remote has the history
     sync::first_push(&desk(&app), "main").unwrap();
     assert!(!vaults.is_syncing("main"));
-    let pushed = std::process::Command::new("git")
+    let pushed = crate::test_script::git()
         .args(["rev-parse", "--verify", "refs/heads/main"])
         .current_dir(remote.path())
         .output()
@@ -1734,17 +1729,16 @@ fn the_first_push_fails_when_no_sync_ran_and_succeeds_when_one_did() {
 #[cfg(unix)]
 #[test]
 fn closing_a_window_waits_for_its_sync_within_one_budget_and_never_runs_git_itself() {
-    use std::os::unix::fs::PermissionsExt;
     let app = app_with(vec![&Git], &[]);
     let dir = vault();
     let root = dir.path().canonicalize().unwrap();
     let remote = tempfile::tempdir().unwrap();
     let sh = |cwd: &Path, args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = crate::test_script::git()
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", crate::git::test_child::GLOBAL_CONFIG)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1772,15 +1766,14 @@ fn closing_a_window_waits_for_its_sync_within_one_budget_and_never_runs_git_itse
     );
     let hook = hooks.join("pre-push");
     let marker = remote.path().join("push-started");
-    std::fs::write(
+    crate::test_script::write_program(
         &hook,
-        format!(
-            "#!/bin/sh\ntouch '{}'\nsleep 60\nexit 0\n",
-            marker.display()
+        &format!(
+            "#!/bin/sh\n: > '{}'\n{}\n",
+            marker.display(),
+            crate::test_script::HANG
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     runtime::vaults(&desk(&app)).unwrap().open("main", &root);
     write(&root, "b.md", "pending");
     let start = Instant::now();
@@ -1873,25 +1866,16 @@ fn signing_vault(script: &str) -> (tempfile::TempDir, std::path::PathBuf, std::p
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
-    // every program gets the login shell's PATH, read once per process and for up to ten seconds:
-    // that is no part of the time a test gives a signer
-    crate::plugin_env::login_path();
     let tools = tempfile::tempdir().unwrap().keep();
     let calls = tools.join("calls");
     let program = tools.join("sign");
-    std::fs::write(
+    crate::test_script::write_program(
         &program,
-        format!(
+        &format!(
             "#!/bin/sh\nfor last; do :; done\necho $$ >> '{calls}'\n{script}\n",
             calls = calls.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let cfg = root.join(".git/config");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
     text.push_str(&format!(
@@ -1909,13 +1893,6 @@ fn calls(file: &Path) -> usize {
     std::fs::read_to_string(file).map_or(0, |t| t.lines().count())
 }
 
-fn have_git() -> bool {
-    std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok()
-}
-
 #[cfg(unix)]
 #[test]
 fn closing_never_waits_on_a_signer_longer_than_its_budget_and_commits_nothing_unsigned() {
@@ -1923,7 +1900,7 @@ fn closing_never_waits_on_a_signer_longer_than_its_budget_and_commits_nothing_un
         return;
     }
     let app = app_with(vec![&Git], &[]);
-    let (_dir, root, _calls) = signing_vault("sleep 10");
+    let (_dir, root, _calls) = signing_vault(crate::test_script::HANG);
     let vaults = runtime::vaults(&desk(&app)).unwrap();
     vaults.open("main", &root);
     write(&root, "a.md", "2");

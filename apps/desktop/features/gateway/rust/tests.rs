@@ -381,12 +381,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    if !std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if !crate::test_script::installed("node") {
         eprintln!("skipped: node not installed");
         return;
     }
@@ -394,28 +389,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
-    let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
-        .canonicalize()
-        .unwrap();
+    let wrapper = fake_claude_with(data.path(), "export FAKE_CLAUDE_RESUME_MISSING=result\n");
     let log = data.path().join("fake-claude.log");
     let fake_home = data.path().join("fake-claude-home");
-    let wrapper = data.path().join("fake-claude.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexport FAKE_CLAUDE_RESUME_MISSING=result\nexec node '{}' \"$@\"\n",
-            log.display(),
-            fake_home.display(),
-            fake.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let mut settings = crate::config::Settings::new_with_schema(
         data.path().to_path_buf(),
         crate::features::HostKind::Host,
@@ -986,12 +962,7 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    if !std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if !crate::test_script::installed("node") {
         eprintln!("skipped: node not installed");
         return;
     }
@@ -999,28 +970,7 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
-    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
-        .canonicalize()
-        .unwrap();
-    let log = data.path().join("fake-claude.log");
-    let fake_home = data.path().join("fake-claude-home");
-    let wrapper = data.path().join("fake-claude.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
-            log.display(),
-            fake_home.display(),
-            fake.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let wrapper = fake_claude_test_wrapper(data.path(), None);
     // enable the gateway feature so the control command finds the runtime's own host agent
     let host = bare_host_with(
         data.path(),
@@ -1161,42 +1111,38 @@ fn never_write_unflushed(
     host_agent
 }
 
-/// A fake-claude wrapper script for the host-agent control tests: optional `block` directory
-/// makes the one-shot title/summary call (`--output-format json`) wait for `title.release`.
+/// A fake-claude wrapper script for the host-agent control tests: with a `gate`, the one-shot
+/// title/summary call (`--output-format json`) creates `title.started` in `dir` and waits there.
 pub(super) fn fake_claude_test_wrapper(
     dir: &std::path::Path,
-    block: Option<&std::path::Path>,
+    gate: Option<&crate::test_script::Gate>,
 ) -> std::path::PathBuf {
+    let first = gate.map_or(String::new(), |gate| {
+        format!(
+            "prev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--output-format\" ] && [ \"$a\" = \"json\" ]; then\n    : > '{}'\n    {}\n  fi\n  prev=\"$a\"\ndone\n",
+            dir.join("title.started").display(),
+            gate.wait()
+        )
+    });
+    fake_claude_with(dir, &first)
+}
+
+/// The e2e suite's fake Claude as a program in `dir`; `first` is shell that runs before it.
+fn fake_claude_with(dir: &std::path::Path, first: &str) -> std::path::PathBuf {
     let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
         .canonicalize()
         .unwrap();
-    let log = dir.join("fake-claude.log");
-    let fake_home = dir.join("fake-claude-home");
     let wrapper = dir.join("fake-claude.sh");
-    let block_script = match block {
-        Some(b) => format!(
-            "prev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--output-format\" ] && [ \"$a\" = \"json\" ]; then\n    : > '{}'\n    while [ ! -e '{}' ]; do sleep 0.02; done\n  fi\n  prev=\"$a\"\ndone\n",
-            b.join("title.started").display(),
-            b.join("title.release").display()
-        ),
-        None => String::new(),
-    };
-    std::fs::write(
+    crate::test_script::write_program(
         &wrapper,
-        format!(
-            "#!/bin/sh\n{block_script}export FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
-            log.display(),
-            fake_home.display(),
+        &format!(
+            "#!/bin/sh\n{first}export FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
+            dir.join("fake-claude.log").display(),
+            dir.join("fake-claude-home").display(),
             fake.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     wrapper
 }
 
@@ -1231,12 +1177,7 @@ fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    if !std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if !crate::test_script::installed("node") {
         eprintln!("skipped: node not installed");
         return;
     }
@@ -1351,12 +1292,7 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
     use crate::config::ConfigValue;
     use std::time::{Duration, Instant};
 
-    if !std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if !crate::test_script::installed("node") {
         eprintln!("skipped: node not installed");
         return;
     }
@@ -1364,9 +1300,8 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
-    let block = data.path().join("block");
-    std::fs::create_dir_all(&block).unwrap();
-    let wrapper = fake_claude_test_wrapper(data.path(), Some(&block));
+    let release = crate::test_script::Gate::new(data.path().join("title.release"));
+    let wrapper = fake_claude_test_wrapper(data.path(), Some(&release));
     let host = bare_host_with(
         data.path(),
         &root,
@@ -1445,7 +1380,7 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
             .call(take_call, take_args)
             .await
     });
-    let started = block.join("title.started");
+    let started = data.path().join("title.started");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !started.exists() {
         assert!(
@@ -1477,7 +1412,7 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
         ack.cancelled,
         "the running take is cancelled before it writes"
     );
-    std::fs::write(block.join("title.release"), b"").unwrap();
+    release.open();
     let result = tokio_rt.block_on(take).unwrap();
     let err = result.expect_err("the cancelled take must not hand the chat off");
     assert_eq!(
@@ -1861,7 +1796,6 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
 fn a_fresh_host_lists_the_models_its_agent_program_reports() {
     use super::core::agent::AgentPort;
     use crate::features::host::Host;
-    use std::os::unix::fs::PermissionsExt;
     let _g = crate::device::lock_globals();
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
@@ -1870,12 +1804,10 @@ fn a_fresh_host_lists_the_models_its_agent_program_reports() {
         "subtype": "success", "request_id": "models",
         "response": {"models": [{"value": "opus", "displayName": "Opus"}]}}});
     let program = data.path().join("claude");
-    std::fs::write(
+    crate::test_script::write_program(
         &program,
-        format!("#!/bin/sh\nread line\nprintf '%s\\n' '{answer}'\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nread line\nprintf '%s\\n' '{answer}'\n"),
+    );
     let host = super::core::test_support::bare_host_with(
         data.path(),
         &root,
@@ -2818,12 +2750,7 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
     use crate::features::scope::Spawner;
     use std::time::{Duration, Instant};
 
-    if !std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if !crate::test_script::installed("node") {
         eprintln!("skipped: node not installed");
         return;
     }
@@ -2831,28 +2758,8 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
-    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs")
-        .canonicalize()
-        .unwrap();
+    let wrapper = fake_claude_test_wrapper(data.path(), None);
     let log = data.path().join("fake-claude.log");
-    let fake_home = data.path().join("fake-claude-home");
-    let wrapper = data.path().join("fake-claude.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexport FAKE_CLAUDE_LOG='{}'\nexport FAKE_CLAUDE_HOME='{}'\nexport FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
-            log.display(),
-            fake_home.display(),
-            fake.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let mut settings = crate::config::Settings::new_with_schema(
         data.path().to_path_buf(),
         crate::features::HostKind::Host,

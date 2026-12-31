@@ -895,7 +895,7 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
         let agent = |script: &str| {
             let args = [file.as_os_str(), dir.as_os_str()];
-            run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap()
+            run_as_agent(&id, script, &args, crate::test_script::PATIENCE).unwrap()
         };
         assert_eq!(agent("cat \"$1\"").stdout, b"rules");
         // SAFETY: geteuid is an always-safe libc call.
@@ -986,11 +986,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_helper_that_hangs_is_an_error_within_its_limit() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("sh");
-        std::fs::write(&shell, "#!/bin/sh\nexec sleep 20\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&shell, "#!/bin/sh\nexec sleep 20\n");
         let mut id = tests_support::identity_for_current_user(&dir.path().join("writer"));
         id.helper_shell = shell;
         let at = std::time::Instant::now();
@@ -1014,7 +1012,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_sets_the_uid_gid_and_clears_every_capability_set() {
-        use std::os::unix::fs::PermissionsExt;
         if !tests_support::skip_unless_host_ids(
             "apply_sets_the_uid_gid_and_clears_every_capability_set",
         ) {
@@ -1022,12 +1019,7 @@ mod tests {
         }
         let dir = tests_support::host_test_tempdir();
         let script = dir.path().join("probe.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\necho uid=$(id -u) gid=$(id -g)\ngrep -E '^(Cap(Eff|Prm|Inh|Amb)|NoNewPrivs):' /proc/self/status\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&script, "#!/bin/sh\necho uid=$(id -u) gid=$(id -g)\ngrep -E '^(Cap(Eff|Prm|Inh|Amb)|NoNewPrivs):' /proc/self/status\n");
         let id = SpawnIdentity::for_host_data_dir(Path::new("/data/writer"));
         let mut cmd = Command::new(&script);
         id.apply(&mut cmd);

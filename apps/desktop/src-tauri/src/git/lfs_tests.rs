@@ -11,7 +11,6 @@ use super::transport::Exec;
 use super::{commit_user, history, status, IdentityCache};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 macro_rules! need_git {
     () => {
@@ -75,12 +74,7 @@ exit 0
         server = server.display()
     );
     let tool = bin.join("git-lfs");
-    std::fs::write(&tool, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&tool, &script);
     bin
 }
 
@@ -1198,12 +1192,7 @@ fn git_lfs_found_in_a_search_dir_is_on_the_path_of_every_child_so_hooks_find_it(
     // a pre-push hook that calls the tool by name, as `git lfs install` writes it
     let hook = a.root.join(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\ngit-lfs pre-push \"$@\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&hook, "#!/bin/sh\ngit-lfs pre-push \"$@\"\n");
     ok(&a, on());
     assert!(
         calls(w._tmp.path())
@@ -1346,7 +1335,7 @@ fn patterns_agree_with_git_for_awkward_names() {
     let set: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
     a.write(".gitattributes", &lfs::apply("", &set));
     for n in names {
-        let out = Command::new("git")
+        let out = crate::test_script::git()
             .args(["check-attr", "-z", "filter", "--", n])
             .current_dir(&a.root)
             .envs(a.env.iter().map(|(k, v)| (k, v)))

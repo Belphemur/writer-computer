@@ -149,8 +149,7 @@ fn a_clone_that_cannot_be_taken_back_gives_the_rules_back() {
     let bin = r.outside.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let script = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in ls-remote) exit 0;; fetch) echo \"fatal: Authentication failed for 'x'\" >&2; exit 128;; esac; done\nexit 0\n";
-    std::fs::write(bin.join("git"), script).unwrap();
-    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&bin.join("git"), script);
     config_write::set_remote(&r.root, transport::REMOTE, "https://forge.test/a/b").unwrap();
     mode(0o500);
     let exec = transport::Exec::new(crate::features::scope::Spawner::detached())

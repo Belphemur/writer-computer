@@ -802,21 +802,15 @@ fn shutdown_stops_the_process_and_refuses_a_start() {
 #[cfg(unix)]
 #[test]
 fn the_real_launcher_runs_a_program_reads_its_ready_line_and_stops_its_group() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("fake-opencode");
     let out = dir.path().join("env.txt");
     // prints its environment and its arguments, then the ready line with a port of its own
-    std::fs::write(
-        &script,
-        format!(
+    crate::test_script::write_program(&script, &format!(
             "#!/bin/sh\nenv > '{}'\necho \"$@\" >> '{}'\necho \"server listening on http://127.0.0.1:41234\"\nexec sleep 60\n",
             out.display(),
             out.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script,
@@ -843,11 +837,9 @@ fn the_real_launcher_runs_a_program_reads_its_ready_line_and_stops_its_group() {
 #[cfg(unix)]
 #[test]
 fn a_program_that_exits_before_it_listens_is_a_failed_start() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("dies");
-    std::fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&script, "#!/bin/sh\nexit 3\n");
     let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script,
@@ -970,19 +962,13 @@ fn a_launch_failure_with_a_tail_is_the_error_of_the_start() {
 #[cfg(unix)]
 #[test]
 fn a_ready_line_naming_another_host_is_a_failed_start_and_the_process_is_stopped() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("elsewhere");
     let pid_file = dir.path().join("pid");
-    std::fs::write(
-        &script,
-        format!(
+    crate::test_script::write_program(&script, &format!(
             "#!/bin/sh\necho $$ > '{}'\necho \"server listening on http://127.0.0.1:80@evil.example:80\"\nexec sleep 60\n",
             pid_file.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script,
@@ -1031,10 +1017,8 @@ fn a_config_home_that_is_not_writers_own_is_never_deleted() {
 
 #[cfg(unix)]
 fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-opencode");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&path, &format!("#!/bin/sh\n{body}\n"));
     path
 }
 
@@ -1253,8 +1237,7 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
     let h3 = harness(api::MIN_VERSION);
     let w3 = h3.dir.path().join("opencode/writer-shell");
     std::fs::create_dir_all(w3.parent().unwrap()).unwrap();
-    std::fs::write(&w3, "#!/bin/sh\nold\n").unwrap();
-    std::fs::set_permissions(&w3, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&w3, "#!/bin/sh\nold\n");
     h3.server.ensure_started().unwrap();
     assert_eq!(std::fs::read_to_string(&w3).unwrap(), shell_wrapper());
     assert_eq!(
@@ -1787,7 +1770,13 @@ fn a_hosts_server_has_its_files_where_its_user_reads_them() {
     let dir = files_of_a_host(&id);
     assert_eq!(dir, id.shared_dir.join("opencode"));
     for script in READS {
-        let out = run_as_agent(&id, script, &[dir.as_os_str()], Duration::from_secs(30)).unwrap();
+        let out = run_as_agent(
+            &id,
+            script,
+            &[dir.as_os_str()],
+            crate::test_script::PATIENCE,
+        )
+        .unwrap();
         assert!(out.status.success(), "{script}");
     }
 }
@@ -1815,7 +1804,8 @@ fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
         std::os::unix::fs::chown(file, None, Some(id.gid)).unwrap();
     }
     let args = [dir.as_os_str()];
-    let agent = |script: &str| run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap();
+    let agent =
+        |script: &str| run_as_agent(&id, script, &args, crate::test_script::PATIENCE).unwrap();
     for script in READS {
         assert!(agent(script).status.success(), "{script}");
     }

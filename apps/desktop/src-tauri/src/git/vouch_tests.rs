@@ -586,7 +586,7 @@ fn https_repo(tmp: &Path, extra: &str) -> PathBuf {
         vec!["config", "user.email", "t@example.test"],
         vec!["remote", "add", "origin", "https://localhost:1/o/r.git"],
     ] {
-        let out = Command::new("git")
+        let out = crate::test_script::git()
             .args(&args)
             .current_dir(&repo)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -609,16 +609,13 @@ fn https_repo(tmp: &Path, extra: &str) -> PathBuf {
 
 /// A program that records that it ran, and the nonce it was given.
 fn recorder(path: &Path, marker: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(
+    crate::test_script::write_program(
         path,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"ran ${{WRITER_GIT_NONCE:-no-nonce}}\" >> '{}'\nexit 1\n",
             marker.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 fn vouched_exec(tmp: &Path, prefix: &Path) -> Exec {
@@ -805,7 +802,7 @@ fn a_hook_file_does_not_run_under_a_helper_carrying_call() {
     // (an empty repository has no commit to point at: make one without the hook seeing it)
     let env = crate::git::test_child::env(tmp.path(), &[]);
     let git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = crate::test_script::git()
             .args(args)
             .current_dir(&repo)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -883,7 +880,7 @@ fn an_inherited_git_exec_path_does_not_reach_a_helper_carrying_git() {
     let repo = https_repo(tmp.path(), "");
     let env = crate::git::test_child::env(tmp.path(), &[]);
     // control: a plain git with the poisoned environment runs the fake
-    let _ = Command::new("git")
+    let _ = crate::test_script::git()
         .args(["fetch", "-q", "origin"])
         .current_dir(&repo)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -931,7 +928,7 @@ fn an_alternate_refs_command_does_not_run_under_a_helper_carrying_call() {
     let tmp = tempfile::tempdir().unwrap();
     let env = crate::git::test_child::env(tmp.path(), &[]);
     let git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
+        let out = crate::test_script::git()
             .args(args)
             .current_dir(dir)
             .envs(env.iter().map(|(k, v)| (k, v)))

@@ -395,12 +395,12 @@ fn a_program_that_cannot_start_is_named() {
 fn a_stop_while_the_context_is_made_still_names_it() {
     let fakes = Fakes::new(
         "",
-        r#"cd "$(dirname "$0")"
+        r#"cd "${0%/*}"
 if [ "$1 $2" = "context inspect" ]; then
   if [ -e made ]; then echo ssh://me@homeserver; exit 0; fi
   exit 1
 fi
-if [ "$1 $2" = "context create" ]; then touch made; sleep 60; fi"#,
+if [ "$1 $2" = "context create" ]; then : > made; exec sleep 60; fi"#,
     );
     let token = CancelToken::default();
     let spawner = Spawner::detached().with_token(token.clone());

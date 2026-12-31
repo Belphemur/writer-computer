@@ -37,8 +37,7 @@ struct TakingHost {
 
 /// `None`: the fake agent needs `node`, which is not installed.
 fn taking_host() -> Option<TakingHost> {
-    let node = std::process::Command::new("node").arg("--version").output();
-    if !node.is_ok_and(|o| o.status.success()) {
+    if !crate::test_script::installed("node") {
         eprintln!("skipped: node not installed");
         return None;
     }

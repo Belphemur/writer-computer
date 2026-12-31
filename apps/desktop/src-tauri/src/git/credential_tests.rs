@@ -327,11 +327,7 @@ pub(crate) fn captured() -> Vec<String> {
 #[test]
 fn a_planted_token_is_absent_from_argv_details_and_logs() {
     use crate::git::sync::{self, Options};
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !crate::git::test_child::have_git() {
         return;
     }
     let _ = captured();
@@ -344,10 +340,13 @@ fn a_planted_token_is_absent_from_argv_details_and_logs() {
             tmp.path().to_string_lossy().into_owned(),
         ),
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+        (
+            "GIT_CONFIG_GLOBAL".to_string(),
+            crate::git::test_child::GLOBAL_CONFIG.to_string(),
+        ),
     ];
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = crate::test_script::git()
             .args(args)
             .current_dir(&root)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -432,7 +431,7 @@ fn the_users_helpers_never_store_writers_token() {
     std::fs::write(&global, "[credential]\n\thelper = store\n").unwrap();
     let approve = |extra: &[String]| {
         use std::io::Write;
-        let mut child = std::process::Command::new("git")
+        let mut child = crate::test_script::git()
             .args(extra)
             .args(["credential", "approve"])
             .env("HOME", home)

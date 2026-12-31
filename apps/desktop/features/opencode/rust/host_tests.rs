@@ -17,6 +17,7 @@ use crate::features::lifecycle;
 use crate::serve::feature_tests::{wait_for, Served};
 use crate::serve::SERVE_LABEL;
 use crate::settings_snapshot::SNAPSHOT_ENV;
+use crate::test_script::{write_program, Gate, HANG};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -34,32 +35,38 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// The program: it answers `--version`, writes its environment next to itself, waits for the port
-/// the test's server listens on, says the ready line and stays.
-struct Program(PathBuf);
+/// The program: it answers `--version`, writes its environment next to itself, waits at the gate for
+/// the port the test's server listens on, says the ready line and stays.
+struct Program {
+    path: PathBuf,
+    gate: Arc<Gate>,
+}
 
 impl Program {
     fn in_folder(dir: &Path) -> Self {
         std::fs::create_dir_all(dir).unwrap();
-        let program = Self(dir.join("opencode"));
+        let path = dir.join("opencode");
+        let gate = Arc::new(Gate::new(path.with_extension("gate")));
         let script = format!(
             r#"#!/bin/sh
 me=$0
 [ "$1" = "--version" ] && {{ echo "{MIN_VERSION}"; exit 0; }}
 echo $$ > "$me.pid"
-env > "$me.tmp" && mv "$me.tmp" "$me.env"
-while [ ! -s "$me.port" ]; do sleep 0.05; done
-echo "server listening on http://127.0.0.1:$(cat "$me.port")"
-exec sleep 600
-"#
+env > "$me.env"
+: > "$me.started"
+{wait} || exit 1
+read -r port < "$me.port"
+echo "server listening on http://127.0.0.1:$port"
+{HANG}
+"#,
+            wait = gate.wait()
         );
-        std::fs::write(&program.0, script).unwrap();
-        std::fs::set_permissions(&program.0, std::fs::Permissions::from_mode(0o755)).unwrap();
-        program
+        write_program(&path, &script);
+        Self { path, gate }
     }
 
     fn file(&self, ext: &str) -> PathBuf {
-        PathBuf::from(format!("{}.{ext}", self.0.display()))
+        PathBuf::from(format!("{}.{ext}", self.path.display()))
     }
 
     fn was_started(&self) -> bool {
@@ -68,9 +75,10 @@ exec sleep 600
 
     /// Answers the next start from another thread, as the program's own server would.
     fn serve(&self) -> std::thread::JoinHandle<(Vars, Arc<FakeServer>)> {
-        let (env, port, tmp) = (self.file("env"), self.file("port"), self.file("port-tmp"));
+        let (env, started, port) = (self.file("env"), self.file("started"), self.file("port"));
+        let gate = Arc::clone(&self.gate);
         std::thread::spawn(move || {
-            wait_for("the program starts", || env.exists());
+            wait_for("the program starts", || started.exists());
             let vars: Vars = std::fs::read_to_string(&env)
                 .unwrap()
                 .lines()
@@ -78,8 +86,8 @@ exec sleep 600
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             let server = FakeServer::of_env(MIN_VERSION, &vars);
-            std::fs::write(&tmp, server.port.to_string()).unwrap();
-            std::fs::rename(&tmp, &port).unwrap();
+            std::fs::write(&port, format!("{}\n", server.port)).unwrap();
+            gate.open();
             (vars, server)
         })
     }
@@ -95,15 +103,13 @@ exec sleep 600
 /// A host with the program where its agents' programs are: their own folder in the container, the
 /// path of the setting on a bare machine.
 fn served(container: bool) -> (Served, Program) {
-    // asked once a run and slow with some shells: before anything here waits for a start
-    crate::plugin_env::login_path();
     let s = Served::over(container, |_| {});
     let program = Program::in_folder(&match s.host.spawn_identity() {
         Some(identity) => identity.bin_dir,
         None => s.data.with_file_name("programs"),
     });
     if !container {
-        let path = program.0.to_string_lossy().into_owned();
+        let path = program.path.to_string_lossy().into_owned();
         s.set("agent.opencode.binary-path", ConfigValue::String(path));
     }
     (s, program)

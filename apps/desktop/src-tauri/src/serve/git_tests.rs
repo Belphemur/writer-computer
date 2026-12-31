@@ -16,6 +16,7 @@ use crate::git::api::{SyncAttention, SyncState, SYNC_ATTENTION};
 use crate::git::host_rig::snapshot;
 use crate::git::{guard, location, test_child};
 use crate::serve::secrets::SECRETS_FILE;
+use crate::test_script::{self, HANG, PATIENCE};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -107,7 +108,7 @@ impl Rig {
 
     fn settled(&self) -> Value {
         // a run is some twenty starts of `git`, and a busy machine takes seconds for each
-        let end = Instant::now() + Duration::from_secs(120);
+        let end = Instant::now() + PATIENCE;
         while self.status()["syncing"] == true {
             assert!(Instant::now() < end, "the history is not idle");
             std::thread::sleep(Duration::from_millis(50));
@@ -233,25 +234,23 @@ impl Rig {
     }
 
     /// The host's `git` is `script` for the calls that reach a remote (`$1` is which: `fetch`, `push`
-    /// or `ls-remote`; it returns 99 to have git do it after all), and git itself for the rest. Every call is written to the answer's file.
+    /// or `ls-remote`; it returns 99 to have git do it after all), and git itself for the rest. The
+    /// arguments of every call are written to the answer's file.
     fn play(&self, script: &str) -> PathBuf {
+        self.play_noting(":", script)
+    }
+
+    /// [`Rig::play`], where every call also writes down what `note` prints.
+    fn play_noting(&self, note: &str, script: &str) -> PathBuf {
         let bin = self.s.dir.path().join("bin");
         let calls = self.s.dir.path().join("calls");
         std::fs::create_dir_all(&bin).unwrap();
-        let path = std::env::var_os("PATH").unwrap();
-        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        let git = crate::plugin_env::which_in("git", &dirs).unwrap().unwrap();
         let text = format!(
-            "#!/bin/sh\n{{ echo \"ARGV $*\"; env; }} >> '{}'\nfor a in \"$@\"; do case \"$a\" in fetch|push|ls-remote) remote() {{ {script}\n}}; remote \"$a\"; c=$?; [ $c = 99 ] || exit $c;; esac; done\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{{ echo \"ARGV $*\"; {note}; }} >> '{}'\nfor a in \"$@\"; do case \"$a\" in fetch|push|ls-remote) remote() {{ {script}\n}}; remote \"$a\"; c=$?; [ $c = 99 ] || exit $c;; esac; done\nexec '{}/git' \"$@\"\n",
             calls.display(),
-            git.display()
+            test_script::git_dir().unwrap().display()
         );
-        let file = bin.join("git");
-        std::fs::write(&file, text).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // a program's first start can take the machine longer than a call of git may
-        let _ = std::process::Command::new(&file).arg("--version").output();
+        test_script::write_program(&bin.join("git"), &text);
         fake_git::set(self.s.data.clone(), Some(bin));
         calls
     }
@@ -813,7 +812,7 @@ fn the_token_is_in_the_store_and_reaches_only_gits_helper() {
             answer.display()
         )
     };
-    let calls = r.play(&ask("forge.test"));
+    let calls = r.play_noting("env", &ask("forge.test"));
     let lines = crate::git::log_tests::logged(|| {
         r.setup(json!({"url":URL,"tokenForUrl":true}));
         r.run_now();
@@ -862,7 +861,7 @@ fn a_token_is_taken_for_a_feature_that_was_switched_on_after_the_start() {
             &host,
             "desk-1",
             crate::ipc::protocol::to_wire(&args).unwrap(),
-            Duration::from_secs(20),
+            PATIENCE,
         );
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1059,13 +1058,13 @@ fn a_clone_that_goes_on_without_a_network_is_tried_again() {
     let bare = r.bare("main");
     let device = r.device(&bare, "laptop");
     r.push(&device, &[("Plan.md", "one\n")]);
-    r.play("sleep 60");
+    r.play(HANG);
     let url = format!("file://{}", bare.display());
     r.try_setup(json!({"url":url})).unwrap();
     r.play(AWAY);
     let r = r.restarted();
     // (each try is some ten starts of `git`)
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + PATIENCE;
     while !r.status()["error"].is_string() {
         assert!(Instant::now() < end, "it does not say why: {}", r.status());
         std::thread::sleep(Duration::from_millis(100));
@@ -1075,7 +1074,7 @@ fn a_clone_that_goes_on_without_a_network_is_tried_again() {
     assert!(r.git_dir().exists());
     fake_git::set(r.s.data.clone(), None);
     // tries that were already under way, the wait, and a whole clone
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + PATIENCE;
     while r.status()["cloning"] == true {
         assert!(
             Instant::now() < end,
@@ -1095,7 +1094,7 @@ fn a_clone_that_a_stop_cut_short_goes_on() {
     let bare = r.bare("main");
     let device = r.device(&bare, "laptop");
     r.push(&device, &[("Plan.md", "one\n")]);
-    r.play("sleep 60");
+    r.play(HANG);
     let url = format!("file://{}", bare.display());
     assert_eq!(r.try_setup(json!({"url":url})).unwrap()["cloning"], true);
     // meanwhile nothing else starts

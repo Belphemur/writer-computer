@@ -1315,13 +1315,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_servers_finder_looks_only_over_the_given_path() {
-        use std::os::unix::fs::PermissionsExt;
         let on_path = TempDir::new().unwrap();
         let elsewhere = TempDir::new().unwrap();
         for dir in [&on_path, &elsewhere] {
             let tool = dir.path().join("writer-fake-tool");
-            std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_program(&tool, "#!/bin/sh\n");
         }
         let find = mcp_finder_over(&on_path.path().to_string_lossy(), None);
         assert_eq!(

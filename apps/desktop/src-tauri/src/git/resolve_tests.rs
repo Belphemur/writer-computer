@@ -42,16 +42,18 @@ fn conflicted(
     crate::git::sync::tests::Device,
     crate::git::sync::tests::Device,
 ) {
-    let (a, b) = pair(w, &[("Note.md", NOTE), ("Other.md", "other\n")]);
-    a.write("Note.md", &NOTE.replace("three", "three from A"));
-    a.commit();
-    a.ok();
-    b.write("Note.md", &NOTE.replace("three", "three from B"));
-    b.write("Fresh.md", "fresh\n");
-    b.commit();
-    let r = b.ok();
-    assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
-    (a, b)
+    w.start_from("conflicted".into(), |w| {
+        let (a, b) = pair(w, &[("Note.md", NOTE), ("Other.md", "other\n")]);
+        a.write("Note.md", &NOTE.replace("three", "three from A"));
+        a.commit();
+        a.ok();
+        b.write("Note.md", &NOTE.replace("three", "three from B"));
+        b.write("Fresh.md", "fresh\n");
+        b.commit();
+        let r = b.ok();
+        assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+    });
+    (w.device_at("A"), w.device_at("B"))
 }
 
 #[test]
@@ -296,7 +298,6 @@ fn the_stamp_keys_are_settled_by_the_rule_and_never_offered_in_a_sync_or_the_vie
 /// `path` conflicted on the same line, A's note stamped later in `updated_at` and later in
 /// `created_at` than B's `created_at` (B's `updated_at` is 12-12, A's 12-14).
 fn stamped_conflict(w: &World, path: &str) -> (crate::git::sync::tests::Device, String, String) {
-    let (a, b) = pair(w, &[(path, STAMPED)]);
     let on = |line: &str, created: &str, updated: &str| {
         STAMPED
             .replace("three", line)
@@ -307,14 +308,17 @@ fn stamped_conflict(w: &World, path: &str) -> (crate::git::sync::tests::Device, 
         on("three from A", "2026-11-25T09", "2026-12-14T09"),
         on("three from B", "2026-11-20T09", "2026-12-12T09"),
     );
-    a.write(path, &from_a);
-    a.commit();
-    a.ok();
-    b.write(path, &from_b);
-    b.commit();
-    let r = b.ok();
-    assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
-    (b, from_a, from_b)
+    w.start_from(format!("stamped {path}"), |w| {
+        let (a, b) = pair(w, &[(path, STAMPED)]);
+        a.write(path, &from_a);
+        a.commit();
+        a.ok();
+        b.write(path, &from_b);
+        b.commit();
+        let r = b.ok();
+        assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+    });
+    (w.device_at("B"), from_a, from_b)
 }
 
 fn keys_of(text: &str) -> Vec<&str> {
@@ -617,18 +621,22 @@ fn a_whole_side_can_be_taken_for_agents() {
 }
 
 fn binary_conflict(w: &World) -> (crate::git::sync::tests::Device, String) {
-    let (a, b) = pair(w, &[]);
-    a.write_bytes("img/pic.png", &[0, 1, 2, 3]);
-    a.commit();
-    a.ok();
-    b.ok();
-    a.write_bytes("img/pic.png", &[0, 9, 9, 9]);
-    a.commit();
-    a.ok();
-    b.write_bytes("img/pic.png", &[0, 5, 5, 5]);
-    b.commit();
-    let r = b.ok();
-    (b, r.copies[0].1.clone())
+    w.start_from("binary".into(), |w| {
+        let (a, b) = pair(w, &[]);
+        a.write_bytes("img/pic.png", &[0, 1, 2, 3]);
+        a.commit();
+        a.ok();
+        b.ok();
+        a.write_bytes("img/pic.png", &[0, 9, 9, 9]);
+        a.commit();
+        a.ok();
+        b.write_bytes("img/pic.png", &[0, 5, 5, 5]);
+        b.commit();
+        assert_eq!(b.ok().copies.len(), 1);
+    });
+    let b = w.device_at("B");
+    let copy = conflicts::read(&b.root).unwrap().copies[0].1.clone();
+    (b, copy)
 }
 
 #[test]
@@ -684,17 +692,19 @@ fn a_binary_keeps_mine_theirs_or_both() {
 
 fn rename_conflict(w: &World) -> crate::git::sync::tests::Device {
     let body = "one\ntwo\nthree\nfour\nfive\nsix\n";
-    let (a, b) = pair(w, &[("Note.md", body)]);
-    std::fs::remove_file(a.root.join("Note.md")).unwrap();
-    a.write("FromA.md", body);
-    a.commit();
-    a.ok();
-    std::fs::remove_file(b.root.join("Note.md")).unwrap();
-    b.write("FromB.md", &body.replace("six", "SIX from B"));
-    b.commit();
-    let r = b.ok();
-    assert_eq!(r.conflicts[0].theirs_path.as_deref(), Some("FromA.md"));
-    b
+    w.start_from("renamed".into(), |w| {
+        let (a, b) = pair(w, &[("Note.md", body)]);
+        std::fs::remove_file(a.root.join("Note.md")).unwrap();
+        a.write("FromA.md", body);
+        a.commit();
+        a.ok();
+        std::fs::remove_file(b.root.join("Note.md")).unwrap();
+        b.write("FromB.md", &body.replace("six", "SIX from B"));
+        b.commit();
+        let r = b.ok();
+        assert_eq!(r.conflicts[0].theirs_path.as_deref(), Some("FromA.md"));
+    });
+    w.device_at("B")
 }
 
 #[test]

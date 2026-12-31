@@ -107,7 +107,7 @@ impl Served {
         // open means scanned, as the host's own readiness does
         let (_, opened) = crate::workspace::open_host_tracked(&host, SERVE_LABEL, &root).unwrap();
         opened
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(crate::test_script::PATIENCE)
             .unwrap()
             .unwrap();
         Self {
@@ -219,7 +219,7 @@ impl Served {
                 &host,
                 "desk-1",
                 args,
-                Duration::from_secs(60),
+                crate::test_script::PATIENCE,
             ))
             .map(crate::cli::cmd_app::wire_to_json)
     }
@@ -263,8 +263,7 @@ impl Drop for Served {
 }
 
 pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    // long enough for a real sandboxed script on a loaded machine
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = Instant::now() + crate::test_script::PATIENCE;
     while !cond() {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));

@@ -9,16 +9,13 @@ use std::os::unix::fs::PermissionsExt;
 
 const URL: &str = "https://forge.test/ada/vault.git";
 
-fn program(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+fn git_dir() -> &'static Path {
+    crate::test_script::git_dir().unwrap()
 }
 
-fn git_path() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap();
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    crate::plugin_env::which_in("git", &dirs).unwrap().unwrap()
+fn program(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::test_script::write_program(path, text);
 }
 
 /// A served vault with a history and a remote, and a git that notes every call in `calls` and answers
@@ -39,9 +36,9 @@ fn fixture() -> Fixture {
     program(
         &bin.join("git"),
         &format!(
-            "#!/bin/sh\n{{ echo \"ARGV $*\"; env; pwd; }} >> '{}'\ncase \" $* \" in *' fetch '*|*' push '*) exit 0;; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{{ echo \"ARGV $*\"; env; pwd; }} >> '{}'\ncase \" $* \" in *' fetch '*|*' push '*) exit 0;; esac\nexec '{}/git' \"$@\"\n",
             calls.display(),
-            git_path().display()
+            git_dir().display()
         ),
     );
     let exec = Exec::new(Spawner::detached()).with_path_prefix(vec![bin]);
@@ -334,7 +331,7 @@ fn hooks_helpers_and_submodules_do_not_run_on_a_host() {
     let f = fixture();
     let root = &f.rig.root;
     let marker = f.rig.outside.join("ran");
-    let touch = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    let touch = format!("#!/bin/sh\n: > '{}'\n", marker.display());
     let bare = f.rig.outside.join("bare.git");
     let home = tempfile::tempdir().unwrap();
     let env = test_child::env(home.path(), &[]);
@@ -360,8 +357,7 @@ fn hooks_helpers_and_submodules_do_not_run_on_a_host() {
     f.rig.write(".gitattributes", "*.md filter=x\n");
     f.rig.write("Plan.md", "two\n");
     f.rig.commit().unwrap();
-    let real = Exec::new(Spawner::detached())
-        .with_path_prefix(vec![git_path().parent().unwrap().to_path_buf()]);
+    let real = Exec::new(Spawner::detached()).with_path_prefix(vec![git_dir().to_path_buf()]);
     let t = Transport {
         exec: &real,
         root,
@@ -385,7 +381,7 @@ fn a_clone_the_host_only_reads_starts_no_git() {
     let bin = rig.outside.join("bin");
     program(
         &bin.join("git"),
-        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        &format!("#!/bin/sh\n: > '{}'\n", marker.display()),
     );
     let exec = Exec::new(Spawner::detached()).with_path_prefix(vec![bin]);
     assert!(exec

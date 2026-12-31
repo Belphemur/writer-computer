@@ -14,12 +14,7 @@ const TOKEN: &str = "zq8Wk3Lm9Xv2Np5Rt7Yb1Hc4";
 
 fn fake(dir: &Path, binary: &str, script: &str) {
     let path = dir.join(binary);
-    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&path, &format!("#!/bin/sh\n{script}\n"));
 }
 
 /// The lines the real pipeline wrote while `f` ran on this thread.

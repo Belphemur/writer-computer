@@ -463,7 +463,25 @@ impl Processes for SystemProcesses {
     #[cfg(target_os = "macos")]
     fn pipe_ends(&self, pid: u32) -> Look<Vec<(i32, u64)>> {
         let size = std::mem::size_of::<libc::proc_fdinfo>();
-        let mut fds = vec![0u8; size * 1024];
+        // how much there is, then the read into a buffer with room for more than that: any process
+        // of the user is looked at, and a server or a browser holds thousands
+        // SAFETY: a null buffer asks for the size only
+        let want = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDLISTFDS,
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if want <= 0 {
+            return self.unreadable(pid);
+        }
+        let mut fds = vec![0u8; (want as usize + size * 256).max(size * 1024)];
+        // libproc answers 0 for an error and for an empty list: only an error sets errno
+        // SAFETY: errno is this thread's own
+        unsafe { *libc::__error() = 0 };
         // SAFETY: the buffer is `fds.len()` bytes long
         let got = unsafe {
             libc::proc_pidinfo(
@@ -474,6 +492,14 @@ impl Processes for SystemProcesses {
                 fds.len() as libc::c_int,
             )
         };
+        if got == 0 && std::io::Error::last_os_error().raw_os_error() == Some(0) {
+            // a live process may have closed every file it had
+            return match self.info(pid) {
+                Look::Found(_) => Look::Found(Vec::new()),
+                Look::Gone => Look::Gone,
+                Look::Failed => Look::Failed,
+            };
+        }
         if got <= 0 {
             return self.unreadable(pid);
         }
@@ -1071,5 +1097,62 @@ mod tests {
             SystemProcesses.start_time(me)
         );
         assert_eq!(SystemProcesses.parent(u32::MAX - 7), None);
+    }
+
+    /// A process with thousands of open files is read like any other. When it was not, every sweep
+    /// on the machine (`process_run/sweep.rs`) called itself incomplete while such a process lived.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_with_thousands_of_open_files_is_read_in_full() {
+        const OPEN: usize = 1500;
+        // SAFETY: plain calls on this process's own limit; only the soft limit goes up
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = limit.rlim_cur.max(8192).min(limit.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let (read, _write) = std::io::pipe().unwrap();
+        let copies: Vec<_> = (0..OPEN).map(|_| read.try_clone().unwrap()).collect();
+        let Look::Found(ends) = SystemProcesses.pipe_ends(std::process::id()) else {
+            panic!("could not be read");
+        };
+        assert!(ends.len() > copies.len(), "{} ends", ends.len());
+    }
+
+    /// A process that closed every file it had is read, and holds none; one that ended is gone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_with_no_open_files_is_read_and_holds_none() {
+        use std::os::unix::process::CommandExt;
+        // it closes whatever it was given: what starts the tests (a CI runner) may have left it
+        // more open files than the usual three, and here it gets one more end of its stdin's pipe
+        let close_all = "for f in /dev/fd/*; do eval \"exec ${f##*/}>&-\"; done";
+        let mut command = std::process::Command::new("/bin/bash");
+        command
+            .args(["-c", &format!("{close_all}\n{}", crate::test_script::HANG)])
+            .stdin(std::process::Stdio::piped());
+        // SAFETY: `dup` is all that runs between the fork and the exec
+        unsafe {
+            command.pre_exec(|| match libc::dup(0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+        let mut child = command.spawn().unwrap();
+        let until = std::time::Instant::now() + crate::test_script::PATIENCE;
+        // it holds its stdin's pipe until it closed both ends it has
+        let seen = loop {
+            let look = SystemProcesses.pipe_ends(child.id());
+            let holds = matches!(&look, Look::Found(ends) if !ends.is_empty());
+            if !holds || std::time::Instant::now() > until {
+                break look;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(matches!(seen, Look::Found(ends) if ends.is_empty()));
+        assert!(matches!(SystemProcesses.pipe_ends(child.id()), Look::Gone));
     }
 }

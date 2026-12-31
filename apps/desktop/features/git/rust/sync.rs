@@ -93,7 +93,7 @@ pub fn exec_of(host: &dyn Host) -> Option<Exec> {
     #[cfg(test)]
     let exec = exec
         .with_env(tests_env())
-        .with_path_prefix(fake_git::of(host));
+        .with_path_prefix([fake_git::of(host), tests_path()].concat());
     Some(exec)
 }
 
@@ -102,9 +102,28 @@ pub fn exec_of(host: &dyn Host) -> Option<Exec> {
 /// whole test run.
 #[cfg(test)]
 fn tests_env() -> Vec<(String, String)> {
+    crate::git::test_child::env(tests_home(), &[])
+}
+
+#[cfg(test)]
+fn tests_home() -> &'static std::path::Path {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
-    crate::git::test_child::env(home.path(), &[])
+    HOME.get_or_init(|| tempfile::tempdir().unwrap()).path()
+}
+
+/// What git children find first in this module's tests: programs that only fail in place of the
+/// ones that would ask for the user's own sign-in (`gh`, `fj`) or open Apple's installer
+/// (`xcode-select`). One test calls every command of the feature.
+#[cfg(test)]
+fn tests_path() -> Vec<std::path::PathBuf> {
+    static TOOLS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let tools = TOOLS.get_or_init(|| {
+        let dir = tests_home().join("tools");
+        crate::test_script::write_failing(&dir, &["gh", "fj", "xcode-select"]);
+        dir
+    });
+    let git = crate::test_script::git_dir().map(std::path::Path::to_path_buf);
+    std::iter::once(tools.clone()).chain(git).collect()
 }
 
 /// One short line for a failure (never a path or a credential).

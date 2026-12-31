@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long one look as the agent may take. `serve::agents::STATUS_CALL_TIMEOUT` counts them.
-/// ([`wait`] is longer in a test build: a loaded machine starts a process late.)
+/// (See [`crate::process_run::answer_limit`] for a test build.)
 pub const LOOK_WAIT: Duration = Duration::from_secs(3);
 
 /// Prints the position of the first argument that is a file this account may run.
@@ -24,18 +24,15 @@ const FIRST_RUNNABLE: &str = r#"i=0; for p do if [ -f "$p" ] && [ -x "$p" ]; the
 const FILE_FACTS: &str =
     r#"stat -L -c '%s %Y %y %d %i' "$1" 2>/dev/null || stat -L -f '%z %Fm %d %i' "$1""#;
 
-fn wait() -> Duration {
-    if cfg!(test) {
-        LOOK_WAIT * 10
-    } else {
-        LOOK_WAIT
-    }
-}
-
 /// What `script` printed, run as the agent; `None` when it failed.
 fn ask(identity: &SpawnIdentity, script: &str, args: &[&Path]) -> Option<String> {
     let args: Vec<&std::ffi::OsStr> = args.iter().map(|p| p.as_os_str()).collect();
-    match spawn_identity::run_as_agent(identity, script, &args, wait()) {
+    match spawn_identity::run_as_agent(
+        identity,
+        script,
+        &args,
+        crate::process_run::answer_limit(LOOK_WAIT),
+    ) {
         Ok(out) if out.status.success() => String::from_utf8(out.stdout).ok(),
         Ok(_) => None,
         Err(e) => {
@@ -143,15 +140,13 @@ impl ProgramFile {
 mod tests {
     use super::*;
     use crate::spawn_identity::tests_support::identity_for_current_user;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A helper is a process to start: none is, for a file the host may look at itself.
     #[test]
     fn the_agent_is_not_asked_about_what_the_host_can_see() {
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("tool");
-        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&tool, "#!/bin/sh\n");
         let mut id = identity_for_current_user(&dir.path().join("writer"));
         id.helper_shell = dir.path().join("no-shell");
         let dirs = [dir.path().join("missing"), dir.path().to_path_buf()];
@@ -189,8 +184,7 @@ mod tests {
         std::fs::write(d.join("b/tool"), "no bit").unwrap();
         std::os::unix::fs::symlink(d.join("gone"), d.join("c/tool")).unwrap();
         let tool = d.join("e/tool");
-        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&tool, "#!/bin/sh\n");
         let dirs: Vec<PathBuf> = ["a", "b", "c", "e"].iter().map(|s| d.join(s)).collect();
         for identity in [None, Some(&id)] {
             assert_eq!(which_in(identity, "tool", &dirs), Some(tool.clone()));
@@ -208,6 +202,6 @@ mod tests {
         assert_eq!(ProgramFile::asked(&id, &d.join("gone")), None);
         let facts = ProgramFile::of(None, &tool).unwrap();
         assert_eq!(ProgramFile::asked(&id, &tool), Some(facts));
-        assert_eq!(facts.size, 10);
+        assert_eq!(facts.size, std::fs::metadata(&tool).unwrap().len());
     }
 }

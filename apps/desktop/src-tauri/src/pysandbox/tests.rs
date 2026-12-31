@@ -108,21 +108,20 @@ impl Sandbox for NoLayer {
 
 #[cfg(unix)]
 fn executable(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
-    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 
-/// A "python" that runs its last argument (the script) with `sh`.
+/// A "python" that runs its last argument (the script) as shell, itself: one program a run. The
+/// script finds its own path in `$script`, not in `$0`.
 #[cfg(unix)]
 fn fake_python(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir.join("bin")).unwrap();
     executable(
         &dir.join("bin"),
         "python3",
-        "for a; do last=$a; done\nexec /bin/sh \"$last\"",
+        "for a; do script=$a; done\n. \"$script\"",
     )
 }
 
@@ -628,7 +627,7 @@ mod fake {
         fs::create_dir_all(own.join("references")).unwrap();
         fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
         fs::write(own.join("references/table.md"), "a\n").unwrap();
-        let code = "d=$(dirname \"$0\")/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
+        let code = "d=${script%/*}/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
         fs::write(own.join("scripts/run.py"), code).unwrap();
         let gone = own.clone();
         let writes = Writes {
@@ -668,7 +667,7 @@ mod fake {
         fs::create_dir_all(own.join("references")).unwrap();
         fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
         fs::write(own.join("references/table.md"), "a\n").unwrap();
-        let code = "d=$(dirname \"$0\")/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
+        let code = "d=${script%/*}/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
         fs::write(own.join("scripts/run.py"), code).unwrap();
         let token = CancelToken::default();
         let fire = token.clone();
@@ -2637,7 +2636,7 @@ mod fake {
         let t = std::time::Instant::now();
         let r = run(&ctx, &request(&code)).unwrap();
         assert!(r.succeeded() && r.stdout == "done\n", "{}", r.render());
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
         let pid: i32 = fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
@@ -2738,16 +2737,13 @@ mod real {
     }
 
     fn run_real(rig: &Rig, code: &str, network: bool) -> Option<Report> {
-        let (sb, py) = (sandbox()?, python()?);
+        run_real_with(python()?, rig, code, network)
+    }
+
+    fn run_real_with(py: PathBuf, rig: &Rig, code: &str, network: bool) -> Option<Report> {
+        let (sb, binary) = (sandbox()?, Some(py.clone()));
         let only_python = move |n: &str| (n == "python3").then(|| py.clone());
-        let ctx = rig.context(
-            sb.as_ref(),
-            &only_python,
-            Settings {
-                binary: python(),
-                network,
-            },
-        );
+        let ctx = rig.context(sb.as_ref(), &only_python, Settings { binary, network });
         Some(run(&ctx, &request(code)).unwrap())
     }
 
@@ -3308,8 +3304,8 @@ attempt("write-view", write_view)
         assert!(r.stdout.contains("DONE") && r.exit == Some(0), "{out}");
         // a run that timed out keeps none of its data changes, asks nothing and says so
         let r = run_script(
-            "from pathlib import Path\nimport time\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('c\\n')\ntime.sleep(30)\n",
-            Some(Duration::from_secs(2)),
+            "from pathlib import Path\nimport time\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('c\\n')\ntime.sleep(90)\n",
+            Some(Duration::from_secs(20)),
         );
         let out = r.render();
         assert!(r.timed_out, "{out}");
@@ -4593,16 +4589,18 @@ attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
     #[cfg(target_os = "macos")]
     #[test]
     fn real_online_run_with_homebrew_python_has_its_ca_certificates() {
-        let homebrew = python()
-            .and_then(|p| p.canonicalize().ok())
-            .is_some_and(|p| p.starts_with("/opt/homebrew"));
-        if sandbox().is_none() || !homebrew {
-            eprintln!("skipped: no sandbox, or python3 is not from Homebrew");
+        // by its name: the first `python3` found may be Apple's
+        let homebrew = PathBuf::from("/opt/homebrew/bin/python3");
+        if sandbox().is_none() || !homebrew.exists() {
+            eprintln!("skipped: no sandbox, or no python3 from Homebrew");
             return;
         }
-        let r = run_real(
+        let r = run_real_with(
+            homebrew,
             &Rig::new(),
-            "import ssl; print('CA', ssl.create_default_context().cert_store_stats()['x509_ca'])",
+            "import ssl, sys\n\
+             print('CA', ssl.create_default_context().cert_store_stats()['x509_ca'])\n\
+             print(ssl.OPENSSL_VERSION, ssl.get_default_verify_paths().openssl_cafile, file=sys.stderr)",
             true,
         )
         .unwrap();

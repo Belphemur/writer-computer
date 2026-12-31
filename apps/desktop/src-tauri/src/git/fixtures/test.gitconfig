@@ -1,0 +1,9 @@
+# The user's git configuration in the tests that run git (`git/test_child.rs`, `GLOBAL_CONFIG`).
+# git starts `git maintenance` after each fetch and push: a program more each time, for repositories
+# that live for one test.
+[maintenance]
+	auto = false
+[gc]
+	auto = 0
+[receive]
+	autogc = false

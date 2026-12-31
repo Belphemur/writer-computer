@@ -23,7 +23,7 @@ fn soon<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static
     std::thread::spawn(HostGuard::carried(move || {
         let _ = tx.send(work());
     }));
-    rx.recv_timeout(Duration::from_secs(20))
+    rx.recv_timeout(crate::test_script::PATIENCE)
         .unwrap_or_else(|_| panic!("{what} hangs"))
 }
 

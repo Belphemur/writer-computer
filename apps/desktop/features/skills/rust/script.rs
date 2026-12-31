@@ -291,7 +291,8 @@ pub(crate) mod tests {
             if n == self.hold_at.load(SeqCst) {
                 self.held.store(true, SeqCst);
                 let start = Instant::now();
-                while !self.released.load(SeqCst) && start.elapsed().as_secs() < 20 {
+                while !self.released.load(SeqCst) && start.elapsed() < crate::test_script::PATIENCE
+                {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
@@ -745,7 +746,10 @@ pub(crate) mod tests {
             if let Some(id) = chat.waited.lock().unwrap().first() {
                 break id.clone();
             }
-            assert!(start.elapsed().as_secs() < 20, "the call did not wait");
+            assert!(
+                start.elapsed() < crate::test_script::PATIENCE,
+                "the call did not wait"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         approve(h, &id, false);
@@ -859,7 +863,10 @@ pub(crate) mod tests {
             tx.send(crate::ipc::CardAnswer::Approved).unwrap();
             let start = Instant::now();
             while !marker.exists() {
-                assert!(start.elapsed().as_secs() < 20, "the run did not start");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the run did not start"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             set.abort_all();
@@ -914,7 +921,7 @@ pub(crate) mod tests {
             let start = Instant::now();
             while !chat.held.load(SeqCst) {
                 assert!(
-                    start.elapsed().as_secs() < 20,
+                    start.elapsed() < crate::test_script::PATIENCE,
                     "the second decision did not start"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -957,7 +964,10 @@ pub(crate) mod tests {
             if told.len() >= n {
                 return told;
             }
-            assert!(start.elapsed().as_secs() < 20, "the agent was not told");
+            assert!(
+                start.elapsed() < crate::test_script::PATIENCE,
+                "the agent was not told"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }

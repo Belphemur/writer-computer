@@ -39,8 +39,7 @@ pub(crate) fn agent_host() -> Option<AgentHost> {
 }
 
 fn agent_host_in(container: bool, before: impl FnOnce(&Path)) -> Option<AgentHost> {
-    let node = std::process::Command::new("node").arg("--version").output();
-    if !node.is_ok_and(|o| o.status.success()) {
+    if !crate::test_script::installed("node") {
         skip("node is not installed");
         return None;
     }
@@ -56,20 +55,18 @@ fn agent_host_in(container: bool, before: impl FnOnce(&Path)) -> Option<AgentHos
         // the version is answered with no `node` started: its probe is bounded, and a loaded
         // machine is slow to start one
         let program = dir.join("claude");
-        std::fs::write(
+        crate::test_script::write_program(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\ncase \"$*\" in --version) echo '2.1.346 (Claude Code)'; exit;; *stream-json*) env > '{}';; esac\nexport FAKE_CLAUDE_LOG='{}' FAKE_CLAUDE_HOME='{}' FAKE_CLAUDE_VERSION='2.1.346'\nexec node '{}' \"$@\"\n",
                 child_env.display(),
                 log.display(),
                 dir.join("home").display(),
                 fake.display()
             ),
-        )
-        .unwrap();
+        );
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let line = format!("agent.binary-path = {}\n", program.display());
         std::fs::write(data.join("config"), line).unwrap();
         before(data);
@@ -158,7 +155,7 @@ impl AgentHost {
     }
 
     pub(crate) fn written(&self, chat: &HostChat, what: &str) -> String {
-        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let end = std::time::Instant::now() + crate::test_script::PATIENCE;
         loop {
             let note = self.note(chat);
             if note.contains(what) {

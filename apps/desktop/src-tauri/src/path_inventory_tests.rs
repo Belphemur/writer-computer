@@ -408,6 +408,7 @@ fn collect(dir: &Path, base: &Path, prefix: &str, out: &mut BTreeMap<String, Str
             || name.ends_with("_test.rs")
             || [
                 "test_child.rs",
+                "test_script.rs",
                 "testkit.rs",
                 "test_support.rs",
                 "host_rig.rs",
