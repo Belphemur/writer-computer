@@ -8,6 +8,7 @@
 
 use super::fake_server_tests::FakeServer;
 use super::opencode_api::MIN_VERSION;
+use crate::agent::cli_launcher::{self, LAUNCHER_NAME};
 use crate::cli::{Env, Outcome, EXIT_FAIL, EXIT_OK};
 use crate::config::ConfigValue;
 use crate::features::gateway::core::agent::{AgentOpen, AgentPort};
@@ -17,6 +18,7 @@ use crate::features::lifecycle;
 use crate::serve::feature_tests::{wait_for, Served};
 use crate::serve::SERVE_LABEL;
 use crate::settings_snapshot::SNAPSHOT_ENV;
+use crate::spawn_identity::tests_support::identity_for_current_user;
 use crate::test_script::{write_program, Gate, HANG};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -103,7 +105,12 @@ echo "server listening on http://127.0.0.1:$port"
 /// A host with the program where its agents' programs are: their own folder in the container, the
 /// path of the setting on a bare machine.
 fn served(container: bool) -> (Served, Program) {
-    let s = Served::over(container, |_| {});
+    served_over(container, |_| {})
+}
+
+/// [`served`] over a data folder `before` prepares.
+fn served_over(container: bool, before: impl FnOnce(&Path)) -> (Served, Program) {
+    let s = Served::over(container, before);
     let program = Program::in_folder(&match s.host.spawn_identity() {
         Some(identity) => identity.bin_dir,
         None => s.data.with_file_name("programs"),
@@ -466,14 +473,22 @@ fn switching_opencode_off_ends_its_program() {
 }
 
 /// With no launcher (a file of someone's in its place) a `writer` it finds elsewhere still answers
-/// as the host's: never by a desktop's rules.
+/// as the host's: never by a desktop's rules. The file is there before the host starts, which makes
+/// the launcher; after that the name is a link to this very test program.
 #[test]
 fn a_program_with_no_launcher_still_knows_whose_it_is() {
-    let (s, program) = served(true);
-    let bin = s.host.spawn_identity().unwrap().shared_dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("writer"), "someone's").unwrap();
+    let mut bin = PathBuf::new();
+    let (s, program) = served_over(true, |data| {
+        bin = cli_launcher::folder(Some(&identity_for_current_user(data)), data);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(LAUNCHER_NAME), "someone's").unwrap();
+    });
+    let own = s.host.spawn_identity();
+    assert_eq!(cli_launcher::folder(own.as_ref(), &s.data), bin);
+    assert_eq!(cli_launcher::given(own.as_ref(), &s.data), None);
     let (env, _server) = started(&s, &program);
+    let path = var(&env, "PATH").unwrap();
+    assert!(path.split(':').all(|p| Path::new(p) != bin), "{path}");
     is_an_agent_of(&s, &env);
     let out = shell(&s, &env, &["run_python"]);
     assert!(out.stderr.contains(CUT_OFF), "{}", out.stderr);
