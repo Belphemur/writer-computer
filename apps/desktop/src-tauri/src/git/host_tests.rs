@@ -32,6 +32,36 @@ fn a_failed_clone_takes_back_only_what_it_wrote() {
     assert_eq!(location::decided(&r.root), Some(Decided::Private));
 }
 
+/// A save that lands between the look at a file and its removal is the user's: it stays, under its name
+/// and with nothing left beside it.
+#[test]
+fn a_save_during_the_removal_of_a_failed_clone_stays() {
+    use crate::commands::fs::before_rename_hook;
+    let r = Rig::new();
+    r.write("Plan.md", "theirs\n");
+    r.write("Other.md", "theirs\n");
+    r.init();
+    r.commit().unwrap();
+    let ours = r.outside.join("save");
+    before_rename_hook(Some(Box::new(move |at| {
+        // as an atomic save does, with a text of the same size
+        if at.ends_with("Plan.md") {
+            std::fs::write(&ours, "mine!!\n").unwrap();
+            std::fs::rename(&ours, at).unwrap();
+        }
+    })));
+    let done = undo(&r.root, &["Plan.md".into(), "Other.md".into()]);
+    before_rename_hook(None);
+    done.unwrap();
+    let left: Vec<_> = std::fs::read_dir(&r.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["Plan.md"]);
+    let text = std::fs::read_to_string(r.root.join("Plan.md")).unwrap();
+    assert_eq!(text, "mine!!\n");
+}
+
 /// A folder of the vault that is a link by now is not followed, to read or to remove.
 #[test]
 fn taking_a_clone_back_follows_no_link() {

@@ -6,7 +6,8 @@
 //! link followed, is a regular file or nothing, and is read up to a cap (`open_folder`).
 //!
 //! - [`Ignores`]: the ignore rules, from the `.gitignore` files of the folders a path is in;
-//! - [`Attributes`]: the attribute rules, of the files the caller names;
+//! - [`Attributes`]: the attribute rules, from the `.gitattributes` files of the folders of the files
+//!   the caller names;
 //! - [`walk`]: every file of the vault that is in no version yet and may be, and how many notes the
 //!   rules or a nested repository keep out;
 //! - [`clone_remote`]: the branch and the remote a clone in the vault names.
@@ -19,6 +20,7 @@ use super::lfs::ATTRIBUTES_FILE;
 use crate::open_folder::{self, Folder};
 use gix::bstr::{BStr, ByteSlice};
 use gix::glob::pattern::Case;
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -128,7 +130,7 @@ impl<'r> Ignores<'r> {
     }
 }
 
-/// The attribute rules of the files given to [`Attributes::read`].
+/// The attribute rules in force for the files given to [`Attributes::read`].
 pub(super) struct Attributes {
     case: Case,
     search: gix::attrs::Search,
@@ -136,19 +138,33 @@ pub(super) struct Attributes {
 }
 
 impl Attributes {
-    /// The rules of the vault's `.gitattributes` and of `nested` (vault-relative paths of others).
-    pub fn read(root: &Path, mut nested: Vec<String>, case: Case) -> io::Result<Attributes> {
+    /// The rules of the `.gitattributes` on disk in the vault and in every folder one of `files`
+    /// (vault-relative) is in, whether a version holds them or not: as git reads them for a commit.
+    pub fn read<'f>(
+        root: &Path,
+        files: impl Iterator<Item = &'f str>,
+        case: Case,
+    ) -> io::Result<Attributes> {
         let mut names = Default::default();
         let global: [std::path::PathBuf; 0] = [];
         let mut search = gix::attrs::Search::new_globals(global, &mut Vec::new(), &mut names)?;
-        nested.retain(|rel| rel != ATTRIBUTES_FILE);
-        // the rules of a deeper folder win over those above it
-        nested.sort_by_key(|rel| rel.matches('/').count());
-        nested.insert(0, ATTRIBUTES_FILE.into());
-        for rel in &nested {
-            let file = root.join(rel);
+        // sorted, a folder comes after those above it: its rules win over theirs
+        let mut folders = BTreeSet::from([""]);
+        for rel in files {
+            for (end, _) in rel.rmatch_indices('/') {
+                if !folders.insert(&rel[..end]) {
+                    // those above it are in too
+                    break;
+                }
+            }
+        }
+        for dir in folders {
+            let file = root.join(dir).join(ATTRIBUTES_FILE);
             let bytes = rules_at(&file)?;
-            let macros = rel == ATTRIBUTES_FILE;
+            if bytes.is_empty() {
+                continue;
+            }
+            let macros = dir.is_empty();
             search.add_patterns_buffer(&bytes, file, Some(root), &mut names, macros)?;
         }
         Ok(Attributes {

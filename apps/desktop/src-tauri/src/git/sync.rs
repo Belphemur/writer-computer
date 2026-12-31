@@ -290,14 +290,17 @@ pub(super) fn bring_back(root: &Path, device: &str) -> Result<(), Error> {
 }
 
 /// Removes the file a failed clone wrote for `added`, when the disk still holds exactly that version
-/// (or the content of its large file); returns whether it did.
+/// (or the content of its large file); returns whether it did. A save that lands meanwhile stays.
 pub(super) fn take_back(repo: &Repo, root: &Path, added: &TreeChange) -> bool {
     let Some((at, entry)) = place(root, &added.path).zip(added.after.as_ref()) else {
         return false;
     };
+    let Ok(seen) = vault_ops::Seen::of(&at.abs) else {
+        return false;
+    };
     let pointer = repo.pointer_of_blob(&entry.id);
     holds(repo, &at.abs, entry, pointer.as_ref()).unwrap_or(false)
-        && vault_ops::remove_file(&at.abs).is_ok()
+        && vault_ops::remove_file_if_unchanged(&at.abs, &seen).unwrap_or(false)
 }
 
 // ---- the working tree ---------------------------------------------------------------------------

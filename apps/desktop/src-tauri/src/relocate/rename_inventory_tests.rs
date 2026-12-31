@@ -76,6 +76,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "a server's own repository given its place in the data dir (never a vault note)",
     ),
+    (
+        "vault_ops.rs",
+        2,
+        "a file being removed, set aside to be looked at: it goes, or gets the very name it had back",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",

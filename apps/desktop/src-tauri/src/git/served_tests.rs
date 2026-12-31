@@ -330,23 +330,19 @@ fn a_file_in_lfs_stays_in_lfs() {
     r.write("Art/cover.psd", "layers");
     r.write("Art/deep/.gitattributes", "*.psd -filter\n");
     r.write("Art/deep/plain.psd", "plain");
+    r.write("Raw/.gitattributes", "*.wav filter=lfs\n");
+    r.write("Raw/take.wav", "sound");
     let ctx = git::template_ctx("Server");
     let on = Lfs::from_settings(true, 100.0, true);
-    // the nested rules count from the version on that holds them
-    git::commit_picked(
-        &r.root,
-        "Server",
-        &|c| c.path().ends_with(".gitattributes"),
-        &crate::git::message::Message::user(&[], DEFAULT_TEMPLATE, &ctx, "Server"),
-        on,
-        None,
-    )
-    .unwrap();
+    // the rules count in the very version that brings them
     git::commit_user(&r.root, DEFAULT_TEMPLATE, &ctx, "Server", on).unwrap();
     assert!(git::lfs::is_pointer(
         r.git(&["show", "HEAD:Art/cover.psd"]).as_bytes()
     ));
     assert_eq!(r.git(&["show", "HEAD:Art/deep/plain.psd"]), "plain");
+    assert!(git::lfs::is_pointer(
+        r.git(&["show", "HEAD:Raw/take.wav"]).as_bytes()
+    ));
     r.write("Art/cover.psd", "more layers");
     save(&r.root).unwrap().unwrap();
     let text = r.git(&["show", "HEAD:Art/cover.psd"]);
@@ -356,6 +352,47 @@ fn a_file_in_lfs_stays_in_lfs() {
     big.set_len(Lfs::OFF.threshold + 1).unwrap();
     assert!(save(&r.root).unwrap().is_none());
     assert_eq!(r.git(&["show", "HEAD:Art/cover.psd"]), text);
+}
+
+/// A nested rule file alone names the filter, and nothing else does.
+#[test]
+fn a_rule_only_a_new_folder_has_counts_in_its_first_version() {
+    let r = set_up(&[("Plan.md", "p\n")]);
+    r.write("Raw/.gitattributes", "*.wav filter=lfs\n");
+    r.write("Raw/take.wav", "sound");
+    let ctx = git::template_ctx("Server");
+    let on = Lfs::from_settings(true, 100.0, true);
+    git::commit_user(&r.root, DEFAULT_TEMPLATE, &ctx, "Server", on).unwrap();
+    assert!(git::lfs::is_pointer(
+        r.git(&["show", "HEAD:Raw/take.wav"]).as_bytes()
+    ));
+}
+
+/// A note the index has no stat of (it was saved in the second of its version) and the agent then
+/// made larger than any limit is not read, whatever else goes into a version.
+#[test]
+fn a_file_that_grew_past_the_limit_is_not_read_for_another_files_version() {
+    let r = set_up(&[("Plan.md", "p\n")]);
+    let now = std::time::SystemTime::now();
+    let grown = r.root.join("Grown.md");
+    r.write("Grown.md", "small\n");
+    let file = std::fs::File::options().write(true).open(&grown).unwrap();
+    file.set_modified(now + Duration::from_secs(60)).unwrap();
+    save(&r.root).unwrap().unwrap();
+    file.set_len(Lfs::OFF.threshold + 1).unwrap();
+    file.set_modified(now - Duration::from_secs(60)).unwrap();
+    r.write("Plan.md", "another\n");
+    let hashed = || git::repo::HASHED.take().contains(&grown);
+    hashed();
+    save(&r.root).unwrap().unwrap();
+    assert!(!hashed(), "another size is another file");
+    // of the size it had it is compared, and is the same
+    std::fs::write(&grown, "small\n").unwrap();
+    file.set_modified(now - Duration::from_secs(60)).unwrap();
+    r.write("Plan.md", "a third\n");
+    save(&r.root).unwrap().unwrap();
+    assert!(hashed());
+    assert_eq!(r.git(&["show", "HEAD:Grown.md"]), "small\n");
 }
 
 /// A clone in the vault, or a `.git` in one nobody set up: its files are the agent's.

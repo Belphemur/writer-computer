@@ -919,6 +919,33 @@ pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
     }
 }
 
+/// Removes the file at `abs` only while it is as `seen`: `false` when another program wrote it since,
+/// whose bytes stay. No system removes a file on a condition, so the file is first given a name nobody
+/// knows and looked at there: what a save put at `abs` a moment ago gets its name back.
+pub fn remove_file_if_unchanged(abs: &Path, seen: &Seen) -> Result<bool, VaultOpError> {
+    if !seen.holds(abs) {
+        return Ok(false);
+    }
+    let (folder, name) = Folder::of(abs)?;
+    let aside = temp_name();
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(abs);
+    folder.rename(name, &folder, &aside)?;
+    if seen.holds(&abs.with_file_name(&aside)) {
+        folder.remove(&aside)?;
+        return Ok(true);
+    }
+    match link(&folder, &aside, &folder, name) {
+        // a save newer still has the name: it would have replaced this one
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            // no hard links on this file system, or it is no file
+            folder.rename(&aside, &folder, name)?;
+        }
+        _ => folder.remove(&aside)?,
+    }
+    Ok(false)
+}
+
 /// Test fixture: the vault's own config says the keys are not kept, for the tests of something
 /// else that compare a note's bytes (the switch is on by default).
 #[cfg(test)]

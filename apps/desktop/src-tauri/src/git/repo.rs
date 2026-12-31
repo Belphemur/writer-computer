@@ -216,6 +216,12 @@ enum Via {
     },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The files this thread hashed to compare them with a blob.
+    pub(super) static HASHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub struct Repo {
     root: PathBuf,
     repo: gix::Repository,
@@ -967,23 +973,28 @@ impl Repo {
         found
     }
 
-    /// The attribute rules, only when some `.gitattributes` names the LFS filter.
-    fn lfs_rules(&self) -> Result<Option<Rules<'_>>> {
-        if !self.lfs.by_rule || !self.lfs_attributes_present() {
+    /// The attribute rules, only when some `.gitattributes` names the LFS filter. `new`: files that
+    /// are asked about and may be in no version yet.
+    fn lfs_rules(&self, new: &[&str]) -> Result<Option<Rules<'_>>> {
+        // (a served vault's rules are cheap to read, and a file in no version may name the filter)
+        if !self.lfs.by_rule || !(self.private() || self.lfs_attributes_present()) {
             return Ok(None);
         }
-        self.attribute_rules().map(Some)
+        self.attribute_rules(new).map(Some)
     }
 
     /// The attribute rules of every `.gitattributes` git reads (one stack, shared by the LFS
-    /// checks and the baseline's conversion check).
-    fn attribute_rules(&self) -> Result<Rules<'_>> {
+    /// checks and the baseline's conversion check). `new` as in [`Self::lfs_rules`].
+    fn attribute_rules(&self, new: &[&str]) -> Result<Rules<'_>> {
         let index = self.repo.index_or_empty().map_err(git)?;
         if self.private() {
-            let name = lfs::ATTRIBUTES_FILE;
-            let nested = index.entries().iter().map(|e| rel_of(e.path(&index)));
-            let nested = nested.filter(|rel| rel.ends_with(name)).collect();
-            let rules = served::Attributes::read(&self.root, nested, self.case())?;
+            let known: Vec<String> = index
+                .entries()
+                .iter()
+                .map(|e| rel_of(e.path(&index)))
+                .collect();
+            let files = known.iter().map(String::as_str).chain(new.iter().copied());
+            let rules = served::Attributes::read(&self.root, files, self.case())?;
             return Ok(Rules::Served(rules));
         }
         let stack = self
@@ -1061,9 +1072,30 @@ impl Repo {
             && !rules.as_mut().is_some_and(|r| r.covers(rel))
     }
 
-    fn raw_id(&self, path: &Path) -> Option<gix::ObjectId> {
-        let bytes = crate::open_folder::read(path).ok()?;
-        gix::objs::compute_hash(self.repo.object_hash(), gix::object::Kind::Blob, &bytes).ok()
+    /// Does the file at `path` hold the bytes of the blob `id`? The size is asked first, and a file is
+    /// hashed as a stream: one that grew past any limit costs neither a read nor memory.
+    fn is_blob(&self, path: &Path, id: gix::ObjectId) -> bool {
+        let Ok(mut file) = crate::open_folder::open(path) else {
+            return false;
+        };
+        let Ok(size) = file.metadata().map(|m| m.len()) else {
+            return false;
+        };
+        // (a blob a partial clone does not hold has no size to ask)
+        if self.repo.find_header(id).is_ok_and(|h| h.size() != size) {
+            return false;
+        }
+        #[cfg(test)]
+        HASHED.with_borrow_mut(|h| h.push(path.to_path_buf()));
+        gix::objs::compute_stream_hash(
+            self.repo.object_hash(),
+            gix::object::Kind::Blob,
+            &mut file,
+            size,
+            &mut gix::progress::Discard,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .is_ok_and(|found| found == id)
     }
 
     /// Does the file on disk differ from HEAD's version `head`? An LFS file is compared with its
@@ -1077,7 +1109,7 @@ impl Repo {
         head: gix::ObjectId,
     ) -> bool {
         match self.via(rules, rel, path, size, Some(head)) {
-            Via::Plain => self.raw_id(path) != Some(head),
+            Via::Plain => !self.is_blob(path, head),
             Via::Pointer { .. } => match self.pointer_in(head) {
                 Some(p) => p.size != size || lfs::pointer_of_file(path).ok().as_ref() != Some(&p),
                 None => true,
@@ -1100,7 +1132,7 @@ impl Repo {
     /// Would Writer version a file of this size at `rel`? `false` for one over the threshold
     /// while LFS is off that no pointer in HEAD and no LFS rule covers (it is "Not versioned").
     pub fn can_version(&self, rel: &str, size: u64) -> bool {
-        let mut rules = self.lfs_rules().ok().flatten();
+        let mut rules = self.lfs_rules(&[rel]).ok().flatten();
         let head = self.head_blob(self.head_tree().as_ref(), rel);
         !self.too_large(&mut rules, rel, size, head)
     }
@@ -1267,7 +1299,7 @@ impl Repo {
     /// a caller that needs the commit and the status to agree), with the other things a caller
     /// that wants to know what is *not* different has to know about.
     fn scan(&self, head: Option<&str>) -> Result<Scan> {
-        let mut rules = self.lfs_rules()?;
+        let mut rules = self.lfs_rules(&[])?;
         let head_commit = head.map(|h| self.find(h)).transpose()?;
         let mut pointers: Vec<String> = Vec::new();
         // Files an LFS rule covers are kept out of gix's status: it would run the repository's
@@ -1358,7 +1390,7 @@ impl Repo {
                 theirs == Some(size)
                     && match &ptr {
                         Some(p) => lfs::pointer_of_file(&path).ok().as_ref() == Some(p),
-                        None => self.raw_id(&path) == Some(*h),
+                        None => self.is_blob(&path, *h),
                     }
             });
             match same {
@@ -1430,7 +1462,7 @@ impl Repo {
         // a host writes every file as its blob holds it: nothing is converted there
         let mut rules = match self.private() {
             true => None,
-            false => match self.attribute_rules() {
+            false => match self.attribute_rules(&[]) {
                 Ok(rules) => Some(rules),
                 Err(_) => return unknown(),
             },
@@ -2595,7 +2627,7 @@ impl Repo {
         let started_at = gix::date::Time::now_utc().seconds;
         let mut file: gix::index::File = (**self.repo.index_or_empty().map_err(git)?).clone();
         let loaded_at = file.timestamp().unix_seconds();
-        let mut rules = self.lfs_rules()?;
+        let mut rules = self.lfs_rules(skip)?;
         // git's racy-clean rule: the file about to be written is newer than the stat of any
         // entry it still trusts, so an entry that was racy against the index we loaded must
         // not keep its stat (a same-size edit in the same second would read as unchanged)
@@ -2639,16 +2671,17 @@ impl Repo {
         for (i, rel, id) in smudged {
             let path = self.root.join(&rel);
             // stat first, then the bytes: a write in between leaves the stat older than the content
-            let Some(fresh) = gix::index::fs::Metadata::from_path_no_follow(&path)
+            let Some((fresh, size)) = gix::index::fs::Metadata::from_path_no_follow(&path)
                 .ok()
-                .and_then(|m| gix::index::entry::Stat::from_fs(&m).ok())
+                .and_then(|m| Some((gix::index::entry::Stat::from_fs(&m).ok()?, m.len())))
             else {
                 continue;
             };
             if fresh.mtime.secs == 0 || i64::from(fresh.mtime.secs) >= before {
                 continue;
             }
-            if !self.differs(rules, &rel, &path, u64::from(fresh.size), id) {
+            // (the size in the index is cut to 32 bits)
+            if !self.differs(rules, &rel, &path, size, id) {
                 index.entries_mut()[i].stat = fresh;
             }
         }
