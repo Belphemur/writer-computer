@@ -16,6 +16,7 @@ Spec: [`SPECs/server-mode-spec.md`](../../SPECs/server-mode-spec.md) §4.3, §5.
 - "That should be phase 16 with also the possibility to export and import secrets in desktop (needs to have encryption with AES-SIV with proper crate and force the user to give an encryption password, we can then use this export to give the secret to the server, import always replace value)"
 - On the cipher crate: "Crate is approved for AES-SIV, looks for https://docs.rs/aes-siv/latest/aes_siv/"
 - To the question "Is the Argon2 crate approved as well?": "yes approved"
+- On "Send secrets…" asking for no password, while a file imported into a server asks for its own: "Yes good decision."
 
 Every other choice was made here and is marked **(decided in auto mode, review)** with its alternative. Paths: `ST/` is `apps/desktop/src-tauri/src/`, `F/` is `apps/desktop/features/`, `W/` is `apps/desktop/src/`.
 
@@ -35,7 +36,7 @@ What the code says today:
 
 ## Decision Drivers
 
-- The maintainer's four rulings.
+- The maintainer's rulings.
 - A plain value is never on disk, in the main window, in a log or in an agent's reach.
 - One format and one import for both destinations (DRY).
 - All or nothing: a bad file or a full store changes nothing.
@@ -156,10 +157,10 @@ The entry window empties the clipboard after a paste. Here it does so only after
 
 **Settings > Server > (server) > Secrets** gets two buttons, both in the secret-entry window:
 
-- **Send secrets…**: choose names of this computer, type a password twice, see what is replaced, send. The export is made in memory and no file is written. Only names that the agent may use can be ticked, and those granted to Agent here are ticked already (decided in auto mode, review; alternative: none ticked).
-- **Import file…**: an export made before, and its password.
+- **Send secrets…**: choose names of this computer, see what is replaced, send. **No password is asked.** The export is made in memory and no file is written. Only names that the agent may use can be ticked, and those granted to Agent here are ticked already (decided in auto mode, review; alternative: none ticked).
+- **Import file…**: an export made before, and that file's password.
 
-**What the password is worth here.** Sending the file and its password over one connection hides nothing from the server, and the pinned TLS connection protects both on the way. The gain is one format and one import. The password is asked in "Send secrets…" because the ruling asks for one on every export. Whether that step should drop it is a question for the maintainer.
+**Why "Send secrets…" asks for none (confirmed by the maintainer, 2026-12-31).** The password guards a file that somebody may find later. Here there is no file: the export and its key travel together over the pinned TLS connection, which protects both, and the server must open it anyway. A typed password would protect nothing. So the desktop makes 32 random bytes for each send, uses them, as base64, where the password goes (`seal`, and `password` of `secrets.import`), and forgets them (this way of making the key: decided in auto mode, review; alternative: a second import path without a key). They come from the `getrandom` of the cipher crate, like the salt. The gain is one format and one import. The user is never shown them, and nothing is stored.
 
 **Who may use an imported secret there: the agent, in every project** (decided in auto mode, review).
 
@@ -244,7 +245,8 @@ No test reaches a real keychain, a real server or the network. The store is `Mem
 - [ ] A header asking for 2 GiB, 1,000 passes or 0 lanes is refused before a key is derived (a counter in the test).
 - [ ] A file made by hand with a `features.` name, a value of 2,049 bytes or 257 secrets is refused and nothing is written.
 - [ ] Import replaces every existing name, adds the others, keeps the grants of the replaced ones and gives the new ones none, in **one** write (`Flaky` counts). A failing or full store changes nothing.
-- [ ] No export without a password, with two different ones, or with 11 characters, also when the command is called directly. An export never holds a `features.` name, a project path, a rule or an approval.
+- [ ] "Send secrets…" asks for no password, makes new key material for each send, and leaves neither it nor the export on disk, in a log or in a page.
+- [ ] No export to a file without a password, with two different ones, or with 11 characters, also when the command is called directly. An export never holds a `features.` name, a project path, a rule or an approval.
 - [ ] A second click while a file dialog is open opens no second one, and cancelling it keeps the form.
 - [ ] A declined confirmation, Escape in each step, a second click, and a secret deleted between the preview and the yes.
 - [ ] A marker value is in no file of the chosen folder, the app's data folder or the logs after an export and an import. The export has mode 0600.
@@ -267,7 +269,7 @@ out  8541a5c49de77903939f51a84d47fcfd41adaedc9d7d1e0d4c
 - Good, because it is also a backup, and works between computers with no server.
 - Good, because the server checks the file itself, with the code the desktop uses.
 - Bad, because a server is brought up to date by hand after a key changes.
-- Bad, because the server learns the export's password, which a user may have used elsewhere.
+- Bad, because with "Import file…" the server learns that file's password, which a user may have used elsewhere. "Send secrets…" has none.
 
 ### 2. A file mounted at the start
 
@@ -282,7 +284,7 @@ out  8541a5c49de77903939f51a84d47fcfd41adaedc9d7d1e0d4c
 
 ### 4. Plain values inside TLS
 
-- Good, because it needs no password, and is nearly `secrets.put` many times.
+- Good, because it needs no key at all, and is nearly `secrets.put` many times.
 - Bad, because it is a second import path beside the file's, and the ruling asks for the export.
 
 ## More Information
@@ -292,9 +294,10 @@ out  8541a5c49de77903939f51a84d47fcfd41adaedc9d7d1e0d4c
 1. May the server's agent use an imported secret in every project? It also settles "Add" on the server's Secrets page.
 2. Is a selection right for an export, with all ticked, or always everything?
 3. Should a secret created on a server come back to the desktop? Not built: no command returns a value from a server today, and this would be the first.
-4. Should "Send secrets…" drop its password, as it protects nothing on that way?
-5. Are 12 characters the right minimum?
-6. Should an export carry who may read each secret (Plugins, Agent), offered once in the import's preview?
+4. Are 12 characters the right minimum?
+5. Should an export carry who may read each secret (Plugins, Agent), offered once in the import's preview?
+
+**Answered, 2026-12-31:** "Send secrets…" asks for no password; a file imported into a server asks for that file's. The maintainer: "Yes good decision." Section 4 was changed to say so. Before, it asked for a password on every export and left this as a question.
 
 **Sources**, read on 2026-12-31: the documentation of [`aes_siv`](https://docs.rs/aes-siv/latest/aes_siv/) and its [`siv` module](https://docs.rs/aes-siv/latest/aes_siv/siv/index.html), the published source of `aes-siv` 0.8.0 and `argon2` 0.6.0, crates.io, [RFC 5297](https://www.rfc-editor.org/rfc/rfc5297.txt), [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106.txt), [OWASP's password storage page](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) and [OSV](https://osv.dev).
 
