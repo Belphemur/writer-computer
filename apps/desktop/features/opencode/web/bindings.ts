@@ -95,7 +95,12 @@ export type GlobalConfig =
  *  Not loaded: reading it took longer than [`CONFIG_READ_WAIT`] (a server of the user's that
  *  does not start), so this server runs on Writer's configuration alone.
  */
-"skipped-slow";
+"skipped-slow" | 
+/**
+ *  Not loaded: on a Writer server the agent writes in its own config folder, and what it puts
+ *  there (a plugin, a permission) would count over Writer's rules at the next start.
+ */
+"skipped-on-server";
 
 /**
  *  One row of the table. Prices are USD per million tokens, the first price tier (the one a short

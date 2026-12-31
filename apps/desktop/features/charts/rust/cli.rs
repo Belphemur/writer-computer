@@ -122,6 +122,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: Some(cmd_render::needs_window),
         row: words("Previewed chart", "Previewing chart"),
         ..cmd!(
             "chart:preview",
@@ -137,6 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        gate: Some(cmd_render::needs_window),
         asks_when: &["overwrite"],
         row: words("Exported chart", "Exporting chart"),
         ..cmd!(

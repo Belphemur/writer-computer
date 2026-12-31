@@ -4,7 +4,8 @@
 use super::args::Args;
 use super::cmd_app::call_app_typed;
 use super::registry::{p, ParamSpec};
-use super::{CliError, Ctx};
+use super::{CliError, Ctx, Env};
+use crate::features::HostKind;
 use crate::ipc::render::{Format, RenderArgs, RenderReply};
 
 pub const FORMAT: ParamSpec = p(
@@ -14,6 +15,13 @@ pub const FORMAT: ParamSpec = p(
 pub const SCALE: ParamSpec = p("scale", "PNG scale, 0.5 to 4 (default 1)");
 
 pub const OVERWRITE: (&str, &str) = ("overwrite", "replace the image that is there");
+
+/// The gate (`CommandSpec::gate`) of every command that draws: a window does the drawing, and a
+/// Writer server has none.
+pub fn needs_window(env: &Env) -> Option<String> {
+    (env.host == HostKind::Host)
+        .then(|| "a Writer server has no window to draw it in; run it on the desktop".into())
+}
 
 /// Asks the running app for the image of the file at `rel` through the socket command `command`
 /// and prints the path it answers with.

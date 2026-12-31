@@ -64,6 +64,7 @@ mod secret_confirm;
 mod secret_consumers;
 mod secret_entry;
 pub mod serve;
+mod settings_snapshot;
 pub mod skills_edit;
 pub mod skills_run;
 pub mod skills_script;
@@ -723,17 +724,8 @@ pub fn run() {
                 }
                 // a crash (or a quit whose close did not get to it) leaves chats' temp folders
                 // behind: the ones of an earlier app start go now, this start's stay (ADR
-                // 2026-12-17, 1). Core's start, not the agent's: safe mode starts no feature
-                // and must clear them too
-                {
-                    let dir = dir.clone();
-                    if let Err(e) = std::thread::Builder::new()
-                        .name("chat-temp-sweep".into())
-                        .spawn(move || pysandbox::chat_tmp::sweep_earlier_starts(&dir))
-                    {
-                        log::warn!("chat temp folders: no sweep: {e}");
-                    }
-                }
+                // 2026-12-17, 1)
+                pysandbox::chat_tmp::sweep_in_background(&dir);
                 app.manage(features::SkillsBundleHome(dir));
             }
             if let Some(settings) = main_state.settings.read().as_ref() {

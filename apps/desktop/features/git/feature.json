@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Saves versions of your vault with Git, set up by default: automatic commits after you stop writing, one commit per agent turn, a History tab per file with diffs and Restore, and `writer git:*` for agents. Add a remote to sync across devices: fetch, replay and push with merges that understand notes.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onStartup"],
   "memory": {
     "level": "low",

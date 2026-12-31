@@ -95,14 +95,17 @@ pub mod runtime;
 pub mod scope;
 pub mod secrets;
 
+pub use host::{host_list, host_number, host_text, Host, HostKind, TauriHost, HOST_ENV};
 #[cfg(test)]
-pub(crate) use host::HostGuard;
-pub use host::{Host, HostKind, TauriHost, HOST_ENV};
+pub(crate) use host::{HostGuard, SHIPPED_HOST_PLAN};
 #[allow(unused_imports)]
 pub use lifecycle::{Busy, Settle, STARTED_EVENT, STOPPED_EVENT, STRIKE_LIMIT};
 #[allow(unused_imports)]
 pub use runtime::{Boot, Containment, Features, Running};
 use scope::FeatureScope;
+pub(crate) use secrets::declared_host_keys;
+#[cfg(test)]
+pub(crate) use skills::approve_for_tests as approve_skill_for_tests;
 
 /// Runs `body` with the host's Tauri `AppHandle<R>` (Wry in builds, MockRuntime in tests).
 /// The temporary bridge for feature glue whose Tauri runtime is not yet extracted to the named
@@ -409,8 +412,8 @@ pub trait Feature: Send + Sync {
         Ok(())
     }
     /// The feature switches off or fails over, before its scope is dropped: flush what must not
-    /// be lost (a pending save). Not called for a feature that failed, nor at app exit (`on_exit`).
-    fn stop(&self, _host: &dyn Host) {}
+    /// be lost (a pending save). `scope` is the one `start` got, with its state. Not called for a feature that failed, nor at app exit (`on_exit`).
+    fn stop(&self, _host: &dyn Host, _scope: &FeatureScope) {}
     /// A window now has a workspace root (open, switch or restore), and for every such window
     /// when the feature is started after launch.
     #[allow(dead_code)] // no feature uses it yet
@@ -455,7 +458,7 @@ pub trait Feature: Send + Sync {
     }
 
     /// The host's chat session store for control follow/ownership/actions, when this feature
-    /// owns one (the gateway's host agent). `None` for every other feature; the default keeps
+    /// owns one (the `agent` feature). `None` for every other feature; the default keeps
     /// the control channel free of feature names.
     fn control_chat_sessions(
         &self,
@@ -464,13 +467,13 @@ pub trait Feature: Send + Sync {
         None
     }
 
-    /// Close a host-owned chat's agent session and drop its feature-side state (the gateway's
-    /// host agent: clears its opens/sinks/writer slots and closes the session). The neutral seam
-    /// the handoff uses instead of naming the feature's session store.
+    /// Let go of a host-owned chat: `agent` closes its session and the slot of its note writer, and
+    /// the gateway drops what it keeps of it. The neutral seam the handoff uses instead of naming
+    /// the feature's session store.
     fn close_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
 
     /// Flush a host-owned chat's pending note write before the control channel reads the note
-    /// (the gateway's host agent flushes its `ChatNoteWriter` slot past the debounce). The
+    /// (the `agent` feature flushes its `ChatNoteWriter` slot past the debounce). The
     /// neutral seam beside [`close_host_chat`], walked the same way. `Err`: the chat could not be
     /// saved, so the note on disk is older than the chat.
     fn flush_host_chat(
@@ -508,12 +511,6 @@ pub trait Feature: Send + Sync {
         false
     }
 
-    /// The agent session store a non-agent feature owns (the gateway's chats), for the host
-    /// chat lookup (issue #121 M4). `None` for features with no agent chats.
-    fn chat_sessions(&self, _host: &dyn Host) -> Option<Arc<crate::agent::session::AgentSessions>> {
-        None
-    }
-
     /// `writer` CLI commands, appended to `cli::registry::COMMANDS`.
     fn cli_commands(&self) -> &'static [CommandSpec] {
         &[]
@@ -537,6 +534,12 @@ pub trait Feature: Send + Sync {
     /// `BUNDLE_VERSION` bump, a test says so).
     fn skills(&self) -> &'static [BundledSkill] {
         &[]
+    }
+    /// Are [`Self::skills`] of use on `host`? `false` keeps them out of its bundle though the feature
+    /// is live: what they teach is refused there.
+    fn skills_apply(&self, host: &dyn Host) -> bool {
+        let _ = host;
+        true
     }
     /// SQL appended to the vault index schema; part of the index schema version.
     fn index_ddl(&self) -> Option<&'static str> {
@@ -1299,9 +1302,13 @@ fn apply_settings_of(features: &[&'static dyn Feature], settings: &Settings, hos
 }
 
 /// The joined guidance of the features that are on, for the agent's system block, the MCP
-/// `initialize` answer and the shell deny (ADR 2026-12-01). Read for the desktop host.
-pub fn agent_guidance(data_dir: &Path, find: &guidance::Finder<'_>) -> guidance::Guidance {
-    agent_guidance_of(registry(), data_dir, find, HostKind::Desktop)
+/// `initialize` answer and the shell deny (ADR 2026-12-01), over what a Writer of `kind` can run.
+pub fn agent_guidance(
+    data_dir: &Path,
+    find: &guidance::Finder<'_>,
+    kind: HostKind,
+) -> guidance::Guidance {
+    agent_guidance_of(registry(), data_dir, find, kind)
 }
 
 /// Backend ids a chat may name: Claude plus every registered feature extending
@@ -1351,27 +1358,13 @@ pub fn default_agent_backend(
     };
     let wanted = host
         .global_setting("agent.default-backend")
-        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .and_then(|v| v.text())
         .unwrap_or_default();
     if !wanted.is_empty() && live.iter().any(|id| id == &wanted) {
         wanted
     } else {
         crate::agent::api::BACKEND_CLAUDE.to_string()
     }
-}
-
-/// [`agent_guidance`] for a headless host, over every feature it can run (`HostKind::Host`): what the
-/// host's agent sessions tell the agent about the features' tools.
-pub fn agent_guidance_host(host: &dyn Host) -> guidance::Guidance {
-    let Some(features) = host.features() else {
-        return guidance::Guidance::default();
-    };
-    let Some(dir) = host.app_data_dir() else {
-        return guidance::Guidance::default();
-    };
-    let live = runnable(features.all(), HostKind::Host);
-    let find = |n: &str| crate::plugin_env::which(n).ok().flatten();
-    guidance::collect(&live, &dir, &find)
 }
 
 /// Route one feature control command (`gateway.*`) to the feature that handles it (its
@@ -1576,6 +1569,10 @@ pub fn cli_off(data_dir: Option<&Path>, id: &str, host: HostKind) -> Option<Off>
 }
 
 fn cli_switch(data_dir: Option<&Path>, manifest: &Manifest) -> bool {
+    // the settings of a host that cannot be read are not the defaults
+    if crate::settings_snapshot::unreadable().is_some() {
+        return false;
+    }
     switch_bool(
         data_dir.and_then(|d| crate::config::read_global_bool(d, &manifest.enabled_key())),
         manifest,
@@ -1630,7 +1627,14 @@ pub fn held_skills_live<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static str> {
 }
 
 fn held_skills_live_host(host: &dyn Host) -> Vec<&'static str> {
-    held_skills(|m| is_live_host(host, &m.id))
+    let refused = registry()
+        .iter()
+        .filter(|f| !f.skills_apply(host))
+        .flat_map(|f| f.skills())
+        .map(|s| s.name);
+    let mut held = held_skills(|m| is_live_host(host, &m.id));
+    held.extend(refused);
+    held
 }
 
 /// Where the app keeps Writer's skill bundle (`managed_skills::ensure_bundle`): managed by the
@@ -1768,9 +1772,14 @@ pub fn agent_sessions(features: &Features) -> Option<Arc<crate::agent::session::
     lifecycle::state_of::<crate::agent::session::AgentSessions>(features, "agent")
 }
 
+/// The chats a headless host runs itself, with their session store and note writer: `None` on the
+/// desktop and while the agent is off. Asked at every use, never kept: a stopped agent's are over.
+pub fn host_chats(features: &Features) -> Option<Arc<crate::agent::host_chats::HostChats>> {
+    lifecycle::state_of::<crate::agent::host_chats::HostChats>(features, "agent")
+}
+
 /// The host chat session store for control follow/ownership/chat actions: the first live host
-/// feature that answers [`Feature::control_chat_sessions`]. Unlike [`host_chat_sessions`] this is
-/// not called on tool lookups, so a host agent feature may lazily ensure its sessions.
+/// feature that answers [`Feature::control_chat_sessions`].
 pub fn control_chat_sessions(
     host: &dyn Host,
 ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
@@ -1786,14 +1795,14 @@ pub fn control_chat_sessions(
     None
 }
 
-/// Close a host-owned chat through whichever live host feature owns its agent session (the
-/// gateway's host agent): its `AgentPort::close_chat` cancels and closes the session and drops
-/// the feature's opens/sinks/writer state. No feature names are read here.
+/// Close a host-owned chat: every live host feature that knows it lets it go, the last registered
+/// first, so one that talks to the chat (the gateway) still sees how it stands before the agent
+/// closes its session. No feature names are read here.
 pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
     let Some(features) = host.features() else {
         return;
     };
-    for f in registry() {
+    for f in registry().iter().rev() {
         let Some(id) = f.manifest().ok().map(|m| m.id) else {
             continue;
         };
@@ -1804,7 +1813,7 @@ pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
 }
 
 /// Flush a host-owned chat's pending note write through whichever live host feature owns its
-/// note writer (the gateway's host agent). No feature names are read here. See
+/// note writer (`agent`). No feature names are read here. See
 /// [`Feature::flush_host_chat`].
 pub fn flush_host_chat(
     host: &dyn Host,
@@ -1840,28 +1849,13 @@ pub fn host_chat_changed(host: &dyn Host, chat_id: &str) {
     }
 }
 
-/// The chat session store for a host chat lookup: the agent feature's own, else the first live
-/// feature that owns agent chats (the gateway's shared store, issue #121 M4).
-pub fn host_chat_sessions(
-    features: &Features,
-    host: &dyn Host,
-) -> Option<Arc<crate::agent::session::AgentSessions>> {
-    agent_sessions(features).or_else(|| {
-        features.all().iter().find_map(|f| {
-            let id = f.manifest().ok()?.id;
-            lifecycle::is_started(features, &id)
-                .then(|| f.chat_sessions(host))
-                .flatten()
-        })
-    })
-}
-
 /// The Python feature's scope on any host (its spawner owns an in-app run's processes).
 pub fn python_scope(features: &Features) -> Option<FeatureScope> {
     lifecycle::scope_of(features, "python")
 }
 
 /// The started feature's scope.
+#[cfg(test)]
 pub fn scope_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<FeatureScope> {
     app.try_state::<Arc<Features>>()
         .and_then(|f| lifecycle::scope_of(&f, id))

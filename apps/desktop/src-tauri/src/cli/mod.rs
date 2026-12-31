@@ -339,6 +339,27 @@ impl Env {
         }
     }
 
+    /// The environment of a `writer` process with these variables: a test's stand-in for a real child
+    /// of the app or of a host. The settings are the child's while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn for_child(
+        vars: &[(String, String)],
+    ) -> (Env, crate::settings_snapshot::ChildGuard) {
+        let var = |k: &str| {
+            let (_, v) = vars.iter().find(|(name, _)| name == k)?;
+            Some(std::ffi::OsString::from(v))
+        };
+        let env = Env {
+            host: match HostKind::is_child(var(crate::features::HOST_ENV).as_deref()) {
+                true => HostKind::Host,
+                false => HostKind::Desktop,
+            },
+            ..Env::for_tests(crate::index::cli_app_data_dir_from(&var).ok())
+        };
+        env.set_shell_call(AgentCall::from_vars(|k| var(k)?.into_string().ok(), None));
+        (env, crate::settings_snapshot::ChildGuard::new(vars))
+    }
+
     /// The environment of a test: no app data folder unless given, UTC, the system clipboard and
     /// launcher, no wait, empty standard input, the socket link, its own process. A test changes
     /// what it needs with `..Env::for_tests(..)`.
@@ -362,6 +383,22 @@ impl Env {
     /// The wall clock in the local time zone.
     pub fn clock(&self) -> Result<crate::bases::context::SystemClock, CliError> {
         Ok(crate::bases::context::SystemClock { zone: self.zone()? })
+    }
+
+    /// The call every command of an agent's shell is made for, from what the shell was given: a
+    /// chat Writer started it for, or a backend that serves the chat-bound tools itself. Nothing in
+    /// any other shell.
+    fn set_shell_call(&self, call: AgentCall) {
+        if call.chat.is_some() || call.native_chat_bound {
+            let _ = self.mcp.set(call);
+        }
+    }
+
+    /// Is this for a backend whose chat-bound tools are out of reach here ([`mcp::cut_off`])?
+    pub fn cut_off(&self) -> bool {
+        self.mcp
+            .get()
+            .is_some_and(|call| mcp::cut_off(self.host, call.native_chat_bound))
     }
 
     /// Do the handlers run inside the app ([`Runs::App`])?
@@ -651,6 +688,14 @@ pub fn is_parity_invocation(args: &[String]) -> bool {
 /// (`CommandSpec::feature`) on every route (a shell, the MCP server, the tools served in the app),
 /// then the command's own extra condition (`CommandSpec::gate`).
 pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
+    // an agent child of a host that cannot read the host's settings runs nothing, a core command
+    // included: they are not the defaults
+    if let Some(why) = crate::settings_snapshot::unreadable() {
+        return Some(format!("{}: {why}", spec.name));
+    }
+    if spec.chat_bound() && env.cut_off() {
+        return Some(format!("{}: {}", spec.name, mcp::CUT_OFF));
+    }
     if let Some(id) = spec.feature {
         match crate::features::cli_off(env.data_dir().ok().as_deref(), id, env.host) {
             Some(crate::features::Off::NotHere(host)) => {
@@ -665,21 +710,29 @@ pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<Str
             }
             Some(crate::features::Off::Itself) => {
                 return Some(format!(
-                    "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",
-                    spec.name
+                    "{}: the {id} feature is turned off (features.{id}.enabled); {}",
+                    spec.name,
+                    env.host.turn_on("it", "Features")
                 ));
             }
             // a nested feature (ADR 2026-12-02) lives only while its parent does
             Some(crate::features::Off::WithParent(parent)) => {
                 return Some(format!(
-                    "{}: the {id} feature is turned off with {parent}; turn {parent} on in Writer's Settings > Features",
-                    spec.name
+                    "{}: the {id} feature is turned off with {parent}; {}",
+                    spec.name,
+                    env.host.turn_on(&parent, "Features")
                 ));
             }
             None => {}
         }
     }
     spec.gate.and_then(|gate| gate(env))
+}
+
+/// The `CommandSpec::gate` of a tool that runs a script: a server whose agents run as another user
+/// runs none (`pysandbox::on_host`), so it offers none.
+pub(crate) fn scripts_refused(env: &Env) -> Option<String> {
+    crate::pysandbox::on_host::refusal(env.data_dir().ok().as_deref()).map(Into::into)
 }
 
 /// Run one invocation. `argv` excludes the program name.
@@ -907,10 +960,7 @@ pub fn run_main(argv: &[String], cwd: &Path) -> u8 {
     // chat (`writer mcp` and `writer tool` read the same variables themselves, in `cli::mcp`)
     let command_name = argv.iter().find(|a| !a.contains('=')).map(String::as_str);
     if command_name != Some("mcp") && command_name != Some("tool") {
-        let call = AgentCall::from_process(None);
-        if call.chat.is_some() {
-            let _ = env.mcp.set(call);
-        }
+        env.set_shell_call(AgentCall::from_process(None));
     }
     // This process is the CLI: it has no stamper and leaves the index's stamp policy to the app.
     crate::note_stamp::set_headless();

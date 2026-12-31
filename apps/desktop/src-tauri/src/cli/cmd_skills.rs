@@ -15,8 +15,9 @@ pub fn skills_sync(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
         .is_ok_and(|dir| managed_skills::install_on(&dir));
     if !on {
         return Err(CliError::fail(format!(
-            "skills:sync: installing Writer's skills in the vault is turned off ({}); turn it on in Writer's Settings > Agent",
-            managed_skills::SETTING_KEY
+            "skills:sync: installing Writer's skills in the vault is turned off ({}); {}",
+            managed_skills::SETTING_KEY,
+            ctx.env.host.turn_on("it", "Agent")
         )));
     }
     let mode = if args.flag("check") {

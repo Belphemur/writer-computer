@@ -7,15 +7,15 @@
 use std::sync::Arc;
 
 use super::fake_server_tests::{wait_for, FakeLauncher};
-use super::servers::{vault_id, Env, Servers, BINARY_SETTING};
+use super::servers::{vault_id, Env, Servers};
 use super::*;
 use crate::agent::api::BACKENDS;
 use crate::config::{ConfigValue, Settings};
 use crate::features::scope::Spawner;
-use crate::features::Features;
 use crate::features::{
     exit, install_features, is_started, stop_feature, workspace_close, Manifest,
 };
+use crate::features::{Features, TauriHost};
 use crate::state::AppState;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,6 +34,10 @@ fn settings(on: Option<bool>) -> (tempfile::TempDir, Settings) {
 
 fn opencode() -> Vec<&'static dyn Feature> {
     vec![&Opencode]
+}
+
+fn started(app: &tauri::AppHandle<MockRuntime>) -> Option<Arc<Servers>> {
+    servers_if_started(&TauriHost::for_workspace(app))
 }
 
 fn ask(app: &tauri::App<MockRuntime>, id: &str) -> Option<Arc<crate::agent::backend::Backend>> {
@@ -133,7 +137,7 @@ fn it_is_busy_only_while_a_turn_runs() {
     assert!(crate::features::busy(app.handle())
         .iter()
         .all(|b| b.id != "opencode"));
-    assert_eq!(servers_if_started(app.handle()).unwrap().running_turns(), 0);
+    assert_eq!(started(app.handle()).unwrap().running_turns(), 0);
 }
 
 #[test]
@@ -142,7 +146,7 @@ fn off_there_is_no_state_no_answer_and_the_hooks_do_nothing() {
     let app = mock_app();
     install_features(app.handle(), opencode(), &s);
     assert!(!is_started(app.handle(), "opencode"));
-    assert!(servers_if_started(app.handle()).is_none());
+    assert!(started(app.handle()).is_none());
     assert!(ask(&app, "opencode").is_none());
     assert_eq!(
         app.state::<Arc<Features>>()
@@ -159,7 +163,7 @@ fn stopping_it_retracts_the_point_and_refuses_every_later_server() {
     let (_dir, s) = settings(None);
     let app = mock_app();
     install_features(app.handle(), opencode(), &s);
-    let servers = servers_if_started(app.handle()).expect("state is in the scope");
+    let servers = started(app.handle()).expect("state is in the scope");
     assert_eq!(
         app.state::<Arc<Features>>()
             .points
@@ -167,7 +171,7 @@ fn stopping_it_retracts_the_point_and_refuses_every_later_server() {
         1
     );
     stop_feature(app.handle(), "opencode", true);
-    assert!(servers_if_started(app.handle()).is_none());
+    assert!(started(app.handle()).is_none());
     assert!(ask(&app, "opencode").is_none());
     assert_eq!(
         app.state::<Arc<Features>>()
@@ -194,7 +198,7 @@ fn starting_twice_gives_one_answer_and_a_fresh_state() {
         1
     );
     assert!(ask(&app, "opencode").is_some());
-    assert_eq!(servers_if_started(app.handle()).unwrap().count(), 0);
+    assert_eq!(started(app.handle()).unwrap().count(), 0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -202,7 +206,7 @@ fn starting_twice_gives_one_answer_and_a_fresh_state() {
 
 struct Rig {
     app: tauri::App<MockRuntime>,
-    servers: Servers<MockRuntime>,
+    servers: Servers,
     launcher: Arc<FakeLauncher>,
     data: tempfile::TempDir,
 }
@@ -221,17 +225,18 @@ fn rig_with_env(extra: &[(&str, &str)]) -> Rig {
     app.manage(AppState::new());
     let data = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new(super::opencode_api::MIN_VERSION);
-    let env: Env = Arc::new(move |dir| {
-        crate::agent::env::child_env(
+    let env: Env = Arc::new(move |dir, root| {
+        let env = crate::agent::env::child_env(
             [("HOME".to_string(), "/home/fake".to_string())]
                 .into_iter()
                 .chain(extra.clone()),
             "/login/bin:/usr/bin",
             dir,
-        )
+        );
+        crate::agent::env::with_vault(env, root, None)
     });
     let servers = Servers::with(
-        app.handle().clone(),
+        TauriHost::for_workspace(app.handle()).clone_host(),
         Spawner::detached(),
         launcher.clone(),
         Some(data.path().to_path_buf()),
@@ -376,7 +381,7 @@ fn the_users_own_program_path_is_the_one_that_runs() {
     let state = r.app.state::<AppState>().get_or_create("main");
     let (dir, mut s) = settings(None);
     s.set_global(
-        BINARY_SETTING,
+        &super::config::setting_keys().binary_path,
         ConfigValue::String(program.to_string_lossy().into_owned()),
     )
     .unwrap();
@@ -454,7 +459,7 @@ fn backend_and_servers(
 ) -> (
     Arc<crate::agent::backend::Backend>,
     Arc<FakeLauncher>,
-    Arc<Servers<MockRuntime>>,
+    Arc<Servers>,
     Rig2,
 ) {
     backend_and_servers_with(r, super::driver::TitleWaits::default())
@@ -467,7 +472,7 @@ fn backend_and_servers_with(
 ) -> (
     Arc<crate::agent::backend::Backend>,
     Arc<FakeLauncher>,
-    Arc<Servers<MockRuntime>>,
+    Arc<Servers>,
     Rig2,
 ) {
     let launcher = Arc::clone(&r.launcher);
@@ -1695,7 +1700,7 @@ fn applying_a_switch_renders_the_config_again_and_reloads_once() {
     let r = rig();
     let _settings = set_lists(&r, &[]);
     *r.launcher.config_reply.lock() = Some(user_config(serde_json::json!({"g-a": {}})));
-    let (backend, launcher, servers, _keep) = backend_and_servers(r);
+    let (backend, launcher, servers, keep) = backend_and_servers(r);
     // no server yet: nothing to apply, nothing is started for it
     servers.reapply("main").unwrap();
     assert_eq!(launcher.launches(), 0);
@@ -1704,8 +1709,8 @@ fn applying_a_switch_renders_the_config_again_and_reloads_once() {
     let reloads = || fake.find("POST", "/api/location/reload").len();
     let before = reloads();
     // the user switches g-a on
-    *servers
-        .app()
+    *keep
+        ._app
         .state::<AppState>()
         .get_or_create("main")
         .settings

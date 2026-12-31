@@ -494,13 +494,14 @@ async function runTurn(prompt) {
     });
     await mcpAskInProcess("hs1", { jsonrpc: "2.0", method: "notifications/initialized" });
     await mcpAskInProcess("hs2", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    // the call is the prompt's own JSON when it has one, `{"name":…,"arguments":{…}}`
+    const asked = /\{.*\}/s.exec(prompt);
     const tool = await mcpAskInProcess("call", {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
       params: {
-        name: "status",
-        arguments: {},
+        ...(asked ? JSON.parse(asked[0]) : { name: "status", arguments: {} }),
         _meta: { "claudecode/toolUseId": "toolu_inproc" },
       },
     });

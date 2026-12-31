@@ -79,8 +79,11 @@ fn the_one_tool_is_a_read_that_asks_by_its_network_arguments() {
         .map(|p| p.name)
         .collect();
     assert_eq!(verbatim, ["code"]);
-    // no gate: the tool is always listed, its description says what the network is
-    assert!(spec.gate.is_none() && spec.note.is_some());
+    // always listed where scripts run, and its description says what the network is
+    let data = tempfile::tempdir().unwrap();
+    let env = crate::cli::Env::for_tests(Some(data.path().to_path_buf()));
+    assert_eq!(spec.gate.unwrap()(&env), None);
+    assert!(spec.note.is_some());
 }
 
 #[test]
@@ -3025,7 +3028,7 @@ mod secrets {
         let data = skills::wire();
         h.points
             .provide_raw(&crate::agent::api::SKILL_SCRIPT, "skills", move |ask| {
-                answer(Some(&data), ask)
+                answer(Some(&data), None, ask)
             });
         skills::skill(&h.vault, "", "echo hello\n");
         let run = json!({"code": "echo hello", "chat": "chat-1"});

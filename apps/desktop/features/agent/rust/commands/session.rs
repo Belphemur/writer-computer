@@ -21,8 +21,8 @@ use crate::agent::session::{Sink, StartedIds};
 use crate::agent::start_assembly::{assemble_start, StartInput};
 use crate::commands::blocking;
 use crate::error::AppError;
+use crate::features::{host_text, TauriHost};
 use serde::Serialize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime};
 
@@ -39,17 +39,21 @@ fn sink_for<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Sink {
 /// (or any unknown value) is `auto`.
 fn inject_setting<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> InjectAgentsMd {
     InjectAgentsMd::parse(
-        crate::config::global_string(app, label, "agent.inject-agents-md").as_deref(),
+        host_text(
+            &TauriHost::for_workspace(app),
+            label,
+            "agent.inject-agents-md",
+        )
+        .as_deref(),
     )
 }
 
-/// The directory holding the `writer` launcher (`agent::cli_launcher::shared_dir`). Blocking:
-/// file IO.
-fn launcher_dir<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
+/// The `writer` launcher (`agent::cli_launcher::given`). Blocking: file IO.
+fn launcher<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<cli_launcher::Launcher> {
     app.path()
         .app_data_dir()
         .ok()
-        .and_then(|d| cli_launcher::shared_dir(&d))
+        .and_then(|d| cli_launcher::given(None, &d))
 }
 
 /// Writer's skill bundle as written for this run (`features::refresh_skills_bundle`), `None`
@@ -57,56 +61,6 @@ fn launcher_dir<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
 fn skills_bundle<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::managed_skills::Bundle> {
     let dir = app.path().app_data_dir().ok()?;
     crate::managed_skills::Bundle::open(&dir)
-}
-
-/// The chat's user skills (ADR 2026-12-02): what the Skills feature says is on, as the folder of
-/// links the backend is handed, and the global skills a backend must refuse. `None` while the feature is off (nothing answers the point), when
-/// no skill is on, and when the folder cannot be made (logged: the chat starts without them).
-/// Blocking: file IO.
-fn user_skills<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    root: &std::path::Path,
-    project: Option<&str>,
-    backend: Option<&str>,
-) -> (Option<crate::managed_skills::UserSkills>, Vec<String>) {
-    let none = (None, Vec::new());
-    let Ok(sessions) = sessions(app) else {
-        return none;
-    };
-    let Ok(backend) = sessions.backend_for(backend) else {
-        return none;
-    };
-    let Some(switches) = sessions.points().ask(
-        &crate::agent::api::USER_SKILLS,
-        &crate::agent::api::UserSkillsAsk {
-            root: root.to_path_buf(),
-        },
-    ) else {
-        return none;
-    };
-    let (Ok(data_dir), Ok(root)) = (app.path().app_data_dir(), root.canonicalize()) else {
-        return none;
-    };
-    match crate::agent::skills::user_skills_folder(
-        &data_dir,
-        &root,
-        project,
-        crate::plugin_env::home_dir().as_deref(),
-        &switches,
-        backend.skills(),
-    ) {
-        Ok(set) => {
-            log::info!(
-                "user skills handed to a chat: {}",
-                set.folder.as_ref().map_or(0, |f| f.skills().len())
-            );
-            (set.folder, set.denied)
-        }
-        Err(e) => {
-            log::warn!("user skills: {e}");
-            none
-        }
-    }
 }
 
 /// `{ binaryOverride?: string | null }` -> where `claude` is and its version. Without an override
@@ -117,8 +71,13 @@ pub async fn agent_detect_binary<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<AgentBinaryInfo, AppError> {
-    let override_path = binary_override
-        .or_else(|| crate::config::global_string(&app, webview.label(), "agent.binary-path"));
+    let override_path = binary_override.or_else(|| {
+        host_text(
+            &TauriHost::for_workspace(&app),
+            webview.label(),
+            "agent.binary-path",
+        )
+    });
     let sessions = super::super::sessions(&app)?;
     let spawner = sessions.spawner();
     let injected = sessions
@@ -147,16 +106,25 @@ pub async fn agent_list_models<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<AgentModel>, AppError> {
     let label = webview.label().to_string();
+    let root = root_of(&app, &webview).ok();
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let backend = sessions
             .backend_for(backend.as_deref())
             .map_err(AppError::from)?;
-        let override_path =
-            crate::config::global_string(&app, &label, backend.ops().binary_setting());
+        let override_path = host_text(
+            &TauriHost::for_workspace(&app),
+            &label,
+            backend.ops().binary_setting(),
+        );
         let data_dir = app.path().app_data_dir().ok();
         sessions
-            .list_models(&backend, override_path.as_deref(), data_dir.as_deref())
+            .list_models(
+                &backend,
+                override_path.as_deref(),
+                data_dir.as_deref(),
+                root.as_deref().map(|root| (label.as_str(), root)),
+            )
             .map_err(AppError::Refused)
     })
     .await
@@ -228,8 +196,6 @@ pub async fn agent_start<R: Runtime>(
             .and_then(|dir| crate::device::desktop_id(&dir));
         let note_exists =
             super::chats::note_owner_gate(&root, &request.chat_id, device.as_deref())?;
-        let (user_skills, denied_skills) =
-            user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
         // a project's sources resolve through the window's index, as the preview does
         // (the spawn asks it only while it serves this root: `SourceIndex::serves`)
         let sources = project.as_ref().and_then(|_| {
@@ -243,6 +209,20 @@ pub async fn agent_start<R: Runtime>(
             }
         });
         let sessions = sessions(&app)?;
+        let (user_skills, denied_skills) = app
+            .path()
+            .app_data_dir()
+            .map(|dir| {
+                crate::agent::skills::chat_user_skills(
+                    &sessions,
+                    &dir,
+                    &root,
+                    project.as_deref(),
+                    crate::plugin_env::home_dir().as_deref(),
+                    backend_id.as_deref(),
+                )
+            })
+            .unwrap_or_default();
         let params = assemble_start(
             sessions.ports(),
             Arc::new(super::super::desktop_chats(&app)),
@@ -251,14 +231,13 @@ pub async fn agent_start<R: Runtime>(
                 root,
                 request,
                 inject_agents_md,
-                cli_dir: launcher_dir(&app),
+                cli_dir: launcher(&app),
                 skills_bundle: skills_bundle(&app),
                 user_skills,
                 denied_skills,
                 sources,
                 sink,
                 origin: crate::agent::session::SessionOrigin::Desktop,
-                credentials: Arc::new(crate::agent::ports::NoCredentials),
                 note_exists: Some(note_exists),
             },
         );

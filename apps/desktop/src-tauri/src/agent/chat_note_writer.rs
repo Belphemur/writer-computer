@@ -103,6 +103,8 @@ struct Shared {
     /// This process's device id (spec 3.1): a write to a note owned by another device refuses.
     device: Option<String>,
     report: Mutex<Option<SaveReport>>,
+    /// Held while a chat's state is read or changed and told, so what is told last is what is so.
+    telling: Mutex<()>,
     inner: Mutex<Inner>,
     cv: Condvar,
 }
@@ -112,8 +114,13 @@ impl Shared {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn telling(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.telling.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Tell the change of a chat between saved and not saved, once (`failed`: the error).
     fn report(&self, chat_id: &str, failed: Option<&ChatStoreError>) {
+        let _one = self.telling();
         let changed = {
             let mut g = self.lock();
             match failed {
@@ -121,9 +128,12 @@ impl Shared {
                 None => g.unsaved.remove(chat_id).is_some(),
             }
         };
-        if !changed {
-            return;
+        if changed {
+            self.tell(chat_id, failed);
         }
+    }
+
+    fn tell(&self, chat_id: &str, failed: Option<&ChatStoreError>) {
         let report = self
             .report
             .lock()
@@ -186,6 +196,7 @@ impl ChatNoteWriter {
             writes_for,
             device,
             report: Mutex::new(None),
+            telling: Mutex::new(()),
             inner: Mutex::new(Inner {
                 slots: HashMap::new(),
                 errors: HashMap::new(),
@@ -206,6 +217,16 @@ impl ChatNoteWriter {
     /// Who is told that a chat is not being saved, and that it is again.
     pub fn set_report(&self, report: SaveReport) {
         *self.shared.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+
+    /// Say again that `chat_id` is not being saved, when it is not: for a listener that came after
+    /// the change was told.
+    pub fn repeat_unsaved(&self, chat_id: &str) {
+        let _one = self.shared.telling();
+        let unsaved = self.shared.lock().unsaved.get(chat_id).cloned();
+        if let Some(e) = unsaved {
+            self.shared.tell(chat_id, Some(&e));
+        }
     }
 
     /// The caller has text of `chat_id` this writer cannot take (its note could not be opened):

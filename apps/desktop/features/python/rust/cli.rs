@@ -70,6 +70,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         asks_when: &[ONLINE, "secrets"],
         approves_in_app: true,
         note: Some(network_note),
+        gate: Some(crate::cli::scripts_refused),
         row: row(Kind::Execute, "Ran Python", "Running Python").titled(&[]).counted("script", "scripts").reports(),
         ..cmd!(
             "run_python",

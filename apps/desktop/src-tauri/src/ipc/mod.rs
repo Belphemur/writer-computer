@@ -68,7 +68,7 @@ pub(crate) fn no_running_agent(why: &'static str) -> String {
 pub use card_wait::{
     finish_later, late_run_note, Budget, CardAnswer, CardWaiter, LateRun, LateWhy, Waited,
     CARD_COMMAND_TIMEOUT, CARD_EXPIRED_TEXT, CARD_HELD_TEXT, CARD_WAIT, CHAT_ENDED_TEXT, LATE_WAIT,
-    STOPPED_TEXT,
+    NO_CARDS_TEXT, STOPPED_TEXT,
 };
 pub use host::{Approval, BoxFuture, ChatHandle, Host, RunApproval, RunLease, ToolRoute};
 pub use protocol::{ErrorCode, IpcError};

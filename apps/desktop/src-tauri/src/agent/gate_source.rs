@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub struct DiskGateSource {
     pub data_dir: Option<PathBuf>,
     /// Host mode: the host spawn identity; the gate resolves the child's `HOME` to
-    /// `/data/agents/home` and adds the agent bin dir (SPECs/server-mode-spec.md §5.4).
+    /// `/data/agents/home` and knows the launcher in the agents' shared folder (SPECs/server-mode-spec.md §5.4).
     pub host_identity: Option<crate::spawn_identity::SpawnIdentity>,
     /// Host mode: protect the whole `data_dir` as a protected path, read-only commands
     /// included. Set on every host `ServeHost` (container and bare machine alike).
@@ -30,8 +30,20 @@ impl DiskGateSource {
         }
     }
 
+    /// The gate of a host's chats, in the host itself and in a child of it: [`Self::for_host`] with
+    /// an identity, else [`Self::for_bare_host`].
+    pub fn of_the_host(
+        identity: Option<crate::spawn_identity::SpawnIdentity>,
+        data_dir: PathBuf,
+    ) -> Self {
+        match identity {
+            Some(identity) => Self::for_host(identity),
+            None => Self::for_bare_host(data_dir),
+        }
+    }
+
     /// A bare-machine host (`ServeHost` with no spawn identity): the data dir is still the
-    /// protected host path, while HOME and agent bin dir stay the desktop's / absent.
+    /// protected host path, while HOME and the launcher stay the desktop's.
     pub fn for_bare_host(data_dir: PathBuf) -> Self {
         Self {
             data_dir: Some(data_dir),
@@ -62,11 +74,13 @@ impl GateSource for DiskGateSource {
         });
         // where the tool that runs a skill's script is not served, the script is a command like any
         // other, never one the agent is sent to a missing tool for
-        let served = crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
-            tool.feature.is_none_or(|id| {
-                features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
-            })
-        });
+        let scripts_run = crate::pysandbox::on_host::refusal(data_dir.as_deref()).is_none();
+        let served = scripts_run
+            && crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
+                tool.feature.is_none_or(|id| {
+                    features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
+                })
+            });
         let listed = if served {
             let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
             let projects: Vec<String> = super::project::list(root, false)
@@ -109,7 +123,8 @@ impl GateSource for DiskGateSource {
             .collect();
         let gateway_command_approvals = protected_data_dir
             && data_dir.as_deref().is_some_and(|dir| {
-                crate::config::read_global_bool(dir, "gateway.command-approvals").unwrap_or(false)
+                crate::config::read_global_bool(dir, crate::settings_snapshot::COMMAND_APPROVALS)
+                    .unwrap_or(false)
             });
         GateData {
             data_dir,
@@ -117,10 +132,10 @@ impl GateSource for DiskGateSource {
             skills,
             network_on,
             protected_data_dir,
-            agent_bin_dir: self
+            launcher_dir: self
                 .host_identity
                 .as_ref()
-                .map(|identity| identity.bin_dir.clone()),
+                .map(|i| super::cli_launcher::folder(Some(i), &i.data_dir)),
             gateway_command_approvals,
             policy: crate::agent::shell_gate::ShellPolicy::Normal,
         }
@@ -132,8 +147,8 @@ mod tests {
     use super::*;
     use crate::agent::shell_gate::GateSource;
 
-    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server, and
-    /// with the feature switched off.
+    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server whose
+    /// scripts would be another user's, and with the feature switched off.
     #[test]
     fn no_skill_is_named_where_skill_run_is_not_served() {
         let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -154,7 +169,13 @@ mod tests {
         assert!(named());
         {
             let _host = crate::features::HostGuard::host();
+            assert!(named(), "a server serves it");
+            let mut other = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
+            other.uid = u32::MAX;
+            crate::pysandbox::on_host::note(data.path(), Some(&other));
             assert!(!named());
+            crate::pysandbox::on_host::note(data.path(), None);
+            assert!(named());
         }
         std::fs::write(
             data.path().join("config"),
@@ -162,6 +183,20 @@ mod tests {
         )
         .unwrap();
         assert!(!named());
+    }
+
+    /// The launcher a host's gate trusts is the one its chats are given, in the folder the agents
+    /// cannot write, not the folder of their own programs.
+    #[test]
+    fn a_hosts_gate_knows_the_launcher_its_chats_are_given() {
+        use crate::spawn_identity::tests_support::identity_for_current_user;
+        let dir = tempfile::tempdir().unwrap();
+        let id = identity_for_current_user(&dir.path().join("writer"));
+        let given = crate::agent::cli_launcher::dir_for(Some(&id), &id.data_dir);
+        let got = DiskGateSource::for_host(id.clone()).data(dir.path());
+        assert!(given.is_some());
+        assert_eq!(got.launcher_dir, given);
+        assert_ne!(got.launcher_dir, Some(id.bin_dir));
     }
 
     #[test]
@@ -176,7 +211,7 @@ mod tests {
         };
         let got = source.data(&root);
         assert!(!got.protected_data_dir);
-        assert!(got.agent_bin_dir.is_none());
+        assert!(got.launcher_dir.is_none());
         assert_eq!(got.data_dir.as_deref(), Some(data.path()));
     }
 }

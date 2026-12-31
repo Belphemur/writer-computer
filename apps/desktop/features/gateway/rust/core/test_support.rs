@@ -1465,17 +1465,7 @@ pub fn bare_host_with(
     }
     let host =
         crate::serve::ServeHost::new(data.to_path_buf(), root.to_path_buf(), settings).unwrap();
-    let features = Arc::new(crate::features::Features::new(
-        crate::features::Boot::none(),
-        crate::features::registry().to_vec(),
-        crate::features::HostKind::Host,
-    ));
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|s| {
-        crate::features::apply_settings_host(s);
-        crate::features::install_roots(&host, &features, s);
-    })
-    .unwrap();
+    host.start_features(crate::features::Boot::none()).unwrap();
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, root).unwrap();
     host
 }

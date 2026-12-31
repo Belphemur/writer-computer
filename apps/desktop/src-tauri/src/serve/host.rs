@@ -6,7 +6,8 @@
 use crate::config::{ConfigValue, Settings};
 use crate::error::AppError;
 use crate::features::host::Host;
-use crate::features::runtime::Features;
+use crate::features::runtime::{Boot, Features};
+use crate::features::HostKind;
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::ChatHandle;
@@ -99,6 +100,8 @@ impl ServeHost {
         // than rotate its id across restarts.
         crate::device::identity_pinned(&data_dir)
             .map_err(|e| AppError::Io(format!("the host identity could not be stored ({e})")))?;
+        // before anything opens the vault: the repository Writer keeps of it is the host's own
+        crate::git::location::serve(&vault, &data_dir);
         let state = AppState::new();
         let window = state.get_or_create(crate::serve::SERVE_LABEL);
         *window.settings.write() = Some(settings);
@@ -130,35 +133,50 @@ impl ServeHost {
         Self::build_with(data_dir, vault, settings, secrets.map(Arc::new), identity)
     }
 
+    /// The one composition of the host's features, for `writer serve` and its tests: what the
+    /// settings say is applied (after `features::boot`, which may have switched a crashed feature
+    /// off), then the features this host runs are started. A host with no settings, or that cannot
+    /// give them to its agents, does not start: nothing would then say what is switched off.
+    pub fn start_features(&self, boot: Boot) -> Result<Arc<Features>, String> {
+        let features = Arc::new(Features::new(
+            boot,
+            crate::features::registry().to_vec(),
+            HostKind::Host,
+        ));
+        if let Some(line) = features.containment.recovery().notice() {
+            eprintln!("writer serve: {line}");
+        }
+        self.set_features(Arc::clone(&features));
+        self.with_settings(|settings| {
+            // before any feature starts a child
+            self.publish_settings(settings)?;
+            crate::features::apply_settings_host(settings);
+            crate::features::install_roots(self, &features, settings);
+            Ok(features)
+        })
+        .ok_or_else(|| "the host settings are not loaded".to_string())?
+    }
+
+    /// Writes the copy of the settings the agent children read (`settings_snapshot`).
+    fn publish_settings(&self, settings: &Settings) -> Result<(), String> {
+        let dir = crate::spawn_identity::child_readable_dir(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        )?;
+        let facts = crate::settings_snapshot::HostFacts {
+            data_dir: self.inner.data_dir.clone(),
+            own_user: self.inner.identity.is_some(),
+            no_scripts: crate::pysandbox::on_host::note(
+                &self.inner.data_dir,
+                self.inner.identity.as_ref(),
+            ),
+        };
+        crate::settings_snapshot::write(&dir, facts, settings)
+    }
+
     /// The composition root's runtime, once composed.
     pub fn set_features(&self, features: Arc<Features>) {
         *self.inner.features.write() = Some(features);
-    }
-
-    /// The host's injected-credentials port: reads the stored Claude login from the secret store
-    /// and never touches the process environment.
-    pub fn credentials_port(&self) -> Arc<dyn crate::agent::ports::CredentialsPort> {
-        Arc::new(crate::serve::agents::HostCredentials::new(
-            self.inner.secrets.clone(),
-        ))
-    }
-
-    /// The shell gate source of the host: both modes protect the data dir (`SPECs/server-mode-
-    /// spec.md` §5.4); container mode also uses the child HOME `/data/agents/home` and the
-    /// agent bin dir, while a bare-machine host keeps the desktop HOME and has no agent bin dir.
-    pub fn gate_source(&self) -> Arc<dyn crate::agent::shell_gate::GateSource> {
-        let source = match &self.inner.identity {
-            Some(identity) => crate::agent::gate_source::DiskGateSource::for_host(identity.clone()),
-            None => crate::agent::gate_source::DiskGateSource::for_bare_host(
-                self.inner.data_dir.clone(),
-            ),
-        };
-        Arc::new(source)
-    }
-
-    /// The host's secret store shared for a host port (the agent `CredentialsPort`).
-    pub fn secrets_shared(&self) -> Option<Arc<PluginSecrets>> {
-        self.inner.secrets.clone()
     }
 
     /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
@@ -185,16 +203,21 @@ impl ServeHost {
         self.inner.features.read().clone()
     }
 
+    /// This host as its agents' tools see it.
+    pub(super) fn ipc_host(&self) -> Arc<dyn IpcHost> {
+        Arc::new(ServeLinkHost {
+            inner: Arc::downgrade(&self.inner),
+            secrets: self.inner.secrets.clone(),
+        })
+    }
+
     /// The app-link port for agent sessions: Writer's in-process tools dispatch through the same
     /// `ipc::Host`/`Dispatcher` (and the same registry) the socket uses, without Tauri.
     fn app_link(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
         if let Some(port) = self.inner.app_link.get() {
             return Some(Arc::clone(port));
         }
-        let link_host: Arc<dyn IpcHost> = Arc::new(ServeLinkHost {
-            inner: Arc::downgrade(&self.inner),
-            secrets: self.inner.secrets.clone(),
-        });
+        let link_host = self.ipc_host();
         let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
         let dispatcher = Arc::new(crate::ipc::server::Dispatcher::new(registry, link_host));
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -282,6 +305,10 @@ impl IpcHost for ServeLinkHost {
         self.inner.upgrade().map(|i| i.data_dir.clone())
     }
 
+    fn feature_host(&self) -> Option<Arc<dyn crate::features::host::Host>> {
+        self.host()?.feature_host()
+    }
+
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         self.inner.upgrade().and_then(|i| i.identity.clone())
     }
@@ -297,18 +324,13 @@ impl IpcHost for ServeLinkHost {
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
-        self.host().and_then(|h| {
-            crate::ipc::chat::live_chat_with_host(h.features_arc().as_deref(), &h, chat_id)
-        })
+        self.host()
+            .and_then(|h| crate::ipc::chat::live_chat(h.features_arc().as_deref(), chat_id))
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
         self.host().and_then(|h| {
-            crate::ipc::chat::live_chat_for_session_with_host(
-                h.features_arc().as_deref(),
-                &h,
-                session,
-            )
+            crate::ipc::chat::live_chat_for_session(h.features_arc().as_deref(), session)
         })
     }
 
@@ -355,7 +377,13 @@ impl Host for ServeHost {
     fn setting(&self, label: &str, key: &str) -> Option<ConfigValue> {
         let window = self.inner.state.get(label)?;
         let settings = window.settings.read();
-        settings.as_ref()?.get(key).cloned()
+        // the settings of a feature this host does not run are not in its schema: whoever still
+        // reads one gets the default the feature's own schema says
+        settings
+            .as_ref()?
+            .get(key)
+            .cloned()
+            .or_else(|| crate::config::schema_default(key))
     }
 
     fn global_setting(&self, key: &str) -> Option<ConfigValue> {
@@ -402,15 +430,23 @@ impl Host for ServeHost {
     fn skills_bundle_home(&self) -> Option<PathBuf> {
         // Agent-readable artifacts live outside the 0700 data dir (SPECs/server-mode-spec.md §5.1):
         // the bundle under `<data>/../agents/skills` (`/data/agents/skills` in the image).
-        // Bare-machine hosts have no agent layout and no bundle outside the data dir.
-        self.inner
-            .identity
-            .as_ref()
-            .map(|identity| identity.skills_dir.clone())
+        // On a bare machine the agents run as the host's own user: the data dir, as on the desktop.
+        Some(match &self.inner.identity {
+            Some(identity) => identity.skills_dir.clone(),
+            None => self.inner.data_dir.clone(),
+        })
     }
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         self.inner.identity.clone()
+    }
+
+    fn settings_snapshot(&self) -> Option<PathBuf> {
+        let dir = crate::spawn_identity::child_readable_root(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        );
+        Some(dir.join(crate::settings_snapshot::SNAPSHOT_FILE))
     }
 
     fn clone_host(&self) -> Arc<dyn Host> {
@@ -487,7 +523,7 @@ impl ServeHost {
             .state
             .get(crate::serve::SERVE_LABEL)
             .ok_or_else(|| "the host workspace is not open".to_string())?;
-        let entries = {
+        let (entries, published) = {
             let mut guard = window.settings.write();
             let settings = guard
                 .as_mut()
@@ -499,12 +535,11 @@ impl ServeHost {
             settings
                 .set_globals(&entries)
                 .map_err(|e| format!("the setting could not be written ({})", e.kind()))?;
-            entries
+            // under the lock, so the copy is never older than the settings
+            (entries, self.publish_settings(settings))
         };
         // apply and reconcile outside the settings lock
-        if let Ok(fresh) =
-            Settings::new_with_schema(self.inner.data_dir.clone(), crate::features::HostKind::Host)
-        {
+        if let Ok(fresh) = Settings::new_with_schema(self.inner.data_dir.clone(), HostKind::Host) {
             crate::features::apply_settings_host(&fresh);
         }
         if let Some(features) = self.features_arc() {
@@ -512,7 +547,8 @@ impl ServeHost {
                 crate::features::lifecycle::settings_written(&features, self, key);
             }
         }
-        Ok(())
+        // the change holds here; the agents' commands are refused until a copy is written again
+        published
     }
 }
 
@@ -576,6 +612,11 @@ impl IpcHost for ServeHost {
         self.inner.secrets.as_deref()
     }
 
+    /// Asked at every call: a feature that was switched on after the start declares its own then.
+    fn declared_host_secrets(&self) -> Vec<String> {
+        crate::features::declared_host_keys(self)
+    }
+
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.inner.data_dir.clone())
     }
@@ -589,15 +630,11 @@ impl IpcHost for ServeHost {
     }
 
     fn chat(&self, chat_id: &str) -> Option<Arc<dyn ChatHandle>> {
-        crate::ipc::chat::live_chat_with_host(self.features_arc().as_deref(), self, chat_id)
+        crate::ipc::chat::live_chat(self.features_arc().as_deref(), chat_id)
     }
 
     fn chat_for_session(&self, session: &str) -> Option<Arc<dyn ChatHandle>> {
-        crate::ipc::chat::live_chat_for_session_with_host(
-            self.features_arc().as_deref(),
-            self,
-            session,
-        )
+        crate::ipc::chat::live_chat_for_session(self.features_arc().as_deref(), session)
     }
 
     fn control_call(
@@ -625,7 +662,7 @@ impl IpcHost for ServeHost {
     }
 
     fn existing_chat_sessions(&self) -> Option<Arc<crate::agent::session::AgentSessions>> {
-        crate::ipc::chat::agent_sessions_with_host(self.features_arc().as_deref(), self)
+        crate::ipc::chat::agent_sessions(self.features_arc().as_deref())
     }
 
     fn host_workspace_state(&self, label: &str) -> Option<Arc<crate::state::WorkspaceState>> {

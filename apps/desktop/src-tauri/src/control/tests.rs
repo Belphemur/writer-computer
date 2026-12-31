@@ -730,6 +730,7 @@ struct TestHost {
     version: String,
     secrets: Option<PluginSecrets>,
     live_features: Vec<String>,
+    declared_secrets: Vec<String>,
     spawn_identity: std::sync::Mutex<Option<crate::spawn_identity::SpawnIdentity>>,
     /// (name, chat_id, request_id, project) pending agent secret targets.
     pending_secrets: std::sync::Mutex<Vec<(String, String, String, String)>>,
@@ -809,6 +810,10 @@ impl TestHost {
 }
 
 impl IpcHost for TestHost {
+    fn declared_host_secrets(&self) -> Vec<String> {
+        self.declared_secrets.clone()
+    }
+
     fn app_version(&self) -> String {
         self.version.clone()
     }
@@ -989,6 +994,7 @@ async fn setup_with_live_features(
         version: version.to_string(),
         secrets: Some(store),
         live_features,
+        declared_secrets,
         spawn_identity: std::sync::Mutex::new(Some(spawn_identity)),
         pending_secrets: std::sync::Mutex::new(Vec::new()),
         answered_secrets: std::sync::Mutex::new(Vec::new()),
@@ -997,11 +1003,10 @@ async fn setup_with_live_features(
         open_vaults: std::sync::Mutex::new(vec![vault.clone()]),
         workspace_state: None,
     });
-    let host = Arc::new(ControlHost::new(
+    let host = Arc::new(ControlHost::over(
         test_host.clone(),
         data_dir.clone(),
         vault.clone(),
-        declared_secrets,
     ));
     let server = ControlServer::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -1888,11 +1893,10 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
         let serve_host =
             crate::serve::ServeHost::new(data_dir.clone(), vault.clone(), settings).unwrap();
         let identity = identity::load_or_create(&data_dir).unwrap();
-        let host = Arc::new(ControlHost::new(
+        let host = Arc::new(ControlHost::over(
             Arc::new(serve_host),
             data_dir.clone(),
             vault.clone(),
-            Vec::new(),
         ));
         let reply = dispatch_endpoint(
             commands::find("host.info").unwrap(),
@@ -1945,11 +1949,10 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
             Some(spawn_identity.clone()),
         )
         .unwrap();
-        let host = Arc::new(ControlHost::new(
+        let host = Arc::new(ControlHost::over(
             Arc::new(serve_host),
             data_dir.clone(),
             vault.clone(),
-            Vec::new(),
         ));
         identity::load_or_create(&data_dir).unwrap();
         let opencode = spawn_identity.bin_dir.join("opencode");
@@ -2052,15 +2055,15 @@ fn secrets_put_answers_every_waiting_chat_and_unions_the_project_scopes() {
 #[test]
 fn host_info_features_list_only_registry_live_host_features() {
     rt().block_on(async {
-        // code-files is a real host feature; agent is not a host feature and not-a-feature is
-        // unknown; python is a host manifest that is not live in this fixture.
+        // code-files is a real host feature; pdf runs in a window only and not-a-feature is unknown;
+        // agent is a host feature that is not live in this fixture.
         let setup = setup_with_live_features(
             ServerLimits::default(),
             "9.9.9",
             Vec::new(),
             vec![
                 "code-files".to_string(),
-                "agent".to_string(),
+                "pdf".to_string(),
                 "not-a-feature".to_string(),
             ],
         )
@@ -2083,7 +2086,7 @@ fn host_info_features_list_only_registry_live_host_features() {
             ServerLimits::default(),
             "9.9.9",
             Vec::new(),
-            vec!["agent".to_string()],
+            vec!["pdf".to_string()],
         )
         .await;
         let reply = dispatch_endpoint(
@@ -3468,20 +3471,36 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         assert!(err.message.contains("auth import failed"), "{}", err.message);
         assert!(!status().await, "stored but not imported is not configured");
 
+        // what it can run follows its login and its program: the kept list goes with each change
+        let keep = || {
+            let model = serde_json::json!({"id": "a/b", "label": "B", "supportsEffort": false, "effortLevels": []});
+            let list = [serde_json::from_value(model).unwrap()];
+            crate::agent::model_cache::write(&setup.data_dir, "opencode", &list).unwrap();
+        };
+        let kept = || crate::agent::model_cache::read(&setup.data_dir, "opencode").is_some();
+        keep();
+        assert!(kept());
+
         std::fs::remove_file(&flag).unwrap();
         put().await.unwrap();
         assert!(status().await, "a successful import is configured");
+        assert!(!kept());
+        keep();
 
         std::fs::write(&flag, b"fail").unwrap();
         let err = update().await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal, "{}", err.message);
         assert!(err.message.contains("could not be imported"), "{}", err.message);
         assert!(!status().await, "a failed re-import clears configured");
+        assert!(!kept(), "the program is a new one all the same");
 
         std::fs::remove_file(&flag).unwrap();
         let reply = update().await.unwrap();
         assert_eq!(to_json(reply)["version"], OPENCODE_MIN);
         assert!(status().await);
+        keep();
+        let _ = call("credentials.delete", vec![backend()]).await;
+        assert!(!kept());
         setup.shutdown().await;
     });
 }

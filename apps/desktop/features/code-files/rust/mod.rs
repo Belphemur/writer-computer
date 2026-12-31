@@ -51,25 +51,39 @@ impl Feature for CodeFiles {
     }
 
     fn start(&self, _host: &dyn Host, _scope: &FeatureScope) -> Result<(), String> {
-        STATE.set_running(true);
+        with_state(|s| s.set_running(true));
         Ok(())
     }
 
     fn off(&self) {
-        STATE.set_running(false);
+        with_state(|s| s.set_running(false));
     }
 
     fn apply_settings(&self, settings: &Settings) {
-        STATE.set_wanted(policy_for(settings));
+        with_state(|s| s.set_wanted(policy_for(settings)));
     }
 }
 
 /// The policy the settings ask for while the feature runs, and whether it runs. Running is on
 /// until the lifecycle says otherwise (`off` at install for a feature that does not start), so
 /// the policy before `install` is the settings'.
-pub static STATE: State = State::new();
+#[cfg(not(test))]
+static STATE: State = State::new();
 
-pub struct State(Mutex<(bool, Option<cf::Policy>)>);
+// one for each test, as the policy it publishes (`cf::set_policy`)
+#[cfg(test)]
+thread_local! {
+    static STATE: State = const { State::new() };
+}
+
+fn with_state(f: impl FnOnce(&State)) {
+    #[cfg(not(test))]
+    f(&STATE);
+    #[cfg(test)]
+    STATE.with(f);
+}
+
+struct State(Mutex<(bool, Option<cf::Policy>)>);
 
 impl State {
     const fn new() -> Self {

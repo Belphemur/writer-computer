@@ -1,0 +1,5 @@
+{
+  "binaryPath": "agent.opencode.binary-path",
+  "model": "agent.opencode.model",
+  "effort": "agent.opencode.effort"
+}

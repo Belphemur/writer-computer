@@ -3016,7 +3016,10 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         host_name: "Host".into(),
         device_id: "device-id".into(),
         vault: "vault".into(),
-        features: vec!["code-files".into()],
+        features: crate::features::SHIPPED_HOST_PLAN
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
         safe_mode: false,
         crash_disabled: vec!["gateway".into()],
         agents: vec![HostAgent {
@@ -3043,7 +3046,10 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
     assert_eq!(json["hostName"], "Host");
     assert_eq!(json["deviceId"], "device-id");
     assert_eq!(json["pairedDevices"], 2);
-    assert_eq!(json["features"][0], "code-files");
+    assert_eq!(
+        json["features"],
+        serde_json::json!(crate::features::SHIPPED_HOST_PLAN)
+    );
     assert_eq!(json["safeMode"], false);
     assert_eq!(json["crashDisabled"][0], "gateway");
     assert_eq!(json["agents"][0]["backend"], "claude");

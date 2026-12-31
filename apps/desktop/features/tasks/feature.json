@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Tasks in your notes: dates, priorities and recurrence on task lines, the Tasks page, task bases, quick add, and the writer task commands.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onView:tasks"],
   "memory": {
     "level": "low",

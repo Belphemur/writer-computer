@@ -18,13 +18,14 @@
 //!   claim the watcher's events and apply them after the typing idle (`web/lib/remote-apply.ts`).
 
 use super::runtime::{self, SyncFailure, Vaults};
+use crate::features::scope::FeatureScope;
+use crate::features::{lifecycle, Host};
 use crate::git::sync::{self as engine, Options};
 use crate::git::transport::{Exec, Helper, Kind};
-use crate::git::{self, device, state as local_state};
+use crate::git::{self, device, state as local_state, vouch};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Runtime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -56,28 +57,43 @@ pub fn ready(root: &Path, explicit: bool) -> bool {
             .is_some_and(|r| git::has_remote(&r))
 }
 
-/// The credential helper for this build: Writer's own binary, the keychain service of this app
-/// identifier, the vault's chosen source and the host its token was saved for. `None` when the
-/// binary's path is unknown or Writer has no credential for the vault (no token saved): git then
-/// uses the user's own helpers. Only whether the token is set is read, never its value.
-pub fn helper_for<R: Runtime>(app: &AppHandle<R>, root: &Path) -> Option<Helper> {
-    let token_saved = crate::features::secrets::secret_keys_set(app, runtime::ID)
-        .is_ok_and(|keys| keys.iter().any(|k| k == TOKEN_KEY));
-    Helper::for_vault(
-        root,
-        std::env::current_exe().ok()?,
-        crate::plugin_secrets::PluginSecrets::service_name(&app.config().identifier),
-        token_saved,
-    )
+/// The credential helper for this build: Writer's own binary, the vault's chosen source and the
+/// host its token was saved for. `None` when the binary's path is unknown or Writer has no
+/// credential for the vault (no token saved): git then uses the user's own helpers. Only whether the
+/// token is set is read, never its value.
+pub fn helper_for(host: &dyn Host, root: &Path) -> Option<Helper> {
+    let token_saved = token_saved(host);
+    Helper::for_vault(root, std::env::current_exe().ok()?, token_saved)
+}
+
+/// The running feature's scope, `None` while it is off.
+pub(super) fn scope_of(host: &dyn Host) -> Option<FeatureScope> {
+    let features = host.features()?;
+    lifecycle::scope_of(&features, runtime::ID)
+}
+
+/// Is a token saved for this host? Whether, never what.
+fn token_saved(host: &dyn Host) -> bool {
+    host.secrets().is_some_and(token_in)
+}
+
+/// The same of a store: for the CLI, which has no host.
+pub(super) fn token_in(store: &crate::plugin_secrets::PluginSecrets) -> bool {
+    crate::features::secrets::keys_set(store, runtime::ID)
+        .is_ok_and(|keys| keys.iter().any(|k| k == TOKEN_KEY))
 }
 
 /// The children runner of the running feature (its scope's), `None` while it is off.
-pub fn exec_of<R: Runtime>(app: &AppHandle<R>) -> Option<Exec> {
-    let exec = crate::features::scope_of(app, runtime::ID).map(|s| Exec::new(s.spawner()))?;
+pub fn exec_of(host: &dyn Host) -> Option<Exec> {
+    let exec = Exec::new(scope_of(host)?.spawner())
+        .on(host.features()?.host_kind)
+        .with_vouch_ports(vouch::Ports::of(host));
     // tests never read the user's git configuration (a global `commit.gpgsign` would call the
     // user's signer)
     #[cfg(test)]
-    let exec = exec.with_env(tests_env()).with_path_prefix(tests_path());
+    let exec = exec
+        .with_env(tests_env())
+        .with_path_prefix([fake_git::of(host), tests_path()].concat());
     Some(exec)
 }
 
@@ -129,8 +145,8 @@ pub(super) fn failure(e: &engine::Error) -> SyncFailure {
             offline: false,
             kind: runtime::error_kind(r),
         },
-        engine::Error::Io(_) => SyncFailure {
-            line: "Could not read or write the vault".into(),
+        engine::Error::Io(e) => SyncFailure {
+            line: runtime::io_line(e),
             details: String::new(),
             offline: false,
             kind: Kind::Other.name(),
@@ -142,6 +158,11 @@ pub(super) fn failure(e: &engine::Error) -> SyncFailure {
             kind: Kind::Other.name(),
         },
     }
+}
+
+/// The remote refused the login, or asked for one there is not.
+fn is_auth(e: &engine::Error) -> bool {
+    matches!(e, engine::Error::Transport(t) if t.kind == Kind::Auth)
 }
 
 /// Why a requested sync did not run.
@@ -178,8 +199,8 @@ pub enum Ran {
 /// which, for the callers that must not take a skipped sync for a finished one). The result is
 /// also in the vault's [`SyncRecord`] (`runtime::Vaults::record_of`) and announced with
 /// `git:changed`.
-pub fn run<R: Runtime>(app: &AppHandle<R>, label: &str, mode: Mode) -> Ran {
-    let Some(v) = runtime::vaults(app).filter(|v| !v.stopped()) else {
+pub fn run(host: &dyn Host, label: &str, mode: Mode) -> Ran {
+    let Some(v) = runtime::vaults(host).filter(|v| !v.stopped()) else {
         return Ran::Skipped(Skip::Stopped);
     };
     let Some(root) = v.root_of(label) else {
@@ -191,35 +212,102 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, label: &str, mode: Mode) -> Ran {
     if v.committing_now() || !v.begin_sync(label) {
         return Ran::Skipped(Skip::Busy);
     }
-    let _busy = SyncBusy::new(&v);
-    runtime::announce_changed(app, label);
+    run_started(host, &v, label, &root, mode)
+}
+
+/// [`run`] once the sync has begun: the pending changes, then the engine.
+fn run_started(host: &dyn Host, v: &Vaults, label: &str, root: &Path, mode: Mode) -> Ran {
+    let _busy = SyncBusy::new(v);
+    runtime::announce_changed(host, label);
     let started = Instant::now();
     // step 1: the pending changes
     // (not while a failed signature holds the commits: the sync then goes on with what is made)
     if !v.held(label) {
         let budget = (mode == Mode::Close).then_some(CLOSE_BUDGET);
-        let _ = runtime::commit_user_unchecked(app, &v, label, budget);
+        let _ = runtime::commit_user_unchecked(host, v, label, budget);
     }
-    let Some(mut exec) = exec_of(app) else {
+    let deadline = (mode == Mode::Close).then_some(started + CLOSE_BUDGET);
+    run_begun(host, v, label, root, deadline, &engine::sync)
+}
+
+/// Brings the remote's history into the empty vault of a headless host (`git::host::clone`). The
+/// caller has begun the sync.
+pub(super) fn clone(host: &dyn Host, label: &str) {
+    clone_by(host, label, &git::host::clone);
+}
+
+/// The same for one that a stop of the host cut short; without a network it is tried again later.
+pub(super) fn clone_again(host: &dyn Host, label: &str) {
+    clone_by(host, label, &git::host::clone_again);
+    let Some(v) = runtime::vaults(host).filter(|v| !v.stopped()) else {
+        return;
+    };
+    if v.root_of(label).is_some_and(|r| git::state::cloning(&r)) {
+        v.clone_later(label);
+    }
+}
+
+fn clone_by(host: &dyn Host, label: &str, work: &dyn Fn(&Path, &Options<'_>) -> engine::Outcome) {
+    let Some(v) = runtime::vaults(host).filter(|v| !v.stopped()) else {
+        return;
+    };
+    let Some(root) = v.root_of(label) else { return };
+    let _busy = SyncBusy::new(&v);
+    run_begun(host, &v, label, &root, None, work);
+}
+
+/// "Sync now" of a headless host's control command, whose answer already says that it runs: the caller
+/// has begun it. It ends at once without a remote (a setup that brought none).
+pub(super) fn go_on(host: &dyn Host, label: &str) {
+    let Some(v) = runtime::vaults(host) else {
+        return;
+    };
+    match v.root_of(label).filter(|root| ready(root, true)) {
+        Some(root) => {
+            run_started(host, &v, label, &root, Mode::Manual);
+        }
+        None => ended(host, &v, label),
+    }
+}
+
+/// The sync the caller has begun does not run.
+pub(super) fn ended(host: &dyn Host, v: &Vaults, label: &str) {
+    v.end_sync(label, |_| {});
+    runtime::announce_changed(host, label);
+}
+
+/// One run of the engine (`work`: a sync, or a clone) for a vault whose sync the caller has begun
+/// ([`Vaults::begin_sync`]), and its end: what it did in the log, the record, `git:changed` and
+/// `git.sync-attention`.
+fn run_begun(
+    host: &dyn Host,
+    v: &Vaults,
+    label: &str,
+    root: &Path,
+    deadline: Option<Instant>,
+    work: &dyn Fn(&Path, &Options<'_>) -> engine::Outcome,
+) -> Ran {
+    let started = Instant::now();
+    let Some(mut exec) = exec_of(host) else {
         v.end_sync(label, |_| {});
         return Ran::Skipped(Skip::Stopped);
     };
-    if mode == Mode::Close {
-        exec = exec.with_deadline(started + CLOSE_BUDGET);
+    if let Some(deadline) = deadline {
+        exec = exec.with_deadline(deadline);
     }
-    let helper = helper_for(app, &root);
+    let helper = helper_for(host, root);
     let dev = device::name();
-    runtime::ensure_lfs_installed(app, &v, &root, runtime::lfs_of(app, label, false));
+    runtime::ensure_lfs_installed(host, v, root, runtime::lfs_of(host, label, false));
     // the sync owns the repository for as long as it runs
-    let lock = v.write_lock(&root);
+    let lock = v.write_lock(root);
     let write = std::cell::RefCell::new(lock.lock());
     // large-file transfers run with the lock let go (they only append to the object store)
     let unlock = |f: &mut dyn FnMut()| {
         parking_lot::MutexGuard::unlocked(&mut *write.borrow_mut(), f);
     };
-    let announce = |paths: &[String]| runtime::emit_applying(app, label, paths, false);
-    let outcome = engine::sync(
-        &root,
+    let announce = |paths: &[String]| runtime::emit_applying(host, label, paths, false);
+    let outcome = work(
+        root,
         &Options {
             exec: &exec,
             helper: helper.as_ref(),
@@ -230,18 +318,26 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, label: &str, mode: Mode) -> Ran {
             stamping: crate::note_stamp::Stamping::system(),
         },
     );
-    runtime::emit_applying(app, label, &outcome.report.written, true);
+    runtime::emit_applying(host, label, &outcome.report.written, true);
     let ms = started.elapsed().as_millis();
     let failed = outcome.error.as_ref().map(|e| {
         let mut f = failure(e);
-        // a refused login of a CLI whose saved login expires says what to do about it
-        if matches!(e, engine::Error::Transport(t) if t.kind == Kind::Auth) {
-            if let Some(line) = helper.as_ref().and_then(Helper::sign_in_again) {
-                f.line = line;
+        // a refused login of a CLI whose saved login expires says what to do about it; on a server
+        // there is no other setup git could have used, so without a helper there was no login
+        if is_auth(e) {
+            match helper.as_ref() {
+                Some(h) => f.line = h.sign_in_again().unwrap_or(f.line),
+                None if git::location::hosted(root) => f.line = "This remote needs a token".into(),
+                None => {}
             }
         }
         f
     });
+    // unknown while the remote is out of reach: what was true stays true
+    let needs_login = match &outcome.error {
+        None => false,
+        Some(e) => is_auth(e) || v.record_of(label).needs_login,
+    };
     match &outcome.error {
         None => log::info!(
             target: "git",
@@ -270,9 +366,12 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, label: &str, mode: Mode) -> Ran {
             r.pulled = outcome.report.pulled;
         }
         r.failure = failed;
+        r.needs_login = needs_login;
     });
-    v.identity.forget(&root);
-    runtime::announce_changed(app, label);
+    v.identity.forget(root);
+    drop(write);
+    runtime::attend(host, v, root, needs_login);
+    runtime::announce_changed(host, label);
     Ran::Done(result)
 }
 
@@ -280,14 +379,11 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, label: &str, mode: Mode) -> Ran {
 /// not run is a failed step, never a finished one. An already running sync is not waited for: it
 /// started before the remote and the credential were set, so its outcome is not this one's, and
 /// "try again" is true without any race.
-pub fn first_push<R: Runtime>(
-    app: &AppHandle<R>,
-    label: &str,
-) -> Result<(), git::signin::StepError> {
-    if let Some(v) = runtime::vaults(app) {
-        v.end_sync_record_reset(label);
+pub fn first_push(host: &dyn Host, label: &str) -> Result<(), git::signin::StepError> {
+    if let Some(v) = runtime::vaults(host) {
+        v.start_clean(label);
     }
-    match run(app, label, Mode::Manual) {
+    match run(host, label, Mode::Manual) {
         Ran::Done(Ok(())) => Ok(()),
         Ran::Done(Err(f)) => Err(git::signin::StepError {
             line: f.line,
@@ -321,16 +417,12 @@ impl Drop for SyncBusy<'_> {
 
 /// [`run`] on a thread of the feature's scope; the receiver hears when it is over. `None` while
 /// the feature is off or the thread could not start.
-pub fn spawn<R: Runtime>(
-    app: &AppHandle<R>,
-    label: &str,
-    mode: Mode,
-) -> Option<mpsc::Receiver<()>> {
-    let scope = crate::features::scope_of(app, runtime::ID)?;
+pub fn spawn(host: &dyn Host, label: &str, mode: Mode) -> Option<mpsc::Receiver<()>> {
+    let scope = scope_of(host)?;
     let (tx, rx) = mpsc::channel();
-    let (handle, label) = (app.clone(), label.to_string());
+    let (handle, label) = (host.clone_host(), label.to_string());
     match scope.spawn("git-sync", move |_| {
-        run(&handle, &label, mode);
+        run(&*handle, &label, mode);
         let _ = tx.send(());
     }) {
         Ok(()) => Some(rx),
@@ -344,10 +436,37 @@ pub fn spawn<R: Runtime>(
 /// The sync of a closing window or of the exit: on a scope thread with one deadline for all of
 /// it, waited for [`CLOSE_BUDGET`] plus a grace at most. Past that the caller goes on; the thread
 /// ends at its deadline (or when the scope stops and kills its child).
-pub fn run_bounded<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    if let Some(done) = spawn(app, label, Mode::Close) {
+pub fn run_bounded(host: &dyn Host, label: &str) {
+    if let Some(done) = spawn(host, label, Mode::Close) {
         if done.recv_timeout(CLOSE_BUDGET + CLOSE_GRACE).is_err() {
             log::warn!(target: "git", "git: the sync at close did not finish in time");
         }
+    }
+}
+
+/// The `git` a test's headless host runs instead of the machine's.
+#[cfg(test)]
+pub(crate) mod fake_git {
+    use crate::features::Host;
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    static BINS: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
+
+    /// The host with this data dir finds `git` in `bin` (`None`: the machine's again).
+    pub(crate) fn set(data_dir: PathBuf, bin: Option<PathBuf>) {
+        let mut bins = BINS.lock();
+        let bins = bins.get_or_insert_default();
+        match bin {
+            Some(bin) => bins.insert(data_dir, bin),
+            None => bins.remove(&data_dir),
+        };
+    }
+
+    pub(super) fn of(host: &dyn Host) -> Vec<PathBuf> {
+        let dir = host.app_data_dir().unwrap_or_default();
+        let bins = BINS.lock();
+        bins.iter().filter_map(|b| b.get(&dir)).cloned().collect()
     }
 }

@@ -212,7 +212,6 @@ fn the_sources_are_the_tables_and_the_helper_names_them() {
     let h = Helper {
         exe: PathBuf::from("/opt/Writer"),
         source: Source::Cli(&FJ),
-        service: "svc".into(),
         host: Some("codeberg.org".into()),
     };
     assert_eq!(
@@ -289,7 +288,6 @@ fn the_helper_registration_names_where_the_token_is_never_the_token() {
     let h = Helper {
         exe: PathBuf::from("/Applications/Writer.app/Contents/MacOS/Writer"),
         source: Source::Token,
-        service: "com.writer-computer.plugin-secrets".into(),
         host: Some("github.com".into()),
     };
     let args = h.config_args();
@@ -315,7 +313,6 @@ fn the_helper_registration_names_where_the_token_is_never_the_token() {
     let quoted = Helper {
         exe: PathBuf::from("/Users/o'neil/Writer"),
         source: Source::Cli(&GH),
-        service: "s".into(),
         host: None,
     };
     assert!(quoted.config_args()[3].contains("'/Users/o'\\''neil/Writer'"));
@@ -378,7 +375,6 @@ fn a_planted_token_is_absent_from_argv_details_and_logs() {
     let helper = Helper {
         exe: PathBuf::from("/opt/Writer"),
         source: Source::Token,
-        service: "svc".into(),
         host: Some("localhost:1".into()),
     };
     let exec = Exec::new(Spawner::detached()).with_env(env.clone());
@@ -460,7 +456,6 @@ fn the_users_helpers_never_store_writers_token() {
     let helper = Helper {
         exe: PathBuf::from("/bin/true"),
         source: Source::Token,
-        service: "svc".into(),
         host: Some("example.test".into()),
     };
     approve(&helper.config_args());

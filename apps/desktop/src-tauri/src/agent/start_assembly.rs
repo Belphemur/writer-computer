@@ -2,8 +2,9 @@
 //! `StartParams` used by both the desktop `agent_start` command and tests, installing the
 //! desktop `ChatPort` on the sessions' ports.
 
+use super::cli_launcher::Launcher;
 use super::events::StartSessionRequest;
-use super::ports::{AgentPorts, ChatPort, CredentialsPort, InjectAgentsMd};
+use super::ports::{AgentPorts, ChatPort, InjectAgentsMd};
 use super::project_context::SourceIndex;
 use super::session::{Sink, StartParams};
 use crate::managed_skills::{Bundle, UserSkills};
@@ -16,7 +17,7 @@ pub struct StartInput {
     pub root: PathBuf,
     pub request: StartSessionRequest,
     pub inject_agents_md: InjectAgentsMd,
-    pub cli_dir: Option<PathBuf>,
+    pub cli_dir: Option<Launcher>,
     pub skills_bundle: Option<Bundle>,
     pub user_skills: Option<UserSkills>,
     pub denied_skills: Vec<String>,
@@ -24,8 +25,6 @@ pub struct StartInput {
     pub sink: Sink,
     /// The desktop or a host chat (gateway/control).
     pub origin: crate::agent::session::SessionOrigin,
-    /// Injected credential variables from the host's `CredentialsPort` (empty on desktop).
-    pub credentials: Arc<dyn CredentialsPort>,
     /// The gate's note-exists answer (skips the seed walk for a new chat; C8).
     pub note_exists: Option<bool>,
 }
@@ -37,7 +36,6 @@ pub fn assemble_start(
     input: StartInput,
 ) -> StartParams {
     ports.set_chats(chats);
-    ports.set_credentials(input.credentials);
     StartParams {
         label: input.label,
         root: input.root,
@@ -140,7 +138,6 @@ mod tests {
                 sources: None,
                 sink: Arc::new(|_| {}),
                 origin: crate::agent::session::SessionOrigin::Desktop,
-                credentials: Arc::new(crate::agent::ports::NoCredentials),
                 note_exists: None,
             },
         );
@@ -204,7 +201,6 @@ mod tests {
                 sources: None,
                 sink: Arc::new(|_| {}),
                 origin: crate::agent::session::SessionOrigin::Desktop,
-                credentials: Arc::new(crate::agent::ports::NoCredentials),
                 note_exists: None,
             },
         );

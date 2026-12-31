@@ -37,6 +37,8 @@ use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
 use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
+use crate::features::HostKind;
+use crate::spawn_identity::ChildFiles;
 use crate::version::parse as parse_version;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -61,6 +63,9 @@ pub enum GlobalConfig {
     /// Not loaded: reading it took longer than [`CONFIG_READ_WAIT`] (a server of the user's that
     /// does not start), so this server runs on Writer's configuration alone.
     SkippedSlow,
+    /// Not loaded: on a Writer server the agent writes in its own config folder, and what it puts
+    /// there (a plugin, a permission) would count over Writer's rules at the next start.
+    SkippedOnServer,
 }
 
 impl GlobalConfig {
@@ -183,6 +188,11 @@ impl std::fmt::Display for ServerError {
     }
 }
 
+/// The folder of Writer's OpenCode files, below [`ServerSettings::files`].
+pub const FOLDER: &str = "opencode";
+/// The folder OpenCode keeps in its config home (its own name for it, not Writer's).
+const OPENCODE_CONFIG_FOLDER: &str = "opencode";
+
 /// What a server is started with. The config file is written by [`OpencodeServer::apply_config`]
 /// (the policy builds its text); the config home and the shell wrapper are recreated on every
 /// start.
@@ -192,16 +202,23 @@ pub struct ServerSettings {
     /// The vault root: the server's working directory.
     pub root: PathBuf,
     pub config_file: PathBuf,
-    /// Writer's own empty `XDG_CONFIG_HOME`: `<app data>/opencode/xdg-config`. Only the fallback
-    /// ([`GlobalConfig::SkippedMcpPolicy`]) runs on it (recreated empty for that start); any other
+    /// Writer's own empty `XDG_CONFIG_HOME`: `<files>/opencode/xdg-config`. Only a start without the
+    /// user's config ([`GlobalConfig::is_skipped`]) runs on it (recreated empty for that start); any other
     /// start removes it, which also clears the one the first version kept
     /// (see [`ServerSettings::config_home_is_ours`]).
     pub config_home: PathBuf,
     /// The `SHELL` of the server, so the commands the agent runs do not see the server's own
-    /// settings (see [`shell_wrapper`]): `<app data>/opencode/writer-shell`.
+    /// settings (see [`shell_wrapper`]): `<files>/opencode/writer-shell`.
     pub shell_wrapper: PathBuf,
-    /// The app data directory the config home and the wrapper must live in.
+    /// Where the config, the config home, the wrapper and the plugin must live, and the modes that
+    /// let the server read them: the app data directory, or on a Writer server, where the program
+    /// runs as another user, the folder that user only reads.
+    pub files: ChildFiles,
+    /// The app data directory: the switches that say which tools are in force.
     pub app_data: PathBuf,
+    /// Whose server this is: the tools of its plugin are the ones that host serves, whichever thread
+    /// writes the config.
+    pub host: HostKind,
     pub waits: ServerWaits,
 }
 
@@ -216,14 +233,18 @@ impl ServerSettings {
         self.is_ours(&self.shell_wrapper, SHELL_WRAPPER_NAME)
     }
 
-    /// The file about to be written is Writer's own config: `<app data>/opencode/<name>.json`.
+    /// The file about to be written is Writer's own config: `<files>/opencode/<name>.json`.
     pub fn config_file_is_ours(&self) -> bool {
         self.config_file.extension().is_some_and(|e| e == "json")
-            && self.config_file.parent() == Some(&self.app_data.join("opencode"))
+            && self.config_file.parent() == Some(&self.folder())
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.files.dir().join(FOLDER)
     }
 
     fn is_ours(&self, path: &Path, name: &str) -> bool {
-        path == self.app_data.join("opencode").join(name)
+        path == self.folder().join(name)
     }
 }
 
@@ -258,7 +279,8 @@ const USER_XDG_VAR: &str = "WRITER_USER_XDG_CONFIG_HOME";
 /// `opencode.json` and `.opencode/` switched off, no Claude Code compatibility and no self-update.
 /// The real `HOME` and `XDG_CONFIG_HOME` stay: the user's own OpenCode config loads, held off by
 /// Writer's file (`config::overrides`), and their logins live in OpenCode's data directory.
-/// Only for [`GlobalConfig::SkippedMcpPolicy`] the config home is Writer's empty one.
+/// Where that config is not loaded ([`GlobalConfig::is_skipped`]) the config home is Writer's empty
+/// one.
 ///
 /// `SHELL` is Writer's wrapper ([`shell_wrapper`]); the shell the user had goes to the wrapper
 /// under `WRITER_USER_SHELL`, which gives it back (and the user's `XDG_CONFIG_HOME` under
@@ -359,24 +381,23 @@ fn write_shell_wrapper(settings: &ServerSettings) -> Result<(), ServerError> {
         return Err(failed());
     };
     let text = shell_wrapper();
+    let wrapper_mode = settings.files.program_mode();
     // already there, the same and executable: nothing to write
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let same = std::fs::read_to_string(&settings.shell_wrapper).is_ok_and(|t| t == text)
             && std::fs::metadata(&settings.shell_wrapper)
-                .is_ok_and(|m| m.permissions().mode() & 0o777 == WRAPPER_MODE);
+                .is_ok_and(|m| m.permissions().mode() & 0o777 == wrapper_mode);
         if same {
             return Ok(());
         }
     }
-    std::fs::create_dir_all(dir).map_err(|_| failed())?;
-    // 0700 from creation, before the rename that puts it in place
-    crate::plugins::write_atomic_private(dir, name, text.as_bytes(), WRAPPER_MODE)
+    settings.files.make_folder(dir).map_err(|_| failed())?;
+    // executable from creation, before the rename that puts it in place
+    crate::plugins::write_atomic_mode(dir, name, text.as_bytes(), wrapper_mode)
         .map_err(|_| failed())
 }
-
-const WRAPPER_MODE: u32 = 0o700;
 
 /// What the ready line of `opencode serve` says: `server listening on http://127.0.0.1:<port>`.
 #[derive(Debug, PartialEq, Eq)]
@@ -510,10 +531,10 @@ struct Inner {
     closed: AtomicBool,
     /// The text of the config file as last written and (for a live server) loaded.
     written: Mutex<Option<String>>,
-    /// The text of the plugin's `server.js` the last config write decided (Writer's chat-bound
-    /// tools, `plugin_tools`); `None` while the config has no Writer MCP server to pair it with.
-    /// What the check right before a start puts back.
-    plugin: Mutex<Option<String>>,
+    /// The plugin the last config write decided (Writer's chat-bound tools, `plugin_tools`); `None`
+    /// while the config has no Writer MCP server to pair it with. What the check right before a
+    /// start puts back.
+    plugin: Mutex<Option<Plugin>>,
     /// The document the callers built (the config of the adapter and the vault): the overrides
     /// go on top of it at every write, so a switch can be put in force without rebuilding it.
     base: Mutex<Option<Value>>,
@@ -549,6 +570,14 @@ struct Inner {
     on_up: Mutex<Option<UpHook>>,
     /// Told when the server says its models changed (`model.updated`).
     on_models: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+#[derive(Clone)]
+struct Plugin {
+    /// The whole of its `server.js`.
+    text: String,
+    /// It declares tools, so it needs the key of their route.
+    has_tools: bool,
 }
 
 /// What runs when a start succeeded, with the server's client.
@@ -716,7 +745,11 @@ impl OpencodeServer {
     }
 
     fn start(&self) -> Result<Connection, ServerError> {
-        let mode = (*self.inner.skip_global.lock()).unwrap_or(GlobalConfig::Loaded);
+        let own = match self.inner.settings.files.for_another_user() {
+            true => GlobalConfig::SkippedOnServer,
+            false => GlobalConfig::Loaded,
+        };
+        let mode = (*self.inner.skip_global.lock()).unwrap_or(own);
         self.start_in(mode)
     }
 
@@ -729,7 +762,7 @@ impl OpencodeServer {
         // whenever a plugin is declared: a start whose config names no plugin yet still has its
         // key ready for the write that declares one later. In no process's environment.
         *inner.tool_key.lock() = Some(crate::agent::tool_keys::random_key());
-        // the config home is Writer's, empty, for the fallback alone; any other start removes it
+        // the config home is Writer's, empty, for a start without the user's config; any other start removes it
         // (the first version kept one for every start). Never a folder that is not Writer's own
         if !inner.settings.config_home_is_ours() {
             return Err(ServerError::Failed(
@@ -738,9 +771,20 @@ impl OpencodeServer {
         }
         let _ = std::fs::remove_dir_all(&inner.settings.config_home);
         if mode.is_skipped() {
-            std::fs::create_dir_all(&inner.settings.config_home).map_err(|_| {
-                ServerError::Failed("OpenCode's config folder could not be made".into())
-            })?;
+            let files = &inner.settings.files;
+            let home = &inner.settings.config_home;
+            files
+                .make_folder(&inner.settings.folder())
+                .and_then(|()| files.make_folder(home))
+                // OpenCode makes its folder in its config home; a program of another user may not,
+                // and finds it made
+                .and_then(|()| match files.for_another_user() {
+                    true => files.make_folder(&home.join(OPENCODE_CONFIG_FOLDER)),
+                    false => Ok(()),
+                })
+                .map_err(|_| {
+                    ServerError::Failed("OpenCode's config folder could not be made".into())
+                })?;
         }
         write_shell_wrapper(&inner.settings)?;
         // the deny-all policies are on disk before the first call that boots the location, which
@@ -1078,10 +1122,10 @@ impl OpencodeServer {
                 "OpenCode's config path is not Writer's".into(),
             ));
         };
-        std::fs::create_dir_all(dir).map_err(|_| {
+        settings.files.make_folder(dir).map_err(|_| {
             ServerError::Failed("OpenCode's config folder could not be made".into())
         })?;
-        crate::plugins::write_atomic_private(dir, name, text.as_bytes(), 0o600)
+        crate::plugins::write_atomic_mode(dir, name, text.as_bytes(), settings.files.file_mode())
             .map_err(|_| ServerError::Failed("OpenCode's config could not be written".into()))?;
         *inner.expect.lock() = Expectation::of(&doc);
         // a server that is up has read the old file
@@ -1148,11 +1192,11 @@ impl OpencodeServer {
     }
 
     /// Names Writer's plugin in `doc` (`plugins`), with a reload key from its text so a change of the tools
-    /// in force changes the config and the server reads it again; returns that text. The plugin goes
+    /// in force changes the config and the server reads it again; returns it. The plugin goes
     /// with Writer's MCP server (it is that server's other half: the chat-bound tools it leaves
     /// out); a config without one has neither. The launcher and the vault are the ones the server
     /// entry starts.
-    fn declare_plugin(&self, doc: &mut Value) -> Option<String> {
+    fn declare_plugin(&self, doc: &mut Value) -> Option<Plugin> {
         let entry = &doc["mcp"]["servers"][crate::cli::mcp::SERVER_NAME];
         let launcher = entry["command"].as_array()?.first()?.as_str()?;
         // the launcher and its `vault=<root>`: what every `writer` command of the plugin starts with
@@ -1167,6 +1211,12 @@ impl OpencodeServer {
         let settings = &self.inner.settings;
         let mut env = crate::cli::Env::system();
         env.app_data_dir = Some(settings.app_data.clone());
+        env.host = settings.host;
+        let _ = env.mcp.set(crate::cli::AgentCall {
+            native_chat_bound: true,
+            ..Default::default()
+        });
+        let tools = plugin_tools::entries(&env);
         let key_file = plugin_tools::dir_of(&settings.config_file).join(plugin_tools::KEY_FILE);
         // the tools the hooks are for come from OpenCode's tool table, never a name here
         use crate::agent::tool_table::Role;
@@ -1176,7 +1226,7 @@ impl OpencodeServer {
             codemode: table.name_of(Role::Codemode).unwrap_or("execute"),
             edit: table.name_of(Role::Replace).unwrap_or("edit"),
         };
-        let text = plugin_tools::render(prefix, &plugin_tools::entries(&env), &key_file, &names);
+        let text = plugin_tools::render(prefix, &tools, &key_file, &names);
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},
@@ -1188,7 +1238,10 @@ impl OpencodeServer {
         if let Some(list) = list.as_array_mut() {
             list.push(entry);
         }
-        Some(text)
+        Some(Plugin {
+            text,
+            has_tools: !tools.is_empty(),
+        })
     }
 
     /// Puts the plugin folder right: its one file is what the last config write decided, and nothing
@@ -1204,16 +1257,17 @@ impl OpencodeServer {
     /// [`OpencodeServer::verify_plugin`]'s check: `true` when the folder had to be put right.
     fn plugin_put_right(&self) -> Result<bool, ServerError> {
         let settings = &self.inner.settings;
-        let Some(text) = self.inner.plugin.lock().clone() else {
+        let Some(plugin) = self.inner.plugin.lock().clone() else {
             return Ok(false);
         };
         let dir = plugin_tools::dir_of(&settings.config_file);
-        let fixed = plugin_tools::ensure(&dir, &settings.app_data, &text)
+        let fixed = plugin_tools::ensure(&dir, &settings.files, &plugin.text)
             .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
         // the key is this start's, not whatever file an earlier start left: a config write can
         // declare the plugin after the process is up (the chat's entry arrives with its session),
         // and then the folder is already right but the old key still names a server that is gone
-        if let Some(key) = self.inner.tool_key.lock().clone() {
+        let key = self.inner.tool_key.lock().clone();
+        if let Some(key) = key.filter(|_| plugin.has_tools) {
             plugin_tools::write_key(&dir, &key)
                 .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
         }
@@ -1868,6 +1922,11 @@ impl ChildProcess {
 
 impl Launcher for ProcessLauncher {
     fn launch(&self, spec: &LaunchSpec) -> Result<Arc<dyn Process>, LaunchError> {
+        // no test starts the OpenCode of the machine it runs on, with its user's login
+        #[cfg(test)]
+        if !super::server_tests::is_a_tests_own(&spec.program) {
+            return Err(LaunchError::NotFound);
+        }
         let program_name = spec
             .program
             .file_name()

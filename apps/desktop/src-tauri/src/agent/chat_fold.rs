@@ -880,6 +880,10 @@ pub fn session_changes_files(s: &SessionChangesState) -> Vec<FileChangeSummary> 
 pub struct AgentBackends {
     pub default_backend_id: String,
     pub session_backend_ids: Vec<String>,
+    /// The backends whose blank model is the program's own default.
+    pub own_default_model_ids: Vec<String>,
+    /// The settings of the built-in backend.
+    pub claude_keys: super::backend::SettingKeys,
 }
 
 impl AgentBackends {
@@ -889,7 +893,7 @@ impl AgentBackends {
     }
 }
 
-fn agent_backends() -> &'static AgentBackends {
+pub(super) fn agent_backends() -> &'static AgentBackends {
     static BACKENDS: LazyLock<AgentBackends> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../shared/agent-backends.json"))
             .expect("shared/agent-backends.json is valid")

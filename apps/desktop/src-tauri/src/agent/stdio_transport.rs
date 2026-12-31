@@ -1093,15 +1093,10 @@ impl StdioTransport {
             .as_ref()
             .filter(|w| w.in_band())
             .and_then(|w| w.chat.as_ref())
-            .zip(
-                launch
-                    .cli_dir
-                    .as_deref()
-                    .and_then(super::route_memory::dir_of),
-            )
-            .map(|(chat, app_data)| InBand {
+            .zip(launch.cli_dir.as_ref())
+            .map(|(chat, launcher)| InBand {
                 chat: chat.id.clone(),
-                app_data: app_data.to_path_buf(),
+                app_data: launcher.app_data.clone(),
             });
         // the hook is how the gate reaches a call in every permission mode: a CLI older than the
         // verified one is not asked for it, and the deny patterns stay as the only guard
@@ -1141,17 +1136,17 @@ impl StdioTransport {
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held
         let mut env = env::with_memory_mode(
-            env::current_with(
-                self.spawner.identity().as_deref(),
+            // `writer` is on the PATH: it reaches this chat's vault from any folder
+            env::for_chat(
+                &self.spawner,
                 &launch.injected_env,
-                launch.cli_dir.as_deref(),
+                launch.cli_dir.as_ref().map(|l| l.dir.as_path()),
+                &self.root,
             ),
             launch.settings.memory,
         );
         if launch.cli_dir.is_some() {
-            // `writer` is on the PATH: it reaches this chat's vault from any folder
-            env = env::with_vault(env, &self.root);
-            // and this chat: the shell route of Writer's tools (ADR 2026-12-02) when its MCP server
+            // and `writer` reaches this chat: the shell route of Writer's tools (ADR 2026-12-02) when its MCP server
             // is not connected
             if let Some(chat) = launch.mcp.as_ref().and_then(|m| m.chat.as_ref()) {
                 env = env::with_chat_vars(env, &chat.id, &chat.keys.shell);

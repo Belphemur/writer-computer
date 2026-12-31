@@ -126,6 +126,15 @@ fn log_text(data: &Path) -> String {
         .join("\n")
 }
 
+/// A skill of the current bundle in the data dir of a bare host: the pointer is written last.
+fn bundled_skill(data: &Path) -> Option<PathBuf> {
+    let parent = data.join("agent-skills");
+    let pointer = std::fs::read(parent.join("writer-current.json")).ok()?;
+    let pointer: Value = serde_json::from_slice(&pointer).ok()?;
+    let folder = parent.join(pointer["folder"].as_str()?);
+    Some(folder.join("skills/writer-cli/SKILL.md"))
+}
+
 #[test]
 fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
     let fx = fixture();
@@ -263,10 +272,10 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
         .expect("the host log file");
     let log_mode = std::fs::metadata(&log_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(log_mode, 0o600, "the host log file is 0600");
-    assert!(
-        !fx.data.join("agent-skills").exists(),
-        "phase 2 writes no skills bundle under the data dir"
-    );
+    // a bare host's agents run as its own user: Writer's skills are in its data dir, as on the desktop
+    wait_for(Duration::from_secs(10), "the skills bundle", || {
+        bundled_skill(&fx.data).is_some_and(|f| f.is_file())
+    });
 
     wait_for(Duration::from_secs(5), "the serve log line", || {
         log_text(&fx.data).contains("writer serve")
@@ -306,7 +315,10 @@ fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
 
     let logs = log_text(&fx.data);
     assert!(logs.contains("writer serve exited"), "{logs}");
-    assert!(!fx.data.join("agent-skills").exists());
+    assert!(
+        bundled_skill(&fx.data).is_some_and(|f| f.is_file()),
+        "the bundle is whole after the stop"
+    );
     assert!(
         fx.home_entries().is_empty(),
         "nothing under HOME after the whole cycle: {:?}",
@@ -435,10 +447,11 @@ fn writer_serve_redacts_vault_paths_in_debug_logs() {
         .unwrap();
     wait_health_open(&fx, &mut child);
     // A watcher debug line names the changed note's absolute path; written repeatedly until the
-    // watcher is installed so the test does not depend on the bootstrap timing.
+    // watcher is installed so the test does not depend on the bootstrap timing. (Another file's event
+    // may come first: macOS tells of the ones made just before the watch.)
     let probe = fx.vault.join("redaction-probe.md");
     let start = Instant::now();
-    while !log_text(&fx.data).contains("fs:file-changed") {
+    while !log_text(&fx.data).contains("redaction-probe.md") {
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "timed out waiting for the watcher debug log"

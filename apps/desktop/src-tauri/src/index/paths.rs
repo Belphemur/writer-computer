@@ -2,6 +2,7 @@
 
 use rusqlite::types::Value as SqlValue;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Release bundle identifier (`tauri.conf.json`). The `writer` CLI derives the
@@ -47,11 +48,14 @@ pub fn under_folder_sql(col: &str, folder: &str) -> (String, Vec<SqlValue>) {
 /// The platform app data directory for `identifier`, mirroring Tauri's
 /// `app_data_dir()` (`data_dir()/identifier`) without a Tauri handle.
 pub fn platform_app_data_dir(identifier: &str) -> Result<PathBuf, String> {
-    let var = |name: &str| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
+    platform_dir_from(identifier, &|k| std::env::var_os(k))
+}
+
+fn platform_dir_from(
+    identifier: &str,
+    var: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, String> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
         var("HOME")
             .map(|h| h.join("Library").join("Application Support"))
@@ -89,10 +93,17 @@ pub(crate) fn app_data_dir() -> Option<PathBuf> {
 /// App data directory for the headless CLI: `WRITER_INDEX_DIR` if set, else the
 /// release identifier's platform directory.
 pub fn cli_app_data_dir() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os(INDEX_DIR_ENV).filter(|v| !v.is_empty()) {
+    cli_app_data_dir_from(&|k| std::env::var_os(k))
+}
+
+/// [`cli_app_data_dir`] of a process whose environment is `var`.
+pub(crate) fn cli_app_data_dir_from(
+    var: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = var(INDEX_DIR_ENV).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
-    platform_app_data_dir(RELEASE_IDENTIFIER)
+    platform_dir_from(RELEASE_IDENTIFIER, var)
 }
 
 /// Is this vault-relative path covered by the index? Everything except hidden

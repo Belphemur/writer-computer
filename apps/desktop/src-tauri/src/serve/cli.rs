@@ -8,7 +8,7 @@ use crate::control::commands::ControlHost;
 use crate::control::identity as control_identity;
 use crate::control::pairing as control_pairing;
 use crate::control::server::{ControlServer, ServerLimits};
-use crate::features::{Features, HostKind};
+use crate::features::HostKind;
 use crate::plugin_secrets::PluginSecrets;
 use crate::serve::health::{self, HealthHandle, HealthReporter, Vault, VAULT_MISSING};
 use crate::serve::secrets::FileBackend;
@@ -223,13 +223,6 @@ pub fn run(argv: &[OsString], cwd: &Path) -> ExitCode {
         },
         Mode::Serve(options) => serve(options),
     }
-}
-
-/// The secret names (`features.<id>.<key>`) declared by the built-in features that are live on
-/// this host (`SPECs/server-mode-spec.md` §4.3): the allowlist of the control `secrets.*`
-/// commands. Delegates to the one manifest walk in `features::secrets`.
-pub(crate) fn declared_host_secrets(host: &dyn crate::features::host::Host) -> Vec<String> {
-    crate::features::secrets::declared_host_keys(host)
 }
 
 /// `writer serve pair --data-dir <dir>`: ensure the data dir, load or generate the host's control
@@ -516,7 +509,6 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         }
     };
     crate::logging::apply_level_setting(crate::logging::level_setting(&settings).as_deref());
-    crate::features::apply_settings_host(&settings);
     let boot = crate::features::boot(&options.data_dir, &mut settings);
     // The host has no OS keychain: one file-backed store under the private data dir backs
     // `PluginSecrets` for the agent ports and the control `secrets.*`/`credentials.*` commands.
@@ -530,16 +522,12 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         };
     // before a vault opens; a start that was refused above changes nothing in this process
     crate::agent::vault_identity::use_data_dir(&options.data_dir);
-    let features = Arc::new(Features::new(
-        boot,
-        crate::features::registry().to_vec(),
-        HostKind::Host,
-    ));
-    if let Some(line) = features.containment.recovery().notice() {
-        eprintln!("writer serve: {line}");
-    }
-    host.set_features(Arc::clone(&features));
-    host.with_settings(|settings| crate::features::install_roots(&host, &features, settings));
+    // the temp folders of chats that an earlier start did not get to close
+    crate::pysandbox::chat_tmp::sweep_in_background(&options.data_dir);
+    let features = match host.start_features(boot) {
+        Ok(features) => features,
+        Err(why) => return refuse(options, Some(&host), &why),
+    };
 
     // The control identity (self-signed TLS pair + hostId) exists from first start; a partial or
     // corrupt pair is an error, never a silent rotation.
@@ -558,12 +546,10 @@ fn run_host(options: &ServeOptions) -> ExitCode {
     let ready_at = Instant::now() + READY_AFTER;
 
     // The control listener starts after the features and the workspace, before health reports it.
-    let declared_secrets = declared_host_secrets(&host);
-    let control_host = Arc::new(ControlHost::new(
+    let control_host = Arc::new(ControlHost::over(
         Arc::new(host.clone()),
         options.data_dir.clone(),
         vault.clone(),
-        declared_secrets,
     ));
     control_host.set_ask_hub(host.ask_hub());
     let server = match ControlServer::bind(

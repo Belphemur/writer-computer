@@ -2489,6 +2489,39 @@ mod fake {
         drop(servers);
     }
 
+    /// The install trusts the certificates the machine chose for uv (the server image: the system's);
+    /// an index URL, which can hold a password, stays out, and the script sees neither.
+    #[test]
+    fn an_install_uses_the_certificate_store_chosen_for_uv() {
+        let rig = Rig::new();
+        let (inner, _) = fake_uv(&rig);
+        let seen = rig.tools.path().join("env.log");
+        let uv = executable(
+            rig.tools.path(),
+            "uv-env",
+            &format!("env >> {}\nexec {} \"$@\"", seen.display(), inner.display()),
+        );
+        let find = move |n: &str| (n == "uv").then(|| uv.clone());
+        let sb = Recording::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.env.extend([
+            ("UV_TLS_CA_STORE".into(), "system".into()),
+            (
+                "UV_INDEX_URL".into(),
+                "https://u:p@index.test/simple".into(),
+            ),
+        ]);
+        let req = Request {
+            dependencies: "requests".into(),
+            ..request("env")
+        };
+        let r = run(&ctx, &req).unwrap();
+        let installs = fs::read_to_string(&seen).unwrap();
+        assert_eq!(installs.matches("UV_TLS_CA_STORE=system\n").count(), 2);
+        assert!(!installs.contains("UV_INDEX_URL"), "{installs}");
+        assert!(!r.stdout.contains("UV_"), "{}", r.stdout);
+    }
+
     #[test]
     fn with_uv_the_environment_is_built_once_with_wheels_only_and_reused() {
         let rig = Rig::new();
@@ -2704,16 +2737,13 @@ mod real {
     }
 
     fn run_real(rig: &Rig, code: &str, network: bool) -> Option<Report> {
-        let (sb, py) = (sandbox()?, python()?);
+        run_real_with(python()?, rig, code, network)
+    }
+
+    fn run_real_with(py: PathBuf, rig: &Rig, code: &str, network: bool) -> Option<Report> {
+        let (sb, binary) = (sandbox()?, Some(py.clone()));
         let only_python = move |n: &str| (n == "python3").then(|| py.clone());
-        let ctx = rig.context(
-            sb.as_ref(),
-            &only_python,
-            Settings {
-                binary: python(),
-                network,
-            },
-        );
+        let ctx = rig.context(sb.as_ref(), &only_python, Settings { binary, network });
         Some(run(&ctx, &request(code)).unwrap())
     }
 
@@ -4559,16 +4589,18 @@ attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
     #[cfg(target_os = "macos")]
     #[test]
     fn real_online_run_with_homebrew_python_has_its_ca_certificates() {
-        let homebrew = python()
-            .and_then(|p| p.canonicalize().ok())
-            .is_some_and(|p| p.starts_with("/opt/homebrew"));
-        if sandbox().is_none() || !homebrew {
-            eprintln!("skipped: no sandbox, or python3 is not from Homebrew");
+        // by its name: the first `python3` found may be Apple's
+        let homebrew = PathBuf::from("/opt/homebrew/bin/python3");
+        if sandbox().is_none() || !homebrew.exists() {
+            eprintln!("skipped: no sandbox, or no python3 from Homebrew");
             return;
         }
-        let r = run_real(
+        let r = run_real_with(
+            homebrew,
             &Rig::new(),
-            "import ssl; print('CA', ssl.create_default_context().cert_store_stats()['x509_ca'])",
+            "import ssl, sys\n\
+             print('CA', ssl.create_default_context().cert_store_stats()['x509_ca'])\n\
+             print(ssl.OPENSSL_VERSION, ssl.get_default_verify_paths().openssl_cafile, file=sys.stderr)",
             true,
         )
         .unwrap();

@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Charts in .chart files, fed by a view of a base or a table in a note: a chart tab, charts embedded in notes, images, and agent commands (writer chart:*) with the writer-charts skill.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onFileKind:chart"],
   "memory": {
     "level": "medium",

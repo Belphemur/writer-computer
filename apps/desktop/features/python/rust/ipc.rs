@@ -539,6 +539,7 @@ impl Approver for AppApprover {
                 *self.parked.lock().unwrap_or_else(|p| p.into_inner()) = Some(waiter);
                 Err(Denied::Waiting)
             }
+            Err(why) if why == crate::ipc::NO_CARDS_TEXT => Err(Denied::Refused(why)),
             Err(_) => Err(app_run::unavailable("run_python")),
         }
     }

@@ -51,7 +51,6 @@ fn helper(exe: &Path) -> Helper {
     Helper {
         exe: exe.to_path_buf(),
         source: Source::Token,
-        service: "svc".into(),
         host: Some("github.com".into()),
     }
 }
@@ -770,8 +769,7 @@ fn an_effective_url_that_is_not_https_gets_no_helper_no_vouch_and_no_refusal() {
         out.stdout
     );
     // and `for_vault` registers no helper for the ssh remote
-    let none =
-        crate::git::transport::Helper::for_vault(&ssh, "/opt/Writer".into(), "svc".into(), true);
+    let none = crate::git::transport::Helper::for_vault(&ssh, "/opt/Writer".into(), true);
     assert!(none.is_none());
 }
 
@@ -1036,7 +1034,7 @@ fn a_config_written_after_the_check_is_caught_at_answer_time() {
     let helper = helper(&tmp.path().join("Writer"));
     std::fs::write(&helper.exe, "x").unwrap();
     let exec = vouched_exec(tmp.path(), tmp.path());
-    let (listing, watched) = exec.read_config(&repo, &helper).unwrap().unwrap();
+    let (listing, watched) = exec.read_config(&repo, Some(&helper)).unwrap().unwrap();
     assert!(listing.contains("remote.origin.url"));
     assert!(
         watched.len() >= 3,
@@ -1106,7 +1104,7 @@ fn an_oversized_config_listing_refuses() {
     // the same repository under the default cap is read whole
     let exec = vouched_exec(tmp.path(), tmp.path());
     assert!(exec
-        .read_config(&repo, &this_binary_helper())
+        .read_config(&repo, Some(&this_binary_helper()))
         .unwrap()
         .is_ok());
 }

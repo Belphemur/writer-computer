@@ -13,6 +13,7 @@
 use super::args::{Args, Invocation};
 use super::registry::{self, CommandSpec};
 use super::{execute_invocation, feature_off, CliError, Ctx, Env, EXIT_OK};
+use crate::features::HostKind;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -40,6 +41,18 @@ pub const NATIVE_CHAT_BOUND: &str = "chat-bound";
 /// The variable that says the backend serves the chat-bound tools itself (set by Writer in the
 /// server's environment for OpenCode; the server's arguments are the same for every backend).
 pub const NATIVE_ENV: &str = "WRITER_MCP_NATIVE";
+/// Why a call of such a tool is refused where [`cut_off`].
+pub(super) const CUT_OFF: &str = "not available to this agent on a Writer server: don't retry";
+
+/// Are the chat-bound tools out of reach here? A backend that serves them itself (`native`) asks the
+/// running app over its socket, and a Writer server opens none its agents can reach (ADR 2026-12-30,
+/// addendum 2). They are then not offered, what the features say about them is not said
+/// (`features::guidance` is all about them), and a call answers [`CUT_OFF`]. The one rule; Claude's
+/// tools are answered in the host itself and are not affected.
+pub fn cut_off(host: HostKind, native: bool) -> bool {
+    native && host == HostKind::Host
+}
+
 /// The largest message the loop accepts, in bytes (a tool call carrying a whole note fits).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most bytes of a tool's text one result carries; the rest is cut with a note.
@@ -392,6 +405,14 @@ fn tool_spec(env: &Env, name: &str) -> Option<&'static CommandSpec> {
     tool_specs(env).into_iter().find(|c| tool_name(c) == name)
 }
 
+/// Why no tool `name` is served although a command makes one: its gate's reason ([`feature_off`]),
+/// the one the shell command answers. `None` for a name that is no tool at all.
+fn gated(env: &Env, name: &str) -> Option<String> {
+    registry::commands()
+        .filter(|c| is_tool(c) && tool_name(c) == name)
+        .find_map(|c| feature_off(c, env))
+}
+
 /// Is `message` a notification ([`handle`] answers none, and runs nothing for it)?
 pub fn is_notification(message: &Value) -> bool {
     message
@@ -499,7 +520,9 @@ fn guidance_text_of(
     env: &Env,
 ) -> Option<String> {
     let dir = env.data_dir().ok()?;
-    crate::features::guidance::collect(features, &dir, &mcp_finder(env)).text()
+    crate::features::guidance::collect(features, &dir, &mcp_finder(env))
+        .for_agent(env.cut_off())
+        .text()
 }
 
 /// How a tool looks a program up. In the `writer` process: over this process's own PATH (already
@@ -552,8 +575,10 @@ fn tools_call(
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
-    let spec =
-        tool_spec(env, name).ok_or_else(|| (INVALID_PARAMS, format!("unknown tool: {name}")))?;
+    let spec = tool_spec(env, name).ok_or_else(|| {
+        let why = gated(env, name).unwrap_or_else(|| format!("unknown tool: {name}"));
+        (INVALID_PARAMS, why)
+    })?;
     let empty = Map::new();
     let arguments = match params.and_then(|p| p.get("arguments")) {
         None | Some(Value::Null) => &empty,
@@ -687,20 +712,25 @@ pub fn run_tool(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
         return Err(CliError::Usage("call must not be empty".into()));
     }
     let name = args.require("name")?;
-    let spec = chat_bound_tool_specs(ctx.env)
-        .into_iter()
-        .find(|c| tool_name(c) == name)
-        .ok_or_else(|| CliError::fail(format!("{name} is not a tool of the agent's plugin")))?;
-    let arguments = match args.get("arguments").map(serde_json::from_str::<Value>) {
-        None => Map::new(),
-        Some(Ok(Value::Object(m))) => m,
-        Some(_) => return Err(CliError::Usage("arguments must be a JSON object".into())),
-    };
     // the app recomputes what this call is from the request itself (D6): it sends only the id
     let _ = ctx
         .env
         .mcp
         .set(super::AgentCall::from_process(Some(session.to_string())).with_call(call));
+    let spec = chat_bound_tool_specs(ctx.env)
+        .into_iter()
+        .find(|c| tool_name(c) == name)
+        .ok_or_else(|| {
+            CliError::fail(
+                gated(ctx.env, name)
+                    .unwrap_or_else(|| format!("{name} is not a tool of the agent's plugin")),
+            )
+        })?;
+    let arguments = match args.get("arguments").map(serde_json::from_str::<Value>) {
+        None => Map::new(),
+        Some(Ok(Value::Object(m))) => m,
+        Some(_) => return Err(CliError::Usage("arguments must be a JSON object".into())),
+    };
     let vault = ctx.root()?.to_string_lossy().into_owned();
     let result = call_result(spec, &arguments, ctx.cwd(), ctx.env, &vault);
     let text = result["content"]
@@ -740,7 +770,6 @@ pub fn run(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::HostKind;
     use std::io::Cursor;
     use tempfile::TempDir;
 
@@ -1010,6 +1039,14 @@ mod tests {
         assert!(!Env::system().in_app());
     }
 
+    /// The tools of the commands a window draws for (`cmd_render::needs_window`).
+    const WINDOW_TOOLS: [&str; 4] = [
+        "chart_preview",
+        "chart_export",
+        "excalidraw_preview",
+        "excalidraw_export",
+    ];
+
     /// Spec 2.2: on a headless host a feature the host does not run serves nothing, by any route:
     /// no tool in the list (in-band and stdio), the call and the shell command refused and never
     /// run. Its switch is on throughout. On the desktop every one of them stays.
@@ -1045,69 +1082,105 @@ mod tests {
         };
         let desktop = listed(&in_band(HostKind::Desktop));
         let host = listed(&in_band(HostKind::Host));
+        // the version history is in the host's own folder, out of reach of the agent's shell
+        let in_shell = |n: &&String| !n.starts_with("git_");
         assert_eq!(
-            host,
+            host.iter().filter(in_shell).cloned().collect::<Vec<_>>(),
             listed(&shell(HostKind::Host)),
             "one gate, both routes"
         );
+        assert!(host.iter().any(|n| n == "git_log"));
         // the tools the desktop lists and the host must not, by name
-        let gone: Vec<String> = registry()
+        let not_here: Vec<_> = registry()
             .iter()
             .flat_map(|x: &&'static dyn Feature| x.cli_commands())
             .filter(|c| c.feature.is_some_and(|id| !runs(id)))
-            .map(tool_name)
             .collect();
-        for name in [
-            "base_query",
-            "chart_create",
-            "git_log",
-            "run_python",
-            "temp_read",
-        ] {
-            assert!(gone.iter().any(|g| g == name), "{name} is in {gone:?}");
-        }
+        let gone: Vec<String> = not_here.iter().map(|c| tool_name(c)).collect();
         assert!(!host.iter().any(|n| gone.contains(n)), "{host:?}");
-        let kept: Vec<_> = desktop.iter().filter(|n| !gone.contains(n)).collect();
+        // nor the ones that need a window, of the features it does run
+        let kept: Vec<_> = desktop
+            .iter()
+            .filter(|n| !gone.contains(n) && !WINDOW_TOOLS.contains(&n.as_str()))
+            .collect();
+        assert_eq!(
+            desktop
+                .iter()
+                .filter(|n| WINDOW_TOOLS.contains(&n.as_str()))
+                .count(),
+            WINDOW_TOOLS.len(),
+            "the desktop serves them"
+        );
         assert_eq!(
             host.iter().collect::<Vec<_>>(),
             kept,
             "and nothing else went"
         );
-        assert!(host.iter().any(|n| n == "read") && host.iter().any(|n| n == "search"));
+        for name in [
+            "read",
+            "search",
+            "base_query",
+            "dql",
+            "chart_data",
+            "excalidraw_read",
+            "task_add",
+            "lint",
+            "check",
+            "icon_set",
+            "temp_read",
+            "skill_list",
+            "run_python",
+        ] {
+            assert!(host.iter().any(|n| n == name), "{name} is in {host:?}");
+        }
         for spec in registry().iter().flat_map(|x| x.cli_commands()) {
             assert_eq!(
                 feature_off(spec, &shell(HostKind::Host)).is_some(),
-                spec.feature.is_some_and(|id| !runs(id)),
+                spec.feature.is_some_and(|id| !runs(id) || id == "git")
+                    || WINDOW_TOOLS.contains(&tool_name(spec).as_str())
+                    // a tool this machine cannot serve at all (no sandbox) is not there either
+                    || feature_off(spec, &shell(HostKind::Desktop)).is_some(),
                 "{}",
                 spec.name
             );
         }
-        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"git_log","arguments":{}}});
-        let reply =
-            handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
-        let text = reply.to_string();
-        assert!(
-            text.contains("Writer server") || text.contains("error"),
-            "{text}"
+        for spec in not_here {
+            let why = format!(
+                "{}: the {} feature does not run on a Writer server",
+                spec.name,
+                spec.feature.unwrap()
+            );
+            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":tool_name(spec),"arguments":{}}});
+            let reply =
+                handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
+            assert_eq!(reply["error"], json!({"code":INVALID_PARAMS,"message":why}));
+            let out = crate::cli::execute(
+                &[format!("vault={vault}"), spec.name.into()],
+                f.vault.path(),
+                &shell(HostKind::Host),
+            );
+            assert_eq!(out.code, crate::cli::EXIT_FAIL);
+            assert!(out.stderr.contains(&why), "{}", out.stderr);
+        }
+        // today no such feature has a command, so the rule is shown on a made-up one of `graph`
+        assert!(!runs("graph"));
+        let window_only = crate::cli::registry::CommandSpec {
+            feature: Some("graph"),
+            ..*crate::cli::registry::find("read").unwrap()
+        };
+        let why = feature_off(&window_only, &shell(HostKind::Host));
+        assert_eq!(
+            why.as_deref(),
+            Some("read: the graph feature does not run on a Writer server")
         );
-        let out = crate::cli::execute(
-            &[format!("vault={vault}"), "git:log".into()],
-            f.vault.path(),
-            &shell(HostKind::Host),
-        );
-        assert_eq!(out.code, crate::cli::EXIT_FAIL);
-        assert!(
-            out.stderr.contains("does not run on a Writer server"),
-            "{}",
-            out.stderr
-        );
+        assert_eq!(feature_off(&window_only, &shell(HostKind::Desktop)), None);
         // the process itself knows what it is: an environment built from nothing follows it
         let _host = crate::features::HostGuard::host();
         assert_eq!(Env::system().host, HostKind::Host);
         assert_eq!(
             listed(&Env::for_tests(Some(f.data.path().to_path_buf()))),
-            host
+            listed(&shell(HostKind::Host))
         );
     }
 
@@ -1207,6 +1280,33 @@ mod tests {
         assert_eq!(with["instructions"], "Use the tool.");
         assert!(initialize_result(None, None).get("instructions").is_none());
         assert_eq!(guidance_text_of(&[], &f.env()), None);
+    }
+
+    /// The chat-bound tools are cut off for a backend that serves them itself, on a server, and for
+    /// nobody else: not offered to its plugin, and nothing is said of what replaces what.
+    #[test]
+    fn only_a_backend_with_its_own_route_is_cut_off_on_a_server() {
+        let f = Fixture::new();
+        for (host, native) in [
+            (HostKind::Desktop, false),
+            (HostKind::Desktop, true),
+            (HostKind::Host, false),
+            (HostKind::Host, true),
+        ] {
+            let env = Env { host, ..f.env() };
+            let call = super::super::AgentCall {
+                native_chat_bound: native,
+                ..Default::default()
+            };
+            env.mcp.set(call).unwrap();
+            let gone = host == HostKind::Host && native;
+            assert_eq!(env.cut_off(), gone, "{host:?} {native}");
+            assert_eq!(guidance_text_of(&[&Voice], &env).is_none(), gone);
+            let python = registry::find("run_python").unwrap();
+            let why = feature_off(python, &env);
+            let line = format!("run_python: {CUT_OFF}");
+            assert_eq!(why.as_ref() == Some(&line), gone, "{why:?}");
+        }
     }
 
     /// The server's lookup sees only the PATH it is given (plus the fixed install folders): a

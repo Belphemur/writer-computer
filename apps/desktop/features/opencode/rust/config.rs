@@ -30,6 +30,7 @@
 //! Writer's own `once` replies are not rules at all. Pure except [`discover`].
 
 use super::adapter::OpencodeAdapter;
+use crate::agent::backend::SettingKeys;
 use crate::agent::mcp_menu::{Applies, SwitchSpec};
 use crate::agent::mcp_wiring::{server_key, Launch, McpWiring, ToolsAdapter};
 use crate::agent::permission_update::rule_json;
@@ -43,6 +44,15 @@ use crate::vault_ops;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::LazyLock;
+
+/// The settings of the program, the model and the effort (`../setting-keys.json`, read by the web
+/// half too).
+pub fn setting_keys() -> &'static SettingKeys {
+    static KEYS: LazyLock<SettingKeys> =
+        LazyLock::new(|| SettingKeys::parse(include_str!("../setting-keys.json")));
+    &KEYS
+}
 
 /// The one primary agent of Writer's configuration; the session runs as it.
 pub const AGENT: &str = "writer";

@@ -122,7 +122,7 @@ pub(super) fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let start = Instant::now();
     while !cond() {
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < crate::test_script::PATIENCE,
             "timed out: {what}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -222,7 +222,7 @@ fn a_feature_started_after_launch_gets_open_workspace_hooks_and_a_stopped_one_no
         fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
             LOG.lock().push(format!("close({label})"));
         }
-        fn stop(&self, _host: &dyn Host) {
+        fn stop(&self, _host: &dyn Host, _: &FeatureScope) {
             LOG.lock().push("stop".into());
         }
     }
@@ -301,8 +301,11 @@ fn a_leak_after_a_stop_is_checked_later_and_released_builds_force_kill_and_strik
 use super::host::fake_host::TestHost;
 use super::points::{self, Point, Provider};
 
+/// Waits for the release of a feature that failed. It runs on its own thread: the feature leaves the
+/// started ones first and what it extended is retracted last, all under the toggle lock.
 fn wait_stopped(app: &tauri::App<MockRuntime>, id: &str) {
-    wait_for(&format!("{id} released"), || !is_started(app.handle(), id));
+    wait_for(&format!("{id} stopped"), || !is_started(app.handle(), id));
+    lifecycle::under_toggle(&app.state::<Arc<Features>>(), || {});
 }
 
 /// `is_live` is `is_started` and not failed and not safe mode, for every registered feature
@@ -430,20 +433,11 @@ fn a_provider_skips_a_panicking_or_failed_contributor_and_retracts_a_stopped_one
     assert_eq!(points.ask(&ANSWER, &()), Some("answered"));
     assert!(!is_live(app.handle(), "aa-panicker"));
     wait_stopped(&app, "aa-panicker");
-    // the release retracts right after the stop is observable: allow it a moment under load
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while points.extended_by(ANSWER.id, "aa-panicker") && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert!(!points.extended_by(ANSWER.id, "aa-panicker"));
     // a failed contributor is silent at once, then retracted
     fail_for_test(app.handle(), "pt-answerer");
     assert_eq!(points.ask(&ANSWER, &()), None);
     wait_stopped(&app, "pt-answerer");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while points.contributors(ANSWER.id) > 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert_eq!(points.contributors(ANSWER.id), 0);
     // the owner is not consulted: it may be off and still ask
     write_switch(app.handle(), "pt-owner", false);
@@ -656,7 +650,7 @@ fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
         fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
             OPENED.lock().push(label.to_string());
         }
-        fn stop(&self, host: &dyn Host) {
+        fn stop(&self, host: &dyn Host, _: &FeatureScope) {
             host.emit("ping:stopped", serde_json::json!({}));
         }
     }
@@ -830,6 +824,47 @@ fn a_test_host_reads_defaults_and_globals_like_the_settings_layer() {
     );
 }
 
+/// The typed readers over the desktop's host, on a window's real settings layer: trimmed text, a
+/// list and a number, nothing for a blank or wrongly typed value, and nothing (no default either)
+/// for a window that is not open. (`serve::setting_tests` has the headless host's.)
+#[test]
+fn the_desktop_reads_typed_settings_of_an_open_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_with(dir.path(), &[]);
+    let app = tauri::test::mock_app();
+    app.manage(AppState::default());
+    let window = app.state::<AppState>().get_or_create("main");
+    *window.settings.write() = Some(settings);
+    let host = TauriHost::for_workspace(app.handle());
+    let write = |key: &str, value: ConfigValue| {
+        let mut settings = window.settings.write();
+        settings.as_mut().unwrap().set_global(key, value).unwrap();
+    };
+    let (text, list, number) = (
+        "agent.binary-path",
+        "agent.allowed-tools",
+        "agent.max-concurrent-chats",
+    );
+    assert_eq!(host_text(&host, "main", text), None, "blank by default");
+    assert!(!host_list(&host, "main", list).is_empty());
+    assert_eq!(host_number(&host, "main", number), Some(4.0));
+    write(text, ConfigValue::String(" /opt/x ".into()));
+    write(list, ConfigValue::List(vec!["Read".into()]));
+    write(number, ConfigValue::Number(7.0));
+    assert_eq!(host_text(&host, "main", text).as_deref(), Some("/opt/x"));
+    assert_eq!(host_list(&host, "main", list), ["Read"]);
+    assert_eq!(host_number(&host, "main", number), Some(7.0));
+    // each of the wrong type
+    assert_eq!(host_text(&host, "main", list), None);
+    assert!(host_list(&host, "main", number).is_empty());
+    assert_eq!(host_number(&host, "main", text), None);
+    // a window that is not open
+    assert_eq!(host_text(&host, "other", text), None);
+    assert!(host_list(&host, "other", list).is_empty());
+    assert_eq!(host_number(&host, "other", number), None);
+    assert!(app.state::<AppState>().get("other").is_none());
+}
+
 /// The host kind gates the live start path too, not only the launch plan: a global switch
 /// written at runtime never starts a feature this host does not run, and never fails it.
 #[test]
@@ -991,6 +1026,14 @@ fn a_host_marked_feature_starts_on_a_test_host_without_tauri() {
     assert!(left.is_empty(), "{}", describe(&left));
 }
 
+/// The gateway talks to the agent's chats, so it starts after `agent` and is torn down before it:
+/// its stop, and its part of [`close_host_chat`], still see the chat as it stands.
+#[test]
+fn the_gateway_is_registered_after_the_agent_whose_chats_it_talks_to() {
+    let at = |id: &str| registry().iter().position(|f| id_of(*f) == id).unwrap();
+    assert!(at("agent") < at("gateway"));
+}
+
 /// The host invariant (spec 2.2): after `install_roots(Host)`, every started feature is live,
 /// every planned feature is started-and-live or failed, and a `host: true` child of a non-host
 /// parent is skipped with one info line naming both ids.
@@ -1002,22 +1045,22 @@ fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    // the shipped host plan is `code-files`; `python` stays out under its non-host `agent` parent
     let shipped = Arc::new(Features::new(
         Boot::none(),
         registry().to_vec(),
         HostKind::Host,
     ));
-    let host = TestHost::new(Arc::clone(&shipped));
+    let host = TestHost::new(Arc::clone(&shipped)).with_data_dir(dir.path().to_path_buf());
     let shipped_planned: Vec<String> = plan(registry(), &settings, HostKind::Host)
         .into_iter()
         .map(id_of)
         .collect();
-    assert_eq!(shipped_planned, ["code-files"]);
+    assert_eq!(shipped_planned, SHIPPED_HOST_PLAN);
     install_roots(&host, &shipped, &settings);
-    assert_eq!(lifecycle::started_ids(&shipped), ["code-files"]);
-    assert!(is_live_host(&host, "code-files"));
-    assert!(!lifecycle::is_started(&shipped, "python"));
+    assert_eq!(lifecycle::started_ids(&shipped), SHIPPED_HOST_PLAN);
+    for id in SHIPPED_HOST_PLAN {
+        assert!(is_live_host(&host, id), "{id}");
+    }
 
     // a fixture host child of a non-host parent is skipped; a plain host feature starts and is
     // live; every started feature is live and every planned one is live or failed

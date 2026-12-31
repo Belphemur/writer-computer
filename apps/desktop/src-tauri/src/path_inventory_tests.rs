@@ -23,7 +23,7 @@ const CONTENT: Table = &[
         &[
             ("agent/cli_launcher.rs", 3),
             ("agent/mcp_wiring.rs", 1),
-            ("agent/model_cache.rs", 3),
+            ("agent/model_cache.rs", 4),
             ("agent/pending_delete.rs", 4),
             ("agent/route_memory.rs", 3),
             ("agent/vault_identity.rs", 2),
@@ -38,11 +38,12 @@ const CONTENT: Table = &[
             ("device.rs", 3),
             ("features/gateway/rust/core/store.rs", 6),
             ("features/gateway/rust/matrix/matrix_transport.rs", 22),
-            ("features/opencode/rust/plugin_tools.rs", 9),
-            ("features/opencode/rust/server.rs", 7),
+            ("features/opencode/rust/plugin_tools.rs", 7),
+            ("features/opencode/rust/server.rs", 4),
             ("features/recovery.rs", 4),
             ("features/server/rust/store.rs", 2),
             ("features/skills/rust/manifests.rs", 3),
+            ("git/location.rs", 2),
             ("git/signing.rs", 2),
             ("git/vouch.rs", 3),
             ("hotkeys.rs", 6),
@@ -62,6 +63,9 @@ const CONTENT: Table = &[
             ("serve/cli.rs", 2),
             ("serve/health.rs", 2),
             ("serve/secrets.rs", 2),
+            ("settings_snapshot.rs", 3),
+            // one of them the system's own `/proc/self/status`
+            ("spawn_identity.rs", 5),
             ("skills_state.rs", 3),
             ("spellcheck/dictionaries.rs", 12),
             ("spellcheck/ignored.rs", 3),
@@ -109,7 +113,6 @@ const CONTENT: Table = &[
             ("ipc/peer.rs", 2),
             ("local_time.rs", 1),
             ("pysandbox/boot.rs", 1),
-            ("spawn_identity.rs", 1),
         ],
     ),
     (
@@ -132,7 +135,7 @@ const CONTENT: Table = &[
     (
         "the opened folder itself: its form off Unix, and its walk from `/`",
         &[
-            ("open_folder.rs", 17),
+            ("open_folder.rs", 18),
             ("pysandbox/nofollow.rs", 3),
             ("pysandbox/tree_walk.rs", 4),
         ],
@@ -147,12 +150,6 @@ const CONTENT: Table = &[
         "a vault file is hashed or judged to be text; its bytes stay in the function (scripts do not run on a host)",
         &[
             ("pysandbox/writeback.rs", 3),
-        ],
-    ),
-    (
-        "makes a link of the user's skills folder (a desktop setting) in a folder checked right before; the system has no call here that would replace anything",
-        &[
-            ("managed_skills/claude_folder.rs", 1),
         ],
     ),
     (
@@ -181,6 +178,8 @@ const LOOKS: Table = &[
             ("features/opencode/rust/server.rs", 1),
             ("features/server/rust/commands.rs", 1),
             ("features/skills/rust/manifests.rs", 2),
+            ("git/location.rs", 8),
+            ("git/transport.rs", 3),
             ("hotkeys.rs", 3),
             ("index/exempt.rs", 5),
             ("index/schema.rs", 1),
@@ -196,6 +195,7 @@ const LOOKS: Table = &[
             ("serve/agents.rs", 1),
             ("serve/cli.rs", 7),
             ("serve/health.rs", 1),
+            ("spawn_identity.rs", 2),
             ("spellcheck/dictionaries.rs", 4),
             ("spellcheck/ignored.rs", 5),
         ],
@@ -258,15 +258,18 @@ const LOOKS: Table = &[
         "the repository and its files: what is there, how big and since when",
         &[
             ("features/git/rust/commands.rs", 1),
+            ("features/git/rust/host.rs", 3),
             ("features/git/rust/runtime.rs", 4),
-            ("git/guard.rs", 3),
+            ("git/guard.rs", 5),
             ("git/history.rs", 5),
+            ("git/host.rs", 7),
             ("git/lfs.rs", 4),
-            ("git/mod.rs", 4),
-            ("git/repo.rs", 19),
+            ("git/mod.rs", 10),
+            ("git/repo.rs", 21),
             ("git/resolve.rs", 3),
+            ("git/served.rs", 4),
             ("git/signing.rs", 2),
-            ("git/sync.rs", 9),
+            ("git/sync.rs", 10),
         ],
     ),
     (
@@ -285,7 +288,7 @@ const LOOKS: Table = &[
             ("agent/project_context.rs", 10),
             ("agent/session.rs", 2),
             ("agent/shell_gate.rs", 2),
-            ("agent/skills.rs", 13),
+            ("agent/skills.rs", 14),
             ("agent/stdio_transport.rs", 1),
             ("archive.rs", 1),
             ("attachments.rs", 2),
@@ -300,7 +303,6 @@ const LOOKS: Table = &[
             ("device_tabs.rs", 11),
             ("features/agent/rust/commands/mod.rs", 1),
             ("features/agent/rust/commands/projects.rs", 3),
-            ("features/agent/rust/commands/session.rs", 1),
             ("features/agent/rust/commands/skills.rs", 1),
             ("features/charts/rust/cli.rs", 3),
             ("features/charts/rust/commands.rs", 1),
@@ -409,6 +411,7 @@ fn collect(dir: &Path, base: &Path, prefix: &str, out: &mut BTreeMap<String, Str
                 "test_script.rs",
                 "testkit.rs",
                 "test_support.rs",
+                "host_rig.rs",
             ]
             .contains(&name.as_str());
         if name.ends_with(".rs") && !of_tests {

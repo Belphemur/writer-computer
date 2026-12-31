@@ -4,12 +4,15 @@
 # capability sets, the entrypoint's /data layout, no file capabilities, the protected data dir,
 # pairing-file ownership/mode, agent spawns with cleared capabilities and a refused setuid(1001),
 # launcher/skills access, stable identity across a container recreate, and the vault group-write
-# contract through verify-vault-group-write.sh.
+# contract through verify-vault-group-write.sh; and the programs the image carries for the agent and
+# for Git: uv, its Python and the OpenSSH client.
 #
 # Every docker exec names a non-root --user (writer-host:writer-agent for host commands,
 # writer-agent:writer-agent for agent children); a bare `docker exec` never runs as root.
 #
 # Usage: packaging/docker/verify-container.sh [image]
+#        packaging/docker/verify-container.sh --programs <image>   the programs only, which the
+#          Dockerfile's `runtime` stage already has (CI on a pull request, with no Writer binary)
 #        packaging/docker/verify-container.sh --self-check
 set -eu
 
@@ -98,7 +101,7 @@ assert_agent_reports() {
     [ "$(agent_field "$line" eacces)" = "EACCES" ] ||
       fail "$name /data/writer probe returned '$(agent_field "$line" eacces)', expected EACCES"
     [ "$(agent_field "$line" launcher)" = "ok" ] ||
-      fail "$name could not execute /data/agents/bin/writer"
+      fail "$name could not execute $LAUNCHER"
     [ "$(agent_field "$line" skills)" = "ok" ] ||
       fail "$name could not read a SKILL.md under /data/agents/skills"
     [ "$(agent_field "$line" git)" = "ok" ] ||
@@ -117,6 +120,10 @@ assert_agent_reports() {
   ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
 }
 
+# The `writer` command Writer gives its agents (`cli_launcher::folder`): a link the host makes in the
+# folder they read and never write. The one in /data/agents/bin is the agents' own (entrypoint.sh).
+LAUNCHER=/data/agents/shared/bin/writer
+
 # The launcher, skills and Git probe the fake agent CLIs run inside the container, and --self-check
 # exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>
 # <vault>` sets `launcher`, `skills` and `git` to ok/FAIL.
@@ -129,6 +136,119 @@ PROBE_FN='probe_agent_artifacts() {
   git=FAIL
   if git -C "$3" status >/dev/null 2>&1; then git=ok; fi
 }'
+
+# Run in the image as one user: one line of what uv, Python and ssh do there. Every value comes from
+# running the program, and `writable` names what that user could change of them. Needs a HOME it can
+# write (uv's cache).
+programs_probe() {
+  cat <<'PROBE'
+works() { if "$@" >/dev/null 2>&1; then echo ok; else echo FAIL; fi; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+python=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)
+prefix=$(python3 -c 'import sys; print(sys.base_prefix)' 2>/dev/null)
+managed=no
+case "$prefix" in "${UV_PYTHON_INSTALL_DIR:?}"/*) managed=yes ;; esac
+other=none
+if [ -e "${DISTRO_PYTHON:-/usr/bin/python3}" ]; then other=found; fi
+run=$(uv run --offline --no-project python -c 'print(1)' 2>/dev/null)
+# not offline: a download must be refused by the setting, which asks the network nothing
+second=allowed
+case "$(uv run --no-project --python 3.12 python -V 2>&1)" in *"set to 'never'"*) second=refused ;; esac
+# the calls the sandbox makes (`build_env` in pysandbox/run.rs), with its variables: an environment
+# on the image's Python, and a package in it, here a wheel made on the spot
+sandbox_uv() {
+  UV_CACHE_DIR="$tmp/cache" UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=clone \
+    UV_NO_PROGRESS=1 uv "$@" >/dev/null 2>&1
+}
+venv=FAIL
+pip=FAIL
+if sandbox_uv venv "$tmp/venv" --python-preference system --offline; then
+  case "$("$tmp/venv/bin/python" -c 'import sys; print(sys.base_prefix)' 2>/dev/null)" in
+    "$UV_PYTHON_INSTALL_DIR"/*) venv=ok ;;
+  esac
+fi
+wheel="$tmp/writer_probe-1-py3-none-any.whl"
+python3 -c 'import sys, zipfile
+info = "writer_probe-1.dist-info/"
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("writer_probe.py", "answer = 1\n")
+    z.writestr(info + "METADATA", "Metadata-Version: 2.1\nName: writer-probe\nVersion: 1\n")
+    z.writestr(info + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    z.writestr(info + "RECORD", "")' "$wheel" 2>/dev/null
+echo "$wheel" > "$tmp/requirements.txt"
+if sandbox_uv pip install --python "$tmp/venv/bin/python" --no-build --offline -r "$tmp/requirements.txt" &&
+  [ "$("$tmp/venv/bin/python" -c 'import writer_probe; print(writer_probe.answer)' 2>/dev/null)" = 1 ]; then
+  pip=ok
+fi
+# the folders too: who may write one may replace what is in it
+bin=$(dirname "$(command -v uv)")
+share=$(dirname "$UV_PYTHON_INSTALL_DIR")
+writable=$({
+  for d in "$bin" "$share" "$(dirname "$share")"; do if [ -w "$d" ]; then echo "$d"; fi; done
+  find "$bin/uv" "$bin/uvx" "$UV_PYTHON_INSTALL_DIR" ! -type l \
+    -exec sh -c 'for f; do if [ -w "$f" ]; then echo "$f"; fi; done' sh {} +
+} | head -n 1)
+# with no host it prints its usage and fails, and asks the network nothing
+keyscan=FAIL
+case "$(ssh-keyscan 2>&1)" in "usage: ssh-keyscan"*) keyscan=ok ;; esac
+# found, not assumed: a helper that moved must not read as one without the bit
+keysign=missing
+for f in $(find ${SSH_HELPERS:-/usr/lib /usr/libexec} -name ssh-keysign 2>/dev/null); do
+  if [ -u "$f" ]; then keysign=setuid; break; fi
+  keysign=plain
+done
+# what ssh would do for a host and for the names systemd has its own settings for: every different
+# answer, so one that is off shows
+config=$(for h in host.invalid vsock%2 unix/x machine/x; do ssh -G "$h" 2>/dev/null; done)
+option() { printf '%s\n' "$config" | sed -n "s/^$1 //p" | sort -u | tr '\n' ',' | sed 's/,$//'; }
+printf 'uid=%s uv=%s uvx=%s python=%s managed=%s other=%s modules=%s run=%s venv=%s pip=%s second=%s writable=%s ssh=%s keygen=%s keyscan=%s agent=%s keysign=%s hostkeys=%s forward=%s\n' \
+  "$(id -u)" "$(works uv --version)" "$(works uvx --version)" "$python" "$managed" "$other" \
+  "$(works python3 -c 'import ctypes, lzma, sqlite3, ssl')" "$run" "$venv" "$pip" "$second" "${writable:-none}" \
+  "$(works ssh -V)" "$(works ssh-keygen -q -t ed25519 -N '' -f "$tmp/throwaway")" \
+  "$keyscan" "$(works ssh-agent true)" "$keysign" \
+  "$(option stricthostkeychecking)" "$(option forwardagent)"
+PROBE
+}
+
+# A floor, not the current version: uv's pin in the Dockerfile says which Python the image has.
+PYTHON_FLOOR=3.15
+
+# Usage: assert_programs <uid> <the line of programs_probe>
+assert_programs() {
+  version=
+  for want in "uid=$1" uv=ok uvx=ok managed=yes other=none modules=ok run=1 venv=ok pip=ok \
+    second=refused writable=none ssh=ok keygen=ok keyscan=ok agent=ok keysign=plain forward=no; do
+    case " $2 " in
+      *" $want "*) ;;
+      *) fail "the image's programs as uid $1: expected $want in '$2'" ;;
+    esac
+  done
+  # `ask` refuses an unknown host when nobody can answer; `yes` refuses it always
+  case " $2 " in
+    *" hostkeys=ask "* | *" hostkeys=yes "* | *" hostkeys=true "*) ;;
+    *) fail "ssh accepts unknown hosts as uid $1: '$2'" ;;
+  esac
+  for field in $2; do
+    case "$field" in python=[0-9]*.[0-9]*) version=${field#python=} ;; esac
+  done
+  [ -n "$version" ] || fail "python3 has no version as uid $1: '$2'"
+  if [ "${version%%.*}" -lt "${PYTHON_FLOOR%%.*}" ] ||
+    { [ "${version%%.*}" -eq "${PYTHON_FLOOR%%.*}" ] && [ "${version#*.}" -lt "${PYTHON_FLOOR#*.}" ]; }; then
+    fail "python3 is $version as uid $1, older than $PYTHON_FLOOR"
+  fi
+}
+
+# The programs of an image that is not running. HOME is a folder of the run: the users' own homes
+# are made by the entrypoint.
+verify_programs() {
+  for uid in 1000 1001; do
+    line=$(docker run --rm --user "$uid:1000" -e HOME=/tmp --entrypoint sh "$1" -c "$(programs_probe)") ||
+      fail "the programs could not be checked as uid $uid"
+    assert_programs "$uid" "$line"
+  done
+  ok "uv, its Python and the OpenSSH client work for both users, and neither can change uv or Python"
+}
 
 # The zone the container runs in and one whose name only tzdata-legacy has. Both are west of UTC
 # the whole year, so UTC is never their offset.
@@ -146,7 +266,7 @@ assert_zone() {
 
 # The head of every fake agent CLI: `probe <name>` appends one line of what this spawn is and may do.
 fake_head() {
-  printf '#!/bin/sh\n%s\n' "$PROBE_FN"
+  printf '#!/bin/sh\nLAUNCHER=%s\n%s\n' "$LAUNCHER" "$PROBE_FN"
   cat <<'PROBE'
 LOG=/data/vault/agent-probe.log
 status_field() { sed -n "s/^$1:[[:space:]]*//p" /proc/self/status; }
@@ -168,7 +288,7 @@ except PermissionError:
     print("EACCES")
 except Exception:
     print("ERR")' 2>/dev/null)
-  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills /data/vault
+  probe_agent_artifacts "$LAUNCHER" /data/agents/skills /data/vault
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
   printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s setuid=%s eacces=%s launcher=%s skills=%s git=%s claude_token=%s\n' \
@@ -241,6 +361,15 @@ assert_skills_modes() {
   [ -z "$skills_wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $skills_wrong_modes"
 }
 
+# What the agent reads and never changes: 0750 folders, files 0640 or (a program) 0750, so nothing is
+# writable by its group or open to anyone else. `assert_shared_modes <dir> [command prefix...]`.
+assert_shared_modes() {
+  shared_dir="$1"
+  shift
+  shared_wrong_modes=$("$@" find "$shared_dir" -type f ! -perm 0640 ! -perm 0750; "$@" find "$shared_dir" -type d ! -perm 0750)
+  [ -z "$shared_wrong_modes" ] || fail "shared folder modes differ from 0640/0750 files / 0750 dirs: $shared_wrong_modes"
+}
+
 if [ "${1:-}" = "--self-check" ]; then
   good_host='Name:	writer
 Uid:	1001	1001	1001	1001
@@ -299,6 +428,31 @@ $good_opencode"
       fail "self-check: the offset '$offset' passed"
     fi
   done
+  good_programs='uid=1000 uv=ok uvx=ok python=3.15 managed=yes other=none modules=ok run=1 venv=ok pip=ok second=refused writable=none ssh=ok keygen=ok keyscan=ok agent=ok keysign=plain hostkeys=ask forward=no'
+  assert_programs 1000 "$good_programs"
+  # without `sed`: these are many, and a program start is slow on a Mac
+  edited() { printf '%s %s %s' "${good_programs%% "$1" *}" "$2" "${good_programs#* "$1" }"; }
+  for edit in python=3.15:python=3.16 python=3.15:python=4.0 hostkeys=ask:hostkeys=yes; do
+    assert_programs 1000 "$(edited "${edit%%:*}" "${edit#*:}")"
+  done
+  if (assert_programs 1001 "$good_programs") 2>/dev/null; then
+    fail "self-check: the programs of another user passed"
+  fi
+  for edit in uv=ok:uv=FAIL uvx=ok:uvx=FAIL python=3.15:python=3.9 python=3.15:python= \
+    managed=yes:managed=no other=none:other=found modules=ok:modules=FAIL run=1:run= \
+    venv=ok:venv=FAIL pip=ok:pip=FAIL writable=none:writable=/usr/local/bin keysign=plain:keysign=setuid \
+    keysign=plain:keysign=missing \
+    second=refused:second=allowed writable=none:writable=/usr/local/bin/uv ssh=ok:ssh=FAIL \
+    keygen=ok:keygen=FAIL keyscan=ok:keyscan=FAIL agent=ok:agent=FAIL hostkeys=ask:hostkeys=false \
+    hostkeys=ask:hostkeys=ask,false \
+    hostkeys=ask:hostkeys=accept-new hostkeys=ask:hostkeys=; do
+    if (assert_programs 1000 "$(edited "${edit%%:*}" "${edit#*:}")") 2>/dev/null; then
+      fail "self-check: broken programs fixture '$edit' passed"
+    fi
+  done
+  if (assert_programs 1000 "${good_programs%forward=no}forward=yes") 2>/dev/null; then
+    fail "self-check: a forwarded SSH agent passed"
+  fi
   uuid_fixture='3f9c2b6e-7a41-4d8e-9a10-5b6c7d8e9f01'
   got=$(printf '%s\n%s\n%s\n' "$uuid_fixture" writer-server '' | first_line)
   [ "$got" = "$uuid_fixture" ] || fail "self-check: first_line returned '$got'"
@@ -310,7 +464,13 @@ $good_opencode"
   fi
   skills_tmp=$(mktemp -d)
   probe_tmp=$(mktemp -d)
-  trap 'rm -rf "$skills_tmp" "$probe_tmp"' EXIT INT TERM
+  hang_tmp=
+  self_check_cleanup() {
+    # a check that fails while its folders are read-only leaves them behind otherwise
+    chmod -R u+w "$probe_tmp"
+    rm -rf "$skills_tmp" "$probe_tmp" ${hang_tmp:+"$hang_tmp"}
+  }
+  trap self_check_cleanup EXIT INT TERM
   mkdir -p "$skills_tmp/sub"
   printf 'skill\n' > "$skills_tmp/SKILL.md"
   chmod 0755 "$skills_tmp" "$skills_tmp/sub"
@@ -337,6 +497,29 @@ $good_opencode"
   fi
   chmod 0755 "$skills_tmp/sub"
   assert_skills_modes "$skills_tmp"
+  shared_tmp="$skills_tmp/shared"
+  mkdir -p "$shared_tmp/bin"
+  printf 'rules\n' > "$shared_tmp/rules.json"
+  printf '#!/bin/sh\n' > "$shared_tmp/bin/shell"
+  chmod 0750 "$shared_tmp" "$shared_tmp/bin" "$shared_tmp/bin/shell"
+  chmod 0640 "$shared_tmp/rules.json"
+  assert_shared_modes "$shared_tmp"
+  while read -r mode back name; do
+    chmod "$mode" "$shared_tmp/$name"
+    if (assert_shared_modes "$shared_tmp") 2>/dev/null; then
+      fail "self-check: a shared $name of mode $mode passed"
+    fi
+    chmod "$back" "$shared_tmp/$name"
+  done <<'MODES'
+0660 0640 rules.json
+0644 0640 rules.json
+0600 0640 rules.json
+0770 0750 bin
+0755 0750 bin
+0700 0750 bin
+0755 0750 bin/shell
+MODES
+  assert_shared_modes "$shared_tmp"
   # L7: the probe the fake agent CLIs run (`$PROBE_FN`, written into both scripts) executes the
   # target (a crashing or non-executable target fails) and reads one SKILL.md (an unreadable or
   # missing one fails). The fixtures call the exact snippet written into the container scripts.
@@ -370,6 +553,45 @@ $good_opencode"
   [ "$skills" = "FAIL" ] ||
     fail "self-check: a missing SKILL.md passed the skills probe"
   [ "$git" = "FAIL" ] || fail "self-check: a missing repository passed the Git probe"
+  # The programs probe itself, over one stand-in with every name (macOS checks each new program at
+  # its first start, which takes seconds): what the probe reports is what the programs do.
+  tools="$probe_tmp/usr/bin"
+  pythons="$probe_tmp/usr/share/uv/python"
+  helpers="$probe_tmp/usr/lib"
+  mkdir -p "$tools" "$pythons/cpython" "$helpers/openssh"
+  : > "$helpers/openssh/ssh-keysign"
+  cat > "$tools/uv" <<'FAKE'
+#!/bin/sh
+case "${0##*/} $*" in
+  "uv run --offline"*) echo 1 ;;
+  "uv venv "*) mkdir -p "$2/bin" && ln -s "$0" "$2/bin/python" ;;
+  "python "*base_prefix*) echo "$UV_PYTHON_INSTALL_DIR/cpython" ;;
+  "python "*writer_probe*) echo 1 ;;
+  "uv run --no-project"*) echo "hint: Python downloads are set to 'never'" >&2; exit 2 ;;
+  "python3 "*version_info*) echo 3.15 ;;
+  "python3 "*base_prefix*) echo "$UV_PYTHON_INSTALL_DIR/cpython" ;;
+  "ssh-keyscan ") echo 'usage: ssh-keyscan [-46cDHqv]' >&2; exit 1 ;;
+  "ssh -G"*) echo 'stricthostkeychecking ask'; echo 'forwardagent no' ;;
+esac
+FAKE
+  for tool in uvx python3 ssh ssh-keygen ssh-keyscan ssh-agent; do ln -s uv "$tools/$tool"; done
+  chmod 0755 "$tools/uv"
+  chmod -R a-w "$probe_tmp/usr"
+  probe_programs() {
+    PATH="$tools:$PATH" UV_PYTHON_INSTALL_DIR="$pythons" SSH_HELPERS="$helpers" \
+      DISTRO_PYTHON="$probe_tmp/none" sh -c "$(programs_probe)"
+  }
+  # root may write a read-only file, so there the probe rightly names one
+  if [ "$(id -u)" != 0 ]; then
+    assert_programs "$(id -u)" "$(probe_programs)"
+  fi
+  chmod -R u+w "$probe_tmp/usr"
+  chmod u+s "$helpers/openssh/ssh-keysign"
+  printf 'echo "error while loading shared libraries" >&2\nexit 127\n' > "$tools/uv"
+  case "$(probe_programs)" in
+    *" uv=FAIL uvx=FAIL "*" venv=FAIL pip=FAIL second=allowed writable=$tools ssh=FAIL keygen=FAIL keyscan=FAIL agent=FAIL keysign=setuid "*) ;;
+    *) fail "self-check: programs that cannot start, in a folder the user can write, passed the probe" ;;
+  esac
   # The fakes are valid scripts, and the fake installer leaves the program where the vendors do:
   # under HOME, behind a folder of its owner only.
   fake_claude > "$probe_tmp/claude.fake"
@@ -385,7 +607,6 @@ $good_opencode"
     fail "self-check: the fake installer left its folder open to the host"
   # B2 fixture: a pid that is gone passes the hang-clear check; a live pid fails it.
   hang_tmp=$(mktemp -d)
-  trap 'rm -rf "$skills_tmp" "$probe_tmp" "$hang_tmp"' EXIT INT TERM
   sh -c 'echo $$ > "'"$hang_tmp"'/hang.pid"'
   check_hang_pid() {
     if [ -d /proc/self ]; then [ ! -d "/proc/$1" ]; else ! kill -0 "$1" 2>/dev/null; fi
@@ -401,10 +622,19 @@ $good_opencode"
   exit 0
 fi
 
+programs_only=0
+if [ "${1:-}" = "--programs" ]; then
+  programs_only=1
+  shift
+  [ -n "${1:-}" ] || fail "--programs needs an image"
+fi
 image="${1:-writer-server:test}"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v docker >/dev/null 2>&1 || fail "docker is required"
 docker info >/dev/null 2>&1 || fail "no reachable Docker daemon"
+
+verify_programs "$image"
+if [ "$programs_only" = 1 ]; then exit 0; fi
 
 tmp=$(mktemp -d)
 container=""
@@ -444,6 +674,36 @@ wait_healthy() {
       fail "writer serve did not become healthy"
     fi
     sleep 1
+  done
+}
+
+# The host's launcher, as it is made and again after the entrypoint went over the folder: a link of
+# the host's in a folder of the host's, to a program of root's, that the agent runs and cannot change.
+assert_launcher() {
+  tries=0
+  until agent_exec "$LAUNCHER" --version >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 30 ]; then
+      host_exec ls -la "$(dirname "$LAUNCHER")" >&2 || true
+      fail "$LAUNCHER could not be executed by writer-agent"
+    fi
+    sleep 1
+  done
+  [ "$(agent_exec "$LAUNCHER" --version)" = "$(host_exec writer --version)" ] ||
+    fail "$LAUNCHER is not the host's own version"
+  launcher_dir=$(host_exec stat -c '%F %u %g %a' "$(dirname "$LAUNCHER")")
+  [ "$launcher_dir" = "directory 1001 1000 750" ] || fail "the launcher's folder is '$launcher_dir'"
+  launcher_link=$(host_exec stat -c '%F %u %g' "$LAUNCHER")
+  [ "$launcher_link" = "symbolic link 1001 1000" ] || fail "the launcher is '$launcher_link'"
+  launcher_target=$(host_exec readlink -f "$LAUNCHER")
+  [ "$launcher_target" = /usr/local/bin/writer-desktop ] || fail "the launcher leads to '$launcher_target'"
+  launcher_program=$(host_exec stat -c '%u %g %a' "$launcher_target")
+  [ "$launcher_program" = "0 0 755" ] || fail "the launcher's program is '$launcher_program'"
+  for change in "rm -f $LAUNCHER" "ln -sfn /bin/true $LAUNCHER" "mv $LAUNCHER $LAUNCHER.old" \
+    "echo x > $LAUNCHER" "echo x > $(dirname "$LAUNCHER")/new" "chmod 0777 $(dirname "$LAUNCHER")"; do
+    if agent_exec sh -c "$change" 2>/dev/null; then
+      fail "writer-agent could change the launcher: $change"
+    fi
   done
 }
 
@@ -489,7 +749,9 @@ ok "no file capabilities on writer binaries or /data/agents"
   fail "/data/agents/bin ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/bin)"
 [ "$(host_exec stat -c '%u %g %a' /data/agents/skills)" = "1001 1000 755" ] ||
   fail "/data/agents/skills ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/skills)"
-ok "/data layout: host 0700, vault owner kept and group-writable, agent bin 0775, skills 0755"
+[ "$(host_exec stat -c '%u %g %a' /data/agents/shared)" = "1001 1000 750" ] ||
+  fail "/data/agents/shared ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/shared)"
+ok "/data layout: host 0700, vault owner kept and group-writable, agent bin 0775, skills 0755, shared 0750"
 
 # 4. /data/writer is untraversable by writer-agent (EACCES, not just an absent file).
 if out=$(agent_exec sh -c 'ls /data/writer' 2>&1); then
@@ -506,10 +768,31 @@ until agent_exec sh -c 'f=$(find /data/agents/skills -name SKILL.md -print -quit
   if [ "$tries" -ge 30 ]; then fail "the skills bundle never became readable by writer-agent"; fi
   sleep 1
 done
-agent_exec /data/agents/bin/writer --version >/dev/null ||
-  fail "/data/agents/bin/writer could not be executed by writer-agent"
+assert_launcher
 assert_skills_modes /data/agents/skills host_exec
-ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
+ok "agent can read a bundled SKILL.md and run $LAUNCHER, and changes neither (skills 0755/0644)"
+
+# 5b. What the host writes in the shared folder, the agent reads and cannot change.
+host_exec sh -c 'umask 0027 && echo rules > /data/agents/shared/verify.json'
+[ "$(agent_exec cat /data/agents/shared/verify.json)" = "rules" ] ||
+  fail "writer-agent cannot read a file of /data/agents/shared"
+for change in 'echo x >> /data/agents/shared/verify.json' 'rm -f /data/agents/shared/verify.json' \
+  'echo x > /data/agents/shared/new.json' 'chmod 0777 /data/agents/shared'; do
+  if agent_exec sh -c "$change" 2>/dev/null; then
+    fail "writer-agent could change /data/agents/shared: $change"
+  fi
+done
+agent_exec sh -c 'head -c 1 /data/agents/shared/host-settings.json >/dev/null' ||
+  fail "writer-agent cannot read the server's settings in /data/agents/shared"
+assert_shared_modes /data/agents/shared host_exec
+host_exec rm -f /data/agents/shared/verify.json
+ok "agent reads /data/agents/shared and changes nothing in it"
+
+# 5c. The agent's own uv folders: a cache and a tool folder it can write, the programs on its PATH.
+[ "$(agent_exec uv tool dir --bin)" = "/data/agents/bin" ] || fail "uv would put its programs off the agent's PATH"
+agent_exec sh -c 'uv run --offline --no-project python -c "print(1)" >/dev/null && [ -w "$(uv cache dir)" ]' ||
+  fail "the agent cannot use uv with its own home"
+ok "uv keeps its cache and its programs in the agent's own folders"
 
 # 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/Git/token for every spawn.
 # OpenCode is there from the start; Claude is installed over the control channel (step 8) by the
@@ -861,13 +1144,15 @@ until host_exec sh -c "[ ! -d /proc/$hang_pid ]"; do
 done
 ok "a hanging agent CLI is killed through the agent-uid helper and host.info returns"
 
-# 9c. A folder the agent put in the launcher's place is replaced at the next start (`docker restart`
-# keeps /data/agents, the recreate below does not).
+# 9c. A start over a used /data/agents (`docker restart` keeps it, the recreate below does not): the
+# entrypoint sets the owners and modes in it again and the launcher is as it was, and a folder the
+# agent put in the place of its own `writer` link is replaced.
 agent_exec sh -c 'rm -f /data/agents/bin/writer && mkdir -p /data/agents/bin/writer/writer'
 docker restart "$container" >/dev/null
 wait_healthy
-agent_exec /data/agents/bin/writer --version >/dev/null || fail "the launcher was not restored"
-ok "the launcher is restored over a folder"
+assert_launcher
+agent_exec /data/agents/bin/writer --version >/dev/null || fail "the agent's own writer link was not restored"
+ok "a restart keeps the launcher and restores the agent's own link over a folder"
 
 # 10. Identity is stable across a container recreate with the same volumes and hostname.
 device_id=$(host_exec cat /data/writer/device-id | first_line)

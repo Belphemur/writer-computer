@@ -1124,13 +1124,24 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_process_with_no_open_files_is_read_and_holds_none() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exec 0<&- 1>&- 2>&- sleep 300"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        use std::os::unix::process::CommandExt;
+        // it closes whatever it was given: what starts the tests (a CI runner) may have left it
+        // more open files than the usual three, and here it gets one more end of its stdin's pipe
+        let close_all = "for f in /dev/fd/*; do eval \"exec ${f##*/}>&-\"; done";
+        let mut command = std::process::Command::new("/bin/bash");
+        command
+            .args(["-c", &format!("{close_all}\n{}", crate::test_script::HANG)])
+            .stdin(std::process::Stdio::piped());
+        // SAFETY: `dup` is all that runs between the fork and the exec
+        unsafe {
+            command.pre_exec(|| match libc::dup(0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+        let mut child = command.spawn().unwrap();
         let until = std::time::Instant::now() + crate::test_script::PATIENCE;
-        // it holds its stdin's pipe until it closed it
+        // it holds its stdin's pipe until it closed both ends it has
         let seen = loop {
             let look = SystemProcesses.pipe_ends(child.id());
             let holds = matches!(&look, Look::Found(ends) if !ends.is_empty());

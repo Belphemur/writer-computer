@@ -11,6 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::test::{mock_builder, MockRuntime};
+use tauri::Manager;
 
 fn manifest() -> Manifest {
     serde_json::from_str(include_str!("../feature.json")).unwrap()
@@ -49,6 +50,10 @@ impl Feature for Mother {
     fn manifest_source(&self) -> &'static str {
         r#"{"id":"agent","name":"Agent"}"#
     }
+}
+
+fn scope_state<T: Send + Sync + 'static>(app: &tauri::App<MockRuntime>) -> Arc<T> {
+    crate::features::state_of::<MockRuntime, T>(app.handle(), ID).expect("the feature runs")
 }
 
 fn app_with(off: &[&str]) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
@@ -141,9 +146,9 @@ fn every_end_of_the_feature_closes_its_queues_and_only_the_switch_removes_the_li
             .replace_workspace_root(root.clone());
         // this test's own threads in place of the feature's: what a queue still reaches is seen
         let (jobs_tx, jobs) = channel();
-        app.state::<trust::Jobs>().start(jobs_tx);
+        scope_state::<trust::Jobs>(&app).start(jobs_tx);
         let (asks_tx, asks) = channel();
-        let queue = app.state::<claude_folder::Queue>();
+        let queue = scope_state::<claude_folder::Queue>(&app);
         queue.start(asks_tx);
         end(&app);
         assert_eq!(jobs.try_recv().err(), Some(TryRecvError::Disconnected));
@@ -165,8 +170,7 @@ fn a_restarted_feature_has_its_queues_open_again() {
     crate::features::start_feature(app.handle(), &Skills).unwrap();
     let vault = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    assert!(app
-        .state::<claude_folder::Queue>()
+    assert!(scope_state::<claude_folder::Queue>(&app)
         .refresh(vault.path(), data.path(), &[], false)
         .is_some());
 }

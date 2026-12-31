@@ -207,7 +207,8 @@ fn a_message_given_back_by_a_take_over_is_remembered_until_the_next_one() {
     t.agent.send(&t.chat, "sent while you worked").unwrap();
     let state = || t.agent.turn_state(&t.chat);
     assert!(state().waiting && !state().unsent);
-    let sessions = t.agent.existing_sessions().unwrap();
+    let agent = t.agent.running().unwrap();
+    let sessions = agent.sessions();
     assert!(sessions.quiesce(crate::serve::SERVE_LABEL, &t.chat));
     assert!(!state().waiting && state().unsent);
     t.agent.send(&t.chat, "again").unwrap();
@@ -220,8 +221,9 @@ fn a_chat_the_host_cannot_save_is_not_handed_over() {
     let Some(t) = taking_host() else { return };
     let fail = Arc::new(AtomicBool::new(true));
     let failing = Arc::clone(&fail);
-    t.agent
-        .set_note_writer(Arc::new(ChatNoteWriter::with_spawner(
+    t.agent.running().unwrap().set_note_writer(
+        &t.root,
+        Arc::new(ChatNoteWriter::with_spawner(
             Spawner::detached(),
             t.root.clone(),
             Duration::from_millis(20),
@@ -234,7 +236,8 @@ fn a_chat_the_host_cannot_save_is_not_handed_over() {
             }),
             Arc::new(chat_store::now_ms),
             Some(t.device.clone()),
-        )));
+        )),
+    );
     t.agent.send(&t.chat, "the last message").unwrap();
     t.hears("the turn's end", |n| {
         matches!(n, AgentNotification::TurnFinished { .. })

@@ -72,7 +72,8 @@ pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
 /// Can `run_python` run here (a sandbox and a runtime, looked up by `find`)? What the secrets
 /// tools wait for (`cli::sandbox_gate`), the way the guidance does.
 pub(super) fn live(data_dir: &Path, find: &Finder<'_>) -> bool {
-    crate::pysandbox::available(&cli::settings(data_dir), find)
+    crate::pysandbox::on_host::refusal(Some(data_dir)).is_none()
+        && crate::pysandbox::available(&cli::settings(data_dir), find)
 }
 
 /// The facts the settings in `data_dir` decide, given whether the tool can run here.

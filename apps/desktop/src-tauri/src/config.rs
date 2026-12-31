@@ -33,6 +33,31 @@ impl ConfigValue {
             _ => None,
         }
     }
+
+    /// A text setting as its readers take it: trimmed, `None` when blank or not a string (a
+    /// path-like setting where blank means unset).
+    pub fn text(&self) -> Option<String> {
+        self.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// A list setting as its readers take it, empty for a value that is not one. One line of a list
+    /// whose key the schema of this host does not know is parsed as a string (issue #121 S17): it
+    /// is a list of its lines.
+    pub fn list(&self) -> Vec<String> {
+        match self {
+            ConfigValue::List(list) => list.clone(),
+            ConfigValue::String(s) => s
+                .lines()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Serialize a ConfigValue back to its plain-text representation.
@@ -358,6 +383,22 @@ pub fn settings_schema_with(host_kind: crate::features::HostKind) -> Vec<Setting
     load_schema(host_kind)
 }
 
+/// Every key of `scope: global`, of the features that run on this host kind and of those that do
+/// not: which file may set a key is a fact of the setting, so a vault's config never decides an app
+/// setting (the program an agent runs) of a feature this host only reads the settings of.
+fn global_keys() -> &'static HashSet<String> {
+    use crate::features::HostKind;
+    static KEYS: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(|| {
+        [HostKind::Desktop, HostKind::Host]
+            .into_iter()
+            .flat_map(settings_schema_with)
+            .filter(|d| d.scope == Some(SettingScope::Global))
+            .map(|d| d.key)
+            .collect()
+    });
+    &KEYS
+}
+
 /// The schema default of one setting from the merged feature schema (the desktop view carries
 /// every registered feature fragment): what a host reader uses for a feature setting while the
 /// feature is not host-runnable, from the one settings schema rather than a second parser.
@@ -439,71 +480,16 @@ pub fn read_workspace_bool(root: &Path, key: &str) -> Result<Option<bool>, Unrea
 }
 
 /// One value of the global `config` file in `global_config_dir`, whatever its type: what the
-/// `writer` CLI reads to honour a feature's settings. `None` when the file or the key is absent.
+/// `writer` CLI reads to honour a feature's settings. `None` when the file or the key is absent. The
+/// one reader without a settings layer: in an agent child of a headless host the answer is the copy
+/// the host published (`settings_snapshot`), never a file in the child's own folder.
 pub fn read_global_value(global_config_dir: &Path, key: &str) -> Option<ConfigValue> {
+    if let Some(published) = crate::settings_snapshot::published() {
+        // unreadable: the command was refused before it got here (`cli::feature_off`)
+        return published.ok()?.remove(key);
+    }
     let raw = std::fs::read_to_string(global_config_dir.join("config")).ok()?;
     parse_config_with_defaults(&raw, None).remove(key)
-}
-
-/// One setting of window `label` as the app holds it now, read through `f` (`None` when the
-/// window is not open or has no settings yet, the key is unset, or `f` does not take its value).
-/// The one reader behind [`global_list`], [`global_string`] and [`global_number`]: the agent
-/// features read them when they start a chat or answer the menu, so a change in Settings needs no
-/// restart of the app. A closed window is never brought back for a read.
-pub fn global_value<R: tauri::Runtime, T>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    key: &str,
-    f: impl FnOnce(&ConfigValue) -> Option<T>,
-) -> Option<T> {
-    use tauri::Manager;
-    let state = app.state::<crate::state::AppState>().get(label)?;
-    let guard = state.settings.read();
-    guard.as_ref().and_then(|s| s.get(key)).and_then(f)
-}
-
-/// A list setting (empty when unset or not a list): the MCP servers switched, the models switched
-/// off.
-pub fn global_list<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    key: &str,
-) -> Vec<String> {
-    global_value(app, label, key, |v| match v {
-        ConfigValue::List(l) => Some(l.clone()),
-        _ => None,
-    })
-    .unwrap_or_default()
-}
-
-/// A string setting (`None` when unset or not a string): what a command needs to find a backend's
-/// program from its `binary_setting`.
-pub fn global_string<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    key: &str,
-) -> Option<String> {
-    global_value(app, label, key, |v| v.as_str().map(str::to_string))
-}
-
-/// [`global_string`], trimmed, and `None` when blank: a path-like setting where blank means unset.
-pub fn global_nonblank<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    key: &str,
-) -> Option<String> {
-    global_string(app, label, key)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// A number setting (`None` when unset or not a number); the caller clamps it.
-pub fn global_number<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    label: &str,
-    key: &str,
-) -> Option<f64> {
-    global_value(app, label, key, ConfigValue::as_f64)
 }
 
 /// Manages the three-layer settings: defaults → global → workspace.
@@ -512,7 +498,8 @@ pub struct Settings {
     host_kind: crate::features::HostKind,
     defaults: HashMap<String, ConfigValue>,
     normalizers: HashMap<String, SettingNormalization>,
-    global_only: HashSet<String>,
+    /// [`global_keys`].
+    global_only: &'static HashSet<String>,
     global: HashMap<String, ConfigValue>,
     workspace: HashMap<String, ConfigValue>,
     global_raw: String,
@@ -568,11 +555,6 @@ impl Settings {
                     .map(|normalize| (definition.key.clone(), normalize))
             })
             .collect::<HashMap<_, _>>();
-        let global_only = schema
-            .iter()
-            .filter(|definition| definition.scope == Some(SettingScope::Global))
-            .map(|definition| definition.key.clone())
-            .collect::<HashSet<_>>();
         let global_path = global_config_dir.join("config");
 
         let (global_raw, global) = Self::read_global(&global_path, &defaults)?;
@@ -581,7 +563,7 @@ impl Settings {
             host_kind,
             defaults,
             normalizers,
-            global_only,
+            global_only: global_keys(),
             global,
             workspace: HashMap::new(),
             global_raw,

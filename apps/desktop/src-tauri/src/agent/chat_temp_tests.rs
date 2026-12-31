@@ -7,7 +7,7 @@ use super::*;
 /// The chat started the way the app starts it: with a launcher folder under a real app data folder.
 fn start_in_app(h: &Harness, chat: &str, label: &str) -> PathBuf {
     let mut p = h.params(chat, label, None);
-    p.cli_dir = Some(h.cli_dir());
+    p.cli_dir = Some(h.launcher());
     h.sessions.start(p).unwrap();
     h.sessions
         .get(label, chat)

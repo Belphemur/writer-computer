@@ -194,23 +194,14 @@ pub fn policy() -> Policy {
 
 /// Make `policy` the one in force.
 pub fn set_policy(policy: Policy) {
-    // Writes follow the reads: a thread under `with_policy_for_test` updates its own copy, so a
-    // test that starts, stops or re-applies the `code-files` feature cannot hide code files from
-    // the tests reading the process-wide policy.
+    // In tests a write is always this thread's own, guard or not: a test that starts, stops or
+    // re-applies the `code-files` feature cannot hide code files from the tests beside it.
     #[cfg(test)]
+    TEST_POLICY.set(Some(policy));
+    #[cfg(not(test))]
     {
-        let diverted = TEST_POLICY.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.is_some() {
-                *p = Some(policy.clone());
-            }
-            p.is_some()
-        });
-        if diverted {
-            return;
-        }
+        *POLICY.write() = policy;
     }
-    *POLICY.write() = policy;
 }
 
 /// Wrap `f`, which will run on another thread, so it runs under this thread's test policy (tests

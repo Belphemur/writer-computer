@@ -16,7 +16,11 @@
 //! the arguments as JSON on standard input, and hands the output back. The schema of each tool is
 //! the one the MCP server lists (`cli::mcp::input_schema`). Pure except [`ensure`].
 //!
-//! The plugin is a folder, `<app data>/opencode/<vault id>.tools/`, of one file, `server.js` (the
+//! On a Writer server the chat-bound tools have no way to the host (`cli::mcp::cut_off`): the plugin
+//! declares none there, has no key, and keeps its hooks (the shell gate's and the permission one).
+//!
+//! The plugin is a folder, `<app data>/opencode/<vault id>.tools/` (on a server below the folder the
+//! agents only read, `ChildFiles`), of one file, `server.js` (the
 //! server loads a configured local plugin from a directory). It is written atomically at every
 //! config write and checked right before the server starts: the agent's shell can write to the
 //! app data folder, so a changed file, or any other file beside it (a `package.json` could
@@ -28,6 +32,7 @@ use super::opencode_events::{API_ACTION, WORKTREE_ROUTE};
 use crate::agent::mcp_wiring::ToolsAdapter;
 use crate::cli::mcp::{self, ToolSpec, SERVER_NAME};
 use crate::cli::registry::CommandSpec;
+use crate::spawn_identity::ChildFiles;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -313,9 +318,10 @@ pub fn write_key(dir: &Path, key: &str) -> Result<(), String> {
 }
 
 /// Puts the plugin folder right: `text` is the whole of `<dir>/server.js`, and the folder holds
-/// nothing but it and [`KEY_FILE`]. Atomic, owner-only. Returns `true` when something had to be
+/// nothing but it and [`KEY_FILE`]. Atomic, writable by its owner only. Returns `true` when
+/// something had to be
 /// written or removed (the first write, or a folder the agent's shell changed). The folder must be
-/// Writer's own: `<app data>/opencode/<name>.tools`; anything else is refused.
+/// Writer's own: `<files>/opencode/<name>.tools`; anything else is refused.
 ///
 /// Never follows a link and never deletes by a joined child path. The agent's shell can write to
 /// the app data folder, so `<name>.tools` may have been replaced by a link to a folder of the user's,
@@ -326,17 +332,17 @@ pub fn write_key(dir: &Path, key: &str) -> Result<(), String> {
 /// risk, recorded in the spec: between this check and the write a link can still be swapped in by a
 /// process of the same user that wins the race; the folder is checked before and after the server
 /// starts.
-pub fn ensure(dir: &Path, app_data: &Path, text: &str) -> Result<bool, String> {
-    let parent = app_data.join("opencode");
+pub fn ensure(dir: &Path, files: &ChildFiles, text: &str) -> Result<bool, String> {
+    let parent = files.dir().join(super::server::FOLDER);
     if dir.extension().is_none_or(|e| e != "tools") || dir.parent() != Some(&parent) {
         return Err("the plugin folder is not Writer's".into());
     }
-    std::fs::create_dir_all(&parent)
-        .map_err(|_| "the plugin folder could not be made".to_string())?;
+    let not_made = |_| "the plugin folder could not be made".to_string();
     // `opencode/` itself is Writer's; a link in its place is not ours to remove
     if std::fs::symlink_metadata(&parent).is_ok_and(|m| !m.is_dir()) {
         return Err("the plugin folder is not Writer's".into());
     }
+    files.make_folder(&parent).map_err(not_made)?;
     let mut changed = false;
     if !is_clean(dir) {
         match std::fs::symlink_metadata(dir) {
@@ -346,32 +352,32 @@ pub fn ensure(dir: &Path, app_data: &Path, text: &str) -> Result<bool, String> {
             Err(_) => Ok(()),
         }
         .map_err(|_| "the plugin folder could not be put right".to_string())?;
-        std::fs::create_dir(dir).map_err(|_| "the plugin folder could not be made".to_string())?;
+        files.make_folder(dir).map_err(not_made)?;
         // a swap of `opencode/` for a link between the check and the make would have put the new
         // folder somewhere else: nothing is written there, and nothing is removed
-        if !still_ours(dir, app_data) {
+        if !still_ours(dir, files.dir()) {
             return Err("the plugin folder is not Writer's".into());
         }
         changed = true;
     }
-    if !still_ours(dir, app_data) {
+    if !still_ours(dir, files.dir()) {
         return Err("the plugin folder is not Writer's".into());
     }
     let file = dir.join(FILE_NAME);
     let right = std::fs::read_to_string(&file).is_ok_and(|now| now == text);
     if !right {
-        crate::plugins::write_atomic_private(dir, FILE_NAME, text.as_bytes(), 0o600)
+        crate::plugins::write_atomic_mode(dir, FILE_NAME, text.as_bytes(), files.file_mode())
             .map_err(|_| "the plugin could not be written".to_string())?;
         changed = true;
     }
     Ok(changed)
 }
 
-/// Is `dir` still a plain folder whose parent resolves to `<app data>/opencode`, with no link
+/// Is `dir` still a plain folder whose parent resolves to `<files>/opencode`, with no link
 /// anywhere on the way? Checked after the folder is made and before anything is written in it.
-fn still_ours(dir: &Path, app_data: &Path) -> bool {
+fn still_ours(dir: &Path, files: &Path) -> bool {
     let (Ok(data), Ok(parent)) = (
-        app_data.canonicalize(),
+        files.canonicalize(),
         dir.parent().unwrap_or(dir).canonicalize(),
     ) else {
         return false;
@@ -421,7 +427,7 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), data.path().join("opencode")).unwrap();
         assert!(!still_ours(&dir, data.path()));
         // and the whole ensure refuses it
-        assert!(ensure(&dir, data.path(), "text").is_err());
+        assert!(ensure(&dir, &ChildFiles::of_the_user(data.path()), "text").is_err());
         assert_eq!(
             std::fs::read_dir(elsewhere.path().join("opencode.tools"))
                 .unwrap()
@@ -807,17 +813,18 @@ console.log(JSON.stringify(out));
     #[test]
     fn the_folder_is_made_checked_and_put_right_after_the_agents_shell_changes_it() {
         let app = tempfile::tempdir().unwrap();
+        let files = ChildFiles::of_the_user(app.path());
         let dir = dir_of(&app.path().join("opencode").join("v1.json"));
         assert_eq!(dir, app.path().join("opencode").join("v1.tools"));
         let text = "export default {};\n";
-        assert!(ensure(&dir, app.path(), text).unwrap(), "first write");
-        assert!(!ensure(&dir, app.path(), text).unwrap(), "nothing to do");
+        assert!(ensure(&dir, &files, text).unwrap(), "first write");
+        assert!(!ensure(&dir, &files, text).unwrap(), "nothing to do");
         assert_eq!(std::fs::read_to_string(dir.join(FILE_NAME)).unwrap(), text);
         // the file is changed, and a package.json that would redirect the plugin is added
         std::fs::write(dir.join(FILE_NAME), "evil").unwrap();
         std::fs::write(dir.join("package.json"), "{\"exports\":{\".\":\"./x.js\"}}").unwrap();
         std::fs::create_dir(dir.join("node_modules")).unwrap();
-        assert!(ensure(&dir, app.path(), text).unwrap());
+        assert!(ensure(&dir, &files, text).unwrap());
         assert_eq!(std::fs::read_to_string(dir.join(FILE_NAME)).unwrap(), text);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // a link in place of the file is replaced, not followed
@@ -827,7 +834,7 @@ console.log(JSON.stringify(out));
             std::fs::write(&target, "outside").unwrap();
             std::fs::remove_file(dir.join(FILE_NAME)).unwrap();
             std::os::unix::fs::symlink(&target, dir.join(FILE_NAME)).unwrap();
-            assert!(ensure(&dir, app.path(), text).unwrap());
+            assert!(ensure(&dir, &files, text).unwrap());
             assert!(std::fs::symlink_metadata(dir.join(FILE_NAME))
                 .unwrap()
                 .is_file());
@@ -862,6 +869,7 @@ console.log(JSON.stringify(out));
     #[test]
     fn a_link_in_place_of_the_folder_is_removed_and_its_target_is_left_alone() {
         let app = tempfile::tempdir().unwrap();
+        let files = ChildFiles::of_the_user(app.path());
         let victim = tempfile::tempdir().unwrap();
         std::fs::write(victim.path().join("notes.md"), "my notes").unwrap();
         std::fs::write(victim.path().join("server.js"), "mine").unwrap();
@@ -873,7 +881,7 @@ console.log(JSON.stringify(out));
         let dir = opencode.join("v1.tools");
         std::os::unix::fs::symlink(victim.path(), &dir).unwrap();
         let text = "export default {};\n";
-        assert!(ensure(&dir, app.path(), text).unwrap());
+        assert!(ensure(&dir, &files, text).unwrap());
         // a real folder with the one file now, and the target untouched
         let meta = std::fs::symlink_metadata(&dir).unwrap();
         assert!(meta.is_dir() && !meta.file_type().is_symlink());
@@ -887,13 +895,13 @@ console.log(JSON.stringify(out));
             } else {
                 std::fs::write(&dir, "x").unwrap();
             }
-            assert!(ensure(&dir, app.path(), text).unwrap());
+            assert!(ensure(&dir, &files, text).unwrap());
             assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
             assert_eq!(snapshot(victim.path()), before);
         }
         // a link INSIDE the folder (to a folder with files) is removed as a link
         std::os::unix::fs::symlink(victim.path(), dir.join("node_modules")).unwrap();
-        assert!(ensure(&dir, app.path(), text).unwrap());
+        assert!(ensure(&dir, &files, text).unwrap());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(snapshot(victim.path()), before);
     }
@@ -903,16 +911,18 @@ console.log(JSON.stringify(out));
     #[test]
     fn a_link_in_place_of_the_opencode_folder_is_refused() {
         let app = tempfile::tempdir().unwrap();
+        let files = ChildFiles::of_the_user(app.path());
         let victim = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(victim.path(), app.path().join("opencode")).unwrap();
         let dir = app.path().join("opencode").join("v1.tools");
-        assert!(ensure(&dir, app.path(), "x").is_err());
+        assert!(ensure(&dir, &files, "x").is_err());
         assert_eq!(std::fs::read_dir(victim.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn only_a_tools_folder_of_writers_own_is_written() {
         let app = tempfile::tempdir().unwrap();
+        let files = ChildFiles::of_the_user(app.path());
         let other = tempfile::tempdir().unwrap();
         for bad in [
             other.path().join("opencode").join("v.tools"),
@@ -920,7 +930,7 @@ console.log(JSON.stringify(out));
             app.path().join("opencode").join("v.json"),
             app.path().join("opencode").join("sub").join("v.tools"),
         ] {
-            assert!(ensure(&bad, app.path(), "x").is_err(), "{}", bad.display());
+            assert!(ensure(&bad, &files, "x").is_err(), "{}", bad.display());
         }
     }
 

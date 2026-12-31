@@ -277,7 +277,7 @@ pub fn summarize_chat(
         (Some(b), Some(spawner)) => {
             let override_path = host
                 .global_setting(b.ops().binary_setting())
-                .and_then(|v| v.as_str().map(str::to_string));
+                .and_then(|v| v.text());
             b.ops().find(spawner, override_path.as_deref())
         }
         _ => None,

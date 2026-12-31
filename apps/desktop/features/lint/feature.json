@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Finds and fixes Markdown formatting problems in notes, never touching Obsidian syntax: inline warnings with a Fix action, safe fixes when you save, and `writer lint` for agents.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onStartup"],
   "memory": {
     "level": "low",

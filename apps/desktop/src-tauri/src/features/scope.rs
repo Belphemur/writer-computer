@@ -38,6 +38,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -173,6 +174,7 @@ pub struct Spawner {
     process: Arc<ProcessFn>,
     token: CancelToken,
     identity: Option<Arc<SpawnIdentity>>,
+    settings: Option<Arc<Path>>,
 }
 
 impl Spawner {
@@ -202,6 +204,7 @@ impl Spawner {
             process: Arc::clone(&self.process),
             token,
             identity: self.identity.clone(),
+            settings: self.settings.clone(),
         }
     }
 
@@ -209,6 +212,12 @@ impl Spawner {
     /// with these uid/gid and environment overrides, and their capability sets cleared.
     pub fn identity(&self) -> Option<Arc<SpawnIdentity>> {
         self.identity.clone()
+    }
+
+    /// The copy of a headless host's settings its agent children are told of
+    /// (`Host::settings_snapshot`, set by `agent::env::with_vault`); `None` on the desktop.
+    pub fn settings_snapshot(&self) -> Option<&Path> {
+        self.settings.as_deref()
     }
 
     /// An interruptible sleep (`false`: the scope stopped, do not go on).
@@ -225,6 +234,7 @@ impl Spawner {
             process: Arc::new(|_| Err(io::Error::other("this test starts no process"))),
             token: CancelToken::default(),
             identity: None,
+            settings: None,
         }
     }
 
@@ -272,6 +282,7 @@ impl Spawner {
             }),
             token: CancelToken::default(),
             identity,
+            settings: None,
         }
     }
 }
@@ -434,6 +445,7 @@ struct Inner {
     id: String,
     token: CancelToken,
     identity: Option<Arc<SpawnIdentity>>,
+    settings: Option<Arc<Path>>,
     /// Runs a scope thread under `features::guard`; `None` in tests of the scope itself.
     wrap: Option<Wrap>,
     stopped: AtomicBool,
@@ -457,6 +469,7 @@ impl FeatureScope {
             id: id.to_string(),
             token: CancelToken::default(),
             identity: None,
+            settings: None,
             wrap,
             stopped: AtomicBool::new(false),
             parts: Mutex::new(Parts::default()),
@@ -468,6 +481,15 @@ impl FeatureScope {
     pub fn with_spawn_identity(mut self, identity: Option<Arc<SpawnIdentity>>) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.0) {
             inner.identity = identity;
+        }
+        self
+    }
+
+    /// Names the host's published settings to every agent child this scope starts (as
+    /// [`Self::with_spawn_identity`], before the scope is shared).
+    pub fn with_settings_snapshot(mut self, path: Option<PathBuf>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.settings = path.map(Into::into);
         }
         self
     }
@@ -497,15 +519,19 @@ impl FeatureScope {
         parts.threads.retain(|(_, h)| !h.is_finished());
         let token = self.0.token.clone();
         let wrap = self.0.wrap.clone();
-        let handle = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
+        let handle = std::thread::Builder::new().name(name.into()).spawn({
+            let body = move || {
                 let run: Box<dyn FnOnce() + Send> = Box::new(move || f(token));
                 match wrap {
                     Some(w) => w(name, run),
                     None => run(),
                 }
-            })?;
+            };
+            // a test's thread says which host it plays; its feature's threads play the same
+            #[cfg(test)]
+            let body = crate::features::HostGuard::carried(body);
+            body
+        })?;
         parts.threads.push((kind, handle));
         Ok(())
     }
@@ -540,6 +566,7 @@ impl FeatureScope {
         Spawner {
             token: self.0.token.clone(),
             identity: self.0.identity.clone(),
+            settings: self.0.settings.clone(),
             spawn: Arc::new({
                 let weak = weak.clone();
                 move |name, f| match weak.upgrade() {

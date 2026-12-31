@@ -276,7 +276,8 @@ const MAC_SYSTEM_READS: &[&str] = &[
 
 /// What a program resolving names and checking certificates reads, added when the run has the
 /// network: the resolver files and the certificate stores, system and Homebrew (a Homebrew
-/// Python's OpenSSL looks in its own `etc`). One list for every sandbox.
+/// Python's OpenSSL looks in its own `etc`, a folder per major version: 3 up to Python 3.13, 4 from
+/// a later build of 3.14). One list for every sandbox.
 pub(super) const NETWORK_ETC: &[&str] = &[
     "/etc/resolv.conf",
     "/etc/hosts",
@@ -285,8 +286,10 @@ pub(super) const NETWORK_ETC: &[&str] = &[
     "/etc/ca-certificates",
     "/etc/pki",
     "/opt/homebrew/etc/openssl@3",
+    "/opt/homebrew/etc/openssl@4",
     "/opt/homebrew/etc/ca-certificates",
     "/usr/local/etc/openssl@3",
+    "/usr/local/etc/openssl@4",
     "/usr/local/etc/ca-certificates",
 ];
 
@@ -1091,6 +1094,12 @@ mod tests {
         // the internet, never the machine: no `network*`, localhost denied, no unix socket allowed
         assert!(!on.contains("(allow network*)"));
         assert!(on.contains("(allow network-outbound (remote ip))"));
+        // the certificates of each OpenSSL that a Homebrew Python is built with
+        let off = sbpl(&run_policy(false)).unwrap().0;
+        for etc in ["openssl@3", "openssl@4", "ca-certificates"] {
+            let rule = format!("(subpath \"/opt/homebrew/etc/{etc}\")");
+            assert!(on.contains(&rule) && !off.contains(&rule), "{etc}");
+        }
         assert!(on.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
         assert!(!on.contains("remote unix-socket"));
         let install = Policy {

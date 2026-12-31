@@ -147,7 +147,6 @@ fn git_s_own_listing_is_read_by_scope_and_a_listing_that_does_not_parse_refuses(
     let helper = crate::git::transport::Helper {
         exe: "/opt/Writer".into(),
         source: crate::git::transport::Source::Token,
-        service: "svc".into(),
         host: Some("github.com".into()),
     };
     let git = |args: &[&str]| {
@@ -252,7 +251,6 @@ fn a_helper_carrying_command_is_hardened_and_one_without_is_not() {
     let helper = crate::git::transport::Helper {
         exe: "/opt/Writer".into(),
         source: crate::git::transport::Source::Token,
-        service: "svc".into(),
         host: Some("github.com".into()),
     };
     let env_of = |cmd: &Command, key: &str| {

@@ -75,7 +75,7 @@ Fragment `features/spellcheck/settings.schema.json`; the kill switch `features.s
 
 ## CLI
 
-`writer check path=Note.md [lang=fr] [format=json]`: the same findings as the editor (line and column in characters, UTF-16 start and end in JSON), exit 0 with or without findings. It reads the global settings file and the vault's personal dictionary. A language with no installed dictionary is reported (`missingLanguages` in JSON). See [`writer-cli-spec.md`](writer-cli-spec.md) "Spelling". The managed `writer-cli` skill documents it (bundle v12).
+`writer check path=Note.md [lang=fr] [format=json]`: the same findings as the editor (line and column in characters, UTF-16 start and end in JSON), exit 0 with or without findings. It reads the global settings file and the vault's personal dictionary. A language with no installed dictionary is reported (`missingLanguages` in JSON). A Writer server cannot install one: the line says it is missing there and names no Settings page. See [`writer-cli-spec.md`](writer-cli-spec.md) "Spelling". The managed `writer-cli` skill documents it (bundle v12).
 
 ## Editor and Settings
 

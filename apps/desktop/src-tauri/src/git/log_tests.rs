@@ -18,7 +18,7 @@ fn fake(dir: &Path, binary: &str, script: &str) {
 }
 
 /// The lines the real pipeline wrote while `f` ran on this thread.
-fn logged(f: impl FnOnce()) -> Vec<serde_json::Value> {
+pub(crate) fn logged(f: impl FnOnce()) -> Vec<serde_json::Value> {
     // `log` records (the transport's) reach the pipeline through this bridge
     crate::logging::test_logger();
     let dir = tempfile::tempdir().unwrap();

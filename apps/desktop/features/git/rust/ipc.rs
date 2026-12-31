@@ -4,12 +4,14 @@
 //! conflict reaches the app. A vault that is not open in Writer answers `{"open": false}` and the
 //! CLI syncs headless with the same engine. `git:resolve` goes the same way: the window settles the
 //! conflict with the merge view's own command (its editors are told, its lock held), headless when
-//! the vault is not open.
+//! the vault is not open. A headless host has no window: it settles both itself (`host.rs`).
 
+use crate::features::{Host, HostKind};
 use crate::ipc::protocol::IpcError;
 use crate::ipc::registry::{boxed, Adapted, Call, CommandDescriptor, IpcCommand, Rpc, VaultRule};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A sync with a slow remote.
@@ -38,6 +40,17 @@ pub struct SyncReply {
     pub behind: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl SyncReply {
+    /// The vault is open and its sync did not go through.
+    pub fn failed(error: String) -> SyncReply {
+        SyncReply {
+            open: true,
+            error: Some(error),
+            ..SyncReply::default()
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,7 +84,13 @@ impl Rpc for GitSync {
         call: Call,
         _: SyncArgs,
     ) -> crate::ipc::BoxFuture<'static, Result<SyncReply, IpcError>> {
-        boxed(async move { in_window(call, "git:sync", serde_json::json!({})).await })
+        boxed(async move {
+            if let Some(host) = server_of(&call) {
+                let root = call.vault()?.root.clone();
+                return on_server(move || super::host::sync_for_agent(&*host, &root)).await;
+            }
+            in_window(call, "git:sync", serde_json::json!({})).await
+        })
     }
 }
 
@@ -89,6 +108,11 @@ impl Rpc for GitResolve {
         args: ResolveArgs,
     ) -> crate::ipc::BoxFuture<'static, Result<ResolveReply, IpcError>> {
         boxed(async move {
+            if let Some(host) = server_of(&call) {
+                let root = call.vault()?.root.clone();
+                return on_server(move || super::host::resolve_for_agent(&*host, &root, &args))
+                    .await;
+            }
             in_window(
                 call,
                 "git:resolve",
@@ -97,6 +121,31 @@ impl Rpc for GitResolve {
             .await
         })
     }
+}
+
+/// The headless host that answers `call`: it has no window to ask, so it does the work itself.
+fn server_of(call: &Call) -> Option<Arc<dyn Host>> {
+    let host = call.host.feature_host()?;
+    let kind = host.features()?.host_kind;
+    (kind == HostKind::Host).then_some(host)
+}
+
+/// `work` off the host's runtime thread: it runs git and waits for the network.
+async fn on_server<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, IpcError> {
+    let work = move || {
+        // a test's thread says for itself that it is a host's
+        #[cfg(test)]
+        let _kind = crate::features::HostGuard::host();
+        work()
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        IpcError::new(
+            crate::ipc::ErrorCode::Internal,
+            "the version history did not finish",
+        )
+    })
 }
 
 /// Asks the vault's window to run `topic` with `args`; `{"open": false}` when it is not open.

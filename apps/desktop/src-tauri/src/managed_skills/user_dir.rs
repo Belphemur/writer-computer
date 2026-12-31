@@ -17,7 +17,7 @@
 //! run id in the name): a folder of this run is never touched, whenever the sweep gets to run.
 //! Unix only: Writer targets macOS and Linux.
 
-use super::bundle_dir::{is_real_dir, parent};
+use super::bundle_dir::{is_real_dir, parent, set_mode};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,6 +113,9 @@ pub fn ensure(data_dir: &Path, links: &[UserSkillLink]) -> Result<Option<UserSki
             fs::create_dir_all(&parent).map_err(|e| format!("create the skills folder: {e}"))?
         }
     }
+    // the agent of a server is another user than Writer (SPECs/server-mode-spec.md 5.1): it reads
+    // the folder whatever this process's umask is, as it reads the bundle's
+    set_mode(&parent, 0o755).map_err(|e| format!("open the skills folder: {e}"))?;
     let name = format!("{FOLDER_PREFIX}{}-{}", run_id(), fingerprint(&links));
     let target = parent.join(&name);
     let skills: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
@@ -153,6 +156,19 @@ fn build(dir: &Path, links: &[UserSkillLink]) -> Result<(), String> {
     fs::create_dir_all(file.parent().expect("a manifest has a folder"))
         .map_err(|e| e.to_string())?;
     fs::write(&file, manifest.to_string()).map_err(|e| format!("plugin manifest: {e}"))?;
+    // each by its path, never through the links below: the skills' own modes are the user's
+    let made = [
+        dir,
+        &skills,
+        file.parent().expect("a manifest has a folder"),
+    ];
+    for (path, mode) in made
+        .map(|d| (d, 0o755))
+        .into_iter()
+        .chain([(&*file, 0o644)])
+    {
+        set_mode(path, mode).map_err(|e| format!("user skills folder mode: {e}"))?;
+    }
     for l in links {
         std::os::unix::fs::symlink(&l.dir, skills.join(&l.name))
             .map_err(|e| format!("link {}: {e}", l.name))?;
@@ -226,6 +242,32 @@ mod tests {
         assert!(one.path().is_dir());
         // nothing was written into the folders the links point at
         assert_eq!(fs::read_dir(&src).unwrap().count(), 2);
+    }
+
+    /// A server's umask is 0002 and its agent another user: what is made here has its modes
+    /// whatever the umask is, and a skill's own files keep theirs (nothing is set through a link).
+    #[test]
+    fn the_folder_is_readable_by_all_and_writable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir_all(parent(&d)).unwrap();
+        fs::set_permissions(parent(&d), fs::Permissions::from_mode(0o775)).unwrap();
+        let alpha = skill(&t.path().join("vault"), "alpha");
+        fs::set_permissions(&alpha.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let one = ensure(&d, std::slice::from_ref(&alpha)).unwrap().unwrap();
+        let manifest = one.path().join(MANIFEST_FILE);
+        for dir in [
+            parent(&d).as_path(),
+            one.path(),
+            &one.skills_dir(),
+            manifest.parent().unwrap(),
+        ] {
+            assert_eq!(mode(dir), 0o755, "{}", dir.display());
+        }
+        assert_eq!(mode(&manifest), 0o644);
+        assert_eq!(mode(&alpha.dir), 0o700);
     }
 
     #[test]

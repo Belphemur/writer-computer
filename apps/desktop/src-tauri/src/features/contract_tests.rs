@@ -587,12 +587,22 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
             );
         }
     }
-    // The shipped `host: true` set today is `code-files` (top-level, planned alone) and `python`,
-    // nested under `agent` whose manifest has no `host` flag, plus the host-only `gateway` whose
-    // switch is off by default. The parent-chain rule keeps the `host: true` child of a non-host
-    // parent out of the host plan, so with the default settings the host plans only `code-files`.
+    // The flag itself, not only the plan: one on a feature that is off by default, or on a child of
+    // a parent that does not run there, changes no plan and still has to be meant.
+    let mut flagged: Vec<String> = registry()
+        .iter()
+        .map(|f| f.manifest().unwrap())
+        .filter(|m| m.host)
+        .map(|m| m.id)
+        .collect();
+    flagged.sort();
+    let mut meant = [super::SHIPPED_HOST_PLAN, &["gateway"]].concat();
+    meant.sort_unstable();
+    assert_eq!(flagged, meant);
+    // Beside the plan, one shipped manifest says `host: true`: the host-only `gateway`, whose switch
+    // is off by default.
     let host = ids(super::HostKind::Host);
-    assert_eq!(host, ["code-files"]);
+    assert_eq!(host, super::SHIPPED_HOST_PLAN);
     // With the gateway switch on, the host plans it last and the desktop still skips it.
     let gateway_on = super::tests::settings_with(dir.path(), &[("features.gateway.enabled", true)]);
     let host_on: Vec<String> = super::plan(registry(), &gateway_on, super::HostKind::Host)
@@ -616,9 +626,13 @@ fn the_plans_follow_the_host_flags_and_a_host_only_fixture_passes_the_schema_con
     let python = all.iter().find(|m| m.id == "python").unwrap();
     let agent = all.iter().find(|m| m.id == "agent").unwrap();
     let code_files = all.iter().find(|m| m.id == "code-files").unwrap();
-    assert!(python.host && !agent.host && python.parent.as_deref() == Some("agent"));
+    assert!(python.host && agent.host && python.parent.as_deref() == Some("agent"));
     assert!(code_files.host && code_files.parent.is_none());
-    assert!(!super::HostKind::Host.runs_feature(python, &all));
+    assert!(super::HostKind::Host.runs_feature(python, &all));
+    // a child goes where its parent goes: with the parent's flag gone it is not run
+    let mut without: Vec<Manifest> = registry().iter().map(|f| f.manifest().unwrap()).collect();
+    without.iter_mut().find(|m| m.id == "agent").unwrap().host = false;
+    assert!(!super::HostKind::Host.runs_feature(python, &without));
     assert!(super::HostKind::Host.runs_feature(code_files, &all));
     for m in &all {
         let expected =

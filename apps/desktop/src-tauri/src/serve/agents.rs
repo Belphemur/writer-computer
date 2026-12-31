@@ -8,7 +8,6 @@ use crate::agent::api::BACKENDS;
 use crate::agent::backend::VersionPolicy;
 use crate::agent::binary::{self, AgentBinaryInfo, Program, CLAUDE};
 use crate::agent::env;
-use crate::agent::ports::CredentialsPort;
 use crate::agent::program_file::{self, ProgramFile};
 use crate::control::commands::{CREDENTIAL_CLAUDE_KEY, CREDENTIAL_OPENCODE_KEY};
 use crate::features::scope::Spawner;
@@ -55,18 +54,6 @@ pub const OPENCODE: Program = Program {
     extra_dirs: &[".opencode/bin"],
 };
 
-/// The host's `CredentialsPort`: reads the stored Claude login from the host secret store and
-/// hands `CLAUDE_CODE_OAUTH_TOKEN` to the child environment at spawn (never the process env).
-pub struct HostCredentials {
-    secrets: Option<Arc<PluginSecrets>>,
-}
-
-impl HostCredentials {
-    pub fn new(secrets: Option<Arc<PluginSecrets>>) -> Self {
-        Self { secrets }
-    }
-}
-
 /// The injected vars for one backend child from the host secret store: only Claude receives
 /// `CLAUDE_CODE_OAUTH_TOKEN`; OpenCode's login is imported into its own data dir (the export
 /// travels on stdin), so OpenCode's probes, detect and children get nothing. Never log or print
@@ -91,12 +78,6 @@ pub(crate) fn claude_credential_state(secrets: &PluginSecrets) -> Result<Option<
         .feature_get(CREDENTIAL_CLAUDE_KEY)
         .map_err(|_| "the stored Claude login could not be read".to_string())?;
     Ok(value.filter(|v| !v.is_empty()))
-}
-
-impl CredentialsPort for HostCredentials {
-    fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
-        injected_env_for(self.secrets.as_deref(), backend)
-    }
 }
 
 /// The host's spawner for one-off agent commands (`agents.install/update`, `opencode auth
@@ -717,8 +698,8 @@ mod tests {
     struct PolicyOps(VersionPolicy);
 
     impl crate::agent::backend::BackendOps for PolicyOps {
-        fn binary_setting(&self) -> &'static str {
-            "agent.fake.binary-path"
+        fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
+            crate::agent::backend::SettingKeys::of_a_test()
         }
         fn find(&self, _: &Spawner, _: Option<&str>) -> Option<PathBuf> {
             None
@@ -1264,10 +1245,9 @@ SCRIPT
             "absent",
             "detect_one for OpenCode injects nothing"
         );
-        let port = HostCredentials::new(Some(std::sync::Arc::new(store)));
-        assert!(port.injected_env_for(BACKEND_OPENCODE).is_empty());
+        assert!(injected_env_for(Some(&store), BACKEND_OPENCODE).is_empty());
         assert_eq!(
-            port.injected_env_for(BACKEND_CLAUDE),
+            injected_env_for(Some(&store), BACKEND_CLAUDE),
             vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), sentinel.to_string())]
         );
     }

@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Checks spelling and grammar in notes without a network: Harper for English, Hunspell dictionaries for other languages, a personal dictionary, and `writer check` for agents.",
   "enabledByDefault": true,
+  "host": true,
+  "spawnsAgentChildren": false,
   "activation": ["onStartup"],
   "memory": {
     "level": "medium",

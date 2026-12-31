@@ -21,11 +21,17 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 /// Starts a named background thread running the closure. The app's spawner is
-/// `features::spawn`; [`std_spawner`] is for the CLI and tests.
+/// [`spawner_on`] its scope's; [`std_spawner`] is for tests.
 pub type Spawner = Arc<
     dyn Fn(&'static str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> + Send + Sync,
 >;
 
+/// The checker's threads as threads of `threads`: a feature's scope, a chat's, or a process of its own.
+pub fn spawner_on(threads: crate::features::scope::Spawner) -> Spawner {
+    Arc::new(move |name, f| threads.spawn(name, move |_| f()))
+}
+
+#[cfg(test)]
 pub fn std_spawner() -> Spawner {
     Arc::new(|name, f| {
         std::thread::Builder::new()

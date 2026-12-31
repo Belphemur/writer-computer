@@ -261,6 +261,7 @@ pub fn python_offered(
     machine: impl FnOnce(&crate::pysandbox::Settings) -> bool,
 ) -> bool {
     crate::features::cli_enabled(data_dir, "python")
+        && crate::pysandbox::on_host::refusal(Some(data_dir)).is_none()
         && machine(&crate::pysandbox::settings_from_config(data_dir))
 }
 

@@ -426,7 +426,7 @@ pub fn run_job(allow: &dyn Allowances, data_dir: Option<&Path>, home: Option<&Pa
     }
 }
 
-/// The queue to the trust thread, managed state of the app: the watcher's observer must only hand
+/// The queue to the trust thread, in the feature's scope: the watcher's observer must only hand
 /// off, and the keychain and the folders are read on the thread.
 #[derive(Default)]
 pub struct Jobs(std::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>>);
@@ -443,7 +443,7 @@ impl Jobs {
     }
 
     /// The feature stopped: the queue reaches no thread (the sender goes, like the claude
-    /// folder queue's), instead of sitting in app state until exit feeding a dead channel.
+    /// folder queue's).
     pub fn stop(&self) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }

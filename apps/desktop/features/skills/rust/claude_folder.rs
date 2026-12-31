@@ -222,6 +222,13 @@ struct Shared {
     pending: BTreeMap<PathBuf, Pending>,
 }
 
+/// Never repeated in this process: a queue made anew when the feature starts again must not answer git
+/// with a generation it wrote other lines for.
+fn next_generation() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// The gate every refresh passes, and what it remembers between them.
 #[derive(Default)]
 struct Gate {
@@ -229,7 +236,7 @@ struct Gate {
     known: BTreeMap<PathBuf, Vec<String>>,
 }
 
-/// The state of the folders, managed by the app once: the sender of the refresh thread (set while
+/// The state of the folders, one per start of the feature: the sender of the refresh thread (set while
 /// the feature runs), the gate and what is asked of them.
 #[derive(Default)]
 pub struct Queue {
@@ -268,13 +275,7 @@ impl Queue {
             let known = gate.known.remove(root);
             refresh_vault(root, data_dir, Want::Off, &[], true, known.as_deref());
         }
-        // the counter is never reset: a vault that restarts must not repeat a generation with
-        // other lines, or git would take the new lines for the ones it wrote
-        let mut shared = lock(&self.shared);
-        *shared = Shared {
-            generation: shared.generation,
-            ..Shared::default()
-        };
+        *lock(&self.shared) = Shared::default();
     }
 
     /// Asks for a refresh of `root` (a no-op while the feature is off). Never blocks.
@@ -309,7 +310,7 @@ impl Queue {
         gate.known.insert(root.clone(), done.known);
         let mut shared = lock(&self.shared);
         if shared.lines.get(&root) != Some(&done.lines) {
-            shared.generation += 1;
+            shared.generation = next_generation();
         }
         shared.lines.insert(root.clone(), done.lines);
         shared.targets.insert(root.clone(), done.targets);

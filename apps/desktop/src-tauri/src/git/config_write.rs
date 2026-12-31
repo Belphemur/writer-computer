@@ -8,9 +8,11 @@
 //! file keeps its comments and order. The user's global, XDG and system config are never opened for
 //! writing; reads honour them (`insteadOf` in [`remote_url`]). A `.git/config` that is a symlink is
 //! followed and the target replaced, as git does: it is the user's own setup. A headless host, where
-//! the agent could have put it there, writes none of this (`repo::writable`).
+//! the agent could have put it there, writes none of this (`Location::writable`); its own repository is
+//! outside the vault.
 
-use super::repo::{git, open_gix, writable, Result};
+use super::location;
+use super::repo::{git, open_gix, Result};
 use gix::bstr::ByteSlice;
 use gix::config::Source;
 use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
@@ -25,8 +27,8 @@ pub struct Entry<'a> {
     pub value: &'a str,
 }
 
-fn transaction(repo: &gix::Repository) -> Result<gix::config::FileTransaction> {
-    writable()?;
+fn transaction(root: &Path, repo: &gix::Repository) -> Result<gix::config::FileTransaction> {
+    location::of(root).writable()?;
     let path = repo.config_path(Source::Local).map_err(git)?;
     repo.config_file_mut(path).map_err(git)
 }
@@ -64,7 +66,7 @@ pub fn remote_push_url(root: &Path, name: &str) -> Result<Option<String>> {
 /// would not change what git uses.
 pub fn set_remote(root: &Path, name: &str, url: &str) -> Result<()> {
     let repo = open_gix(root)?;
-    let mut tx = transaction(&repo)?;
+    let mut tx = transaction(root, &repo)?;
     let holding: Vec<_> = tx
         .sections_and_ids_by_name("remote")
         .into_iter()
@@ -120,7 +122,7 @@ pub fn set_tracking(root: &Path, branch: &str, remote: &str) -> Result<()> {
 /// Sets each entry in the local config (`git config --local key value`), under one lock.
 pub fn set_local(root: &Path, entries: &[Entry<'_>]) -> Result<()> {
     let repo = open_gix(root)?;
-    let mut tx = transaction(&repo)?;
+    let mut tx = transaction(root, &repo)?;
     for e in entries {
         let mut section = tx
             .section_mut_or_create_new(e.section, e.subsection.map(gix::bstr::BStr::new))
@@ -137,7 +139,7 @@ pub fn set_local(root: &Path, entries: &[Entry<'_>]) -> Result<()> {
 /// still holds a comment or another key stays, as in git. The refs go first, so a failure leaves the remote configured and the call can be
 /// repeated.
 pub fn remove_remote(root: &Path, name: &str) -> Result<()> {
-    writable()?;
+    location::of(root).writable()?;
     let repo = open_gix(root)?;
     let prefix = format!("refs/remotes/{name}/");
     let mut edits = Vec::new();
@@ -161,7 +163,7 @@ pub fn remove_remote(root: &Path, name: &str) -> Result<()> {
         repo.edit_references(edits).map_err(git)?;
     }
 
-    let mut tx = transaction(&repo)?;
+    let mut tx = transaction(root, &repo)?;
     let names = |tx: &gix::config::FileTransaction, section: &str, key: &str| {
         tx.sections_and_ids_by_name(section)
             .into_iter()

@@ -74,7 +74,7 @@ pub const TEMP_LIST: CommandSpec = CommandSpec {
     ..cmd!(
         LIST,
         "Agent",
-        "List this chat's temp storage, the `$TMPDIR` of run_python and skill_run: the names, kinds, sizes and times of one folder, and how much of the 2 GiB the storage uses. It is deleted when the chat closes. No approval.",
+        "List this chat's temp storage, the `$TMPDIR` of its scripts: the names, kinds, sizes and times of one folder, and how much of the 2 GiB the storage uses. It is deleted when the chat closes. No approval.",
         LIST_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -93,7 +93,7 @@ pub const TEMP_READ: CommandSpec = CommandSpec {
     ..cmd!(
         READ,
         "Agent",
-        "Read a file of this chat's temp storage (the `$TMPDIR` of run_python and skill_run) as it is: text in pages of 64 KiB, or up to 192 KiB with limit (offset and limit are bytes; the answer says the file's size and where the next page starts), an image as an image up to 3.75 MiB (5 MiB as base64, the most a model takes), any other file as a resource up to 5 MiB. No approval.",
+        "Read a file of this chat's temp storage (the `$TMPDIR` of its scripts) as it is: text in pages of 64 KiB, or up to 192 KiB with limit (offset and limit are bytes; the answer says the file's size and where the next page starts), an image as an image up to 3.75 MiB (5 MiB as base64, the most a model takes), any other file as a resource up to 5 MiB. No approval.",
         READ_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -115,7 +115,7 @@ pub const TEMP_WRITE: CommandSpec = CommandSpec {
     ..cmd!(
         WRITE,
         "Agent",
-        "Write a file in this chat's temp storage (the `$TMPDIR` of run_python and skill_run): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the 1 MiB frame is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
+        "Write a file in this chat's temp storage (the `$TMPDIR` of its scripts): text, or base64 for bytes, up to 5 MiB (about 1 MiB of text or 700 KiB of base64 where the call goes over the socket, as a shell or a plugin does: the 1 MiB frame is the bound); created or replaced, parent folders made. It is deleted when the chat closes: anything to keep goes into the vault. No approval.",
         WRITE_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
@@ -447,7 +447,7 @@ fn render_read(path: &str, read: Read, carries_media: bool) -> TempReply {
         }
         Read::Image { mime, bytes } | Read::Binary { mime, bytes } if !carries_media => said(
             format!(
-                "{name}: {mime}, {} bytes: this route carries text only, so the file is not shown; a run_python script can read it from $TMPDIR and print what you need",
+                "{name}: {mime}, {} bytes: this route carries text only, so the file is not shown; where scripts run, one can read it from $TMPDIR and print what you need",
                 bytes.len()
             ),
         ),
