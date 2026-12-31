@@ -971,27 +971,26 @@ mod fake_claude_tests {
     //! The title call against a FAKE `claude` (a bash script): it records its argv and stdin and
     //! answers by mode. The real CLI is never started here.
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     const FAKE: &str = r##"#!/bin/bash
-D="$(cd "$(dirname "$0")" && pwd)"
+D="${0%/*}"
 echo "$@" >> "$D/argv.log"
-printf '%s' "$(cat)" > "$D/stdin.log"
+IFS= read -r -d '' asked; printf '%s' "$asked" > "$D/stdin.log"
 pwd >> "$D/cwd.log"
 case " $* " in
   *" --model haiku "*) MODEL=haiku;;
   *" --model sonnet "*) MODEL=sonnet;;
   *) MODEL=default;;
 esac
-MODE="$(cat "$D/mode.txt" 2>/dev/null || echo ok)"
+IFS= read -r -d '' MODE < "$D/mode.txt"
 case "$MODE" in
   ok) printf '{"is_error":false,"result":"\\"Planning the Q4 review.\\"","total_cost_usd":0.0002}\n';;
   haiku-refused) if [ "$MODEL" = haiku ]; then echo "model unavailable" >&2; exit 1; fi
     printf '{"is_error":false,"result":"Fallback title","total_cost_usd":0.001}\n';;
   junk) printf '{"is_error":false,"result":"Here you go:\\nPlanning"}\n';;
   error-result) printf '{"is_error":true,"result":"API Error: 500"}\n'; exit 1;;
-  hang) sleep 300;;
+  hang) exec sleep 300;;
   *) exit 2;;
 esac
 "##;
@@ -1012,11 +1011,9 @@ esac
     }
 
     fn fake(mode: &str) -> Fake {
-        std::env::set_var("SHELL", "/bin/sh");
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
-        std::fs::write(&program, FAKE).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&program, FAKE);
         std::fs::write(dir.path().join("mode.txt"), mode).unwrap();
         Fake {
             dir,

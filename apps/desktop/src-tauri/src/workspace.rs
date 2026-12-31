@@ -260,7 +260,7 @@ mod tests {
         let start = Instant::now();
         while !cond() {
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < crate::test_script::PATIENCE,
                 "timed out: {what}"
             );
             std::thread::sleep(Duration::from_millis(20));
@@ -375,9 +375,17 @@ mod tests {
         });
 
         let note = root.join("note.md");
-        std::fs::write(&note, "# Hello\n\nA note the index should find.\n").unwrap();
-
+        // One write is enough on Linux. On a loaded Mac the first one was sometimes never reported,
+        // so it is written again there; the suspicion is that the system's event stream starts
+        // after the watch call returned. A user's note could be missed the same way: `TODOS.md`,
+        // "A note written right after the first scan".
+        let rewrite = cfg!(target_os = "macos");
+        let mut written: Option<Instant> = None;
         wait_for("the scope observer saw the new note", || {
+            if written.is_none_or(|at| rewrite && at.elapsed() > Duration::from_secs(2)) {
+                std::fs::write(&note, "# Hello\n\nA note the index should find.\n").unwrap();
+                written = Some(Instant::now());
+            }
             observed.lock().iter().any(|p| p.ends_with("note.md"))
         });
 

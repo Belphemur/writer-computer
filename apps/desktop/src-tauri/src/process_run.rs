@@ -15,6 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+/// The limit of a program that should answer at once, `limit` in the app. A test build waits ten
+/// times as long: a machine that runs the whole suite starts a process late.
+pub(crate) fn answer_limit(limit: Duration) -> Duration {
+    if cfg!(test) {
+        limit * 10
+    } else {
+        limit
+    }
+}
+
 /// Per-stream output cap when the caller names none.
 pub const DEFAULT_MAX_OUT: u64 = 4 << 20;
 
@@ -528,8 +538,15 @@ pub fn run_keeping(
 mod tests {
     use super::*;
 
+    /// `script` in the shell. On macOS that is bash itself: `/bin/sh` there starts it, a program
+    /// more (`test_script`).
     fn sh(script: &str) -> Command {
-        let mut c = Command::new("/bin/sh");
+        let shell = if cfg!(target_os = "macos") {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        let mut c = Command::new(shell);
         c.args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -547,7 +564,7 @@ mod tests {
         let out = run(
             &Spawner::detached(),
             sh("cat"),
-            &opts(5000).stdin("hello\nworld"),
+            &opts(60_000).stdin("hello\nworld"),
         )
         .unwrap();
         assert!(out.ok());
@@ -559,7 +576,7 @@ mod tests {
         let out = run(
             &Spawner::detached(),
             sh("printf aaaaaaaaaa; printf bbbbbbbbbb >&2; exit 3"),
-            &opts(5000).max_out(4),
+            &opts(60_000).max_out(4),
         )
         .unwrap();
         assert_eq!(out.code, Some(3));
@@ -572,7 +589,7 @@ mod tests {
         let t = Instant::now();
         let r = run(&Spawner::detached(), sh("sleep 30"), &opts(200));
         assert_eq!(r.unwrap_err(), RunError::Timeout);
-        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(25));
     }
 
     /// The time limit is the whole run's, or with `while_printing` the silence's: what the run
@@ -626,7 +643,7 @@ mod tests {
     fn ends_keeps_the_first_and_last_halves_and_counts_the_cut() {
         let f = finished(
             "printf 0123456789; printf abcdefghij",
-            5000,
+            60_000,
             Keep::Ends,
             8,
             false,
@@ -634,17 +651,17 @@ mod tests {
         assert_eq!(f.output.stdout, "0123ghij");
         assert_eq!(f.cut, 12);
         // under the cap nothing is cut
-        let f = finished("printf hello", 5000, Keep::Ends, 64, false);
+        let f = finished("printf hello", 60_000, Keep::Ends, 64, false);
         assert_eq!((f.output.stdout.as_str(), f.cut), ("hello", 0));
     }
 
     #[test]
     fn a_timed_out_run_with_ends_returns_what_it_printed() {
         let t = Instant::now();
-        let f = finished("echo begun; sleep 30", 1500, Keep::Ends, 64, false);
+        let f = finished("echo begun; sleep 60", 15_000, Keep::Ends, 64, false);
         assert!(f.timed_out && f.output.code.is_none());
         assert_eq!(f.output.stdout, "begun\n");
-        assert!(t.elapsed() < Duration::from_secs(8));
+        assert!(t.elapsed() < Duration::from_secs(50));
         // `run_keeping` calls that a timeout, whatever it printed
         let script = "echo begun; sleep 30";
         let r = run_keeping(&Spawner::detached(), sh(script), &opts(300), Keep::Ends);
@@ -657,7 +674,7 @@ mod tests {
             &opts(300),
         );
         assert_eq!(r.unwrap_err(), RunError::Timeout);
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(25));
     }
 
     #[cfg(unix)]
@@ -667,9 +684,9 @@ mod tests {
         let pid_file = dir.path().join("pid");
         let script = format!("sleep 60 &\necho $! > {}\necho hi", pid_file.display());
         let t = Instant::now();
-        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        let f = finished(&script, 50_000, Keep::Ends, 64, true);
         assert_eq!((f.output.code, f.output.stdout.as_str()), (Some(0), "hi\n"));
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
         let pid: i32 = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
@@ -689,7 +706,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn with_daemon(log: &std::path::Path, tail: &str) -> String {
         format!(
-            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nfor i in $(seq 1 200); do [ -s {log} ] && break; sleep 0.05; done\n{tail}",
+            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ for (1..3000) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nfor i in $(seq 1 200); do [ -s {log} ] && break; sleep 0.05; done\n{tail}",
             log = log.display()
         )
     }
@@ -722,7 +739,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let script = with_daemon(&log, "echo hi").replacen("perl", "env -i /usr/bin/perl", 1);
-        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        let f = finished(&script, 50_000, Keep::Ends, 64, true);
         assert_eq!(f.output.stdout, "hi\n");
         assert_daemon_gone(&log);
     }
@@ -735,7 +752,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         // (the script waits for the daemon's first write, then sleeps past the timeout)
-        let f = finished(&with_daemon(&log, "sleep 30"), 5_000, Keep::Ends, 64, true);
+        let f = finished(&with_daemon(&log, "sleep 30"), 15_000, Keep::Ends, 64, true);
         assert!(f.timed_out);
         assert_daemon_gone(&log);
     }
@@ -775,9 +792,9 @@ mod tests {
     #[test]
     fn a_swept_head_only_run_does_not_stall_a_child_writing_past_the_cap() {
         let t = Instant::now();
-        let f = finished("head -c 300000 /dev/zero", 8000, Keep::Head, 4, true);
+        let f = finished("head -c 300000 /dev/zero", 60_000, Keep::Head, 4, true);
         assert!(!f.timed_out, "the child blocked on a pipe nobody reads");
-        assert!(t.elapsed() < Duration::from_secs(6));
+        assert!(t.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

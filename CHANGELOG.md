@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent (Python): Python runs no longer say that a process could not be stopped when another program on the Mac has more than a thousand open files.
 - Matrix gateway: copy the pairing command with one click, get a welcome with the bot's commands after pairing in a direct chat, and use `!help` in any room you share with the bot once your device is verified.
 - Server mode, dev builds: a dev build's version now carries its commit (`0.16.0+<sha>`) in `writer --version`, the server's `host.info`, logs and telemetry, and a dev build pulls the `:dev` server image CI pushes on every green default-branch push (`:dev-<sha>` pins the commit; `latest` still only follows a published stable release).
 - Server mode: Writer can run without a window on a machine you control. `writer serve --vault <path> --data-dir <dir>` opens one vault and runs the agent there, so chats keep working while your desktop is closed. It ships as a Docker image (`ghcr.io/belphemur/writer-server`, x86_64 only for now). The image runs the agent as its own user that cannot read Writer's secrets, logins or keys.

@@ -4,6 +4,7 @@ use super::*;
 use crate::features::ipc_tests::{request, test_context, with_main_window};
 use crate::features::{install_features, Manifest};
 use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
+use crate::test_script::{write_program, Gate, HANG};
 use serde_json::json;
 use std::path::Path;
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime};
@@ -372,7 +373,7 @@ const SETUP: &str = "setup-1";
 
 /// The fake `script` with the one thing every Docker does: a container keeps the label it was made
 /// with ([`SETUP`] when it was there before), in each context apart. A script that answers for the
-/// label itself is left as it is.
+/// label itself is left as it is. It is read in here, not started: one program for each call.
 fn labelled(script: &Path) -> std::path::PathBuf {
     if std::fs::read_to_string(script).unwrap().contains("Labels") {
         return script.to_path_buf();
@@ -391,9 +392,9 @@ case "$*" in
       if [ "$before" = --label ]; then echo "${{a#*=}}" > "$label"; fi
       before=$a
     done;;
-  *inspect*Labels*) if [ -e "$label" ]; then cat "$label"; else echo {SETUP}; fi; exit 0;;
+  *inspect*Labels*) if [ -e "$label" ]; then read -r made < "$label"; echo "$made"; else echo {SETUP}; fi; exit 0;;
 esac
-exec '{script}' "$@"
+. '{script}'
 "#,
             script = script.display()
         ),
@@ -577,19 +578,16 @@ fn host_record_save_and_trim_fold_the_default_context_alias() {
 
 #[test]
 fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             "#!/bin/sh\ncase $1 in --context) shift 2;; esac\nprintf '%s\\n' \"$*\" >> '{}'\nexit 7\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let rec = record_with("host-1", Some("writer-server"), None);
@@ -608,13 +606,12 @@ fn stop_failure_keeps_the_host_record_and_surfaces_the_error() {
 /// removed all the same); a genuine Docker error still keeps the record and its secret.
 #[test]
 fn stop_and_remove_treat_a_missing_container_or_volume_as_success_and_keep_real_errors() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
@@ -627,9 +624,7 @@ exit 0
 "#,
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
@@ -649,12 +644,10 @@ exit 0
     // a genuine Docker error is not swallowed and keeps the record and its secret
     let dir2 = tempfile::tempdir().unwrap();
     let docker2 = dir2.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker2,
         "#!/bin/sh\ncase $1 in --context) shift 2;; esac\ncase \"$*\" in *\"volume rm\"*) echo 'Error response from daemon: conflict: volume is in use' >&2; exit 1;; *) exit 0;; esac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     DockerOverrideGuard::docker_is(&docker2);
     let (data2, secrets2) = temp_hosts();
     let mut rec2 = record_with("host-2", Some("writer-server"), Some("writer-data"));
@@ -672,19 +665,16 @@ exit 0
 
 #[test]
 fn remove_without_docker_metadata_never_invokes_docker() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             "#!/bin/sh\ncase $1 in --context) shift 2;; esac\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let rec = record_with("host-2", None, None);
@@ -903,14 +893,13 @@ fn server_commands_reject_invalid_host_and_docker_arguments() {
 
 #[test]
 fn start_and_pair_waits_for_health_and_cleans_up_a_failed_pair() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let counter = dir.path().join("health.count");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 echo "$*" >> '{log}'
@@ -919,7 +908,7 @@ if [ "$1" = "run" ]; then exit 0; fi
 if [ "$1" = "inspect" ]; then echo true; exit 0; fi
 case "$*" in
   *"serve health"*)
-    n=$(cat '{counter}' 2>/dev/null || echo 0)
+    n=0; [ -e '{counter}' ] && read -r n < '{counter}'
     n=$((n + 1))
     echo "$n" > '{counter}'
     if [ "$n" -lt 3 ]; then exit 1; fi
@@ -934,9 +923,7 @@ exit 0
             log = log.display(),
             counter = counter.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let _app_guard = app_lock();
     let app = app();
@@ -1558,19 +1545,16 @@ fn vault_target_keeps_a_bind_path_and_names_a_volume_for_a_blank_path() {
 
 #[test]
 fn remove_with_delete_volumes_removes_both_named_volumes_but_no_bind_path() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             "#!/bin/sh\ncase $1 in --context) shift 2;; esac\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
@@ -1587,15 +1571,13 @@ fn remove_with_delete_volumes_removes_both_named_volumes_but_no_bind_path() {
     // a bind-mounted vault has no named vault volume to remove
     let log2 = dir.path().join("docker2.log");
     let docker2 = dir.path().join("fake-docker-2");
-    std::fs::write(
+    write_program(
         &docker2,
-        format!(
+        &format!(
             "#!/bin/sh\ncase $1 in --context) shift 2;; esac\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
             log2.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (data2, secrets2) = temp_hosts();
     let rec2 = record_with("host-2", Some("writer-server"), Some("writer-data"));
     store::store_host_secret(&secrets2, &rec2.host_id, "tok", "pin").unwrap();
@@ -1610,14 +1592,13 @@ fn remove_with_delete_volumes_removes_both_named_volumes_but_no_bind_path() {
 
 #[test]
 fn failed_pair_captures_bounded_logs_before_cleanup_and_show_logs_reads_them() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let removed = dir.path().join("removed.marker");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
@@ -1631,15 +1612,13 @@ case "$*" in
     if [ -e '{removed}' ]; then echo "Error: No such container" >&2; exit 1; fi
     echo "startup log sentinel"; exit 0;;
 esac
-if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then : > '{removed}'; exit 0; fi
 exit 0
 "#,
             log = log.display(),
             removed = removed.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let _app_guard = app_lock();
     let app = app();
@@ -1688,13 +1667,12 @@ exit 0
 
 #[test]
 fn a_docker_timeout_during_the_health_wait_still_removes_the_container() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
@@ -1709,9 +1687,7 @@ exit 0
 "#,
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::with_timeout_cap(&docker, TIMEOUT_CAP);
     let _app_guard = app_lock();
     let app = app();
@@ -1745,7 +1721,6 @@ exit 0
 /// so the fixed container name is free for a retry.
 #[test]
 fn docker_run_failure_captures_logs_and_frees_the_container_name_for_a_retry() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let container = dir.path().join("container.exists");
@@ -1802,9 +1777,9 @@ fn docker_run_failure_captures_logs_and_frees_the_container_name_for_a_retry() {
         .unwrap();
     });
 
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
@@ -1814,13 +1789,13 @@ if [ "$1" = "run" ]; then
     echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2
     exit 125
   fi
-  touch '{container}'
+  : > '{container}'
   if [ -e '{fail_once}' ]; then
     rm -f '{fail_once}'
     echo 'docker: Error response from daemon: bind: address already in use' >&2
     exit 125
   fi
-  touch '{run_succeeded}'
+  : > '{run_succeeded}'
   exit 0
 fi
 if [ "$1 $2" = "inspect -f" ]; then echo true; exit 0; fi
@@ -1849,9 +1824,7 @@ exit 0
             pin = identity.pin.as_str(),
             code = issued.code.as_str(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let _app_guard = app_lock();
     let app = app();
@@ -1915,13 +1888,12 @@ exit 0
 /// saves `docker logs`'s `No such container` daemon error as the diagnosis.
 #[test]
 fn docker_run_refusal_without_a_container_reports_dockers_stderr() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
@@ -1940,9 +1912,7 @@ exit 0
 "#,
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let _app_guard = app_lock();
     let app = app();
@@ -2027,7 +1997,7 @@ case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1 $2" = "image inspect" ]; then exit 0; fi
 if [ "$1" = "ps" ]; then exit 0; fi
-if [ "$1" = "run" ]; then touch '{container}'; exit 0; fi
+if [ "$1" = "run" ]; then : > '{container}'; exit 0; fi
 if [ "$1" = "inspect" ]; then echo true; exit 0; fi
 case "$*" in
   *"serve health"*) exit 0;;
@@ -2131,21 +2101,20 @@ exit 0
 /// container` error.
 #[test]
 fn an_empty_docker_logs_keeps_the_bounded_start_reason_for_show_logs() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let container = dir.path().join("container.exists");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1 $2" = "image inspect" ]; then exit 0; fi
 if [ "$1" = "ps" ]; then exit 0; fi
 if [ "$1" = "run" ]; then
-  touch '{container}'
+  : > '{container}'
   echo 'docker: Error response from daemon: bind: address already in use' >&2
   exit 125
 fi
@@ -2163,9 +2132,7 @@ exit 0
             log = log.display(),
             container = container.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let _app_guard = app_lock();
     let app = app();
@@ -2195,10 +2162,9 @@ exit 0
 /// A failed `docker logs` never wipes logs already stored for a failed start.
 #[test]
 fn a_failed_docker_logs_does_not_wipe_a_previously_stored_failed_log() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
         r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
@@ -2208,9 +2174,7 @@ if [ "$1" = "logs" ]; then
 fi
 exit 0
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let data = tempfile::tempdir().unwrap();
     store::set_failed_logs(
@@ -2254,10 +2218,8 @@ fn bounded_tail_keeps_the_end_on_a_char_boundary() {
 }
 
 pub(super) fn fake_docker_in(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&path, script);
     path
 }
 
@@ -2372,9 +2334,9 @@ fn start_refuses_a_preexisting_container_of_the_same_name_without_touching_it() 
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "ps" ]; then echo 'live-container-id'; exit 0; fi
-if [ "$1" = "run" ]; then touch '{ran}'; echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2; exit 125; fi
-if [ "$1" = "logs" ]; then touch '{logs}'; echo 'live host logs'; exit 0; fi
-if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+if [ "$1" = "run" ]; then : > '{ran}'; echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2; exit 125; fi
+if [ "$1" = "logs" ]; then : > '{logs}'; echo 'live host logs'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then : > '{removed}'; exit 0; fi
 exit 0
 "#,
             log = log.display(),
@@ -2443,9 +2405,9 @@ fn start_conflict_refusal_against_a_managed_host_keeps_its_live_logs() {
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "ps" ]; then echo 'live-container-id'; exit 0; fi
-if [ "$1" = "run" ]; then touch '{ran}'; exit 0; fi
+if [ "$1" = "run" ]; then : > '{ran}'; exit 0; fi
 if [ "$1" = "logs" ]; then echo 'live host logs'; exit 0; fi
-if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then : > '{removed}'; exit 0; fi
 exit 0
 "#,
             log = log.display(),
@@ -2549,8 +2511,8 @@ printf '%s\n' "$*" >> '{log}'
 if [ "$1 $2" = "image inspect" ]; then exit 0; fi
 if [ "$1" = "ps" ]; then exit 0; fi
 if [ "$1" = "run" ]; then echo 'docker: Error response from daemon: Conflict. The container name "/writer-server" is already in use' >&2; exit 125; fi
-if [ "$1" = "logs" ]; then touch '{logs}'; echo 'other container logs'; exit 0; fi
-if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+if [ "$1" = "logs" ]; then : > '{logs}'; echo 'other container logs'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then : > '{removed}'; exit 0; fi
 exit 0
 "#,
             log = log.display(),
@@ -2598,8 +2560,8 @@ fn start_returns_the_probe_error_without_destructive_cleanup() {
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "ps" ]; then sleep 30; exit 0; fi
-if [ "$1" = "run" ]; then touch '{ran}'; exit 0; fi
-if [ "$1 $2" = "rm -f" ]; then touch '{removed}'; exit 0; fi
+if [ "$1" = "run" ]; then : > '{ran}'; exit 0; fi
+if [ "$1 $2" = "rm -f" ]; then : > '{removed}'; exit 0; fi
 exit 0
 "#,
             log = log.display(),
@@ -2628,20 +2590,19 @@ exit 0
 
 #[test]
 fn a_docker_run_timeout_still_captures_logs_and_removes_the_container() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let container = dir.path().join("container.exists");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1 $2" = "image inspect" ]; then exit 0; fi
 if [ "$1" = "run" ]; then
-  touch '{container}'
+  : > '{container}'
   sleep 30
   exit 0
 fi
@@ -2659,9 +2620,7 @@ exit 0
             log = log.display(),
             container = container.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::with_timeout_cap(&docker, TIMEOUT_CAP);
     let _app_guard = app_lock();
     let app = app();
@@ -2767,7 +2726,7 @@ case $1 in --context) shift 2;; esac
 printf '%s\n' "$*" >> '{log}'
 if [ "$1 $2" = "image inspect" ]; then exit 0; fi
 if [ "$1" = "ps" ]; then exit 0; fi
-if [ "$1" = "run" ]; then touch '{container}'; exit 0; fi
+if [ "$1" = "run" ]; then : > '{container}'; exit 0; fi
 if [ "$1" = "inspect" ]; then echo true; exit 0; fi
 case "$*" in
   *"serve health"*) exit 0;;
@@ -3263,15 +3222,12 @@ fn login_utf8_carry_keeps_split_characters_and_still_redacts_split_tokens() {
 /// the character intact to the dialog (the raw chunk decode would emit two U+FFFD).
 #[test]
 fn claude_login_stream_keeps_a_multibyte_character_split_across_reads() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("fake-claude");
-    std::fs::write(
+    write_program(
         &script,
         "#!/bin/sh\ncase $1 in --context) shift 2;; esac\nprintf 'Open https://example.test/device\\n'\nprintf '%4095s' '' | tr ' ' a\nprintf '\\303'\nsleep 0.3\nprintf '\\251\\n'\necho 'token: sk-ant-oat01-split-utf8-token'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = ClaudeProgramGuard::new(&script);
     let app = app_with_login_host();
     let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -3371,19 +3327,16 @@ pub(super) fn wait_for(timeout: std::time::Duration, mut check: impl FnMut() -> 
 /// from the same stream, redacts it from every event, and settles the login on exit.
 #[test]
 fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("typed.txt");
     let script = dir.path().join("fake-claude");
-    std::fs::write(
+    write_program(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\ncase $1 in --context) shift 2;; esac\necho 'Open https://example.test/device'\nIFS= read -r typed\nprintf 'typed:%s' \"$typed\" > '{}'\necho 'token: sk-ant-oat01-live-secret-token'\n",
             marker.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = ClaudeProgramGuard::new(&script);
     let app = app_with_login_host();
     let outputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -3493,19 +3446,16 @@ fn claude_login_streams_output_takes_stdin_and_redacts_the_token() {
 /// stopped finish event and never leaves a process behind.
 #[test]
 fn claude_login_stop_kills_the_child_at_once() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("child.pid");
     let script = dir.path().join("fake-claude");
-    std::fs::write(
+    write_program(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\ncase $1 in --context) shift 2;; esac\necho 'Open https://example.test/device'\necho $$ > '{}'\nsleep 30\n",
             pid_file.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = ClaudeProgramGuard::new(&script);
     let app = app_with_login_host();
     let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -3801,19 +3751,16 @@ fn refused_paired_record_revokes_the_orphan_device_with_the_desktop_id() {
 /// Remove/Delete volumes.
 #[test]
 fn every_docker_operation_pins_the_stored_context_including_default() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
     let docker = dir.path().join("fake-docker");
-    std::fs::write(
+    write_program(
         &docker,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = DockerOverrideGuard::new(&docker);
     let (data, secrets) = temp_hosts();
     let mut rec = record_with("host-1", Some("writer-server"), Some("writer-data"));
@@ -5607,8 +5554,9 @@ fn setup_waits_for_the_host_process_while_the_container_runs() {
         &format!(
             r#"case "$*" in
   *"serve health"*)
-    echo x >> '{count}'
-    if [ $(wc -l < '{count}') -ge 4 ]; then exit 0; fi
+    n=0; [ -e '{count}' ] && read -r n < '{count}'
+    n=$((n + 1)); echo "$n" > '{count}'
+    if [ "$n" -ge 4 ]; then exit 0; fi
     echo 'writer serve health: no health record (is the host running?)' >&2; exit 1;;
   *"serve pair"*) echo '{PAIR_LINE}'; exit 0;;
 esac"#,
@@ -6536,8 +6484,9 @@ fn a_stopped_server_is_started_again() {
         &format!(
             r#"case "$*" in
   *"serve health"*)
-    echo x >> '{count}'
-    if [ $(wc -l < '{count}') -ge 3 ]; then exit 0; fi
+    n=0; [ -e '{count}' ] && read -r n < '{count}'
+    n=$((n + 1)); echo "$n" > '{count}'
+    if [ "$n" -ge 3 ]; then exit 0; fi
     echo 'writer serve health: no health record (is the host running?)' >&2; exit 1;;
   inspect*) echo true false 4; exit 0;;
 esac"#,
@@ -6597,14 +6546,11 @@ fn a_server_that_does_not_start_says_why_and_is_kept() {
 fn a_start_is_the_only_one_and_says_what_it_is_doing() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
-    let go = dir.path().join("go");
+    let go = Gate::new(dir.path().join("go"));
     let docker = fake_docker_running(
         dir.path(),
         &log,
-        &format!(
-            r#"if [ "$1" = start ]; then while [ ! -e '{go}' ]; do sleep 0.1; done; fi"#,
-            go = go.display()
-        ),
+        &format!(r#"if [ "$1" = start ]; then {wait}; fi"#, wait = go.wait()),
     );
     let _guard = DockerOverrideGuard::new(&docker);
     let _g = app_lock();
@@ -6626,7 +6572,7 @@ fn a_start_is_the_only_one_and_says_what_it_is_doing() {
     assert!(m.within(10, || log.exists()));
     let second = call(&m.app, "server_start_host", json!({"id": "host-1"})).unwrap_err();
     assert!(second.contains("already starting"), "{second}");
-    std::fs::write(&go, "").unwrap();
+    go.open();
     tauri::async_runtime::block_on(first).unwrap().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
@@ -7021,13 +6967,13 @@ fn a_typed_secret_never_follows_a_rewritten_server() {
 #[test]
 fn a_login_never_follows_a_rewritten_server() {
     let dir = tempfile::tempdir().unwrap();
-    let go = dir.path().join("go");
+    let go = Gate::new(dir.path().join("go"));
     let program = fake_docker_in(
         dir.path(),
         "fake-claude",
         &format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.1; done\necho 'token: sk-ant-oat01-live-secret-token'\n",
-            go.display()
+            "#!/bin/sh\n{}\necho 'token: sk-ant-oat01-live-secret-token'\n",
+            go.wait()
         ),
     );
     let _guard = ClaudeProgramGuard::new(&program);
@@ -7047,7 +6993,7 @@ fn a_login_never_follows_a_rewritten_server() {
     .unwrap();
     let other = m.twin();
     m.set_address(other.addr);
-    std::fs::write(&go, "").unwrap();
+    go.open();
     assert!(m.within(20, || finished.lock().unwrap().is_some()));
     let done = finished.lock().unwrap().clone().unwrap();
     let err = done["error"].as_str().unwrap();
@@ -7261,7 +7207,7 @@ fn a_stop_ends_a_setup_in_every_phase() {
             dir.path(),
             &log,
             &format!(
-                "at() {{ : > '{at}'; }}\nhang() {{ while :; do sleep 0.1; done; }}\ncase \"$*\" in {rule} esac",
+                "at() {{ : > '{at}'; }}\nhang() {{ {HANG}; }}\ncase \"$*\" in {rule} esac",
                 at = at.display()
             ),
         );
@@ -7359,7 +7305,7 @@ fn a_stop_ends_the_start_of_a_stored_server() {
             dir.path(),
             &log,
             &format!(
-                "at() {{ : > '{at}'; }}\nhang() {{ while :; do sleep 0.1; done; }}\ncase \"$*\" in {rule} esac",
+                "at() {{ : > '{at}'; }}\nhang() {{ {HANG}; }}\ncase \"$*\" in {rule} esac",
                 at = at.display()
             ),
         );
@@ -7393,14 +7339,11 @@ fn a_stop_ends_the_start_of_a_stored_server() {
 fn nothing_else_is_done_to_a_server_that_starts() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
-    let go = dir.path().join("go");
+    let go = Gate::new(dir.path().join("go"));
     let docker = fake_docker_running(
         dir.path(),
         &log,
-        &format!(
-            r#"if [ "$1" = start ]; then while [ ! -e '{go}' ]; do sleep 0.1; done; fi"#,
-            go = go.display()
-        ),
+        &format!(r#"if [ "$1" = start ]; then {wait}; fi"#, wait = go.wait()),
     );
     let _guard = DockerOverrideGuard::new(&docker);
     let _g = app_lock();
@@ -7425,7 +7368,7 @@ fn nothing_else_is_done_to_a_server_that_starts() {
         ("server_start_and_pair", setup),
     ]
     .map(|(cmd, args)| (cmd, call(&m.app, cmd, args)));
-    std::fs::write(&go, "").unwrap();
+    go.open();
     tauri::async_runtime::block_on(start).unwrap().unwrap();
     for (cmd, refused) in refusals {
         let err = refused.unwrap_err();
@@ -7448,14 +7391,11 @@ fn nothing_else_is_done_to_a_server_that_starts() {
 fn nothing_begins_on_a_server_that_is_being_removed() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
-    let go = dir.path().join("go");
+    let go = Gate::new(dir.path().join("go"));
     let docker = fake_docker_running(
         dir.path(),
         &log,
-        &format!(
-            r#"if [ "$1" = stop ]; then while [ ! -e '{go}' ]; do sleep 0.1; done; fi"#,
-            go = go.display()
-        ),
+        &format!(r#"if [ "$1" = stop ]; then {wait}; fi"#, wait = go.wait()),
     );
     let _guard = DockerOverrideGuard::new(&docker);
     let _g = app_lock();
@@ -7476,7 +7416,7 @@ fn nothing_begins_on_a_server_that_is_being_removed() {
         m.move_to_host(),
     ];
     let (meta, pending) = (m.meta(), m.pending());
-    std::fs::write(&go, "").unwrap();
+    go.open();
     tauri::async_runtime::block_on(removal).unwrap().unwrap();
     for refused in begun {
         let err = refused.unwrap_err();
@@ -7822,7 +7762,7 @@ fn a_setup_ends_with_the_feature() {
         &format!(
             r#"case "$*" in
   'image inspect'*) exit 1;;
-  pull*) echo $$ > '{at}.tmp'; mv '{at}.tmp' '{at}'; while :; do sleep 0.1; done;;
+  pull*) echo $$ > '{at}.tmp'; mv '{at}.tmp' '{at}'; {HANG};;
 esac"#,
             at = at.display()
         ),
@@ -7950,7 +7890,7 @@ fn a_container_made_after_the_stop_is_removed_too() {
         &format!(
             r#"case "$*" in
   ps*) if [ -e '{there}' ]; then echo id; fi; exit 0;;
-  run*) : > '{at}'; while :; do sleep 0.1; done;;
+  run*) : > '{at}'; {HANG};;
   'rm -f'*)
     if [ -e '{there}' ]; then rm -f '{there}'; exit 0; fi
     if [ ! -e '{cut}' ]; then : > '{cut}'; : > '{there}'; fi
@@ -7995,16 +7935,16 @@ esac"#,
 fn a_running_operation_is_shown_on_the_row_and_told() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("docker.log");
-    let (at, go) = (dir.path().join("at"), dir.path().join("go"));
+    let (at, go) = (dir.path().join("at"), Gate::new(dir.path().join("go")));
     let docker = fake_docker_running(
         dir.path(),
         &log,
         &format!(
             r#"case "$1" in
-  start|stop) : > '{at}'; while [ ! -e '{go}' ]; do sleep 0.1; done; echo 'no luck' >&2; exit 1;;
+  start|stop) : > '{at}'; {wait}; echo 'no luck' >&2; exit 1;;
 esac"#,
             at = at.display(),
-            go = go.display()
+            wait = go.wait()
         ),
     );
     let _guard = DockerOverrideGuard::new(&docker);
@@ -8033,16 +7973,15 @@ esac"#,
         Box<dyn std::future::Future<Output = Result<(), crate::error::AppError>> + Send>,
     >;
     let run = |work: Work, name: Option<&str>| {
-        for file in [&at, &go] {
-            let _ = std::fs::remove_file(file);
-        }
+        let _ = std::fs::remove_file(&at);
+        go.close();
         let running = tauri::async_runtime::spawn(work);
         if let Some(name) = name {
             assert!(m.within(20, || at.exists()), "{name}");
             let rows = call(&m.app, "server_hosts_list", json!({})).unwrap();
             assert_eq!(rows[0]["operation"], name);
         }
-        std::fs::write(&go, "").unwrap();
+        go.open();
         let ended = tauri::async_runtime::block_on(running).unwrap();
         let told = std::mem::take(&mut *shown.lock().unwrap());
         (ended, told)
@@ -8112,7 +8051,7 @@ fn in_place(id: &str, name: &str, context: &str, setup: &str) -> store::HostReco
     host
 }
 
-const SAYS_LABEL: &str = r#"case "$*" in *Labels*) if [ -s '{label}' ]; then cat '{label}'; else echo 'Error: No such container: writer-server' >&2; exit 1; fi; exit 0;; esac"#;
+const SAYS_LABEL: &str = r#"case "$*" in *Labels*) if [ -s '{label}' ]; then read -r l < '{label}'; echo "$l"; else echo 'Error: No such container: writer-server' >&2; exit 1; fi; exit 0;; esac"#;
 
 /// A Docker whose `writer-server` has the label in the file it returns; empty or gone: there is no
 /// such container.
@@ -8363,7 +8302,7 @@ fn a_cut_run_removes_no_container_of_another_setup() {
             r#"case "$*" in
   ps*) if [ -e '{at}' ]; then echo id; fi; exit 0;;
   *Labels*) echo another; exit 0;;
-  run*) : > '{at}'; while :; do sleep 0.1; done;;
+  run*) : > '{at}'; {HANG};;
 esac"#,
             at = at.display()
         ),

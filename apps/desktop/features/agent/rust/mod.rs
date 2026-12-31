@@ -632,17 +632,11 @@ mod tests {
     /// A fake CLI that only stays alive (the protocol is not needed to count chats and processes);
     /// it records its pid so the test can see the process die.
     fn sleepy_cli(dir: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("claude");
-        std::fs::write(
-            &script,
-            format!(
+        crate::test_script::write_program(&script, &format!(
                 "#!/bin/sh\ncase \"$1\" in --version|auth) echo \"2.1.0 (Claude Code)\"; exit 0;; esac\necho $$ >> \"{}/pids.log\"\nsleep 300 &\nwait\n",
                 dir.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         script
     }
 

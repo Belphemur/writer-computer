@@ -16,7 +16,7 @@ struct Rig {
 }
 
 fn git(root: &Path, env: &[(String, String)], args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    let out = crate::test_script::git()
         .args(args)
         .current_dir(root)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -49,7 +49,10 @@ fn rig(binary: &str, script: &str, remote: Option<&str>) -> Option<Rig> {
             tmp.path().to_string_lossy().into_owned(),
         ),
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+        (
+            "GIT_CONFIG_GLOBAL".to_string(),
+            crate::git::test_child::GLOBAL_CONFIG.to_string(),
+        ),
     ];
     git(&root, &env, &["init", "-b", "main"]);
     git(&root, &env, &["config", "user.name", "T"]);
@@ -61,16 +64,10 @@ fn rig(binary: &str, script: &str, remote: Option<&str>) -> Option<Rig> {
         git(&root, &env, &["remote", "add", "origin", url]);
     }
     let path = bin.join(binary);
-    std::fs::write(
+    crate::test_script::write_program(
         &path,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n{script}\n", log.display()),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\n{script}\n", log.display()),
+    );
     let exec = crate::git::forge::tests::sandbox(&bin, env);
     Some(Rig {
         _tmp: tmp,

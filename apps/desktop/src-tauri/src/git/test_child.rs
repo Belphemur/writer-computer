@@ -6,12 +6,19 @@
 //! prints. The child test returns at once unless [`arg`] is set, so a plain run does nothing.
 //!
 //! The child's environment is a temporary `HOME` and `XDG_CONFIG_HOME`, `GIT_CONFIG_NOSYSTEM=1`,
-//! `GIT_CONFIG_GLOBAL` on an empty temporary file and only `PATH` from the parent: the user's git
+//! `GIT_CONFIG_GLOBAL` on its own copy of [`GLOBAL_CONFIG`] and only `PATH` from the parent: the user's git
 //! config is never read. `env` overrides any of these; an empty value removes the variable (a test
 //! that wants git's own `~/.gitconfig` and XDG lookup).
 
 use std::path::Path;
 use std::process::Command;
+
+/// The global git configuration of a test that wants none of the user's: nothing in it but no
+/// automatic maintenance.
+pub(crate) const GLOBAL_CONFIG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/git/fixtures/test.gitconfig"
+);
 
 const ARG: &str = "WRITER_TEST_CHILD_ARG";
 
@@ -24,7 +31,7 @@ pub(crate) fn arg() -> Option<String> {
 pub(crate) fn env(home: &Path, overrides: &[(&str, String)]) -> Vec<(String, String)> {
     let global = home.join("global.gitconfig");
     if !global.exists() {
-        std::fs::write(&global, "").unwrap();
+        std::fs::copy(GLOBAL_CONFIG, &global).unwrap();
     }
     let mut env: Vec<(String, String)> = vec![
         ("HOME".into(), home.display().to_string()),
@@ -62,7 +69,7 @@ pub(crate) fn in_child(test: &str, overrides: &[(&str, String)], arg: &str) -> S
 /// The installed `git` in `dir` under the same hermetic environment (the reference side of a
 /// parity test), its stdout; panics when it fails.
 pub(crate) fn git(env: &[(String, String)], dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = crate::test_script::git()
         .args(args)
         .current_dir(dir)
         .env_clear()
@@ -79,5 +86,5 @@ pub(crate) fn git(env: &[(String, String)], dir: &Path, args: &[&str]) -> String
 }
 
 pub(crate) fn have_git() -> bool {
-    Command::new("git").arg("--version").output().is_ok()
+    crate::test_script::installed("git")
 }

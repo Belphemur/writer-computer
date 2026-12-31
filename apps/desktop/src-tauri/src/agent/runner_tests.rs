@@ -4,8 +4,8 @@
 //! never started here (spec 12). The script records what it was given in files next to it:
 //! `argv.log`, `cwd.log`, `pids.log`, `stdin.log`.
 //!
-//! A `{"type":"fake_pause"}` line in a fixture makes the script wait until the test creates `go`
-//! (`Harness::go`), so a test can act between two lines (a tool "running" after its call was
+//! A `{"type":"fake_pause"}` line in a fixture makes the script wait at the gate `go` until the
+//! test lets it through (`Harness::go`), so a test can act between two lines (a tool "running" after its call was
 //! announced). A `{"type":"fake_take_stdin"}` line makes it read one stdin line right there, in
 //! the middle of the turn (a steer taken at a tool boundary); the `uuid` of the line it was given
 //! replaces `__STEER_UUID__` in the lines that follow, the way the real CLI echoes it. A
@@ -45,18 +45,24 @@ use super::config_sync::{McpProbe, ProbeTarget};
 use super::events::*;
 use super::ports::{ChatPort, DesktopChats, FreshStart, InjectAgentsMd, ProjectPort, SpawnContext};
 use super::session::{AgentSessions, Sink, StartParams, StartedIds, Timing};
+use crate::test_script::{write_program, Gate};
 use parking_lot::Mutex;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const FAKE: &str = r##"#!/bin/bash
-D="$(cd "$(dirname "$0")" && pwd)"
-if [ "$1" = "--version" ]; then echo "$(cat "$D/version.txt" 2>/dev/null || echo 2.1.346) (Claude Code)"; exit 0; fi
+# Only what bash has built in: each program this would start queues behind the whole suite's (see
+# `test_script`), and a turn has some fifteen steps.
+D="${0%/*}"
+# the text of a file into V, or the second argument when there is no such file
+text_of() { V="$2"; [ -e "$1" ] || return 0; V=""; IFS= read -r -d '' V < "$1"; while [ "${V%$'\n'}" != "$V" ]; do V="${V%$'\n'}"; done; }
+# the (last) string value of a key in a JSON line into V, empty when the line has none
+value_of() { case "$2" in *"\"$1\":\""*) V="${2##*\"$1\":\"}"; V="${V%%\"*}";; *) V="";; esac; }
+if [ "$1" = "--version" ]; then text_of "$D/version.txt" 2.1.346; echo "$V (Claude Code)"; exit 0; fi
 if [ "$1" = auth ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}'; exit 0; fi
-MODE="$(cat "$D/mode.txt" 2>/dev/null || echo normal)"
+text_of "$D/mode.txt" normal; MODE="$V"
 SID=""; prev=""
 for a in "$@"; do case "$prev" in --session-id|--resume) SID="$a";; esac; prev="$a"; done
 echo "$@" >> "$D/argv.log"
@@ -75,7 +81,6 @@ exec 3<&0
 if [ "$MODE" = grandchild ]; then sleep 300 & echo $! > "$D/grandchild.pid"; fi
 turn=0
 STEER_UUID=""
-uuid_of() { printf '%s' "$1" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p'; }
 # the next line Writer sends that is an answer (an `mcp_status` question is only logged: Writer
 # must never ask one, ADR 2026-12-15)
 next_answer() {
@@ -105,33 +110,37 @@ handshake() { # id prefix
   mcp_ask "${1}2" '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 }
 play() { # fixture, max lines
-  sed -E "s/\"session_id\":\"[^\"]*\"/\"session_id\":\"$SID\"/g" "$1" > "$D/turn.tmp"
   # `servers.json`: the `mcp_servers` every `init` of the fixture lists instead of its own
-  if [ -e "$D/servers.json" ]; then
-    sv="$(cat "$D/servers.json")"
-    sed -E "s/\"mcp_servers\":\[[^]]*\]/\"mcp_servers\":${sv//\//\\/}/" "$D/turn.tmp" > "$D/turn.tmp2" && mv "$D/turn.tmp2" "$D/turn.tmp"
-  fi
-  exec 4< "$D/turn.tmp"
+  text_of "$D/servers.json" ""; sv="$V"
+  exec 4< "$1"
   n=0
   while IFS= read -r l <&4; do
+    case "$l" in *'"session_id":"'*)
+      rest="${l#*\"session_id\":\"}"
+      l="${l%%\"session_id\":\"*}\"session_id\":\"$SID\"${rest#*\"}";;
+    esac
+    [ -n "$sv" ] && case "$l" in *'"mcp_servers":['*)
+      rest="${l#*\"mcp_servers\":[}"
+      l="${l%%\"mcp_servers\":[*}\"mcp_servers\":$sv${rest#*]}";;
+    esac
     printf '%s\n' "${l//__STEER_UUID__/$STEER_UUID}"
     n=$((n+1))
     [ -n "$2" ] && [ "$n" -ge "$2" ] && break
     case "$l" in
-      *'"type":"fake_send"'*) printf '%s\n' "$(printf '%s' "$l" | sed -E 's/^\{"type":"fake_send","line":(.*)\}$/\1/')";;
+      *'"type":"fake_send"'*) rest="${l#*\"line\":}"; printf '%s\n' "${rest%\}}";;
       *'"type":"control_request"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log";;
-      *'"type":"fake_take_stdin"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log"; STEER_UUID=$(uuid_of "$resp");;
+      *'"type":"fake_take_stdin"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log"; value_of uuid "$resp"; STEER_UUID="$V";;
       *'"type":"fake_cancel"'*)
         read -r req <&3 || exit 0; echo "$req" >> "$D/stdin.log"
-        rid=$(printf '%s' "$req" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
-        ans=$(cat "$D/cancel-answer" 2>/dev/null || echo true)
+        value_of request_id "$req"; rid="$V"
+        text_of "$D/cancel-answer" true; ans="$V"
         printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"cancelled":%s}}}\n' "$rid" "$ans";;
       *'"type":"fake_refuse"'*)
         read -r req <&3 || exit 0; echo "$req" >> "$D/stdin.log"
-        rid=$(printf '%s' "$req" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+        value_of request_id "$req"; rid="$V"
         printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"nope"}}\n' "$rid";;
       *'"type":"fake_handshake"'*) handshake h || exit 0;;
-      *'"type":"fake_pause"'*) while [ ! -e "$D/go" ]; do sleep 0.05; done; rm -f "$D/go";;
+      *'"type":"fake_pause"'*) kill -0 "$PPID" 2>/dev/null && read -r _ < "$D/go";;
     esac
   done
   exec 4<&-
@@ -140,7 +149,7 @@ while IFS= read -r line <&3; do
   case "$line" in *'"subtype":"mcp_status"'*) echo "$line" >> "$D/status.log"; continue;; esac
   case "$line" in *'"subtype":"initialize"'*)
     echo "$line" >> "$D/init.log"
-    rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+    value_of request_id "$line"; rid="$V"
     # the in-process server's handshake comes before the answer (claude 2.1.346)
     # (`no-handshake`: the server is never asked, as when the CLI could not start it)
     case "$line" in *'"sdkMcpServers":["writer"]'*)
@@ -161,11 +170,12 @@ while IFS= read -r line <&3; do
     fi
     continue;; esac
   echo "$line" >> "$D/stdin.log"
-  MODE="$(cat "$D/mode.txt" 2>/dev/null || echo normal)"
+  text_of "$D/mode.txt" normal; MODE="$V"
   case "$line" in
     *'"subtype":"set_permission_mode"'*|*'"subtype":"set_model"'*)
-      rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
-      if [ "$MODE" = model-restricted ] && printf '%s' "$line" | grep -q set_model; then
+      value_of request_id "$line"; rid="$V"
+      case "$MODE:$line" in model-restricted:*set_model*) MODE=model-refused;; esac
+      if [ "$MODE" = model-refused ]; then
         printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"restricted","error_code":"restricted_by_org","model":"claude-haiku-5-5"}}\n' "$rid"
       elif [ "$MODE" = mode-error ]; then
         printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"nope"}}\n' "$rid"
@@ -173,11 +183,12 @@ while IFS= read -r line <&3; do
         printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
       fi
       continue;;
-    *'"type":"user"'*) STEER_UUID=$(uuid_of "$line"); echo "$$" >> "$D/user-pids.log";;
+    *'"type":"user"'*) value_of uuid "$line"; STEER_UUID="$V"; echo "$$" >> "$D/user-pids.log";;
     *) continue;;
   esac
-  f="$(sed -n "$((turn+1))p" "$D/turns.txt")"; turn=$((turn+1))
-  [ -z "$f" ] && f="$(tail -n 1 "$D/turns.txt")"
+  # the turn's fixture, the last one when there are fewer
+  turn=$((turn+1)); n=0; f=""
+  while IFS= read -r l && [ "$n" -lt "$turn" ]; do f="$l"; n=$((n+1)); done < "$D/turns.txt"
   case "$MODE" in
     crash-before-init) exit 3;;
     crash-after-init) play "$f" 2; exit 3;;
@@ -187,7 +198,7 @@ while IFS= read -r line <&3; do
       next_answer || exit 0; echo "$resp" >> "$D/stdin.log"
       play "$f";;
     hook)
-      cat "$D/hook-request.json"
+      text_of "$D/hook-request.json" ""; printf '%s\n' "$V"
       next_answer || exit 0; echo "$resp" >> "$D/stdin.log"
       play "$f";;
     *) play "$f";;
@@ -196,14 +207,6 @@ done
 [ "$MODE" = grandchild ] && wait
 exit 0
 "##;
-
-fn init_env() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // the login-PATH probe runs `$SHELL -ilc`: keep it to a plain sh in tests
-        std::env::set_var("SHELL", "/bin/sh");
-    });
-}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -216,6 +219,7 @@ struct Harness {
     root: PathBuf,
     fdir: PathBuf,
     fake: PathBuf,
+    pause: Gate,
     sessions: AgentSessions,
     rx: Receiver<AgentEventEnvelope>,
     sink: Sink,
@@ -333,9 +337,8 @@ fn test_timing() -> Timing {
     }
 }
 
-/// For a test in which the fake does answer: how long it takes is not what is tested. It starts a
-/// program for nearly every step (`sleep`, `rm`, `sed`, `cat`; up to ten between a steer and its
-/// echo), and each start can cost half a second on a Mac that scans them. The echo's bound stays
+/// For a test in which the fake does answer: how long it takes is not what is tested. Its start
+/// alone can wait seconds on a Mac that scans programs. The echo's bound stays
 /// under the 20 s of [`Harness::next`], so an answer that never comes still says so there.
 fn answers_come_late() -> Timing {
     Timing {
@@ -361,7 +364,6 @@ impl Harness {
     }
 
     fn with_probe(turns: &[&str], mode: &str, timing: Timing, probe: Arc<dyn McpProbe>) -> Self {
-        init_env();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vault");
         let fdir = dir.path().join("fake");
@@ -369,8 +371,8 @@ impl Harness {
         std::fs::create_dir_all(&fdir).unwrap();
         let root = root.canonicalize().unwrap();
         let fake = fdir.join("claude");
-        std::fs::write(&fake, FAKE).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&fake, FAKE);
+        let pause = Gate::new(fdir.join("go"));
         let h = {
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
@@ -382,6 +384,7 @@ impl Harness {
                 root,
                 fdir,
                 fake,
+                pause,
                 sessions: AgentSessions::with_probe(timing, probe),
                 rx,
                 sink,
@@ -534,7 +537,7 @@ impl Harness {
 
     /// Releases a `fake_pause` of the fixture.
     fn go(&self) {
-        std::fs::write(self.fdir.join("go"), "").unwrap();
+        self.pause.let_one_through();
     }
 
     /// Points the harness at a fixture whose `__FILE__` is `file` (a path in the harness vault).

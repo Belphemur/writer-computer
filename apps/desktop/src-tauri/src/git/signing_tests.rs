@@ -28,12 +28,7 @@ pub(super) fn signer(dir: &Path, works: bool) -> PathBuf {
     } else {
         "#!/bin/sh\necho 'incorrect passphrase or key locked' >&2\nexit 1\n"
     };
-    std::fs::write(&path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&path, body);
     path
 }
 
@@ -145,29 +140,16 @@ fn signing_on_or_off_git_runs_nothing_for_it() {
     let bin = w.home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = w.home.join("calls.log");
-    let real = String::from_utf8(
-        std::process::Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+    let real = crate::test_script::git().get_program().to_owned();
     let shim = bin.join("git");
-    std::fs::write(
+    crate::test_script::write_program(
         &shim,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
             log.display(),
-            real.trim()
+            real.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let mut d = w.device("A");
     d.exec = Exec::new(Spawner::detached())
         .with_env(w.env())
@@ -459,16 +441,7 @@ fn a_budget_spent_after_the_users_commit_still_reports_that_commit() {
     d.setup();
     let before = d.head();
     let slow = w.home.join("sign-slow");
-    std::fs::write(
-        &slow,
-        "#!/bin/sh\nfor last; do :; done\nsleep 3.5\nprintf -- '-----BEGIN SSH SIGNATURE-----\\nZmFrZQ==\\n-----END SSH SIGNATURE-----\\n' > \"$last.sig\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&slow, "#!/bin/sh\nfor last; do :; done\nsleep 3.5\nprintf -- '-----BEGIN SSH SIGNATURE-----\\nZmFrZQ==\\n-----END SSH SIGNATURE-----\\n' > \"$last.sig\"\n");
     sign_with(&d, &slow);
     d.write("Plan.md", "2\n");
     d.write(".chats/talk.md", "hello\n");
@@ -498,19 +471,13 @@ fn a_signer_that_does_not_answer_is_killed_and_makes_no_commit() {
     // records its pid, then becomes `sleep`
     let pid_file = w.home.join("signer.pid");
     let hang = w.home.join("sign-hang");
-    std::fs::write(
+    crate::test_script::write_program(
         &hang,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
             pid_file.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     sign_with(&d, &hang);
     // the runner's budget cuts the signer's own 120 s bound
     let exec = Exec::new(Spawner::detached())
@@ -543,7 +510,7 @@ fn a_signer_that_does_not_answer_is_killed_and_makes_no_commit() {
 }
 
 fn bytes_of(d: &Device, rev: &str) -> Vec<u8> {
-    std::process::Command::new("git")
+    crate::test_script::git()
         .args(["cat-file", "commit", rev])
         .current_dir(&d.root)
         .envs(d.env.iter().map(|(k, v)| (k, v)))
@@ -716,16 +683,7 @@ fn signing_turned_on_remakes_unsigned_local_commits_a_remote_refused() {
     // the remote now takes signed commits only
     let hook = w.remote.join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(
-        &hook,
-        "#!/bin/sh\nwhile read old new ref; do\n  for c in $(git rev-list \"$new\" --not --all); do\n    git cat-file commit \"$c\" | grep -q '^gpgsig ' || { echo 'remote: error: GH006: Commits must have verified signatures.' >&2; exit 1; }\n  done\ndone\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&hook, "#!/bin/sh\nwhile read old new ref; do\n  for c in $(git rev-list \"$new\" --not --all); do\n    git cat-file commit \"$c\" | grep -q '^gpgsig ' || { echo 'remote: error: GH006: Commits must have verified signatures.' >&2; exit 1; }\n  done\ndone\n");
     b.write("One.md", "1\n");
     b.commit();
     std::thread::sleep(Duration::from_millis(1100));
@@ -760,12 +718,7 @@ fn signing_turned_on_remakes_unsigned_local_commits_a_remote_refused() {
 }
 
 fn executable(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(path, body);
 }
 
 /// A fake signer for `format` that answers deterministically and logs its arguments one per

@@ -241,7 +241,7 @@ fn write(root: &Path, rel: &str, text: &str) {
 }
 
 fn git_cli(root: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = crate::test_script::git()
         .args(args)
         .current_dir(root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -888,7 +888,6 @@ fn the_email_variable_supplies_the_email_and_user_email_beats_it() {
 #[cfg(unix)]
 #[test]
 fn the_installation_config_of_git_gives_the_identity_and_no_git_runs() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().canonicalize().unwrap();
     let vault = work.join("vault");
@@ -905,8 +904,7 @@ fn the_installation_config_of_git_gives_the_identity_and_no_git_runs() {
     std::fs::create_dir_all(&bin).unwrap();
     let mark = work.join("git-was-run");
     let fake = bin.join("git");
-    std::fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&fake, &format!("#!/bin/sh\ntouch '{}'\n", mark.display()));
     let path = format!(
         "{}:{}",
         bin.display(),

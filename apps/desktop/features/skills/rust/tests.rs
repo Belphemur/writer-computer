@@ -119,7 +119,7 @@ fn every_end_of_the_feature_closes_its_queues_and_only_the_switch_removes_the_li
         (
             "the exit",
             |a| {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let until = std::time::Instant::now() + crate::test_script::PATIENCE;
                 crate::features::exit_until(a.handle(), until)
             },
             true,

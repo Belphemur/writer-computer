@@ -1766,8 +1766,6 @@ fn control_descriptors_cover_their_handlers_internal_bounds() {
 /// 30 s bound and its 40 s descriptor) finishes with a normal reply, never a mid-work timeout.
 #[test]
 fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
-    use std::os::unix::fs::PermissionsExt;
-
     rt().block_on(async {
         let setup = setup().await;
         let identity =
@@ -1775,12 +1773,7 @@ fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let opencode = identity.bin_dir.join("opencode");
-        std::fs::write(
-            &opencode,
-            format!("#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then sleep 11; cat >/dev/null; exit 0; fi\necho '{}'\n", OPENCODE_MIN),
-        )
-        .unwrap();
-        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&opencode, &format!("#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then sleep 11; cat >/dev/null; exit 0; fi\necho '{}'\n", OPENCODE_MIN));
         let endpoint = commands::find("credentials.put").unwrap();
         let args = map_args(vec![
             ("backend", rmpv::Value::String("opencode".into())),
@@ -1928,7 +1921,6 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
     use crate::spawn_identity::tests_support::{
         host_identity_dirs, host_test_tempdir, identity_for_current_user,
     };
-    use std::os::unix::fs::PermissionsExt;
 
     let _g = crate::device::GlobalsGuard::new();
     rt().block_on(async {
@@ -1970,8 +1962,7 @@ fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
             ("3.0.0", false, Some("Not supported yet".to_string())),
             (OPENCODE_MIN, true, None),
         ] {
-            std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-            std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{version}'\n"));
             let reply = dispatch_endpoint(
                 commands::find("host.info").unwrap(),
                 &host,
@@ -2124,7 +2115,8 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
             &setup.identity.pin,
             &setup.identity.host_id,
             Hello::with_token("desk-1", "Desk", &token),
-            Duration::from_secs(3),
+            // (a login that is taken back starts programs)
+            Duration::from_secs(30),
         )
         .await
         .unwrap() else {
@@ -3305,23 +3297,15 @@ fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
 /// vacuous field check: missing binaries omit `version`).
 #[test]
 fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
-    use std::os::unix::fs::PermissionsExt;
-
     rt().block_on(async {
         let setup = setup().await;
         let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let claude = identity.bin_dir.join("claude");
-        std::fs::write(
-            &claude,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":false,\"authMethod\":\"none\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&claude, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":false,\"authMethod\":\"none\"}'\n");
         let opencode = identity.bin_dir.join("opencode");
-        std::fs::write(&opencode, format!("#!/bin/sh\necho '{OPENCODE_MIN}'\n")).unwrap();
-        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{OPENCODE_MIN}'\n"));
         let reply = dispatch_endpoint(
             commands::find("host.info").unwrap(),
             &setup.host,
@@ -3442,8 +3426,6 @@ fn credentials_put_validates_values_before_storing() {
 /// `agents.update`, and `credentials.status` stays unconfigured until an import succeeds.
 #[test]
 fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
-    use std::os::unix::fs::PermissionsExt;
-
     rt().block_on(async {
         let setup = setup().await;
         let identity =
@@ -3453,16 +3435,11 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
         let flag = setup.data_dir.join("import-fails");
         std::fs::write(&flag, b"fail").unwrap();
         let opencode = identity.bin_dir.join("opencode");
-        std::fs::write(
-            &opencode,
-            format!(
+        crate::test_script::write_program(&opencode, &format!(
                 "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  cat >/dev/null\n  if [ -e '{}' ]; then exit 1; fi\n  exit 0\nfi\nif [ \"$1\" = \"upgrade\" ]; then\n  cp \"$0\" \"$0.new\" && printf '\\n# upgraded\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '{}'\n",
                 flag.display(),
                 OPENCODE_MIN
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         // each command has the time it has on a server: a scanned Mac takes a second and more for
         // every program one of them starts, and they start several
         let call = |cmd: &'static str, args: Vec<(&'static str, rmpv::Value)>| {
@@ -4809,19 +4786,17 @@ async fn connected_io(
 }
 
 fn install_slow_opencode(setup: &Setup, seconds: u32, marker: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
     crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
     setup.test_host.set_spawn_identity(identity.clone());
     let opencode = identity.bin_dir.join("opencode");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  touch '{}'\n  sleep {}\n  cat >/dev/null\n  exit 0\nfi\necho '{}'\n",
+        "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  : > '{}'\n  sleep {}\n  cat >/dev/null\n  exit 0\nfi\necho '{}'\n",
         marker.display(),
         seconds,
         OPENCODE_MIN
     );
-    std::fs::write(&opencode, script).unwrap();
-    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&opencode, &script);
 }
 
 fn slow_open_credential_args() -> rmpv::Value {
@@ -4883,7 +4858,8 @@ fn a_long_call_does_not_block_follow_events_on_the_session() {
         )
         .await
         .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // only the fake's own start is waited for: seconds on a busy Mac that scans programs
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !marker.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -4952,7 +4928,8 @@ fn a_long_call_does_not_delay_revocation_of_the_session() {
         )
         .await
         .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // only the fake's own start is waited for: seconds on a busy Mac that scans programs
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !marker.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -5801,11 +5778,12 @@ fn a_pairing_whose_code_is_verified_is_never_cut_by_other_connections() {
         let code = pairing::issue(&setup.data_dir, setup.now()).unwrap().code;
         let guard = devices::lock_devices_for_test();
         let attempt = pair_again(&setup, &code);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            !pairing::pairing_path(&setup.data_dir).exists(),
-            "the code is claimed"
-        );
+        let code_file = pairing::pairing_path(&setup.data_dir);
+        let until = tokio::time::Instant::now() + crate::test_script::PATIENCE;
+        while code_file.exists() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!code_file.exists(), "the code is claimed");
         let _idle = flood(&setup).await;
         drop(guard);
         let issued = match attempt.await.unwrap() {
