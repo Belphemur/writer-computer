@@ -50,6 +50,7 @@ import { registerComposerHandle } from "@features/agent/web/lib/composer-handle"
 import { stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/lib/secret-scan";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
+import { useModelRefusal } from "@features/agent/web/hooks/use-enabled-agent-models";
 import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import { CHAT_OWNERSHIP_REFUSED_NOTICE } from "@features/agent/web/stores/agent-store";
 import {
@@ -174,6 +175,8 @@ export function Composer({
   // files and folders (sidebar drag). Images and PDFs become block chips, any other file or folder
   // the `@` mention chip; one that is refused (type, size, pages, secret name) is a notice.
   const projectPath = chat.projectPath;
+  const attached = useRef(0);
+  attached.current = draft.mentions.filter(isChatFileRef).length;
   const [dropOver, setDropOver] = useState(false);
   const attachFiles = useCallback(
     async (sources: readonly ChatFileSource[]) => {
@@ -183,6 +186,7 @@ export function Composer({
       );
       const { refs, mentions, notices } = await attachChatFiles(resolved, {
         projectPath,
+        attached: attached.current,
         saveImage: chatHistoryClient.saveImage,
         importFile: chatHistoryClient.importFile,
         readBase64: fileToBase64,
@@ -248,6 +252,8 @@ export function Composer({
   // a run of the chat that goes on after its turn is stopped by Stop too
   const stoppable = canStop(chat);
   const text = draft.text;
+  // the picture stays in the draft: another model takes it
+  const cannotRead = useModelRefusal(chatId, draft.mentions);
 
   /** What the pills of the draft are checked against: the attached refs (the active note's
    *  included) and the known skills (undefined until some are listed: nothing is judged). */
@@ -391,6 +397,8 @@ export function Composer({
   /** Sends the message, or holds it when it holds a token (checked here, locally, and never
    *  logged). `anyway` is the person's "Send anyway". */
   function dispatch(now: boolean, anyway = false) {
+    // with no text, "send now" is about the queued message, not this draft
+    if (cannotRead && text.trim()) return;
     if (!anyway) {
       const matches = findSecrets(text);
       if (matches.length > 0) {
@@ -636,8 +644,8 @@ export function Composer({
           busy={busy}
           stoppable={stoppable}
           stopping={chat.state === "cancelling"}
-          canSend={text.trim() !== "" && !disabled && !waitingForSummary}
-          sendHint={waitingForSummary ? "Waiting for the summary" : undefined}
+          canSend={text.trim() !== "" && !disabled && !waitingForSummary && !cannotRead}
+          sendHint={waitingForSummary ? "Waiting for the summary" : (cannotRead ?? undefined)}
           onSend={send}
         />
       </div>
@@ -651,6 +659,15 @@ export function Composer({
             view.current?.focus();
           }}
         />
+      )}
+      {cannotRead && (
+        <p
+          role="status"
+          data-agent-cannot-read
+          className="mx-3 -mt-1 mb-2 text-[11.5px] text-text-muted"
+        >
+          {cannotRead}
+        </p>
       )}
       {unattached.length > 0 && (
         <p

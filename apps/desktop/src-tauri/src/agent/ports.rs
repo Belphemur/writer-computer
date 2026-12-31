@@ -389,6 +389,12 @@ pub trait SettingsPort: Send + Sync {
     fn number(&self, _label: &str, _key: &str) -> Option<f64> {
         None
     }
+
+    /// The models of `backend` last heard of (`model_cache`), empty when none are known: what a
+    /// message with files is checked against. Reads a file; the program is never run.
+    fn known_models(&self, _backend: &str) -> Vec<super::backend::AgentModel> {
+        Vec::new()
+    }
 }
 
 /// Default [`SettingsPort`]: every list is empty.

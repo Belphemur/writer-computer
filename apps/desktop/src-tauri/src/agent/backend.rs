@@ -45,6 +45,10 @@ pub struct AgentModel {
     pub supports_effort: bool,
     /// The levels it takes, in the program's order (empty when it does not say).
     pub effort_levels: Vec<String>,
+    /// Does the model read images, and PDFs? `None`: the program does not say. What a "no" means is
+    /// `files::refuse_unreadable`.
+    pub images: Option<bool>,
+    pub pdfs: Option<bool>,
 }
 
 /// The model of `models` that `name` asks for: the listed id itself, else the alias the program
@@ -58,6 +62,12 @@ pub fn model_named<'a>(models: &'a [AgentModel], name: &str) -> Option<&'a Agent
             .iter()
             .find(|m| m.id != "default" && m.resolves_to.as_deref() == Some(bare))
     })
+}
+
+/// The model of `models` a chat runs on: `running` can carry its effort level (`<id>#<level>`).
+pub fn model_running<'a>(models: &'a [AgentModel], running: &str) -> Option<&'a AgentModel> {
+    model_named(models, running)
+        .or_else(|| model_named(models, running.split_once('#').map(|(id, _)| id)?))
 }
 
 /// `id` without a trailing `[…]` mark.
@@ -485,6 +495,8 @@ mod tests {
                 description: None,
                 supports_effort: false,
                 effort_levels: Vec::new(),
+                images: None,
+                pdfs: None,
             })
             .collect();
         for case in vectors["cases"].as_array().unwrap() {

@@ -21,6 +21,7 @@ import {
 import { parse as parseYaml } from "yaml";
 import handoffSpec from "@shared/agent-chat-handoff.json";
 import { embedLine } from "@/lib/attachments";
+import { replayedLine } from "./chat-files";
 import { keptReport } from "./subagents";
 import type {
   AgentEvent,
@@ -1430,11 +1431,14 @@ export function replaySeed(
   const picked: string[] = [];
   let used = 0;
   for (const m of [...messages].reverse()) {
-    if (m.unsent || trimNoteWs(m.text) === "") continue;
+    // the files of a message are named under it, so the agent can open one with its read tool
+    const files = (m.images ?? []).map(replayedLine);
+    if (m.unsent || (trimNoteWs(m.text) === "" && files.length === 0)) continue;
     const chars = Array.from(m.text);
     const body =
       chars.length > perMessage ? `${chars.slice(0, perMessage).join("")} [cut]` : m.text;
-    const entry = `${m.role === "user" ? "User" : "Assistant"}: ${body}`;
+    const said = trimNoteWs(m.text) === "" ? files : [body, ...files];
+    const entry = `${m.role === "user" ? "User" : "Assistant"}: ${said.join("\n")}`;
     const cost = estTokens(entry) + 2;
     if (used + cost > budget && picked.length > 0) break;
     used += cost;

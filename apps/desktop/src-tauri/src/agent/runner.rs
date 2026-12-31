@@ -5003,6 +5003,11 @@ impl Session {
         self.transport.set_permission_mode(mode);
     }
 
+    /// The model the chat runs on (`None`: the backend's own default).
+    pub(crate) fn model(&self) -> Option<String> {
+        self.inner.lock().launch.settings.model.clone()
+    }
+
     /// The session's configured effort (tests: `/model` keeps the host's `agent.effort`).
     #[cfg(test)]
     pub(crate) fn effort(&self) -> Option<Effort> {

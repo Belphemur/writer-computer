@@ -126,10 +126,7 @@ pub fn reason(e: &BranchError) -> &'static str {
 /// The request: the capped transcript up to the branch point, Writer's list of the chat's notes,
 /// the instruction. `None` when no message has text.
 pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String> {
-    if !turns
-        .iter()
-        .any(|t| !super::chat_fold::trim_note_ws(&t.text).is_empty())
-    {
+    if !turns.iter().any(chat_store::says_something) {
         return None;
     }
     let transcript = chat_store::replay_of(turns, MAX_INPUT_TOKENS, "").text;

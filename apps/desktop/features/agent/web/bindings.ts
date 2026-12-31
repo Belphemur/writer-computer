@@ -553,6 +553,12 @@ export type AgentModel = {
 	supportsEffort: boolean,
 	/**  The levels it takes, in the program's order (empty when it does not say). */
 	effortLevels: string[],
+	/**
+	 *  Does the model read images, and PDFs? `None`: the program does not say. What a "no" means is
+	 *  `files::refuse_unreadable`.
+	 */
+	images?: boolean | null,
+	pdfs?: boolean | null,
 };
 
 /**

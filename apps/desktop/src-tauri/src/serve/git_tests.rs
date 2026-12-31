@@ -331,7 +331,7 @@ fn a_turn_on_a_server_is_one_version_in_the_hosts_own_repository() {
 #[test]
 fn a_turn_of_a_chat_of_the_host_is_one_version() {
     use crate::agent::events::{AgentEvent, PermissionDecision};
-    use crate::agent::host_chats::{ChatNews, ChatSink};
+    use crate::agent::host_chats::{ChatNews, ChatSink, HostMessage};
     use crate::agent::session::SessionOrigin;
     let Some(h) = super::agent_host_tests::agent_host() else {
         return;
@@ -352,7 +352,12 @@ fn a_turn_of_a_chat_of_the_host_is_one_version() {
     });
     let text = "[fake:permission-allow] write it";
     chats
-        .send(&chat, SessionOrigin::HostControl, Some(sink), text)
+        .send(
+            &chat,
+            SessionOrigin::HostControl,
+            Some(sink),
+            HostMessage::text(text),
+        )
         .unwrap();
     let trailer = format!("--grep=Writer-Chat: {}", chat.chat_id);
     let versions = || r.git(&["log", "--format=%H", &trailer]);

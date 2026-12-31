@@ -6,7 +6,7 @@ use super::feature_tests::{wait_for, Served};
 use super::*;
 use crate::agent::chat_store::{self, ExpectedWriter, Quiet};
 use crate::agent::events::AgentEvent;
-use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats};
+use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats, HostMessage, SendRefused};
 use crate::agent::session::SessionOrigin;
 use crate::config::ConfigValue;
 use crate::features::host::Host as FeatureHost;
@@ -21,7 +21,7 @@ const DESK: &str = "desk-1";
 /// The host with the fake `claude` as its agent program, which notes how it was started.
 pub(crate) struct AgentHost {
     pub(crate) served: Served,
-    log: PathBuf,
+    pub(super) log: PathBuf,
     child_env: PathBuf,
     /// The cards its chats showed ([`AgentHost::send`]).
     cards: Arc<parking_lot::Mutex<Vec<String>>>,
@@ -118,6 +118,14 @@ impl AgentHost {
 
     /// Send `text` to the chat; what the chat says from then on is the answer, an error in it too.
     pub(crate) fn send(&self, chat: &HostChat, text: &str) -> Arc<parking_lot::Mutex<String>> {
+        self.send_message(chat, HostMessage::text(text))
+    }
+
+    pub(crate) fn send_message(
+        &self,
+        chat: &HostChat,
+        message: HostMessage,
+    ) -> Arc<parking_lot::Mutex<String>> {
         let said = Arc::new(parking_lot::Mutex::new(String::new()));
         let (into, cards) = (Arc::clone(&said), Arc::clone(&self.cards));
         let sink: ChatSink = Arc::new(move |news| match news {
@@ -139,11 +147,8 @@ impl AgentHost {
             } => into.lock().push_str(text),
             _ => {}
         });
-        if let Err(e) = self
-            .chats()
-            .send(chat, SessionOrigin::HostControl, Some(sink), text)
-        {
-            panic!("{text}: {e}: {}", said.lock());
+        if let Err(e) = send_to(&self.chats(), chat, Some(sink), message) {
+            panic!("{e}: {}", said.lock());
         }
         said
     }
@@ -200,6 +205,16 @@ impl AgentHost {
     fn control(&self, command: &str, args: Value) -> Result<Value, IpcError> {
         self.served.control(command, args)
     }
+}
+
+/// A message as a paired desktop's: no caller but this names whose session it starts.
+pub(crate) fn send_to(
+    chats: &HostChats,
+    chat: &HostChat,
+    sink: Option<ChatSink>,
+    message: HostMessage,
+) -> Result<(), SendRefused> {
+    chats.send(chat, SessionOrigin::HostControl, sink, message)
 }
 
 fn values_of<'a>(argv: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -706,7 +721,10 @@ fn who_listens_first_hears_that_the_chat_is_not_saved() {
         let (told, sink) = unsaved();
         for text in ["one", "two"] {
             let origin = SessionOrigin::HostControl;
-            let sent = h.chats().send(&chat, origin, Some(Arc::clone(&sink)), text);
+            let message = HostMessage::text(text);
+            let sent = h
+                .chats()
+                .send(&chat, origin, Some(Arc::clone(&sink)), message);
             sent.unwrap();
         }
         assert_eq!(*told.lock(), [true]);
@@ -724,12 +742,10 @@ fn a_first_message_the_stopping_agent_overtakes_is_refused() {
     chats.set_start_hook(Some(Arc::new(move || {
         weak.upgrade().unwrap().close_vault(SERVE_LABEL);
     })));
-    let sent = chats.send(&chat, SessionOrigin::HostControl, None, "too late");
+    let message = HostMessage::text("too late");
+    let sent = chats.send(&chat, SessionOrigin::HostControl, None, message);
     chats.set_start_hook(None);
-    assert_eq!(
-        sent,
-        Err("the chat ended before the message was sent".into())
-    );
+    assert_eq!(sent, Err(SendRefused::Ended));
     wait_for("no session is left", || {
         chats.sessions().by_chat(&chat.chat_id).is_none()
     });

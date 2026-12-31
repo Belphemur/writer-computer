@@ -90,7 +90,7 @@ pub async fn opencode_status<R: Runtime>(
 
 /// The models of the server, live, with provider names, prices and capabilities. The first answer
 /// after a start can be empty (the server settles its providers a moment later), so it asks again
-/// for a few seconds before it gives an empty list.
+/// for a few seconds before it gives an empty list. What it gives is kept (`driver::models_kept`).
 #[tauri::command]
 pub async fn opencode_models<R: Runtime>(
     webview: tauri::Webview<R>,
@@ -99,7 +99,8 @@ pub async fn opencode_models<R: Runtime>(
     let servers = servers(&app)?;
     let label = webview.label().to_string();
     let root = root_of(&app, &webview)?;
-    blocking(move || servers.models(&label, &root).map_err(AppError::Io)).await
+    blocking(move || super::driver::models_kept(&servers, &label, &root).map_err(AppError::Io))
+        .await
 }
 
 /// The rules the user saved with "Always allow" in OpenCode for this vault's project. A project

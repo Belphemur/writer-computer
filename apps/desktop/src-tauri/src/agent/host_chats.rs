@@ -9,11 +9,12 @@ use super::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use super::chat_note_writer::{ChatNoteWriter, WritesFor};
 use super::chat_store::{self, ChatStoreError, WindowWrites, Writes};
 use super::cli_launcher::{self, Launcher};
-use super::events::{AgentEvent, AgentSettings, Effort, StartSessionRequest};
+use super::events::{AgentEvent, AgentSettings, ContextRef, Effort, StartSessionRequest};
+use super::files::{self, FileKind, FilePart, FileRefused, NewFile};
 use super::host_settings::host_agent_settings;
 use super::ports::{DesktopChats, InjectAgentsMd};
 use super::project_context::{QueryHits, SourceIndex, SourceQuery};
-use super::session::{AgentSessions, SessionOrigin, Sink};
+use super::session::{validate_context, AgentSessions, SessionOrigin, Sink};
 use super::start_assembly::{assemble_start, StartInput};
 use crate::features::host::{host_text, Host};
 use crate::features::scope::Spawner;
@@ -28,11 +29,96 @@ use std::time::Duration;
 /// How long a chat's note waits for more before it is written.
 const NOTE_DELAY: Duration = Duration::from_millis(500);
 
-/// What [`HostChats::send`] answers when the backend dropped the message.
+/// What [`SendRefused::NotAccepted`] reads.
 pub const NOT_ACCEPTED: &str = "the agent did not accept the message";
 
-/// What it answers when the chat was ended while the message was on its way.
-const ENDED: &str = "the chat ended before the message was sent";
+/// One message for a chat: what a room, a paired desktop or any other caller hands over. Not `Debug`:
+/// it holds what the user wrote.
+#[derive(Clone, PartialEq)]
+pub struct HostMessage {
+    /// A UUID, the caller's own, so it can tell a repeated send.
+    pub id: String,
+    /// What the user wrote: what the chat's note records.
+    pub text: String,
+    /// What the model gets, when that is more than `text` (a pane adds what its references are).
+    pub prompt: Option<String>,
+    /// What the message names in the vault, attached files that are there already among it.
+    pub context: Vec<ContextRef>,
+    /// Files that came with it. They are checked, saved in the chat's `assets` folder and added to
+    /// `context` and to the prompt's lines about files: the caller writes none of that.
+    pub files: Vec<NewFile>,
+}
+
+impl HostMessage {
+    /// A message of words only.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: text.into(),
+            prompt: None,
+            context: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+}
+
+/// Why [`HostChats::send`] did not deliver. `Display` is what the user can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendRefused {
+    /// A file of it is not taken. Nothing was written: the note is unchanged, no file was kept and no
+    /// program started.
+    File(FileRefused),
+    /// The message itself is wrong (its id, a path outside the vault). Nothing was written.
+    Invalid(String),
+    /// The backend dropped it. The note has it, marked unsent, unless it was to wait for a turn.
+    NotAccepted,
+    /// The chat was ended while the message was on its way.
+    Ended,
+    /// The session refused it or did not start.
+    Failed(String),
+}
+
+impl std::fmt::Display for SendRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(why) => why.fmt(f),
+            Self::Invalid(why) | Self::Failed(why) => f.write_str(why),
+            Self::NotAccepted => f.write_str(NOT_ACCEPTED),
+            Self::Ended => f.write_str("the chat ended before the message was sent"),
+        }
+    }
+}
+
+/// A message that was checked: what is recorded, what is sent, its files in both forms.
+struct Ready {
+    id: String,
+    text: String,
+    prompt: String,
+    context: Vec<ContextRef>,
+    parts: Vec<FilePart>,
+    saved: SavedFiles,
+}
+
+/// The files a send saved: taken away again when it ends before the message has a place (the note, or
+/// the agent's queue).
+#[derive(Default)]
+struct SavedFiles(Vec<PathBuf>);
+
+impl SavedFiles {
+    fn keep(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for SavedFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Err(e) = crate::open_folder::remove(path) {
+                log::warn!(target: "agent", "agent: the file of a refused message stays: {}", e.kind());
+            }
+        }
+    }
+}
 
 /// One host chat: where it lives and which backend, project and model it uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,21 +459,96 @@ impl HostChats {
         self.told.unsent.lock().remove(chat_id);
     }
 
-    /// Send `text` to the chat, starting its session when it has none; `sink` hears of the chat from
-    /// now on, until [`Self::end`]. `Ok` once the backend took the message.
+    /// Whether `chat` takes files of these `kinds`, before a caller fetches them: a model that says
+    /// it reads none refuses. The sizes are `files::limits()`.
+    pub fn takes_files(&self, chat: &HostChat, kinds: &[FileKind]) -> Result<(), FileRefused> {
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        let live = self
+            .sessions
+            .by_chat(&chat.chat_id)
+            .filter(|s| !s.is_terminal());
+        let running = match live {
+            Some(session) => Some((session.backend().id, session.model())),
+            // the model its start will choose; a start that cannot choose says so itself
+            None => self
+                .sessions
+                .backend_for(chat.backend.as_deref())
+                .ok()
+                .and_then(|backend| {
+                    let settings = self.chat_settings(&backend, chat.model.as_deref()).ok()?;
+                    Some((backend.id, settings.model))
+                }),
+        };
+        let Some((backend, model)) = running else {
+            return Ok(());
+        };
+        let known = self.sessions.ports().settings().known_models(backend);
+        files::refuse_unreadable(&known, model.as_deref(), kinds.iter().copied())
+    }
+
+    /// Everything that can refuse a message, before the note has it; then its new files are saved.
+    fn ready(&self, chat: &HostChat, message: HostMessage) -> Result<Ready, SendRefused> {
+        let HostMessage {
+            id,
+            text,
+            prompt,
+            mut context,
+            files: new,
+        } = message;
+        if uuid::Uuid::try_parse(&id).is_err() {
+            return Err(SendRefused::Invalid("a message id must be a UUID".into()));
+        }
+        validate_context(&chat.root, &context).map_err(SendRefused::Invalid)?;
+        let refused = |why: FileRefused| {
+            log::info!(target: "agent", "agent: a message with files was refused ({})", why.class());
+            SendRefused::File(why)
+        };
+        let new_kinds = files::kinds_of_new(&new).map_err(refused)?;
+        let kinds: Vec<FileKind> = files::kinds_of(&context).chain(new_kinds.clone()).collect();
+        self.takes_files(chat, &kinds).map_err(refused)?;
+        let parts = files::load_message(&chat.root, &context, &new).map_err(refused)?;
+        let mut saved = SavedFiles::default();
+        for (kind, file) in new_kinds.iter().zip(&new) {
+            let project = chat.project_path.as_deref();
+            let at =
+                files::save_bytes(&chat.root, project, &file.name, &file.bytes).map_err(refused)?;
+            saved.0.push(at.abs_path);
+            context.push(kind.context_ref(at.rel_path));
+        }
+        let prompt = files::with_file_lines(
+            prompt.as_deref().unwrap_or(&text),
+            &context,
+            chat.project_path.as_deref(),
+        );
+        Ok(Ready {
+            id,
+            text,
+            prompt,
+            context,
+            parts,
+            saved,
+        })
+    }
+
+    /// Send a message to the chat, starting its session when it has none; `sink` hears of the chat
+    /// from now on, until [`Self::end`]. `Ok` once the backend took the message. Blocking.
     pub fn send(
         &self,
         chat: &HostChat,
         origin: SessionOrigin,
         sink: Option<ChatSink>,
-        text: &str,
-    ) -> Result<(), String> {
+        message: HostMessage,
+    ) -> Result<(), SendRefused> {
         let sending = Arc::new(Sending {
             chat_id: chat.chat_id.clone(),
             ended: AtomicBool::new(false),
         });
         self.sending.lock().push(Arc::clone(&sending));
-        let sent = self.send_unless_ended(chat, origin, sink, text, &sending);
+        let sent = self
+            .ready(chat, message)
+            .and_then(|message| self.send_unless_ended(chat, origin, sink, message, &sending));
         self.sending.lock().retain(|s| !Arc::ptr_eq(s, &sending));
         if sent.is_err() && sending.ended.load(Ordering::SeqCst) {
             // what this send opened after the end: its session, its note's slot, its listener
@@ -401,10 +562,14 @@ impl HostChats {
         chat: &HostChat,
         origin: SessionOrigin,
         sink: Option<ChatSink>,
-        text: &str,
+        mut message: Ready,
         sending: &Sending,
-    ) -> Result<(), String> {
+    ) -> Result<(), SendRefused> {
         let chat_id = chat.chat_id.as_str();
+        // a large picture takes a while to be made ready
+        if sending.ended.load(Ordering::SeqCst) {
+            return Err(SendRefused::Ended);
+        }
         if let Some(sink) = sink {
             let before = self.told.sinks.lock().insert(chat.chat_id.clone(), sink);
             // the first to listen may have missed it (a model chosen before the first message); one
@@ -415,7 +580,7 @@ impl HostChats {
         }
         let writer = self.open_note(chat);
         self.told_unsent(chat_id);
-        let message_id = uuid::Uuid::new_v4().to_string();
+        let message_id = message.id.clone();
         // A message written while a turn runs goes through the queue path (as the pane does): the
         // note must not record it yet (`record_send` clears the in-flight assistant events); the
         // CLI's `message-received` receipt places it in order through the accepted-send table.
@@ -429,8 +594,8 @@ impl HostChats {
                 AcceptedSend {
                     chat_id: chat.chat_id.clone(),
                     line: SentLine {
-                        text: text.to_string(),
-                        context: Vec::new(),
+                        text: message.text.clone(),
+                        context: message.context.clone(),
                     },
                 },
             );
@@ -441,15 +606,17 @@ impl HostChats {
                     hook();
                 }
             }
+            let (prompt, parts) = (message.prompt.clone(), message.parts.clone());
             match self
                 .sessions
-                .queue_line(&chat.label, chat_id, &message_id, text.to_string(), &[])
+                .queue_line_ready(&chat.label, chat_id, &message_id, prompt, parts)
             {
                 Ok(handoff) => {
                     if handoff.dropped.iter().any(|d| d == &message_id) {
                         self.told.accepted.lock().remove(&message_id);
-                        return Err(NOT_ACCEPTED.into());
+                        return Err(SendRefused::NotAccepted);
                     }
+                    message.saved.keep();
                     return Ok(());
                 }
                 Err(e) => {
@@ -461,19 +628,21 @@ impl HostChats {
                         .by_chat(chat_id)
                         .is_none_or(|s| s.is_terminal())
                     {
-                        return Err(e.0);
+                        return Err(SendRefused::Failed(e.0));
                     }
                 }
             }
         }
+        // the note names its files from here on
+        message.saved.keep();
         // record the accepted send in the chat note first (marked unsent), then clear the mark
         // when the backend takes it
         let recorded = writer.send(
             chat_id,
             &SentMessage {
                 message_id: message_id.clone(),
-                text: text.to_string(),
-                context: Vec::new(),
+                text: message.text,
+                context: message.context,
                 ts: chat_store::now_ms(),
             },
         );
@@ -495,20 +664,27 @@ impl HostChats {
                     hook();
                 }
             }
-            self.start(chat, origin, &writer)?;
+            self.start(chat, origin, &writer)
+                .map_err(SendRefused::Failed)?;
         }
         // an end marks the sends before it looks for sessions: one that did not see this session is
         // seen here
         if sending.ended.load(Ordering::SeqCst) {
-            return Err(ENDED.into());
+            return Err(SendRefused::Ended);
         }
         let handoff = self
             .sessions
-            .send(&chat.label, chat_id, &message_id, text.to_string(), &[])
-            .map_err(|e| e.0)?;
+            .send_ready(
+                &chat.label,
+                chat_id,
+                &message_id,
+                message.prompt,
+                message.parts,
+            )
+            .map_err(|e| SendRefused::Failed(e.0))?;
         if handoff.dropped.iter().any(|d| d == &message_id) {
             // the backend dropped the message: leave it unsent in the note and tell the chat
-            return Err(NOT_ACCEPTED.into());
+            return Err(SendRefused::NotAccepted);
         }
         writer.mark_delivered(chat_id, &message_id);
         Ok(())

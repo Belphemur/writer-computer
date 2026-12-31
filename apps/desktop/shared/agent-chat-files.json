@@ -1,5 +1,5 @@
 {
-  "$comment": "What an agent chat accepts, by file extension, with the media type the model reads it as. mediaTypes are the image formats of a native image content block: a subset of attachments.json importExtensions (svg, avif, bmp and heic are importable into a note but the model cannot read them). documentMediaTypes are the formats of a native document content block (PDF), a subset of attachments.json documentExtensions; documentMaxBytes and documentMaxPages are the API's request caps (32 MB for the whole request with the base64 overhead, 100 pages), so the file is refused before it is sent. Read by src-tauri/src/agent/files.rs (include_str!) and features/agent/web/lib/chat-files.ts (JSON import); the image size cap is attachments.json maxBytes. Spec: SPECs/native-agent-spec.md, Files in the composer; SPECs/pdf-spec.md, Agent attachments.",
+  "$comment": "What an agent chat accepts, by file extension, with the media type the model reads it as. mediaTypes are the image formats of a native image content block: a subset of attachments.json importExtensions (svg, avif, bmp and heic are importable into a note but the model cannot read them). documentMediaTypes are the formats of a native document content block (PDF), a subset of attachments.json documentExtensions. Limits, in bytes of file (base64 adds a third) and pixels: documentMaxBytes and documentMaxPages for one PDF; an image as it comes is capped by attachments.json maxBytes, and any file on a server also by code-files.json maxReadBytes; maxFiles, maxReceivedBytes and maxSentBytes for all files of one message, before and after the pictures are made smaller. imageSentMaxBytes and imageSentMaxSide are what one picture may be when it is sent: a larger one is sent as a copy of imageShrunkSide (the providers' own limits: 10 MB of base64 an image, 3,000 pixels a side in a request with more than 20 files). imageDecodeMaxSide and imageDecodeMaxMemory bound the decoder that makes the copy. references are the words of the <references> block of a prompt and of its two file lines; replayed names a file of an earlier message where a new session gets that message as text; cannotRead is what the user reads when the model takes no such file. Read by src-tauri/src/agent/files.rs (include_str!), features/agent/web/lib/chat-files.ts and context-text.ts (JSON import); vectors in agent-file-lines-vectors.json. Spec: SPECs/native-agent-spec.md, Files in the composer; SPECs/pdf-spec.md, Agent attachments.",
   "mediaTypes": {
     "png": "image/png",
     "jpg": "image/jpeg",
@@ -11,5 +11,23 @@
     "pdf": "application/pdf"
   },
   "documentMaxBytes": 23068672,
-  "documentMaxPages": 100
+  "documentMaxPages": 100,
+  "maxFiles": 10,
+  "maxReceivedBytes": 62914560,
+  "maxSentBytes": 23068672,
+  "imageSentMaxBytes": 7340032,
+  "imageSentMaxSide": 3000,
+  "imageShrunkSide": 2576,
+  "imageDecodeMaxSide": 16000,
+  "imageDecodeMaxMemory": 268435456,
+  "references": {
+    "header": "Attached by the user, paths relative to the working directory (read them with the Read tool when relevant):",
+    "image": "- {token} (image, also attached to this message)",
+    "document": "- {token} (PDF, also attached to this message)"
+  },
+  "replayed": "(attached: {path})",
+  "cannotRead": {
+    "image": "{model} cannot read images",
+    "document": "{model} cannot read PDFs"
+  }
 }

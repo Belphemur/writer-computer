@@ -58,6 +58,7 @@ import { useEditorNoticeStore } from "@/components/editor-area/editor-notice-sto
 import {
   DOCUMENT_MAX_PAGES,
   IMAGE_TOKEN_ESTIMATE,
+  MAX_FILES,
   attachChatFiles,
   chatFileRef,
   chatFilesOfTransfer,
@@ -66,6 +67,7 @@ import {
   refusal,
   type ChatFileIo,
 } from "@features/agent/web/lib/chat-files";
+import { refreshBackendModels, resetBackendModelsForTests } from "@/lib/features/agent-backends";
 import { serviceContributions } from "@/lib/features/services";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import { parseChatNote, serializeChatNote, emptyMeta } from "@features/agent/web/lib/chat-note";
@@ -145,7 +147,7 @@ describe("attaching images to a chat draft", () => {
     );
     expect(r.refs.map((x) => x.path)).toEqual([".writer/chats/assets/ok.png"]);
     expect(r.notices).toHaveLength(2);
-    expect(r.notices[0]).toMatch(/a\.svg is not an image or PDF Claude can read/);
+    expect(r.notices[0]).toMatch(/a\.svg is not an image or PDF a chat can read/);
     expect(r.notices[1]).toMatch(/big\.png is over the \d+ MB limit/);
     expect(i.saveImage).toHaveBeenCalledTimes(1); // oversize bytes never cross the IPC
     expect(refusal("a.png", 1)).toBeNull();
@@ -169,6 +171,36 @@ describe("attaching images to a chat draft", () => {
     );
     expect(r.notices).toEqual(["Not attached: disk full"]);
     expect(r.refs.map((x) => x.path)).toEqual([".writer/chats/assets/b.png"]);
+  });
+});
+
+describe("how many files one message takes", () => {
+  it("attaches up to the limit, says so once, and saves nothing over it; mentions still attach", async () => {
+    const saveImage = vi.fn(async (_p: string | null, name: string) => ({
+      path: `.writer/chats/assets/${name}`,
+      name,
+      copied: true,
+      isDir: false,
+    }));
+    const r = await attachChatFiles(
+      [
+        { kind: "file", file: file("a.png", "image/png") },
+        { kind: "file", file: file("b.png", "image/png") },
+        { kind: "vault", path: "c.pdf" },
+        { kind: "vault", path: "notes/d.md" },
+      ],
+      {
+        projectPath: null,
+        attached: MAX_FILES - 1,
+        saveImage,
+        importFile: vi.fn(),
+        readBase64: vi.fn(async () => "AAAA"),
+      },
+    );
+    expect(r.refs.map((x) => x.path)).toEqual([".writer/chats/assets/a.png"]);
+    expect(r.mentions).toEqual([{ path: "notes/d.md", isDir: false }]);
+    expect(r.notices).toEqual(["Not attached: at most 10 files in one message"]);
+    expect(saveImage).toHaveBeenCalledOnce();
   });
 });
 
@@ -343,7 +375,7 @@ describe("attaching PDFs to a chat draft", () => {
     );
     expect(r.refs.map((x) => x.path)).toEqual(["pics/ok.png"]);
     expect(r.notices).toHaveLength(3);
-    expect(r.notices[0]).toBe("Not attached: long.pdf has 101 pages, Claude reads up to 100");
+    expect(r.notices[0]).toBe("Not attached: long.pdf has 101 pages, the limit is 100");
     expect(counter.ofPath).toHaveBeenCalledWith("papers/long.pdf", "vault");
     expect(counter.ofPath).toHaveBeenCalledWith("/x/long3.pdf", "path");
     expect(counter.ofBytes).toHaveBeenCalledOnce();
@@ -597,7 +629,7 @@ describe("the composer and the transcript", () => {
     paste([file("a.svg", "image/svg+xml")]);
     await flush(5);
     expect(draft()).toHaveLength(0);
-    expect(useEditorNoticeStore.getState().message).toMatch(/a\.svg is not an image or PDF Claude/);
+    expect(useEditorNoticeStore.getState().message).toMatch(/a\.svg is not an image or PDF a chat/);
     paste([file("big.png", "image/png", 51 * 1024 * 1024)]);
     await flush(5);
     expect(useEditorNoticeStore.getState().message).toMatch(/over the \d+ MB limit/);
@@ -649,7 +681,7 @@ describe("the composer and the transcript", () => {
       expect(draft()).toHaveLength(0);
       expect(hoisted.saveImage).not.toHaveBeenCalled();
       expect(useEditorNoticeStore.getState().message).toMatch(
-        /huge\.pdf has 250 pages, Claude reads up to 100/,
+        /huge\.pdf has 250 pages, the limit is 100/,
       );
     });
 
@@ -725,6 +757,43 @@ describe("the composer and the transcript", () => {
     expect(card.querySelectorAll("[data-agent-turn-images] [data-agent-image-thumb]")).toHaveLength(
       1,
     );
+  });
+
+  it("a model that reads no images keeps the picture in the composer, says so and does not send", async () => {
+    const row = { provider: "", variants: [], available: true };
+    await act(async () => {
+      await refreshBackendModels({
+        backendId: "claude",
+        models: async () => [
+          { ...row, id: "words", label: "Words", image: false },
+          { ...row, id: "eyes", label: "Eyes" },
+        ],
+      });
+    });
+    const chatId = get().activeChatId!;
+    const choose = (model: string) =>
+      act(() => useAgentStore.setState({ chatModels: { [chatId]: { model, effort: null } } }));
+    choose("words");
+    paste([file("a.png", "image/png")]);
+    await flush(5);
+    act(() => get().setDraft(chatId, { text: "describe it" }));
+    const sent = vi.spyOn(mock, "send");
+    const button = () => $("button[aria-label='Send']") as HTMLButtonElement;
+    expect($("[data-agent-cannot-read]")!.textContent).toBe("Words cannot read images");
+    expect(button().disabled).toBe(true);
+    pressKey(composerView(container), "Enter");
+    pressKey(composerView(container), "Enter", { metaKey: true });
+    await flush(5);
+    expect(sent).not.toHaveBeenCalled();
+    expect(draft()).toHaveLength(1);
+
+    choose("eyes");
+    expect($("[data-agent-cannot-read]")).toBeNull();
+    expect(button().disabled).toBe(false);
+    pressKey(composerView(container), "Enter");
+    await flush(5);
+    expect(sent).toHaveBeenCalledOnce();
+    resetBackendModelsForTests();
   });
 
   it("a restored chat shows the thumbnails, and a click opens the image", () => {

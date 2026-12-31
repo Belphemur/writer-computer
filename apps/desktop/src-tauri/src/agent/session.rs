@@ -17,7 +17,7 @@ use super::changes::ChangeStore;
 use super::cli_launcher::Launcher;
 use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
 use super::events::*;
-use super::files::{self, Outgoing};
+use super::files::{self, FilePart, Outgoing};
 use super::follow::FollowHub;
 use super::mcp_menu::McpCache;
 use super::mcp_wiring;
@@ -1430,7 +1430,32 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<HandOff, Rejected> {
-        let (s, out, notes) = self.outgoing(label, chat_id, message_id, text, context)?;
+        let (s, files) = self.load_files(label, chat_id, context)?;
+        self.send_loaded(s, message_id, text, files)
+    }
+
+    /// [`Self::send`] of a message whose files were checked and loaded before (`HostChats`, which
+    /// must refuse one before it writes the note).
+    pub fn send_ready(
+        &self,
+        label: &str,
+        chat_id: &str,
+        message_id: &str,
+        text: String,
+        files: Vec<FilePart>,
+    ) -> Result<HandOff, Rejected> {
+        self.refuse_in_handoff(chat_id)?;
+        self.send_loaded(self.get(label, chat_id)?, message_id, text, files)
+    }
+
+    fn send_loaded(
+        &self,
+        s: Arc<Session>,
+        message_id: &str,
+        text: String,
+        files: Vec<FilePart>,
+    ) -> Result<HandOff, Rejected> {
+        let (out, notes) = Self::outgoing(&s, message_id, text, files);
         s.send(out).map_err(|e| {
             s.restore_secret_notes(notes);
             Rejected(format!("cannot send: {e:?}"))
@@ -1448,7 +1473,31 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<HandOff, Rejected> {
-        let (s, out, notes) = self.outgoing(label, chat_id, message_id, text, context)?;
+        let (s, files) = self.load_files(label, chat_id, context)?;
+        self.queue_loaded(s, message_id, text, files)
+    }
+
+    /// [`Self::queue_line`] of a message whose files were checked and loaded before.
+    pub fn queue_line_ready(
+        &self,
+        label: &str,
+        chat_id: &str,
+        message_id: &str,
+        text: String,
+        files: Vec<FilePart>,
+    ) -> Result<HandOff, Rejected> {
+        self.refuse_in_handoff(chat_id)?;
+        self.queue_loaded(self.get(label, chat_id)?, message_id, text, files)
+    }
+
+    fn queue_loaded(
+        &self,
+        s: Arc<Session>,
+        message_id: &str,
+        text: String,
+        files: Vec<FilePart>,
+    ) -> Result<HandOff, Rejected> {
+        let (out, notes) = Self::outgoing(&s, message_id, text, files);
         s.queue_line(out, message_id).map_err(|e| {
             s.restore_secret_notes(notes);
             Rejected(format!("cannot send: {e:?}"))
@@ -1473,31 +1522,59 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<HandOff, Rejected> {
-        let (s, out, notes) = self.outgoing(label, chat_id, message_id, text, context)?;
+        let (s, files) = self.load_files(label, chat_id, context)?;
+        let (out, notes) = Self::outgoing(&s, message_id, text, files);
         s.steer(out, message_id).map_err(|e| {
             s.restore_secret_notes(notes);
             Rejected(format!("cannot send: {e:?}"))
         })
     }
 
-    /// The validated message of a send or a steer, with its session and the number of secret notes
-    /// it carries (claimed here, given back by the caller if the message does not go).
-    fn outgoing(
-        &self,
-        label: &str,
-        chat_id: &str,
-        message_id: &str,
-        text: String,
-        context: &[ContextRef],
-    ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
+    fn refuse_in_handoff(&self, chat_id: &str) -> Result<(), Rejected> {
         if self.handoff_held(chat_id) {
             return Err(Rejected(
                 super::chat_store::handoff_in_progress_message().into(),
             ));
         }
+        Ok(())
+    }
+
+    /// The chat's session and the files a message of these refs carries, checked: inside the vault,
+    /// of a kind the chat's model reads, within the limits.
+    fn load_files(
+        &self,
+        label: &str,
+        chat_id: &str,
+        context: &[ContextRef],
+    ) -> Result<(Arc<Session>, Vec<FilePart>), Rejected> {
+        self.refuse_in_handoff(chat_id)?;
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;
-        let files = files::load_parts(&s.root, context).map_err(Rejected)?;
+        if files::kinds_of(context).next().is_none() {
+            return Ok((s, Vec::new()));
+        }
+        let known = self.ports().settings().known_models(s.backend().id);
+        let files = files::refuse_unreadable(
+            &known,
+            s.model().as_deref(),
+            files::kinds_of(context),
+        )
+        .and_then(|()| files::load_parts(&s.root, context))
+        .map_err(|e| {
+            log::info!(target: "agent", "agent: a message with files was refused ({})", e.class());
+            Rejected(e.to_string())
+        })?;
+        Ok((s, files))
+    }
+
+    /// The message of a send or a steer, and the secret notes it carries (claimed here, given back by
+    /// the caller if the message does not go).
+    fn outgoing(
+        s: &Session,
+        message_id: &str,
+        text: String,
+        files: Vec<FilePart>,
+    ) -> (Outgoing, Vec<String>) {
         // what the user answered to a request for a secret since the last message, as short lines
         // that name no value (ADR 2026-12-02): the agent learns it with this message
         let notes = s.claim_secret_notes();
@@ -1508,18 +1585,15 @@ impl AgentSessions {
         } else {
             format!("[Writer] {}\n\n{text}", notes.join(" "))
         };
-        Ok((
-            s,
-            Outgoing {
-                text,
-                files,
-                message_id: Some(message_id.to_string()),
-                receipt: None,
-                start: None,
-                notes: notes.clone(),
-            },
-            notes,
-        ))
+        let out = Outgoing {
+            text,
+            files,
+            message_id: Some(message_id.to_string()),
+            receipt: None,
+            start: None,
+            notes: notes.clone(),
+        };
+        (out, notes)
     }
 
     /// After the user answered a card on a chat whose turn has ended, the agent must hear it: the

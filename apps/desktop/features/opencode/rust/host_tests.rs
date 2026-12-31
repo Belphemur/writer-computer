@@ -634,3 +634,60 @@ fn the_gate_of_its_shell_answers_as_the_host_does() {
         }
     }
 }
+
+/// A picture goes to OpenCode as a `data:` file of the prompt; a model whose list names no images
+/// refuses it before anything is written or asked.
+#[test]
+fn a_picture_reaches_opencode_unless_its_model_reads_none() {
+    use crate::agent::files::{FileKind, FileRefused, NewFile};
+    use crate::agent::host_chats::{HostChat, HostMessage, SendRefused};
+    use crate::serve::agent_host_tests::send_to;
+
+    let (s, program) = served(false);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let listed = gateway.fetch_models("opencode").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    let that = |reads| listed.iter().find(|m| m.images == Some(reads)).unwrap();
+    let chats = gateway.running().unwrap();
+    let send = |model: &str| {
+        let (chat_id, _said) = open_chat(&s, &gateway, Some(model));
+        let chat = HostChat {
+            root: s.root.clone(),
+            label: SERVE_LABEL.into(),
+            chat_id,
+            project_path: None,
+            backend: Some("opencode".into()),
+            model: Some(model.into()),
+        };
+        let message = HostMessage {
+            files: vec![NewFile {
+                name: "a.png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }],
+            ..HostMessage::text("look at this")
+        };
+        send_to(&chats, &chat, None, message)
+    };
+    let blind = that(false);
+    let why = FileRefused::CannotRead {
+        model: blind.label.clone(),
+        kind: FileKind::Image,
+    };
+    assert_eq!(send(&blind.id), Err(SendRefused::File(why)));
+    assert!(server.prompts().is_empty());
+    assert!(!s.root.join(".writer/chats/assets").exists());
+
+    send(&that(true).id).unwrap();
+    wait_for("the prompt arrives", || !server.prompts().is_empty());
+    let prompt = server.prompts().remove(0);
+    assert!(
+        prompt.contains("data:image/png;base64,iVBORw0KGgo="),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("assets/a.png (image, also attached"),
+        "{prompt}"
+    );
+    gateway.shutdown();
+}
