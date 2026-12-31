@@ -1012,6 +1012,34 @@ mod tests {
         assert!(!root.join(".writer/chats/assets/n.md").exists());
     }
 
+    /// What a file is matters where a model gets it as a block; a dropped file of any other type, or
+    /// one whose bytes are not what its name says, is still copied as it is.
+    #[test]
+    fn a_dropped_file_that_is_no_image_keeps_its_name_and_its_bytes() {
+        let (_d, root) = vault();
+        std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("data.zip", &b"PK\x03\x04"[..]),
+            ("notes.txt", b"plain words"),
+            ("page.svg", b"<svg/>"),
+            ("Makefile", b"all:"),
+            ("odd.png", b"\x01\x02"),
+            ("odd.pdf", b"no pdf"),
+        ] {
+            let from = outside.path().join(name);
+            std::fs::write(&from, bytes).unwrap();
+            for (project, folder) in [
+                (None, ".writer/chats/assets"),
+                (Some("Projects/Demo"), "Projects/Demo/.chats/assets"),
+            ] {
+                let copied = import_path(&root, project, &from).unwrap();
+                assert_eq!(copied.path, format!("{folder}/{name}"));
+                assert_eq!(std::fs::read(root.join(&copied.path)).unwrap(), bytes);
+            }
+        }
+    }
+
     #[test]
     fn secret_names_folders_from_outside_and_over_cap_files_are_refused() {
         let (_d, root) = vault();
