@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Chat with Claude Code over your notes in a pane beside the editor.",
   "enabledByDefault": true,
+  "host": true,
   "spawnsAgentChildren": true,
   "activation": ["onStartup"],
   "memory": {
@@ -72,7 +73,7 @@
       "agent_update_project"
     ],
     "events": ["agent:event"],
-    "hooks": ["start", "onWorkspaceClose", "onExit"],
+    "hooks": ["start", "stop", "onWorkspaceClose", "onExit"],
     "cliCommands": ["project:archive", "project:unarchive", "temp_list", "temp_read", "temp_write"],
     "ipcCommands": ["agent:temp"]
   },

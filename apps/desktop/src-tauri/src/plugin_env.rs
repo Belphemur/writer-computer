@@ -155,10 +155,28 @@ pub fn prepend_extra_path(base: &str, extra: Option<&str>) -> String {
 
 /* ------------------------------------------------------------------ which */
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f` with `home` as the user's home, on this thread only.
+#[cfg(test)]
+pub(crate) fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+    let before = TEST_HOME.replace(Some(home.to_path_buf()));
+    let out = f();
+    TEST_HOME.set(before);
+    out
+}
+
 /// The user's home: the account database's (`getpwuid`), never `$HOME` of the process, which a
 /// caller that starts Writer (`HOME=/tmp/x writer`) chooses. Tests honour `$HOME` (they point it
 /// at a temporary folder); `USERPROFILE` is the fallback where there is no account database.
 pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with_borrow(Clone::clone) {
+        return Some(home);
+    }
     #[cfg(unix)]
     let account = account().map(|a| a.home);
     #[cfg(not(unix))]

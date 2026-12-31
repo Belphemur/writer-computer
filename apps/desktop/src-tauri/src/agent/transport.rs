@@ -175,12 +175,9 @@ pub struct LaunchConfig {
     /// The roles rendered for the backend (Claude: the `--agents` JSON), `None` when
     /// orchestration is off.
     pub agents: Option<String>,
-    /// Directory holding the `writer` launcher, put first on the child's PATH (`cli_launcher`);
-    /// `None` when there is none.
-    pub cli_dir: Option<PathBuf>,
-    /// Writer's app data folder: the memory of the tool routes, the chats' temp folders and what an
-    /// in-process tool reads. `None` when there is none.
-    pub app_data: Option<PathBuf>,
+    /// The `writer` launcher (`cli_launcher`): its folder goes first on the child's PATH. `None` when
+    /// there is none.
+    pub cli_dir: Option<super::cli_launcher::Launcher>,
     /// The memory folder of this chat (`agent.memory` = `vault`), created already.
     pub memory_dir: Option<PathBuf>,
     /// Writer's own MCP server for the chat (`mcp_wiring`), `None` without a launcher.

@@ -17,6 +17,7 @@ use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::project_context::SpawnSources;
 use super::roles::Rendered;
+use super::session::SessionOrigin;
 use super::shell_gate::{GateSource, NoGateData};
 use super::skills_wiring::SkillsAdapter;
 use super::tool_route::Route;
@@ -245,6 +246,16 @@ impl DesktopChats {
     pub fn for_app_data(state_for: StateLookup, app_data: Option<PathBuf>) -> Self {
         let device_id = Arc::new(move || app_data.as_deref().and_then(crate::device::desktop_id));
         Self::new(state_for, device_id)
+    }
+
+    /// The headless host's: its workspace and its pinned id.
+    pub fn for_host(host: &Arc<dyn crate::features::host::Host>) -> Self {
+        let state = Arc::clone(host);
+        let data_dir = host.app_data_dir();
+        Self::new(
+            Arc::new(move |label: &str| state.ensure_workspace_state(label)),
+            Arc::new(move || data_dir.as_deref().and_then(crate::device::host_id)),
+        )
     }
 
     fn writes_for(&self, label: &str) -> WindowWrites {
@@ -495,7 +506,40 @@ pub struct NoChats;
 
 impl ChatPort for NoChats {}
 
-/// The installed ports. Managed by `AgentSessions`; cheap to clone the `Arc`s out of.
+/// What a card asks the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    /// To run a script that uses the network, a secret or a folder of the home.
+    Run,
+    /// To store secrets.
+    Secret,
+    /// What a feature raised with a card of its own: a skill's create, update or run.
+    Review,
+}
+
+/// A card about to be opened in a chat.
+#[derive(Debug, Clone, Copy)]
+pub struct CardAsk<'a> {
+    pub chat_id: &'a str,
+    pub origin: SessionOrigin,
+    pub kind: CardKind,
+}
+
+/// Who shows the cards of these chats and brings the user's answer. The session asks it at the one
+/// step where a card is opened and its answer awaited, after every approval already given: the
+/// desktop's pane shows them all (the default), and a headless host says what it cannot show.
+pub trait CardsPort: Send + Sync {
+    /// `Err`: nobody can answer this card, so it is not opened and the call ends with these words.
+    /// Asked under the session's lock: a memory lookup, never IO and never a call into the session.
+    fn open(&self, card: &CardAsk<'_>) -> Result<(), &'static str> {
+        let _ = card;
+        Ok(())
+    }
+}
+
+struct PaneCards;
+impl CardsPort for PaneCards {}
+
 /// The user's "Always allow" for a tool call that uses stored secrets, kept per secret and per
 /// project in the secrets store (the Keychain; never in a file the agent could write). Blocking:
 /// the runner calls it outside its session lock. A store that cannot be read or written answers
@@ -545,7 +589,9 @@ pub trait ApprovalsPort: Send + Sync {
 struct NoApprovals;
 impl ApprovalsPort for NoApprovals {}
 
+/// The installed ports. Managed by `AgentSessions`; cheap to clone the `Arc`s out of.
 pub struct AgentPorts {
+    cards: RwLock<Arc<dyn CardsPort>>,
     approvals: RwLock<Arc<dyn ApprovalsPort>>,
     project: RwLock<Arc<dyn ProjectPort>>,
     chats: RwLock<Arc<dyn ChatPort>>,
@@ -559,6 +605,7 @@ pub struct AgentPorts {
 impl Default for AgentPorts {
     fn default() -> Self {
         Self {
+            cards: RwLock::new(Arc::new(PaneCards)),
             approvals: RwLock::new(Arc::new(NoApprovals)),
             project: RwLock::new(Arc::new(DefaultProject)),
             chats: RwLock::new(Arc::new(NoChats)),
@@ -595,6 +642,14 @@ impl AgentPorts {
 
     pub fn set_shell_gate(&self, source: Arc<dyn GateSource>) {
         *self.shell_gate.write() = source;
+    }
+
+    pub fn cards(&self) -> Arc<dyn CardsPort> {
+        Arc::clone(&self.cards.read())
+    }
+
+    pub fn set_cards(&self, port: Arc<dyn CardsPort>) {
+        *self.cards.write() = port;
     }
 
     pub fn approvals(&self) -> Arc<dyn ApprovalsPort> {

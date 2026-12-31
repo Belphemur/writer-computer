@@ -157,6 +157,7 @@ impl HostKind {
 /// joins or leaves the plan by accident fails them. (`gateway` is off by default.)
 #[cfg(test)]
 pub(crate) const SHIPPED_HOST_PLAN: &[&str] = &[
+    "agent",
     "bases",
     "charts",
     "code-files",
@@ -166,6 +167,8 @@ pub(crate) const SHIPPED_HOST_PLAN: &[&str] = &[
     "icons",
     "lint",
     "opencode",
+    "python",
+    "skills",
     "spellcheck",
     "tasks",
 ];

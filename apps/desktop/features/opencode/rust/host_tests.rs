@@ -14,7 +14,6 @@ use crate::features::gateway::core::agent::{AgentOpen, AgentPort};
 use crate::features::gateway::host_agent::HostAgent;
 use crate::features::host::Host;
 use crate::features::lifecycle;
-use crate::features::scope::FeatureScope;
 use crate::serve::feature_tests::{wait_for, Served};
 use crate::serve::SERVE_LABEL;
 use crate::settings_snapshot::SNAPSHOT_ENV;
@@ -110,26 +109,9 @@ fn served(container: bool) -> (Served, Program) {
     (s, program)
 }
 
-/// The gateway's agent port with the scope it lives in, made as its feature makes them.
-struct Gateway {
-    agent: HostAgent,
-    _scope: FeatureScope,
-}
-
-impl std::ops::Deref for Gateway {
-    type Target = HostAgent;
-    fn deref(&self) -> &HostAgent {
-        &self.agent
-    }
-}
-
-fn gateway(s: &Served) -> Gateway {
-    let scope = lifecycle::for_agents(FeatureScope::new("a-gateway", None), &s.host);
-    let points = s.host.points().unwrap();
-    Gateway {
-        agent: HostAgent::new(s.host.clone_host(), scope.spawner(), points),
-        _scope: scope,
-    }
+/// The gateway's agent port over the host's one agent.
+fn gateway(s: &Served) -> HostAgent {
+    HostAgent::new(s.host.clone_host(), s.host.points().unwrap())
 }
 
 /// The model list, asked as the gateway asks it: what starts the program with no chat.
@@ -212,7 +194,8 @@ fn the_gateway_offers_opencode_and_nothing_runs_until_it_is_asked() {
         ConfigValue::String("opencode".into()),
     );
     assert_eq!(default(), "opencode");
-    let sessions = gateway.ensured_sessions().unwrap();
+    let agent = gateway.running().unwrap();
+    let sessions = agent.sessions();
     assert_eq!(
         sessions.backend_for(Some("opencode")).unwrap().id,
         "opencode"
@@ -267,7 +250,7 @@ fn a_model_list_starts_it_as_an_agent_of_the_host_and_the_vaults_close_ends_it()
 }
 
 /// Opens a chat of the gateway on OpenCode; what it says ends in the list.
-fn open_chat(s: &Served, gateway: &Gateway, model: Option<&str>) -> (String, Said) {
+fn open_chat(s: &Served, gateway: &HostAgent, model: Option<&str>) -> (String, Said) {
     let (chat, said) = (uuid::Uuid::new_v4().to_string(), Said::default());
     let heard = Arc::clone(&said);
     gateway.open(

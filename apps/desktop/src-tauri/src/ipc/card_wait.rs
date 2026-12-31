@@ -29,6 +29,11 @@ pub const CARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(CARD_WAIT.as_secs
 /// that releases it and the waiter whose sender went away.
 pub const CHAT_ENDED_TEXT: &str = "The chat ended";
 
+/// What a call that would open a card is told where nobody can answer it: a headless host shows
+/// none yet (ADR 2026-12-30). Said by the one `CardsPort` of a host (`features/agent`), at once.
+pub const NO_CARDS_TEXT: &str =
+    "This needs the user's approval on a card, which a Writer server cannot show: don't retry.";
+
 /// What every call waiting on a card is told when the user stops the turn.
 pub const STOPPED_TEXT: &str = "Cancelled: the user stopped the turn";
 

@@ -265,7 +265,9 @@ pub fn sync(
     for name in keep {
         let at = skills.join(name);
         if !exists(&at) {
-            std::os::unix::fs::symlink(target_of(name), &at).map_err(io)?;
+            #[cfg(test)]
+            tests::before_link();
+            open_folder::symlink(&target_of(name), &at).map_err(io)?;
             marker.links.push(name.clone());
             out.changed = true;
         } else if is_ours(&skills, name) {
@@ -342,6 +344,37 @@ pub fn ignore_paths(base: &str, links: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    thread_local! {
+        static BEFORE_LINK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What another program does between the look at a name and the link made there.
+    pub(super) fn before_link() {
+        if let Some(f) = BEFORE_LINK.take() {
+            f();
+        }
+    }
+
+    /// The folder swapped for a link right before Writer links into it: nothing is made behind it.
+    #[test]
+    fn a_folder_swapped_for_a_link_gets_no_link_behind_it() {
+        let (_t, root) = vault();
+        skill(&root, "", "a");
+        let (skills, private) = (root.join(".claude/skills"), root.join("private"));
+        fs::create_dir(&private).unwrap();
+        BEFORE_LINK.set(Some(Box::new({
+            let private = private.clone();
+            move || {
+                fs::rename(&skills, skills.with_file_name("away")).unwrap();
+                std::os::unix::fs::symlink(&private, &skills).unwrap();
+            }
+        })));
+        assert!(sync(&root, "", &names(&["a"]), false).is_err());
+        assert!(BEFORE_LINK.take().is_none(), "the swap happened");
+        assert!(listing(&private).is_empty());
+    }
 
     fn vault() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();

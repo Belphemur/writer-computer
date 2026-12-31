@@ -2,7 +2,7 @@
 //!
 //! Layout: [`core`] is the pure, Tauri-free mapping (`GatewayTransport` seam, commands, policy,
 //! rendering, state, pairing, control value shapes); [`matrix`] is the only module importing
-//! `matrix_sdk`; [`host_agent`] drives the agent core's `AgentSessions` from host ports; this
+//! `matrix_sdk`; [`host_agent`] drives the host's one agent (`agent::host_chats`); this
 //! file is the `Feature` glue and the runtime that owns the engine and its worker thread inside
 //! the feature scope. No desktop UI exists and the feature registers no Tauri commands:
 //! `gateway.*` control commands reach it through `Feature::control_call`.
@@ -129,7 +129,7 @@ impl GatewayRuntime {
             .points()
             .ok_or_else(|| "points are not installed".to_string())?;
         let host = host.clone_host();
-        let host_agent = Arc::new(HostAgent::new(Arc::clone(&host), spawner.clone(), points));
+        let host_agent = Arc::new(HostAgent::new(Arc::clone(&host), points));
         Ok(Self {
             host,
             spawner,
@@ -223,8 +223,7 @@ impl GatewayRuntime {
         let data_dir = host
             .app_data_dir()
             .ok_or_else(|| "the host has no data directory".to_string())?;
-        let device_id = crate::device::existing_id(&data_dir)
-            .or_else(|| crate::device::id(&data_dir).ok())
+        let device_id = crate::device::host_id(&data_dir)
             .ok_or_else(|| "the host identity is missing".to_string())?;
         let host_name = self.host_name();
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
@@ -236,27 +235,6 @@ impl GatewayRuntime {
                 .clone()
                 .ok_or_else(|| "the gateway agent is not available".to_string())?
         };
-        // one chat-note writer per vault, built lazily on the first chat operation: an idle or
-        // unconfigured gateway starts no writer thread
-        {
-            let spawner = self.spawner.clone();
-            let root = root.to_path_buf();
-            let host_for_writes = host.clone_host();
-            let device_id = device_id.clone();
-            let factory: host_agent::NoteWriterFactory = Arc::new(move || {
-                Arc::new(
-                    crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
-                        spawner.clone(),
-                        root.clone(),
-                        Duration::from_millis(500),
-                        host_agent::host_writes_for(host_for_writes.clone()),
-                        Arc::new(crate::agent::chat_store::now_ms),
-                        Some(device_id.clone()),
-                    ),
-                )
-            });
-            host_agent.set_note_writer_factory(factory);
-        }
         let host_agent: Arc<dyn AgentPort> = host_agent;
         let settings = Arc::new(HostSettings {
             host: host.clone_host(),
@@ -547,11 +525,13 @@ impl GatewayRuntime {
     }
 
     fn on_workspace_close(&self, label: &str) {
-        let inner = self.inner.lock();
-        if inner.label == label {
-            if let Some(agent) = &inner.host_agent {
-                agent.kill_window(label);
-            }
+        // not under the lock: an ending chat still has news for its room
+        let agent = {
+            let inner = self.inner.lock();
+            inner.host_agent.clone().filter(|_| inner.label == label)
+        };
+        if let Some(agent) = agent {
+            agent.end_window(label);
         }
     }
 
@@ -960,21 +940,6 @@ impl Feature for Gateway {
         runtime(host).is_some_and(|rt| rt.answer_secret(name))
     }
 
-    fn chat_sessions(&self, host: &dyn Host) -> Option<Arc<crate::agent::session::AgentSessions>> {
-        let rt = runtime(host)?;
-        let agent = rt.inner.lock().host_agent.clone()?;
-        agent.existing_sessions()
-    }
-
-    fn control_chat_sessions(
-        &self,
-        host: &dyn Host,
-    ) -> Option<Arc<crate::agent::session::AgentSessions>> {
-        let rt = runtime(host)?;
-        let agent = rt.inner.lock().host_agent.clone()?;
-        agent.ensured_sessions()
-    }
-
     fn close_host_chat(&self, host: &dyn Host, chat_id: &str) {
         let Some(rt) = runtime(host) else {
             return;
@@ -991,20 +956,6 @@ impl Feature for Gateway {
         rt.ensure_worker();
     }
 
-    fn flush_host_chat(
-        &self,
-        host: &dyn Host,
-        chat_id: &str,
-    ) -> Result<(), crate::agent::chat_store::ChatStoreError> {
-        let Some(rt) = runtime(host) else {
-            return Ok(());
-        };
-        let Some(agent) = rt.inner.lock().host_agent.clone() else {
-            return Ok(());
-        };
-        agent.flush_chat(chat_id)
-    }
-
     fn host_chat_changed(&self, host: &dyn Host, _chat_id: &str) {
         // the note change was marked as Writer's own write and the watcher observer skipped it;
         // flag the same reconcile the observer sets so the next worker pass mirrors it
@@ -1014,6 +965,8 @@ impl Feature for Gateway {
     }
 }
 
+#[cfg(all(test, unix))]
+mod shared_agent_tests;
 #[cfg(test)]
 mod take_tests;
 #[cfg(test)]

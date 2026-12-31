@@ -15,8 +15,7 @@ use crate::features::host::Host as FeatureHost;
 use crate::git::api::{SyncAttention, SyncState, SYNC_ATTENTION};
 use crate::git::host_rig::snapshot;
 use crate::git::{guard, location, test_child};
-use crate::plugin_secrets::PluginSecrets;
-use crate::serve::secrets::{FileBackend, SECRETS_FILE};
+use crate::serve::secrets::SECRETS_FILE;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -62,9 +61,10 @@ impl Rig {
     }
 
     fn over(dir: Arc<tempfile::TempDir>) -> Rig {
-        let store = FileBackend::new(dir.path().join("writer").join(SECRETS_FILE));
-        let secrets = PluginSecrets::new(Box::new(store));
-        let s = Served::at(dir, Some(secrets), true, |_| {});
+        Rig::of(Served::at(dir, |_| {}, Some))
+    }
+
+    fn of(s: Served) -> Rig {
         let told = Arc::new(Mutex::new(Vec::new()));
         let heard = told.clone();
         let listen = move |a: &SyncAttention| heard.lock().push(a.state);
@@ -326,102 +326,53 @@ fn a_turn_on_a_server_is_one_version_in_the_hosts_own_repository() {
     r.turn_saved(3, &[("Plan.md", "three\n")]);
 }
 
-/// A turn of a real chat session (the fake `claude`, its process and its stream) is a version too:
-/// what is played by hand elsewhere in this file is what the agent's core tells.
+/// A turn of a chat the host runs itself (the `agent` feature's own chats, the fake `claude`, its
+/// process and its stream) is a version too: what is played by hand elsewhere in this file is what the
+/// agent's core tells.
 #[test]
-fn a_turn_of_a_chat_session_is_one_version() {
-    use crate::agent::events::*;
-    use crate::agent::session::{AgentSessions, SessionOrigin, Sink, StartParams, Timing};
-    let node = std::process::Command::new("node").arg("--version").output();
-    if !node.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: node not installed");
+fn a_turn_of_a_chat_of_the_host_is_one_version() {
+    use crate::agent::events::{AgentEvent, PermissionDecision};
+    use crate::agent::host_chats::{ChatNews, ChatSink};
+    use crate::agent::session::SessionOrigin;
+    let Some(h) = super::agent_host_tests::agent_host() else {
         return;
-    }
-    let r = Rig::new(&[("Plan.md", "one\n")]);
+    };
+    let chat = h.chat();
+    let r = Rig::of(h.served);
     r.setup(json!({}));
-    let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../e2e/fixtures/agent-fake-claude/fake-claude.cjs");
-    let program = r.home.path().join("claude");
-    let text = format!(
-        "#!/bin/sh\nexport FAKE_CLAUDE_HOME='{}'\nexec node '{}' \"$@\"\n",
-        r.home.path().join("fake").display(),
-        fake.display()
-    );
-    std::fs::write(&program, text).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let chat = "11111111-1111-4111-8111-111111111111";
-    let sessions = AgentSessions::with_spawner(
-        Timing::default(),
-        crate::features::scope::Spawner::detached(),
-        r.s.host.points().unwrap(),
-    )
-    .unwrap();
+    let chats = crate::features::host_chats(&r.s.host.features().unwrap()).unwrap();
     let (tx, asked) = std::sync::mpsc::channel();
-    let sink: Sink = Arc::new(move |e| {
-        if let AgentEvent::PermissionRequest { request_id, .. } = e.event {
-            let _ = tx.send(request_id);
+    let sink: ChatSink = Arc::new(move |news| {
+        if let ChatNews::Event {
+            event: AgentEvent::PermissionRequest { request_id, .. },
+            ..
+        } = news
+        {
+            let _ = tx.send(request_id.clone());
         }
     });
-    let settings = AgentSettings {
-        binary_path: Some(program.to_string_lossy().into_owned()),
-        model: None,
-        effort: None,
-        permission_mode: AgentPermissionMode::Manual,
-        allowed_tools: Vec::new(),
-        disallowed_tools: Vec::new(),
-        orchestrate: false,
-        show_thinking: false,
-        auto_reload: false,
-        memory: AgentMemory::Default,
-        tier_models: Default::default(),
-    };
-    let request = StartSessionRequest {
-        chat_id: chat.into(),
-        project_path: None,
-        resume_session_id: None,
-        settings,
-        append_system_prompt: None,
-        backend: None,
-    };
-    let params = StartParams {
-        label: SERVE_LABEL.into(),
-        root: r.s.root.clone(),
-        request,
-        inject_agents_md: crate::agent::ports::InjectAgentsMd::Auto,
-        cli_dir: None,
-        app_data: None,
-        skills_bundle: None,
-        user_skills: None,
-        denied_skills: Vec::new(),
-        sources: None,
-        sink,
-        origin: SessionOrigin::Desktop,
-        note_exists: None,
-    };
-    sessions.start(params).unwrap();
-    let before = r.commits();
-    let text = "[fake:permission-allow] write it".to_string();
-    sessions.send(SERVE_LABEL, chat, "m", text, &[]).unwrap();
+    let text = "[fake:permission-allow] write it";
+    chats
+        .send(&chat, SessionOrigin::HostControl, Some(sink), text)
+        .unwrap();
+    let trailer = format!("--grep=Writer-Chat: {}", chat.chat_id);
+    let versions = || r.git(&["log", "--format=%H", &trailer]);
     wait_for("the turn's version", || {
         if let Ok(id) = asked.try_recv() {
             let allow = PermissionDecision::Allow;
-            sessions
-                .permission(SERVE_LABEL, chat, &id, allow, None, None, None)
+            chats
+                .sessions()
+                .permission(SERVE_LABEL, &chat.chat_id, &id, allow, None, None, None)
                 .unwrap();
         }
-        r.commits() > before
+        !versions().is_empty()
     });
-    sessions.kill_all();
-    assert_eq!(r.commits(), before + 1);
-    assert_eq!(r.git(&["show", "HEAD:notes.txt"]), "hello");
-    let message = r.git(&["log", "-1", "--format=%B"]);
+    let made = versions();
+    assert_eq!(made.lines().count(), 1, "{made}");
+    let made = made.trim();
+    assert_eq!(r.git(&["show", &format!("{made}:notes.txt")]), "hello");
+    let message = r.git(&["log", "-1", "--format=%B", made]);
     assert!(message.starts_with("agent("), "{message}");
-    assert!(
-        message.contains(&format!("Writer-Chat: {chat}")),
-        "{message}"
-    );
 }
 
 /// The two routes of an agent: Writer's tools run in the host, and its shell is another user.

@@ -177,6 +177,12 @@ pub fn values(
 /// The engine this call runs on: the host's own when it gives one (a test's fake), else this
 /// machine's.
 pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
+    if super::on_host::refuses(host.spawn_identity().as_ref()) {
+        return Err(IpcError::new(
+            ErrorCode::Unavailable,
+            super::on_host::REFUSAL,
+        ));
+    }
     if let Some(e) = host.python_engine() {
         return Ok(e);
     }

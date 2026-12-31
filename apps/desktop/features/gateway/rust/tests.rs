@@ -457,20 +457,19 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     crate::workspace::open_host(&host, crate::serve::SERVE_LABEL, &root).unwrap();
     let device_id = crate::device::existing_id(data.path()).unwrap();
     let points = host.points().unwrap();
-    let host_agent = Arc::new(HostAgent::new(
-        host.clone_host(),
-        Spawner::detached(),
-        points.clone(),
-    ));
+    let host_agent = Arc::new(HostAgent::new(host.clone_host(), points.clone()));
     let writer = Arc::new(ChatNoteWriter::with_spawner(
         Spawner::detached(),
         root.clone(),
         Duration::from_millis(20),
-        super::host_agent::host_writes_for(host.clone_host()),
+        crate::agent::host_chats::host_writes_for(host.clone_host()),
         Arc::new(crate::agent::chat_store::now_ms),
         Some(device_id.clone()),
     ));
-    host_agent.set_note_writer(Arc::clone(&writer));
+    host_agent
+        .running()
+        .unwrap()
+        .set_note_writer(&root, Arc::clone(&writer));
     let transport = Arc::new(FakeTransport::new());
     let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
         Arc::new(Mutex::new(VecDeque::new()));
@@ -646,7 +645,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     engine.handle_transport_event(FakeHarness::bound_message(&room, ALICE, "/model m2"), 6);
     engine.pump_local(6);
     assert_eq!(
-        host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
+        effort_of(&host_agent, &chat_id),
         Some(Some(crate::agent::events::Effort::High))
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -678,7 +677,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         "Could not set the model."
     );
     assert_eq!(
-        host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
+        effort_of(&host_agent, &chat_id),
         Some(Some(crate::agent::events::Effort::High))
     );
     std::thread::sleep(Duration::from_millis(100));
@@ -730,27 +729,27 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     let meta = chat_store::meta_from_text(&text).unwrap().unwrap();
     assert_eq!(meta.model, None);
     assert_eq!(
-        host_agent.session_effort(crate::serve::SERVE_LABEL, &chat_id),
+        effort_of(&host_agent, &chat_id),
         Some(Some(crate::agent::events::Effort::High))
     );
 
     // a second HostAgent over the same vault finds the note's session missing (the fake
     // answers FAKE_CLAUDE_RESUME_MISSING=result): it replaces the session id and seeds the new
     // session from the chat note
-    let host_agent2 = Arc::new(HostAgent::new(
-        host.clone_host(),
-        Spawner::detached(),
-        points,
-    ));
+    host_agent.end_window(crate::serve::SERVE_LABEL);
+    let host_agent2 = Arc::new(HostAgent::new(host.clone_host(), points));
     let writer2 = Arc::new(ChatNoteWriter::with_spawner(
         Spawner::detached(),
         root.clone(),
         Duration::from_millis(20),
-        super::host_agent::host_writes_for(host.clone_host()),
+        crate::agent::host_chats::host_writes_for(host.clone_host()),
         Arc::new(crate::agent::chat_store::now_ms),
         Some(device_id.clone()),
     ));
-    host_agent2.set_note_writer(writer2);
+    host_agent2
+        .running()
+        .unwrap()
+        .set_note_writer(&root, writer2);
     let sink: AgentSink = Arc::new(|_| {});
     host_agent2.open(
         AgentOpen {
@@ -829,7 +828,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     // a send whose session turns terminal between the busy check and `queue_line` falls back
     // to the idle path (restart + send) instead of failing the user's message
     host_agent2.send(&chat_id, "race-slow [fake:slow]").unwrap();
-    let sessions2 = host_agent2.existing_sessions().expect("sessions");
+    let sessions2 = Arc::clone(host_agent2.running().unwrap().sessions());
     let deadline = Instant::now() + Duration::from_secs(30);
     while !sessions2.by_chat(&chat_id).is_some_and(|s| s.is_working()) {
         assert!(Instant::now() < deadline, "the slow turn never became busy");
@@ -839,15 +838,18 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     let chat_for_hook = chat_id.clone();
     let queued_state = Arc::new(Mutex::new(None));
     let (state, agent) = (Arc::clone(&queued_state), Arc::downgrade(&host_agent2));
-    host_agent2.set_queue_hook(Some(Arc::new(move || {
-        // the message is accepted and the slow turn still runs
-        *state.lock() = agent.upgrade().map(|a| a.turn_state(&chat_for_hook));
-        let _ = closer.close(crate::serve::SERVE_LABEL, &chat_for_hook);
-    })));
+    host_agent2
+        .running()
+        .unwrap()
+        .set_queue_hook(Some(Arc::new(move || {
+            // the message is accepted and the slow turn still runs
+            *state.lock() = agent.upgrade().map(|a| a.turn_state(&chat_for_hook));
+            let _ = closer.close(crate::serve::SERVE_LABEL, &chat_for_hook);
+        })));
     host_agent2
         .send(&chat_id, "after-terminal-race")
         .expect("the terminal race falls back to the idle send");
-    host_agent2.set_queue_hook(None);
+    host_agent2.running().unwrap().set_queue_hook(None);
     let queued = queued_state.lock().take().expect("the message was queued");
     assert!(queued.running && queued.waiting, "{queued:?}");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -866,7 +868,6 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    host_agent2.shutdown();
 
     // archive and delete close the session (cancel + terminal close; the process exits) while an
     // open chat's session survives
@@ -964,6 +965,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    host_agent2.shutdown();
     host_agent.shutdown();
     let until = Instant::now() + crate::close::CLOSE_TOTAL;
     crate::workspace::close_host(
@@ -1125,7 +1127,15 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
     crate::features::lifecycle::exit_until(&host, until);
 }
 
-/// Give the gateway's own agent a note writer that never writes by itself: a note that is on disk
+fn effort_of(
+    agent: &super::host_agent::HostAgent,
+    chat_id: &str,
+) -> Option<Option<crate::agent::events::Effort>> {
+    let session = agent.running()?.sessions().by_chat(chat_id)?;
+    Some(session.effort())
+}
+
+/// Give the host's agent a note writer that never writes by itself: a note that is on disk
 /// got there because something flushed it, however long the rest of the call takes.
 fn never_write_unflushed(
     rt: &super::GatewayRuntime,
@@ -1135,16 +1145,19 @@ fn never_write_unflushed(
 ) -> Arc<super::host_agent::HostAgent> {
     use crate::features::host::Host;
     let host_agent = rt.inner.lock().host_agent.clone().expect("the host agent");
-    host_agent.set_note_writer(Arc::new(
-        crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
-            rt.spawner.clone(),
-            root.to_path_buf(),
-            std::time::Duration::from_secs(3600),
-            super::host_agent::host_writes_for(host.clone_host()),
-            Arc::new(crate::agent::chat_store::now_ms),
-            Some(device_id.to_string()),
+    host_agent.running().unwrap().set_note_writer(
+        root,
+        Arc::new(
+            crate::agent::chat_note_writer::ChatNoteWriter::with_spawner(
+                rt.spawner.clone(),
+                root.to_path_buf(),
+                std::time::Duration::from_secs(3600),
+                crate::agent::host_chats::host_writes_for(host.clone_host()),
+                Arc::new(crate::agent::chat_store::now_ms),
+                Some(device_id.to_string()),
+            ),
         ),
-    ));
+    );
     host_agent
 }
 
@@ -1652,7 +1665,9 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         assert!(inner.engine.is_some(), "engine missing");
         assert_eq!(inner.root.as_deref(), Some(root.as_path()));
         assert!(
-            !inner.host_agent.as_ref().expect("host agent").has_writer(),
+            !crate::features::host_chats(&crate::features::Host::features(&host).unwrap())
+                .expect("the host's agent")
+                .has_writer(),
             "an unconfigured gateway starts no chat-note writer thread"
         );
     } else {
@@ -1761,7 +1776,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(set["permissionMode"], "acceptEdits");
     assert_eq!(set["homeserver"], "https://m.example", "nothing else moved");
     assert_eq!(
-        super::host_agent::host_permission_mode(&host),
+        crate::agent::host_settings::host_permission_mode(&host),
         crate::agent::events::AgentPermissionMode::AcceptEdits
     );
     let err = crate::features::control_call(
@@ -1773,7 +1788,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap_err();
     assert_eq!(err.code, crate::ipc::protocol::ErrorCode::InvalidArgs);
     assert_eq!(
-        super::host_agent::host_permission_mode(&host),
+        crate::agent::host_settings::host_permission_mode(&host),
         crate::agent::events::AgentPermissionMode::AcceptEdits,
         "a refused value changes nothing"
     );
@@ -1869,54 +1884,13 @@ fn a_fresh_host_lists_the_models_its_agent_program_reports() {
             crate::config::ConfigValue::String(program.to_string_lossy().into_owned()),
         )],
     );
-    let agent = super::host_agent::HostAgent::new(
-        host.clone_host(),
-        crate::features::scope::Spawner::detached(),
-        host.points().unwrap().clone(),
-    );
+    let agent =
+        super::host_agent::HostAgent::new(host.clone_host(), host.points().unwrap().clone());
     assert!(agent.list_models(Some("claude")).is_empty());
     let fetched = agent.fetch_models("claude").unwrap();
     assert_eq!(fetched.iter().map(|m| &m.id).collect::<Vec<_>>(), ["opus"]);
     assert_eq!(agent.list_models(Some("claude")), fetched);
     assert!(agent.fetch_models("no-such-agent").is_err());
-    agent.shutdown();
-}
-
-/// Two first callers get the one store: a second one would take the place of the store a turn
-/// already runs in, and nobody would see that turn again.
-#[test]
-fn the_session_store_is_built_once_however_many_ask_first() {
-    use crate::features::host::Host;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    let data = tempfile::tempdir().unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    let host = bare_host(data.path(), &vault.path().canonicalize().unwrap());
-    let agent = super::host_agent::HostAgent::new(
-        host.clone_host(),
-        crate::features::scope::Spawner::detached(),
-        host.points().unwrap().clone(),
-    );
-    assert!(agent.existing_sessions().is_none(), "asking builds nothing");
-    // the first build waits for a second one, which must not come
-    let builds = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&builds);
-    agent.set_build_hook(Arc::new(move || {
-        seen.fetch_add(1, Ordering::SeqCst);
-        let until = Instant::now() + Duration::from_secs(1);
-        while seen.load(Ordering::SeqCst) < 2 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }));
-    let (a, b) = std::thread::scope(|s| {
-        let other = s.spawn(|| agent.ensured_sessions().unwrap());
-        (agent.ensured_sessions().unwrap(), other.join().unwrap())
-    });
-    assert_eq!(builds.load(Ordering::SeqCst), 1);
-    assert!(Arc::ptr_eq(&a, &b));
-    assert!(Arc::ptr_eq(&a, &agent.existing_sessions().unwrap()));
     agent.shutdown();
 }
 
@@ -2800,19 +2774,18 @@ fn a_failed_gateway_refuses_config_set_and_still_answers_status() {
 #[test]
 fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     use super::core::agent::AgentPort;
-    use super::host_agent::{agent_settings_from, host_agent_settings};
     use crate::agent::events::{AgentMemory, AgentPermissionMode};
+    use crate::agent::host_settings::{agent_settings_from, host_agent_settings};
     use crate::features::host::Host;
-    use crate::features::scope::Spawner;
 
     let _g = crate::device::lock_globals();
     let data = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
     let host = bare_host(data.path(), &root);
-    // the schema defaults are the one source: the empty lookup and the host settings agree
+    // the schema defaults are the one source: what a host with nothing set answers
     let keys = crate::agent::backend::claude().ops().setting_keys();
-    let defaults = agent_settings_from(keys, |_| None);
+    let defaults = agent_settings_from(keys, crate::config::schema_default);
     assert_eq!(defaults.effort, None);
     assert_eq!(defaults.permission_mode, AgentPermissionMode::Manual);
     assert_eq!(defaults.memory, AgentMemory::Vault);
@@ -2826,8 +2799,7 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     let points = host.points().unwrap();
     let live = vec!["claude".to_string(), "opencode".to_string()];
     assert_eq!(crate::features::live_agent_backends(&host, &points), live);
-    let agent =
-        super::host_agent::HostAgent::new(host.clone_host(), Spawner::detached(), points.clone());
+    let agent = super::host_agent::HostAgent::new(host.clone_host(), points.clone());
     assert_eq!(agent.list_agents(), live);
     let registered = crate::features::registered_agent_backends();
     assert!(registered.contains(&"claude".to_string()));
@@ -2914,20 +2886,16 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
         &chat_store::Quiet,
     )
     .unwrap();
-    let host_agent = Arc::new(HostAgent::new(
-        host.clone_host(),
-        Spawner::detached(),
-        host.points().unwrap(),
-    ));
+    let host_agent = Arc::new(HostAgent::new(host.clone_host(), host.points().unwrap()));
     let writer = Arc::new(ChatNoteWriter::with_spawner(
         Spawner::detached(),
         root.clone(),
         Duration::from_millis(20),
-        super::host_agent::host_writes_for(host.clone_host()),
+        crate::agent::host_chats::host_writes_for(host.clone_host()),
         Arc::new(chat_store::now_ms),
         Some(device_id),
     ));
-    host_agent.set_note_writer(writer);
+    host_agent.running().unwrap().set_note_writer(&root, writer);
     host_agent.open(
         AgentOpen {
             root: root.clone(),
@@ -2979,8 +2947,8 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
 
 #[test]
 fn the_host_vault_index_resolves_a_project_source_manifest() {
-    use super::host_agent::HostVaultIndex;
     use crate::agent::events::NewProjectRequest;
+    use crate::agent::host_chats::HostVaultIndex;
     use crate::agent::project as projects;
     use crate::agent::project_context::{resolve_manifest, SourceIndex};
     use std::time::{Duration, Instant};
@@ -4262,13 +4230,13 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
     crate::features::lifecycle::exit_until(&host, until);
 }
 
-/// S17: a host without the agent schema reads a one-line `agent.disallowed-tools` as a string;
-/// the gateway's settings adapter still exposes it as a one-entry list.
+/// S17: a one-line `agent.disallowed-tools` kept as a string is a one-entry list to a chat (what a
+/// host's own config file says goes through `serve::agent_host_tests`).
 #[test]
 fn a_single_line_agent_tool_setting_on_a_host_parses_as_a_list_entry() {
     use crate::config::ConfigValue;
     let keys = crate::agent::backend::claude().ops().setting_keys();
-    let settings = super::host_agent::agent_settings_from(keys, |key| match key {
+    let settings = crate::agent::host_settings::agent_settings_from(keys, |key| match key {
         "agent.disallowed-tools" => Some(ConfigValue::String("Bash(rm *)".into())),
         "agent.allowed-tools" => Some(ConfigValue::String("Bash(writer search *)".into())),
         _ => None,
@@ -4480,7 +4448,6 @@ fn stopping_the_scope_interrupts_a_blocked_ownership_ask() {
     let scope = crate::features::scope::FeatureScope::new("gateway", None);
     let agent = Arc::new(super::host_agent::HostAgent::new(
         host,
-        scope.spawner(),
         crate::features::points::Points::default(),
     ));
     let spawned_agent = Arc::clone(&agent);

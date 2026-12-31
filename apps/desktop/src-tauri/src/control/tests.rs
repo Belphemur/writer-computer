@@ -2064,15 +2064,15 @@ fn secrets_put_answers_every_waiting_chat_and_unions_the_project_scopes() {
 #[test]
 fn host_info_features_list_only_registry_live_host_features() {
     rt().block_on(async {
-        // code-files is a real host feature; agent is not a host feature and not-a-feature is
-        // unknown; python is a host manifest that is not live in this fixture.
+        // code-files is a real host feature; pdf runs in a window only and not-a-feature is unknown;
+        // agent is a host feature that is not live in this fixture.
         let setup = setup_with_live_features(
             ServerLimits::default(),
             "9.9.9",
             Vec::new(),
             vec![
                 "code-files".to_string(),
-                "agent".to_string(),
+                "pdf".to_string(),
                 "not-a-feature".to_string(),
             ],
         )
@@ -2095,7 +2095,7 @@ fn host_info_features_list_only_registry_live_host_features() {
             ServerLimits::default(),
             "9.9.9",
             Vec::new(),
-            vec!["agent".to_string()],
+            vec!["pdf".to_string()],
         )
         .await;
         let reply = dispatch_endpoint(

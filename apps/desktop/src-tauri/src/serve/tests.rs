@@ -1146,7 +1146,10 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
     .unwrap();
     let identity = FeatureHost::spawn_identity(&host);
     assert!(identity.is_none(), "bare host has no container identity");
-    assert!(FeatureHost::skills_bundle_home(&host).is_none());
+    assert_eq!(
+        FeatureHost::skills_bundle_home(&host).as_deref(),
+        Some(data.path())
+    );
     let spawner = crate::serve::agents::host_spawner(identity.as_ref());
     assert!(spawner.identity().is_none());
     let probe = data.path().join("probe.sh");
