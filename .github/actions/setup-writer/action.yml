@@ -87,9 +87,14 @@ runs:
       with:
         workspaces: apps/desktop/src-tauri
         # The automatic key already scopes per job and per platform (the checks, bundle and
-        # release jobs never share one cache). Failed runs cache too, so a red PR's next run
-        # is warm.
+        # release jobs never share one cache). Failed runs cache too, so the next run of a red PR
+        # (Linux) or of a failed release is warm.
         cache-on-failure: true
+        # A cache is readable only from the branch that saved it and from every branch when that is
+        # the default one. The macOS checks are started by hand on lane branches: saved there, their
+        # 1.8 GB helped no other branch and pushed the Linux caches towards the 10 GB limit. A tag
+        # saves too: a release that failed is run again on the same tag.
+        save-if: ${{ runner.os != 'macOS' || github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch }}
     - name: Install dependencies
       shell: bash
       run: pnpm install --frozen-lockfile

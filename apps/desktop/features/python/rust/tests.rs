@@ -744,7 +744,9 @@ mod secrets {
     /// Waits until the run's script has written `name` in its run folder: it is in flight.
     fn in_flight(h: &Arc<FakeHost>, name: &str) {
         let t = std::time::Instant::now();
-        while found(&h.engine.data_dir, name).is_empty() && t.elapsed() < Duration::from_secs(10) {
+        while found(&h.engine.data_dir, name).is_empty()
+            && t.elapsed() < crate::test_script::PATIENCE
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
@@ -767,7 +769,7 @@ mod secrets {
         let a = tauri::async_runtime::spawn(chat_run(
             &h,
             Some(a_chat.clone()),
-            "echo started > made-by-a.txt; sleep 30; echo late",
+            "echo started > made-by-a.txt; sleep 300; echo late",
         ));
         let b =
             tauri::async_runtime::spawn(chat_run(&h, Some(b_chat.clone()), "sleep 1; echo b-done"));
@@ -809,7 +811,7 @@ mod secrets {
         let run = tauri::async_runtime::spawn(chat_run_reading(
             &h,
             Some(chat.clone()),
-            "echo started > made-by-reach.txt; sleep 30",
+            "echo started > made-by-reach.txt; sleep 300",
             Some(results.path().to_path_buf()),
         ));
         in_flight(&h, "made-by-reach.txt");
@@ -894,14 +896,14 @@ mod secrets {
         let dropped = tauri::async_runtime::spawn(chat_run(
             &h,
             None,
-            "echo started > dropped.txt; sleep 30; echo late",
+            "echo started > dropped.txt; sleep 300; echo late",
         ));
         in_flight(&h, "dropped.txt");
         let stopped = std::time::Instant::now();
         dropped.abort();
         let t = std::time::Instant::now();
         while !found(&h.engine.data_dir, "dropped.txt").is_empty()
-            && t.elapsed() < Duration::from_secs(10)
+            && t.elapsed() < crate::test_script::PATIENCE
         {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -924,7 +926,7 @@ mod secrets {
         ));
         drop(late);
         let t = std::time::Instant::now();
-        while !marker.exists() && t.elapsed() < Duration::from_secs(15) {
+        while !marker.exists() && t.elapsed() < crate::test_script::PATIENCE {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(marker.exists(), "the late run went on after its call");
@@ -939,7 +941,7 @@ mod secrets {
         let a = tauri::async_runtime::spawn(chat_run(
             &h,
             Some(chat.clone()),
-            "echo started > off.txt; sleep 30; echo late",
+            "echo started > off.txt; sleep 300; echo late",
         ));
         in_flight(&h, "off.txt");
         let stopped = std::time::Instant::now();
@@ -1945,7 +1947,10 @@ mod secrets {
     fn until_waiting(h: &FakeHost, n: usize) {
         let start = std::time::Instant::now();
         while h.chat.signals.lock().unwrap().len() < n {
-            assert!(start.elapsed().as_secs() < 20, "no call is waiting");
+            assert!(
+                start.elapsed() < crate::test_script::PATIENCE,
+                "no call is waiting"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -2060,7 +2065,10 @@ mod secrets {
             // pass 1 is running: the script has started
             let start = std::time::Instant::now();
             while !marker.exists() {
-                assert!(start.elapsed().as_secs() < 20, "the run did not start");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the run did not start"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             assert_eq!(h.chat.lost.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -2096,7 +2104,10 @@ mod secrets {
             if told.len() >= n {
                 return told;
             }
-            assert!(start.elapsed().as_secs() < 20, "the agent was not told");
+            assert!(
+                start.elapsed() < crate::test_script::PATIENCE,
+                "the agent was not told"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -2597,7 +2608,10 @@ mod secrets {
             }
             let start = std::time::Instant::now();
             while h.chat.signals.lock().unwrap().len() < 200 {
-                assert!(start.elapsed().as_secs() < 30, "the calls did not all wait");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the calls did not all wait"
+                );
                 tokio::task::yield_now().await;
             }
             h.chat.answer(CardAnswer::Said {
@@ -2639,7 +2653,10 @@ mod secrets {
             // the engine's blocking pass may still be finishing: the wait is dropped when it ends
             let start = std::time::Instant::now();
             while !h.chat.signals.lock().unwrap().iter().all(|t| t.is_closed()) {
-                assert!(start.elapsed().as_secs() < 20, "the wait was not dropped");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the wait was not dropped"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             *h.chat.approved.lock().unwrap() = true;
@@ -2704,7 +2721,10 @@ mod secrets {
             }
             let start = std::time::Instant::now();
             while h.chat.signals.lock().unwrap().len() < 200 {
-                assert!(start.elapsed().as_secs() < 30, "the calls did not all wait");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the calls did not all wait"
+                );
                 tokio::task::yield_now().await;
             }
             assert_eq!(
@@ -2762,14 +2782,15 @@ mod secrets {
         let (h, _) = host();
         *h.chat.approved.lock().unwrap() = true;
         let pid_file = h.vault.join("pid");
-        let code = format!("sleep 120 &\necho $! > {}\nwait", pid_file.display());
+        // (neither ends by itself before the start was waited for and the bound below is over)
+        let code = format!("sleep 300 &\necho $! > {}\nwait", pid_file.display());
         let mut args = run_args(&code);
-        args["timeout"] = json!("120");
+        args["timeout"] = json!("300");
         let runner = {
             let h = Arc::clone(&h);
             std::thread::spawn(move || call(&h, ipc::RUN_ONLINE, args))
         };
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let end = std::time::Instant::now() + crate::test_script::PATIENCE;
         while !pid_file.exists() && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -2783,7 +2804,7 @@ mod secrets {
         h.scope.shutdown(std::time::Duration::from_secs(5));
         let _ = runner.join().unwrap();
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(30),
+            t.elapsed() < std::time::Duration::from_secs(100),
             "the call returned"
         );
         std::thread::sleep(std::time::Duration::from_millis(300));

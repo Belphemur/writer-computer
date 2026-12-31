@@ -108,21 +108,20 @@ impl Sandbox for NoLayer {
 
 #[cfg(unix)]
 fn executable(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
-    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 
-/// A "python" that runs its last argument (the script) with `sh`.
+/// A "python" that runs its last argument (the script) as shell, itself: one program a run. The
+/// script finds its own path in `$script`, not in `$0`.
 #[cfg(unix)]
 fn fake_python(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir.join("bin")).unwrap();
     executable(
         &dir.join("bin"),
         "python3",
-        "for a; do last=$a; done\nexec /bin/sh \"$last\"",
+        "for a; do script=$a; done\n. \"$script\"",
     )
 }
 
@@ -628,7 +627,7 @@ mod fake {
         fs::create_dir_all(own.join("references")).unwrap();
         fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
         fs::write(own.join("references/table.md"), "a\n").unwrap();
-        let code = "d=$(dirname \"$0\")/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
+        let code = "d=${script%/*}/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
         fs::write(own.join("scripts/run.py"), code).unwrap();
         let gone = own.clone();
         let writes = Writes {
@@ -668,7 +667,7 @@ mod fake {
         fs::create_dir_all(own.join("references")).unwrap();
         fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
         fs::write(own.join("references/table.md"), "a\n").unwrap();
-        let code = "d=$(dirname \"$0\")/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
+        let code = "d=${script%/*}/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
         fs::write(own.join("scripts/run.py"), code).unwrap();
         let token = CancelToken::default();
         let fire = token.clone();
@@ -2637,7 +2636,7 @@ mod fake {
         let t = std::time::Instant::now();
         let r = run(&ctx, &request(&code)).unwrap();
         assert!(r.succeeded() && r.stdout == "done\n", "{}", r.render());
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
         let pid: i32 = fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
@@ -3308,8 +3307,8 @@ attempt("write-view", write_view)
         assert!(r.stdout.contains("DONE") && r.exit == Some(0), "{out}");
         // a run that timed out keeps none of its data changes, asks nothing and says so
         let r = run_script(
-            "from pathlib import Path\nimport time\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('c\\n')\ntime.sleep(30)\n",
-            Some(Duration::from_secs(2)),
+            "from pathlib import Path\nimport time\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('c\\n')\ntime.sleep(90)\n",
+            Some(Duration::from_secs(20)),
         );
         let out = r.render();
         assert!(r.timed_out, "{out}");

@@ -729,7 +729,6 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     use crate::spawn_identity::tests_support::{
         host_identity_dirs, host_test_tempdir, identity_for_current_user,
     };
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
@@ -745,14 +744,9 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
     host_identity_dirs(&identity).unwrap();
     let sentinel = "sk-ant-sentinel-claude-oauth-p5-Zq93";
     let fake = identity.bin_dir.join("claude");
-    std::fs::write(
-        &fake,
-        format!(
+    crate::test_script::write_program(&fake, &format!(
             "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  if [ \"$CLAUDE_CODE_OAUTH_TOKEN\" = \"{sentinel}\" ]; then\n    echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'\n  else\n    echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'\n  fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 
     // credentials.put through the control command Rpc on this ServeHost.
     let control_host = std::sync::Arc::new(crate::control::commands::ControlHost::new(
@@ -815,7 +809,6 @@ fn host_backend_ops_discover_with_the_host_identity_and_pass_injected_credential
     use crate::spawn_identity::tests_support::{
         host_identity_dirs, host_test_tempdir, identity_for_current_user,
     };
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = host_test_tempdir();
     let data = tmp.path().join("writer");
@@ -834,9 +827,9 @@ fn host_backend_ops_discover_with_the_host_identity_and_pass_injected_credential
     )
     .unwrap();
     let fake = identity.bin_dir.join("claude");
-    std::fs::write(
+    crate::test_script::write_program(
         &fake,
-        format!(
+        &format!(
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi
 if [ "$1" = "auth" ]; then
@@ -854,9 +847,7 @@ cat "{answer}"
             log = token_log.display(),
             answer = answer.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
         crate::serve::secrets::FileBackend::new(tmp.path().join("secrets.json")),
@@ -934,7 +925,6 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     use crate::spawn_identity::tests_support::{
         host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
     };
-    use std::os::unix::fs::PermissionsExt;
     if !skip_unless_host_ids("host_spawn_seams_run_as_writer_agent_with_cleared_capabilities") {
         return;
     }
@@ -944,12 +934,7 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
     host_identity_dirs(&identity).unwrap();
     let probe = tmp.path().join("probe.sh");
-    std::fs::write(
-        &probe,
-        "#!/bin/sh\necho \"uid=$(id -u) gid=$(id -g)\"\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&probe, "#!/bin/sh\necho \"uid=$(id -u) gid=$(id -g)\"\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n");
     let check = |text: &str, seam: &str| {
         assert!(text.contains("uid=1000 gid=1000"), "{seam}: {text}");
         for cap in crate::spawn_identity::CLEARED_CAPABILITY_SETS {
@@ -1044,16 +1029,11 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     // agents.install / agents.update / opencode auth import runners.
     let log = tmp.path().join("runner.log");
     let bin = identity.bin_dir.join("claude");
-    std::fs::write(
-        &bin,
-        format!(
+    crate::test_script::write_program(&bin, &format!(
             "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
             log.display(),
             log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     crate::serve::agents::install_or_update(Some(&identity), None, "claude", true).unwrap();
     check(
         &std::fs::read_to_string(&log).unwrap(),
@@ -1062,16 +1042,11 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
 
     let olog = tmp.path().join("import.log");
     let opencode = identity.bin_dir.join("opencode");
-    std::fs::write(
-        &opencode,
-        format!(
+    crate::test_script::write_program(&opencode, &format!(
             "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  cat >/dev/null\n  exit 0\nfi\necho '2.6.4'\n",
             olog.display(),
             olog.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
         crate::plugin_secrets::MemoryBackend::default(),
     ));
@@ -1154,12 +1129,7 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
     let spawner = crate::serve::agents::host_spawner(identity.as_ref());
     assert!(spawner.identity().is_none());
     let probe = data.path().join("probe.sh");
-    std::fs::write(&probe, "#!/bin/sh\nprintf '%s' \"$(id -u)\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&probe, "#!/bin/sh\nprintf '%s' \"$(id -u)\"\n");
     let mut cmd = std::process::Command::new(&probe);
     cmd.stdout(std::process::Stdio::piped());
     let mut child = spawner.process(&mut cmd).unwrap();

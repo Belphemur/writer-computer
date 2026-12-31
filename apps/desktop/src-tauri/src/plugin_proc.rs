@@ -862,11 +862,12 @@ mod tests {
     /// spawn ack came first and that nothing follows the terminal event.
     fn run_collect(rx: &mpsc::Receiver<ProcEvent>) -> (u32, String, String, ProcEvent) {
         let (mut out, mut err) = (String::new(), String::new());
-        let ProcEvent::Spawn { pid } = rx.recv_timeout(Duration::from_secs(10)).unwrap() else {
+        let ProcEvent::Spawn { pid } = rx.recv_timeout(crate::test_script::PATIENCE).unwrap()
+        else {
             panic!("first event must be spawn")
         };
         loop {
-            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            match rx.recv_timeout(crate::test_script::PATIENCE).unwrap() {
                 ProcEvent::Spawn { .. } => panic!("second spawn event"),
                 ProcEvent::Stdout { data_base64 } => out.push_str(&b64(&data_base64)),
                 ProcEvent::Stderr { data_base64 } => err.push_str(&b64(&data_base64)),
@@ -995,7 +996,7 @@ mod tests {
                 .unwrap();
             assert!(id > 0);
             let ProcEvent::Error { code, message } =
-                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                rx.recv_timeout(crate::test_script::PATIENCE).unwrap()
             else {
                 panic!("expected error event")
             };
@@ -1258,10 +1259,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(crate::test_script::PATIENCE).unwrap(),
             ProcEvent::Spawn { .. }
         ));
-        let ProcEvent::Stdout { data_base64 } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        let ProcEvent::Stdout { data_base64 } =
+            rx.recv_timeout(crate::test_script::PATIENCE).unwrap()
         else {
             panic!("expected pid")
         };
@@ -1280,7 +1282,7 @@ mod tests {
 
     fn wait_exit(rx: &mpsc::Receiver<ProcEvent>) -> ProcEvent {
         loop {
-            let e = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let e = rx.recv_timeout(crate::test_script::PATIENCE).unwrap();
             if matches!(e, ProcEvent::Exit { .. } | ProcEvent::Error { .. }) {
                 return e;
             }

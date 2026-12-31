@@ -1508,7 +1508,10 @@ pub(crate) mod tests {
                 if let Some(id) = h.chat.waited.lock().unwrap().first() {
                     return id.clone();
                 }
-                assert!(start.elapsed().as_secs() < 20, "the call did not wait");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the call did not wait"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1539,7 +1542,10 @@ pub(crate) mod tests {
                 if told.len() >= n {
                     return told;
                 }
-                assert!(start.elapsed().as_secs() < 20, "the agent was not told");
+                assert!(
+                    start.elapsed() < crate::test_script::PATIENCE,
+                    "the agent was not told"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1878,7 +1884,7 @@ pub(crate) mod tests {
                 limit.saturating_sub(started.elapsed()) + Duration::from_millis(200),
             );
             answer(&h.wait, &id, true, CardAnswer::Approved);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + crate::test_script::PATIENCE;
             while std::fs::read_to_string(skill.join("SKILL.md")).unwrap() == TOOL_MD {
                 assert!(Instant::now() < deadline, "the late approval wrote nothing");
                 std::thread::sleep(Duration::from_millis(50));
@@ -2212,23 +2218,27 @@ pub(crate) mod tests {
         /// is refused with no card, and the user's text stays.
         #[test]
         fn a_skill_saved_while_its_script_runs_is_not_overwritten() {
+            use crate::test_script::Gate;
             let (d, h, skill) = script_host(true);
             // the script says it has started (its copy is staged by then) and waits for the test
-            let (started, release) = (d.path().join("started"), d.path().join("release"));
+            let (started, release) = (
+                d.path().join("started"),
+                Gate::new(d.path().join("release")),
+            );
             let code = format!(
-                "touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nsed 's/Second line./Script line./' SKILL.md > t && mv t SKILL.md",
+                ": > '{}'\n{}\nsed 's/Second line./Script line./' SKILL.md > t && mv t SKILL.md",
                 started.display(),
-                release.display()
+                release.wait()
             );
             let call = update_call(&h, json!({ "code": code }));
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + crate::test_script::PATIENCE;
             while !started.exists() {
                 assert!(Instant::now() < deadline, "the script did not start");
                 std::thread::sleep(Duration::from_millis(5));
             }
             let theirs = TOOL_MD.replace("First line.", "The user's line.");
             std::fs::write(skill.join("SKILL.md"), &theirs).unwrap();
-            std::fs::write(&release, "").unwrap();
+            release.open();
             let e = call.join().unwrap().unwrap_err();
             assert!(
                 e.message.contains("SKILL.md changed while"),
@@ -2947,7 +2957,7 @@ pub(crate) mod tests {
             });
             let start = Instant::now();
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                assert!(start.elapsed().as_secs() < 10);
+                assert!(start.elapsed() < crate::test_script::PATIENCE);
                 std::thread::sleep(Duration::from_millis(5));
             }
             std::thread::sleep(Duration::from_millis(50));

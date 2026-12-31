@@ -437,7 +437,7 @@ fn several_urls_are_refused_as_git_refuses() {
         before
     );
     // and so does git
-    let out = std::process::Command::new("git")
+    let out = crate::test_script::git()
         .args(["remote", "set-url", "origin", "https://example.test/c.git"])
         .current_dir(&root)
         .env_clear()

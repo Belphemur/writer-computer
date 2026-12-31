@@ -770,8 +770,7 @@ mod tests {
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let opencode = id.bin_dir.join("opencode");
-            std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-            std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{version}'\n"));
             let policy = VersionPolicy {
                 supported: Some(false),
                 min_version: Some(OPENCODE_MIN.into()),
@@ -810,15 +809,10 @@ mod tests {
         let id = host_identity_in(tmp.path());
         let log = tmp.path().join("install.log");
         let program = id.bin_dir.join("claude");
-        std::fs::write(
-            &program,
-            format!(
+        crate::test_script::write_program(&program, &format!(
                 "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g) args=$*\" > '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
                 log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let version = install_or_update(Some(&id), None, "claude", true).unwrap();
         assert_eq!(version, "2.1.325");
         let text = std::fs::read_to_string(&log).unwrap();
@@ -831,17 +825,12 @@ mod tests {
         let id = current_identity_in(tmp.path());
         let log = tmp.path().join("import.log");
         let program = id.bin_dir.join("opencode");
-        std::fs::write(
-            &program,
-            format!(
+        crate::test_script::write_program(&program, &format!(
                 "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"args=$* uid=$(id -u)\" > '{}'\n  cat >> '{}'\n  exit 0\nfi\necho '{}'\n",
                 log.display(),
                 log.display(),
                 OPENCODE_MIN
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let export = "{\"providers\":{\"x\":{\"token\":\"sentinel-not-logged\"}}}";
         let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::plugin_secrets::MemoryBackend::default(),
@@ -908,15 +897,10 @@ mod tests {
             let fake_curl = id.bin_dir.join("curl");
             // the vendors' official scripts ignore any install-dir override and write under the
             // agent home; this fake does the same (no network)
-            std::fs::write(
-                &fake_curl,
-                format!(
+            crate::test_script::write_program(&fake_curl, &format!(
                     "#!/bin/sh\nprintf 'claude_install_dir=%s\\nopencode_install_dir=%s\\n' \"${{CLAUDE_INSTALL_DIR:-unset}}\" \"${{OPENCODE_INSTALL_DIR:-unset}}\" > '{log}'\ncat <<'INSTALL'\n#!/bin/bash\nmkdir -p \"$HOME/{home_dir}\"\nprintf '#!/bin/sh\\necho \"{version}\\n\"' > \"$HOME/{home_dir}/{vendor}\"\nchmod 0755 \"$HOME/{home_dir}/{vendor}\"\nINSTALL\n",
                     log = env_log.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+                ));
             let got = install_or_update(Some(&id), None, backend, false).unwrap();
             assert_eq!(got, version, "{backend}");
             assert_eq!(
@@ -1030,8 +1014,10 @@ SCRIPT
         let tmp = host_test_tempdir();
         let id = current_identity_in(tmp.path());
         let opencode = id.bin_dir.join("opencode");
-        std::fs::write(&opencode, format!("#!/bin/sh\necho '{OPENCODE_MIN}'\n")).unwrap();
-        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(
+            &opencode,
+            &format!("#!/bin/sh\necho '{OPENCODE_MIN}'\n"),
+        );
         let flaky = crate::plugin_secrets::Flaky::default();
         let store = PluginSecrets::new(Box::new(flaky.clone()));
         *flaky.fail.lock() = Some("keychain locked".into());
@@ -1122,14 +1108,9 @@ SCRIPT
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let v1_path = id.bin_dir.join(vendor);
-            std::fs::write(
-                &v1_path,
-                format!(
+            crate::test_script::write_program(&v1_path, &format!(
                     "#!/bin/sh\nif [ \"$1\" = \"{install_arg}\" ]; then\n  exit 0\nfi\necho \"{v1}\"\n"
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&v1_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                ));
             let version = install_or_update(Some(&id), None, backend, true).unwrap();
             assert_eq!(version, v1.split_whitespace().next().unwrap(), "{backend}");
 
@@ -1137,14 +1118,17 @@ SCRIPT
             let tmp2 = host_test_tempdir();
             let id2 = current_identity_in(tmp2.path());
             let v1_path2 = id2.bin_dir.join(vendor);
-            std::fs::write(
+            // the new version lies ready: the updater only moves it into place
+            crate::test_script::write_program(
+                &v1_path2.with_extension("new"),
+                &format!("#!/bin/sh\necho \"{v2}\"\n"),
+            );
+            crate::test_script::write_program(
                 &v1_path2,
-                format!(
-                    "#!/bin/sh\nif [ \"$1\" = \"{install_arg}\" ]; then\n  printf '#!/bin/sh\\necho \"%s\"\\n' \"{v2}\" > \"$0.new\"\n  chmod 0755 \"$0.new\"\n  mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho \"{v1}\"\n"
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"{install_arg}\" ]; then\n  exec mv \"$0.new\" \"$0\"\nfi\necho \"{v1}\"\n"
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&v1_path2, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let version = install_or_update(Some(&id2), None, backend, true).unwrap();
             assert_eq!(version, version2, "{backend}");
             assert!(std::fs::read_to_string(&v1_path2).unwrap().contains(v2));
@@ -1233,27 +1217,17 @@ SCRIPT
         let claude_log = tmp.path().join("claude.env");
         let opencode_log = tmp.path().join("opencode.env");
         let claude = id.bin_dir.join("claude");
-        std::fs::write(
-            &claude,
-            format!(
+        crate::test_script::write_program(&claude, &format!(
                 "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  printf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\n  if [ \"$CLAUDE_CODE_OAUTH_TOKEN\" = \"{sentinel}\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'; else echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'; fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
                 log = claude_log.display(),
                 sentinel = sentinel,
-            ),
-        )
-        .unwrap();
+            ));
         let opencode = id.bin_dir.join("opencode");
-        std::fs::write(
-            &opencode,
-            format!(
+        crate::test_script::write_program(&opencode, &format!(
                 "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '{min}'\n",
                 log = opencode_log.display(),
                 min = OPENCODE_MIN,
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let rows = statuses(Some(&id), Some(&store), None);
         let claude_row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
         assert_eq!(
@@ -1278,16 +1252,11 @@ SCRIPT
         let id2 = current_identity_in(tmp2.path());
         let log2 = tmp2.path().join("opencode.env");
         let opencode2 = id2.bin_dir.join("opencode");
-        std::fs::write(
-            &opencode2,
-            format!(
+        crate::test_script::write_program(&opencode2, &format!(
                 "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{log}'\necho '{min}'\n",
                 log = log2.display(),
                 min = OPENCODE_MIN,
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&opencode2, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let detected = detect_one(Some(&id2), Some(&store), BACKEND_OPENCODE).unwrap();
         assert!(detected.found);
         assert_eq!(
@@ -1309,8 +1278,7 @@ SCRIPT
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
-            std::fs::write(&fake_curl, "#!/bin/sh\nexit 22\n").unwrap();
-            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_program(&fake_curl, "#!/bin/sh\nexit 22\n");
             let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
             assert_eq!(err, "the installer failed", "{backend}");
             assert_eq!(find_program(Some(&id), backend), None, "{backend}");
@@ -1347,12 +1315,10 @@ SCRIPT
             let id = current_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             // on this script's own streams: what curl writes to stdout is the script bash runs
-            std::fs::write(
+            crate::test_script::write_program(
                 &fake_curl,
-                format!("#!/bin/sh\ncat <<'INSTALL'\n{prints}\nexit 3\nINSTALL\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+                &format!("#!/bin/sh\ncat <<'INSTALL'\n{prints}\nexit 3\nINSTALL\n"),
+            );
             let err = install_or_update(Some(&id), None, "claude", false).unwrap_err();
             let said = err.strip_prefix("the installer failed: ").unwrap_or(&err);
             assert!(said.starts_with(want), "{said:?} is not {want:?}");
@@ -1367,12 +1333,10 @@ SCRIPT
             let tmp = host_test_tempdir();
             let id = current_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
-            std::fs::write(
+            crate::test_script::write_program(
                 &fake_curl,
                 "#!/bin/sh\ncat <<'INSTALL'\n#!/bin/bash\nexit 0\nINSTALL\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
             assert_eq!(
                 err, "the installer finished without placing the program in the agents bin folder",

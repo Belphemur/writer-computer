@@ -78,6 +78,8 @@ mod system_open;
 pub mod tasks;
 mod telemetry;
 pub mod terminals;
+#[cfg(all(test, unix))]
+mod test_script;
 pub mod text_diff;
 mod tls;
 mod told_once;

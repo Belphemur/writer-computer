@@ -774,7 +774,7 @@ mod login_tests {
             vec!["init", "-q", "-b", "main"],
             vec!["remote", "add", "origin", url],
         ] {
-            let out = std::process::Command::new("git")
+            let out = crate::test_script::git()
                 .args(&args)
                 .current_dir(&root)
                 .envs(env.iter().map(|(k, v)| (k, v)))

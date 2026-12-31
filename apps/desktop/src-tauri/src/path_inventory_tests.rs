@@ -400,7 +400,13 @@ fn collect(dir: &Path, base: &Path, prefix: &str, out: &mut BTreeMap<String, Str
         }
         let of_tests = name.ends_with("tests.rs")
             || name.ends_with("_test.rs")
-            || ["test_child.rs", "testkit.rs", "test_support.rs"].contains(&name.as_str());
+            || [
+                "test_child.rs",
+                "test_script.rs",
+                "testkit.rs",
+                "test_support.rs",
+            ]
+            .contains(&name.as_str());
         if name.ends_with(".rs") && !of_tests {
             let rel = path.strip_prefix(base).unwrap().to_string_lossy();
             let code = live(&std::fs::read_to_string(&path).unwrap());

@@ -529,20 +529,13 @@ mod tests {
     /// given folder with no argument but `mcp list`.
     #[test]
     fn claude_lists_its_servers_through_mcp_list_in_the_vault() {
-        use std::os::unix::fs::PermissionsExt;
-        std::env::set_var("SHELL", "/bin/sh");
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
-        std::fs::write(
-            &program,
-            "#!/bin/sh\n[ \"$1 $2\" = \"mcp list\" ] || exit 9\npwd > \"$(dirname \"$0\")/cwd.txt\"\n\
+        crate::test_script::write_program(&program, "#!/bin/sh\n[ \"$1 $2\" = \"mcp list\" ] || exit 9\npwd > \"${0%/*}/cwd.txt\"\n\
              echo 'Checking MCP server health...'\n\
              echo 'claude.ai Atlassian: https://secret.example/mcp (HTTP) - ! Needs authentication'\n\
              echo 'my:srv: /bin/node /secret/server.js - \u{2714} Connected'\n\
-             echo 'broken: /bin/x - \u{2717} Failed to connect'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+             echo 'broken: /bin/x - \u{2717} Failed to connect'\n");
         let vault = tempfile::tempdir().unwrap();
         let spawner = Spawner::detached();
         let got = ClaudeOps
@@ -579,25 +572,21 @@ mod tests {
     /// logs its argv, its folder and what it read. The shell does all of it itself: each program it
     /// started would eat up to half a second of the call's fixed time limit.
     fn fake_models_program(dir: &Path, answer: &str, hang: bool) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        std::env::set_var("SHELL", "/bin/sh");
         std::fs::write(dir.join("answer.json"), answer).unwrap();
         let program = dir.join("claude");
         let tail = if hang {
-            "echo $$ > \"$d/pid\"\nexec sleep 30\n"
+            format!("echo $$ > \"$d/pid\"\n{}\n", crate::test_script::HANG)
         } else {
-            ""
+            String::new()
         };
-        std::fs::write(
+        crate::test_script::write_program(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\nd=\"${{0%/*}}\"\nprintf '%s\\n' \"$*\" > \"$d/argv\"\n\
                  pwd > \"$d/cwd\"\nread line\nprintf '%s\\n' \"$line\" > \"$d/stdin\"\n\
                  read -r answer < \"$d/answer.json\"\nprintf '%s\\n' \"$answer\"\n{tail}"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         program
     }
 
@@ -658,7 +647,7 @@ mod tests {
             ClaudeOps.models(&ctx_of(&Spawner::detached(), &program)),
             Err(ModelsFailure::Failed)
         );
-        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        assert!(began.elapsed() < crate::test_script::PATIENCE);
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         let alive = std::process::Command::new("kill")
             .args(["-0", pid.trim()])
@@ -676,9 +665,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         let program = fake_models_program(dir.path(), &answer_line(rows), true);
+        let began = std::time::Instant::now();
         let models = ClaudeOps
             .models(&ctx_of(&Spawner::detached(), &program))
             .unwrap();
+        assert!(began.elapsed() < crate::test_script::PATIENCE);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "opus");
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
@@ -695,30 +686,27 @@ mod tests {
     /// gives its list at once (not after the reader's wait), and the leftover is ended.
     #[test]
     fn a_wrapper_that_leaves_a_background_process_still_gives_its_list() {
-        use std::os::unix::fs::PermissionsExt;
-        // the first run of a process asks the login shell for its PATH: not the user's own shell
-        std::env::set_var("SHELL", "/bin/sh");
         let dir = tempfile::tempdir().unwrap();
         let rows = serde_json::json!([{"value":"opus","displayName":"Opus 5.5"}]);
         std::fs::write(dir.path().join("answer.json"), answer_line(rows)).unwrap();
         let program = dir.path().join("claude");
-        std::fs::write(
+        crate::test_script::write_program(
             &program,
-            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nread line\ncat \"$d/answer.json\"\n\
-             sleep 30 &\necho $! > \"$d/pid\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let began = std::time::Instant::now();
+            "#!/bin/sh\nd=\"${0%/*}\"\nread line\nread -r answer < \"$d/answer.json\"\nprintf '%s\\n' \"$answer\"\n\
+             sleep 300 &\necho $! > \"$d/pid\"\n",
+        );
         let models = ClaudeOps
             .models(&ctx_of(&Spawner::detached(), &program))
             .unwrap();
         assert_eq!(models.len(), 1);
+        // from the program's last write on: its start is the machine's time, not the call's
+        let pid_file = dir.path().join("pid");
+        let ended = std::fs::metadata(&pid_file).unwrap().modified().unwrap();
         assert!(
-            began.elapsed() < std::time::Duration::from_secs(4),
+            ended.elapsed().unwrap() < std::time::Duration::from_secs(4),
             "waited for the leftover"
         );
-        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let pid = std::fs::read_to_string(pid_file).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let alive = std::process::Command::new("kill")
             .args(["-0", pid.trim()])
@@ -732,7 +720,6 @@ mod tests {
     /// The answer of the program is kept for the next start of the app; a failure keeps nothing.
     #[test]
     fn an_answer_is_kept_and_a_failure_keeps_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         let answer = serde_json::json!({"type":"control_response","response":{
@@ -742,12 +729,10 @@ mod tests {
         .to_string();
         std::fs::write(bin.path().join("answer.json"), answer).unwrap();
         let program = bin.path().join("claude");
-        std::fs::write(
+        crate::test_script::write_program(
             &program,
-            "#!/bin/sh\nread line\ncat \"$(dirname \"$0\")/answer.json\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            "#!/bin/sh\nread line\nIFS= read -r answer < \"${0%/*}/answer.json\"\nprintf '%s\\n' \"$answer\"\n",
+        );
         let spawner = Spawner::detached();
         let got = super::super::model_cache::ask_and_keep(
             &ClaudeOps,

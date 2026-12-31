@@ -90,7 +90,6 @@ fn on_it_answers_the_backends_point_for_its_own_id_and_no_other() {
 /// version policy and wording for both a too-old and a newer-major version.
 #[test]
 fn host_status_rows_copy_the_backends_version_policy_and_wording() {
-    use std::os::unix::fs::PermissionsExt;
     let (_dir, s) = settings(None);
     let app = mock_app();
     install_features(app.handle(), opencode(), &s);
@@ -112,8 +111,7 @@ fn host_status_rows_copy_the_backends_version_policy_and_wording() {
         let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         let opencode = id.bin_dir.join("opencode");
-        std::fs::write(&opencode, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{version}'\n"));
         let rows = crate::serve::agents::statuses(Some(&id), None, Some(&points));
         let row = rows
             .iter()
@@ -379,12 +377,7 @@ fn a_global_servers_secret_looking_variable_never_reaches_the_server() {
 fn the_users_own_program_path_is_the_one_that_runs() {
     let r = rig();
     let program = r.data.path().join("my-opencode");
-    std::fs::write(&program, "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_script::write_program(&program, "#!/bin/sh\n");
     let state = r.app.state::<AppState>().get_or_create("main");
     let (dir, mut s) = settings(None);
     s.set_global(
@@ -1504,12 +1497,10 @@ fn rt<T>(f: impl std::future::Future<Output = T>) -> T {
 #[cfg(unix)]
 #[test]
 fn a_version_of_another_major_is_found_but_not_supported() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = |version: &str| {
         let p = dir.path().join(format!("opencode-{version}"));
-        std::fs::write(&p, format!("#!/bin/sh\necho {version}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(&p, &format!("#!/bin/sh\necho {version}\n"));
         p
     };
     let spawner = Spawner::detached();
@@ -1544,16 +1535,14 @@ fn a_version_of_another_major_is_found_but_not_supported() {
     {
         let log = dir.path().join("opencode.env");
         let script_path = dir.path().join("env-probe");
-        std::fs::write(
+        crate::test_script::write_program(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s' \"${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}\" > '{}'\necho {}\n",
                 log.display(),
                 super::opencode_api::MIN_VERSION
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let Rig { servers, data, .. } = rig();
         let backend = super::driver::backend(Arc::new(servers));
         let info = crate::agent::backend::BackendOps::detect(
