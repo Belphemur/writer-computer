@@ -84,6 +84,20 @@
       "sent": "look\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @.chats/assets/a.png (image, also attached to this message)\n- @../../pics/b(1).png (image, also attached to this message)\n</references>"
     },
     {
+      "name": "a path that is not the vault's keeps its slash",
+      "text": "look",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "/pics/a.png"
+        }
+      ],
+      "cwd": "Projects/Demo",
+      "prompt": "look",
+      "sent": "look\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @/pics/a.png (image, also attached to this message)\n</references>"
+    },
+    {
       "name": "a prompt that names a note already",
       "text": "see @Plans/Garden.md",
       "refs": [

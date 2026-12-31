@@ -4,7 +4,7 @@
 //! for it and whatever else is switched off. The gateway is a caller: it registers what it wants to
 //! hear of a chat ([`ChatSink`]) with every message it sends. Tauri-free.
 
-use super::backend::{AgentModel, Backend};
+use super::backend::{self, AgentModel, Backend};
 use super::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
 use super::chat_note_writer::{ChatNoteWriter, WritesFor};
 use super::chat_store::{self, ChatStoreError, WindowWrites, Writes};
@@ -19,12 +19,13 @@ use super::start_assembly::{assemble_start, StartInput};
 use crate::features::host::{host_text, Host};
 use crate::features::scope::Spawner;
 use crate::state::IndexRegistry;
-use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use parking_lot::{Condvar, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// How long a chat's note waits for more before it is written.
 const NOTE_DELAY: Duration = Duration::from_millis(500);
@@ -36,7 +37,8 @@ pub const NOT_ACCEPTED: &str = "the agent did not accept the message";
 /// it holds what the user wrote.
 #[derive(Clone, PartialEq)]
 pub struct HostMessage {
-    /// A UUID, the caller's own, so it can tell a repeated send.
+    /// A UUID, the caller's own: a repeated send is told by it ([`HostChats::send`]), so a message
+    /// that is tried again on purpose, after a refusal, gets a new one.
     pub id: String,
     /// What the user wrote: what the chat's note records.
     pub text: String,
@@ -65,8 +67,9 @@ impl HostMessage {
 /// Why [`HostChats::send`] did not deliver. `Display` is what the user can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendRefused {
-    /// A file of it is not taken. Nothing was written: the note is unchanged, no file was kept and no
-    /// program started.
+    /// A file of it is not taken: the note does not have the message, and no file of it was kept. No
+    /// program started, but for one case: the chat's first message on a backend whose models are not
+    /// known yet ([`HostChats::send`]).
     File(FileRefused),
     /// The message itself is wrong (its id, a path outside the vault). Nothing was written.
     Invalid(String),
@@ -96,27 +99,39 @@ struct Ready {
     prompt: String,
     context: Vec<ContextRef>,
     parts: Vec<FilePart>,
+    kinds: Vec<FileKind>,
     saved: SavedFiles,
 }
 
 /// The files a send saved: taken away again when it ends before the message has a place (the note, or
 /// the agent's queue).
 #[derive(Default)]
-struct SavedFiles(Vec<PathBuf>);
-
-impl SavedFiles {
-    fn keep(&mut self) {
-        self.0.clear();
-    }
+struct SavedFiles {
+    paths: Vec<PathBuf>,
+    keep: bool,
 }
 
 impl Drop for SavedFiles {
     fn drop(&mut self) {
-        for path in &self.0 {
+        for path in self.paths.iter().filter(|_| !self.keep) {
             if let Err(e) = crate::open_folder::remove(path) {
                 log::warn!(target: "agent", "agent: the file of a refused message stays: {}", e.kind());
             }
         }
+    }
+}
+
+/// A refusal, logged by its class.
+fn refused(why: FileRefused) -> SendRefused {
+    log::info!(target: "agent", "agent: a message with files was refused ({})", why.class());
+    SendRefused::File(why)
+}
+
+#[cfg(test)]
+fn run(hook: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>) {
+    let hook = hook.lock().clone();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -228,6 +243,82 @@ struct Sending {
     ended: AtomicBool,
 }
 
+/// How many sends are remembered, those that are not over yet aside.
+const REMEMBERED_SENDS: usize = 256;
+
+/// What a send came to, once it is over; who repeats it meanwhile waits.
+#[derive(Default)]
+struct Answer {
+    said: Mutex<Option<Result<(), SendRefused>>>,
+    over: Condvar,
+}
+
+impl Answer {
+    fn wait(&self) -> Result<(), SendRefused> {
+        let mut said = self.said.lock();
+        loop {
+            if let Some(answer) = said.as_ref() {
+                return answer.clone();
+            }
+            self.over.wait(&mut said);
+        }
+    }
+
+    fn set(&self, answer: Result<(), SendRefused>) {
+        self.said.lock().get_or_insert(answer);
+        self.over.notify_all();
+    }
+}
+
+/// The last sends and what they came to, by chat and message id: a caller whose answer was lost asks
+/// again and gets the first one. In memory only.
+#[derive(Default)]
+struct Sends(Mutex<VecDeque<(SendKey, Arc<Answer>)>>);
+
+/// The chat's id and the message's.
+type SendKey = (String, Uuid);
+
+impl Sends {
+    /// `send`, or the answer of the first send of this message to this chat.
+    fn once(
+        &self,
+        chat_id: &str,
+        message_id: Uuid,
+        send: impl FnOnce() -> Result<(), SendRefused>,
+    ) -> Result<(), SendRefused> {
+        /// A send that panics is over too.
+        struct Over(Arc<Answer>);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0
+                    .set(Err(SendRefused::Failed("the message was not sent".into())));
+            }
+        }
+
+        let key = (chat_id.to_string(), message_id);
+        let over = {
+            let mut sends = self.0.lock();
+            let first = sends.iter().find(|(of, _)| *of == key);
+            if let Some(answer) = first.map(|(_, answer)| Arc::clone(answer)) {
+                drop(sends);
+                log::info!(target: "agent", "agent: a repeated message gets its first answer");
+                return answer.wait();
+            }
+            while sends.len() >= REMEMBERED_SENDS {
+                let done = sends.iter().position(|(_, a)| a.said.lock().is_some());
+                let Some(done) = done else { break };
+                sends.remove(done);
+            }
+            let answer = Arc::new(Answer::default());
+            sends.push_back((key, Arc::clone(&answer)));
+            Over(answer)
+        };
+        let answer = send();
+        over.0.set(answer.clone());
+        answer
+    }
+}
+
 /// What a chat's event sink shares with [`HostChats`]: never the sessions, which hold the sink.
 #[derive(Default)]
 struct Told {
@@ -289,6 +380,10 @@ pub struct HostChats {
     /// host has no writer thread.
     writer: Mutex<Option<(PathBuf, Arc<ChatNoteWriter>)>>,
     sending: Mutex<Vec<Arc<Sending>>>,
+    sends: Sends,
+    /// Test seam: runs in a send once its message was checked and its files are saved.
+    #[cfg(test)]
+    ready_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Test seam: runs in a send before it starts a session (an end that overtakes it).
     #[cfg(test)]
     start_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -312,6 +407,9 @@ impl HostChats {
             told: Arc::default(),
             writer: Mutex::new(None),
             sending: Mutex::default(),
+            sends: Sends::default(),
+            #[cfg(test)]
+            ready_hook: Mutex::new(None),
             #[cfg(test)]
             start_hook: Mutex::new(None),
             #[cfg(test)]
@@ -326,6 +424,11 @@ impl HostChats {
     #[cfg(test)]
     pub(crate) fn set_queue_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.queue_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.ready_hook.lock() = hook;
     }
 
     #[cfg(test)]
@@ -460,7 +563,8 @@ impl HostChats {
     }
 
     /// Whether `chat` takes files of these `kinds`, before a caller fetches them: a model that says
-    /// it reads none refuses. The sizes are `files::limits()`.
+    /// it reads none refuses. The sizes are `files::limits()`. What is known is asked, nothing is
+    /// started: a chat whose model cannot be told from that is not refused.
     pub fn takes_files(&self, chat: &HostChat, kinds: &[FileKind]) -> Result<(), FileRefused> {
         if kinds.is_empty() {
             return Ok(());
@@ -476,9 +580,10 @@ impl HostChats {
                 .sessions
                 .backend_for(chat.backend.as_deref())
                 .ok()
-                .and_then(|backend| {
-                    let settings = self.chat_settings(&backend, chat.model.as_deref()).ok()?;
-                    Some((backend.id, settings.model))
+                .map(|backend| {
+                    let listed = self.kept_models(backend.id);
+                    let settings = self.settings_over(&backend, chat.model.as_deref(), &listed);
+                    (backend.id, settings.model)
                 }),
         };
         let Some((backend, model)) = running else {
@@ -486,6 +591,25 @@ impl HostChats {
         };
         let known = self.sessions.ports().settings().known_models(backend);
         files::refuse_unreadable(&known, model.as_deref(), kinds.iter().copied())
+    }
+
+    /// The running program of the chat is asked what its models read, where nobody knows and it would
+    /// say nothing of a file its model does not take. Nothing is started for it. Blocking.
+    fn ask_what_models_read(&self, chat: &HostChat) {
+        let live = self.sessions.by_chat(&chat.chat_id);
+        let Some(session) = live.filter(|s| !s.is_terminal()) else {
+            return;
+        };
+        let backend = session.backend();
+        let known = |dir: PathBuf| super::model_cache::is_current(&dir, backend.id);
+        if !backend.ops().models_say_what_they_read() || self.host.app_data_dir().is_none_or(known)
+        {
+            return;
+        }
+        // no answer is no "no": the file goes, as for a model that does not say
+        if self.fetch_models(backend.id).is_err() {
+            log::warn!(target: "agent", "agent: {} did not say what its models read", backend.id);
+        }
     }
 
     /// Everything that can refuse a message, before the note has it; then its new files are saved.
@@ -497,16 +621,13 @@ impl HostChats {
             mut context,
             files: new,
         } = message;
-        if uuid::Uuid::try_parse(&id).is_err() {
-            return Err(SendRefused::Invalid("a message id must be a UUID".into()));
-        }
         validate_context(&chat.root, &context).map_err(SendRefused::Invalid)?;
-        let refused = |why: FileRefused| {
-            log::info!(target: "agent", "agent: a message with files was refused ({})", why.class());
-            SendRefused::File(why)
-        };
         let new_kinds = files::kinds_of_new(&new).map_err(refused)?;
         let kinds: Vec<FileKind> = files::kinds_of(&context).chain(new_kinds.clone()).collect();
+        if !kinds.is_empty() {
+            chat_store::attached(&chat.root, &chat.chat_id, files::paths_of(&context));
+            self.ask_what_models_read(chat);
+        }
         self.takes_files(chat, &kinds).map_err(refused)?;
         let parts = files::load_message(&chat.root, &context, &new).map_err(refused)?;
         let mut saved = SavedFiles::default();
@@ -514,7 +635,7 @@ impl HostChats {
             let project = chat.project_path.as_deref();
             let at =
                 files::save_bytes(&chat.root, project, &file.name, &file.bytes).map_err(refused)?;
-            saved.0.push(at.abs_path);
+            saved.paths.push(at.abs_path);
             context.push(kind.context_ref(at.rel_path));
         }
         let prompt = files::with_file_lines(
@@ -528,13 +649,37 @@ impl HostChats {
             prompt,
             context,
             parts,
+            kinds,
             saved,
         })
     }
 
     /// Send a message to the chat, starting its session when it has none; `sink` hears of the chat
     /// from now on, until [`Self::end`]. `Ok` once the backend took the message. Blocking.
+    ///
+    /// Once per message id: the same id for the same chat sends nothing, saves nothing and answers
+    /// what the first send of it did, refusals too, waiting for it while it is on its way (`sink` is
+    /// then not used). The last [`REMEMBERED_SENDS`] are known, until the host stops.
+    ///
+    /// A file is refused before anything is written or started. The one exception is the first message
+    /// of a chat on a backend that would drop a file its model does not read, while nobody knows what
+    /// its models read: the program that then runs is asked, and on a "no" the message is taken back.
     pub fn send(
+        &self,
+        chat: &HostChat,
+        origin: SessionOrigin,
+        sink: Option<ChatSink>,
+        message: HostMessage,
+    ) -> Result<(), SendRefused> {
+        let Ok(id) = Uuid::try_parse(&message.id) else {
+            return Err(SendRefused::Invalid("a message id must be a UUID".into()));
+        };
+        self.sends.once(&chat.chat_id, id, || {
+            self.send_first(chat, origin, sink, message)
+        })
+    }
+
+    fn send_first(
         &self,
         chat: &HostChat,
         origin: SessionOrigin,
@@ -546,9 +691,11 @@ impl HostChats {
             ended: AtomicBool::new(false),
         });
         self.sending.lock().push(Arc::clone(&sending));
-        let sent = self
-            .ready(chat, message)
-            .and_then(|message| self.send_unless_ended(chat, origin, sink, message, &sending));
+        let sent = self.ready(chat, message).and_then(|message| {
+            #[cfg(test)]
+            run(&self.ready_hook);
+            self.send_unless_ended(chat, origin, sink, message, &sending)
+        });
         self.sending.lock().retain(|s| !Arc::ptr_eq(s, &sending));
         if sent.is_err() && sending.ended.load(Ordering::SeqCst) {
             // what this send opened after the end: its session, its note's slot, its listener
@@ -600,12 +747,7 @@ impl HostChats {
                 },
             );
             #[cfg(test)]
-            {
-                let hook = self.queue_hook.lock().clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
+            run(&self.queue_hook);
             let (prompt, parts) = (message.prompt.clone(), message.parts.clone());
             match self
                 .sessions
@@ -616,7 +758,7 @@ impl HostChats {
                         self.told.accepted.lock().remove(&message_id);
                         return Err(SendRefused::NotAccepted);
                     }
-                    message.saved.keep();
+                    message.saved.keep = true;
                     return Ok(());
                 }
                 Err(e) => {
@@ -633,8 +775,6 @@ impl HostChats {
                 }
             }
         }
-        // the note names its files from here on
-        message.saved.keep();
         // record the accepted send in the chat note first (marked unsent), then clear the mark
         // when the backend takes it
         let recorded = writer.send(
@@ -646,7 +786,10 @@ impl HostChats {
                 ts: chat_store::now_ms(),
             },
         );
-        if !recorded {
+        if recorded {
+            // the note names its files from here on
+            message.saved.keep = true;
+        } else {
             writer.cannot_save(
                 chat_id,
                 &ChatStoreError::Io("the chat note is not open".into()),
@@ -658,14 +801,19 @@ impl HostChats {
             .is_none_or(|s| s.is_terminal())
         {
             #[cfg(test)]
-            {
-                let hook = self.start_hook.lock().clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
+            run(&self.start_hook);
             self.start(chat, origin, &writer)
                 .map_err(SendRefused::Failed)?;
+            // what its models read may be known only now
+            if !message.kinds.is_empty() {
+                self.ask_what_models_read(chat);
+                if let Err(why) = self.takes_files(chat, &message.kinds) {
+                    if writer.unrecord_send(chat_id, &message_id) {
+                        message.saved.keep = false;
+                    }
+                    return Err(refused(why));
+                }
+            }
         }
         // an end marks the sends before it looks for sessions: one that did not see this session is
         // seen here
@@ -686,6 +834,7 @@ impl HostChats {
             // the backend dropped the message: leave it unsent in the note and tell the chat
             return Err(SendRefused::NotAccepted);
         }
+        message.saved.keep = true;
         writer.mark_delivered(chat_id, &message_id);
         Ok(())
     }
@@ -884,28 +1033,40 @@ impl HostChats {
         backend: &Backend,
         chosen: Option<&str>,
     ) -> Result<AgentSettings, String> {
-        let mut settings = host_agent_settings(&*self.host, backend.ops().setting_keys());
-        let named = |m: &str| !m.trim().is_empty();
-        if let Some(model) = chosen.filter(|m| named(m)) {
-            settings.model = Some(model.to_string());
-        }
-        if backend.blank_is_own_default() {
+        let listed = self.kept_models(backend.id);
+        let settings = self.settings_over(backend, chosen, &listed);
+        if settings.model.is_some() || backend.blank_is_own_default() {
             return Ok(settings);
         }
-        let mut listed = self.kept_models(backend.id);
-        if !settings.model.as_deref().is_some_and(named) {
-            if listed.is_empty() {
-                listed = self.fetch_models(backend.id)?;
-            }
-            let first = listed.first().ok_or("no model is switched on")?;
-            settings.model = Some(first.id.clone());
+        let listed = self.fetch_models(backend.id)?;
+        let settings = self.settings_over(backend, chosen, &listed);
+        if settings.model.is_none() {
+            return Err("no model is switched on".into());
         }
-        let running = settings.model.as_deref().and_then(|m| m.split('#').next());
-        if let Some(row) = listed.iter().find(|m| Some(m.id.as_str()) == running) {
+        Ok(settings)
+    }
+
+    /// [`Self::chat_settings`] by a list that is there: no model where only a longer list could tell.
+    fn settings_over(
+        &self,
+        backend: &Backend,
+        chosen: Option<&str>,
+        listed: &[AgentModel],
+    ) -> AgentSettings {
+        let mut settings = host_agent_settings(&*self.host, backend.ops().setting_keys());
+        let named = |m: &&str| !m.trim().is_empty();
+        let chosen = chosen.filter(named).map(str::to_string);
+        settings.model = chosen.or(settings.model.filter(|m| named(&m.as_str())));
+        if backend.blank_is_own_default() {
+            return settings;
+        }
+        settings.model = settings.model.or_else(|| Some(listed.first()?.id.clone()));
+        let running = settings.model.as_deref();
+        if let Some(row) = running.and_then(|m| backend::model_running(listed, m)) {
             let takes = |e: &Effort| row.effort_levels.iter().any(|l| l == e.as_cli_arg());
             settings.effort = settings.effort.filter(takes);
         }
-        Ok(settings)
+        settings
     }
 
     /// Close a chat that is over here (archived, deleted, moved away): its turn is stopped, its

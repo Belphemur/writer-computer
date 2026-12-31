@@ -531,7 +531,7 @@ describe("helpers", () => {
     expect(Math.ceil(Array.from(seed.text).length / 4)).toBeLessThanOrEqual(1100);
   });
 
-  for (const name of ["unsent", "branched", "attached"]) {
+  for (const name of ["unsent", "branched", "attached", "attached-in-project"]) {
     it(`replays ${name}.md exactly like the Rust fold (shared golden text)`, () => {
       const dir = join(FIXTURES, "replay-seed");
       const md = readFileSync(join(dir, `${name}.md`), "utf8");

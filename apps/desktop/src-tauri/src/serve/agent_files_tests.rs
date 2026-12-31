@@ -8,6 +8,7 @@ use crate::agent::backend::AgentModel;
 use crate::agent::events::ContextRef;
 use crate::agent::files::{FileKind, FileRefused, NewFile};
 use crate::agent::host_chats::{HostChat, HostMessage, SendRefused};
+use crate::agent::session::{PaneMessage, Way};
 use crate::agent::{chat_store, model_cache};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -272,6 +273,29 @@ fn a_model_that_reads_no_picture_refuses_the_whole_message_and_nothing_is_left()
     assert_eq!(sent.unwrap_err().0, "words cannot read images");
     assert_eq!(received(&h).len(), 2, "neither reached the agent");
 
+    // one that was taken before it waited for a turn goes; only the model is not asked again
+    let accepted = |context: &[ContextRef]| {
+        let id = uuid::Uuid::new_v4().to_string();
+        let message = PaneMessage {
+            accepted: true,
+            ..PaneMessage::new(&id, "look".into(), context)
+        };
+        sessions.deliver(SERVE_LABEL, &chat.chat_id, message, Way::Send)
+    };
+    let many: Vec<_> = (0..=limit)
+        .map(|i| FileKind::Image.context_ref(format!("{i}.png")))
+        .collect();
+    let why = accepted(&many).unwrap_err().0;
+    assert_eq!(why, FileRefused::TooMany { limit }.to_string());
+    accepted(&map).unwrap();
+    wait_for("the accepted one goes", || received(&h).len() == 3);
+    let last = received(&h).pop().unwrap();
+    assert!(
+        has_block(&last, &block("image", "image/png", &picture())),
+        "{last}"
+    );
+    wait_for("idle", || !h.chats().turn(&chat.chat_id).running);
+
     // the way out the refusal leaves: another model for the same running chat
     let switched = HostChat {
         model: Some("quiet".into()),
@@ -279,7 +303,7 @@ fn a_model_that_reads_no_picture_refuses_the_whole_message_and_nothing_is_left()
     };
     h.chats().set_model(&switched).unwrap();
     h.send_message(&switched, with_picture());
-    wait_for("the picture goes", || received(&h).len() == 3);
+    wait_for("the picture goes", || received(&h).len() == 4);
     let last = received(&h).pop().unwrap();
     assert!(
         has_block(&last, &block("image", "image/png", &picture())),
@@ -310,7 +334,122 @@ fn a_file_stays_only_with_a_message_the_note_has() {
     assert_eq!(refused(&h, &chat, late), SendRefused::Ended);
     chats.set_start_hook(None);
     let note = h.note(&chat);
-    assert_eq!(note.contains("a.png"), assets(&h) == ["a.png"], "{note}");
+    assert!(
+        note.contains("too late") && note.contains("a.png"),
+        "{note}"
+    );
+    assert_eq!(assets(&h), ["a.png"]);
+}
+
+/// A send that ends after its files were saved and before the note names them takes them back: the
+/// chat closed under it, or its note is not there.
+#[test]
+fn a_message_with_no_place_takes_its_saved_files_back() {
+    let Some(h) = agent_host() else { return };
+    let (chat, chats) = (h.chat(), h.chats());
+    let before = h.note(&chat);
+    let weak = std::sync::Arc::downgrade(&chats);
+    let folder = h.served.root.join(ASSETS);
+    let saved = folder.join("a.png");
+    chats.set_ready_hook(Some(std::sync::Arc::new(move || {
+        assert!(saved.is_file(), "the file is there by now");
+        weak.upgrade().unwrap().close_vault(SERVE_LABEL);
+    })));
+    let look = |text: &str| with_files(text, vec![file("a.png", picture())]);
+    assert_eq!(refused(&h, &chat, look("closed")), SendRefused::Ended);
+    chats.set_ready_hook(None);
+    assert_eq!(h.note(&chat), before);
+    assert_eq!(assets(&h), [""; 0]);
+    assert!(!h.log.exists(), "nothing ran");
+
+    // a chat whose note is not there: nothing names the file, and nothing took the message
+    let lost = HostChat {
+        chat_id: uuid::Uuid::new_v4().to_string(),
+        ..chat.clone()
+    };
+    let weak = std::sync::Arc::downgrade(&chats);
+    chats.set_start_hook(Some(std::sync::Arc::new(move || {
+        weak.upgrade().unwrap().close_vault(SERVE_LABEL);
+    })));
+    refused(&h, &lost, look("no note"));
+    chats.set_start_hook(None);
+    assert_eq!(assets(&h), [""; 0]);
+}
+
+/// The same for one that would wait for the running turn of a chat that is being handed over.
+#[test]
+fn a_message_of_a_chat_being_handed_over_takes_its_saved_files_back() {
+    let Some(h) = agent_host() else { return };
+    let (chat, chats) = (h.chat(), h.chats());
+    let said = h.send(&chat, "[fake:slow] think");
+    wait_for("the turn runs", || said.lock().contains("think"));
+    let held = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let (weak, guard, id) = (
+        std::sync::Arc::downgrade(&chats),
+        std::sync::Arc::clone(&held),
+        chat.chat_id.clone(),
+    );
+    chats.set_queue_hook(Some(std::sync::Arc::new(move || {
+        *guard.lock() = weak.upgrade().unwrap().sessions().begin_handoff(&id);
+    })));
+    let message = with_files("handed over", vec![file("a.png", picture())]);
+    let why = refused(&h, &chat, message);
+    assert!(matches!(why, SendRefused::Failed(_)), "{why}");
+    assert!(held.lock().take().is_some(), "the handoff was under way");
+    chats.set_queue_hook(None);
+    chats.flush(&chat.chat_id).unwrap();
+    let note = h.note(&chat);
+    assert!(
+        !note.contains("handed over") && !note.contains("a.png"),
+        "{note}"
+    );
+    assert_eq!(assets(&h), [""; 0]);
+}
+
+/// A caller that lost its answer sends the same id again: the first answer, and nothing twice. A
+/// refusal is an answer; another chat's message is another message.
+#[test]
+fn a_repeated_message_id_answers_the_first_result_and_sends_nothing() {
+    let Some(h) = agent_host() else { return };
+    know_models(&h);
+    let (chat, chats) = (h.chat(), h.chats());
+    let id = uuid::Uuid::new_v4().to_string();
+    let message = |id: &str| HostMessage {
+        id: id.into(),
+        ..with_files("look", vec![file("a.png", picture())])
+    };
+    // two at once: the second waits for the first
+    std::thread::scope(|s| {
+        let sends = [(); 2].map(|()| s.spawn(|| send_to(&chats, &chat, None, message(&id))));
+        for sent in sends {
+            assert_eq!(sent.join().unwrap(), Ok(()));
+        }
+    });
+    h.written(&chat, "FAKE-CLAUDE-REPLY: look");
+    wait_for("idle", || !chats.turn(&chat.chat_id).running);
+    let again = message(&id.to_uppercase());
+    assert_eq!(send_to(&chats, &chat, None, again), Ok(()));
+    chats.flush(&chat.chat_id).unwrap();
+    let note = h.note(&chat);
+    let turns = chat_store::parse_note(&note).unwrap().1.turns;
+    let users = turns.iter().filter(|t| t.role == chat_store::Role::User);
+    assert_eq!(users.count(), 1, "{note}");
+    assert_eq!(assets(&h), ["a.png"]);
+    assert_eq!(received(&h).len(), 1);
+
+    let blind = HostChat {
+        model: Some("words".into()),
+        ..h.chat()
+    };
+    let why = refused(&h, &blind, message(&id));
+    assert!(matches!(why, SendRefused::File(_)), "{why}");
+    let sighted = HostChat {
+        model: Some("quiet".into()),
+        ..blind
+    };
+    assert_eq!(refused(&h, &sighted, message(&id)), why, "the first answer");
+    h.send_message(&sighted, message(&uuid::Uuid::new_v4().to_string()));
+    h.written(&sighted, "FAKE-CLAUDE-REPLY: look");
 }
 
 /// Nothing of a file is in a log: no byte, no name, in a message that goes and in one that does not.

@@ -222,6 +222,23 @@ describe("global handler wiring", () => {
     expect(JSON.stringify(h.all())).not.toContain("payload");
   });
 
+  it("logs a failed command of the agent without what it says", async () => {
+    const why = "Taxes/2026 scan.png is not in the vault";
+    for (const cmd of ["agent_send", "plugin:agent|agent_queue"]) {
+      invokeImpl.mockRejectedValueOnce(why);
+      await expect(target.__TAURI_INTERNALS__!.invoke!(cmd, {})).rejects.toBe(why);
+    }
+    invokeImpl.mockRejectedValueOnce(new TypeError(why));
+    await expect(target.__TAURI_INTERNALS__!.invoke!("agent_steer", {})).rejects.toThrow(why);
+    h.logger.flush();
+    expect(h.all().map((e) => [e.phase, e.message])).toEqual([
+      ["agent_send", "command agent_send failed: string"],
+      ["plugin:agent|agent_queue", "command plugin:agent|agent_queue failed: string"],
+      ["agent_steer", "command agent_steer failed: TypeError"],
+    ]);
+    expect(JSON.stringify(h.all())).not.toContain("Taxes");
+  });
+
   it("does not throw when Tauri's invoke is read-only (WebKit aborts startup otherwise)", () => {
     off();
     const frozen = Object.freeze({ invoke: invokeImpl as never });

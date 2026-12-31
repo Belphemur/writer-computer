@@ -65,6 +65,7 @@ import {
   isChatFileRef,
   pageRefusal,
   refusal,
+  refusedSentence,
   type ChatFileIo,
 } from "@features/agent/web/lib/chat-files";
 import { refreshBackendModels, resetBackendModelsForTests } from "@/lib/features/agent-backends";
@@ -83,6 +84,7 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { UserTurnCard } from "@features/agent/web/components/user-turn-card";
 import { composerView, pressKey } from "@features/agent/tests/helpers/agent-composer";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
+import refusedVectors from "@shared/agent-file-refused-vectors.json";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -175,6 +177,13 @@ describe("attaching images to a chat draft", () => {
 });
 
 describe("how many files one message takes", () => {
+  it.each(refusedVectors.cases)(
+    "says why in the words Rust says: $said",
+    ({ said, ...refused }) => {
+      expect(refusedSentence(refused as Parameters<typeof refusedSentence>[0])).toBe(said);
+    },
+  );
+
   it("attaches up to the limit, says so once, and saves nothing over it; mentions still attach", async () => {
     const saveImage = vi.fn(async (_p: string | null, name: string) => ({
       path: `.writer/chats/assets/${name}`,
@@ -199,7 +208,7 @@ describe("how many files one message takes", () => {
     );
     expect(r.refs.map((x) => x.path)).toEqual([".writer/chats/assets/a.png"]);
     expect(r.mentions).toEqual([{ path: "notes/d.md", isDir: false }]);
-    expect(r.notices).toEqual(["Not attached: at most 10 files in one message"]);
+    expect(r.notices).toEqual(["Not attached: At most 10 files in one message"]);
     expect(saveImage).toHaveBeenCalledOnce();
   });
 });
@@ -623,6 +632,19 @@ describe("the composer and the transcript", () => {
     expect(draft().map((r) => ("path" in r ? r.path : ""))).toEqual([".writer/chats/assets/a.png"]);
     pressKey(composerView(container), "Backspace");
     expect(draft()).toHaveLength(0);
+  });
+
+  it("pastes that overlap count each other: never more than the limit", async () => {
+    const name = (i: number) => file(`p${i}.png`, "image/png");
+    paste(Array.from({ length: MAX_FILES - 1 }, (_, i) => name(i)));
+    paste([name(20)]);
+    paste([name(21)]);
+    await flush(20);
+    expect(draft()).toHaveLength(MAX_FILES);
+    expect(hoisted.saveImage).toHaveBeenCalledTimes(MAX_FILES);
+    expect(useEditorNoticeStore.getState().message).toBe(
+      "Not attached: At most 10 files in one message",
+    );
   });
 
   it("an unsupported or oversize image shows a notice and attaches nothing", async () => {

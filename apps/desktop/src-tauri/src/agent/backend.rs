@@ -259,6 +259,13 @@ pub trait BackendOps: Send + Sync {
         Err(ModelsFailure::NotListed)
     }
 
+    /// Whether [`BackendOps::models`] says what each model reads, and the program itself does not say
+    /// so of a file its model does not take (it goes on without it): a list that does not have it yet
+    /// is then asked for again before a chat sends a file. Default: no, the provider's error shows.
+    fn models_say_what_they_read(&self) -> bool {
+        false
+    }
+
     /// Why a chat of the window `label` may not run on the model `id` (the user switched it off);
     /// `None` when it may. Reads the settings now.
     fn refuse_model(&self, _label: &str, _id: &str) -> Option<String> {

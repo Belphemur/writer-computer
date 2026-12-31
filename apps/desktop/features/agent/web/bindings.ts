@@ -30,19 +30,23 @@ export const commands = {
 	 */
 	agentListModels: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AgentModel[]>("plugin:agent|agent_list_models", { backend }, options),
 	agentStart: (chatId: string, projectPath: string | null, resumeSessionId: string | null, settings: AgentSettings, appendSystemPrompt: string | null, backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<StartedIds>("plugin:agent|agent_start", { chatId, projectPath, resumeSessionId, settings, appendSystemPrompt, backend }, options),
-	agentSend: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_send", { chatId, messageId, text, context }, options),
+	/**
+	 * `accepted`: the files of the message were taken for the chat's model while it waited behind a
+	 * turn, so the model of now is not asked about them.
+	 */
+	agentSend: (chatId: string, messageId: string, text: string, context: ContextRef[], accepted: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_send", { chatId, messageId, text, context, accepted }, options),
 	/**
 	 * A steer: like `agent_send`, but forced into the running turn at once (`priority:"now"`: the
 	 * running tool or text is aborted) instead of queued after it (spec 3.13). `message_id` is the
 	 * receipt id the CLI echoes. With no running turn it is an ordinary send.
 	 */
-	agentSteer: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_steer", { chatId, messageId, text, context }, options),
+	agentSteer: (chatId: string, messageId: string, text: string, context: ContextRef[], accepted: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_steer", { chatId, messageId, text, context, accepted }, options),
 	/**
 	 * A message sent with Enter while a turn runs: written to the CLI at once as a plain line, which
 	 * it injects after the next tool result or runs after the turn (spec 3.13). `message_id` is the
 	 * receipt id the CLI echoes (`message-received`). Where no turn can take it, an ordinary send.
 	 */
-	agentQueue: (chatId: string, messageId: string, text: string, context: ContextRef[], options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_queue", { chatId, messageId, text, context }, options),
+	agentQueue: (chatId: string, messageId: string, text: string, context: ContextRef[], accepted: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<HandOff>("plugin:agent|agent_queue", { chatId, messageId, text, context, accepted }, options),
 	/**
 	 * Takes a message written by `agent_queue` back before the CLI took it: `true` when it was still
 	 * waiting and will never run, `false` when the CLI already took it.

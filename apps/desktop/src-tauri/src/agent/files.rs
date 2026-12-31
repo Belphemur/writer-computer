@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +40,7 @@ struct Shared {
     references: References,
     replayed: String,
     cannot_read: ByKind,
+    refused: RefusedWords,
     #[serde(flatten)]
     limits: Limits,
 }
@@ -49,6 +50,25 @@ struct References {
     header: String,
     #[serde(flatten)]
     line: ByKind,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefusedWords {
+    no_name: String,
+    unsupported: String,
+    too_large: ByKind,
+    too_many: String,
+    total_too_large: String,
+}
+
+impl RefusedWords {
+    /// No name is known here: a sentence of this file can reach a log or another device.
+    fn fill(&self, words: &str, limit: u64) -> String {
+        words
+            .replace("{file}", &self.no_name)
+            .replace("{limit}", &limit.to_string())
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -100,11 +120,7 @@ impl Limits {
 
     /// What a message of files of these sizes is refused for, before any byte is here.
     pub fn refuse_declared(&self, files: &[(FileKind, u64)]) -> Result<(), FileRefused> {
-        if files.len() > self.max_files {
-            return Err(FileRefused::TooMany {
-                limit: self.max_files,
-            });
-        }
+        self.refuse_count(files.len())?;
         for (kind, size) in files {
             if *size > self.file_max_bytes(*kind) {
                 return Err(self.too_large(*kind));
@@ -115,6 +131,15 @@ impl Limits {
         if total > self.max_received_bytes {
             return Err(FileRefused::TotalTooLarge {
                 limit: self.max_received_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn refuse_count(&self, files: usize) -> Result<(), FileRefused> {
+        if files > self.max_files {
+            return Err(FileRefused::TooMany {
+                limit: self.max_files,
             });
         }
         Ok(())
@@ -165,7 +190,7 @@ pub enum FileRefused {
         model: String,
         kind: FileKind,
     },
-    /// Its bytes are none of the types a chat takes.
+    /// Its bytes are none of the types a chat takes, or say they are more than there is.
     Unsupported,
     /// The iPhone's own picture format, which no model reads and Writer cannot convert.
     Heic,
@@ -196,27 +221,22 @@ const MIB: u64 = 1024 * 1024;
 
 impl std::fmt::Display for FileRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words = &SHARED.refused;
         match self {
             Self::CannotRead { model, kind } => {
                 f.write_str(&SHARED.cannot_read.of(*kind).replace("{model}", model))
             }
-            Self::Unsupported => {
-                f.write_str("Only png, jpg, gif and webp images and PDFs can be attached")
-            }
+            Self::Unsupported => f.write_str(&words.fill(&words.unsupported, 0)),
             Self::Heic => f.write_str("HEIC pictures cannot be read. Send it as JPEG or PNG"),
             Self::TooLarge { kind, limit } => {
-                let what = match kind {
-                    FileKind::Image => "",
-                    FileKind::Document => "PDF ",
-                };
-                write!(f, "The file is over the {} MB {what}limit", limit / MIB)
+                f.write_str(&words.fill(words.too_large.of(*kind), limit / MIB))
             }
             Self::CannotShrink => {
                 f.write_str("The picture is too large and could not be made smaller")
             }
-            Self::TooMany { limit } => write!(f, "At most {limit} files in one message"),
+            Self::TooMany { limit } => f.write_str(&words.fill(&words.too_many, *limit as u64)),
             Self::TotalTooLarge { limit } => {
-                write!(f, "The files are over {} MB together", limit / MIB)
+                f.write_str(&words.fill(&words.total_too_large, limit / MIB))
             }
             Self::Missing { path } => write!(f, "The file {path} is no longer there"),
             Self::Io(why) => f.write_str(why),
@@ -303,8 +323,8 @@ fn sniff(bytes: &[u8]) -> Result<(&'static str, FileKind, &'static str), FileRef
 pub struct FilePart {
     pub kind: FileKind,
     pub media_type: &'static str,
-    /// Standard base64 of the file.
-    pub data: String,
+    /// Standard base64 of the file (shared: a message can be handed over twice).
+    pub data: Arc<str>,
 }
 
 /// One user message on its way to claude: the prompt text and its file blocks. Queued, replayed
@@ -351,6 +371,31 @@ pub fn assets_folder(root: &Path, project_path: Option<&str>) -> Result<String, 
     Ok(format!("{rel}/{ASSETS_DIR}"))
 }
 
+/// The longest stem of a saved file, in bytes: a file system takes 255 for a whole name, and the
+/// extension, a number for a taken name and a temporary suffix come on top.
+const STEM_MAX_BYTES: usize = 180;
+
+/// The name a file of `kind` with the extension `ext` is saved under when its sender called it
+/// `given`: one safe file name, which keeps the extension it was given when that says the same type.
+fn saved_name(given: &str, ext: &str, kind: FileKind, media: &str) -> String {
+    let clean = attachments::sanitize_name(given.trim_end_matches(['/', '\\']));
+    let path = Path::new(&clean);
+    let part = |p: Option<&std::ffi::OsStr>| p.and_then(|p| p.to_str()).map(str::to_string);
+    let said = native_type(&clean).map(|(_, said)| said);
+    // an extension of no type a chat takes is a part of the name
+    let stem = said.and_then(|_| part(path.file_stem()));
+    let stem = stem.unwrap_or_else(|| clean.clone());
+    let own = part(path.extension()).filter(|_| said == Some(media));
+    let ext = own.as_deref().unwrap_or(ext);
+    let stem = stem[..stem.floor_char_boundary(STEM_MAX_BYTES)].trim_end_matches(['.', ' ']);
+    let stem = match (stem, kind) {
+        ("", FileKind::Image) => "image",
+        ("", FileKind::Document) => "document",
+        (stem, _) => stem,
+    };
+    format!("{stem}.{ext}")
+}
+
 /// Saves the bytes of a pasted, browser-dropped or received file into the chat's assets folder. It
 /// gets the extension of what it is when `name` says otherwise.
 pub fn save_bytes(
@@ -359,17 +404,12 @@ pub fn save_bytes(
     name: &str,
     bytes: &[u8],
 ) -> Result<Saved, FileRefused> {
-    let named = native_type(name);
-    if let Some((kind, _)) = named {
+    if let Some((kind, _)) = native_type(name) {
         limits().refuse_declared(&[(kind, bytes.len() as u64)])?;
     }
     let (ext, kind, media) = sniff(bytes)?;
     limits().refuse_declared(&[(kind, bytes.len() as u64)])?;
-    let name = match named {
-        Some((_, said)) if said == media => name.to_string(),
-        Some(_) => Path::new(name).with_extension(ext).display().to_string(),
-        None => format!("{name}.{ext}"),
-    };
+    let name = saved_name(name, ext, kind, media);
     let folder = assets_folder(root, project_path).map_err(FileRefused::Io)?;
     attachments::save_chat_file(root, &folder, &name, Source::Bytes(bytes))
         .map_err(|e| FileRefused::Io(e.to_string()))
@@ -447,6 +487,12 @@ pub fn kinds_of(refs: &[ContextRef]) -> impl Iterator<Item = FileKind> + '_ {
         .filter_map(|r| named_file(r).map(|(kind, _)| kind))
 }
 
+/// The vault-relative paths of the files `refs` name.
+pub fn paths_of(refs: &[ContextRef]) -> impl Iterator<Item = &str> {
+    refs.iter()
+        .filter_map(|r| named_file(r).map(|(_, path)| path))
+}
+
 fn named_file(r: &ContextRef) -> Option<(FileKind, &str)> {
     match r {
         ContextRef::Image { path } => Some((FileKind::Image, path)),
@@ -500,6 +546,8 @@ pub fn load_message(
             named.push(file);
         }
     }
+    // before any of them is opened: refs can name any number
+    limits().refuse_count(named.len() + new.len())?;
     let mut sizes = Vec::new();
     let mut opened = Vec::new();
     for (kind, path) in named {
@@ -568,7 +616,9 @@ impl Parts {
         self.parts.push(FilePart {
             kind,
             media_type,
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            data: base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into(),
         });
         Ok(())
     }
@@ -592,6 +642,8 @@ fn smaller(bytes: &[u8], ext: &str) -> Result<Option<(Vec<u8>, &'static str)>, F
     let format = match ext {
         "png" => ImageFormat::Png,
         "jpg" => ImageFormat::Jpeg,
+        // its decoder takes the memory a chunk claims before it reads it
+        "webp" if !webp_holds_its_chunks(bytes) => return Err(FileRefused::Unsupported),
         "webp" => ImageFormat::WebP,
         // a GIF: no decoder for it is built in, and the copy would lose its movement
         _ => {
@@ -695,6 +747,24 @@ fn shrink(
     Ok(None)
 }
 
+/// Is every chunk of this WebP as long as it says it is? (`RIFF`, size, `WEBP`, then chunks of a
+/// four-letter name, a size and that many bytes, padded to an even number.)
+fn webp_holds_its_chunks(bytes: &[u8]) -> bool {
+    let size_at = |at: usize| -> Option<usize> {
+        let size = bytes.get(at..at + 4)?.first_chunk()?;
+        usize::try_from(u32::from_le_bytes(*size)).ok()
+    };
+    let end = size_at(4).map_or(0, |riff| riff.saturating_add(8).min(bytes.len()));
+    let mut at = 12;
+    while at + 8 <= end {
+        let Some(size) = size_at(at + 4).filter(|size| *size <= bytes.len() - at - 8) else {
+            return false;
+        };
+        at += 8 + size + size % 2;
+    }
+    true
+}
+
 /// The longer side a GIF gives in its header.
 fn gif_side(bytes: &[u8]) -> Option<u32> {
     let [w0, w1, h0, h1] = *bytes.get(6..10)?.first_chunk()?;
@@ -708,6 +778,9 @@ fn gif_side(bytes: &[u8]) -> Option<u32> {
 /// `path` (vault-relative) as the agent's process sees it, twin of `relativeToCwd` in
 /// `features/agent/web/lib/context-text.ts`.
 fn relative_to_cwd(path: &str, project: Option<&str>) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
     let split = |p: &str| -> Vec<String> {
         let parts = p.split('/').filter(|s| !s.is_empty());
         parts.map(str::to_string).collect()
@@ -716,6 +789,9 @@ fn relative_to_cwd(path: &str, project: Option<&str>) -> String {
     let common = base.iter().zip(&parts).take_while(|(a, b)| a == b).count();
     let mut out = vec!["..".to_string(); base.len() - common];
     out.extend_from_slice(&parts[common..]);
+    if out.is_empty() {
+        return ".".to_string();
+    }
     out.join("/")
 }
 
@@ -734,9 +810,10 @@ fn starts_with_command(text: &str) -> bool {
 }
 
 /// How a file of an earlier message is named to a session that gets that message as text only: it can
-/// open the file with its read tool.
-pub fn replayed_line(path: &str) -> String {
-    SHARED.replayed.replace("{path}", path)
+/// open the file with its read tool, from the folder of its `project`.
+pub fn replayed_line(path: &str, project: Option<&str>) -> String {
+    let path = relative_to_cwd(path, project);
+    SHARED.replayed.replace("{path}", &path)
 }
 
 /// `prompt` with the line of each file `refs` name in its `<references>` block, or in one it starts:
@@ -871,7 +948,7 @@ mod tests {
             refused("a.txt", b"x"),
             refused("a.png", b"<html></html>"),
         ] {
-            assert!(e.contains("png, jpg, gif and webp images and PDFs"), "{e}");
+            assert!(e.contains("not an image or PDF a chat can read"), "{e}");
         }
         let heic = refused("a.png", b"\0\0\0\x1cftypheic....");
         assert!(heic.contains("Send it as JPEG or PNG"), "{heic}");
@@ -982,7 +1059,7 @@ mod tests {
         assert_eq!(parts[0].media_type, "image/png");
         assert_eq!(
             base64::engine::general_purpose::STANDARD
-                .decode(&parts[0].data)
+                .decode(&*parts[0].data)
                 .unwrap(),
             PNG
         );
@@ -1000,7 +1077,7 @@ mod tests {
         assert_eq!(parts[0].media_type, "application/pdf");
         assert_eq!(
             base64::engine::general_purpose::STANDARD
-                .decode(&parts[0].data)
+                .decode(&*parts[0].data)
                 .unwrap(),
             b"%PDF-1.7 hello"
         );
@@ -1051,7 +1128,7 @@ mod tests {
 
     fn decoded(part: &FilePart) -> Vec<u8> {
         let engine = base64::engine::general_purpose::STANDARD;
-        engine.decode(&part.data).unwrap()
+        engine.decode(&*part.data).unwrap()
     }
 
     fn one(root: &Path, bytes: &[u8]) -> Result<FilePart, FileRefused> {
@@ -1208,6 +1285,79 @@ mod tests {
         assert!(limits().refuse_declared(&huge).is_err());
     }
 
+    /// Refs can name any number of files: they are counted before one is opened.
+    #[test]
+    fn too_many_files_are_refused_before_any_is_opened() {
+        let (_d, root) = vault();
+        let gone = (0..11).map(|i| ContextRef::Image {
+            path: format!("{i}.png"),
+        });
+        assert_eq!(
+            load_parts(&root, &gone.collect::<Vec<_>>()),
+            Err(FileRefused::TooMany { limit: 10 })
+        );
+    }
+
+    /// The sentences the pane says too, over the vectors its own test asserts.
+    #[test]
+    fn a_refusal_reads_as_in_the_pane() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../shared/agent-file-refused-vectors.json"
+        ))
+        .unwrap();
+        let cases = vectors["cases"].as_array().unwrap().iter();
+        let mut seen = 0;
+        for case in cases.filter(|case| case["file"].is_null()) {
+            let limit = case["limit"].as_u64().unwrap_or_default();
+            let kind = match case["kind"].as_str() {
+                Some("document") => FileKind::Document,
+                _ => FileKind::Image,
+            };
+            let said = match case["why"].as_str().unwrap() {
+                "unsupported" => FileRefused::Unsupported,
+                "tooLarge" => FileRefused::TooLarge {
+                    kind,
+                    limit: limit * MIB,
+                },
+                "tooMany" => FileRefused::TooMany {
+                    limit: limit as usize,
+                },
+                "totalTooLarge" => FileRefused::TotalTooLarge { limit: limit * MIB },
+                other => panic!("{other}"),
+            };
+            assert_eq!(said.to_string(), case["said"].as_str().unwrap());
+            seen += 1;
+        }
+        assert!(seen >= 5);
+    }
+
+    #[test]
+    fn a_webp_that_claims_a_chunk_it_does_not_hold_is_refused() {
+        let (_d, root) = vault();
+        let picture = image::RgbImage::from_pixel(16, 16, image::Rgb([1, 2, 3]));
+        let plain = encoded(&picture.into(), ImageFormat::WebP);
+        assert_eq!(decoded(&one(&root, &plain).unwrap()), plain);
+        // the extended form: a header chunk that says there is EXIF, the picture, the EXIF chunk
+        let with_exif = |claimed: u32| {
+            let mut body = b"WEBPVP8X\x0a\0\0\0\x08\0\0\0\x0f\0\0\x0f\0\0".to_vec();
+            body.extend_from_slice(&plain[12..]);
+            body.extend_from_slice(b"EXIF");
+            body.extend_from_slice(&claimed.to_le_bytes());
+            body.extend_from_slice(b"II*\0");
+            let mut out = b"RIFF".to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        assert!(one(&root, &with_exif(4)).is_ok());
+        for claimed in [5, u32::MAX] {
+            assert_eq!(
+                one(&root, &with_exif(claimed)),
+                Err(FileRefused::Unsupported)
+            );
+        }
+    }
+
     #[test]
     fn a_server_takes_files_up_to_its_read_limit() {
         let mib = 1024 * 1024;
@@ -1241,6 +1391,19 @@ mod tests {
         assert_eq!(named("IMG 1"), "IMG 1.jpg");
         assert_eq!(named("v1.2 plan"), "v1.2 plan.jpg");
         assert_eq!(named("../../x.jpg"), "-..-x.jpg");
+        // a name that has nothing to keep, or too much
+        assert_eq!(named(""), "image.jpg");
+        assert_eq!(named("..."), "image 1.jpg");
+        assert_eq!(named(" "), "image 2.jpg");
+        assert_eq!(named(".png"), "png.jpg");
+        assert_eq!(named("a.png/"), "a.jpg");
+        assert_eq!(named("b.jpg/"), "b.jpg");
+        let long = named(&format!("{}.jpg", "\u{e9}".repeat(400)));
+        assert_eq!(long, format!("{}.jpg", "\u{e9}".repeat(STEM_MAX_BYTES / 2)));
+        let again = named(&format!("{}.png", "\u{e9}".repeat(400)));
+        assert!(again.ends_with(" 1.jpg"), "{again}");
+        let pdf = save_bytes(&root, None, "", b"%PDF-1.7 x").unwrap();
+        assert_eq!(pdf.file_name, "document.pdf");
         std::fs::write(root.join("old.png"), &jpeg).unwrap();
         let part = load_parts(&root, &[FileKind::Image.context_ref("old.png".into())]);
         assert_eq!(part.unwrap()[0].media_type, "image/jpeg");

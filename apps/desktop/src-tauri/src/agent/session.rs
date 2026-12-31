@@ -584,6 +584,39 @@ pub fn valid_model_name(name: &str) -> bool {
     super::claude_stream::is_safe_value(name)
 }
 
+/// One message of a pane.
+pub struct PaneMessage<'a> {
+    /// The pane's own id: the receipt id of a line that waits or steers.
+    pub id: &'a str,
+    pub text: String,
+    pub context: &'a [ContextRef],
+    /// Its files were taken for the chat's model before (it waited behind a turn).
+    pub accepted: bool,
+}
+
+impl<'a> PaneMessage<'a> {
+    pub fn new(id: &'a str, text: String, context: &'a [ContextRef]) -> Self {
+        Self {
+            id,
+            text,
+            context,
+            accepted: false,
+        }
+    }
+}
+
+/// How a pane's message enters its chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// The message of the next turn.
+    Send,
+    /// Sent while a turn runs: written to the CLI at once as a plain line, which the CLI injects
+    /// after the next tool result or runs after the turn (`Session::queue_line`).
+    Queue,
+    /// Forced into the running turn at once (`Session::steer`).
+    Steer,
+}
+
 impl AgentSessions {
     /// Over plain threads, for tests of this core (the app uses [`Self::with_spawner`]).
     pub fn with_timing(timing: Timing) -> Self {
@@ -1422,6 +1455,35 @@ impl AgentSessions {
         Ok(session)
     }
 
+    /// A message of the pane, into the chat the `way` it says. `Err`: nothing was sent.
+    pub fn deliver(
+        &self,
+        label: &str,
+        chat_id: &str,
+        message: PaneMessage<'_>,
+        way: Way,
+    ) -> Result<HandOff, Rejected> {
+        let PaneMessage {
+            id,
+            text,
+            context,
+            accepted,
+        } = message;
+        let (s, files) = self.load_files(label, chat_id, context, accepted)?;
+        match way {
+            Way::Send => self.send_loaded(s, id, text, files),
+            Way::Queue => self.queue_loaded(s, id, text, files),
+            Way::Steer => {
+                let (out, notes) = Self::outgoing(&s, id, text, files);
+                s.steer(out, id).map_err(|e| {
+                    s.restore_secret_notes(notes);
+                    Rejected(format!("cannot send: {e:?}"))
+                })
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn send(
         &self,
         label: &str,
@@ -1430,11 +1492,37 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<HandOff, Rejected> {
-        let (s, files) = self.load_files(label, chat_id, context)?;
-        self.send_loaded(s, message_id, text, files)
+        let message = PaneMessage::new(message_id, text, context);
+        self.deliver(label, chat_id, message, Way::Send)
     }
 
-    /// [`Self::send`] of a message whose files were checked and loaded before (`HostChats`, which
+    #[cfg(test)]
+    pub fn queue_line(
+        &self,
+        label: &str,
+        chat_id: &str,
+        message_id: &str,
+        text: String,
+        context: &[ContextRef],
+    ) -> Result<HandOff, Rejected> {
+        let message = PaneMessage::new(message_id, text, context);
+        self.deliver(label, chat_id, message, Way::Queue)
+    }
+
+    #[cfg(test)]
+    pub fn steer(
+        &self,
+        label: &str,
+        chat_id: &str,
+        message_id: &str,
+        text: String,
+        context: &[ContextRef],
+    ) -> Result<HandOff, Rejected> {
+        let message = PaneMessage::new(message_id, text, context);
+        self.deliver(label, chat_id, message, Way::Steer)
+    }
+
+    /// [`Way::Send`] of a message whose files were checked and loaded before (`HostChats`, which
     /// must refuse one before it writes the note).
     pub fn send_ready(
         &self,
@@ -1462,22 +1550,7 @@ impl AgentSessions {
         })
     }
 
-    /// A message sent while a turn runs: written to the CLI at once as a plain line, which the CLI
-    /// injects after the next tool result or runs after the turn (see `Session::queue_line`);
-    /// `message_id` is the receipt id.
-    pub fn queue_line(
-        &self,
-        label: &str,
-        chat_id: &str,
-        message_id: &str,
-        text: String,
-        context: &[ContextRef],
-    ) -> Result<HandOff, Rejected> {
-        let (s, files) = self.load_files(label, chat_id, context)?;
-        self.queue_loaded(s, message_id, text, files)
-    }
-
-    /// [`Self::queue_line`] of a message whose files were checked and loaded before.
+    /// [`Way::Queue`] of a message whose files were checked and loaded before.
     pub fn queue_line_ready(
         &self,
         label: &str,
@@ -1512,24 +1585,6 @@ impl AgentSessions {
             .map_err(|e| Rejected(format!("cannot remove: {e:?}")))
     }
 
-    /// `send`, but forced into the running turn at once instead of after it (see `Session::steer`);
-    /// `message_id` (the UI's card key) is the receipt id.
-    pub fn steer(
-        &self,
-        label: &str,
-        chat_id: &str,
-        message_id: &str,
-        text: String,
-        context: &[ContextRef],
-    ) -> Result<HandOff, Rejected> {
-        let (s, files) = self.load_files(label, chat_id, context)?;
-        let (out, notes) = Self::outgoing(&s, message_id, text, files);
-        s.steer(out, message_id).map_err(|e| {
-            s.restore_secret_notes(notes);
-            Rejected(format!("cannot send: {e:?}"))
-        })
-    }
-
     fn refuse_in_handoff(&self, chat_id: &str) -> Result<(), Rejected> {
         if self.handoff_held(chat_id) {
             return Err(Rejected(
@@ -1540,12 +1595,14 @@ impl AgentSessions {
     }
 
     /// The chat's session and the files a message of these refs carries, checked: inside the vault,
-    /// of a kind the chat's model reads, within the limits.
+    /// of a kind the chat's model reads (one that was `accepted` is not asked about again: a model
+    /// chosen since does not take the message back), within the limits.
     fn load_files(
         &self,
         label: &str,
         chat_id: &str,
         context: &[ContextRef],
+        accepted: bool,
     ) -> Result<(Arc<Session>, Vec<FilePart>), Rejected> {
         self.refuse_in_handoff(chat_id)?;
         let s = self.get(label, chat_id)?;
@@ -1553,7 +1610,12 @@ impl AgentSessions {
         if files::kinds_of(context).next().is_none() {
             return Ok((s, Vec::new()));
         }
-        let known = self.ports().settings().known_models(s.backend().id);
+        super::chat_store::attached(&s.root, chat_id, files::paths_of(context));
+        let known = if accepted {
+            Vec::new()
+        } else {
+            self.ports().settings().known_models(s.backend().id)
+        };
         let files = files::refuse_unreadable(
             &known,
             s.model().as_deref(),

@@ -15,6 +15,7 @@ import {
   sendAgentNow,
   setAgentDraft,
   stopAgent,
+  draftFileCount,
 } from "@features/agent/web/hooks/agent-api";
 import {
   useActiveNoteRelative,
@@ -26,7 +27,7 @@ import {
   type Chat,
   type Draft,
 } from "@features/agent/web/hooks/use-agent";
-import type { ContextRef } from "@features/agent/web/lib/events";
+import type { ChatId, ContextRef } from "@features/agent/web/lib/events";
 import { alwaysChoice, alwaysTooLong } from "@features/agent/web/lib/tool-kinds";
 import {
   searchMentions,
@@ -63,6 +64,7 @@ import {
 } from "@features/agent/web/lib/slash-commands";
 import { applyTrigger, findTrigger, type Trigger } from "@features/agent/web/lib/trigger";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
+import { keyedQueue } from "@/lib/keyed-queue";
 import { getRelativePath } from "@/lib/paths";
 import { fuzzySearch } from "@/lib/tauri";
 import { ComposerActions } from "./composer-actions";
@@ -115,6 +117,8 @@ export function placeholder(chat: Chat, startsBranch: boolean): string {
       return "Ask anything, @ to add context, / for commands";
   }
 }
+
+const { run: attachInOrder } = keyedQueue<ChatId>();
 
 export function Composer({
   chat,
@@ -175,27 +179,27 @@ export function Composer({
   // files and folders (sidebar drag). Images and PDFs become block chips, any other file or folder
   // the `@` mention chip; one that is refused (type, size, pages, secret name) is a notice.
   const projectPath = chat.projectPath;
-  const attached = useRef(0);
-  attached.current = draft.mentions.filter(isChatFileRef).length;
   const [dropOver, setDropOver] = useState(false);
   const attachFiles = useCallback(
-    async (sources: readonly ChatFileSource[]) => {
-      const root = getWorkspaceRoot();
-      const resolved = sources.map((s) =>
-        s.kind === "vault" && root ? { ...s, path: getRelativePath(s.path, root) } : s,
-      );
-      const { refs, mentions, notices } = await attachChatFiles(resolved, {
-        projectPath,
-        attached: attached.current,
-        saveImage: chatHistoryClient.saveImage,
-        importFile: chatHistoryClient.importFile,
-        readBase64: fileToBase64,
-        pdfPages: pdfPagesIo(root),
-      });
-      if (refs.length > 0) addAgentDraftImages(chatId, refs);
-      mentionInDraft(chatId, mentions);
-      if (notices.length > 0) showEditorNotice(notices.join("\n"));
-    },
+    // each counts the files that the paste or drop before it attached
+    (sources: readonly ChatFileSource[]) =>
+      attachInOrder(chatId, async () => {
+        const root = getWorkspaceRoot();
+        const resolved = sources.map((s) =>
+          s.kind === "vault" && root ? { ...s, path: getRelativePath(s.path, root) } : s,
+        );
+        const { refs, mentions, notices } = await attachChatFiles(resolved, {
+          projectPath,
+          attached: draftFileCount(chatId),
+          saveImage: chatHistoryClient.saveImage,
+          importFile: chatHistoryClient.importFile,
+          readBase64: fileToBase64,
+          pdfPages: pdfPagesIo(root),
+        });
+        if (refs.length > 0) addAgentDraftImages(chatId, refs);
+        mentionInDraft(chatId, mentions);
+        if (notices.length > 0) showEditorNotice(notices.join("\n"));
+      }),
     [chatId, projectPath],
   );
   // Text dragged out of a note (HTML5 drag, its source on the drag) is quoted into the text at the

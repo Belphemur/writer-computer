@@ -41,10 +41,18 @@ fn folder(data_dir: &Path) -> PathBuf {
 
 /// The list the backend gave last, or `None` (no file, unreadable, another version, or empty).
 pub fn read(data_dir: &Path, backend: &str) -> Option<Vec<AgentModel>> {
+    stored(data_dir, backend).map(|stored| stored.models)
+}
+
+/// Is there a list of this version: one that says what its models read, where the program does?
+pub fn is_current(data_dir: &Path, backend: &str) -> bool {
+    stored(data_dir, backend).is_some_and(|stored| stored.version == VERSION)
+}
+
+fn stored(data_dir: &Path, backend: &str) -> Option<Stored> {
     let path = folder(data_dir).join(file_name(backend)?);
     let stored: Stored = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    ((OLDEST..=VERSION).contains(&stored.version) && !stored.models.is_empty())
-        .then_some(stored.models)
+    ((OLDEST..=VERSION).contains(&stored.version) && !stored.models.is_empty()).then_some(stored)
 }
 
 /// Keeps `models` as the backend's last list, atomically. An empty list is never kept (it would
@@ -143,6 +151,24 @@ impl Probes {
 }
 
 #[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// The kept list as the version before this one wrote it.
+    pub(crate) fn make_old(data_dir: &Path, backend: &str) {
+        let path = folder(data_dir).join(file_name(backend).unwrap());
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored["version"] = OLDEST.into();
+        std::fs::write(&path, stored.to_string()).unwrap();
+    }
+
+    pub(crate) fn forget(data_dir: &Path, backend: &str) {
+        std::fs::remove_file(folder(data_dir).join(file_name(backend).unwrap())).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -235,6 +261,9 @@ mod tests {
         let kept = read(dir.path(), "claude").unwrap();
         assert_eq!((kept[0].images, kept[0].pdfs), (None, None));
         assert_eq!(kept[0].id, "opus");
+        assert!(!is_current(dir.path(), "claude") && !is_current(dir.path(), "other"));
+        write(dir.path(), "claude", &kept).unwrap();
+        assert!(is_current(dir.path(), "claude"));
     }
 
     #[test]

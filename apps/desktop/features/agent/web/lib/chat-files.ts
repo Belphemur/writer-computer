@@ -27,6 +27,7 @@ import {
 } from "@/lib/attachments";
 import { getFileName } from "@/lib/paths";
 import type { ChatFile } from "./chat-history-client";
+import { relativeToCwd } from "./context-text";
 import type { ContextRef } from "./events";
 import type { MentionTarget } from "./mentions";
 
@@ -39,8 +40,24 @@ export const DOCUMENT_MAX_PAGES: number = shared.documentMaxPages;
 /** The images and PDFs one message may carry. */
 export const MAX_FILES: number = shared.maxFiles;
 
-/** How a file of an earlier message is named to a session that gets that message as text only. */
-export const replayedLine = (path: string): string => shared.replayed.replace("{path}", () => path);
+/** How a file of an earlier message is named to a session of the project at `cwd` that gets that
+ *  message as text only. */
+export const replayedLine = (path: string, cwd: string | null): string =>
+  shared.replayed.replace("{path}", () => relativeToCwd(path, cwd));
+
+type Refused =
+  | { why: "unsupported"; file?: string }
+  | { why: "tooLarge"; kind: ChatFileRef["kind"]; limit: number; file?: string }
+  | { why: "tooMany" | "totalTooLarge"; limit: number; file?: undefined };
+
+/** What the user reads when a file or a message of files is not taken (twin of Rust `FileRefused`);
+ *  `limit` is in files or MB. */
+export function refusedSentence(r: Refused): string {
+  const words = r.why === "tooLarge" ? shared.refused.tooLarge[r.kind] : shared.refused[r.why];
+  const limit = "limit" in r ? String(r.limit) : "";
+  // the name last: what it holds is no placeholder
+  return words.replace("{limit}", limit).replace("{file}", () => r.file || shared.refused.noName);
+}
 
 /** Rough cost of one image in the context window (the API prices an image by its size, about
  *  `width * height / 750` tokens up to a cap of roughly 1,600). A fixed figure for the chip's
@@ -73,18 +90,19 @@ export const isChatFileName = (name: string): boolean =>
 export const chatFileRef = (path: string): ChatFileRef =>
   isChatDocumentName(path) ? { kind: "document", path } : { kind: "image", path };
 
+const notAttached = (r: Refused): string => `Not attached: ${refusedSentence(r)}`;
+
 /** The sentence for a file that cannot be attached, or null. `size` null: not known yet. */
 export function refusal(name: string, size: number | null): string | null {
-  if (!isChatFileName(name))
-    return `Not attached: ${name || "this file"} is not an image or PDF a chat can read (png, jpg, gif, webp, pdf)`;
-  if (isChatDocumentName(name)) {
-    if (size !== null && size > DOCUMENT_MAX_BYTES)
-      return `Not attached: ${name} is over the ${DOCUMENT_MAX_MB} MB PDF limit`;
-    return null;
-  }
-  if (size !== null && size > MAX_ATTACHMENT_BYTES)
-    return `Not attached: ${name} is over the ${MAX_ATTACHMENT_MB} MB limit`;
-  return null;
+  if (!isChatFileName(name)) return notAttached({ why: "unsupported", file: name });
+  const kind = isChatDocumentName(name) ? "document" : "image";
+  const [bytes, limit] =
+    kind === "document"
+      ? [DOCUMENT_MAX_BYTES, DOCUMENT_MAX_MB]
+      : [MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB];
+  return size !== null && size > bytes
+    ? notAttached({ why: "tooLarge", kind, limit, file: name })
+    : null;
 }
 
 /** The sentence for a PDF over the API's page cap, or null (`pages` null: not counted). */
@@ -224,7 +242,7 @@ export async function attachChatFiles(
       out.notices.push(why.startsWith("Not attached") ? why : `Not attached: ${why}`);
     }
   }
-  if (over) out.notices.push(`Not attached: at most ${MAX_FILES} files in one message`);
+  if (over) out.notices.push(notAttached({ why: "tooMany", limit: MAX_FILES }));
   return out;
 }
 

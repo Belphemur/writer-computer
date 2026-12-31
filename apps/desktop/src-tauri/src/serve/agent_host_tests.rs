@@ -87,33 +87,11 @@ impl AgentHost {
     }
 
     fn device(&self) -> String {
-        crate::device::existing_id(&self.served.data).unwrap()
+        device(&self.served)
     }
 
-    /// A chat this host owns, with its note and no message.
     pub(crate) fn chat(&self) -> HostChat {
-        let root = &self.served.root;
-        let chat_id = uuid::Uuid::new_v4().to_string();
-        let note =
-            format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Plans\"\n---\n");
-        chat_store::save_with(
-            root,
-            &chat_id,
-            &note,
-            Some("Plans"),
-            &ExpectedWriter::none(),
-            &Quiet,
-        )
-        .unwrap();
-        chat_store::claim_if_unowned(root, &chat_id, &self.device(), 1_000, &Quiet).unwrap();
-        HostChat {
-            root: root.clone(),
-            label: SERVE_LABEL.into(),
-            chat_id,
-            project_path: None,
-            backend: None,
-            model: None,
-        }
+        chat_of(&self.served)
     }
 
     /// Send `text` to the chat; what the chat says from then on is the answer, an error in it too.
@@ -204,6 +182,35 @@ impl AgentHost {
 
     fn control(&self, command: &str, args: Value) -> Result<Value, IpcError> {
         self.served.control(command, args)
+    }
+}
+
+fn device(served: &Served) -> String {
+    crate::device::existing_id(&served.data).unwrap()
+}
+
+/// A chat this host owns, with its note and no message.
+pub(crate) fn chat_of(served: &Served) -> HostChat {
+    let root = &served.root;
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let note = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Plans\"\n---\n");
+    chat_store::save_with(
+        root,
+        &chat_id,
+        &note,
+        Some("Plans"),
+        &ExpectedWriter::none(),
+        &Quiet,
+    )
+    .unwrap();
+    chat_store::claim_if_unowned(root, &chat_id, &device(served), 1_000, &Quiet).unwrap();
+    HostChat {
+        root: root.clone(),
+        label: SERVE_LABEL.into(),
+        chat_id,
+        project_path: None,
+        backend: None,
+        model: None,
     }
 }
 

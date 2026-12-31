@@ -1099,7 +1099,7 @@ fn user_value(text: &str, files: &[FilePart]) -> Value {
                 FileKind::Image => "image",
                 FileKind::Document => "document",
             };
-            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":f.data}})
+            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":&*f.data}})
         })
         .collect();
     content.push(json!({"type":"text","text":text}));

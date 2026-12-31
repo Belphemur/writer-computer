@@ -236,6 +236,11 @@ impl BackendOps for Driver {
         Ok(agent_models(&rows))
     }
 
+    /// Its server swaps a file the model does not read for a note to the model.
+    fn models_say_what_they_read(&self) -> bool {
+        true
+    }
+
     /// The rule of a chat's start.
     fn refuse_model(&self, label: &str, id: &str) -> Option<String> {
         match ModelRef::parse(id) {

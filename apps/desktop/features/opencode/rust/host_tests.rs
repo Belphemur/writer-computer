@@ -640,7 +640,7 @@ fn the_gate_of_its_shell_answers_as_the_host_does() {
 #[test]
 fn a_picture_reaches_opencode_unless_its_model_reads_none() {
     use crate::agent::files::{FileKind, FileRefused, NewFile};
-    use crate::agent::host_chats::{HostChat, HostMessage, SendRefused};
+    use crate::agent::host_chats::{HostMessage, SendRefused};
     use crate::serve::agent_host_tests::send_to;
 
     let (s, program) = served(false);
@@ -651,15 +651,7 @@ fn a_picture_reaches_opencode_unless_its_model_reads_none() {
     let that = |reads| listed.iter().find(|m| m.images == Some(reads)).unwrap();
     let chats = gateway.running().unwrap();
     let send = |model: &str| {
-        let (chat_id, _said) = open_chat(&s, &gateway, Some(model));
-        let chat = HostChat {
-            root: s.root.clone(),
-            label: SERVE_LABEL.into(),
-            chat_id,
-            project_path: None,
-            backend: Some("opencode".into()),
-            model: Some(model.into()),
-        };
+        let chat = host_chat(&s, Some(model));
         let message = HostMessage {
             files: vec![NewFile {
                 name: "a.png".into(),
@@ -689,5 +681,102 @@ fn a_picture_reaches_opencode_unless_its_model_reads_none() {
         prompt.contains("assets/a.png (image, also attached"),
         "{prompt}"
     );
+    gateway.shutdown();
+}
+
+/// A server with no list of models yet: the question before a file is fetched starts nothing.
+#[test]
+fn asking_whether_a_chat_takes_a_picture_starts_nothing() {
+    use crate::agent::files::FileKind;
+    let (s, program) = served(true);
+    let gateway = gateway(&s);
+    let chats = gateway.running().unwrap();
+    for model in [None, Some("fake/some-model")] {
+        let chat = host_chat(&s, model);
+        assert_eq!(chats.takes_files(&chat, &[FileKind::Image]), Ok(()));
+    }
+    assert!(!program.was_started());
+    gateway.shutdown();
+}
+
+fn host_chat(s: &Served, model: Option<&str>) -> crate::agent::host_chats::HostChat {
+    crate::agent::host_chats::HostChat {
+        backend: Some("opencode".into()),
+        model: model.map(str::to_string),
+        ..crate::serve::agent_host_tests::chat_of(s)
+    }
+}
+
+/// OpenCode swaps a picture its model does not read for a note to the model. When the kept list does
+/// not say what models read (an earlier version's, or none), the program is asked once it runs, and
+/// the first picture is refused, not lost.
+#[test]
+fn a_first_picture_is_refused_when_only_the_running_program_knows_its_model_reads_none() {
+    use crate::agent::host_chats::{HostMessage, SendRefused};
+    use crate::agent::{files::NewFile, model_cache};
+    use crate::serve::agent_host_tests::send_to;
+
+    let (s, program) = served(false);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let listed = gateway.fetch_models("opencode").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    let chats = gateway.running().unwrap();
+    let blind = listed.iter().find(|m| m.images == Some(false)).unwrap();
+    // with no model chosen the chat runs on the first that is on: this one
+    let others = listed.iter().filter(|m| m.id != blind.id);
+    s.set(
+        "agent.opencode.disabled-models",
+        ConfigValue::List(others.map(|m| m.id.clone()).collect()),
+    );
+    let old = || {
+        let mut rows = listed.clone();
+        for row in &mut rows {
+            (row.images, row.pdfs) = (None, None);
+        }
+        model_cache::write(&s.data, "opencode", &rows).unwrap();
+        model_cache::tests_support::make_old(&s.data, "opencode");
+        assert!(!model_cache::is_current(&s.data, "opencode"));
+    };
+    let none = || model_cache::tests_support::forget(&s.data, "opencode");
+    let picture = || HostMessage {
+        files: vec![NewFile {
+            name: "a.png".into(),
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+        }],
+        ..HostMessage::text("look at this")
+    };
+    let nothing_left = |chat_id: &str| {
+        chats.flush(chat_id).unwrap();
+        let (_, note) = crate::agent::chat_store::load(&s.root, chat_id).unwrap();
+        assert!(!note.contains("look at this"), "{note}");
+        let assets = std::fs::read_dir(s.root.join(".writer/chats/assets"));
+        assert_eq!(assets.map(|d| d.count()).unwrap_or(0), 0);
+    };
+    for (forget, model) in [
+        (&old as &dyn Fn(), Some(blind.id.as_str())),
+        (&none, Some(blind.id.as_str())),
+        (&none, None),
+    ] {
+        forget();
+        let chat = host_chat(&s, model);
+        let sent = send_to(&chats, &chat, None, picture());
+        assert!(
+            matches!(sent, Err(SendRefused::File(_))),
+            "{model:?} {sent:?}"
+        );
+        nothing_left(&chat.chat_id);
+        assert!(model_cache::is_current(&s.data, "opencode"));
+        // the chat goes on, and its running program is asked before the note has the next one
+        send_to(&chats, &chat, None, HostMessage::text("only words")).unwrap();
+        forget();
+        let sent = send_to(&chats, &chat, None, picture());
+        assert!(
+            matches!(sent, Err(SendRefused::File(_))),
+            "{model:?} {sent:?}"
+        );
+        nothing_left(&chat.chat_id);
+    }
+    assert!(server.prompts().iter().all(|p| !p.contains("data:")));
     gateway.shutdown();
 }
