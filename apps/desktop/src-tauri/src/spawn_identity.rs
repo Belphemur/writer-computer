@@ -895,7 +895,7 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
         let agent = |script: &str| {
             let args = [file.as_os_str(), dir.as_os_str()];
-            run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap()
+            run_as_agent(&id, script, &args, crate::test_script::PATIENCE).unwrap()
         };
         assert_eq!(agent("cat \"$1\"").stdout, b"rules");
         // SAFETY: geteuid is an always-safe libc call.

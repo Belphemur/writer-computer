@@ -1770,7 +1770,13 @@ fn a_hosts_server_has_its_files_where_its_user_reads_them() {
     let dir = files_of_a_host(&id);
     assert_eq!(dir, id.shared_dir.join("opencode"));
     for script in READS {
-        let out = run_as_agent(&id, script, &[dir.as_os_str()], Duration::from_secs(30)).unwrap();
+        let out = run_as_agent(
+            &id,
+            script,
+            &[dir.as_os_str()],
+            crate::test_script::PATIENCE,
+        )
+        .unwrap();
         assert!(out.status.success(), "{script}");
     }
 }
@@ -1798,7 +1804,8 @@ fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
         std::os::unix::fs::chown(file, None, Some(id.gid)).unwrap();
     }
     let args = [dir.as_os_str()];
-    let agent = |script: &str| run_as_agent(&id, script, &args, Duration::from_secs(30)).unwrap();
+    let agent =
+        |script: &str| run_as_agent(&id, script, &args, crate::test_script::PATIENCE).unwrap();
     for script in READS {
         assert!(agent(script).status.success(), "{script}");
     }
