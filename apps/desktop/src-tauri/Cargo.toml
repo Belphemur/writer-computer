@@ -112,6 +112,12 @@ matrix-sdk = { version = "=0.21.0", features = [
   "markdown",
 ] }
 
+# The encrypted secrets export (ADR 2026-12-31 "Export and import secrets in one encrypted file",
+# both approved by the maintainer): AES-SIV, whose default `getrandom` feature also gives the salt
+# and the nonce, and Argon2id for the password. Exact pins; only src/secret_export.rs names them.
+aes-siv = { version = "=0.8.0", features = ["zeroize"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

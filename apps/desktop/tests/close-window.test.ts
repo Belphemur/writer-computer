@@ -238,18 +238,26 @@ describe("one close path", () => {
   });
 
   it("a save the user had cancelled, and that failed, is told in the window that asked", () => {
-    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ name: "JIRA_TOKEN", message: "keychain locked" });
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({
+      task: "save",
+      name: "JIRA_TOKEN",
+      message: "keychain locked",
+    });
     expect(useEditorNoticeStore.getState().message).toBe(
       '"JIRA_TOKEN" was not saved: keychain locked',
     );
     // the native confirmation was declined after the Cancel: said in words, never with its code
     MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({
+      task: "save",
       name: "JIRA_TOKEN",
       message: "EPERM: not confirmed in the dialog; nothing was changed",
     });
     expect(useEditorNoticeStore.getState().message).toBe(
       '"JIRA_TOKEN" was not saved: not confirmed in the dialog; nothing was changed',
     );
+    // an import and an export name no secret
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task: "import", name: null, message: "EIO: full" });
+    expect(useEditorNoticeStore.getState().message).toBe("The secrets were not imported: full");
   });
 
   it("a registered flusher settles before the window is destroyed", async () => {
