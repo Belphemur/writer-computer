@@ -145,6 +145,8 @@ fn is_blank(root: &Path) -> bool {
         entry.is_ok_and(|e| match e.file_name().to_str() {
             Some(".writer" | ".DS_Store" | "lost+found") => true,
             Some(ignore::FILE) => only_ours(root),
+            // left by a write or a removal that a crash cut short
+            Some(name) if crate::vault_ops::is_temp_name(name) => true,
             _ => false,
         })
     })
@@ -194,6 +196,11 @@ pub fn clone_again(root: &Path, opts: &Options<'_>) -> Outcome {
 /// `stays`: after which failures what is here stays, and a later try goes on with it.
 fn clone_or(root: &Path, opts: &Options<'_>, stays: &dyn Fn(transport::Kind) -> bool) -> Outcome {
     let mut report = Report::default();
+    if !location::of(root).takes_clone() {
+        let error = std::io::Error::other("only a vault a server serves takes a clone");
+        let error = Some(error.into());
+        return Outcome { report, error };
+    }
     let rules = super::read_rules(root, ignore::FILE).unwrap_or_default();
     let error = match clone_into(root, opts, &mut report) {
         Ok(()) => cloned(root, opts.device).err().map(sync::Error::Repo),
@@ -330,8 +337,12 @@ pub(super) fn restore_rules(root: &Path) -> std::io::Result<bool> {
 /// What the vault's rules keep out of the versions of what an agent turn changed: how many of `files`
 /// are there, are in no version and would not be in one.
 pub fn kept_out(root: &Path, files: &[String]) -> usize {
-    match (location::of(root).kind, Repo::open(root)) {
-        (Kind::Private, Ok(Some(repo))) => repo.unversioned(files).len(),
+    // (asked first: this is called after every agent turn, on a desktop too)
+    if location::of(root).kind != Kind::Private {
+        return 0;
+    }
+    match Repo::open(root) {
+        Ok(Some(repo)) => repo.unversioned(files).len(),
         _ => 0,
     }
 }
@@ -359,6 +370,12 @@ pub fn attention(root: &Path, kept_out: usize) -> Option<String> {
     if rules.as_ref().is_err_and(super::repo::rules_too_large) {
         return Some(super::repo::RULES_TOO_LARGE.into());
     }
+    if rules
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return Some("The server cannot read .gitignore: nothing is saved until it can".into());
+    }
     if !rules.is_ok_and(|text| ignore::apply(&text) == text) {
         return Some(
             "Writer's lines in .gitignore were changed: the next version restores them".into(),
@@ -376,10 +393,17 @@ pub fn attention(root: &Path, kept_out: usize) -> Option<String> {
     };
     let hidden = state::hidden(root);
     counted(
-        kept_out,
-        "file of the last agent turn is kept out of versions",
-        "files of the last agent turn are kept out of versions",
+        hidden.closed,
+        "file or folder cannot be read by the server and is left out of versions",
+        "files or folders cannot be read by the server and are left out of versions",
     )
+    .or_else(|| {
+        counted(
+            kept_out,
+            "file of the last agent turn is kept out of versions",
+            "files of the last agent turn are kept out of versions",
+        )
+    })
     .or_else(|| {
         counted(
             hidden.nested,

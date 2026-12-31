@@ -135,6 +135,8 @@ struct Scan {
     non_files: Vec<String>,
     /// LFS-covered files that are still a pointer on disk.
     pointers: Vec<String>,
+    /// Files a host may not read ([`served::closed`]): in no change, whatever they hold.
+    closed: Vec<String>,
     /// What a host's scan met that no version will hold.
     hidden: Hidden,
 }
@@ -1211,14 +1213,23 @@ impl Repo {
 
     /// The same of a served vault, by a look of Writer's own ([`served`]): what the version `head`
     /// (HEAD when `None`) holds and is not there with the stat the index took of it, and what is new.
-    fn differing_without_gix(&self, head: Option<&str>) -> Result<(BTreeSet<String>, Hidden)> {
+    /// The walk that is answered too has its new files moved out.
+    fn differing_without_gix(
+        &self,
+        head: Option<&str>,
+    ) -> Result<(BTreeSet<String>, served::Walk)> {
         use gix::index::entry::{stat, Stat};
         let index = self.repo.index_or_empty().map_err(git)?;
         let (written, options) = (index.timestamp(), stat::Options::default());
         let files = self.files_at(head)?;
         let mut out = BTreeSet::new();
         for (rel, id) in &files {
-            let Some(meta) = served::look(&self.root.join(rel))? else {
+            let meta = match served::look(&self.root.join(rel)) {
+                // the scan says of it that it is closed
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => None,
+                found => found?,
+            };
+            let Some(meta) = meta else {
                 out.insert(rel.clone());
                 continue;
             };
@@ -1242,11 +1253,11 @@ impl Repo {
         };
         let known: std::collections::HashSet<String> =
             files.iter().map(|(rel, _)| named(rel)).collect();
-        let walk = served::walk(&self.root, self.served_ignores()?, &|rel| {
+        let mut walk = served::walk(&self.root, self.served_ignores()?, &|rel| {
             known.contains(&named(rel))
         })?;
-        out.extend(walk.new);
-        Ok((out, walk.hidden))
+        out.extend(std::mem::take(&mut walk.new));
+        Ok((out, walk))
     }
 
     fn served_ignores(&self) -> Result<served::Ignores<'_>> {
@@ -1278,15 +1289,21 @@ impl Repo {
             Share::One => seen.len().min(1),
             Share::Half => seen.len().div_ceil(2),
         };
+        let mut unknown = None;
         for (rel, _) in seen {
             if wanted == 0 {
                 break;
             }
-            if served::look(&self.root.join(rel))?.is_some() {
-                wanted -= 1;
+            match served::look(&self.root.join(rel)) {
+                Ok(there) => wanted -= usize::from(there.is_some()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => unknown = Some(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Ok(wanted == 0)
+        match unknown {
+            Some(e) if wanted > 0 => Err(e.into()),
+            _ => Ok(wanted == 0),
+        }
     }
 
     /// What the last look at the vault found that no version will hold, and its changes.
@@ -1324,11 +1341,12 @@ impl Repo {
                 }
             }
         }
-        let (mut candidates, hidden) = match self.private() {
+        let private = self.private();
+        let (mut candidates, walk) = match private {
             true => self.differing_without_gix(head)?,
             false => (
                 self.differing_by_gix(head_commit.as_ref(), &in_lfs)?,
-                Hidden::default(),
+                served::Walk::default(),
             ),
         };
         for (rel, stat) in &in_lfs {
@@ -1350,12 +1368,17 @@ impl Repo {
         let mut deletes: Vec<(String, gix::ObjectId)> = Vec::new();
         let mut out: Vec<Change> = Vec::new();
         let mut too_large: Vec<String> = Vec::new();
+        let mut closed: Vec<String> = Vec::new();
         for rel in candidates {
             let head = self.head_blob(tree.as_ref(), &rel);
             if self.left_out(&rel, head.is_some()) {
                 continue;
             }
             let path = self.root.join(&rel);
+            if private && served::closed(&path) {
+                closed.push(rel);
+                continue;
+            }
             let there = self.look(&path);
             let is_dir = there.is_some() && path.is_dir();
             let meta = there.clone().filter(|m| m.is_file());
@@ -1404,11 +1427,24 @@ impl Repo {
         }
         out.extend(deletes.into_iter().map(|(rel, _)| Change::Delete(rel)));
         out.sort_by(|a, b| a.path().cmp(b.path()));
+        // (a folder counts once, with what a version holds of it)
+        let in_folder = |rel: &str| {
+            let below = |dir: &String| rel.strip_prefix(dir.as_str());
+            walk.closed
+                .iter()
+                .any(|dir| below(dir).is_some_and(|r| r.starts_with('/')))
+        };
+        let alone = closed.iter().filter(|rel| !in_folder(rel)).count();
+        let hidden = Hidden {
+            closed: walk.closed.len() + alone,
+            ..walk.hidden
+        };
         Ok(Scan {
             changes: out,
             too_large,
             non_files,
             pointers,
+            closed,
             hidden,
         })
     }
@@ -1416,8 +1452,8 @@ impl Repo {
     /// Every path the working tree differs from commit `head` in, or that Writer does not version
     /// or cannot compare: what [`Repo::scan`] finds (changes, a move's old path, files over the
     /// size limit), the entries on disk that are not regular files (a symlink hides what it points
-    /// at), LFS files that are still pointers on disk, and the index entries git is told not to
-    /// look at (skip-worktree, assume-unchanged). Vault-relative. After a commit it is what the
+    /// at), files a host may not read, LFS files that are still pointers on disk, and the index
+    /// entries git is told not to look at (skip-worktree, assume-unchanged). Vault-relative. After a commit it is what the
     /// commit could not take; a path outside it is, as far as git's own comparison goes, what
     /// `head` holds.
     pub fn uncommitted_at(&self, head: &str) -> Result<BTreeSet<String>> {
@@ -1425,6 +1461,7 @@ impl Repo {
         let mut out: BTreeSet<String> = scan.too_large.into_iter().collect();
         out.extend(scan.non_files);
         out.extend(scan.pointers);
+        out.extend(scan.closed);
         for c in &scan.changes {
             out.insert(c.path().to_string());
             if let Change::Move { from, .. } = c {

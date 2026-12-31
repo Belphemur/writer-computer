@@ -82,6 +82,17 @@ pub(super) fn look(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     }
 }
 
+fn denied(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::PermissionDenied
+}
+
+/// Is there something at `path` that may not be read: the agent can make a file, or a folder on the way
+/// to it, that only its own user may open? Nobody knows what it holds, so it is neither an edit nor a
+/// delete.
+pub(super) fn closed(path: &Path) -> bool {
+    open_folder::open(path).is_err_and(|e| denied(&e))
+}
+
 /// The ignore rules in force in the folder [`Ignores::enter`] went to last.
 pub(super) struct Ignores<'r> {
     root: &'r Path,
@@ -160,7 +171,11 @@ impl Attributes {
         }
         for dir in folders {
             let file = root.join(dir).join(ATTRIBUTES_FILE);
-            let bytes = rules_at(&file)?;
+            let bytes = match rules_at(&file) {
+                // it is in no version either ([`closed`]), so nobody else has its rules
+                Err(e) if denied(&e) => continue,
+                read => read?,
+            };
             if bytes.is_empty() {
                 continue;
             }
@@ -186,11 +201,14 @@ impl Attributes {
 
 /// The notes of the vault that are in no version and will be in none: the user should hear of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Hidden {
     /// Ignored.
     pub by_rules: usize,
     /// In a folder with a `.git` of its own.
     pub nested: usize,
+    /// The files, not only notes, and the folders the host may not read.
+    pub closed: usize,
 }
 
 /// What a [`walk`] found.
@@ -198,6 +216,8 @@ pub struct Hidden {
 pub(super) struct Walk {
     /// What is there, may be in a version and is in none: vault-relative, no folders.
     pub new: Vec<String>,
+    /// The folders that may not be read.
+    pub closed: Vec<String>,
     pub hidden: Hidden,
 }
 
@@ -240,15 +260,27 @@ pub(super) fn walk(
             Ok(names) => names,
             // it went, or became something else, since its name was read
             Err(e) if !dir.is_empty() && nothing_there(&e) => continue,
-            // closed to the host (`lost+found` of a new volume): it can take nothing new from there,
-            // and what the last version holds of it is an error of its own, never a delete
-            Err(e) if !dir.is_empty() && e.kind() == ErrorKind::PermissionDenied => continue,
+            // closed to the host: it can take nothing new from there, and what the last version holds
+            // of it stays. (`lost+found` is the system's, of a new volume.)
+            Err(e) if !dir.is_empty() && denied(&e) => {
+                if out == Out::No && dir != "lost+found" {
+                    found.closed.push(dir);
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let nested = !dir.is_empty() && names.iter().any(|n| n == ".git");
         let above = if nested { Out::Nested } else { out };
         if above == Out::No {
-            ignores.enter(&dir)?;
+            match ignores.enter(&dir) {
+                // what its rules keep out is not known, so nothing new of it goes in
+                Err(e) if !dir.is_empty() && denied(&e) => {
+                    found.closed.push(dir);
+                    continue;
+                }
+                entered => entered?,
+            }
             steps.push(Step::Leave);
         }
         for name in &names {

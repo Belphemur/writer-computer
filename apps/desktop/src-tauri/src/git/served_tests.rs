@@ -119,6 +119,81 @@ fn a_rule_file_that_is_too_large_stops_the_versions_and_is_said() {
     }
 }
 
+fn mode(r: &Rig, rel: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(r.root.join(rel), mode).unwrap();
+}
+
+/// The agent is another user than the host, and can make what only it may read. The rest of the vault
+/// has its versions, what is closed is counted, and none of it is taken for deleted.
+#[test]
+fn what_the_host_may_not_read_is_left_out_and_said() {
+    let one = "1 file or folder cannot be read by the server and is left out of versions";
+    for (rel, closed) in [
+        ("New.md", "New.md"),
+        ("Known.md", "Known.md"),
+        ("Folder/New.md", "Folder"),
+        ("Notes/Known.md", "Notes"),
+        ("Rules/.gitignore", "Rules/.gitignore"),
+    ] {
+        let r = set_up(&[
+            ("Plan.md", "p\n"),
+            ("Known.md", "k\n"),
+            ("Notes/Known.md", "k\n"),
+        ]);
+        r.write("Plan.md", "edited\n");
+        r.write(rel, "closed\n");
+        mode(&r, closed, 0o000);
+        let made = save(&r.root);
+        let (said, again) = (attention(&r), save(&r.root));
+        let head = r.repo().head_id_string().unwrap();
+        let uncommitted = r.repo().uncommitted_at(&head);
+        mode(&r, closed, 0o755);
+        assert!(made.is_ok_and(|m| m.is_some()), "{rel}");
+        assert!(again.unwrap().is_none(), "{rel}");
+        assert_eq!(said, one, "{rel}");
+        assert_eq!(r.git(&["show", "HEAD:Plan.md"]), "edited\n");
+        for kept in ["Known.md", "Notes/Known.md"] {
+            assert_eq!(r.git(&["show", &format!("HEAD:{kept}")]), "k\n", "{rel}");
+        }
+        if closed == rel && !rel.ends_with("ignore") {
+            assert!(uncommitted.unwrap().contains(rel), "{rel}");
+        }
+        // and once it may be read it is a change like any other
+        assert!(save(&r.root).unwrap().is_some(), "{rel}");
+        assert_eq!(attention(&r), "", "{rel}");
+        assert_eq!(r.git(&["show", &format!("HEAD:{rel}")]), "closed\n");
+    }
+}
+
+/// A sync does not write over a file it may not read, nor take it for deleted; it is in conflict, and
+/// stays so while nobody can tell what is in it.
+#[test]
+fn a_sync_leaves_a_file_it_may_not_read() {
+    let r = set_up(&[("Plan.md", "one\n"), ("Other.md", "o\n")]);
+    let old = r.repo().head_id_string();
+    r.write("Plan.md", "theirs\n");
+    let new = save(&r.root).unwrap().unwrap();
+    let record = serde_json::json!({ "old_head": old, "new_head": new, "skip": [] });
+    git::write_local(&r.root, "sync-state.json", &record.to_string()).unwrap();
+    r.write("Plan.md", "mine\n");
+    mode(&r, "Plan.md", 0o000);
+    let done = sync::recover(&r.root, None, "Server");
+    r.write("Other.md", "edited\n");
+    let made = save(&r.root);
+    let open = git::conflicts::paths(&r.root).unwrap();
+    mode(&r, "Plan.md", 0o644);
+    assert!(done.unwrap().is_some());
+    assert!(made.unwrap().is_some());
+    assert_eq!(open, ["Plan.md"]);
+    let text = std::fs::read_to_string(r.root.join("Plan.md")).unwrap();
+    assert_eq!(text, "mine\n");
+    // readable again it still waits for the user
+    assert!(save(&r.root).unwrap().is_none());
+    assert_eq!(r.git(&["show", "HEAD:Plan.md"]), "theirs\n");
+}
+
 /// A folder that is made a repository of its own keeps the history it has.
 #[test]
 fn a_git_dir_made_beside_notes_ends_no_history() {

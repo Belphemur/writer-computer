@@ -272,6 +272,29 @@ fn every_command_is_allowed_from_main_and_workspace_windows_and_nowhere_else() {
 
 // ---- the cadence in a real repository --------------------------------------------------------------
 
+/// A vault's state file is anybody's word: one that says a clone is under way starts none here, where
+/// the failure of one would take the vault's files away.
+#[test]
+fn a_desktop_vault_that_says_it_is_being_cloned_is_left_alone() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "Plan.md", "mine");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "Studio").unwrap();
+    crate::git::config_write::set_remote(&root, "origin", "https://forge.test/a/b").unwrap();
+    // (the vault's own sync is paused: what starts would be the clone)
+    let state = r#"{"cloning":true,"sync_paused":true}"#;
+    write(&root, ".writer/git/state.json", state);
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
+    vaults.open("main", &root);
+    runtime::tick(&desk(&app), Instant::now());
+    let record = vaults.record_of("main");
+    assert!(!record.syncing && record.failure.is_none());
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+    assert_eq!(read("Plan.md"), "mine");
+    assert_eq!(read(".writer/git/state.json"), state);
+}
+
 #[test]
 fn the_agent_commit_goes_first_and_no_user_commit_runs_during_a_turn() {
     let app = app_with(vec![&Git], &[]);

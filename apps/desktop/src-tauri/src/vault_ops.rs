@@ -771,18 +771,30 @@ fn commit(
     folder: &Folder,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<bool> {
+    let made = give_name(from, tmp, folder, name);
+    let _ = from.remove(tmp);
+    made
+}
+
+/// Gives the content of the file `tmp` of the folder `from` the name `name` of `folder`, never over
+/// anything (`false` when something is there). `tmp` stays.
+fn give_name(
+    from: &Folder,
+    tmp: &std::ffi::OsStr,
+    folder: &Folder,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<bool> {
     use std::io::ErrorKind;
     let made = match link(from, tmp, folder, name) {
         // no hard links on this file system: an exclusive create
         Err(e) if e.kind() != ErrorKind::AlreadyExists => from
             .open_file(tmp)
-            .and_then(|mut data| write_new(folder, name, &mut data, None))
+            .and_then(|mut data| write_new(folder, name, &mut data, from.permissions(tmp)))
             .map(|made| {
                 made.sync_all().ok();
             }),
         other => other,
     };
-    let _ = from.remove(tmp);
     match made {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -921,28 +933,41 @@ pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
 
 /// Removes the file at `abs` only while it is as `seen`: `false` when another program wrote it since,
 /// whose bytes stay. No system removes a file on a condition, so the file is first given a name nobody
-/// knows and looked at there: what a save put at `abs` a moment ago gets its name back.
+/// knows and looked at there: what a save put at `abs` a moment ago gets its name back, or a numbered
+/// one beside it when another save has the name by then. It is only ever removed once it has one.
 pub fn remove_file_if_unchanged(abs: &Path, seen: &Seen) -> Result<bool, VaultOpError> {
     if !seen.holds(abs) {
         return Ok(false);
     }
+    abs_str(abs)?;
     let (folder, name) = Folder::of(abs)?;
     let aside = temp_name();
+    let at = abs.with_file_name(&aside);
     #[cfg(test)]
     crate::commands::fs::run_before_rename(abs);
     folder.rename(name, &folder, &aside)?;
-    if seen.holds(&abs.with_file_name(&aside)) {
+    if seen.holds(&at) {
         folder.remove(&aside)?;
         return Ok(true);
     }
-    match link(&folder, &aside, &folder, name) {
-        // a save newer still has the name: it would have replaced this one
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            // no hard links on this file system, or it is no file
-            folder.rename(&aside, &folder, name)?;
-        }
-        _ => folder.remove(&aside)?,
+    #[cfg(test)]
+    crate::commands::fs::run_before_rename(&at);
+    if folder.permissions(&aside).is_none() && !taken(abs) {
+        // a folder or a link: there is no text to give a name
+        folder.rename(&aside, &folder, name)?;
+        return Ok(false);
     }
+    let [base, end] =
+        [abs.file_stem(), abs.extension()].map(|part| part.unwrap_or_default().to_string_lossy());
+    first_free(&base, Numbering::FromTwo, |base| {
+        let name = match &*end {
+            "" => base.to_string(),
+            end => format!("{base}.{end}"),
+        };
+        let given = give_name(&folder, &aside, &folder, name.as_ref())?;
+        Ok::<_, VaultOpError>(given.then_some(()))
+    })?;
+    folder.remove(&aside)?;
     Ok(false)
 }
 
@@ -1927,6 +1952,35 @@ mod tests {
         assert_eq!(std::fs::read(&raced).unwrap(), b"theirs");
         let left = std::fs::read_dir(abs.parent().unwrap()).unwrap().count();
         assert_eq!(left, 2, "no temporary file");
+    }
+
+    /// Two saves land while a file is being removed: one before it is set aside, one after.
+    #[test]
+    fn a_removal_loses_no_save_with_or_without_hard_links() {
+        use crate::commands::fs::before_rename_hook;
+        for no_links in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let abs = root.join("Plan.md");
+            std::fs::write(&abs, "clone").unwrap();
+            let seen = Seen::of(&abs).unwrap();
+            let (save, at) = (root.join("save"), abs.clone());
+            before_rename_hook(Some(Box::new(move |path| {
+                let text = if path == at { "first" } else { "later" };
+                std::fs::write(&save, text).unwrap();
+                std::fs::rename(&save, &at).unwrap();
+            })));
+            NO_HARD_LINKS.set(no_links);
+            let removed = remove_file_if_unchanged(&abs, &seen);
+            NO_HARD_LINKS.set(false);
+            before_rename_hook(None);
+            assert!(!removed.unwrap(), "{no_links}");
+            assert_eq!(std::fs::read(&abs).unwrap(), b"later", "{no_links}");
+            let other = root.join("Plan 2.md");
+            assert_eq!(std::fs::read(other).unwrap(), b"first", "{no_links}");
+            let left = std::fs::read_dir(&root).unwrap().count();
+            assert_eq!(left, 2, "nothing set aside is left");
+        }
     }
 
     #[test]

@@ -815,7 +815,7 @@ pub fn status(root: &Path, identity: &IdentityCache, refresh: bool, lfs: Lfs) ->
     // sync, under the write lock (`conflicts::forget_settled`)
     // (one that cannot be read shows as paused)
     let book = conflicts::read(root).unwrap_or_default();
-    let open = conflicts::open_among(&book, &raw);
+    let open = conflicts::open_among(root, &book, &raw);
     let blocked: Vec<String> = book.files.iter().map(|r| r.path.clone()).collect();
     let (changes, held) = committable(root, &repo, raw, &blocked);
     Ok(Status {

@@ -413,6 +413,13 @@ fn follow_worktree(
             }
             continue;
         };
+        if super::served::closed(&at.abs) {
+            // what is there cannot be compared or merged: it stays, and is in no version until settled
+            let unread = super::merge::Conflict::default();
+            let record = record_of(&ch.path, &unread, ch.before.as_ref(), None);
+            report.conflicts.push(record);
+            continue;
+        }
         let ptr = |e: &Option<Entry>| e.as_ref().and_then(|e| repo.pointer_of_blob(&e.id));
         let (before_ptr, after_ptr) = (ptr(&ch.before), ptr(&ch.after));
         if before_ptr.is_some() || after_ptr.is_some() {

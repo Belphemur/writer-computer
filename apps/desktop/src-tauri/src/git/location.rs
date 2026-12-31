@@ -239,6 +239,13 @@ impl Location {
         Ok(())
     }
 
+    /// May a remote's history and files be brought into it, and taken back out of the vault when that
+    /// fails? Only where the repository and its state are the host's own: what a vault's own state file
+    /// says is anybody's word.
+    pub fn takes_clone(&self) -> bool {
+        self.kind == Kind::Private
+    }
+
     /// The folder and the name in it of the device-local file `name` (`state.json`).
     pub fn local(&self, name: &str) -> (&Path, String) {
         let rel = match self.prefix {

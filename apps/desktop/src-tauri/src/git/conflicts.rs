@@ -71,12 +71,15 @@ pub fn write(root: &Path, book: &Book) -> io::Result<()> {
 }
 
 /// The records still open among `book`: a conflict the user settled (the file is back at HEAD's
-/// version, or gone, so it is no longer among `pending`) is not. Read-only; [`forget_settled`]
+/// version, or gone, so it is no longer among `pending`) is not. A file that may not be read is in no
+/// `pending` either, and nobody knows whether it is settled: it is not. Read-only; [`forget_settled`]
 /// is the write.
-pub fn open_among(book: &Book, pending: &[super::Change]) -> Vec<Record> {
+pub fn open_among(root: &Path, book: &Book, pending: &[super::Change]) -> Vec<Record> {
     book.files
         .iter()
-        .filter(|r| pending.iter().any(|c| c.path() == r.path))
+        .filter(|r| {
+            pending.iter().any(|c| c.path() == r.path) || super::served::closed(&root.join(&r.path))
+        })
         .cloned()
         .collect()
 }
@@ -85,7 +88,7 @@ pub fn open_among(book: &Book, pending: &[super::Change]) -> Vec<Record> {
 /// the commits and the sync, never by a status read.
 pub fn forget_settled(root: &Path, pending: &[super::Change]) -> io::Result<()> {
     let mut book = read(root)?;
-    let open = open_among(&book, pending);
+    let open = open_among(root, &book, pending);
     if open.len() != book.files.len() {
         book.files = open;
         write(root, &book)?;

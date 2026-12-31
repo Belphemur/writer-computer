@@ -62,6 +62,48 @@ fn a_save_during_the_removal_of_a_failed_clone_stays() {
     assert_eq!(text, "mine!!\n");
 }
 
+/// Only a served vault takes a clone: on a desktop the word of the vault's own state file is not enough,
+/// and nothing there is ever taken back.
+#[test]
+fn a_vault_no_server_serves_takes_no_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("Plan.md"), "mine\n").unwrap();
+    Repo::init(&root).unwrap();
+    config_write::set_remote(&root, transport::REMOTE, "https://forge.test/a/b").unwrap();
+    state::set_cloning(&root, true).unwrap();
+    let before = crate::git::host_rig::snapshot(&root);
+    let exec = transport::Exec::new(crate::features::scope::Spawner::detached());
+    let opts = Options {
+        exec: &exec,
+        helper: None,
+        secrets: Vec::new(),
+        device: "Desk",
+        unlocked: None,
+        announce: None,
+        stamping: crate::note_stamp::Stamping::system(),
+    };
+    for clone in [clone, clone_again] {
+        let refused = clone(&root, &opts).error.unwrap().to_string();
+        assert!(
+            refused.starts_with("only a vault a server serves"),
+            "{refused}"
+        );
+        assert_eq!(crate::git::host_rig::snapshot(&root), before);
+    }
+}
+
+/// What a crash left of a removal is nobody's file: the vault can still be cloned into.
+#[test]
+fn a_file_left_set_aside_does_not_keep_a_clone_away() {
+    let r = Rig::new();
+    let left = crate::vault_ops::temp_name().into_string().unwrap();
+    r.write(&left, "clone's\n");
+    assert!(is_blank(&r.root));
+    r.write("Plan.md", "mine\n");
+    assert!(!is_blank(&r.root));
+}
+
 /// A folder of the vault that is a link by now is not followed, to read or to remove.
 #[test]
 fn taking_a_clone_back_follows_no_link() {

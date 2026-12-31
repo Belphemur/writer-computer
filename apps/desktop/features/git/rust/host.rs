@@ -136,9 +136,11 @@ fn begun(
         .map_err(|_| failed(v))
 }
 
-/// A clone the last run of the host did not finish goes on when the vault opens.
+/// A clone the last run of the host did not finish goes on when the vault opens. On a desktop there is
+/// none ([`location::Location::takes_clone`]).
 pub(super) fn resume(host: &dyn Host, v: &Vaults, label: &str, root: &Path) {
-    if git::state::cloning(root) && v.begin_sync(label) {
+    let goes_on = location::of(root).takes_clone() && git::state::cloning(root);
+    if goes_on && v.begin_sync(label) {
         if let Err(e) = begun(host, v, label, sync::clone_again) {
             log::warn!(target: "git", "git: the clone did not go on: {}", e.message);
         }
