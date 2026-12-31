@@ -1,7 +1,8 @@
 //! The mapper: one OpenCode event in, the neutral [`Mapped`] out (spec
 //! `SPECs/opencode-backend-spec.md` section 6). Pure: no I/O, no clock (a turn's duration is the
-//! difference of the events' own `created`), no knowledge of tool names beyond the one codemode
-//! tool. Its twin is `claude_stream.rs`; both feed the same `AgentEvent`s, and `Session` and
+//! difference of the events' own `created`). The only tool names it knows are those of a codemode
+//! script whose spelling differs from their permission's (`inner_tool_name`, `same_inner_tool`) and
+//! the codemode tool's own, which it is given. Its twin is `claude_stream.rs`; both feed the same `AgentEvent`s, and `Session` and
 //! `sub_tracker` stay the only producers of `Subagent*` status and the `SubagentStarted` event.
 //!
 //! What [`MapState`] holds is only what an event does not carry: the models of the messages, the
@@ -67,6 +68,14 @@ struct PendingForm {
     fields: Vec<(String, String, bool)>,
 }
 
+struct PendingPermission {
+    /// The session it was asked in (a sub-agent's request is answered there).
+    session: String,
+    action: String,
+    /// Its card offers a rule to keep.
+    offers_rule: bool,
+}
+
 /// Tokens and cost summed over the steps of one execution.
 #[derive(Default)]
 struct TurnSum {
@@ -112,9 +121,11 @@ pub struct MapState {
     calls: HashMap<String, (String, String)>,
     rows: HashMap<String, Vec<Row>>,
     forms: HashMap<String, PendingForm>,
-    /// Request id -> the session it was asked in (a sub-agent's request is answered there) and the
-    /// permission action it is for.
-    permissions: HashMap<String, (String, String)>,
+    /// The requests that wait for the user, by request id.
+    permissions: HashMap<String, PendingPermission>,
+    /// Events of a sub-agent held until its launch call was known, from the first permission
+    /// request on: the caller reads them again ([`MapState::take_released`]).
+    released: Vec<WireEvent>,
     turn: TurnSum,
     /// An execution started and its end was not shown yet.
     turn_open: bool,
@@ -137,6 +148,7 @@ impl MapState {
             rows: HashMap::new(),
             forms: HashMap::new(),
             permissions: HashMap::new(),
+            released: Vec::new(),
             turn: TurnSum::default(),
             turn_open: false,
             codemode: None,
@@ -159,12 +171,33 @@ impl MapState {
 
     /// The session a pending permission request was asked in.
     pub fn permission_session(&self, request_id: &str) -> Option<&str> {
-        self.permissions.get(request_id).map(|(s, _)| s.as_str())
+        self.permissions.get(request_id).map(|p| p.session.as_str())
     }
 
     /// The permission action a pending request is for (`edit`, `shell`, ...).
     pub fn permission_action(&self, request_id: &str) -> Option<&str> {
-        self.permissions.get(request_id).map(|(_, a)| a.as_str())
+        self.permissions.get(request_id).map(|p| p.action.as_str())
+    }
+
+    /// Whether the card of a pending request offered a rule to keep.
+    pub fn permission_offers_rule(&self, request_id: &str) -> bool {
+        self.permissions
+            .get(request_id)
+            .is_some_and(|p| p.offers_rule)
+    }
+
+    /// The held events a link released from the first permission request on, in order: what answers
+    /// a request (the mode, the shell gate) is the caller's, so it reads them as it reads any event.
+    pub fn take_released(&mut self) -> Vec<WireEvent> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// A permission request Writer answered itself: no card, but the inner call it was for is taken,
+    /// so the card of the script's next request is not put on it.
+    pub fn answered(&mut self, ev: &WireEvent) {
+        if let Ok(Event::PermissionAsked(p)) = Event::parse(ev) {
+            self.take_row(&p);
+        }
     }
 
     /// Replaces the input the card of this call shows (a shell call whose command Writer's plugin
@@ -649,13 +682,15 @@ impl MapState {
             call: Some(call.to_string()),
             background: true,
         });
-        for ev in held {
+        let mut held = held.into_iter().peekable();
+        while let Some(ev) = held.next_if(|ev| ev.kind != "permission.asked") {
             let more = self.map(&ev);
             out.events.extend(more.events);
             out.tasks.extend(more.tasks);
             out.taken = out.taken.take().or(more.taken);
             out.accepted = out.accepted.take().or(more.accepted);
         }
+        self.released.extend(held);
     }
 
     /// The rows of a codemode call's `metadata.toolCalls` that are not shown yet, finished where
@@ -771,32 +806,43 @@ impl MapState {
 
     // ------------------------------------------------------------------ permissions and forms
 
+    /// Takes the inner call `p` is for out of the script's waiting rows: its id and its input. A row
+    /// already asked about or finished is never one (an ask that arrives late must not put it back
+    /// in its waiting state). A row whose own input says it is the request's is taken before one
+    /// that says nothing, and one that says it is another call's is never taken: the request is then
+    /// the script's as a whole.
+    fn take_row(&mut self, p: &PermissionAsked) -> Option<(String, Option<Value>)> {
+        let rows = self.rows.get_mut(&p.source.id)?;
+        let waiting = |r: &Row| !r.asked && !r.finished;
+        let n = [Some(true), None].into_iter().find_map(|fit| {
+            rows.iter().position(|r| {
+                waiting(r) && same_inner_tool(&r.tool, &p.action) && fits(r, p) == fit
+            })
+        })?;
+        let row = &mut rows[n];
+        row.asked = true;
+        Some((row.id.clone(), row.input.clone()))
+    }
+
     fn on_permission(&mut self, session: &str, p: PermissionAsked, out: &mut Mapped) {
-        self.permissions
-            .insert(p.id.clone(), (session.to_string(), p.action.clone()));
+        self.permissions.insert(
+            p.id.clone(),
+            PendingPermission {
+                session: session.to_string(),
+                action: p.action.clone(),
+                offers_rule: !p.save.is_empty(),
+            },
+        );
         let source = p.source.id.as_str();
-        let called = self.calls.get(source).map(|(name, _)| name.as_str());
+        let called = self.calls.get(source).map(|(name, _)| name.clone());
         // an inner call of a codemode `execute`: the card is about the inner call and its own
         // arguments, not about the JavaScript
-        let inner = called.is_some() && called == self.codemode.as_deref();
+        let inner = called.is_some() && called == self.codemode;
         let (tool, call, input) = if inner {
-            // OpenCode asks for the `edit` action when the inner tool is `write` (or
-            // `apply_patch`), and a row already finished must never be put back in its waiting
-            // state by an ask that arrives late.
-            let row = self.rows.get_mut(source).and_then(|rows| {
-                rows.iter_mut()
-                    .find(|r| !r.asked && !r.finished && same_inner_tool(&r.tool, &p.action))
-            });
-            let call = row.as_ref().map(|r| r.id.clone());
-            let row_input = row.as_ref().and_then(|r| r.input.clone());
-            if let Some(row) = row {
-                row.asked = true;
-            }
-            let input = p
-                .metadata
-                .get("input")
+            let (call, row_input) = self.take_row(&p).unzip();
+            let input = asked_input(&p)
                 .cloned()
-                .or(row_input)
+                .or(row_input.flatten())
                 .unwrap_or_else(|| {
                     // a core tool inside a script may come without `metadata.input` (2.4.5 sends
                     // none for `shell`): show the command the server names in `resources`
@@ -813,7 +859,7 @@ impl MapState {
                 .get(source)
                 .cloned()
                 .unwrap_or_else(|| json!({"resources": p.resources, "metadata": p.metadata}));
-            let tool = called.map_or_else(|| p.action.clone(), String::from);
+            let tool = called.unwrap_or_else(|| p.action.clone());
             (
                 tool,
                 (!source.is_empty()).then(|| source.to_string()),
@@ -1137,14 +1183,69 @@ impl MapState {
 
 /// The one place OpenCode's `<server>_<tool>` spelling is made from codemode's `<server>.<tool>`
 /// (the spelling a direct call and a permission's action already use, and the table's MCP prefix).
+///
+/// A script reads a page with the global `fetch`, whose permission action is `webfetch`: the name of
+/// the tool it replaced in 2.7.0, and the table's row. The row of the call takes that name too, so
+/// the card finds its call and both read the same.
 fn inner_tool_name(tool: &str) -> String {
-    tool.replace('.', "_")
+    match tool {
+        "fetch" => WEB_FETCH.into(),
+        _ => tool.replace('.', "_"),
+    }
 }
 
-/// OpenCode asks for the `edit` action when the inner tool is `write` or `apply_patch`;
-/// the table's edit tools are the ones that can answer that action.
+/// The permission action of a page fetched from a script, and the table's name for it.
+pub(super) const WEB_FETCH: &str = "webfetch";
+/// The permission action of a script's call of OpenCode's own API (`fetch("opencode:///api/...")`,
+/// since 2.7.0); a resource is `<METHOD> <path>`.
+pub(super) const API_ACTION: &str = "opencode_api";
+/// The route of that API which creates a worktree, as a request names it.
+pub(super) const WORKTREE_ROUTE: &str = "POST /api/worktree";
+/// The tool that creates a Git worktree and runs the project's start command in it. OpenCode files
+/// its request under `edit`; Writer's card is about the tool.
+pub(super) const WORKTREE_CREATE: &str = "opencode_worktree_create";
+
+/// Can the inner call named `tool` be what a request for `action` is about? OpenCode asks for the
+/// `edit` action when the inner tool is `write` or `apply_patch`, and a script reaches OpenCode's own
+/// API (and creates a worktree there) with the same global `fetch` it reads a page with.
 fn same_inner_tool(tool: &str, action: &str) -> bool {
-    tool == action || (action == "edit" && matches!(tool, "write" | "edit" | "apply_patch"))
+    tool == action
+        || (action == "edit" && matches!(tool, "write" | "edit" | "apply_patch"))
+        || (tool == WEB_FETCH && matches!(action, API_ACTION | WORKTREE_CREATE))
+}
+
+/// The arguments a request itself carries: the `input` of its metadata, or, for a page, the metadata
+/// (`{method, url}`).
+fn asked_input(p: &PermissionAsked) -> Option<&Value> {
+    p.metadata
+        .get("input")
+        .or_else(|| Some(&p.metadata).filter(|m| p.action == WEB_FETCH && m.is_object()))
+}
+
+/// Is the row the call `p` is about? `None` when its input does not tell. A `fetch` always tells: its
+/// row and its request both carry the method and the address (the request may add the body).
+fn fits(row: &Row, p: &PermissionAsked) -> Option<bool> {
+    let input = row.input.as_ref()?.as_object()?;
+    if let Some(asked) = asked_input(p) {
+        let same = input.iter().all(|(k, v)| asked.get(k) == Some(v));
+        return (same || row.tool == WEB_FETCH).then_some(same);
+    }
+    // a file is named in the request as the server resolved it: by its whole path, or from the folder
+    // the session stands in
+    let path = std::path::Path::new(input.get("path")?.as_str()?);
+    let named = |r: &String| {
+        let r = std::path::Path::new(r);
+        r.ends_with(path) || path.ends_with(r)
+    };
+    match p.resources.as_slice() {
+        [] => None,
+        all if all.iter().any(named) => Some(true),
+        // the same file name under another spelling of its folder may be the call's
+        all => all
+            .iter()
+            .all(|r| std::path::Path::new(r).file_name() != path.file_name())
+            .then_some(false),
+    }
 }
 
 /// The result a progress row carries, when the server put one on the row itself.

@@ -1,0 +1,126 @@
+{
+ "question": "C14: the plugin's execute.before hook and the shell permission ask",
+ "opencode_version": "opencode v2.7.0",
+ "variants": [
+  {
+   "variant": "a direct call the plugin rewrites",
+   "asks": [
+    {
+     "action": "shell",
+     "resources": [
+      "echo rewritten"
+     ],
+     "hook_ran_before_the_ask": true,
+     "source_is_the_hooks_call": true
+    }
+   ],
+   "hook_calls": [
+    {
+     "tool": "shell",
+     "input": {
+      "command": "echo original"
+     }
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "result": {
+    "event": "session.tool.success",
+    "content": [
+     {
+      "type": "text",
+      "text": "rewritten\n"
+     }
+    ],
+    "error": null
+   }
+  },
+  {
+   "variant": "a direct call the plugin refuses",
+   "asks": [],
+   "hook_calls": [
+    {
+     "tool": "shell",
+     "input": {
+      "command": "echo refused"
+     }
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "result": {
+    "event": "session.tool.failed",
+    "content": null,
+    "error": {
+     "type": "unknown",
+     "message": "refused by the plugin"
+    }
+   }
+  },
+  {
+   "variant": "the same rewrite inside a script",
+   "asks": [
+    {
+     "action": "shell",
+     "resources": [
+      "echo rewritten"
+     ],
+     "hook_ran_before_the_ask": true,
+     "source_is_the_hooks_call": false
+    }
+   ],
+   "hook_calls": [
+    {
+     "tool": "execute",
+     "input": {
+      "code": "return await tools.shell({command: \"echo original\"})"
+     }
+    },
+    {
+     "tool": "shell",
+     "input": {
+      "command": "echo original"
+     }
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "result": {
+    "event": "session.tool.success",
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"exitCode\":0,\"truncated\":false,\"wallTimeSeconds\":0.41,\"output\":\"rewritten\\n\"}"
+     }
+    ],
+    "error": null
+   }
+  },
+  {
+   "variant": "the same refusal inside a script",
+   "asks": [],
+   "hook_calls": [
+    {
+     "tool": "execute",
+     "input": {
+      "code": "return await tools.shell({command: \"echo refused\"})"
+     }
+    },
+    {
+     "tool": "shell",
+     "input": {
+      "command": "echo refused"
+     }
+    }
+   ],
+   "turn": "session.execution.succeeded",
+   "result": {
+    "event": "session.tool.success",
+    "content": [
+     {
+      "type": "text",
+      "text": "Error: refused by the plugin\n    at <program>:1:14"
+     }
+    ],
+    "error": null
+   }
+  }
+ ]
+}

@@ -1218,14 +1218,15 @@ impl OpencodeServer {
         });
         let tools = plugin_tools::entries(&env);
         let key_file = plugin_tools::dir_of(&settings.config_file).join(plugin_tools::KEY_FILE);
-        // the shell tool the gate's hook is for comes from OpenCode's tool table, never a name here
-        let shell = super::adapter::table()
-            .name_of(crate::agent::tool_table::Role::Shell)
-            .unwrap_or("shell");
-        let codemode = super::adapter::table()
-            .name_of(crate::agent::tool_table::Role::Codemode)
-            .unwrap_or("execute");
-        let text = plugin_tools::render(prefix, &tools, &key_file, shell, codemode);
+        // the tools the hooks are for come from OpenCode's tool table, never a name here
+        use crate::agent::tool_table::Role;
+        let table = super::adapter::table();
+        let names = plugin_tools::ToolNames {
+            shell: table.name_of(Role::Shell).unwrap_or("shell"),
+            codemode: table.name_of(Role::Codemode).unwrap_or("execute"),
+            edit: table.name_of(Role::Replace).unwrap_or("edit"),
+        };
+        let text = plugin_tools::render(prefix, &tools, &key_file, &names);
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},

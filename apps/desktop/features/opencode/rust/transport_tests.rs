@@ -628,7 +628,10 @@ fn permission_answers_carry_what_opencode_needs() {
         "a reject always tells the model"
     );
     // any other action keeps OpenCode's own "always"
-    fake.emit(&asked_event("per_edit", SESSION, "edit", "a.md"));
+    let mut edit: Value =
+        serde_json::from_str(&asked_event("per_edit", SESSION, "edit", "a.md")).unwrap();
+    edit["data"]["save"] = json!(["*"]);
+    fake.emit(&edit.to_string());
     r.until("the edit card", |l| carded(l, "per_edit"));
     r.t.answer_permission(
         "per_edit",
@@ -1070,7 +1073,7 @@ fn an_inner_write_ask_marks_its_row_and_the_script_result_shows_on_the_rows() {
     assert_eq!(late.as_deref(), Some("call_exec"));
 }
 
-/// Plan: Writer answers nothing (the server denies `execute` and Plan's own rules decide).
+/// Plan: Writer answers nothing itself (Plan's own rules decide, on the server).
 #[test]
 fn in_plan_writer_answers_no_codemode_or_writer_tool_call() {
     assert!(codemode_asks(AgentPermissionMode::Plan).is_empty());
@@ -1227,11 +1230,14 @@ fn has_card(r: &Rig, id: &str) -> bool {
     carded(&r.log.lock(), id)
 }
 
-/// Everything emitted so far went through the chat's task: a question request (a card in every
-/// mode, `auto` included) comes back mapped, and the replies posted for what came before are in.
+/// Everything emitted so far went through the chat's task: a tool call that starts comes back
+/// mapped, and the replies posted for what came before are in.
 fn settle(r: &Rig, fake: &FakeServer) {
-    fake.emit(&asked_event("per_marker", SESSION, "question", "?"));
-    r.until("the marker", |l| carded(l, "per_marker"));
+    tool_started(fake, "call_marker", "read");
+    r.until("the marker", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(
+            |e| matches!(e, AgentEvent::ToolCallStarted { tool_call_id, .. } if tool_call_id == "call_marker"))))
+    });
     r.t.interrupt();
     wait_for("the marker's round trip", 10, || {
         !fake.find("POST", "/interrupt").is_empty()
@@ -1308,21 +1314,236 @@ fn a_workers_answered_edit_still_reaches_the_changes_capture_before_the_reply() 
     ));
 }
 
+/// A sub-agent's request that came before its launch call was known waits for the link, and is then
+/// read as one that comes now: the mode answers it, or it is a card.
 #[test]
-fn a_worker_not_yet_linked_to_its_launch_call_is_left_to_the_card() {
-    let (r, fake) = chat_in(AgentPermissionMode::AcceptEdits);
-    emit_sub(&fake, "ses_worker", "writer-worker", None);
-    fake.emit(&asked_event("per_w", "ses_worker", "edit", "a.md"));
-    settle(&r, &fake);
-    assert!(!replied(&fake, "per_w") && !has_card(&r, "per_w"), "held");
-    // the link releases the request: it is a card then, and still not answered
+fn a_request_held_until_the_launch_is_linked_is_then_answered_like_any_other() {
+    for (mode, answered) in [
+        (AgentPermissionMode::Manual, &[][..]),
+        (AgentPermissionMode::AcceptEdits, &["per_edit"][..]),
+        (AgentPermissionMode::Auto, &["per_edit", "per_web"][..]),
+    ] {
+        let (r, fake) = chat_in(mode);
+        emit_sub(&fake, "ses_worker", "writer-worker", None);
+        fake.emit(&asked_event("per_edit", "ses_worker", "edit", "a.md"));
+        fake.emit(&asked_event(
+            "per_web",
+            "ses_worker",
+            "webfetch",
+            "https://example.com",
+        ));
+        settle(&r, &fake);
+        for id in ["per_edit", "per_web"] {
+            assert!(!replied(&fake, id) && !has_card(&r, id), "held: {mode:?}");
+        }
+        fake.emit(
+            &json!({"id": "e", "created": 1, "type": "session.tool.progress",
+                "data": {"sessionID": SESSION, "id": "call_w", "metadata": {"sessionID": "ses_worker"}}})
+            .to_string(),
+        );
+        for id in ["per_edit", "per_web"] {
+            if answered.contains(&id) {
+                wait_for("the answer", 10, || replied(&fake, id));
+                assert!(!has_card(&r, id), "{mode:?} {id}");
+            } else {
+                r.until("the card", |l| carded(l, id));
+                assert!(!replied(&fake, id), "{mode:?} {id}");
+            }
+        }
+    }
+}
+
+/// A request that was asked while the stream was down is read from the list of the open ones: the
+/// mode answers it like one the stream brought.
+#[test]
+fn a_request_missed_by_the_stream_is_no_card_in_auto_and_one_in_manual() {
+    for mode in [AgentPermissionMode::Auto, AgentPermissionMode::Manual] {
+        let (r, fake) = chat_in(mode);
+        let asked: Value = serde_json::from_str::<Value>(&asked_event(
+            "per_missed",
+            SESSION,
+            "webfetch",
+            "https://example.com",
+        ))
+        .unwrap()["data"]
+            .clone();
+        *fake.shared.handler.lock() = Some(Box::new(move |q: &Req| {
+            (q.method == "GET" && q.path.ends_with("/permission"))
+                .then(|| (200, json!({"data": [asked.clone()]})))
+        }));
+        fake.drop_streams();
+        if mode == AgentPermissionMode::Auto {
+            wait_for("the answer", 10, || replied(&fake, "per_missed"));
+            assert!(!has_card(&r, "per_missed"));
+        } else {
+            r.until("the card", |l| carded(l, "per_missed"));
+            assert!(!replied(&fake, "per_missed"));
+        }
+    }
+}
+
+/// The card shown for request `id`: its tool, the call it is on, its input and the rules it offers.
+fn card_of(r: &Rig, id: &str) -> (String, Option<String>, Value, Vec<Value>) {
+    r.events()
+        .into_iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                request_id,
+                tool,
+                tool_call_id,
+                input,
+                suggestions,
+                ..
+            } if request_id == id => Some((tool, tool_call_id, input, suggestions)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// C13, C15: OpenCode asks for a worktree as an `edit` of the project's folder and offers `*`, so a
+/// rule kept for edits would let it run the project's start command, and "Always" on its card would
+/// allow every edit. Outside `auto` it is its own card, whatever was kept, and is answered once.
+#[test]
+fn a_worktree_is_its_own_card_that_no_kept_edit_rule_answers_and_that_keeps_no_rule() {
+    let (r, fake) = chat_in(AgentPermissionMode::Manual);
+    let input = json!({});
+    let edits = vec![
+        json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "edit", "ruleContent": "*"}]}),
+    ];
+    let asked = |id: &str, resource: &str| {
+        let mut e: Value =
+            serde_json::from_str(&asked_event(id, SESSION, "edit", resource)).unwrap();
+        e["data"]["save"] = json!(["*"]);
+        e.to_string()
+    };
+    fake.emit(&asked("per_first", "a.md"));
+    r.until("the edit card", |l| carded(l, "per_first"));
+    r.t.answer_permission(
+        "per_first",
+        allow(&input, Some(PermissionPersist::Session), &edits),
+    );
+    wait_for("the edit answered", 10, || replied(&fake, "per_first"));
+    fake.emit(&asked("per_second", "b.md"));
+    wait_for("the rule kept for this chat", 10, || {
+        replied(&fake, "per_second")
+    });
+    // the same action and the same offer, on the folder
+    fake.emit(&asked("per_tree", "."));
+    r.until("the worktree card", |l| carded(l, "per_tree"));
+    assert!(!replied(&fake, "per_tree"));
+    let (tool, _, _, offered) = card_of(&r, "per_tree");
+    assert_eq!(tool, "opencode_worktree_create");
+    assert!(offered.is_empty(), "{offered:?}");
+    // an "Always" that reaches the transport all the same never becomes OpenCode's saved `edit *`
+    r.t.answer_permission(
+        "per_tree",
+        allow(&input, Some(PermissionPersist::Project), &edits),
+    );
+    wait_for("the worktree answered", 10, || replied(&fake, "per_tree"));
+    assert_eq!(reply_of(&fake, "per_tree")["decision"], "once");
+    // auto answers it
+    let (r, fake) = chat_in(AgentPermissionMode::Auto);
+    fake.emit(&asked("per_tree", "."));
+    wait_for("the answer", 10, || replied(&fake, "per_tree"));
+    assert!(!has_card(&r, "per_tree"));
+}
+
+/// The rows of a script's inner calls.
+fn rows(fake: &FakeServer, calls: Value) {
     fake.emit(
         &json!({"id": "e", "created": 1, "type": "session.tool.progress",
-            "data": {"sessionID": SESSION, "id": "call_w", "metadata": {"sessionID": "ses_worker"}}})
+            "data": {"sessionID": SESSION, "assistantMessageID": "msg_fake0002", "id": "call_exec",
+                     "metadata": {"toolCalls": calls}}})
         .to_string(),
     );
-    r.until("the card", |l| carded(l, "per_w"));
-    assert!(!replied(&fake, "per_w"));
+}
+
+/// A row Writer answered for is taken: the worktree a script asks for next is not put on the note
+/// it edited before.
+#[test]
+fn the_card_of_a_worktree_is_not_put_on_an_edit_that_was_answered() {
+    let (r, fake) = chat_in(AgentPermissionMode::AcceptEdits);
+    tool_started(&fake, "call_exec", "execute");
+    rows(
+        &fake,
+        json!([
+            {"tool": "edit", "status": "running", "input": {"path": "a.md"}},
+            {"tool": "opencode.worktree_create", "status": "running", "input": {"name": "side"}}
+        ]),
+    );
+    let ask = |id: &str, resource: &str| {
+        json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": SESSION, "action": "edit", "resources": [resource], "save": ["*"],
+            "source": {"type": "tool", "messageID": "msg_fake0002", "id": "call_exec"}}})
+        .to_string()
+    };
+    fake.emit(&ask("per_note", "a.md"));
+    wait_for("the edit answered", 10, || replied(&fake, "per_note"));
+    fake.emit(&ask("per_tree", "."));
+    r.until("the worktree card", |l| carded(l, "per_tree"));
+    let (tool, call, input, _) = card_of(&r, "per_tree");
+    assert_eq!(tool, "opencode_worktree_create");
+    assert_eq!(call.as_deref(), Some("call_exec:1"));
+    assert_eq!(input, json!({"name": "side"}));
+}
+
+/// A chat a script moved (`opencode_session_move`) stands in another folder: a request names its
+/// files from there, and the envelope says where that is.
+#[test]
+fn a_path_is_read_from_the_folder_the_session_stands_in() {
+    let (r, fake) = chat_in(AgentPermissionMode::AcceptEdits);
+    let root = r.h.dir.path().canonicalize().unwrap();
+    let from = |id: &str, folder: &std::path::Path| {
+        let mut e: Value = serde_json::from_str(&asked_event(id, SESSION, "edit", "a.md")).unwrap();
+        e["location"] = json!({"directory": folder});
+        e.to_string()
+    };
+    fake.emit(&from("per_in", &root));
+    fake.emit(&from("per_out", root.parent().unwrap()));
+    r.until("the card of the one outside", |l| carded(l, "per_out"));
+    wait_for("the one inside answered", 10, || replied(&fake, "per_in"));
+    assert!(!replied(&fake, "per_out") && !has_card(&r, "per_in"));
+}
+
+/// The same for a request read back after a reconnect: its list has no envelope, so the session is
+/// asked where it stands.
+#[test]
+fn a_recovered_path_is_read_from_the_folder_the_session_stands_in() {
+    for inside in [true, false] {
+        let r = Rig::new(MIN_VERSION);
+        let root = r.h.dir.path().canonicalize().unwrap();
+        let folder = if inside {
+            root.as_path()
+        } else {
+            root.parent().unwrap()
+        };
+        let session = json!({"data": {"id": SESSION, "location": {"directory": folder}}});
+        let ask: Value =
+            serde_json::from_str(&asked_event("per_held", SESSION, "edit", "a.md")).unwrap();
+        r.start_in(1, true, SESSION, AgentPermissionMode::AcceptEdits)
+            .unwrap();
+        let fake = r.fake();
+        *fake.shared.handler.lock() = Some(Box::new(move |q: &Req| {
+            if q.method != "GET" {
+                return None;
+            }
+            if q.path.ends_with("/permission") {
+                return Some((200, json!({"data": [ask["data"].clone()]})));
+            }
+            q.path
+                .ends_with(&format!("/session/{SESSION}"))
+                .then(|| (200, session.clone()))
+        }));
+        send_first(&r);
+        if inside {
+            wait_for("the answer", 10, || replied(&fake, "per_held"));
+            assert!(!has_card(&r, "per_held"));
+        } else {
+            r.until("the card", |l| carded(l, "per_held"));
+            assert!(!replied(&fake, "per_held"));
+        }
+    }
 }
 
 #[test]
@@ -3974,6 +4195,30 @@ fn gateway_gate(r: &Rig, approvals: bool) -> ShellGate {
         true,
         Vec::new(),
     )
+}
+
+/// `auto` has nobody to answer to in a chat of the gateway: what its user can never approve there
+/// (the vault's configuration) and a write through OpenCode's API, which could give a session rules
+/// that skip the shell's approval, stay requests; everything else is answered.
+#[test]
+fn a_gateway_chat_in_auto_still_asks_for_the_configuration_and_for_a_write_of_the_api() {
+    let (r, fake) = gateway_chat(AgentPermissionMode::Auto, true);
+    let asks = [
+        ("per_note", "edit", "a.md", true),
+        ("per_web", "webfetch", "https://example.com", true),
+        ("per_get", "opencode_api", "GET /api/info", true),
+        ("per_conf", "edit", ".obsidian/app.json", false),
+        ("per_tree", "edit", ".", false),
+        ("per_post", "opencode_api", "POST /api/session", false),
+    ];
+    for (id, action, resource, _) in asks {
+        fake.emit(&asked_event(id, SESSION, action, resource));
+    }
+    settle(&r, &fake);
+    for (id, _, _, answered) in asks {
+        assert_eq!(replied(&fake, id), answered, "{id}");
+        assert_eq!(has_card(&r, id), !answered, "{id}");
+    }
 }
 
 /// A chat in `mode` whose launch carries the gateway policy (`approvals` on or off).

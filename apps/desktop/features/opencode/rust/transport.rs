@@ -75,14 +75,16 @@ pub trait Policy: Send + Sync {
     fn refuse_model(&self, _model: &ModelRef) -> Option<String> {
         None
     }
-    /// Writer answers this request `once` itself, no card (the mode accepts it: edits under
-    /// accept-edits; the chat's own memory folder; a shell command that only reads; the calls of
-    /// a codemode script in `auto`; in `auto`, every other request but the real-risk cards the
-    /// policy names — a shell command is always one of the answered ones, 2026-12-12). A
-    /// sub-agent's request only when the policy says so for that
-    /// agent (a worker's confined edit under accept-edits), never as an OpenCode session rule: a
-    /// session-level allow beats a role's own deny (spec 10.9).
+    /// Writer answers this request `once` itself, no card (the mode accepts it: everything in
+    /// `auto`; edits under accept-edits; the chat's own memory folder; a shell command that only
+    /// reads). Never as an OpenCode session rule: a session-level allow beats a role's own deny
+    /// (spec 10.9).
     fn auto_allow(&self, ask: &Ask<'_>) -> bool;
+    /// The tool the card of `ask` is about, when the request must be put to the user every time it
+    /// is not answered by the mode: no saved rule or "for this chat" answers it and none is offered.
+    fn asks_every_time(&self, _ask: &Ask<'_>) -> Option<&'static str> {
+        None
+    }
     /// What `ask` is to the shell gate: the command the agent typed (the call's own input, or the
     /// inner call's arguments under a codemode script), when it is a shell request outside Plan
     /// (the server denies the shell there).
@@ -149,6 +151,8 @@ pub struct Ask<'a> {
     /// The arguments the permission itself carries (`metadata.input`): for an inner call of a
     /// codemode script, the inner call's own (`input` is then the script's `code`).
     pub args: Option<&'a Value>,
+    /// Nobody is at the app: a chat of the gateway.
+    pub unattended: bool,
 }
 
 /// What Writer answers to a permission request itself.
@@ -157,10 +161,31 @@ enum Reply {
     Reject { id: String, message: String },
 }
 
+impl Reply {
+    /// The request, the decision and the message of the answer.
+    fn parts(self) -> (String, &'static str, Option<String>) {
+        match self {
+            Reply::Once(id) => (id, "once", None),
+            Reply::Reject { id, message } => (id, "reject", Some(message)),
+        }
+    }
+}
+
+/// What becomes of a permission request.
+enum Answer {
+    Reply(Reply),
+    /// The user's: the card. `about` is [`Policy::asks_every_time`]'s tool.
+    Card {
+        about: Option<&'static str>,
+    },
+}
+
 /// What [`TInner::permission_step`] found.
 enum Step {
     /// Writer does not answer it: the card.
-    Card,
+    Card {
+        about: Option<&'static str>,
+    },
     Reply(Reply),
     /// A shell request with a known command: the gate decides.
     Gate(Box<GateStep>),
@@ -752,6 +777,10 @@ impl Transport for OpencodeTransport {
                 Some(PermissionPersist::Project) if self.inner.is_shell_request(request_id) => {
                     ("once", None, Vec::new(), false)
                 }
+                // no rule was offered (`Policy::asks_every_time`): OpenCode would save its own
+                Some(PermissionPersist::Project) if !self.inner.offers_rule(request_id) => {
+                    ("once", None, Vec::new(), false)
+                }
                 // for ever, for this project: OpenCode's saved rule
                 Some(PermissionPersist::Project) => ("always", None, Vec::new(), false),
                 // for this chat only: Writer's own rules (spec 10.9), the ticked ones of the
@@ -861,6 +890,15 @@ impl TInner {
             .as_ref()
             .and_then(|m| m.permission_action(request_id))
             .is_some_and(|a| self.policy.is_shell(a))
+    }
+
+    /// Did the card of the pending request `request_id` offer a rule to keep?
+    fn offers_rule(&self, request_id: &str) -> bool {
+        self.st
+            .lock()
+            .map
+            .as_ref()
+            .is_some_and(|m| m.permission_offers_rule(request_id))
     }
 
     fn push(&self, gen: u64, message: Message) {
@@ -1532,7 +1570,7 @@ impl TInner {
             }
             Err(e) => return self.failed(gen, e, false),
         }
-        self.pending(gen, client, session).await;
+        self.pending(client, session).await;
     }
 
     /// Creates the session of a chat that has none.
@@ -1965,15 +2003,35 @@ impl TInner {
                 }
             }
         }
-        self.pending(gen, &client, &session).await;
+        self.released().await;
+        self.pending(&client, &session).await;
         for child in &children {
-            self.pending(gen, &client, child).await;
+            self.pending(&client, child).await;
         }
     }
 
-    /// The permission requests and questions still open in `session`, as the events that would
-    /// have shown them.
-    async fn pending(&self, gen: u64, client: &Client, session: &str) {
+    /// What a sub-agent's session said before its launch was known, from its first permission
+    /// request on (`MapState::take_released`): read as if it came now, so the mode answers a
+    /// request that was held like any other.
+    async fn released(&self) {
+        let held = self
+            .st
+            .lock()
+            .map
+            .as_mut()
+            .map(MapState::take_released)
+            .unwrap_or_default();
+        for ev in held {
+            // `event` ends here again for a sub-agent of the sub-agent: boxed, the recursion is finite
+            Box::pin(self.event(ev)).await;
+        }
+    }
+
+    /// The permission requests and questions still open in `session`, read as the events that would
+    /// have shown them (a request the mode answers is answered, not shown). The lists do not say where
+    /// the session stands, which such an event does and the policy reads paths from: it is asked.
+    async fn pending(&self, client: &Client, session: &str) {
+        let mut open = Vec::new();
         for (route, kind, wrap) in [
             (&api::PERMISSIONS, "permission.asked", false),
             (&api::FORMS, "form.created", true),
@@ -1997,17 +2055,31 @@ impl TInner {
                 } else {
                     item.clone()
                 };
-                let ev = WireEvent {
-                    id: String::new(),
-                    created: 0.0,
-                    kind: kind.to_string(),
-                    data,
-                };
-                let m = self.st.lock().map.as_mut().map(|m| m.map(&ev));
-                if let Some(m) = m {
-                    self.push_mapped(gen, m);
-                }
+                open.push((kind, data));
             }
+        }
+        if open.is_empty() {
+            return;
+        }
+        let location = client
+            .get(&api::SESSION_GET, &[("sessionID", session)])
+            .await
+            .ok()
+            .and_then(|v| {
+                v["data"]["location"]["directory"]
+                    .as_str()
+                    .map(String::from)
+            })
+            .map(|directory| Location { directory });
+        for (kind, data) in open {
+            self.event(WireEvent {
+                id: String::new(),
+                created: 0.0,
+                kind: kind.to_string(),
+                data,
+                location: location.clone(),
+            })
+            .await;
         }
     }
 
@@ -2018,7 +2090,7 @@ impl TInner {
     fn permission_step(&self, ev: &WireEvent) -> Step {
         let d = &ev.data;
         let (Some(id), Some(action)) = (d["id"].as_str(), d["action"].as_str()) else {
-            return Step::Card;
+            return Step::Card { about: None };
         };
         let resources: Vec<String> = d["resources"]
             .as_array()
@@ -2030,7 +2102,7 @@ impl TInner {
             .unwrap_or_default();
         let st = self.st.lock();
         let Some(session) = d["sessionID"].as_str() else {
-            return Step::Card;
+            return Step::Card { about: None };
         };
         // the chat's own session, or one of its sub-agents; any other session is not this chat's
         let from = if Some(session) == st.session.as_deref() {
@@ -2038,7 +2110,7 @@ impl TInner {
         } else {
             match st.map.as_ref().and_then(|m| m.child_agent(session)) {
                 Some(agent) => Asker::SubAgent(agent),
-                None => return Step::Card,
+                None => return Step::Card { about: None },
             }
         };
         // "allow for this chat" is the chat's own rule: it never reaches a sub-agent
@@ -2050,25 +2122,32 @@ impl TInner {
             });
         let mode = st.mode.unwrap_or(AgentPermissionMode::Manual);
         let call = d["source"]["id"].as_str();
+        let here = ev
+            .location
+            .as_ref()
+            .map(|l| Path::new(&l.directory))
+            .filter(|dir| dir.is_absolute());
         let ask = Ask {
             from,
             mode,
             action,
             resources: &resources,
             root: &self.root,
-            cwd: &self.cwd,
+            cwd: here.unwrap_or(&self.cwd),
             memory: st.memory.as_deref(),
             via: call.and_then(|call| st.map.as_ref()?.call_name(call)),
             input: call.and_then(|call| st.map.as_ref()?.call_input(call)),
             args: d["metadata"].get("input"),
+            unattended: st.gate.as_ref().is_some_and(ShellGate::is_gateway),
         };
-        let covered = kept || self.policy.auto_allow(&ask);
+        let about = self.policy.asks_every_time(&ask);
+        let covered = (kept && about.is_none()) || self.policy.auto_allow(&ask);
         let shell_call = self.policy.shell_call(&ask);
         if let Some(gate) = &st.gate {
             // A gateway policy asks or refuses every shell call itself: a request whose command
             // the app has not seen still goes through the gate (approvals off: refused with no
             // process or card; on: carded).
-            let gateway = gate.is_gateway();
+            let gateway = ask.unattended;
             let typed = match shell_call {
                 ShellCall::Typed(typed) => Some(typed),
                 ShellCall::Unseen if gateway => Some(String::new()),
@@ -2089,19 +2168,19 @@ impl TInner {
         if covered {
             Step::Reply(Reply::Once(id.to_string()))
         } else {
-            Step::Card
+            Step::Card { about }
         }
     }
 
-    /// What Writer answers to a permission request itself, `None` for the card. A shell request
+    /// What Writer answers to a permission request itself, else the card. A shell request
     /// is answered from the gate's one decision (`ShellGate::answer_ask`), asked off the lock and
     /// off the event task (it reads the disk): a deny is a reject with its reason whatever a mode
     /// or rule says, a read-only command or a rewrite whose rest only reads runs, a command a saved
     /// rule covers runs; anything else is the card, which shows the rewritten line when the
     /// plugin rewrote the command.
-    async fn permission_reply(&self, ev: &WireEvent) -> Option<Reply> {
-        match self.permission_step(ev) {
-            Step::Card => None,
+    async fn permission_reply(&self, ev: &WireEvent) -> Answer {
+        let answered = match self.permission_step(ev) {
+            Step::Card { about } => return Answer::Card { about },
             Step::Reply(r) => Some(r),
             Step::Gate(g) => {
                 let GateStep {
@@ -2143,11 +2222,12 @@ impl TInner {
                     }
                 }
             }
-        }
+        };
+        answered.map_or(Answer::Card { about: None }, Answer::Reply)
     }
 
     /// One thing the server said, for this chat.
-    async fn event(&self, ev: WireEvent) {
+    async fn event(&self, mut ev: WireEvent) {
         // the session says its turn started: the start watchdog's one signal
         if matches!(
             ev.kind.as_str(),
@@ -2169,19 +2249,28 @@ impl TInner {
         }
         // a request the mode, the gate or the user's rules already answered: no card
         if ev.kind == "permission.asked" {
-            if let Some(reply) = self.permission_reply(&ev).await {
-                let (id, decision, message) = match reply {
-                    Reply::Once(id) => (id, "once", None),
-                    Reply::Reject { id, message } => (id, "reject", Some(message)),
-                };
-                let _ = self.cmd.send(Cmd::Permission {
-                    id,
-                    decision,
-                    message,
-                    session_rules: Vec::new(),
-                    accept_edits: false,
-                });
-                return;
+            match self.permission_reply(&ev).await {
+                Answer::Reply(reply) => {
+                    let (id, decision, message) = reply.parts();
+                    if let Some(m) = self.st.lock().map.as_mut() {
+                        m.answered(&ev);
+                    }
+                    let _ = self.cmd.send(Cmd::Permission {
+                        id,
+                        decision,
+                        message,
+                        session_rules: Vec::new(),
+                        accept_edits: false,
+                    });
+                    return;
+                }
+                // the card names what is asked, not the permission OpenCode files it under, and
+                // offers no rule
+                Answer::Card { about: Some(tool) } => {
+                    ev.data["action"] = json!(tool);
+                    ev.data["save"] = json!([]);
+                }
+                Answer::Card { about: None } => {}
             }
         }
         // the answer of an `unqueue`, in stream order
@@ -2223,6 +2312,7 @@ impl TInner {
                 }
             }
             self.push_mapped(gen, m);
+            self.released().await;
         }
         // a sub-agent's session inherits its parent's rules, which can allow more than its role
         // may: the strict ones are set as soon as it exists
