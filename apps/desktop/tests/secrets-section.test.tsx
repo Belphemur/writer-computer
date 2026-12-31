@@ -25,6 +25,7 @@ let access: Map<string, string[]>;
 let failList: string | null;
 /** The ids the page asked the secret-entry window to open for, and what the window "stored". */
 let opened: string[];
+let transfers: string[];
 let scope: Map<string, string[]>;
 let widened: string[];
 let doneCb: (() => void) | null;
@@ -51,6 +52,12 @@ function fakeClient(): SecretsClient {
     },
     openEntry: async (id: string) => {
       opened.push(id);
+    },
+    openExport: async () => {
+      transfers.push("export");
+    },
+    openImport: async () => {
+      transfers.push("import");
     },
     widenAgent: async (id: string) => {
       widened.push(id);
@@ -84,6 +91,7 @@ beforeEach(() => {
   access = new Map();
   failList = null;
   opened = [];
+  transfers = [];
   scope = new Map();
   widened = [];
   doneCb = null;
@@ -231,6 +239,23 @@ describe("Settings > Secrets", () => {
     await typedInTheWindow("alpha-key", "rotated");
     expect(store.get("alpha-key")).toBe("rotated");
     expect(container.innerHTML).not.toContain("rotated");
+  });
+
+  it("opens the entry window to export and to import, and asks for nothing here", async () => {
+    await mount();
+    await act(async () => button("Export…").click());
+    await act(async () => button("Import…").click());
+    expect(transfers).toEqual(["export", "import"]);
+    expect(container.querySelectorAll('input[type="password"], input[type="file"]')).toHaveLength(
+      0,
+    );
+  });
+
+  it("has nothing to export without a secret, and can still import", async () => {
+    store.clear();
+    await mount();
+    expect((button("Export…") as HTMLButtonElement).disabled).toBe(true);
+    expect((button("Import…") as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("deletes only after confirmation", async () => {

@@ -105,6 +105,8 @@ const CONTENT: Table = &[
             ("agent/memory.rs", 1),
             ("attachments.rs", 1),
             ("git/forgejo.rs", 1),
+            // the encrypted export of the user's secrets, where they save it or choose it
+            ("secret_entry/transfer.rs", 2),
         ],
     ),
     (

@@ -358,6 +358,35 @@ pub async fn secrets_entry_open(
     .await
 }
 
+/// Settings > Secrets, "Export…": opens the secret-entry window, where the names are chosen and the
+/// password is typed. The main window learns neither, nor where the file goes.
+#[tauri::command]
+pub async fn secrets_export_open(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+) -> Result<(), AppError> {
+    open_transfer(webview, app, crate::secret_entry::Purpose::Export).await
+}
+
+/// Settings > Secrets, "Import…": the same window for a file of an export. The main window hears
+/// `secret-entry:done` when the secrets are stored.
+#[tauri::command]
+pub async fn secrets_import_open(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+) -> Result<(), AppError> {
+    open_transfer(webview, app, crate::secret_entry::Purpose::Import).await
+}
+
+async fn open_transfer(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    purpose: crate::secret_entry::Purpose,
+) -> Result<(), AppError> {
+    let opener = webview.label().to_string();
+    blocking(move || crate::commands::secret_entry::open_transfer(&app, purpose, opener)).await
+}
+
 /// Settings' "all projects" on a secret the agent may use in some projects only. Asks in a native
 /// dialog first: it widens a grant, and a plugin could call this command itself.
 #[tauri::command]

@@ -7,7 +7,7 @@ import { getWorkspaceChromeMode } from "@/lib/compact-mode";
 import { CLOSE_REQUESTED_EVENT } from "@/lib/close-window";
 import {
   SECRET_ENTRY_FAILED,
-  secretSaveFailedText,
+  secretEntryFailedText,
   type SecretEntryFailed,
 } from "@/lib/secrets-client";
 import { saveAndDestroyWindow } from "@/stores/window-close";
@@ -23,11 +23,9 @@ export const MENU_EVENT_HANDLERS: Record<string, (payload?: unknown) => void> = 
   "menu:open-preferences": openPreferences,
   // Every close of this window off macOS: Rust prevents the close and asks for this.
   [CLOSE_REQUESTED_EVENT]: () => void saveAndDestroyWindow(),
-  // The secret-entry window this one opened was cancelled while it saved, and the save failed.
-  [SECRET_ENTRY_FAILED]: (payload) => {
-    const { name, message } = payload as SecretEntryFailed;
-    showEditorNotice(secretSaveFailedText(name, message), { sticky: true });
-  },
+  // The secret-entry window this one opened was cancelled while it worked, and the work failed.
+  [SECRET_ENTRY_FAILED]: (payload) =>
+    showEditorNotice(secretEntryFailedText(payload as SecretEntryFailed), { sticky: true }),
 };
 
 /** Opens (or focuses) the Settings tab: the macOS menu item and Linux's Ctrl+, both come here. */

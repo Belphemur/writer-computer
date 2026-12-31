@@ -1,5 +1,6 @@
 //! The Tauri half of the secret-entry window (`secret_entry`, ADR 2026-12-02 addendum 3, point 4):
-//! the window itself and its three commands, `plugin:secret-entry|info`, `submit` and `cancel`.
+//! the window itself and its commands: `plugin:secret-entry|info`, `submit` and `cancel`, and for
+//! the encrypted file of an export (ADR 2026-12-31) `export`, `choose_file`, `preview` and `import`.
 //!
 //! They are a plugin of their own so that ONLY the capability `capabilities/secret-entry.json`
 //! grants them, to windows labelled `secret-entry-*`; no main window's capability lists them. Each
@@ -13,16 +14,26 @@
 use super::blocking;
 use super::confirm::ConfirmPort;
 use crate::error::AppError;
-use crate::plugin_secrets::PluginSecrets;
+use crate::plugin_secrets::{ImportPlan, PluginSecrets};
 use crate::secret_entry::{
-    Ctx, Entries, Info, Request, Saved, DONE_EVENT, FAILED_EVENT, LABEL_PREFIX, PAGE,
+    Ctx, Entries, FileDialogs, Info, Purpose, Request, Saved, Task, DONE_EVENT, FAILED_EVENT,
+    LABEL_PREFIX, PAGE,
 };
+use std::path::PathBuf;
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
 
-/// The window's size: a name, a value, two buttons and a few lines.
 const WIDTH: f64 = 460.0;
-const HEIGHT: f64 = 360.0;
+
+/// The window's height: a name, a value, two buttons and a few lines, or a list of names over them.
+fn height(task: Task) -> f64 {
+    match task {
+        Task::Save => 360.0,
+        Task::Export => 540.0,
+        Task::Import => 420.0,
+    }
+}
 
 fn refused(m: impl Into<String>) -> AppError {
     AppError::Refused(m.into())
@@ -43,6 +54,7 @@ pub fn tell_opener<R: Runtime>(
 /// is a child of the opener where the platform has them, so it stays in front of it.
 pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppError> {
     let label = Entries::new_label();
+    let height = height(request.purpose.task());
     let opener = app.get_webview_window(&request.opener);
     for stale in app.state::<Entries>().register(label.clone(), request) {
         if let Some(w) = app.get_webview_window(&stale) {
@@ -51,7 +63,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
     }
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PAGE.into()))
         .title("Writer secret")
-        .inner_size(WIDTH, HEIGHT)
+        .inner_size(WIDTH, height)
         .resizable(false)
         .minimizable(false)
         .maximizable(false)
@@ -80,6 +92,90 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
     Ok(())
 }
 
+/// Opens the window for an export or an import (`purpose`) that `opener` asks for. A second click
+/// shows the one it has open, with what was typed in it.
+pub fn open_transfer<R: Runtime>(
+    app: &AppHandle<R>,
+    purpose: Purpose,
+    opener: String,
+) -> Result<(), AppError> {
+    let there = app
+        .state::<Entries>()
+        .open_for(&opener, purpose.task())
+        .and_then(|label| app.get_webview_window(&label));
+    match there {
+        Some(window) => window.set_focus().map_err(|e| AppError::Io(e.to_string())),
+        None => open(app, Request::transfer(purpose, opener)),
+    }
+}
+
+/// Runs `work` with what the window's work needs from the app. Blocking, because a native
+/// dialog waits for the person.
+async fn with_ctx<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    work: impl FnOnce(&Entries, &Ctx<'_>) -> Result<T, String> + Send + 'static,
+) -> Result<T, AppError> {
+    let consumers = crate::features::live_secret_consumers(&app);
+    blocking(move || {
+        let store = app.state::<PluginSecrets>();
+        let confirm = app.state::<ConfirmPort>();
+        let ctx = Ctx {
+            store: &store,
+            confirm: &*confirm.0,
+            // the agent's consumer, from the registry of the live features (none while the Python
+            // feature is off: an entry for the agent is then refused)
+            agent: consumers
+                .iter()
+                .find(|c| c.id == crate::secret_consumers::AGENT),
+            feature_set: &|id, key, value| {
+                crate::features::secrets::set_secret(&app, id, key, value)
+                    .map_err(|e| e.to_string())
+            },
+            failed: &|opener, failed| {
+                let _ = app.emit_to(opener, FAILED_EVENT, failed);
+            },
+        };
+        work(&app.state::<Entries>(), &ctx).map_err(refused)
+    })
+    .await
+}
+
+/// Closes the window `label`: what it was opened for is done.
+fn close<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.destroy();
+    }
+}
+
+/// The system's file dialogs over the window `label`.
+struct NativeFiles<R: Runtime> {
+    app: AppHandle<R>,
+    label: String,
+}
+
+impl<R: Runtime> NativeFiles<R> {
+    fn dialog(&self) -> FileDialogBuilder<R> {
+        let dialog = self.app.dialog().file();
+        match self.app.get_webview_window(&self.label) {
+            Some(window) => dialog.set_parent(&window),
+            None => dialog,
+        }
+    }
+}
+
+impl<R: Runtime> FileDialogs for NativeFiles<R> {
+    fn save_as(&self, suggested: &str) -> Option<PathBuf> {
+        let dialog = self.dialog().set_file_name(suggested);
+        dialog.blocking_save_file()?.into_path().ok()
+    }
+
+    // no filter by extension: a file renamed on its way still opens, and another kind is refused
+    // by its first line
+    fn choose(&self) -> Option<PathBuf> {
+        self.dialog().blocking_pick_file()?.into_path().ok()
+    }
+}
+
 /// The window's own question: what it is asked to do, never a value. Refused to any window that is
 /// not an open entry window.
 #[tauri::command]
@@ -104,42 +200,90 @@ async fn submit<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<(), AppError> {
     let label = webview.label().to_string();
-    let consumers = crate::features::live_secret_consumers(&app);
     let closing = label.clone();
-    let handle = app.clone();
-    blocking(move || {
-        let entries = app.state::<Entries>();
-        let store = app.state::<PluginSecrets>();
-        let confirm = app.state::<ConfirmPort>();
-        let ctx = Ctx {
-            store: &store,
-            confirm: &*confirm.0,
-            // the agent's consumer, from the registry of the live features (none while the Python
-            // feature is off: an entry for the agent is then refused)
-            agent: consumers
-                .iter()
-                .find(|c| c.id == crate::secret_consumers::AGENT),
-            feature_set: &|id, key, value| {
-                crate::features::secrets::set_secret(&app, id, key, value)
-                    .map_err(|e| e.to_string())
-            },
-            failed: &|opener, failed| {
-                let _ = app.emit_to(opener, FAILED_EVENT, failed);
-            },
-        };
-        entries
-            .submit(&label, name, value, &ctx)
-            .map(|saved| {
-                log::info!(
-                    "secret entry: stored a secret (replaced={})",
-                    saved.replaced
-                )
-            })
-            .map_err(refused)
+    let saved = with_ctx(app.clone(), move |entries, ctx| {
+        entries.submit(&label, name, value, ctx)
     })
     .await?;
-    if let Some(w) = handle.get_webview_window(&closing) {
-        let _ = w.destroy();
+    log::info!(
+        "secret entry: stored a secret (replaced={})",
+        saved.replaced
+    );
+    close(&app, &closing);
+    Ok(())
+}
+
+/// Writes the chosen secrets to an encrypted file, where the person says. `false`: they cancelled
+/// that dialog, and the window stays as it is. It closes when the file is written.
+#[tauri::command]
+async fn export<R: Runtime>(
+    names: Vec<String>,
+    password: String,
+    repeated: String,
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+) -> Result<bool, AppError> {
+    let label = webview.label().to_string();
+    let files = NativeFiles {
+        app: app.clone(),
+        label: label.clone(),
+    };
+    let exported = with_ctx(app.clone(), move |entries, ctx| {
+        entries.export(&files.label, &names, (&password, &repeated), &files, ctx)
+    })
+    .await?;
+    let Some(count) = exported else {
+        return Ok(false);
+    };
+    log::info!("secret entry: exported secrets (count={count})");
+    close(&app, &label);
+    Ok(true)
+}
+
+/// Asks for the file of an import. The page gets its name, or `null` when the dialog was cancelled.
+#[tauri::command]
+async fn choose_file<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+) -> Result<Option<String>, AppError> {
+    let files = NativeFiles {
+        app: app.clone(),
+        label: webview.label().to_string(),
+    };
+    blocking(move || {
+        app.state::<Entries>()
+            .choose_file(&files.label, &files)
+            .map_err(refused)
+    })
+    .await
+}
+
+/// What importing the chosen file would do: names, never a value. Writes nothing.
+#[tauri::command]
+async fn preview<R: Runtime>(
+    password: String,
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+) -> Result<ImportPlan, AppError> {
+    let label = webview.label().to_string();
+    with_ctx(app, move |entries, ctx| {
+        entries.preview(&label, &password, ctx)
+    })
+    .await
+}
+
+/// Imports what the preview showed, after the native confirmation when it replaces something. The
+/// window closes, and the one that asked reads its secrets again.
+#[tauri::command]
+async fn import<R: Runtime>(webview: tauri::Webview<R>, app: AppHandle<R>) -> Result<(), AppError> {
+    let label = webview.label().to_string();
+    let closing = label.clone();
+    let imported = with_ctx(app.clone(), move |entries, ctx| entries.import(&label, ctx)).await?;
+    if let Some(done) = imported {
+        let (added, replaced) = (done.plan.added.len(), done.plan.replaced.len());
+        log::info!("secret entry: imported secrets (added={added}, replaced={replaced})");
+        let _ = app.emit_to(done.opener.as_str(), DONE_EVENT, &done.plan);
+        close(&app, &closing);
     }
     Ok(())
 }
@@ -159,7 +303,15 @@ async fn cancel<R: Runtime>(webview: tauri::Webview<R>, app: AppHandle<R>) -> Re
 /// The plugin, registered once at startup, with the [`Entries`] it keeps.
 pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
     Builder::<R>::new(super::secret_entry_manifest::PLUGIN)
-        .invoke_handler(tauri::generate_handler![info, submit, cancel])
+        .invoke_handler(tauri::generate_handler![
+            info,
+            submit,
+            cancel,
+            export,
+            choose_file,
+            preview,
+            import
+        ])
         .setup(|app, _| {
             app.manage(Entries::default());
             Ok(())
@@ -170,6 +322,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 #[cfg(test)]
 mod tests {
     use super::super::secret_entry_manifest::{COMMANDS, PLUGIN};
+    use super::Task;
     use serde_json::Value;
     use std::path::Path;
 
@@ -197,14 +350,14 @@ mod tests {
     }
 
     /// ADR 2026-12-02, addendum 3, point 4: the entry window has its own capability, with only its
-    /// own three commands and nothing from core, the dialog, the store or the clipboard.
+    /// own commands and nothing from core, the dialog, the store or the clipboard.
     #[test]
     fn the_entry_window_has_its_own_capability_with_only_the_commands_it_needs() {
         let cap = capability("secret-entry.json");
         assert_eq!(strings(&cap["windows"]), ["secret-entry-*"]);
         let mut want: Vec<String> = COMMANDS
             .iter()
-            .map(|c| format!("{PLUGIN}:allow-{c}"))
+            .map(|c| format!("{PLUGIN}:allow-{}", c.replace('_', "-")))
             .collect();
         // the one thing it may do with the clipboard: empty it after a paste it took
         want.push("clipboard-manager:allow-clear".into());
@@ -216,7 +369,18 @@ mod tests {
                     && !p.starts_with("clipboard-manager:allow-write")),
             "no read and no write of the clipboard"
         );
-        assert_eq!(COMMANDS, ["info", "submit", "cancel"]);
+        assert_eq!(
+            COMMANDS,
+            [
+                "info",
+                "submit",
+                "cancel",
+                "export",
+                "choose_file",
+                "preview",
+                "import"
+            ]
+        );
         // the labels the code opens are the ones the capability names
         assert!(matches(
             "secret-entry-*",
@@ -303,6 +467,21 @@ mod tests {
         let end = plugins[open..].find(") -> Result").unwrap();
         assert!(!plugins[open..open + end].contains("secret:"));
         assert!(!plugins[open..open + end].contains("value"));
+        // the two that open it for an export and an import take nothing at all: no name, no path,
+        // no password
+        for name in ["secrets_export_open", "secrets_import_open"] {
+            let at = plugins.find(&format!("pub async fn {name}")).unwrap();
+            let end = plugins[at..].find(") -> Result").unwrap();
+            let arguments: Vec<&str> = plugins[at..at + end]
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .collect();
+            assert_eq!(
+                arguments,
+                ["webview: tauri::Webview,", "app: tauri::AppHandle,"]
+            );
+        }
         // the skills cards and form, and a feature's secret in Settings, open the window too
         let skills =
             std::fs::read_to_string(manifest.join("../features/skills/rust/commands.rs")).unwrap();
@@ -369,6 +548,8 @@ mod tests {
             .collect();
         ts_keys.sort();
         let info = crate::secret_entry::Info {
+            task: Task::Save,
+            names: Vec::new(),
             name: Some("X".into()),
             suggested: None,
             has_prefill: false,
@@ -403,12 +584,13 @@ mod tests {
         keys.sort();
         assert_eq!(keys, ["name", "replaced"]);
         let failed = serde_json::to_value(crate::secret_entry::Failed {
-            name: "X".into(),
+            task: Task::Import,
+            name: None,
             message: "why".into(),
         });
         assert_eq!(
             failed.unwrap(),
-            serde_json::json!({"name": "X", "message": "why"})
+            serde_json::json!({"task": "import", "name": null, "message": "why"})
         );
     }
 }
