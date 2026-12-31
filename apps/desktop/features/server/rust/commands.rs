@@ -171,8 +171,8 @@ fn validate_host_record(record: &HostRecord) -> Result<(), String> {
     if let Some(volume) = &record.data_volume {
         validate_volume_name(volume)?;
     }
-    if let Some(volume) = record.vault_volume() {
-        validate_volume_name(volume)?;
+    for volume in [record.vault_volume(), record.secrets_volume()] {
+        volume.map(validate_volume_name).transpose()?;
     }
     Ok(())
 }
@@ -254,6 +254,7 @@ pub struct HostCheck {
     #[serde(default)]
     pub gateway: GatewayStatus,
     /// As [`HostInfo`] has them.
+    pub confinement: Option<String>,
     pub safe_mode: bool,
     pub crash_disabled: Vec<String>,
 }
@@ -268,6 +269,7 @@ impl HostCheck {
             error: Some(error),
             agents: Vec::new(),
             gateway: GatewayStatus::default(),
+            confinement: None,
             safe_mode: false,
             crash_disabled: Vec::new(),
         }
@@ -309,6 +311,8 @@ pub struct StartServerInput {
     pub vault_path: Option<String>,
     pub vault_volume: Option<String>,
     pub data_volume: Option<String>,
+    /// A folder on the Docker machine or a volume; blank: in the data volume.
+    pub secrets_source: Option<String>,
     pub port: u16,
     pub bind: String,
     pub address: Option<String>,
@@ -707,6 +711,7 @@ pub async fn server_test_connection<R: Runtime>(
                     error: info.warning,
                     agents: info.agents,
                     gateway: info.gateway,
+                    confinement: info.confinement,
                     safe_mode: info.safe_mode,
                     crash_disabled: info.crash_disabled,
                 })
@@ -1517,73 +1522,109 @@ fn docker_timeout(timeout: Duration) -> Duration {
 /// The label of a container Writer made: the id of the setup it was made in.
 pub(crate) const SETUP_LABEL: &str = "computer.writer.setup";
 
-/// The `docker run` argv for one server container: named `writer-server`, labelled with its setup's
-/// id, restart unless stopped, pinned hostname, the published control port, the data volume, the
-/// vault bind and this computer's time zone (`TZ`), so "today" is the same day on both.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn docker_run_args(
-    container: &str,
-    setup: &str,
-    data_volume: &str,
-    vault_source: &str,
-    bind: &str,
-    port: u16,
-    zone: Option<&str>,
-    image: &str,
-) -> Vec<String> {
-    let published = if bind.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{bind}]:{port}:8443")
-    } else {
-        format!("{bind}:{port}:8443")
-    };
-    // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
-    // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
-    let stop_timeout = docker_stop_timeout_secs().to_string();
-    let mut args: Vec<String> = [
-        "run",
-        "-d",
-        "--name",
-        container,
-        "--label",
-        &format!("{SETUP_LABEL}={setup}"),
-        "--restart",
-        "unless-stopped",
-        "--hostname",
-        "writer-server",
-        "--stop-timeout",
-        &stop_timeout,
-        "-p",
-        &published,
-        "-v",
-        &format!("{data_volume}:/data"),
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    if vault_source.starts_with('/') {
-        // a bind mount errors on a missing source folder instead of creating it (B5)
-        args.push("--mount".into());
-        args.push(format!(
-            "type=bind,source={vault_source},target=/data/vault"
-        ));
-    } else {
-        args.push("-v".into());
-        args.push(format!("{vault_source}:/data/vault"));
-    }
-    if let Some(zone) = zone {
-        args.push("-e".into());
-        args.push(format!("TZ={zone}"));
-    }
-    args.push(image.to_string());
-    args
+/// One server container as `docker run` makes it. `packaging/docker/compose.yaml` is the same shape
+/// for a user who starts it by hand; a test compares the two.
+pub(crate) struct ContainerRun<'a> {
+    pub container: &'a str,
+    /// The id its setup labelled it with.
+    pub setup: &'a str,
+    pub data_volume: &'a str,
+    pub shape: &'a store::RunShape,
+    /// The image to run, which an update takes from this app and not from the shape.
+    pub image: &'a str,
+    /// This computer's time zone, so "today" is the same day on both.
+    pub zone: Option<&'a str>,
 }
 
-/// A `docker exec` argv naming `--user writer-host:writer-agent` (a bare exec would run as root).
+/// Where the encrypted secrets and their key are in the container.
+pub(crate) const SECRETS_TARGET: &str = "/data/pass";
+/// `/run` in memory: the passphrase of the secrets is there while the server runs, and would
+/// otherwise be on the machine's disk. The programs of s6 start from it.
+pub(crate) const RUN_TMPFS: &str = "/run:exec";
+/// Where a mounted deploy key is. The image closes that folder to the server's user, opens the file
+/// as root and hands `writer serve` the descriptor (`--git-key-fd`).
+pub(crate) const GIT_KEY_TARGET: &str = "/run/writer-mounts/git-key";
+
+impl ContainerRun<'_> {
+    pub fn args(&self) -> Vec<String> {
+        let store::RunShape {
+            vault_source,
+            secrets_source,
+            git_key,
+            bind,
+            port,
+            image: _,
+        } = self.shape;
+        let published = if bind.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{bind}]:{port}:8443")
+        } else {
+            format!("{bind}:{port}:8443")
+        };
+        // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
+        // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
+        let stop_timeout = docker_stop_timeout_secs().to_string();
+        let mut args: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            self.container,
+            "--label",
+            &format!("{SETUP_LABEL}={}", self.setup),
+            "--restart",
+            "unless-stopped",
+            "--hostname",
+            "writer-server",
+            "--stop-timeout",
+            &stop_timeout,
+            "--tmpfs",
+            RUN_TMPFS,
+            "-p",
+            &published,
+            "-v",
+            &format!("{}:/data", self.data_volume),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        args.extend(mount(vault_source, "/data/vault"));
+        if let Some(source) = secrets_source {
+            args.extend(mount(source, SECRETS_TARGET));
+        }
+        if let Some(key) = git_key {
+            let [option, bind] = mount(key, GIT_KEY_TARGET);
+            args.extend([option, format!("{bind},readonly")]);
+        }
+        if let Some(zone) = self.zone {
+            args.extend(["-e".into(), format!("TZ={zone}")]);
+        }
+        args.push(self.image.to_string());
+        args
+    }
+}
+
+/// The options that put the folder or volume `source` at `target`.
+fn mount(source: &str, target: &str) -> [String; 2] {
+    if source.starts_with('/') {
+        // a bind mount errors on a missing source folder instead of creating it (B5)
+        let bind = format!("type=bind,source={source},target={target}");
+        return ["--mount".into(), bind];
+    }
+    ["-v".into(), format!("{source}:{target}")]
+}
+
+/// The name of the variable a user may give the passphrase of the secrets in.
+pub(crate) const PASSPHRASE_VARIABLE: &str = "WRITER_PASS_PASSPHRASE";
+
+/// A `docker exec` argv naming `--user writer-host:writer-agent` (a bare exec would run as root; the
+/// two names are of the server's one user). Docker gives such a process every `-e` of the container
+/// again, and an agent can read it there: the passphrase is emptied.
 pub(crate) fn docker_exec_args(container: &str, command: &[&str]) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
         "--user".to_string(),
         "writer-host:writer-agent".to_string(),
+        "-e".to_string(),
+        format!("{PASSPHRASE_VARIABLE}="),
         container.to_string(),
     ];
     args.extend(command.iter().map(|s| s.to_string()));
@@ -2283,16 +2324,7 @@ pub(crate) fn vault_target(
         .filter(|s| !s.is_empty());
     match path {
         Some(path) => {
-            if !path.starts_with('/') {
-                return Err("Use a full path such as /home/me/Notes".into());
-            }
-            // `docker run --mount` reads its value as one CSV line
-            if path.contains([',', '"']) {
-                return Err("Docker cannot use a path with a comma or a quote".into());
-            }
-            if path.len() > 1024 || path.chars().any(char::is_control) {
-                return Err("the vault path is invalid".into());
-            }
+            check_mounted_folder(&path)?;
             if protected_vault_path(&path) {
                 return Err(PROTECTED_VAULT.into());
             }
@@ -2308,6 +2340,66 @@ pub(crate) fn vault_target(
         }
     }
 }
+
+/// A folder of the Docker machine that is mounted in the container.
+fn check_mounted_folder(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err("Use a full path such as /home/me/Notes".into());
+    }
+    // `docker run --mount` reads its value as one CSV line
+    if path.contains([',', '"']) {
+        return Err("Docker cannot use a path with a comma or a quote".into());
+    }
+    if path.len() > 1024 || path.chars().any(char::is_control) {
+        return Err("the folder path is invalid".into());
+    }
+    Ok(())
+}
+
+/// Where the user wants the secrets: a folder of the Docker machine, a volume, or `None` for the
+/// data volume. Never in the vault, which is synced and which the agents read.
+pub(crate) fn secrets_target(
+    source: Option<String>,
+    vault_source: &str,
+) -> Result<Option<String>, String> {
+    let source = source.map(|s| s.trim().to_string());
+    let Some(source) = source.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !source.starts_with('/') {
+        validate_volume_name(&source)?;
+        if source == vault_source {
+            return Err(SECRETS_IN_THE_VAULT.into());
+        }
+        return Ok(Some(source));
+    }
+    check_mounted_folder(&source)?;
+    let (folder, vault) = (Path::new(&source), Path::new(vault_source));
+    if vault.is_absolute() && (folder.starts_with(vault) || vault.starts_with(folder)) {
+        return Err(SECRETS_IN_THE_VAULT.into());
+    }
+    if protected_vault_path(&source) {
+        return Err("Choose a folder of its own for the secrets".into());
+    }
+    Ok(Some(source))
+}
+
+/// A deploy key the user mounts: one file of the Docker machine, and not in the vault.
+pub(crate) fn check_git_key(key: &str, vault_source: &str) -> Result<(), String> {
+    check_mounted_folder(key)?;
+    let (key, vault) = (Path::new(key), Path::new(vault_source));
+    if vault.is_absolute() && key.starts_with(vault) {
+        return Err("Keep the deploy key out of the vault".into());
+    }
+    let plain = key
+        .components()
+        .all(|c| !matches!(c, std::path::Component::ParentDir));
+    (plain && key.file_name().is_some())
+        .then_some(())
+        .ok_or_else(|| "the path of the deploy key is invalid".into())
+}
+
+const SECRETS_IN_THE_VAULT: &str = "Keep the secrets folder apart from the vault";
 
 pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String), String> {
     let line = stdout
@@ -2924,6 +3016,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_volume_name(&data_volume).map_err(AppError::Refused)?;
         let (vault_source, vault_volume) =
             vault_target(input.vault_path, input.vault_volume).map_err(AppError::Refused)?;
+        let secrets_source =
+            secrets_target(input.secrets_source, &vault_source).map_err(AppError::Refused)?;
         if input.port == 0 {
             return Err(AppError::Refused(
                 "the port must be between 1 and 65535".into(),
@@ -2965,16 +3059,23 @@ pub async fn server_start_and_pair<R: Runtime>(
         }
         let setup = uuid::Uuid::new_v4().to_string();
         store::setup_began(&data, &setup).map_err(io_err)?;
-        let run_args = docker_run_args(
-            &container,
-            &setup,
-            &data_volume,
-            &vault_source,
-            &bind,
+        let shape = store::RunShape {
+            vault_source,
+            secrets_source,
+            git_key: None,
+            bind,
             port,
-            this_zone().as_deref(),
-            &image,
-        );
+            image,
+        };
+        let run_args = ContainerRun {
+            container: &container,
+            setup: &setup,
+            data_volume: &data_volume,
+            shape: &shape,
+            image: &shape.image,
+            zone: this_zone().as_deref(),
+        }
+        .args();
         start.progress.at(StartPhase::Start);
         let started = match start.docker.run(&run_args, Duration::from_secs(60)) {
             Ok(out) => out,
@@ -3008,12 +3109,7 @@ pub async fn server_start_and_pair<R: Runtime>(
             data_volume: Some(data_volume),
             setup: Some(setup.clone()),
             // in the same write as the record: a server without it is the user's to update
-            run_shape: Some(store::RunShape {
-                vault_source,
-                bind,
-                port,
-                image,
-            }),
+            run_shape: Some(shape),
         };
         let agreed = Agreed::default();
         let outcome = start.wait(StartPhase::OpenVault, 0, move || {

@@ -1,0 +1,23 @@
+#!/bin/sh
+# The Secret Service over `pass`: what Writer reads and writes its secrets through.
+. /usr/local/lib/writer-server/common.sh
+bus="DBUS_SESSION_BUS_ADDRESS=$(cat "$STATE/bus")"
+answers() {
+  $AS_USER env -i PATH="$PATH" "$bus" dbus-send --session --print-reply --dest=org.freedesktop.DBus / \
+    org.freedesktop.DBus.GetNameOwner string:org.freedesktop.secrets >/dev/null 2>&1
+}
+( (
+  tries=0
+  until answers; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 150 ]; then
+      # this script may be long gone, with its program: s6 starts both again
+      ( refuse "the secret store does not answer" ) || stop_container 1
+      exit 1
+    fi
+    sleep 0.2
+  done
+  echo >&3
+) & )
+# warnings only: at `info` it says the name of each secret that is read
+exec $AS_KEEPER "$bus" pass-secret-service --log-level warn 3>&-

@@ -125,8 +125,8 @@ fn mode(r: &Rig, rel: &str, mode: u32) {
     std::fs::set_permissions(r.root.join(rel), mode).unwrap();
 }
 
-/// The agent is another user than the host, and can make what only it may read. The rest of the vault
-/// has its versions, what is closed is counted, and none of it is taken for deleted.
+/// A vault can hold what the server may not read (a mount with several owners, a mode the agent took
+/// away). The rest has its versions, what is closed is counted, and none of it is taken for deleted.
 #[test]
 fn what_the_host_may_not_read_is_left_out_and_said() {
     let one = "1 file or folder cannot be read by the server and is left out of versions";

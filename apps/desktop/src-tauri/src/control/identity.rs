@@ -1,12 +1,15 @@
 //! The host's control identity (`SPECs/server-mode-spec.md` §4.1): `<data-dir>/control/identity.json`
 //! (`{ "hostId": "<32 lowercase hex>", "name": "<device name>" }`, 0600) and the TLS pair under
-//! `<data-dir>/control/tls/` (`key.pem` 0600, `cert.pem` 0644, folder 0700).
+//! `<data-dir>/control/tls/` (`key.pem` 0600, `cert.pem` 0644, folder 0700). On a server with an
+//! encrypted store the key is an entry of it instead (`host_secret::TLS_KEY`): then only the serving
+//! process reads it, and what `writer serve pair` prints is [`PublicIdentity`].
 //!
 //! Generated once, together, on first start (or by `writer serve pair` when it is missing), then
 //! loaded as-is forever: an unreadable, corrupt or partial pair is an explicit error, never a
 //! silent rotation (the pin is pinned by every paired desktop). The device id is not stored here.
 
 use super::tls::{self, GeneratedCert};
+use crate::host_secret::{HostSecret, TLS_KEY};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,7 +29,7 @@ pub fn identity_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn key_path(data_dir: &Path) -> PathBuf {
-    tls_dir(data_dir).join("key.pem")
+    data_dir.join(TLS_KEY.file)
 }
 
 pub fn cert_path(data_dir: &Path) -> PathBuf {
@@ -115,8 +118,79 @@ fn ensure_tls_dir(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Read the identity and TLS pair; never creates or repairs anything.
+/// What a desktop is told of the identity: no secret, so any `writer` process reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicIdentity {
+    pub host_id: String,
+    pub name: String,
+    pub pin: String,
+}
+
+impl From<ControlIdentity> for PublicIdentity {
+    fn from(i: ControlIdentity) -> Self {
+        Self {
+            host_id: i.host_id,
+            name: i.name,
+            pin: i.pin,
+        }
+    }
+}
+
+/// The identity without its key; never creates or repairs anything.
+pub fn load_public(data_dir: &Path) -> Result<PublicIdentity, String> {
+    let (doc, _, cert_der) = read_public(data_dir)?;
+    Ok(PublicIdentity {
+        host_id: doc.host_id,
+        name: doc.name,
+        pin: tls::cert_pin(&cert_der),
+    })
+}
+
+/// [`load_public`], made when there is no identity yet (`pair` before the first start). The key is
+/// then a file, which a server with an encrypted store takes in when it starts.
+pub fn public_or_create(data_dir: &Path) -> Result<PublicIdentity, String> {
+    load_public(data_dir).or_else(|_| {
+        load_or_create(data_dir)
+            .map(PublicIdentity::from)
+            // the server made it in the meantime, with its key in the store
+            .or_else(|why| load_public(data_dir).map_err(|_| why))
+    })
+}
+
+fn file_key(data_dir: &Path) -> HostSecret {
+    HostSecret::new(TLS_KEY, data_dir, None)
+}
+
+/// Read the identity and TLS pair of a server with no encrypted store; never creates or repairs
+/// anything.
 pub fn load(data_dir: &Path) -> Result<ControlIdentity, String> {
+    load_with(data_dir, &file_key(data_dir))
+}
+
+fn load_with(data_dir: &Path, key: &HostSecret) -> Result<ControlIdentity, String> {
+    let (doc, cert_pem, cert_der) = read_public(data_dir)?;
+    let key_pem = key
+        .read()?
+        .ok_or_else(|| format!("{} is missing", TLS_KEY.what))?;
+    let key_der = tls::pem_decode(&key_pem, "PRIVATE KEY")
+        .map_err(|e| format!("the control key is unreadable ({e})"))?;
+    if key_der.is_empty() {
+        return Err("the control identity is incomplete".into());
+    }
+    let pin = tls::cert_pin(&cert_der);
+    Ok(ControlIdentity {
+        host_id: doc.host_id,
+        name: doc.name,
+        cert_pem,
+        key_pem,
+        cert_der,
+        key_der,
+        pin,
+    })
+}
+
+/// The identity document, the certificate and its bytes.
+fn read_public(data_dir: &Path) -> Result<(IdentityDoc, String, Vec<u8>), String> {
     crate::plugins::require_plain_dir(data_dir)
         .map_err(|_| "the data directory is not a plain directory".to_string())?;
     let dir = control_dir(data_dir);
@@ -150,24 +224,12 @@ pub fn load(data_dir: &Path) -> Result<ControlIdentity, String> {
     doc.validate()?;
 
     let cert_pem = read_plain_string(&cert_path(data_dir), "the control certificate")?;
-    let key_pem = read_plain_string(&key_path(data_dir), "the control key")?;
     let cert_der = tls::pem_decode(&cert_pem, "CERTIFICATE")
         .map_err(|e| format!("the control certificate is unreadable ({e})"))?;
-    let key_der = tls::pem_decode(&key_pem, "PRIVATE KEY")
-        .map_err(|e| format!("the control key is unreadable ({e})"))?;
-    if cert_der.is_empty() || key_der.is_empty() {
+    if cert_der.is_empty() {
         return Err("the control identity is incomplete".into());
     }
-    let pin = tls::cert_pin(&cert_der);
-    Ok(ControlIdentity {
-        host_id: doc.host_id,
-        name: doc.name,
-        cert_pem,
-        key_pem,
-        cert_der,
-        key_der,
-        pin,
-    })
+    Ok((doc, cert_pem, cert_der))
 }
 
 fn read_plain_string(path: &Path, what: &str) -> Result<String, String> {
@@ -201,7 +263,7 @@ enum ExistingIdentity {
 /// Inspect the control identity without writing. Mirrors `load_or_create`'s fail-closed rules:
 /// a symlinked control/TLS directory or a corrupt stored pair is an error, a partial set is
 /// `Partial`, and only an absent set is `Missing`.
-fn read_existing(data_dir: &Path) -> Result<ExistingIdentity, String> {
+fn read_existing(data_dir: &Path, key: &HostSecret) -> Result<ExistingIdentity, String> {
     let dir = control_dir(data_dir);
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => {}
@@ -227,10 +289,10 @@ fn read_existing(data_dir: &Path) -> Result<ExistingIdentity, String> {
     }
     let have_doc = file_exists(&identity_path(data_dir))?;
     let have_cert = file_exists(&cert_path(data_dir))?;
-    let have_key = file_exists(&key_path(data_dir))?;
+    let have_key = key.read()?.is_some();
     match (have_doc, have_cert, have_key) {
         (true, true, true) => {
-            let identity = load(data_dir)?;
+            let identity = load_with(data_dir, key)?;
             // The stored pair must be a usable server certificate: a corrupt pair is an error.
             tls::server_config(&identity.cert_der, &identity.key_der)?;
             Ok(ExistingIdentity::Complete(identity))
@@ -294,11 +356,21 @@ fn open_identity_lock(lock_path: &Path) -> Result<std::fs::File, String> {
 /// race; the lock file itself stays in place (0600, plain). A complete identity loads without
 /// touching the lock; a partial or corrupt set fails closed.
 pub fn load_or_create(data_dir: &Path) -> Result<ControlIdentity, String> {
-    load_or_create_with_limits(data_dir, IDENTITY_LOCK_WAIT, IDENTITY_LOCK_POLL)
+    load_or_create_in(data_dir, None)
+}
+
+/// [`load_or_create`] with the key in `store`, the encrypted store of a server that has one.
+pub fn load_or_create_in(
+    data_dir: &Path,
+    store: Option<std::sync::Arc<crate::plugin_secrets::PluginSecrets>>,
+) -> Result<ControlIdentity, String> {
+    let key = HostSecret::new(TLS_KEY, data_dir, store);
+    load_or_create_with_limits(data_dir, &key, IDENTITY_LOCK_WAIT, IDENTITY_LOCK_POLL)
 }
 
 pub(crate) fn load_or_create_with_limits(
     data_dir: &Path,
+    key: &HostSecret,
     wait: Duration,
     poll: Duration,
 ) -> Result<ControlIdentity, String> {
@@ -309,7 +381,7 @@ pub(crate) fn load_or_create_with_limits(
         .map_err(|_| "the data directory is not a plain directory".to_string())?;
     let dir = control_dir(data_dir);
     let lock_path = dir.join(IDENTITY_LOCK_FILE);
-    match read_existing(data_dir)? {
+    match read_existing(data_dir, key)? {
         ExistingIdentity::Complete(identity) => return Ok(identity),
         ExistingIdentity::Partial => {
             if std::fs::symlink_metadata(&lock_path).is_err() {
@@ -324,9 +396,9 @@ pub(crate) fn load_or_create_with_limits(
     loop {
         match lock_file.try_lock() {
             Ok(()) => {
-                return match read_existing(data_dir)? {
+                return match read_existing(data_dir, key)? {
                     ExistingIdentity::Complete(identity) => Ok(identity),
-                    ExistingIdentity::Missing => generate(data_dir),
+                    ExistingIdentity::Missing => generate(data_dir, key),
                     ExistingIdentity::Partial => Err("the control identity is incomplete".into()),
                 };
             }
@@ -346,7 +418,7 @@ pub(crate) fn load_or_create_with_limits(
     }
 }
 
-fn generate(data_dir: &Path) -> Result<ControlIdentity, String> {
+fn generate(data_dir: &Path, key: &HostSecret) -> Result<ControlIdentity, String> {
     let _tls = ensure_tls_dir(data_dir)?;
     let device_id = crate::device::identity_pinned(data_dir)
         .map_err(|e| format!("the host identity could not be stored ({e})"))?
@@ -369,7 +441,7 @@ fn generate(data_dir: &Path) -> Result<ControlIdentity, String> {
     // identity.json 0600, key.pem 0600, cert.pem 0644, all atomic (never via a symlink).
     let doc_bytes =
         serde_json::to_vec(&doc).map_err(|_| "the control identity could not be encoded")?;
-    crate::plugins::write_atomic_private(&tls_dir, "key.pem", key_pem.as_bytes(), 0o600)?;
+    key.write(&key_pem)?;
     crate::plugins::write_atomic_private(&tls_dir, "cert.pem", cert_pem.as_bytes(), 0o644)?;
     crate::plugins::write_atomic_private(&dir, "identity.json", &doc_bytes, 0o600)?;
     let pin = tls::cert_pin(&cert_der);

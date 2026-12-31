@@ -187,6 +187,7 @@ fn a_held_identity_lock_waits_and_times_out_within_the_bound() {
     let result = std::thread::spawn(move || {
         identity::load_or_create_with_limits(
             &root,
+            &crate::host_secret::HostSecret::new(crate::host_secret::TLS_KEY, &root, None),
             std::time::Duration::from_millis(150),
             std::time::Duration::from_millis(10),
         )
@@ -437,6 +438,30 @@ fn corrupt_or_partial_identity_is_an_error_never_rotated() {
     assert!(identity::is_host_id(&first.host_id));
     assert!(!identity::is_host_id(&"A".repeat(32)));
     assert!(!identity::is_host_id("abc"));
+}
+
+/// On a server with an encrypted store the key is never a file, `pair` works without it, and a
+/// store that lost it is an error, not a new identity.
+#[test]
+fn a_key_in_the_store_is_in_no_file_and_pairing_does_not_need_it() {
+    use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(PluginSecrets::new(Box::new(MemoryBackend::default())));
+    let made = identity::load_or_create_in(dir.path(), Some(Arc::clone(&store))).unwrap();
+    assert!(!identity::key_path(dir.path()).exists());
+    assert_eq!(
+        store.feature_get(crate::host_secret::TLS_KEY.key).unwrap(),
+        Some(made.key_pem.clone())
+    );
+    let again = identity::load_or_create_in(dir.path(), Some(store)).unwrap();
+    assert_eq!(again, made);
+    let public = identity::public_or_create(dir.path()).unwrap();
+    assert_eq!(public, made.into());
+    let empty = Arc::new(PluginSecrets::new(Box::new(MemoryBackend::default())));
+    let err = identity::load_or_create_in(dir.path(), Some(empty)).unwrap_err();
+    assert!(err.contains("incomplete"), "{err}");
+    assert_eq!(identity::load_public(dir.path()).unwrap(), public);
 }
 
 #[cfg(unix)]
@@ -972,7 +997,7 @@ async fn setup_with_live_features(
     declared_secrets: Vec<String>,
     live_features: Vec<String>,
 ) -> Setup {
-    let dir = crate::spawn_identity::tests_support::host_test_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let identity = {
@@ -988,7 +1013,7 @@ async fn setup_with_live_features(
     )));
     // Hermetic discovery (B19): every control test host searches its own temp identity dirs,
     // never the developer's real CLIs or HOME.
-    let spawn_identity = crate::spawn_identity::tests_support::identity_for_current_user(&data_dir);
+    let spawn_identity = crate::spawn_identity::tests_support::host_identity(&data_dir);
     crate::spawn_identity::tests_support::host_identity_dirs(&spawn_identity).unwrap();
     let test_host = Arc::new(TestHost {
         version: version.to_string(),
@@ -1774,7 +1799,7 @@ fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
     rt().block_on(async {
         let setup = setup().await;
         let identity =
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+            crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let opencode = identity.bin_dir.join("opencode");
@@ -1922,26 +1947,24 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
 /// dir is refused when too old or of a newer major and accepted at the contract's minimum.
 #[test]
 fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
-    use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, identity_for_current_user,
-    };
+    use crate::spawn_identity::tests_support::{host_identity, host_identity_dirs};
 
     let _g = crate::device::GlobalsGuard::new();
     rt().block_on(async {
-        let tmp = host_test_tempdir();
+        let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let vault = tmp.path().join("vault");
         std::fs::create_dir_all(&vault).unwrap();
         let vault = vault.canonicalize().unwrap();
-        let spawn_identity = identity_for_current_user(&data_dir);
+        let spawn_identity = host_identity(&data_dir);
         host_identity_dirs(&spawn_identity).unwrap();
         let settings = crate::config::Settings::new_with_schema(
             data_dir.clone(),
             crate::features::HostKind::Host,
         )
         .unwrap();
-        let serve_host = crate::serve::ServeHost::with_spawn_identity_for_tests(
+        let serve_host = crate::serve::ServeHost::with_agents(
             data_dir.clone(),
             vault.clone(),
             settings,
@@ -2108,9 +2131,11 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
     rt().block_on(async {
         let declared = vec!["features.test.token".to_string()];
         let setup = setup_with_declared(ServerLimits::default(), "9.9.9", declared).await;
-        setup.test_host.set_spawn_identity(
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir),
-        );
+        setup
+            .test_host
+            .set_spawn_identity(crate::spawn_identity::tests_support::host_identity(
+                &setup.data_dir,
+            ));
         let token = devices::new_token();
         devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
         let Connected::Welcome { mut client, .. } = ControlClient::connect(
@@ -3302,7 +3327,7 @@ fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
 fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
     rt().block_on(async {
         let setup = setup().await;
-        let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+        let identity = crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let claude = identity.bin_dir.join("claude");
@@ -3336,9 +3361,11 @@ fn credentials_put_validates_values_before_storing() {
     use crate::ipc::Host as IpcHost;
     rt().block_on(async {
         let setup = setup().await;
-        setup.test_host.set_spawn_identity(
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir),
-        );
+        setup
+            .test_host
+            .set_spawn_identity(crate::spawn_identity::tests_support::host_identity(
+                &setup.data_dir,
+            ));
         let put = |backend: &str, kind: &str, value: &str| {
             let args = map_args(vec![
                 ("backend", rmpv::Value::String(backend.into())),
@@ -3432,7 +3459,7 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
     rt().block_on(async {
         let setup = setup().await;
         let identity =
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+            crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let flag = setup.data_dir.join("import-fails");
@@ -4805,7 +4832,7 @@ async fn connected_io(
 }
 
 fn install_slow_opencode(setup: &Setup, seconds: u32, marker: &Path) {
-    let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+    let identity = crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
     crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
     setup.test_host.set_spawn_identity(identity.clone());
     let opencode = identity.bin_dir.join("opencode");

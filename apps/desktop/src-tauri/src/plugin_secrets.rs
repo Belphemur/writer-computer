@@ -1,6 +1,7 @@
 //! Plugin secrets (`app.secretStorage`) in the operating system's credential store:
 //! macOS Keychain, Windows Credential Manager, Linux Secret Service (via the `keyring`
-//! crate). Nothing is ever written to disk by Writer.
+//! crate). Nothing is ever written to disk by Writer. A server's image answers the Secret Service
+//! itself, over `pass`; a server started elsewhere keeps a file (`serve::secrets`).
 //!
 //! Layout: ONE credential (account `secrets:v2`) holds a JSON document
 //! `{"version":2,"secrets":{"<id>":"<value>"}}`. One item means one access, so a rebuilt
@@ -130,8 +131,30 @@ pub fn os_backend(service: String) -> Box<dyn SecretBackend> {
         let _ = service;
         Box::new(MemoryBackend::default())
     }
-    #[cfg(not(feature = "e2e"))]
+    // a unit test never reaches a real keychain or bus: its store does not answer
+    #[cfg(all(test, not(feature = "e2e")))]
+    {
+        let _ = service;
+        Box::new(Unanswering)
+    }
+    #[cfg(not(any(test, feature = "e2e")))]
     Box::new(KeyringBackend::new(service))
+}
+
+#[cfg(all(test, not(feature = "e2e")))]
+struct Unanswering;
+
+#[cfg(all(test, not(feature = "e2e")))]
+impl SecretBackend for Unanswering {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("no credential store in a test".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("no credential store in a test".into())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("no credential store in a test".into())
+    }
 }
 
 /// The e2e build must not run as the release app (it would share its data and identity).
@@ -146,13 +169,13 @@ pub fn check_e2e_identifier(identifier: &str) -> Result<(), String> {
 }
 
 /// The OS credential store through `keyring`.
-// compiled in the e2e build too (never built there: `os_backend` hands out memory)
-#[cfg_attr(feature = "e2e", allow(dead_code))]
+// compiled in the e2e and the test build too (never built there: `os_backend` hands out another)
+#[cfg_attr(any(test, feature = "e2e"), allow(dead_code))]
 struct KeyringBackend {
     service: String,
 }
 
-#[cfg_attr(feature = "e2e", allow(dead_code))]
+#[cfg_attr(any(test, feature = "e2e"), allow(dead_code))]
 impl KeyringBackend {
     fn new(service: String) -> Self {
         Self { service }
@@ -391,8 +414,10 @@ struct State {
     skill_runs: SkillRuns,
     /// `shell_rules`: per project (canonical path), the "Always allow" rules of the user for the
     /// agent's shell commands (`ruleContent`s, matched by `bash_rules::covered_by`). Writer's own,
-    /// on both backends: in the document, not in a file the agent's shell could write, so the
-    /// agent cannot allow itself. The gate runs first, so a rule never beats a deny or a rewrite.
+    /// on both backends: in the document, not in a file the agent's shell could write. An agent that
+    /// reaches the credential store could still allow itself: the shell gate refuses the programs
+    /// that do, and a server's agents are confined away from it (`agent_confinement`). The gate runs
+    /// first, so a rule never beats a deny or a rewrite.
     shell_rules: Lists,
     /// `skill_trust_seeded`: the skills that were switched on when no-secret trust shipped were
     /// trusted, once (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a

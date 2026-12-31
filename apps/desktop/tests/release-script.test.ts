@@ -548,6 +548,7 @@ describe("server image container verification", () => {
       ".github/actions/build-server-image/action.yml",
       "packaging/docker/verify-container.sh",
       "packaging/docker/verify-vault-group-write.sh",
+      "packaging/docker/verify-vault-owner.sh",
     ];
     for (const file of files) {
       const lines: string[] = read(file).split("\n");
@@ -587,6 +588,49 @@ describe("server image container verification", () => {
     expect(docker.indexOf("UV_PYTHON_DOWNLOADS=never")).toBeGreaterThan(
       docker.indexOf("uv python install"),
     );
+  });
+
+  test("each file taken from a release has a checksum, one version, and Renovate's eye on it", () => {
+    const docker = read("packaging/docker/Dockerfile");
+    const fetched = docker.split("\n").filter((line: string) => /^ADD .*https?:/.test(line));
+    expect(fetched.length).toBeGreaterThan(0);
+    for (const line of fetched) expect(line).toMatch(/^ADD --checksum=sha256:[0-9a-f]{64} https:/);
+
+    const pattern =
+      /matchStrings: \[\s*("(?:[^"\\]|\\.)*")/.exec(read("renovate.json5"))?.[1] ?? '""';
+    const watched = [...docker.matchAll(new RegExp(JSON.parse(pattern) as string, "g"))];
+    expect(watched).toHaveLength(
+      fetched.filter((line: string) => line.includes("/releases/download/")).length,
+    );
+    // a release file moved by Renovate leaves its licence and its source behind: that is seen here
+    for (const project of new Set(watched.map((found) => found.groups?.depName ?? ""))) {
+      expect(project).toMatch(/.\/./);
+      const named = docker.matchAll(
+        new RegExp(`${project}/(?:releases/download/|tree/)?(v[\\d.]+)`, "g"),
+      );
+      const versions = [...named].map((found) => found[1]);
+      expect(versions.length, project).toBeGreaterThan(2);
+      expect(new Set(versions).size, `${project}: ${versions.join(", ")}`).toBe(1);
+    }
+  });
+
+  test("the sandbox's seccomp profile is Docker's own and one rule", () => {
+    type Rule = { names: string[]; action: string; comment?: string; args?: unknown };
+    const profile = JSON.parse(read("packaging/docker/seccomp.json")) as {
+      defaultAction: string;
+      syscalls: Rule[];
+    };
+    // everything Docker does not name stays refused
+    expect(profile.defaultAction).toBe("SCMP_ACT_ERRNO");
+    const ours = profile.syscalls.filter((rule) => rule.comment?.startsWith("Writer:"));
+    expect(ours).toHaveLength(1);
+    expect(profile.syscalls.at(-1)).toBe(ours[0]);
+    const calls = /SANDBOX_CALLS = (\[[^\]]*\])/.exec(
+      read("packaging/docker/make-seccomp.mjs"),
+    )?.[1];
+    expect(ours[0]?.names).toEqual(JSON.parse(calls ?? "[]"));
+    expect(ours[0]?.action).toBe("SCMP_ACT_ALLOW");
+    expect(ours[0]?.args).toBeUndefined();
   });
 
   test("a pull request cannot merge an image change whose programs do not run", () => {
@@ -671,7 +715,7 @@ describe("server image container verification", () => {
       (step) => step.name === "Verify the image's runtime libraries and writer serve health",
     );
     const verifyIndex = stepIndex(
-      (step) => step.name === "Verify the container privilege boundary and vault contract",
+      (step) => step.name === "Verify the server's user, its secrets and the vault contract",
     );
     const pushIndex = stepIndex((step) => step.name === "Push the server image tags");
 

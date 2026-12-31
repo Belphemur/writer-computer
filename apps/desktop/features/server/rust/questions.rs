@@ -221,6 +221,8 @@ mod tests {
         // a volume the user already had
         with_vault.run_shape = Some(RunShape {
             vault_source: "notes-archive".into(),
+            secrets_source: None,
+            git_key: None,
             bind: "127.0.0.1".into(),
             port: 8443,
             image: "example.test/writer:1".into(),

@@ -60,6 +60,8 @@ fn made_here(id: &str, image: &str) -> HostRecord {
     host.setup = Some(MADE_BY.into());
     host.run_shape = Some(RunShape {
         vault_source: "/srv/notes".into(),
+        secrets_source: Some("/srv/secrets".into()),
+        git_key: Some("/srv/keys/vault".into()),
         bind: "0.0.0.0".into(),
         port: 9443,
         image: image.into(),

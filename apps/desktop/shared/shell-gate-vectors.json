@@ -4355,6 +4355,7 @@
     "cwd": "/data/vault",
     "home": "/data/agents/home",
     "dataDir": "/data/writer",
+    "protected": ["/data/writer", "/data/pass", "/run/writer"],
     "launcherDir": "/data/agents/shared/bin",
     "skills": [],
     "networkOn": false,
@@ -4363,6 +4364,224 @@
     "scripts": {}
   },
   "hostCases": [
+    {
+      "name": "host: the secret store is not reached: secret-tool lookup service writer",
+      "input": "secret-tool lookup service writer",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: busctl --user list",
+      "input": "busctl --user list",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: /usr/bin/busctl list",
+      "input": "/usr/bin/busctl list",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: env A=1 dbus-send --session x",
+      "input": "env A=1 dbus-send --session x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: gdbus call --session -d x",
+      "input": "gdbus call --session -d x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: pass show writer/x",
+      "input": "pass show writer/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: PASSWORD_STORE_DIR=/x pass",
+      "input": "PASSWORD_STORE_DIR=/x pass",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: sh -c 'pass show x'",
+      "input": "sh -c 'pass show x'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ls | xargs gpg -d",
+      "input": "ls | xargs gpg -d",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: echo \"$(pass show x)\"",
+      "input": "echo \"$(pass show x)\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ssh-add -l",
+      "input": "ssh-add -l",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ssh-agent sh",
+      "input": "ssh-agent sh",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: echo `gpgconf --list-dirs`",
+      "input": "echo `gpgconf --list-dirs`",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: timeout 5 gpg2 -d x.gpg",
+      "input": "timeout 5 gpg2 -d x.gpg",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: gpg-connect-agent 'keyinfo --list' /bye",
+      "input": "gpg-connect-agent 'keyinfo --list' /bye",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: true && command gpg -K",
+      "input": "true && command gpg -K",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: find . -exec gpg -d {} \\;",
+      "input": "find . -exec gpg -d {} \\;",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ls /data/pass",
+      "input": "ls /data/pass",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: cat ../pass/store/a.gpg",
+      "input": "cat ../pass/store/a.gpg",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: cat /run/writer/bus-address",
+      "input": "cat /run/writer/bus-address",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ls /data/agents/../pass",
+      "input": "ls /data/agents/../pass",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: a glob that can match the store's folder",
+      "input": "cat /data/pa*/passphrase",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: grep -r password notes/",
+      "input": "grep -r password notes/",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: grep pass notes/a.md",
+      "input": "grep pass notes/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: grep -E 'user|pass' notes/a.md",
+      "input": "grep -E 'user|pass' notes/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: cat pass.md",
+      "input": "cat pass.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: git log --grep=gpg",
+      "input": "git log --grep=gpg",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: ls notes/pass",
+      "input": "ls notes/pass",
+      "expect": {
+        "kind": "allow"
+      }
+    },
     {
       "name": "host: the data dir secrets are denied even for a read-only cat",
       "input": "cat /data/writer/secrets.json",

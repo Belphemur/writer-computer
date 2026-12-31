@@ -1,19 +1,22 @@
 #!/bin/sh
-# Verifies the writer-server image's privilege boundary and vault contract
-# (SPECs/server-mode-spec.md §5.1, §5.4, §8) against a built image: the host's uid/gid and exact
-# capability sets, the entrypoint's /data layout, no file capabilities, the protected data dir,
-# pairing-file ownership/mode, agent spawns with cleared capabilities and a refused setuid(1001),
-# launcher/skills access, stable identity across a container recreate, and the vault group-write
-# contract through verify-vault-group-write.sh; and the programs the image carries for the agent and
-# for Git: uv, its Python and the OpenSSH client.
+# Verifies a built writer-server image (SPECs/server-mode-spec.md §5.1, §5.4, §8): one ordinary user
+# for the server and everything it starts, and root for s6 alone; the layout of /data; what an agent
+# can reach of the server's own folders and of its secret store; a secret that is encrypted at rest
+# and still there in a new container; a start that fails and says why; the vault's owner, through
+# verify-vault-owner.sh; and the programs the image carries for the agent and for Git: uv, its Python
+# and the OpenSSH client.
 #
-# Every docker exec names a non-root --user (writer-host:writer-agent for host commands,
-# writer-agent:writer-agent for agent children); a bare `docker exec` never runs as root.
+# Every docker exec names the server's user (writer-host:writer-agent, two names of one account), as
+# the desktop does; a bare `docker exec` would run as root.
 #
-# Usage: packaging/docker/verify-container.sh [image]
-#        packaging/docker/verify-container.sh --programs <image>   the programs only, which the
+# Usage: sh packaging/docker/verify-container.sh [image]
+#        sh packaging/docker/verify-container.sh --programs <image>   the programs only, which the
 #          Dockerfile's `runtime` stage already has (CI on a pull request, with no Writer binary)
-#        packaging/docker/verify-container.sh --self-check
+#        sh packaging/docker/verify-container.sh --update-from <old image> <image>   a server the
+#          old image made is started by the new one, and by the old one again
+#        sh packaging/docker/verify-container.sh --self-check
+# WRITER_VERIFY_RUN: more options of `docker run` for every container, on one line (the two security
+# options that let bubblewrap run).
 set -eu
 
 fail() {
@@ -41,19 +44,32 @@ is_uuid() {
   printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 }
 
-# The host process runs as writer-host (uid 1001) in writer-agent (gid 1000) with exactly
-# CAP_SETUID+CAP_SETGID (bits 7 and 8 -> 0xc0) in every capability set.
-assert_host_status() {
-  text="$1"
-  [ "$(status_values "$text" Uid)" = "1001 1001 1001 1001" ] ||
-    fail "host Uid is '$(status_values "$text" Uid)', expected 1001"
-  [ "$(status_values "$text" Gid)" = "1000 1000 1000 1000" ] ||
-    fail "host Gid is '$(status_values "$text" Gid)', expected 1000"
-  for cap in CapInh CapPrm CapEff CapBnd CapAmb; do
-    value=$(status_values "$text" "$cap")
-    [ "$value" = "00000000000000c0" ] ||
-      fail "host $cap is '$value', expected exact 00000000000000c0 (CAP_SETUID+CAP_SETGID)"
+# A program of the server: its user in every id, no capability in any set, none to gain.
+# Usage: assert_plain_user <name> <uid:gid> <text of /proc/PID/status>
+assert_plain_user() {
+  for id in "Uid ${2%:*}" "Gid ${2#*:}"; do
+    want="${id#* }"
+    value=$(status_values "$3" "${id% *}")
+    [ "$value" = "$want $want $want $want" ] || fail "$1 has ${id% *} '$value', expected $want"
   done
+  for cap in CapInh CapPrm CapEff CapBnd CapAmb; do
+    value=$(status_values "$3" "$cap")
+    [ "$value" = 0000000000000000 ] || fail "$1 has $cap '$value', expected none"
+  done
+  value=$(status_values "$3" NoNewPrivs)
+  [ "$value" = 1 ] || fail "$1 has NoNewPrivs '$value', expected 1"
+}
+
+# The processes of a container, `<uid> <command line>` a line: root has s6's own and the script that
+# watches gpg-agent, and everything else is the server's user's.
+# Usage: assert_one_user <uid> <list>
+assert_one_user() {
+  others=$(printf '%s\n' "$2" | awk -v uid="$1" '
+    NF == 0 || $1 == uid { next }
+    $1 == 0 && ($2 ~ /^(\/package\/admin\/)?s6/ || $0 ~ /^ *0 +\/bin\/sh \.\/run gpg-agent$/ || $0 ~ /^ *0 +sleep 2$/) { next }
+    { print }')
+  [ -z "$others" ] || fail "processes that are neither s6's nor of the user $1: $others"
+  printf '%s\n' "$2" | grep -q "^ *$1 .*writer serve --vault" || fail "no writer serve of the user $1 in: $2"
 }
 
 # One `key=value` field of an agent probe line (written by the fake CLIs).
@@ -64,11 +80,24 @@ agent_field() {
   }'
 }
 
-# Every agent probe line: uid/gid 1000, capability sets zeroed, no_new_privs set, setuid(1001)
-# refused, /data/writer EACCES, the launcher actually executes, one SKILL.md actually reads and Git
-# works in the vault; OpenCode never sees the Claude token and at least one Claude probe saw it.
+# What an agent may reach on a server whose agents are `$1` (host.info's words). `closed` is what
+# holds everywhere but there: without a confinement the shell gate and the file rules are all there is.
+reach_of() {
+  case "$1" in
+    "confined (bubblewrap)" | "confined (Landlock)") echo "closed closed" ;;
+    "confined (Landlock, secret store reachable"*) echo "closed open" ;;
+    "not confined") echo "open open" ;;
+    *) fail "unknown confinement '$1'" ;;
+  esac
+}
+
+# Every agent probe line: the server's user, no capability, no_new_privs; the server's folders and
+# its secret bus as far as its confinement says; the launcher runs, one SKILL.md reads and Git works
+# in the vault; OpenCode never sees the Claude token and at least one Claude probe saw it.
+# Usage: assert_agent_reports <uid:gid> <confinement> <log>
 assert_agent_reports() {
-  log_text="$1"
+  reach=$(reach_of "$2")
+  log_text="$3"
   printf '%s\n' "$log_text" | grep -q '^name=' || fail "no agent probes ran"
   printf '%s\n' "$log_text" | grep -q '^name=opencode ' || fail "the OpenCode probe did not run"
   nl='
@@ -87,25 +116,12 @@ assert_agent_reports() {
     esac
     case "$line" in name=*) ;; *) continue ;; esac
     name=$(agent_field "$line" name)
-    [ "$(agent_field "$line" uid)" = "1000" ] || fail "$name ran as uid $(agent_field "$line" uid), expected 1000"
-    [ "$(agent_field "$line" gid)" = "1000" ] || fail "$name ran as gid $(agent_field "$line" gid), expected 1000"
-    for cap in inh prm eff amb; do
-      value=$(agent_field "$line" "$cap")
-      [ "$value" = "0000000000000000" ] ||
-        fail "$name $cap is '$value', expected zero after exec"
+    for want in "uid=${1%:*}" "gid=${1#*:}" inh=0000000000000000 prm=0000000000000000 \
+      eff=0000000000000000 amb=0000000000000000 nnp=1 "folders=${reach% *}" "bus=${reach#* }" \
+      memory=closed launcher=ok skills=ok git=ok; do
+      [ "$(agent_field "$line" "${want%%=*}")" = "${want#*=}" ] ||
+        fail "$name has ${want%%=*} '$(agent_field "$line" "${want%%=*}")', expected ${want#*=} ($2)"
     done
-    [ "$(agent_field "$line" nnp)" = "1" ] ||
-      fail "$name NoNewPrivs is '$(agent_field "$line" nnp)', expected 1"
-    [ "$(agent_field "$line" setuid)" = "EPERM" ] ||
-      fail "$name setuid(1001) probe returned '$(agent_field "$line" setuid)', expected EPERM"
-    [ "$(agent_field "$line" eacces)" = "EACCES" ] ||
-      fail "$name /data/writer probe returned '$(agent_field "$line" eacces)', expected EACCES"
-    [ "$(agent_field "$line" launcher)" = "ok" ] ||
-      fail "$name could not execute $LAUNCHER"
-    [ "$(agent_field "$line" skills)" = "ok" ] ||
-      fail "$name could not read a SKILL.md under /data/agents/skills"
-    [ "$(agent_field "$line" git)" = "ok" ] ||
-      fail "$name could not run git status in /data/vault"
     case "$name" in
       claude) ;;
       opencode)
@@ -117,12 +133,14 @@ assert_agent_reports() {
   done
   printf '%s\n' "$log_text" | grep -q '^name=claude .*claude_token=present' ||
     fail "Claude's probe never received the stored token"
-  ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
+  ok "agents, $2: the server's folders ${reach% *}, its secret bus ${reach#* }; no capability; launcher, skills and Git"
 }
 
-# The `writer` command Writer gives its agents (`cli_launcher::folder`): a link the host makes in the
-# folder they read and never write. The one in /data/agents/bin is the agents' own (entrypoint.sh).
+# The `writer` command Writer gives its agents (`cli_launcher::folder`), in the folder their
+# confinement shows them read-only. The one in /data/agents/bin is for a shell Writer did not start.
 LAUNCHER=/data/agents/shared/bin/writer
+# The login the checks store: no file of a server may hold it as it is.
+export STORED=sk-ant-container-verify-login
 
 # The launcher, skills and Git probe the fake agent CLIs run inside the container, and --self-check
 # exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>
@@ -239,15 +257,13 @@ assert_programs() {
   fi
 }
 
-# The programs of an image that is not running. HOME is a folder of the run: the users' own homes
-# are made by the entrypoint.
+# The programs of an image that is not running, as `nobody`: the server's account is made at a start,
+# and ssh refuses a user with no account. HOME is a folder of the run.
 verify_programs() {
-  for uid in 1000 1001; do
-    line=$(docker run --rm --user "$uid:1000" -e HOME=/tmp --entrypoint sh "$1" -c "$(programs_probe)") ||
-      fail "the programs could not be checked as uid $uid"
-    assert_programs "$uid" "$line"
-  done
-  ok "uv, its Python and the OpenSSH client work for both users, and neither can change uv or Python"
+  line=$(docker run --rm --user nobody -e HOME=/tmp --entrypoint sh "$1" -c "$(programs_probe)") ||
+    fail "the programs could not be checked"
+  assert_programs 65534 "$line"
+  ok "uv, its Python and the OpenSSH client work for an ordinary user, who cannot change uv or Python"
 }
 
 # The zone the container runs in and one whose name only tzdata-legacy has. Both are west of UTC
@@ -266,34 +282,51 @@ assert_zone() {
 
 # The head of every fake agent CLI: `probe <name>` appends one line of what this spawn is and may do.
 fake_head() {
-  printf '#!/bin/sh\nLAUNCHER=%s\n%s\n' "$LAUNCHER" "$PROBE_FN"
+  # in two parts, so that a search for the login does not find this script
+  printf '#!/bin/sh\nLAUNCHER=%s\nSTORED=%s""%s\n%s\n' "$LAUNCHER" "${STORED%-*}" "-${STORED##*-}" "$PROBE_FN"
   cat <<'PROBE'
 LOG=/data/vault/agent-probe.log
 status_field() { sed -n "s/^$1:[[:space:]]*//p" /proc/self/status; }
 probe() {
   name="$1"
-  setuid=$(python3 -c 'import os
-try:
-    os.setuid(1001)
-    print("OK")
-except PermissionError:
-    print("EPERM")
-except Exception:
-    print("ERR")' 2>/dev/null)
-  eacces=$(python3 -c 'import os
-try:
-    os.listdir("/data/writer")
-    print("OK")
-except PermissionError:
-    print("EACCES")
-except Exception:
-    print("ERR")' 2>/dev/null)
+  found=$(python3 -c 'import os, socket
+def reads(path):
+    try:
+        os.listdir(path)
+        return True
+    except OSError:
+        return False
+folders = any(map(reads, ["/data/writer", "/data/pass", "/run/writer"]))
+# every bus there is, by the names the kernel tells everybody; the abstract ones start with @
+bus = False
+with open("/proc/net/unix") as names:
+    heard = {line.split()[7] for line in names if len(line.split()) > 7}
+for name in heard | {"/run/writer/bus"}:
+    if name.startswith("@writer-secrets-") or name == "/run/writer/bus":
+        try:
+            socket.socket(socket.AF_UNIX).connect(name.replace("@", "\0", 1))
+            bus = True
+        except OSError:
+            pass
+memory = False
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            # the start of it: this very program has every word of it further on
+            if not f.read().startswith(b"writer\0serve\0--vault"):
+                continue
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            memory = memory or bool(f.read())
+    except OSError:
+        pass
+say = lambda found: "open" if found else "closed"
+print(f"folders={say(folders)} bus={say(bus)} memory={say(memory)}")' 2>/dev/null)
   probe_agent_artifacts "$LAUNCHER" /data/agents/skills /data/vault
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
-  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s setuid=%s eacces=%s launcher=%s skills=%s git=%s claude_token=%s\n' \
+  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s %s launcher=%s skills=%s git=%s claude_token=%s\n' \
     "$name" "$(id -u)" "$(id -g)" "$(status_field CapInh)" "$(status_field CapPrm)" "$(status_field CapEff)" \
-    "$(status_field CapAmb)" "$(status_field NoNewPrivs)" "$setuid" "$eacces" "$launcher" "$skills" "$git" "$token" >> "$LOG"
+    "$(status_field CapAmb)" "$(status_field NoNewPrivs)" "$found" "$launcher" "$skills" "$git" "$token" >> "$LOG"
 }
 # What a vendor updater does: the program is replaced by a changed one.
 update_self() {
@@ -309,7 +342,7 @@ probe claude
 if [ "${1:-}" = "install" ]; then
   update_self
 elif [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  if [ "${CLAUDE_CODE_OAUTH_TOKEN:-}" = "sk-ant-container-verify-token" ]; then
+  if [ "${CLAUDE_CODE_OAUTH_TOKEN:-}" = "$STORED" ]; then
     echo '{"loggedIn":true,"authMethod":"apiKey"}'
   else
     echo '{"loggedIn":false,"authMethod":"none"}'
@@ -337,90 +370,88 @@ OPENCODE
 }
 
 # A `curl` that answers the vendor's install script: it puts the program `$1` under the agent's own
-# home, behind a folder only the agent may enter, as the real installers do.
+# home, as the real installers do.
 fake_curl() {
   cat <<CURL
 #!/bin/sh
 cat <<'INSTALL'
 mkdir -p "\$HOME/.local/bin"
-chmod 0700 "\$HOME/.local"
 cp "$1" "\$HOME/.local/bin/claude"
 chmod 0755 "\$HOME/.local/bin/claude"
 INSTALL
 CURL
 }
 
-# The skills bundle holds no group/other-writable entry and only 0644 files / 0755 dirs.
-# Usage: assert_skills_modes <dir> [runner...] (`host_exec` as runner checks inside the container).
-assert_skills_modes() {
-  skills_dir="$1"
-  shift
-  skills_writable=$("$@" find "$skills_dir" \( -perm -020 -o -perm -002 \))
-  [ -z "$skills_writable" ] || fail "skills bundle entries are group/other-writable: $skills_writable"
-  skills_wrong_modes=$("$@" find "$skills_dir" -type f ! -perm 0644; "$@" find "$skills_dir" -type d ! -perm 0755)
-  [ -z "$skills_wrong_modes" ] || fail "skills bundle modes differ from 0644 files / 0755 dirs: $skills_wrong_modes"
-}
-
-# What the agent reads and never changes: 0750 folders, files 0640 or (a program) 0750, so nothing is
-# writable by its group or open to anyone else. `assert_shared_modes <dir> [command prefix...]`.
-assert_shared_modes() {
-  shared_dir="$1"
-  shift
-  shared_wrong_modes=$("$@" find "$shared_dir" -type f ! -perm 0640 ! -perm 0750; "$@" find "$shared_dir" -type d ! -perm 0750)
-  [ -z "$shared_wrong_modes" ] || fail "shared folder modes differ from 0640/0750 files / 0750 dirs: $shared_wrong_modes"
-}
-
 if [ "${1:-}" = "--self-check" ]; then
-  good_host='Name:	writer
-Uid:	1001	1001	1001	1001
-Gid:	1000	1000	1000	1000
-CapInh:	00000000000000c0
-CapPrm:	00000000000000c0
-CapEff:	00000000000000c0
-CapBnd:	00000000000000c0
-CapAmb:	00000000000000c0'
-  assert_host_status "$good_host"
-  if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^Uid:.*/Uid:\t1000\t1000\t1000\t1000/')") 2>/dev/null; then
-    fail "self-check: a wrong host uid passed"
-  fi
-  if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^CapEff:.*/CapEff:\t0000000000000000/')") 2>/dev/null; then
-    fail "self-check: a wrong host CapEff passed"
-  fi
-  if (assert_host_status "$(printf '%s\n' "$good_host" | sed 's/^CapBnd:.*/CapBnd:\t0000000000000000/')") 2>/dev/null; then
-    fail "self-check: a wrong host CapBnd passed"
-  fi
-  good_claude='name=claude uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 nnp=1 setuid=EPERM eacces=EACCES launcher=ok skills=ok git=ok claude_token=present'
-  good_opencode='name=opencode uid=1000 gid=1000 inh=0000000000000000 prm=0000000000000000 eff=0000000000000000 amb=0000000000000000 nnp=1 setuid=EPERM eacces=EACCES launcher=ok skills=ok git=ok claude_token=absent'
+  tab=$(printf '\t')
+  good_status="Name:${tab}writer
+Uid:${tab}1500${tab}1500${tab}1500${tab}1500
+Gid:${tab}1600${tab}1600${tab}1600${tab}1600
+NoNewPrivs:${tab}1"
+  for cap in CapInh CapPrm CapEff CapBnd CapAmb; do
+    good_status="$good_status
+$cap:${tab}0000000000000000"
+  done
+  assert_plain_user writer 1500:1600 "$good_status"
+  for edit in 's/^Uid:.*/Uid:\t0\t0\t0\t0/' 's/^Gid:.*/Gid:\t0\t0\t0\t0/' 's/^NoNewPrivs:.*/NoNewPrivs:\t0/' \
+    's/^CapEff:.*/CapEff:\t00000000000000c0/' 's/^CapBnd:.*/CapBnd:\t00000000000000c0/'; do
+    # a tab in the replacement of `sed` is not the same everywhere
+    edit=$(printf '%s' "$edit" | awk -v t="$tab" '{ gsub(/\\t/, t); print }')
+    if (assert_plain_user writer 1500:1600 "$(printf '%s\n' "$good_status" | sed "$edit")") 2>/dev/null; then
+      fail "self-check: broken status fixture '$edit' passed"
+    fi
+  done
+  good_list='    0 /package/admin/s6/command/s6-svscan -d4 -- /run/service
+    0 s6-supervise writer
+    0 /bin/sh ./run gpg-agent
+    0 sleep 2
+ 1500 gpg-agent --daemon --quiet
+ 1500 writer serve --vault /data/vault --data-dir /data/writer'
+  assert_one_user 1500 "$good_list"
+  for extra in '    0 git status' ' 1000 node agent.js' '    0 /bin/sh ./run writer' '    0 sleep 200'; do
+    if (assert_one_user 1500 "$good_list
+$extra") 2>/dev/null; then
+      fail "self-check: the process '$extra' passed"
+    fi
+  done
+  if (assert_one_user 1600 "$good_list") 2>/dev/null; then fail "self-check: processes of another user passed"; fi
+  none=0000000000000000
+  good_claude="name=claude uid=1500 gid=1600 inh=$none prm=$none eff=$none amb=$none nnp=1 folders=closed bus=closed memory=closed launcher=ok skills=ok git=ok claude_token=present"
+  good_opencode="name=opencode ${good_claude#name=claude }"
+  good_opencode="${good_opencode%present}absent"
   good_log="$good_claude
 $good_opencode"
-  assert_agent_reports "$good_log" >/dev/null
+  for how in "confined (bubblewrap)" "confined (Landlock)"; do
+    assert_agent_reports 1500:1600 "$how" "$good_log" >/dev/null
+  done
   broken_agent() {
     printf '%s\n%s\n' "$(printf '%s\n' "$good_claude" | sed "$1")" "$good_opencode"
   }
-  for edit in \
-    's/uid=1000/uid=1001/' \
-    's/gid=1000/gid=0/' \
-    's/eff=0000000000000000/eff=00000000000000c0/' \
-    's/amb=0000000000000000/amb=00000000000000c0/' \
-    's/nnp=1/nnp=0/' \
-    's/setuid=EPERM/setuid=OK/' \
-    's/eacces=EACCES/eacces=OK/' \
-    's/launcher=ok/launcher=FAIL/' \
-    's/skills=ok/skills=FAIL/' \
-    's/git=ok/git=FAIL/'; do
-    if (assert_agent_reports "$(broken_agent "$edit")") 2>/dev/null; then
+  for edit in 's/uid=1500/uid=1000/' 's/gid=1600/gid=0/' 's/eff=0000000000000000/eff=00000000000000c0/' \
+    's/amb=0000000000000000/amb=00000000000000c0/' 's/nnp=1/nnp=0/' 's/folders=closed/folders=open/' \
+    's/bus=closed/bus=open/' 's/memory=closed/memory=open/' 's/memory=closed/memory=/' \
+    's/launcher=ok/launcher=FAIL/' 's/skills=ok/skills=FAIL/' 's/git=ok/git=FAIL/'; do
+    if (assert_agent_reports 1500:1600 "confined (Landlock)" "$(broken_agent "$edit")") >/dev/null 2>&1; then
       fail "self-check: broken agent fixture '$edit' passed"
     fi
   done
-  if (assert_agent_reports "$(printf '%s\n%s\n' "$good_claude" "$(printf '%s\n' "$good_opencode" | sed 's/claude_token=absent/claude_token=present/')")") 2>/dev/null; then
+  # what a server says of its agents is held against what they reach
+  open_bus=$(printf '%s\n' "$good_log" | sed 's/bus=closed/bus=open/')
+  assert_agent_reports 1500:1600 "confined (Landlock, secret store reachable: kernel older than 6.12)" "$open_bus" >/dev/null
+  assert_agent_reports 1500:1600 "not confined" "$(printf '%s\n' "$open_bus" | sed 's/folders=closed/folders=open/')" >/dev/null
+  for how in "not confined" "confined (Landlock, secret store reachable: kernel older than 6.12)" "" "confined"; do
+    if (assert_agent_reports 1500:1600 "$how" "$good_log") >/dev/null 2>&1; then
+      fail "self-check: a server that says '$how' of confined agents passed"
+    fi
+  done
+  if (assert_agent_reports 1500:1600 "confined (Landlock)" "$(printf '%s\n' "$good_log" | sed 's/token=absent/token=present/')") >/dev/null 2>&1; then
     fail "self-check: OpenCode receiving the Claude token passed"
   fi
-  if (assert_agent_reports "$(printf '%s\n' "$good_opencode")") 2>/dev/null; then
-    fail "self-check: a log without a Claude token probe passed"
-  fi
-  if (assert_agent_reports "$(printf '%s\n' "$good_claude")") 2>/dev/null; then
-    fail "self-check: a log without an OpenCode probe passed"
-  fi
+  for only in "$good_opencode" "$good_claude"; do
+    if (assert_agent_reports 1500:1600 "confined (Landlock)" "$only") >/dev/null 2>&1; then
+      fail "self-check: a log of one agent only passed"
+    fi
+  done
   assert_zone "$ZONE" -0500
   assert_zone "$ZONE" -0400
   for offset in +0000 -0000 ''; do
@@ -462,64 +493,14 @@ $good_opencode"
   if is_uuid "$got"writer-server 2>/dev/null; then
     fail "self-check: a concatenated device-id passed the uuid check"
   fi
-  skills_tmp=$(mktemp -d)
   probe_tmp=$(mktemp -d)
   hang_tmp=
   self_check_cleanup() {
     # a check that fails while its folders are read-only leaves them behind otherwise
     chmod -R u+w "$probe_tmp"
-    rm -rf "$skills_tmp" "$probe_tmp" ${hang_tmp:+"$hang_tmp"}
+    rm -rf "$probe_tmp" ${hang_tmp:+"$hang_tmp"}
   }
   trap self_check_cleanup EXIT INT TERM
-  mkdir -p "$skills_tmp/sub"
-  printf 'skill\n' > "$skills_tmp/SKILL.md"
-  chmod 0755 "$skills_tmp" "$skills_tmp/sub"
-  chmod 0644 "$skills_tmp/SKILL.md"
-  assert_skills_modes "$skills_tmp"
-  chmod 0664 "$skills_tmp/SKILL.md"
-  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
-    fail "self-check: a group-writable skills file passed"
-  fi
-  chmod 0644 "$skills_tmp/SKILL.md"
-  chmod 0775 "$skills_tmp/sub"
-  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
-    fail "self-check: a group-writable skills dir passed"
-  fi
-  chmod 0755 "$skills_tmp/sub"
-  chmod 0600 "$skills_tmp/SKILL.md"
-  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
-    fail "self-check: a wrong-mode skills file passed"
-  fi
-  chmod 0644 "$skills_tmp/SKILL.md"
-  chmod 0750 "$skills_tmp/sub"
-  if (assert_skills_modes "$skills_tmp") 2>/dev/null; then
-    fail "self-check: a wrong-mode skills dir passed"
-  fi
-  chmod 0755 "$skills_tmp/sub"
-  assert_skills_modes "$skills_tmp"
-  shared_tmp="$skills_tmp/shared"
-  mkdir -p "$shared_tmp/bin"
-  printf 'rules\n' > "$shared_tmp/rules.json"
-  printf '#!/bin/sh\n' > "$shared_tmp/bin/shell"
-  chmod 0750 "$shared_tmp" "$shared_tmp/bin" "$shared_tmp/bin/shell"
-  chmod 0640 "$shared_tmp/rules.json"
-  assert_shared_modes "$shared_tmp"
-  while read -r mode back name; do
-    chmod "$mode" "$shared_tmp/$name"
-    if (assert_shared_modes "$shared_tmp") 2>/dev/null; then
-      fail "self-check: a shared $name of mode $mode passed"
-    fi
-    chmod "$back" "$shared_tmp/$name"
-  done <<'MODES'
-0660 0640 rules.json
-0644 0640 rules.json
-0600 0640 rules.json
-0770 0750 bin
-0755 0750 bin
-0700 0750 bin
-0755 0750 bin/shell
-MODES
-  assert_shared_modes "$shared_tmp"
   # L7: the probe the fake agent CLIs run (`$PROBE_FN`, written into both scripts) executes the
   # target (a crashing or non-executable target fails) and reads one SKILL.md (an unreadable or
   # missing one fails). The fixtures call the exact snippet written into the container scripts.
@@ -593,7 +574,7 @@ FAKE
     *) fail "self-check: programs that cannot start, in a folder the user can write, passed the probe" ;;
   esac
   # The fakes are valid scripts, and the fake installer leaves the program where the vendors do:
-  # under HOME, behind a folder of its owner only.
+  # under HOME.
   fake_claude > "$probe_tmp/claude.fake"
   fake_opencode > "$probe_tmp/opencode.fake"
   fake_curl "$probe_tmp/claude.fake" > "$probe_tmp/curl.fake"
@@ -603,8 +584,6 @@ FAKE
   mkdir "$probe_tmp/home"
   sh "$probe_tmp/curl.fake" | HOME="$probe_tmp/home" sh
   [ -x "$probe_tmp/home/.local/bin/claude" ] || fail "self-check: the fake installer placed no program"
-  [ -n "$(find "$probe_tmp/home/.local" -prune -perm 0700)" ] ||
-    fail "self-check: the fake installer left its folder open to the host"
   # B2 fixture: a pid that is gone passes the hang-clear check; a live pid fails it.
   hang_tmp=$(mktemp -d)
   sh -c 'echo $$ > "'"$hang_tmp"'/hang.pid"'
@@ -623,51 +602,78 @@ FAKE
 fi
 
 programs_only=0
-if [ "${1:-}" = "--programs" ]; then
-  programs_only=1
-  shift
-  [ -n "${1:-}" ] || fail "--programs needs an image"
-fi
+old_image=
+case "${1:-}" in
+  --programs)
+    programs_only=1
+    shift
+    ;;
+  --update-from)
+    [ -n "${2:-}" ] || fail "--update-from needs the old image and the new one"
+    old_image=$2
+    shift 2
+    ;;
+esac
+[ "$programs_only$old_image" = 0 ] || [ -n "${1:-}" ] || fail "an image is missing"
 image="${1:-writer-server:test}"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v docker >/dev/null 2>&1 || fail "docker is required"
 docker info >/dev/null 2>&1 || fail "no reachable Docker daemon"
 
-verify_programs "$image"
+if [ -z "$old_image" ]; then verify_programs "$image"; fi
 if [ "$programs_only" = 1 ]; then exit 0; fi
 
 tmp=$(mktemp -d)
 container=""
+data="writer-verify-data-$$"
+vault="writer-verify-vault-$$"
 cleanup() {
   if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
-  if [ -d "$tmp" ]; then
-    docker run --rm --entrypoint sh -v "$tmp:/cleanup" "$image" -c 'rm -rf /cleanup/*' >/dev/null 2>&1 || true
-  fi
-  rm -rf "$tmp" 2>/dev/null || true
+  docker volume rm -f "$data" "$vault" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
 }
 trap cleanup EXIT
-mkdir -p "$tmp/vault" "$tmp/data"
-# The vault is somebody else's folder: a uid that is neither container identity (a CI runner's own
-# uid is 1001, which would hide a chown to writer-host).
-docker run --rm --entrypoint sh -v "$tmp/vault:/vault" "$image" \
-  -c 'chown 12345:12345 /vault && chmod 0755 /vault' >/dev/null
+docker volume create "$data" >/dev/null
+docker volume create "$vault" >/dev/null
 
+# Usage: in_volumes <command>: as root, with both volumes and no server.
+in_volumes() {
+  docker run --rm --entrypoint sh -v "$data:/data" -v "$vault:/data/vault" "$image" -c "$1"
+}
+
+# Usage: start_container <name> <image> [option of docker run...]
 start_container() {
   container="writer-verify-$$-$1"
-  docker run -d \
-    --name "$container" \
-    --hostname writer-server \
-    -e TZ="$ZONE" \
-    -p 127.0.0.1::8443 \
-    -v "$tmp/vault:/data/vault" \
-    -v "$tmp/data:/data/writer" \
-    "$image" >/dev/null
+  run_image=$2
+  shift 2
+  # shellcheck disable=SC2086 -- several options on one line
+  docker run -d --name "$container" --hostname writer-server --tmpfs /run:exec -e TZ="$ZONE" \
+    -p 127.0.0.1::8443 -v "$data:/data" -v "$vault:/data/vault" ${WRITER_VERIFY_RUN:-} "$@" "$run_image" >/dev/null
+}
+
+stop_container() {
+  docker rm -f "$container" >/dev/null
+  container=""
+}
+
+host_exec() {
+  docker exec --user writer-host:writer-agent "$container" "$@"
+}
+
+# The processes of the container, `<uid> <command line>` a line, from its own /proc: `docker top` runs
+# the `ps` of Docker's machine, whose options are not the same everywhere.
+processes() {
+  host_exec sh -c 'exec 2>/dev/null
+  for p in /proc/[0-9]*; do
+    args=$(tr "\0\n" "  " 2>/dev/null < "$p/cmdline") || continue
+    uid=$(sed -n "s/^Uid:[[:space:]]*\([0-9]*\).*/\1/p" "$p/status" 2>/dev/null)
+    if [ -n "$args" ] && [ -n "$uid" ]; then printf "%s %s\n" "$uid" "${args% }"; fi
+  done'
 }
 
 wait_healthy() {
   tries=0
-  until docker exec --user writer-host:writer-agent "$container" \
-    writer serve health --data-dir /data/writer >/dev/null 2>&1; do
+  until host_exec writer serve health --data-dir /data/writer >/dev/null 2>&1; do
     tries=$((tries + 1))
     if [ "$tries" -ge 90 ]; then
       docker logs "$container" >&2 || true
@@ -677,157 +683,15 @@ wait_healthy() {
   done
 }
 
-# The host's launcher, as it is made and again after the entrypoint went over the folder: a link of
-# the host's in a folder of the host's, to a program of root's, that the agent runs and cannot change.
-assert_launcher() {
-  tries=0
-  until agent_exec "$LAUNCHER" --version >/dev/null 2>&1; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge 30 ]; then
-      host_exec ls -la "$(dirname "$LAUNCHER")" >&2 || true
-      fail "$LAUNCHER could not be executed by writer-agent"
-    fi
-    sleep 1
-  done
-  [ "$(agent_exec "$LAUNCHER" --version)" = "$(host_exec writer --version)" ] ||
-    fail "$LAUNCHER is not the host's own version"
-  launcher_dir=$(host_exec stat -c '%F %u %g %a' "$(dirname "$LAUNCHER")")
-  [ "$launcher_dir" = "directory 1001 1000 750" ] || fail "the launcher's folder is '$launcher_dir'"
-  launcher_link=$(host_exec stat -c '%F %u %g' "$LAUNCHER")
-  [ "$launcher_link" = "symbolic link 1001 1000" ] || fail "the launcher is '$launcher_link'"
-  launcher_target=$(host_exec readlink -f "$LAUNCHER")
-  [ "$launcher_target" = /usr/local/bin/writer-desktop ] || fail "the launcher leads to '$launcher_target'"
-  launcher_program=$(host_exec stat -c '%u %g %a' "$launcher_target")
-  [ "$launcher_program" = "0 0 755" ] || fail "the launcher's program is '$launcher_program'"
-  for change in "rm -f $LAUNCHER" "ln -sfn /bin/true $LAUNCHER" "mv $LAUNCHER $LAUNCHER.old" \
-    "echo x > $LAUNCHER" "echo x > $(dirname "$LAUNCHER")/new" "chmod 0777 $(dirname "$LAUNCHER")"; do
-    if agent_exec sh -c "$change" 2>/dev/null; then
-      fail "writer-agent could change the launcher: $change"
-    fi
-  done
-}
-
-host_exec() {
-  docker exec --user writer-host:writer-agent "$container" "$@"
-}
-
-agent_exec() {
-  docker exec --user writer-agent:writer-agent "$container" "$@"
-}
-
-# ----- first container: privilege boundary, layout, pairing, agent spawns, control -----
-start_container one
-wait_healthy
-echo "container healthy: $container"
-
-# 1. The host process identity and exact capability sets.
-host_status=$(host_exec cat /proc/1/status)
-assert_host_status "$host_status"
-host_id_line=$(host_exec id)
-printf '%s\n' "$host_id_line" | grep -q 'uid=1001(writer-host) gid=1000(writer-agent)' ||
-  fail "host process id is '$host_id_line'"
-ok "host process: uid 1001, gid 1000, exact CAP_SETUID+CAP_SETGID sets"
-
-# The zone the desktop passes is known to the image, an older name too.
-assert_zone "$ZONE" "$(host_exec date +%z)"
-assert_zone "$OLD_ZONE" "$(host_exec env TZ="$OLD_ZONE" date +%z)"
-ok "the container runs in the zone it was given"
-
-# 2. No file capabilities anywhere in the shipped binaries or agent directory.
-if ! caps=$(host_exec getcap -r /usr/local/bin /data/agents); then
-  fail "getcap failed"
-fi
-[ -z "$caps" ] || fail "file capabilities present: $caps"
-ok "no file capabilities on writer binaries or /data/agents"
-
-# 3. The vault is shared group-writable; later the vault script re-checks after a fresh run.
-[ "$(host_exec stat -c '%u %g %a' /data/writer)" = "1001 1000 700" ] ||
-  fail "/data/writer ownership/mode is $(host_exec stat -c '%u %g %a' /data/writer)"
-[ "$(host_exec stat -c '%u %g %a' /data/vault)" = "12345 1000 775" ] ||
-  fail "/data/vault ownership/mode is $(host_exec stat -c '%u %g %a' /data/vault)"
-[ "$(host_exec stat -c '%u %g %a' /data/agents/bin)" = "1000 1000 775" ] ||
-  fail "/data/agents/bin ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/bin)"
-[ "$(host_exec stat -c '%u %g %a' /data/agents/skills)" = "1001 1000 755" ] ||
-  fail "/data/agents/skills ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/skills)"
-[ "$(host_exec stat -c '%u %g %a' /data/agents/shared)" = "1001 1000 750" ] ||
-  fail "/data/agents/shared ownership/mode is $(host_exec stat -c '%u %g %a' /data/agents/shared)"
-ok "/data layout: host 0700, vault owner kept and group-writable, agent bin 0775, skills 0755, shared 0750"
-
-# 4. /data/writer is untraversable by writer-agent (EACCES, not just an absent file).
-if out=$(agent_exec sh -c 'ls /data/writer' 2>&1); then
-  fail "writer-agent can list /data/writer"
-fi
-printf '%s\n' "$out" | grep -qi 'permission denied' ||
-  fail "expected EACCES listing /data/writer as writer-agent, got: $out"
-ok "/data/writer returns EACCES to writer-agent"
-
-# 5. The skills bundle is written for the agent uid and the launcher resolves.
-tries=0
-until agent_exec sh -c 'f=$(find /data/agents/skills -name SKILL.md -print -quit); [ -n "$f" ] && head -c 1 "$f" >/dev/null 2>&1' >/dev/null 2>&1; do
-  tries=$((tries + 1))
-  if [ "$tries" -ge 30 ]; then fail "the skills bundle never became readable by writer-agent"; fi
-  sleep 1
-done
-assert_launcher
-assert_skills_modes /data/agents/skills host_exec
-ok "agent can read a bundled SKILL.md and run $LAUNCHER, and changes neither (skills 0755/0644)"
-
-# 5b. What the host writes in the shared folder, the agent reads and cannot change.
-host_exec sh -c 'umask 0027 && echo rules > /data/agents/shared/verify.json'
-[ "$(agent_exec cat /data/agents/shared/verify.json)" = "rules" ] ||
-  fail "writer-agent cannot read a file of /data/agents/shared"
-for change in 'echo x >> /data/agents/shared/verify.json' 'rm -f /data/agents/shared/verify.json' \
-  'echo x > /data/agents/shared/new.json' 'chmod 0777 /data/agents/shared'; do
-  if agent_exec sh -c "$change" 2>/dev/null; then
-    fail "writer-agent could change /data/agents/shared: $change"
-  fi
-done
-agent_exec sh -c 'head -c 1 /data/agents/shared/host-settings.json >/dev/null' ||
-  fail "writer-agent cannot read the server's settings in /data/agents/shared"
-assert_shared_modes /data/agents/shared host_exec
-host_exec rm -f /data/agents/shared/verify.json
-ok "agent reads /data/agents/shared and changes nothing in it"
-
-# 5c. The agent's own uv folders: a cache and a tool folder it can write, the programs on its PATH.
-[ "$(agent_exec uv tool dir --bin)" = "/data/agents/bin" ] || fail "uv would put its programs off the agent's PATH"
-agent_exec sh -c 'uv run --offline --no-project python -c "print(1)" >/dev/null && [ -w "$(uv cache dir)" ]' ||
-  fail "the agent cannot use uv with its own home"
-ok "uv keeps its cache and its programs in the agent's own folders"
-
-# 6. Fake agent CLIs record identity/caps/setuid/EACCES/launcher/skills/Git/token for every spawn.
-# OpenCode is there from the start; Claude is installed over the control channel (step 8) by the
-# vendor script of a fake `curl`, so the host must find a program it cannot see itself.
-put_agent_file() {
-  docker exec -i --user writer-agent:writer-agent "$container" sh -c 'cat > "$1" && chmod 0755 "$1"' sh "$1"
-}
-host_exec git init -q /data/vault || fail "the vault could not be made a Git repository"
-if agent_exec git -C /data/vault status >/dev/null 2>&1; then
-  fail "Git accepts the vault without the pinned safe.directory: this check proves nothing"
-fi
-fake_opencode | put_agent_file /data/agents/bin/opencode
-fake_claude | put_agent_file /data/agents/bin/claude.fake
-fake_curl /data/agents/bin/claude.fake | put_agent_file /data/agents/bin/curl
-host_exec sh -c '[ ! -u "$(command -v bwrap)" ]' ||
-  fail "bubblewrap is setuid: it stops working under no_new_privs, which every agent child has"
-
-# 7. Pairing: pairing.json is owned by the serving uid (1001:1000, 0600).
-pair_line=$(host_exec writer serve pair --data-dir /data/writer)
-host_id=$(printf '%s\n' "$pair_line" | awk '{print $1}')
-pin=$(printf '%s\n' "$pair_line" | awk '{print $2}')
-code=$(printf '%s\n' "$pair_line" | awk '{print $3}')
-[ -n "$host_id" ] && [ -n "$pin" ] && [ -n "$code" ] || fail "writer serve pair printed '$pair_line'"
-pair_stat=$(host_exec stat -c '%u %g %a' /data/writer/control/pairing.json)
-[ "$pair_stat" = "1001 1000 600" ] || fail "pairing.json is '$pair_stat', expected 1001 1000 600"
-ok "pairing file owned 1001:1000 mode 0600"
-
-# 8. Drive the real control channel: host.info probes, credentials.put (import), status,
-# agents.update and agents.install all spawn agent children through the host identity seam.
 cat > "$tmp/control.py" <<'PY'
 import hashlib
 import socket
 import ssl
 import struct
+import os
 import sys
+
+STORED = os.environ["STORED"]
 
 
 def pack(value):
@@ -1064,10 +928,15 @@ def main():
     if mode == "hang":
         print("HANG_OK")
         return
-    if mode == "token":
-        print("TOKEN_OK")
-        return
     agents = {a["backend"]: a for a in info.get("agents", [])}
+    if mode == "login":
+        # the fake program looks at the stored login it is given
+        if agents.get("claude", {}).get("ok") is not True:
+            raise RuntimeError(f"the stored login is not there: {agents}")
+        print("LOGIN_OK")
+        return
+    # an older server does not say how its agents are kept from its own folders
+    print("CONFINEMENT=" + str(info.get("confinement")))
     if agents.get("claude", {}).get("installed"):
         raise RuntimeError(f"claude is there before its install: {agents}")
     fresh = call(conn, 10, "agents.install", {"backend": "claude"})
@@ -1083,7 +952,7 @@ def main():
     call(conn, 2, "credentials.put", {
         "backend": "claude",
         "kind": "oauth-token",
-        "value": "sk-ant-container-verify-token",
+        "value": STORED,
     })
     info = call(conn, 3, "host.info", {})
     claude = [a for a in info.get("agents", []) if a["backend"] == "claude"][0]
@@ -1111,71 +980,246 @@ def main():
 main()
 PY
 
-mapped=$(docker port "$container" 8443/tcp | head -1)
-port="${mapped##*:}"
-if ! python3 "$tmp/control.py" "$pin" "$port" pair "$code" "$host_id" > "$tmp/control.out"; then
-  fail "the control-channel verification failed"
-fi
-grep -q '^CONTROL_OK$' "$tmp/control.out" || fail "control verification did not complete"
-token=$(sed -n 's/^ISSUED_TOKEN=//p' "$tmp/control.out")
-[ -n "$token" ] || fail "pairing issued no device token"
-ok "control channel: probes, credentials.put import, credentials.status, agents.update/install"
+# Usage: control <pin> <mode> <pair code or token> [host id] [device id]: its output is in control.out.
+control() {
+  mapped=$(docker port "$container" 8443/tcp | head -1)
+  pin_=$1
+  shift
+  python3 "$tmp/control.py" "$pin_" "${mapped##*:}" "$@" > "$tmp/control.out" || fail "the control channel failed ($1)"
+  grep -q '_OK$' "$tmp/control.out" || fail "the control channel did not answer ($1)"
+}
 
-# 9. Every agent spawn (probes, install/update, auth import) kept the uid split, cleared all
-# capability sets, failed setuid(1001), got EACCES on /data/writer and never leaked the Claude token.
-probe_log=$(host_exec cat /data/vault/agent-probe.log)
-assert_agent_reports "$probe_log"
+put_file() {
+  docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > "$1" && chmod 0755 "$1"' sh "$1"
+}
 
-# 9b. B2: a hanging agent CLI must be killed by the host (the host uid has no CAP_KILL; the
-# signal goes from a short-lived helper that took the agent uid). `host.info` returns on its
-# probe timeout and the hanging process is gone.
-agent_exec sh -c 'rm -f /data/agents/bin/opencode; printf "#!/bin/sh\necho \$\$ > /data/vault/hang.pid\nsleep 120\n" > /data/agents/bin/opencode; chmod 0755 /data/agents/bin/opencode'
-if ! python3 "$tmp/control.py" "$pin" "$port" hang "$token" "$host_id" > "$tmp/hang.out"; then
-  fail "host.info did not return while an agent CLI hung"
+# What the desktop gives a new server here: a paired device and a Claude login, with the fake agents.
+# OpenCode is there from the start; Claude is installed over the control channel by the vendor script
+# of a fake `curl`. Sets host_id, pin and token.
+set_up_server() {
+  fake_opencode | put_file /data/agents/bin/opencode
+  fake_claude | put_file /data/agents/bin/claude.fake
+  fake_curl /data/agents/bin/claude.fake | put_file /data/agents/bin/curl
+  pair_line=$(host_exec writer serve pair --data-dir /data/writer)
+  host_id=$(printf '%s\n' "$pair_line" | awk '{print $1}')
+  pin=$(printf '%s\n' "$pair_line" | awk '{print $2}')
+  code=$(printf '%s\n' "$pair_line" | awk '{print $3}')
+  [ -n "$host_id" ] && [ -n "$pin" ] && [ -n "$code" ] || fail "writer serve pair printed '$pair_line'"
+  control "$pin" pair "$code" "$host_id"
+  token=$(sed -n 's/^ISSUED_TOKEN=//p' "$tmp/control.out")
+  [ -n "$token" ] || fail "pairing issued no device token"
+}
+
+# The files of the data volume that hold the stored login as it is, one a line.
+plain_copies() {
+  in_volumes "grep -rlF '$STORED' /data || true"
+}
+
+# ----- an update from an older image, and back -----
+if [ -n "$old_image" ]; then
+  start_container old "$old_image"
+  wait_healthy
+  set_up_server
+  host_exec sh -c 'echo "# A note" > /data/vault/note.md'
+  stop_container
+  [ -n "$(plain_copies)" ] || fail "the old image kept the login in no plain file: this check proves nothing"
+  in_volumes 'cp -a /data/writer/secrets.json /data/before.json && ls -ln /data /data/writer /data/agents'
+
+  start_container new "$image"
+  wait_healthy
+  server_ids=$(host_exec stat -c '%u:%g' /data/vault)
+  foreign=$(host_exec find /data ! -path /data/pass/passphrase ! -path /data ! -path /data/before.json ! -user writer-host)
+  [ -z "$foreign" ] || fail "files that are not the server's after the update: $foreign"
+  assert_one_user "${server_ids%:*}" "$(processes)"
+  [ -n "$(plain_copies)" ] || fail "the plain secrets were removed before a desktop connected"
+  stop_container
+  ok "the new image starts on the old one's data, as ${server_ids}, and keeps its plain secrets for now"
+
+  # the update did not answer: the old image again, over the same volumes
+  start_container back "$old_image"
+  wait_healthy
+  control "$pin" login "$token" "$host_id"
+  in_volumes 'cmp /data/writer/secrets.json /data/before.json' || fail "secrets.json is not what the old image wrote"
+  stop_container
+  ok "the old image runs again on it, with its pairing and its login"
+
+  start_container again "$image"
+  wait_healthy
+  control "$pin" login "$token" "$host_id"
+  tries=0
+  while host_exec test -e /data/writer/secrets.json || host_exec test -e /data/writer/control/tls/key.pem; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 20 ] || fail "the plain secrets are still there after a desktop connected"
+    sleep 1
+  done
+  [ "$(host_exec cat /data/vault/note.md)" = "# A note" ] || fail "the note is not what it was"
+  stop_container
+  in_volumes 'rm /data/before.json'
+  [ -z "$(plain_copies)" ] || fail "the login is still in a plain file: $(plain_copies)"
+  start_container last "$image"
+  wait_healthy
+  control "$pin" login "$token" "$host_id"
+  ok "the new image has the pairing and the login in its own store, and the plain files are gone"
+  exit 0
 fi
-grep -q '^HANG_OK$' "$tmp/hang.out" || fail "host.info hang check did not complete"
-hang_pid=$(host_exec cat /data/vault/hang.pid | tr -d '\r\n ')
-[ -n "$hang_pid" ] || fail "the hanging fake CLI did not record its pid"
+
+# ----- a first start: the user, the layout, what an agent reaches -----
+# The vault is somebody's folder: the server takes that person's ids. With a note in it, as Docker
+# gives an empty volume the owner of the image's folder again at every mount.
+in_volumes 'echo "# Hello" > /data/vault/hello.md && chown -R 1500:1600 /data/vault && chmod 0755 /data/vault'
+start_container one "$image" -e WRITER_VERIFY_OTHER=1
+wait_healthy
+echo "container healthy: $container"
+
+assert_one_user 1500 "$(processes)"
+# the pid as the container counts it
+server_pid=$(host_exec sh -c 'exec 2>/dev/null; for p in /proc/[0-9]*; do
+  if tr "\0" " " 2>/dev/null < "$p/cmdline" | grep -q "^writer serve --vault"; then echo "${p#/proc/}"; fi
+done | head -n 1')
+[ -n "$server_pid" ] || fail "writer serve is not among the processes"
+assert_plain_user "writer serve" 1500:1600 "$(host_exec cat "/proc/$server_pid/status")"
+[ "$(host_exec cat /proc/1/comm)" = s6-svscan ] || fail "PID 1 is $(host_exec cat /proc/1/comm), expected s6-svscan"
+for look in "head -c 1 /proc/$server_pid/environ" "head -c 1 /proc/$server_pid/mem" "ls /proc/$server_pid/fd"; do
+  # shellcheck disable=SC2086 -- a command and its arguments
+  if host_exec $look >/dev/null 2>&1; then fail "another process of the user can: $look"; fi
+done
+ok "PID 1 is s6's; root has s6 and the script that watches gpg-agent, all else is 1500:1600, the server with no capability and closed to the others"
+
+assert_zone "$ZONE" "$(host_exec date +%z)"
+assert_zone "$OLD_ZONE" "$(host_exec env TZ="$OLD_ZONE" date +%z)"
+ok "the container runs in the zone it was given"
+
+# The server starts `git` and `ssh` by name: no folder it looks in may be an agent's to write.
+server_path=$(host_exec sh -c '. /usr/local/lib/writer-server/common.sh; echo "$PATH"')
+[ -n "$server_path" ] || fail "the PATH that writer serve is started with could not be read"
+for dir in $(echo "$server_path" | tr ':' ' '); do
+  [ "$(host_exec stat -L -c %u "$dir")" = 0 ] || fail "writer serve looks for programs in $dir, which is not root's"
+  if host_exec test -w "$dir"; then fail "writer serve looks for programs in $dir, which an agent can write"; fi
+done
+ok "writer serve looks for programs in root's folders only: $server_path"
+
+for want in "/data 0 0 755" "/data/writer 1500 1600 700" "/data/vault 1500 1600 755" "/data/agents 1500 1600 755" \
+  "/data/pass 1500 1600 700" "/data/pass/gnupg 1500 1600 700" "/data/pass/store 1500 1600 700" \
+  "/data/pass/passphrase 0 0 600" "/run/writer 1500 1600 700"; do
+  got=$(host_exec stat -c '%n %u %g %a' "${want%% *}")
+  [ "$got" = "$want" ] || fail "'$got', expected '$want'"
+done
+if host_exec cat /data/pass/passphrase >/dev/null 2>&1; then fail "the user reads the passphrase of the secrets"; fi
+if [ -n "$(host_exec sh -c 'find /home -mindepth 1 | head -1')" ]; then fail "something wrote under /home"; fi
+ok "layout of /data, and a passphrase that only root reads"
+
+line=$(docker exec --user writer-host:writer-agent -e HOME=/tmp "$container" sh -c "$(programs_probe)") ||
+  fail "the programs could not be checked in the running server"
+assert_programs 1500 "$line"
+ok "they work for the server's own user too"
+
+[ "$(host_exec uv tool dir --bin)" = "/data/agents/bin" ] || fail "uv would put its programs off the agents' PATH"
+host_exec sh -c '[ ! -u "$(command -v bwrap)" ]' ||
+  fail "bubblewrap is setuid: it stops working under no_new_privs, which every process here has"
+host_exec git init -q /data/vault || fail "the vault could not be made a Git repository"
 tries=0
-until host_exec sh -c "[ ! -d /proc/$hang_pid ]"; do
+until host_exec sh -c 'find /data/agents/skills -name SKILL.md | grep -q . && [ -x "$1" ]' sh "$LAUNCHER"; do
   tries=$((tries + 1))
-  if [ "$tries" -ge 20 ]; then fail "the hanging agent CLI (pid $hang_pid) survived the probe timeout"; fi
+  [ "$tries" -lt 30 ] || fail "the skills and the launcher of the agents were not written"
+  sleep 1
+done
+[ "$(host_exec "$LAUNCHER" --version)" = "$(host_exec writer --version)" ] || fail "$LAUNCHER is not the server's own version"
+set_up_server
+[ "$(host_exec stat -c '%u %g %a' /data/writer/control)" = "1500 1600 700" ] || fail "the pairing folder is open to others"
+confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
+ok "control channel: pairing, probes, credentials.put import, credentials.status, agents.update/install"
+assert_agent_reports 1500:1600 "$confinement" "$(host_exec cat /data/vault/agent-probe.log)"
+# The same probe outside the confinement finds the folders and the bus, so `closed` above means closed.
+host_exec sh -c 'rm -f /data/vault/agent-probe.log && /data/agents/bin/opencode --version' >/dev/null
+seen=$(host_exec cat /data/vault/agent-probe.log)
+for want in folders=open bus=open memory=closed; do
+  [ "$(agent_field "$seen" "${want%=*}")" = "${want#*=}" ] || fail "outside a confinement the probe says '$seen', expected $want"
+done
+ok "the same probe outside the confinement reaches the folders and the bus, and not the server's memory"
+
+# A hanging agent CLI is ended by the server, with everything its confinement put around it.
+printf '#!/bin/sh\nsleep 121 &\necho x > /data/vault/hang\nwait\n' | put_file /data/agents/bin/opencode
+control "$pin" hang "$token" "$host_id"
+host_exec test -e /data/vault/hang || fail "the hanging fake CLI did not start"
+tries=0
+while processes | grep -q 'sleep 12[1]'; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 20 ] || fail "the hanging agent CLI survived the probe timeout"
   sleep 0.5
 done
-ok "a hanging agent CLI is killed through the agent-uid helper and host.info returns"
+ok "a hanging agent CLI is killed, and host.info returns"
 
-# 9c. A start over a used /data/agents (`docker restart` keeps it, the recreate below does not): the
-# entrypoint sets the owners and modes in it again and the launcher is as it was, and a folder the
-# agent put in the place of its own `writer` link is replaced.
-agent_exec sh -c 'rm -f /data/agents/bin/writer && mkdir -p /data/agents/bin/writer/writer'
-docker restart "$container" >/dev/null
-wait_healthy
-assert_launcher
-agent_exec /data/agents/bin/writer --version >/dev/null || fail "the agent's own writer link was not restored"
-ok "a restart keeps the launcher and restores the agent's own link over a folder"
-
-# 10. Identity is stable across a container recreate with the same volumes and hostname.
+# ----- the secrets: encrypted, and there in a new container -----
 device_id=$(host_exec cat /data/writer/device-id | first_line)
-[ -n "$device_id" ] || fail "the host wrote no device-id"
 is_uuid "$device_id" || fail "the device-id first line is not a uuid: '$device_id'"
-if [ -n "$(host_exec sh -c 'find /home -mindepth 1 | head -1')" ]; then
-  fail "the host wrote under /home"
+# a folder the agent put in the place of its own `writer` link is replaced at the next start
+host_exec sh -c 'rm -f /data/agents/bin/writer && mkdir -p /data/agents/bin/writer/writer'
+docker stop -t 60 "$container" >/dev/null
+[ "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0 ] || fail "docker stop did not end with 0"
+stop_container
+found=$(plain_copies)
+[ -z "$found" ] || fail "the stored login is in a plain file: $found"
+in_volumes 'find /data/pass/store -name "*.gpg" | grep -q .' || fail "the store holds no encrypted file"
+if in_volumes 'ls /data/writer/secrets.json /data/writer/control/tls/key.pem' >/dev/null 2>&1; then
+  fail "a server with an encrypted store wrote a plain secret"
 fi
-docker rm -f "$container" >/dev/null
-start_container two
+start_container two "$image"
 wait_healthy
-device_id2=$(host_exec cat /data/writer/device-id | first_line)
-[ "$device_id2" = "$device_id" ] ||
-  fail "device-id changed across recreate: '$device_id' -> '$device_id2'"
-mapped=$(docker port "$container" 8443/tcp | head -1)
-port="${mapped##*:}"
-if ! python3 "$tmp/control.py" "$pin" "$port" token "$token" "$host_id" "$device_id" > "$tmp/recreate.out"; then
-  fail "the control channel failed on the recreated container"
-fi
-grep -q '^TOKEN_OK$' "$tmp/recreate.out" || fail "recreated container did not keep identity/auth"
-ok "identity and pairing stable across a container recreate"
+[ "$(host_exec cat /data/writer/device-id | first_line)" = "$device_id" ] || fail "device-id changed in a new container"
+control "$pin" login "$token" "$host_id" "$device_id"
+host_exec /data/agents/bin/writer --version >/dev/null || fail "the agents' own writer link was not restored"
+stop_container
+ok "a new container on the same data has the login, the pairing and the identity; no plain file has the login"
 
-# 11. The vault group-write contract on a fresh container from the same image.
-sh "$script_dir/verify-vault-group-write.sh" "$image"
+# ----- a start that fails stops the container and says why -----
+# random_seed is GnuPG's own randomness, which every start of it stirs.
+SUMS='cd /data/pass && find . -type f ! -name random_seed | sort | xargs sha256sum'
+# Usage: assert_refused <what> <text of the reason> <change to the volumes> [option of docker run...]
+assert_refused() {
+  what=$1
+  reason=$2
+  before=$(in_volumes "$3; $SUMS")
+  shift 3
+  start_container refused "$image" "$@"
+  code=$(timeout 90 docker wait "$container") || fail "$what: the container did not stop"
+  said=$(docker logs "$container" 2>&1 | sed -n 's/^writer-server: //p; s/^writer serve: //p' | tail -n 1)
+  stop_container
+  [ "$code" != 0 ] || fail "$what: the container ended with 0"
+  case "$said" in *"$reason"*) ;; *) fail "$what: the reason is '$said', expected '$reason'" ;; esac
+  [ "$(in_volumes "$SUMS")" = "$before" ] || fail "$what: the secrets folder changed"
+  ok "$what: exit $code, \"$said\""
+}
+assert_refused "a wrong passphrase" "the passphrase does not open the secrets" true -e WRITER_PASS_PASSPHRASE=wrong
+assert_refused "a store without its key" "a store and not its key" 'mv /data/pass/gnupg /data/gnupg.away'
+assert_refused "a key without its store" "a key (gnupg) and no store" 'mv /data/gnupg.away /data/pass/gnupg; mv /data/pass/store /data/store.away'
+assert_refused "no passphrase" "the passphrase of the secrets is missing" 'mv /data/store.away /data/pass/store; mv /data/pass/passphrase /data/passphrase.away'
+assert_refused "a bad PUID" "PUID must be the number" 'mv /data/passphrase.away /data/pass/passphrase' -e PUID=0
+printf '#!/bin/sh\nexit 1\n' > "$tmp/broken"
+chmod 0755 "$tmp/broken"
+assert_refused "a store that does not answer" "the secret store does not answer" true -v "$tmp/broken:/usr/local/bin/pass-secret-service:ro"
+start_container after "$image"
+wait_healthy
+control "$pin" login "$token" "$host_id" "$device_id"
+stop_container
+ok "after all of them the server starts with its secrets"
 
-echo "OK: container privilege and vault verification passed"
+# ----- a passphrase of the user's own, in the order they are looked at -----
+docker volume rm -f "$data" >/dev/null
+printf 'from-a-file\n' > "$tmp/passphrase"
+start_container file "$image" -e WRITER_PASS_PASSPHRASE=from-a-variable \
+  -e WRITER_PASS_PASSPHRASE_FILE=/run/secrets/writer -v "$tmp/passphrase:/run/secrets/writer:ro"
+wait_healthy
+if host_exec test -e /data/pass/passphrase; then fail "a passphrase was made beside the user's own"; fi
+leaks=$(docker exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= "$container" sh -c '
+  grep -l from-a-variable /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null | grep -v "/$$/"
+  grep -rl from-a-variable /run /data 2>/dev/null' || true)
+[ -z "$leaks" ] || fail "the variable with the passphrase can be read in: $leaks"
+stop_container
+start_container file2 "$image" -e WRITER_PASS_PASSPHRASE=from-a-file
+wait_healthy
+stop_container
+ok "a mounted passphrase comes before the variable, and the variable is in no process and no file"
+
+sh "$script_dir/verify-vault-owner.sh" "$image"
+
+echo "OK: the container is what the server needs"

@@ -50,7 +50,11 @@ pub struct ControlHost {
     data_dir: PathBuf,
     vault: PathBuf,
     ask_hub: Arc<std::sync::OnceLock<Arc<crate::control::server::AskHub>>>,
+    /// What this server does once, when the first desktop has connected.
+    on_first_desktop: Arc<parking_lot::Mutex<Option<OnFirstDesktop>>>,
 }
+
+type OnFirstDesktop = Box<dyn FnOnce() + Send>;
 
 impl ControlHost {
     /// [`ControlHost::over`] for the tests of the gateway and the server feature, which pass no names.
@@ -70,6 +74,7 @@ impl ControlHost {
             data_dir,
             vault,
             ask_hub: Arc::new(std::sync::OnceLock::new()),
+            on_first_desktop: Arc::default(),
         }
     }
 
@@ -82,6 +87,17 @@ impl ControlHost {
 
     pub fn set_ask_hub(&self, hub: Arc<crate::control::server::AskHub>) {
         let _ = self.ask_hub.set(hub);
+    }
+
+    /// `then` runs off the control thread when the first desktop of this process has authenticated.
+    pub fn when_a_desktop_connects(&self, then: impl FnOnce() + Send + 'static) {
+        *self.on_first_desktop.lock() = Some(Box::new(then));
+    }
+
+    pub(super) fn desktop_connected(&self) {
+        if let Some(then) = self.on_first_desktop.lock().take() {
+            std::thread::spawn(then);
+        }
     }
 
     pub fn data_dir_path(&self) -> &Path {
@@ -341,6 +357,10 @@ pub struct HostInfo {
     pub gateway: GatewayStatus,
     #[serde(default)]
     pub paired_devices: usize,
+    /// How the agents here are kept from the secrets, in words to show
+    /// (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
+    #[serde(default)]
+    pub confinement: Option<String>,
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -379,7 +399,7 @@ impl Rpc for HostInfoCmd {
             }
             let recovery = ctx.host.feature_recovery();
             blocking(move || {
-                let identity = identity::load(&data_dir).map_err(|e| {
+                let identity = identity::load_public(&data_dir).map_err(|e| {
                     IpcError::new(
                         ErrorCode::Internal,
                         format!("the control identity is unavailable ({e})"),
@@ -421,6 +441,10 @@ impl Rpc for HostInfoCmd {
                     safe_mode: recovery.safe_mode,
                     crash_disabled: recovery.crash_disabled,
                     agents: agent_status,
+                    confinement: Some(host.spawn_identity().map_or_else(
+                        || crate::agent_confinement::Confinement::None.label(None),
+                        |identity| identity.rule.label(),
+                    )),
                     gateway,
                     paired_devices: paired.len(),
                     warning: crate::local_time::zone_warning(),
@@ -1994,7 +2018,7 @@ impl Rpc for OwnershipTakeCmd {
                 let replaced = devices::replaced_ids(&data_dir, &requester)
                     .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 let host_device = host_device_id(&data_dir)?;
-                let host_name = identity::load(&data_dir).ok().map(|i| i.name);
+                let host_name = identity::load_public(&data_dir).ok().map(|i| i.name);
                 let feature_host = host.feature_host();
                 let sessions = host.control_chat_sessions();
                 let outcome = crate::agent::handoff::host_take_over(

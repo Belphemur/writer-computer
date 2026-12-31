@@ -1,0 +1,13 @@
+#!/bin/sh
+# The bus between Writer and its secret store. Writer says where it listens: the agents of this
+# machine must not be able to connect, and what stops them is not the same everywhere
+# (`agent_confinement.rs`). The address stays when the bus is started again.
+. /usr/local/lib/writer-server/common.sh
+if [ ! -s "$STATE/bus" ]; then
+  $AS_USER env -i PATH="$PATH" HOME=/data/writer writer serve bus-address --private "$PRIVATE" > "$STATE/bus" ||
+    refuse "the bus of the secret store has no address"
+fi
+rm -f "$PRIVATE/bus"
+# it prints its address when it listens, which is what s6 waits for
+exec $AS_USER env -i PATH="$PATH" dbus-daemon --config-file=/usr/local/lib/writer-server/session-bus.conf \
+  --address="$(cat "$STATE/bus")" --nofork --nopidfile --nosyslog --print-address=3

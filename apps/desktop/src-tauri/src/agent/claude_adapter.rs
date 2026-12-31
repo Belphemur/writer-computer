@@ -145,6 +145,24 @@ impl ClaudeAdapter {
     pub fn deny_skill(name: &str) -> String {
         format!("Skill({name})")
     }
+
+    /// The `--disallowedTools` rules that keep Claude's file tools out of `protected` (absolute): a
+    /// `Read` rule holds for every tool that reads, lists or searches, an `Edit` rule for every one
+    /// that changes a file (the CLI's own families, so a tool added to one is covered), and both are
+    /// checked against a link's target too. `//` starts an absolute path.
+    pub fn deny_files(protected: &[std::path::PathBuf]) -> Vec<String> {
+        let table = ClaudeAdapter.tool_table();
+        let families = [Role::Read, Role::Replace].map(|r| table.name_of(r).unwrap_or_default());
+        protected
+            .iter()
+            .filter_map(|p| p.to_str())
+            .flat_map(|p| {
+                let p = p.trim_end_matches('/');
+                families.map(|tool| [format!("{tool}(/{p})"), format!("{tool}(/{p}/**)")])
+            })
+            .flatten()
+            .collect()
+    }
 }
 
 impl RoleAdapter for ClaudeAdapter {

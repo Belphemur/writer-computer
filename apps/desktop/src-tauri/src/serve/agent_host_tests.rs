@@ -571,16 +571,18 @@ fn python_runs() -> bool {
     runs
 }
 
-/// A host whose agents run as another user than its own, as in the image: a script is refused in
-/// one line on every route, and nothing offers, promises or sends to one.
+/// A server whose agents have folders of their own, as in the image: a script is refused in one line
+/// on every route, and nothing offers, promises or sends to one.
 #[test]
-fn no_script_runs_on_a_host_whose_agents_are_another_user() {
+fn no_script_runs_on_a_server_that_refuses_them() {
     use crate::pysandbox::on_host::REFUSAL;
     let s = Served::as_identity(
         |_| {},
         |own| {
-            let uid = own.uid + 1;
-            Some(crate::spawn_identity::SpawnIdentity { uid, ..own })
+            Some(crate::spawn_identity::SpawnIdentity {
+                runs_scripts: false,
+                ..own
+            })
         },
     );
     let ran = |code: &str| s.call("run_python", json!({"code": code}));

@@ -1759,59 +1759,38 @@ const READS: [&str; 5] = [
     "test -L \"$1/../bin/writer\"",
 ];
 
-/// Every file of a host's server is where its user reads it (the uids are the next test's).
+/// Every file of a host's server is where its agents read it.
 #[cfg(unix)]
 #[test]
-fn a_hosts_server_has_its_files_where_its_user_reads_them() {
-    use crate::spawn_identity::{run_as_agent, tests_support};
-    let tmp = tests_support::host_test_tempdir();
-    let id = tests_support::identity_for_current_user(&tmp.path().join("writer"));
+fn a_hosts_server_has_its_files_where_its_agents_read_them() {
+    use crate::spawn_identity::tests_support;
+    let tmp = tempfile::tempdir().unwrap();
+    let id = tests_support::host_identity(&tmp.path().join("writer"));
     tests_support::host_identity_dirs(&id).unwrap();
     let dir = files_of_a_host(&id);
     assert_eq!(dir, id.shared_dir.join("opencode"));
     for script in READS {
-        let out = run_as_agent(
-            &id,
-            script,
-            &[dir.as_os_str()],
-            crate::test_script::PATIENCE,
-        )
-        .unwrap();
+        let out = tests_support::run_script(&id, script, &[dir.as_os_str()]);
         assert!(out.status.success(), "{script}");
     }
 }
 
-/// The program's user reads every file Writer gave it and changes none (the image's own users).
-#[cfg(unix)]
+/// A confined agent reads every file Writer gave it and changes none.
+#[cfg(target_os = "linux")]
 #[test]
-fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
-    use crate::spawn_identity::{run_as_agent, tests_support, SpawnIdentity};
-    if !tests_support::skip_unless_host_ids(
-        "the_agent_reads_opencodes_files_and_changes_none_of_them",
-    ) {
+fn a_confined_agent_reads_opencodes_files_and_changes_none_of_them() {
+    use crate::spawn_identity::tests_support;
+    let tmp = tempfile::tempdir().unwrap();
+    let test = "a_confined_agent_reads_opencodes_files_and_changes_none_of_them";
+    let Some(id) = tests_support::confined_identity(&tmp.path().join("writer"), test) else {
         return;
-    }
-    let tmp = tests_support::host_test_tempdir();
-    let id = SpawnIdentity::for_host_data_dir(&tmp.path().join("writer"));
+    };
     let dir = files_of_a_host(&id);
-    let files = [
-        dir.join("vault.json"),
-        dir.join("vault.tools/server.js"),
-        dir.join("writer-shell"),
-    ];
-    for file in files {
-        // the host's own group on the image; root runs this test with another
-        std::os::unix::fs::chown(file, None, Some(id.gid)).unwrap();
-    }
-    let args = [dir.as_os_str()];
-    let agent =
-        |script: &str| run_as_agent(&id, script, &args, crate::test_script::PATIENCE).unwrap();
+    let ran = |script: &str| tests_support::run_script(&id, script, &[dir.as_os_str()]);
     for script in READS {
-        assert!(agent(script).status.success(), "{script}");
-    }
-    // SAFETY: geteuid is an always-safe libc call.
-    if unsafe { libc::geteuid() } == id.uid {
-        return; // the agent itself runs the test: it owns the folder
+        let out = ran(script);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{script}: {why}");
     }
     for script in [
         "echo x >> \"$1/vault.json\"",
@@ -1823,6 +1802,6 @@ fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
         "ln -sfn /bin/sh \"$1/../bin/writer\"",
         "mv \"$1\" \"$1.old\"",
     ] {
-        assert!(!agent(script).status.success(), "{script}");
+        assert!(!ran(script).status.success(), "{script}");
     }
 }

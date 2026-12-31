@@ -2089,6 +2089,20 @@ describe("server feature", () => {
     expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
   });
 
+  it("the row says how the server keeps its agents from its secrets", async () => {
+    const reachable = "confined (Landlock, secret store reachable: kernel older than 6.12)";
+    for (const [confinement, text] of [
+      ["confined (bubblewrap)", "Agents: confined (bubblewrap)"],
+      [reachable, `Agents: ${reachable}`],
+      ["not confined", "Agents: not confined"],
+      [undefined, undefined], // a server of before
+    ]) {
+      await showHost({ confinement });
+      expect(at("[data-server-confinement=h1]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
   it("the row and Done say what keeps a server from working, the gravest first", async () => {
     const failed = { state: "failed", lastError: "the store is locked" };
     const cases: [Record<string, unknown>, string | undefined, string][] = [

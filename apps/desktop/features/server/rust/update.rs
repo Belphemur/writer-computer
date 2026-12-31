@@ -8,10 +8,10 @@
 
 use super::commands::{
     self, app_data, connections_of, container_step, container_stopped, docker_failure,
-    docker_remove_args, docker_run_args, docker_step_ok, docker_stop_args, has_context,
-    image_ready, inspect_state, io_err, is_not_anothers, keep_failed_reason,
-    output_is_name_conflict, restart_host_connection, stored_connection, stored_host, AskFailed,
-    Docker, Made, Start, StartPhase, CLEAN_UP, LOOK, NO_CONTAINER, NO_VOLUME, STEP,
+    docker_remove_args, docker_step_ok, docker_stop_args, has_context, image_ready, inspect_state,
+    io_err, is_not_anothers, keep_failed_reason, output_is_name_conflict, restart_host_connection,
+    stored_connection, stored_host, AskFailed, ContainerRun, Docker, Made, Start, StartPhase,
+    CLEAN_UP, LOOK, NO_CONTAINER, NO_VOLUME, STEP,
 };
 use super::connections::Operation;
 use super::control::{self, HostInfo, HOST_INFO};
@@ -132,7 +132,12 @@ impl Recipe<'_> {
             (None, Some(source))
         };
         let (checked, _) = commands::vault_target(path, volume)?;
+        let secrets = commands::secrets_target(shape.secrets_source.clone(), &checked)?;
+        if let Some(key) = &shape.git_key {
+            commands::check_git_key(key, &checked)?;
+        }
         if checked != shape.vault_source
+            || secrets != shape.secrets_source
             || shape.port == 0
             || shape.bind.parse::<std::net::IpAddr>().is_err()
         {
@@ -153,16 +158,15 @@ impl Recipe<'_> {
     /// Runs the container of `image`. Never cut by a Stop: until it answers there may be no
     /// container at all.
     fn run(&self, image: &str) -> Result<(), RunFailed> {
-        let args = docker_run_args(
-            self.container,
-            self.setup,
-            self.data_volume,
-            &self.shape.vault_source,
-            &self.shape.bind,
-            self.shape.port,
-            commands::this_zone().as_deref(),
+        let args = ContainerRun {
+            container: self.container,
+            setup: self.setup,
+            data_volume: self.data_volume,
+            shape: self.shape,
             image,
-        );
+            zone: commands::this_zone().as_deref(),
+        }
+        .args();
         let out = Docker::of(self.host)
             .run(&args, STEP)
             .map_err(|why| RunFailed {

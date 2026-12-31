@@ -48,7 +48,7 @@ fn body(text: &str) -> &str {
 
 /// A host's folder with `notes` in its vault.
 fn folder(notes: &[(&str, &str)]) -> Arc<tempfile::TempDir> {
-    let dir = crate::spawn_identity::tests_support::host_test_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("vault")).unwrap();
     for (rel, text) in notes {
         write(&dir.path().join("vault"), rel, text);
@@ -374,7 +374,8 @@ fn a_turn_of_a_chat_of_the_host_is_one_version() {
     assert!(message.starts_with("agent("), "{message}");
 }
 
-/// The two routes of an agent: Writer's tools run in the host, and its shell is another user.
+/// The two routes of an agent: Writer's tools run in the host, and its shell is kept from the
+/// server's folder.
 #[test]
 fn an_agent_reads_the_history_with_writers_tools_and_not_from_its_shell() {
     let r = Rig::new(&[("Plan.md", "one\n")]);

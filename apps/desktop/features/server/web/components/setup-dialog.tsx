@@ -93,6 +93,7 @@ export function ServerSetupDialog({
   const target = contextName(context);
   const [vaultPath, setVaultPath] = useState("");
   const [vaultVolume, setVaultVolume] = useState<string>(ipc.vaultVolume);
+  const [secretsSource, setSecretsSource] = useState("");
   const [port, setPort] = useState("8443");
   const [bind, setBind] = useState(LOCAL_BIND);
   const [bindEdited, setBindEdited] = useState(false);
@@ -247,6 +248,7 @@ export function ServerSetupDialog({
           context: target,
           vaultPath: vaultPath.trim() || null,
           vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
+          secretsSource: secretsSource.trim() || null,
           dataVolume: null,
           port: portNumber,
           bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
@@ -630,8 +632,7 @@ export function ServerSetupDialog({
                 />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
-                    Writer sets this folder's group to writer-agent and makes it group-writable. You
-                    stay its owner; a note the server rewrites belongs to the server's user.
+                    The server runs as this folder's owner.
                   </p>
                 )}
               </label>
@@ -646,6 +647,19 @@ export function ServerSetupDialog({
                   />
                 </label>
               )}
+              <label className="block space-y-1">
+                <span className={MUTED}>Secrets folder</span>
+                <input
+                  className={INPUT}
+                  value={secretsSource}
+                  placeholder="Blank: in the data volume"
+                  onChange={(e) => setSecretsSource(e.target.value)}
+                  data-test="server-secrets-source"
+                />
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  Who has this folder and its passphrase has the server's secrets.
+                </p>
+              </label>
               <DataPlace context={context} local={contextLocal(context)} />
               <div className="flex gap-3">
                 <label className="block flex-1 space-y-1">

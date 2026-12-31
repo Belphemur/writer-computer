@@ -879,12 +879,16 @@ impl Sandbox for Bubblewrap {
     fn check(&self) -> Result<(), String> {
         let mut cmd = Command::new(&self.tool);
         crate::host_env::apply(&mut cmd);
+        // with a `/proc` of its own, as every run has: a container that lets it make namespaces and
+        // still masks `/proc` refuses that mount
         cmd.args([
             "--unshare-all",
             "--die-with-parent",
             "--ro-bind",
             "/",
             "/",
+            "--proc",
+            "/proc",
             "/bin/sh",
             "-c",
             ":",
@@ -920,7 +924,7 @@ pub struct Landlock;
 
 impl Sandbox for Landlock {
     fn name(&self) -> &'static str {
-        "landlock"
+        ll::NAME
     }
 
     fn check(&self) -> Result<(), String> {

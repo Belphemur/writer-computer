@@ -1,9 +1,7 @@
 //! Whether scripts run at all where Writer is a headless host (ADR 2026-12-30, spec
-//! `SPECs/server-mode-spec.md` 2.3). A run is staged in folders the script's user writes and its
-//! results are copied back by Writer. On the desktop both are one user. In the server image they
-//! are not: the script would be the agent's user and the copy-back the host's, so a link the script
-//! leaves there would be read with the host's rights, its private data folder included. Until the
-//! copy-back is made for two users, such a host refuses a run.
+//! `SPECs/server-mode-spec.md` 2.3). The server image refuses a run until lane 2 of phase 15 has
+//! proven Python in it (ADR 2026-12-31, "Give every agent on a server all of Writer's tools"), which
+//! removes this file. The reason it was made for, two users, is gone.
 //!
 //! One fact, asked by what runs a script (`app_run::engine_of`), what offers or promises one (the
 //! tools' gates, the guidance) and what sends the agent to one (`agent/gate_source.rs`), so none
@@ -21,14 +19,9 @@ pub const REFUSAL: &str = "Python scripts cannot run on this Writer server: don'
 /// The data folders of this process's hosts that run no script.
 static REFUSING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
-/// Would a script of a host with this identity run as another user than the host itself?
+/// Does a host with this identity refuse its scripts?
 pub fn refuses(identity: Option<&SpawnIdentity>) -> bool {
-    #[cfg(unix)]
-    // SAFETY: geteuid(2) takes nothing and cannot fail.
-    let own = unsafe { libc::geteuid() };
-    #[cfg(not(unix))]
-    let own = u32::MAX;
-    identity.is_some_and(|i| i.uid != own)
+    identity.is_some_and(|i| !i.runs_scripts)
 }
 
 /// Records what the host over `data_dir` answers, and returns it. Called by the host before any

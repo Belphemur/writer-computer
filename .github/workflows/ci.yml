@@ -218,7 +218,7 @@ jobs:
       - name: Build the runtime stage
         if: steps.paths.outputs.image == 'true'
         run: docker build --target runtime --tag writer-server:runtime packaging/docker
-      - name: Its programs run as both users
+      - name: Its programs run as an ordinary user
         if: steps.paths.outputs.image == 'true'
         run: |
           sh packaging/docker/verify-container.sh --self-check

@@ -43,7 +43,7 @@ use crate::fs_entry::{self, LinkTarget};
 use crate::vault_ops;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// The settings of the program, the model and the effort (`../setting-keys.json`, read by the web
@@ -142,6 +142,30 @@ fn deny_shell(agents: &mut Map<String, Value>, table: &ToolTable, patterns: &[St
 fn deny_skills(agents: &mut Map<String, Value>, table: &ToolTable, names: &[String]) {
     for action in table.names_of(Role::Skill) {
         deny_where_reached(agents, action, names);
+    }
+}
+
+/// The permission action OpenCode asks for, with `<folder>/*`, before a file tool leaves the chat's
+/// folder.
+pub(super) const EXTERNAL_FOLDER: &str = "external_directory";
+
+/// The denies of a server's own folders (`protected`, absolute) for every tool of the table that
+/// opens files, and for leaving the chat's folder towards one: no agent can reach them, whatever the
+/// mode. OpenCode compares the path as it is written; what leads there through a link is refused
+/// when it asks (`ShellGate::refuse_files`).
+fn deny_files(agents: &mut Map<String, Value>, table: &ToolTable, protected: &[PathBuf]) {
+    let patterns: Vec<String> = protected
+        .iter()
+        .filter_map(|p| p.to_str())
+        .map(|p| p.trim_end_matches('/'))
+        .flat_map(|p| [p.to_string(), format!("{p}/*")])
+        .collect();
+    let tools = table.rows().iter().map(|r| r.name.as_str());
+    for action in tools
+        .filter(|t| table.opens_files(t))
+        .chain([EXTERNAL_FOLDER])
+    {
+        deny_where_reached(agents, action, &patterns);
     }
 }
 
@@ -510,6 +534,8 @@ pub struct ConfigInput<'a> {
     /// Global skills of Writer's storage that OpenCode would load by itself and Writer does not
     /// hand over: each becomes a `skill` deny on every agent that can reach the skill tool.
     pub skills_denied: &'a [String],
+    /// A server's own folders ([`deny_files`]); empty on the desktop.
+    pub protected: &'a [PathBuf],
     pub found: &'a Discovered,
 }
 
@@ -597,6 +623,7 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
     }
     deny_shell(&mut agents, input.table, &shell_denied);
     deny_skills(&mut agents, input.table, input.skills_denied);
+    deny_files(&mut agents, input.table, input.protected);
     let mut doc = json!({
         "permissions": [rule("*", "ask")],
         "default_agent": AGENT,
@@ -678,6 +705,7 @@ mod tests {
             mcp: mcp.as_ref(),
             skills: &[],
             skills_denied: &[],
+            protected: &[],
             found: &Discovered {
                 instructions: vec!["/vault/AGENTS.md".into(), "/vault/CLAUDE.md".into()],
                 skills: vec![
@@ -722,6 +750,7 @@ mod tests {
                 mcp: None,
                 skills: launch,
                 skills_denied: &[],
+                protected: &[],
                 found: &Discovered {
                     instructions: vec![],
                     skills,
@@ -772,6 +801,7 @@ mod tests {
             mcp: None,
             skills: &launches,
             skills_denied: &[],
+            protected: &[],
             found: &discover(&root),
         });
         let native = root.join(".claude/skills").to_string_lossy().into_owned();
@@ -827,6 +857,7 @@ mod tests {
             mcp: None,
             skills: &[],
             skills_denied: &["old-skill".to_string()],
+            protected: &[],
             found: &Discovered::default(),
         });
         let skill = table().names_of(Role::Skill)[0];
@@ -846,6 +877,7 @@ mod tests {
             mcp: None,
             skills: &[],
             skills_denied: &[],
+            protected: &[],
             found: &Discovered::default(),
         });
         let rules = plain["agents"][AGENT]["permissions"].as_array().unwrap();
@@ -1000,6 +1032,7 @@ mod tests {
             mcp: mcp.as_ref(),
             skills: &[],
             skills_denied: &[],
+            protected: &[],
             found: &Discovered::default(),
         });
         let perms = |n: &str| doc["agents"][n]["permissions"].as_array().unwrap().clone();
@@ -1023,6 +1056,7 @@ mod tests {
             mcp: None,
             skills: &[],
             skills_denied: &[],
+            protected: &[],
             found: &Discovered::default(),
         });
         let plain_shell: Vec<String> = plain["agents"][AGENT]["permissions"]
@@ -1037,6 +1071,57 @@ mod tests {
             crate::agent::mcp_wiring::KEYCHAIN_CLI_DENIED,
             "denied for the primary agent, with no server and no feature pattern"
         );
+    }
+
+    /// A server's own folders: denied last to every agent that can open files, by every file tool of
+    /// the table, and for leaving the chat's folder.
+    #[test]
+    fn a_servers_own_folders_are_denied_to_every_file_tool() {
+        let roles = json!({"writer-reader": {"mode": "subagent", "permissions": [
+            rule("*", "deny"), rule("read", "allow")]}})
+        .to_string();
+        let kept = [PathBuf::from("/data/writer"), PathBuf::from("/data/pass/")];
+        let doc = build(&ConfigInput {
+            table: table(),
+            roles: Some(&roles),
+            mcp: None,
+            skills: &[],
+            skills_denied: &[],
+            protected: &kept,
+            found: &Discovered::default(),
+        });
+        let perms = |n: &str| doc["agents"][n]["permissions"].as_array().unwrap().clone();
+        let writer = perms(AGENT);
+        let last_ask = writer.iter().rposition(|r| r["effect"] != "deny").unwrap();
+        for action in [
+            "read",
+            "glob",
+            "grep",
+            "edit",
+            "write",
+            "apply_patch",
+            EXTERNAL_FOLDER,
+        ] {
+            for path in [
+                "/data/writer",
+                "/data/writer/*",
+                "/data/pass",
+                "/data/pass/*",
+            ] {
+                let at = writer
+                    .iter()
+                    .position(|r| *r == rule_json(action, path, "deny"))
+                    .unwrap_or_else(|| panic!("{action} {path}"));
+                assert!(at > last_ask, "{action} {path}: the last match wins");
+            }
+        }
+        let reader = perms("writer-reader");
+        assert!(reader.contains(&rule_json("read", "/data/writer/*", "deny")));
+        assert!(
+            reader.iter().all(|r| r["action"] != "edit"),
+            "denied already"
+        );
+        assert_eq!(perms(TITLE_WRITER_AGENT), vec![rule("*", "deny")]);
     }
 
     #[test]
@@ -1293,6 +1378,7 @@ mod tests {
             mcp: None,
             skills: &[],
             skills_denied: &[],
+            protected: &[],
             found: &Discovered::default(),
         });
         let doc = overrides(bare, &known);
