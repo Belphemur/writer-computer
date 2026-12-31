@@ -77,6 +77,13 @@ export const DOCS: ContentSection = {
       source: "src/docs/server-on-another-machine.md",
     },
     {
+      slug: "server-with-docker-compose",
+      title: "Run a server with Docker Compose",
+      description:
+        "Start a Writer Computer server yourself with Docker Compose: the file to use, pairing a computer, updates, where the notes and the secrets go, and backups.",
+      source: "src/docs/server-with-docker-compose.md",
+    },
+    {
       slug: "keyboard-shortcuts",
       title: "Keyboard shortcuts",
       description:

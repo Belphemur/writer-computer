@@ -729,8 +729,8 @@ pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<Str
     spec.gate.and_then(|gate| gate(env))
 }
 
-/// The `CommandSpec::gate` of a tool that runs a script: a server whose agents run as another user
-/// runs none (`pysandbox::on_host`), so it offers none.
+/// The `CommandSpec::gate` of a tool that runs a script: a server that
+/// refuses scripts (`pysandbox::on_host`) offers none.
 pub(crate) fn scripts_refused(env: &Env) -> Option<String> {
     crate::pysandbox::on_host::refusal(env.data_dir().ok().as_deref()).map(Into::into)
 }

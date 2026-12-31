@@ -191,7 +191,17 @@ The desktop's update stops the container, starts the new image over the same `/d
 
 ## More Information
 
+- **2026-12-31, as built (lane 1).**
+  - **Section 5 is superseded where the kernel allows it.** The agents run in a [confinement](2026-12-31-confine-a-servers-agents-so-they-cannot-reach-the-secret-store-or-the-protected-folders.md) that keeps them from every folder of that table. "Nothing but the gate" is true only for a server that says "not confined".
+  - **Section 4, `/data/agents/shared` stays**, and so do the skills folder and the settings copy: an agent that is kept from the data folder needs a place it can read. They are read-only in its confinement. Section 6, point 2 falls with it.
+  - **`pysandbox/on_host.rs` stays** until lane 2 has proven Python in the image. It no longer asks about users.
+  - **The base stays Ubuntu 26.04 LTS** (the maintainer: "alpine latest based or ubuntu latest lts based so 26.04 anyway (which ever is easier to work with for our needs)"). Writer's Linux binary is built on Ubuntu 26.04 against glibc 2.43 (`glibcFloor`, [releasing](../releasing.md)) and links WebKitGTK. Alpine's C library is musl, so that binary does not start there: it would need a second Linux build of Writer and everything it links. On Ubuntu each piece is a package (`pass`, `gnupg`, `dbus`, `bubblewrap`) or a pinned file (s6-overlay, the bridge, uv), and all of them were run. Nothing was run on Alpine. The base is pinned by digest and moved by Renovate.
+  - The version of s6-overlay is pinned for amd64 and, for a build on a Mac only, arm64. Its checksums are moved by Renovate, which never merges them by itself; the licence lines are moved by hand, and a test fails until they are.
+  - A start step that fails ends with one `writer-server: ` line, for each step (`F/server/rust/tests.rs`, run against the real script). A folder whose owner cannot be read is an error, not user 1000.
+  - The `PATH` of `writer serve`, and so of the `git` and `ssh` it starts, is fixed in the image to root's folders, whatever `docker run -e PATH` says. Its home is `/data/writer`, not the account's, which is the agents'.
 - The environment of a container also shows in `docker inspect` on the Docker machine, whatever happens inside.
-- Not verified: the amd64 build, the `finish` script that stops the container, the stop order under load, and a vault on NFS or SMB.
+- Not verified: the shipped binary in the container (amd64 or arm64), an update from a released image, the stop order under load, and a vault on NFS or SMB. The scripts were run on arm64 with a stand-in for `writer`: a server that ends stops the container with its reason.
 - For the maintainer to look at: the rows of section 5 with nothing but the gate, the default of the user (the vault's owner), and that a server's files may change owner on the disk.
 - Revisit when a server is shared by people who do not trust each other: one user is then the wrong shape.
+
+**Note, 2026-12-31 (lane 1 review).** `verify-vault-group-write.sh` was not rewritten: `verify-vault-owner.sh` replaces it and the old script is removed. A changed `PGID` alone does not change files that already belong to the server's user.

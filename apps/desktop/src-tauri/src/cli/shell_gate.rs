@@ -13,7 +13,7 @@ use super::{CliError, Ctx};
 use crate::agent::gate_source::DiskGateSource;
 use crate::agent::session::SessionOrigin;
 use crate::agent::shell_gate::{GateSource, OriginGateSource, ShellGate};
-use crate::settings_snapshot::HostFacts;
+use crate::agent_confinement::Confinement;
 use crate::spawn_identity::SpawnIdentity;
 use std::sync::Arc;
 
@@ -57,13 +57,14 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
         None => Arc::new(DiskGateSource {
             data_dir,
             host_identity: None,
-            protect_data_dir: false,
+            protected: Vec::new(),
         }),
         Some(host) => {
-            let HostFacts {
-                data_dir, own_user, ..
-            } = host.map_err(CliError::Fail)?;
-            let identity = own_user.then(|| SpawnIdentity::for_host_data_dir(&data_dir));
+            let host = host.map_err(CliError::Fail)?;
+            let data_dir = host.data_dir.clone();
+            let identity = host.agents.map(|agents| {
+                SpawnIdentity::new(&data_dir, &agents, host.protected, Confinement::None)
+            });
             Arc::new(OriginGateSource {
                 inner: Arc::new(DiskGateSource::of_the_host(identity, data_dir)),
                 // every chat of a host has the one policy, whoever writes in it
@@ -133,7 +134,7 @@ mod tests {
             let source = DiskGateSource {
                 data_dir: None,
                 host_identity: None,
-                protect_data_dir: false,
+                protected: Vec::new(),
             };
             let gate = ShellGate::for_agent(
                 std::sync::Arc::new(source),

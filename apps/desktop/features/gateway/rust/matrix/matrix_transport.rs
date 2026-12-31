@@ -20,6 +20,7 @@ use crate::features::gateway::core::transport::{
     MembershipEvent, MessageEvent, ReactionEvent, RoomId, SasInfo, TransportError,
     TransportErrorKind, TransportEvent, TransportStatus,
 };
+use crate::host_secret::{HostSecret, MATRIX_SESSION};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::{RequestConfig, SyncSettings, SyncToken};
 use matrix_sdk::deserialized_responses::{AlgorithmInfo, EncryptionInfo};
@@ -50,9 +51,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The sqlite store passphrase (store is inside the 0700 gateway folder; not a secret of its
-/// own — the host volume is the at-rest boundary).
-const STORE_PASSPHRASE: &str = "writer-gateway-store-v1";
+/// The passphrase of an SDK store made before each login had its own ([`SavedSession`]). It keeps no
+/// secret: such a store has it until the next login.
+const OLD_STORE_PASSPHRASE: &str = "writer-gateway-store-v1";
 /// How long one sync pass long-polls; the gateway worker ticks every couple of hundred ms.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// The bound on every non-sync SDK call made from the gateway worker: below the feature
@@ -344,7 +345,7 @@ struct LoginBackup {
     had_old_store: bool,
     keep_store: bool,
     old_homeserver: Option<Vec<u8>>,
-    old_session: Option<Vec<u8>>,
+    old_session: Option<String>,
     old_status: TransportStatus,
     /// What the cross-signing upload of a password login is confirmed with.
     password: Option<String>,
@@ -518,7 +519,7 @@ async fn leave_orphan_rooms(inner: &Inner, client: &Client) {
 
 struct Inner {
     store_dir: PathBuf,
-    session_file: PathBuf,
+    session: HostSecret,
     homeserver_file: PathBuf,
     host_name: String,
     client: Mutex<Option<Client>>,
@@ -554,6 +555,29 @@ fn member_can_use(membership: Option<&MembershipState>) -> bool {
         membership,
         Some(MembershipState::Join | MembershipState::Invite)
     )
+}
+
+/// The login as it is kept (`host_secret::MATRIX_SESSION`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSession {
+    #[serde(flatten)]
+    session: MatrixSession,
+    /// The passphrase of the SDK's store, made with the login so that the two are replaced in one
+    /// write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_passphrase: Option<String>,
+}
+
+impl SavedSession {
+    fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+}
+
+/// 244 random bits.
+fn new_store_passphrase() -> String {
+    let half = || uuid::Uuid::new_v4().simple();
+    format!("{}{}", half(), half())
 }
 
 fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
@@ -640,19 +664,8 @@ fn clear_error(inner: &Inner) {
     inner.status.lock().last_error = None;
 }
 
-/// Refuse any symlink among the Matrix store files (`homeserver`, `session.json` and everything
-/// under the sqlite store folder): the gateway never reads or writes through a link.
+/// Refuse any symlink among the Matrix store files (everything under the matrix folder): the gateway never reads or writes through a link.
 fn refuse_matrix_store(inner: &Inner) -> Result<(), TransportError> {
-    let refuse = |path: &Path| {
-        crate::features::gateway::core::store::refuse_symlink(path).map_err(|_| {
-            err(
-                TransportErrorKind::Internal,
-                "the matrix store must not be a symlink",
-            )
-        })
-    };
-    refuse(&inner.homeserver_file)?;
-    refuse(&inner.session_file)?;
     let mut stack = vec![inner.store_dir.clone()];
     while let Some(path) = stack.pop() {
         match std::fs::symlink_metadata(&path) {
@@ -699,11 +712,15 @@ fn trusted_devices_strategy<T: serde::de::DeserializeOwned>() -> T {
     serde_json::from_str("\"OnlyTrustedDevices\"").expect("the SDK parses its own strategy")
 }
 
-async fn build_client_at(store: &Path, homeserver: &str) -> Result<Client, TransportError> {
+async fn build_client_at(
+    store: &Path,
+    homeserver: &str,
+    passphrase: &str,
+) -> Result<Client, TransportError> {
     Client::builder()
         .homeserver_url(homeserver)
         .disable_well_known_lookup(true)
-        .sqlite_store(store, Some(STORE_PASSPHRASE))
+        .sqlite_store(store, Some(passphrase))
         .request_config(request_config())
         .with_room_key_recipient_strategy(trusted_devices_strategy())
         .build()
@@ -714,10 +731,6 @@ async fn build_client_at(store: &Path, homeserver: &str) -> Result<Client, Trans
                 "client could not be built",
             )
         })
-}
-
-async fn build_client(inner: &Arc<Inner>, homeserver: &str) -> Result<Client, TransportError> {
-    build_client_at(&inner.store_dir.join("store"), homeserver).await
 }
 
 async fn room_is_encrypted(room: &Room) -> bool {
@@ -1094,20 +1107,26 @@ async fn ensure_client(inner: &Arc<Inner>) -> Result<Client, TransportError> {
     }
     let homeserver = read_homeserver(inner)
         .ok_or_else(|| err(TransportErrorKind::Unconfigured, "no homeserver configured"))?;
-    let client = build_client(inner, &homeserver)
+    let unusable = |why: &str| {
+        let e = err(TransportErrorKind::Auth, why);
+        record_error(inner, &e);
+        e
+    };
+    let saved = match inner.session.read() {
+        Ok(Some(text)) => {
+            Some(SavedSession::parse(&text).ok_or_else(|| unusable("session is corrupt"))?)
+        }
+        Ok(None) => None,
+        Err(_) => return Err(unusable("session could not be read")),
+    };
+    let passphrase = saved
+        .as_ref()
+        .and_then(|s| s.store_passphrase.as_deref())
+        .unwrap_or(OLD_STORE_PASSPHRASE);
+    let client = build_client_at(&inner.store_dir.join("store"), &homeserver, passphrase)
         .await
         .inspect_err(|e| record_error(inner, e))?;
-    if inner.session_file.exists() {
-        let bytes = std::fs::read(&inner.session_file).map_err(|_| {
-            let e = err(TransportErrorKind::Auth, "session could not be read");
-            record_error(inner, &e);
-            e
-        })?;
-        let session: MatrixSession = serde_json::from_slice(&bytes).map_err(|_| {
-            let e = err(TransportErrorKind::Auth, "session is corrupt");
-            record_error(inner, &e);
-            e
-        })?;
+    if let Some(SavedSession { session, .. }) = saved {
         client.restore_session(session).await.map_err(|e| {
             let mapped = map_sdk(&e);
             record_error(inner, &mapped);
@@ -1492,8 +1511,19 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
 }
 
 impl MatrixTransport {
-    /// Build the adapter for one host data dir and host name. No connection is opened yet.
+    /// [`Self::over`] on a host whose secrets are files.
+    #[cfg(test)]
     pub fn new(data_dir: &Path, host_name: String) -> Result<Self, String> {
+        Self::over(data_dir, host_name, None)
+    }
+
+    /// Build the adapter for one host data dir and host name, with the login in `store` when the
+    /// host has an encrypted one. No connection is opened yet.
+    pub fn over(
+        data_dir: &Path,
+        host_name: String,
+        store: Option<Arc<crate::plugin_secrets::PluginSecrets>>,
+    ) -> Result<Self, String> {
         let gateway_dir = data_dir.join("gateway");
         crate::features::gateway::core::store::ensure_gateway_dir(&gateway_dir)?;
         let store_dir = gateway_dir.join("matrix");
@@ -1508,7 +1538,7 @@ impl MatrixTransport {
             .map_err(|_| "the matrix store must not be a symlink".to_string())?;
         let replay = load_replay(&replay_path);
         let inner = Arc::new(Inner {
-            session_file: store_dir.join("session.json"),
+            session: HostSecret::new(MATRIX_SESSION, data_dir, store),
             homeserver_file: store_dir.join("homeserver"),
             store_dir,
             host_name,
@@ -1531,7 +1561,7 @@ impl MatrixTransport {
             return Err(format!("the matrix store is unusable ({})", e.kind.class()));
         }
         // restore a persisted session eagerly, if any (no network): status reports logged-in
-        if inner.session_file.exists() && read_homeserver(&inner).is_some() {
+        if !matches!(inner.session.read(), Ok(None)) && read_homeserver(&inner).is_some() {
             if let Err(e) = rt.block_on(ensure_client(&inner)) {
                 log::warn!(
                     target: "gateway",
@@ -1569,19 +1599,26 @@ impl MatrixTransport {
 /// Whether a re-login reuses the existing crypto store: only when the saved session names the
 /// same account and device (issue #121 M11).
 fn keep_session_store(
-    old_session_json: Option<&[u8]>,
+    old: Option<&SavedSession>,
     new_session: &MatrixSession,
     store_exists: bool,
 ) -> bool {
     if !store_exists {
         return false;
     }
-    old_session_json
-        .and_then(|bytes| serde_json::from_slice::<MatrixSession>(bytes).ok())
-        .is_some_and(|old| {
-            old.meta.user_id == new_session.meta.user_id
-                && old.meta.device_id == new_session.meta.device_id
-        })
+    old.is_some_and(|old| {
+        old.session.meta.user_id == new_session.meta.user_id
+            && old.session.meta.device_id == new_session.meta.device_id
+    })
+}
+
+/// Puts back the login there was before a login that did not stand.
+fn put_session_back(inner: &Inner, old: Option<&str>) -> Result<(), TransportError> {
+    match old {
+        Some(text) => inner.session.write(text),
+        None => inner.session.remove(),
+    }
+    .map_err(|_| err(TransportErrorKind::Internal, "session rollback"))
 }
 
 /// Does the access token's `/account/whoami` user name the bot the caller asked to log in as?
@@ -1624,6 +1661,12 @@ impl GatewayTransport for MatrixTransport {
         self.rt.block_on(async move {
             let switch = inner.lifecycle.begin_switch();
             refuse_matrix_store(&inner)?;
+            // read before anything is changed: a store that does not answer is not "no login"
+            let old_session = inner
+                .session
+                .read()
+                .map_err(|_| err(TransportErrorKind::Internal, "session could not be read"))?;
+            let passphrase = new_store_passphrase();
             // A temporary client/store under <data-dir>/gateway/: the working client, the
             // persistent store, session.json, the homeserver file and (through the engine) the
             // settings are only replaced once the login really succeeded.
@@ -1640,7 +1683,7 @@ impl GatewayTransport for MatrixTransport {
                 // The SDK's sqlite store open runs synchronous PBKDF2 key derivation that a
                 // tokio timeout cannot cancel, so the client build is outside the homeserver
                 // timeout; the bound covers the network work only.
-                let client = build_client_at(&temp_store, &homeserver).await?;
+                let client = build_client_at(&temp_store, &homeserver, &passphrase).await?;
                 let result =
                     tokio::time::timeout(LOGIN_TIMEOUT, async {
                         let display_name = format!("Writer {}", inner.host_name);
@@ -1738,8 +1781,6 @@ impl GatewayTransport for MatrixTransport {
                     return Err(e);
                 }
             };
-            let session_bytes = serde_json::to_vec(&session)
-                .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
             // exclusive against every in-flight sync/op until the swap is installed
             let _switch_write = switch.lock();
             let real_store = inner.store_dir.join("store");
@@ -1747,10 +1788,18 @@ impl GatewayTransport for MatrixTransport {
                 .store_dir
                 .join(format!("store.prev-{}", uuid::Uuid::new_v4()));
             let old_homeserver = std::fs::read(&inner.homeserver_file).ok();
-            let old_session = std::fs::read(&inner.session_file).ok();
+            let old_saved = old_session.as_deref().and_then(SavedSession::parse);
             let old_status = inner.status.lock().clone();
             let had_old_store = real_store.exists();
-            let keep_store = keep_session_store(old_session.as_deref(), &session, had_old_store);
+            let keep_store = keep_session_store(old_saved.as_ref(), &session, had_old_store);
+            let saved = SavedSession {
+                session,
+                // a store that is kept keeps its own
+                store_passphrase: match keep_store {
+                    true => old_saved.and_then(|old| old.store_passphrase),
+                    false => Some(passphrase),
+                },
+            };
             if keep_store {
                 // same account and device: keep the crypto store (and its verified keys) and
                 // replace only the token (issue #121 M11)
@@ -1776,13 +1825,21 @@ impl GatewayTransport for MatrixTransport {
             let had_old_homeserver = old_homeserver.is_some();
             let prepare = async {
                 write_homeserver(&inner, &homeserver)?;
-                write_private(&inner.session_file, &session_bytes)
-                    .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
-                let restore: MatrixSession = serde_json::from_slice(&session_bytes)
+                let text = serde_json::to_string(&saved)
                     .map_err(|_| err(TransportErrorKind::Internal, "session encode"))?;
-                let client = build_client_at(&real_store, &homeserver).await?;
+                inner
+                    .session
+                    .write(&text)
+                    .map_err(|_| err(TransportErrorKind::Internal, "session store"))?;
+                let passphrase = saved.store_passphrase.as_deref();
+                let client = build_client_at(
+                    &real_store,
+                    &homeserver,
+                    passphrase.unwrap_or(OLD_STORE_PASSPHRASE),
+                )
+                .await?;
                 client
-                    .restore_session(restore)
+                    .restore_session(saved.session)
                     .await
                     .map_err(|e| map_sdk(&e))?;
                 Ok::<_, TransportError>(client)
@@ -1806,14 +1863,7 @@ impl GatewayTransport for MatrixTransport {
                             let _ = std::fs::remove_file(&inner.homeserver_file);
                         }
                     }
-                    match old_session {
-                        Some(bytes) => {
-                            let _ = write_private(&inner.session_file, &bytes);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(&inner.session_file);
-                        }
-                    }
+                    let _ = put_session_back(&inner, old_session.as_deref());
                     if had_old_session && had_old_homeserver {
                         let _ = ensure_client(&inner).await;
                     }
@@ -1902,15 +1952,7 @@ impl GatewayTransport for MatrixTransport {
                 let _ = std::fs::remove_file(&inner.homeserver_file);
             }
         }
-        match b.old_session {
-            Some(bytes) => {
-                write_private(&inner.session_file, &bytes)
-                    .map_err(|_| err(TransportErrorKind::Internal, "session rollback"))?;
-            }
-            None => {
-                let _ = std::fs::remove_file(&inner.session_file);
-            }
-        }
+        put_session_back(&inner, b.old_session.as_deref())?;
         clear_session_state(&inner);
         if had_old_session && had_old_homeserver {
             if let Err(e) = self.rt.block_on(ensure_client(&inner)) {
@@ -2333,6 +2375,10 @@ mod tests {
     use super::super::api_tests::{self, TestApi};
     use super::*;
 
+    fn session_file(t: &MatrixTransport) -> PathBuf {
+        t.inner.store_dir.join("session.json")
+    }
+
     #[test]
     fn a_corrupt_persisted_session_surfaces_an_auth_error_in_status() {
         let dir = tempfile::tempdir().unwrap();
@@ -2454,7 +2500,7 @@ mod tests {
     /// Answers its own key.
     fn publish_device(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) -> String {
         t.rt.block_on(async {
-            let client = build_client_at(store, &api.url).await.unwrap();
+            let client = build_client_at(store, &api.url, "phone").await.unwrap();
             let session = MatrixSession {
                 meta: matrix_sdk::SessionMeta {
                     user_id: ALICE.parse().unwrap(),
@@ -2515,7 +2561,7 @@ mod tests {
         // the homeserver names other keys for the same device id, to a new store that was begun
         // because the session file is gone
         publish_device(&t, &api, &phones.path().join("impostor"), "PHONE");
-        std::fs::remove_file(&t.inner.session_file).unwrap();
+        std::fs::remove_file(session_file(&t)).unwrap();
         login();
         let e = t.trust_pairing_device(ALICE, "PHONE", &key).unwrap_err();
         assert_eq!(e.kind, TransportErrorKind::Refused);
@@ -2629,7 +2675,7 @@ mod tests {
         assert!(new.verify_again);
 
         // also when the store was there but its session file was not
-        std::fs::remove_file(&t.inner.session_file).unwrap();
+        std::fs::remove_file(session_file(&t)).unwrap();
         assert!(t.login(login_request(&api, None)).unwrap().verify_again);
     }
 
@@ -2946,6 +2992,62 @@ mod tests {
         assert!(!t.inner.allowlist.lock().contains("@bob:m.example"));
     }
 
+    /// On a server with an encrypted store the login and the passphrase of the SDK's store are in it
+    /// and in no file; the next start restores from it. A login made with the old passphrase opens
+    /// its store as before.
+    #[test]
+    fn a_login_is_kept_in_the_encrypted_store_with_a_passphrase_of_its_own() {
+        use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
+        let api = TestApi::start();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PluginSecrets::new(Box::new(MemoryBackend::default())));
+        let open = || {
+            let store = Some(Arc::clone(&store));
+            MatrixTransport::over(dir.path(), "writer-server".into(), store).unwrap()
+        };
+        let saved = || {
+            let text = store.host_entry(MATRIX_SESSION.key).unwrap();
+            SavedSession::parse(&text.unwrap()).unwrap()
+        };
+        let t = open();
+        t.login(login_request(&api, Some("@bot:m.example/BOTDEV")))
+            .unwrap();
+        t.confirm_login();
+        assert!(!session_file(&t).exists());
+        let first = saved().store_passphrase.unwrap();
+        assert_eq!(first.len(), 64);
+        // the same device keeps its store and so its passphrase; another gets both new
+        t.login(login_request(&api, Some("@bot:m.example/BOTDEV")))
+            .unwrap();
+        t.confirm_login();
+        assert_eq!(saved().store_passphrase.as_deref(), Some(first.as_str()));
+        drop(t);
+        let again = open();
+        assert!(again.status().logged_in, "{:?}", again.status().last_error);
+        again
+            .login(login_request(&api, Some("@bot:m.example/OTHER")))
+            .unwrap();
+        again.confirm_login();
+        assert_ne!(saved().store_passphrase.unwrap(), first);
+        drop(again);
+
+        // a login of the released image, moved in
+        let old = tempfile::tempdir().unwrap();
+        let text = {
+            let t = logged_in(&api, old.path());
+            let session = SavedSession::parse(&t.inner.session.read().unwrap().unwrap()).unwrap();
+            *t.inner.client.lock() = None;
+            let real = t.inner.store_dir.join("store");
+            std::fs::remove_dir_all(&real).unwrap();
+            t.rt.block_on(build_client_at(&real, &api.url, OLD_STORE_PASSPHRASE))
+                .unwrap();
+            serde_json::to_string(&session.session).unwrap()
+        };
+        std::fs::write(old.path().join(MATRIX_SESSION.file), text).unwrap();
+        let t = MatrixTransport::new(old.path(), "writer-server".into()).unwrap();
+        assert!(t.status().logged_in, "{:?}", t.status().last_error);
+    }
+
     #[cfg(unix)]
     #[test]
     fn token_login_checks_the_whoami_user_against_the_requested_one() {
@@ -2970,8 +3072,8 @@ mod tests {
         let t2 = MatrixTransport::new(dir2.path(), "writer-server".into()).unwrap();
         let outside2 = dir2.path().join("outside2");
         std::fs::write(&outside2, "s").unwrap();
-        let _ = std::fs::remove_file(&t2.inner.session_file);
-        std::os::unix::fs::symlink(&outside2, &t2.inner.session_file).unwrap();
+        let _ = std::fs::remove_file(session_file(&t2));
+        std::os::unix::fs::symlink(&outside2, session_file(&t2)).unwrap();
         assert!(refuse_matrix_store(&t2.inner).is_err());
         // building the adapter over a symlinked store file is refused
         let dir3 = tempfile::tempdir().unwrap();
@@ -2999,7 +3101,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = MatrixTransport::new(dir.path(), "writer-server".into()).unwrap();
         std::fs::write(&t.inner.homeserver_file, b"https://old.example").unwrap();
-        std::fs::write(&t.inner.session_file, b"old-session-bytes").unwrap();
+        std::fs::write(session_file(&t), b"old-session-bytes").unwrap();
         let before_status = t.status();
         let err = t
             .login(LoginRequest {
@@ -3015,7 +3117,7 @@ mod tests {
             b"https://old.example"
         );
         assert_eq!(
-            std::fs::read(&t.inner.session_file).unwrap(),
+            std::fs::read(session_file(&t)).unwrap(),
             b"old-session-bytes"
         );
         assert_eq!(t.status().logged_in, before_status.logged_in);
@@ -3549,7 +3651,10 @@ mod tests {
                 refresh_token: None,
             },
         };
-        let old = serde_json::to_vec(&session("@bot:m.example", "DEV")).unwrap();
+        // as an earlier version kept it: with no passphrase of its own
+        let old = serde_json::to_string(&session("@bot:m.example", "DEV")).unwrap();
+        let old = SavedSession::parse(&old).unwrap();
+        assert_eq!(old.store_passphrase, None);
         assert!(keep_session_store(
             Some(&old),
             &session("@bot:m.example", "DEV"),

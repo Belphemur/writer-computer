@@ -4,9 +4,8 @@
 //!
 //! - **On the desktop** the repository is the vault's own: `<root>/.git`, with the device-local state
 //!   in `<root>/.writer/git`.
-//! - **A vault a headless host serves** ([`serve`]) is one the agent writes too, as another user of
-//!   the machine. Writer's repository of it is therefore not in it:
-//!   `<data dir>/git/<vault id>/.git`, in a folder only the host may enter, with the vault as its
+//! - **A vault a headless host serves** ([`serve`]) is one the agent writes too. Writer's repository of it is therefore not in it:
+//!   `<data dir>/git/<vault id>/.git`, in a folder its agents are kept from, with the vault as its
 //!   work tree (`core.worktree`) and the state beside it. Nothing the agent writes names a program, a
 //!   remote or a path for it.
 //! - **A folder that came to the host as a clone** has a `.git` of its own. It is read as data (no

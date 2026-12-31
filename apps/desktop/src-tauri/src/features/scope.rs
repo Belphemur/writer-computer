@@ -31,7 +31,9 @@
 //! The scope is Tauri-free except for [`FeatureScope::listen`]; the agent's pure core only sees
 //! [`Spawner`] and [`CancelToken`].
 
-use crate::spawn_identity::{send_signal, SpawnIdentity};
+#[cfg(unix)]
+use crate::spawn_identity::send_signal;
+use crate::spawn_identity::SpawnIdentity;
 use crate::watcher::{self, ObserverHandle, PathObserver};
 use parking_lot::{Condvar, Mutex};
 use std::any::{Any, TypeId};
@@ -208,8 +210,14 @@ impl Spawner {
         }
     }
 
-    /// The host spawn identity this spawner carries (`None` on the desktop): agent children run
-    /// with these uid/gid and environment overrides, and their capability sets cleared.
+    /// The command that starts `program`, held as this spawner's children are
+    /// ([`SpawnIdentity::command`]). Every `Command` given to [`Self::process`] is made here.
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        SpawnIdentity::command(self.identity.as_deref(), Path::new(program.as_ref()))
+    }
+
+    /// The host spawn identity this spawner carries (`None` on the desktop): the folders,
+    /// environment and confinement of a server's agents.
     pub fn identity(&self) -> Option<Arc<SpawnIdentity>> {
         self.identity.clone()
     }
@@ -261,10 +269,9 @@ impl Spawner {
                     .map(drop)
             }),
             process: Arc::new({
-                let identity = for_child.clone();
                 move |cmd| {
                     if let Some(id) = &for_child {
-                        id.apply(cmd);
+                        id.apply(cmd)?;
                     }
                     #[cfg(unix)]
                     {
@@ -275,7 +282,6 @@ impl Spawner {
                     let cell = Arc::new(ChildCell {
                         pid: child.id(),
                         done: AtomicBool::new(false),
-                        identity: identity.clone(),
                     });
                     Ok(ScopedChild { child, cell })
                 }
@@ -290,37 +296,35 @@ impl Spawner {
 // ---------- processes ----------
 
 /// How long a kill waits for the child to be reaped before it gives up (a kill that could not
-/// be delivered, e.g. EPERM without the helper, must never hang the caller or the scope stop).
+/// be delivered must never hang the caller or the scope stop).
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
-fn kill_group(pid: u32, identity: Option<&SpawnIdentity>) {
-    // The group id is the child's pid (`process_group(0)`); the helper signals the whole group
-    // as the agent uid on the host. A group that cannot be signalled still leaves the child, which
+fn kill_group(pid: u32) {
+    // The group id is the child's pid (`process_group(0)`). A group that cannot be signalled still leaves the child, which
     // is killed itself: nobody waits for one that was told nothing.
     let pid = pid as i32;
-    if let Err(e) = send_signal(identity, -pid, libc::SIGKILL) {
+    if let Err(e) = send_signal(-pid, libc::SIGKILL) {
         log::warn!("could not kill the process group of child {pid}: {e}");
-        if let Err(e) = send_signal(identity, pid, libc::SIGKILL) {
+        if let Err(e) = send_signal(pid, libc::SIGKILL) {
             log::warn!("could not kill child {pid}: {e}");
         }
     }
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pid: u32, _identity: Option<&SpawnIdentity>) {}
+fn kill_group(_pid: u32) {}
 
 struct ChildCell {
     pid: u32,
     /// Reaped or dropped: its group id may be reused, so it is never signalled again.
     done: AtomicBool,
-    identity: Option<Arc<SpawnIdentity>>,
 }
 
 impl ChildCell {
     fn kill(&self) {
         if !self.done.load(Ordering::SeqCst) {
-            kill_group(self.pid, self.identity.as_deref());
+            kill_group(self.pid);
         }
     }
 }
@@ -589,7 +593,7 @@ impl FeatureScope {
             return Err(refused(&self.0.id));
         }
         if let Some(identity) = &self.0.identity {
-            identity.apply(cmd);
+            identity.apply(cmd)?;
         }
         #[cfg(unix)]
         {
@@ -600,7 +604,6 @@ impl FeatureScope {
         let cell = Arc::new(ChildCell {
             pid: child.id(),
             done: AtomicBool::new(false),
-            identity: self.0.identity.clone(),
         });
         parts.processes.retain(|c| !c.done.load(Ordering::SeqCst));
         parts.processes.push(Arc::clone(&cell));

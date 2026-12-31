@@ -4174,10 +4174,14 @@ struct GatewayPolicySource {
     approvals: bool,
 }
 
+/// The folder the tests' server keeps from its agents.
+const KEPT: &str = "/data/writer";
+
 impl GateSource for GatewayPolicySource {
     fn data(&self, _root: &std::path::Path) -> GateData {
         GateData {
             gateway_command_approvals: self.approvals,
+            protected: vec![KEPT.into()],
             policy: ShellPolicy::Gateway {
                 command_approvals: self.approvals,
             },
@@ -4217,6 +4221,35 @@ fn a_gateway_chat_in_auto_still_asks_for_the_configuration_and_for_a_write_of_th
     for (id, _, _, answered) in asks {
         assert_eq!(replied(&fake, id), answered, "{id}");
         assert_eq!(has_card(&r, id), !answered, "{id}");
+    }
+}
+
+/// The server's own folder is refused to a file tool before a mode or a card is asked, and the reason
+/// is what the agent reads.
+#[test]
+fn a_file_tool_that_asks_for_the_servers_own_folder_is_refused_in_auto() {
+    let (r, fake) = gateway_chat(AgentPermissionMode::Auto, true);
+    let kept = format!("{KEPT}/*");
+    let asks = [
+        ("per_out", "external_directory", kept.as_str(), "reject"),
+        ("per_above", "external_directory", "/data/*", "reject"),
+        ("per_read", "read", "/data/writer/secrets.json", "reject"),
+        ("per_else", "external_directory", "/elsewhere/*", "once"),
+        // no file is named: not this rule's
+        (
+            "per_web",
+            "webfetch",
+            "https://example.com/data/writer/",
+            "once",
+        ),
+    ];
+    for (id, action, resource, _) in asks {
+        fake.emit(&asked_event(id, SESSION, action, resource));
+    }
+    for (id, _, _, answer) in asks {
+        wait_for("the reply", 10, || replied(&fake, id));
+        assert_eq!(reply_of(&fake, id)["decision"], answer, "{id}");
+        assert!(!has_card(&r, id), "{id}");
     }
 }
 

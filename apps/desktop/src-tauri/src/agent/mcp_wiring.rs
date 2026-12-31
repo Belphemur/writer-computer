@@ -916,6 +916,7 @@ mod tests {
                 mcp: Some(&w),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap();

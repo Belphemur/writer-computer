@@ -10,6 +10,7 @@ import * as ipc from "../ipc";
 import {
   agentSummary,
   changedAddressText,
+  confinementSummary,
   gatewaySummary,
   hostTrouble,
   TONE_CLASS,
@@ -111,6 +112,7 @@ export function ServerSection() {
             hostName: null,
             vault: null,
             error: errorMessage(e),
+            confinement: null,
             safeMode: false,
             crashDisabled: [],
           }),
@@ -322,6 +324,14 @@ export function ServerSection() {
                       >
                         {check.vault ? `Vault ${check.vault} · ` : ""}
                         {agentSummary(check.agents)} · {gatewaySummary(check.gateway)}
+                      </div>
+                    )}
+                    {connected && check.confinement && (
+                      <div
+                        className="text-[12px] text-[var(--text-muted)]"
+                        data-server-confinement={h.id}
+                      >
+                        {confinementSummary(check.confinement)}
                       </div>
                     )}
                     {trouble && (

@@ -1,5 +1,5 @@
-//! The host's file-backed secret store (`SPECs/server-mode-spec.md` §5.4): a Linux container has
-//! no OS keychain, so `ServeHost` backs `PluginSecrets` with `<data-dir>/secrets.json` (0600,
+//! The host's file-backed secret store (`SPECs/server-mode-spec.md` §5.4): `--secret-store
+//! file`, the default, backs `PluginSecrets` with `<data-dir>/secrets.json`, in plain text (0600,
 //! folder 0700, atomic temp+rename in the same folder, never through a symlink).
 //!
 //! The file is one JSON object mapping account names to values (`{ "<account>": "<value>" }`);

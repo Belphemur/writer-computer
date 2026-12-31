@@ -1,0 +1,12 @@
+#!/bin/sh
+# A server that ended stops its container, with the server's own exit code: Docker's restart policy
+# and the desktop's setup act on that. `$1` is the code, 256 for one a signal (`$2`) ended.
+. /usr/local/lib/writer-server/common.sh
+code=$1
+if [ "$code" = 256 ]; then
+  code=$((128 + $2))
+  echo "writer-server: the server was ended by signal $2" >&2
+fi
+if [ -e "$STATE/refused" ]; then code=1; fi
+stop_container "$code"
+exit 125
