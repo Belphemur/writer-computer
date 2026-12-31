@@ -315,7 +315,8 @@ impl Exec {
             .flatten()
             // not found: a name that is not there either, never one the process's own PATH finds
             .unwrap_or_else(|| Path::new("/nonexistent").join("git"));
-        let mut cmd = Command::new(program);
+        let mut cmd = self.command(program.as_os_str(), Some(folder));
+        // cleared after it: nothing a desktop's child gets is left
         cmd.env_clear()
             .env("PATH", std::env::join_paths(&dirs).unwrap_or_default())
             .env("HOME", folder)
@@ -327,11 +328,7 @@ impl Exec {
             .env("GIT_DIR", &at.git_dir)
             // no call here needs the vault, and git would open what the agent put in it
             // (`.gitattributes`, git-lfs its `.lfsconfig`)
-            .env("GIT_WORK_TREE", folder)
-            .current_dir(folder)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("GIT_WORK_TREE", folder);
         guard::pin_env(&mut cmd);
         #[cfg(test)]
         if guard::file_remotes(root) {
