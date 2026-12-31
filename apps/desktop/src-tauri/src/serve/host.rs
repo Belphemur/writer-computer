@@ -179,29 +179,6 @@ impl ServeHost {
         *self.inner.features.write() = Some(features);
     }
 
-    /// The host's injected-credentials port: reads the stored Claude login from the secret store
-    /// and never touches the process environment.
-    pub fn credentials_port(&self) -> Arc<dyn crate::agent::ports::CredentialsPort> {
-        Arc::new(crate::serve::agents::HostCredentials::new(
-            self.inner.secrets.clone(),
-        ))
-    }
-
-    /// The shell gate source of the host: both modes protect the data dir (`SPECs/server-mode-
-    /// spec.md` §5.4); container mode also uses the child HOME `/data/agents/home` and the
-    /// agent bin dir, while a bare-machine host keeps the desktop HOME and has no agent bin dir.
-    pub fn gate_source(&self) -> Arc<dyn crate::agent::shell_gate::GateSource> {
-        Arc::new(crate::agent::gate_source::DiskGateSource::of_the_host(
-            self.inner.identity.clone(),
-            self.inner.data_dir.clone(),
-        ))
-    }
-
-    /// The host's secret store shared for a host port (the agent `CredentialsPort`).
-    pub fn secrets_shared(&self) -> Option<Arc<PluginSecrets>> {
-        self.inner.secrets.clone()
-    }
-
     /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
     pub fn ask_hub(&self) -> Arc<crate::control::server::AskHub> {
         Arc::clone(&self.inner.ask_hub)

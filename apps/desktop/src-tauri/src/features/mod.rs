@@ -458,7 +458,7 @@ pub trait Feature: Send + Sync {
     }
 
     /// The host's chat session store for control follow/ownership/actions, when this feature
-    /// owns one (the gateway's host agent). `None` for every other feature; the default keeps
+    /// owns one (the `agent` feature). `None` for every other feature; the default keeps
     /// the control channel free of feature names.
     fn control_chat_sessions(
         &self,
@@ -467,13 +467,13 @@ pub trait Feature: Send + Sync {
         None
     }
 
-    /// Close a host-owned chat's agent session and drop its feature-side state (the gateway's
-    /// host agent: clears its opens/sinks/writer slots and closes the session). The neutral seam
-    /// the handoff uses instead of naming the feature's session store.
+    /// Let go of a host-owned chat: `agent` closes its session and the slot of its note writer, and
+    /// the gateway drops what it keeps of it. The neutral seam the handoff uses instead of naming
+    /// the feature's session store.
     fn close_host_chat(&self, _host: &dyn Host, _chat_id: &str) {}
 
     /// Flush a host-owned chat's pending note write before the control channel reads the note
-    /// (the gateway's host agent flushes its `ChatNoteWriter` slot past the debounce). The
+    /// (the `agent` feature flushes its `ChatNoteWriter` slot past the debounce). The
     /// neutral seam beside [`close_host_chat`], walked the same way. `Err`: the chat could not be
     /// saved, so the note on disk is older than the chat.
     fn flush_host_chat(
@@ -1779,8 +1779,7 @@ pub fn host_chats(features: &Features) -> Option<Arc<crate::agent::host_chats::H
 }
 
 /// The host chat session store for control follow/ownership/chat actions: the first live host
-/// feature that answers [`Feature::control_chat_sessions`]. Unlike [`host_chat_sessions`] this is
-/// not called on tool lookups, so a host agent feature may lazily ensure its sessions.
+/// feature that answers [`Feature::control_chat_sessions`].
 pub fn control_chat_sessions(
     host: &dyn Host,
 ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
@@ -1814,7 +1813,7 @@ pub fn close_host_chat(host: &dyn Host, chat_id: &str) {
 }
 
 /// Flush a host-owned chat's pending note write through whichever live host feature owns its
-/// note writer (the gateway's host agent). No feature names are read here. See
+/// note writer (`agent`). No feature names are read here. See
 /// [`Feature::flush_host_chat`].
 pub fn flush_host_chat(
     host: &dyn Host,
