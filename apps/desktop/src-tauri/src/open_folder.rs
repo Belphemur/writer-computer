@@ -54,10 +54,23 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 /// The first `cap + 1` bytes of the regular file at `path` (one byte over the cap says "it was
 /// longer"), the one capped read of a skill's `SKILL.md`. Each caller decodes them its own way.
 pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    capped(open(path)?, cap)
+}
+
+/// [`read_capped`] of a file the person picked in the system's dialog, anywhere on their computer:
+/// their own links are followed, and no folder on the way is opened (macOS can allow the picked file
+/// alone). A pipe is refused, not waited on, as everywhere here.
+pub fn read_picked(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    capped(regular(options.open(path)?)?, cap)
+}
+
+fn capped(file: File, cap: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open(path)?
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

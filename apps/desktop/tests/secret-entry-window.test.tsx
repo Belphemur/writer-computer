@@ -13,7 +13,12 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => undefined) })
 
 import codes from "@shared/secret-errors.json";
 import { SecretEntry } from "../src/secret-entry/secret-entry";
-import { tauriEntryClient, type EntryClient, type EntryInfo } from "../src/secret-entry/client";
+import {
+  tauriEntryClient,
+  type EntryClient,
+  type EntryInfo,
+  type ImportPlan,
+} from "../src/secret-entry/client";
 import { NEVER_SEES } from "../src/lib/secret-copy";
 import { importsOf, resolveSpec, sourceFiles, staticGraph, DESKTOP } from "./helpers/import-graph";
 
@@ -46,7 +51,7 @@ describe("the window's entry point", () => {
     // the commands the page calls are exactly the ones its capability grants
     const client = readFileSync(resolve(DESKTOP, "src/secret-entry/client.ts"), "utf8");
     const called = [...client.matchAll(/plugin:secret-entry\|(\w+)/g)]
-      .map((m) => m[1]!)
+      .map((m) => m[1]!.replaceAll("_", "-"))
       .sort((a, b) => a.localeCompare(b));
     // plus the clipboard clear after a paste, its one clipboard permission
     expect(client).toContain("plugin:clipboard-manager|clear");
@@ -92,6 +97,13 @@ describe("the window's entry point", () => {
     );
   });
 
+  it("holds no cryptography: Rust makes and opens the file of an export", () => {
+    for (const file of staticGraph(ENTRY)) {
+      const code = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+      expect(code, rel(file)).not.toMatch(/crypto|argon|\baes\b|cipher|\bsiv\b|btoa|atob/i);
+    }
+  });
+
   it("is the only place in the app that Writer itself types a secret's value, and the other password fields are known", () => {
     const withPassword = [
       ...sourceFiles(resolve(DESKTOP, "src"), (n) => n.endsWith(".tsx")),
@@ -104,8 +116,8 @@ describe("the window's entry point", () => {
       .sort((a, b) => a.localeCompare(b));
     expect(withPassword).toEqual(
       [
-        // the window itself
-        "src/secret-entry/secret-entry.tsx",
+        // the window itself: one field, for a value and for the password of an export
+        "src/secret-entry/secret-field.tsx",
         // the server setup's gateway login: a one-shot control credential sent straight to the
         // host and cleared, never stored on the desktop and never a vault/plugin secret
         "features/server/web/components/gateway-step.tsx",
@@ -117,6 +129,8 @@ describe("the window's entry point", () => {
 });
 
 const INFO: EntryInfo = {
+  task: "save",
+  names: [],
   name: "JIRA_TOKEN",
   suggested: null,
   hasPrefill: false,
@@ -137,6 +151,10 @@ describe("the window", () => {
     submit: [string | null, string | null][];
     cancel: number;
     cleared: number;
+    exported: [string[], string, string][];
+    chosen: number;
+    previewed: string[];
+    imported: number;
   };
   let client: EntryClient;
   const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
@@ -164,13 +182,38 @@ describe("the window", () => {
       clearClipboard: async () => {
         calls.cleared += 1;
       },
+      export: async (names, password, repeated) => {
+        calls.exported.push([names, password, repeated]);
+        return true;
+      },
+      chooseFile: async () => {
+        calls.chosen += 1;
+        return "mine.writer-secrets";
+      },
+      preview: async (password) => {
+        calls.previewed.push(password);
+        return { added: ["NEW_A", "NEW_B"], replaced: ["JIRA_TOKEN"] };
+      },
+      import: async () => {
+        calls.imported += 1;
+        return null;
+      },
       ...over,
     };
     await act(async () => root.render(<SecretEntry client={client} />));
     await act(async () => {});
   };
   beforeEach(() => {
-    calls = { info: 0, submit: [], cancel: 0, cleared: 0 };
+    calls = {
+      info: 0,
+      submit: [],
+      cancel: 0,
+      cleared: 0,
+      exported: [],
+      chosen: 0,
+      previewed: [],
+      imported: 0,
+    };
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -345,31 +388,293 @@ describe("the window", () => {
     expect(container.querySelector("[data-entry-value]")).not.toBeNull();
   });
 
+  const EXPORT: EntryInfo = {
+    ...INFO,
+    task: "export",
+    name: null,
+    agent: false,
+    folder: null,
+    names: ["JIRA_TOKEN", "OTHER", "plug"],
+  };
+  const IMPORT: EntryInfo = { ...EXPORT, task: "import", names: [] };
+  const PASSWORD = "correct horse battery";
+  const input = (sel: string) => container.querySelector<HTMLInputElement>(sel)!;
+  const click = (label: string) => act(async () => button(label).click());
+  const escape = () =>
+    act(async () => {
+      $("main")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  const paste = async (el: HTMLElement) => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => void el.dispatchEvent(new Event("paste", { bubbles: true })));
+      await act(async () => void vi.runAllTimers());
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+  /** An import whose file and password are given. */
+  const readyToImport = async (over: Partial<EntryClient> = {}) => {
+    await mount(IMPORT, over);
+    await click("Choose file…");
+    await type(input("[data-entry-password]"), PASSWORD);
+  };
+
+  it("exports every secret but the ones the person leaves out, with the password typed twice", async () => {
+    await mount(EXPORT);
+    const ticks = () =>
+      [...container.querySelectorAll<HTMLInputElement>("[data-entry-choose]")].map(
+        (b) => b.checked,
+      );
+    expect(ticks()).toEqual([true, true, true]);
+    await act(async () => input('[data-entry-choose="OTHER"]').click());
+    expect(ticks()).toEqual([true, false, true]);
+    await type(input("[data-entry-password]"), PASSWORD);
+    await type(input("[data-entry-repeated]"), "something else");
+    await click("Export");
+    // Rust judges the two
+    expect(calls.exported).toEqual([[["JIRA_TOKEN", "plug"], PASSWORD, "something else"]]);
+    expect(container.textContent).toContain("At least 12 characters. Writer cannot recover it.");
+  });
+
+  it("ticks all or none at once, and exports nothing when none is ticked", async () => {
+    await mount(EXPORT);
+    await act(async () => input("[data-entry-all]").click());
+    expect(container.querySelectorAll("[data-entry-choose]:checked")).toHaveLength(0);
+    expect((button("Export") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => input("[data-entry-all]").click());
+    expect(container.querySelectorAll("[data-entry-choose]:checked")).toHaveLength(3);
+    expect((button("Export") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps the form after a cancelled save dialog and after a refusal", async () => {
+    let answer: () => Promise<boolean> = async () => false;
+    await mount(EXPORT, { export: () => answer() });
+    await type(input("[data-entry-password]"), PASSWORD);
+    await type(input("[data-entry-repeated]"), PASSWORD);
+    await click("Export");
+    expect($("[data-entry-problem]")).toBeNull();
+    answer = () => Promise.reject("The two passwords are not the same");
+    await click("Export");
+    expect($("[data-entry-problem]")?.textContent).toBe("The two passwords are not the same");
+    expect(input("[data-entry-password]").value).toBe(PASSWORD);
+    expect((button("Export") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("empties the clipboard after a paste into the second password only", async () => {
+    await mount(EXPORT);
+    await paste(input("[data-entry-password]"));
+    expect(calls.cleared).toBe(0);
+    await paste(input("[data-entry-repeated]"));
+    expect(calls.cleared).toBe(1);
+  });
+
+  it("asks for a file and its password, shows what an import does, then imports", async () => {
+    await mount(IMPORT);
+    expect((button("Continue") as HTMLButtonElement).disabled).toBe(true);
+    await click("Choose file…");
+    expect($("[data-entry-file]")?.textContent).toBe("mine.writer-secrets");
+    await type(input("[data-entry-password]"), PASSWORD);
+    await click("Continue");
+    expect(calls.previewed).toEqual([PASSWORD]);
+    const part = (does: string) => $(`[data-entry-plan="${does}"]`)?.textContent;
+    expect(part("Replaces")).toBe("Replaces 1JIRA_TOKEN");
+    expect(part("Adds")).toBe("Adds 2NEW_ANEW_B");
+    expect(container.textContent).toContain("New secrets start with no access.");
+    expect(calls.imported).toBe(0);
+    // the focus is in the window, so Escape is heard
+    expect($("main")!.contains(document.activeElement)).toBe(true);
+    await click("Import");
+    expect(calls.imported).toBe(1);
+  });
+
+  it("says nothing of new secrets when there are none", async () => {
+    await readyToImport({ preview: async () => ({ added: [], replaced: ["A"] }) });
+    await click("Continue");
+    expect($('[data-entry-plan="Adds"]')).toBeNull();
+    expect(container.textContent).not.toContain("no access");
+  });
+
+  it("clears a wrong password and keeps the file", async () => {
+    await readyToImport({ preview: () => Promise.reject("Wrong password or damaged file") });
+    await click("Continue");
+    expect($("[data-entry-problem]")?.textContent).toBe("Wrong password or damaged file");
+    expect(input("[data-entry-password]").value).toBe("");
+    expect(document.activeElement).toBe(input("[data-entry-password]"));
+    expect($("[data-entry-file]")?.textContent).toBe("mine.writer-secrets");
+  });
+
+  it("keeps the file chosen before when the dialog is cancelled, and the preview after a no", async () => {
+    let name: string | null = "mine.writer-secrets";
+    await readyToImport({
+      chooseFile: async () => name,
+      import: () => Promise.reject("EPERM: not confirmed in the dialog; nothing was changed"),
+    });
+    name = null;
+    await click("Choose file…");
+    expect($("[data-entry-file]")?.textContent).toBe("mine.writer-secrets");
+    await click("Continue");
+    await click("Import");
+    expect($("[data-entry-problem]")?.textContent).toContain("not confirmed");
+    expect((button("Import") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("shows what an import would do now when the secrets changed since the preview", async () => {
+    let answer: ImportPlan | null = { added: [], replaced: ["JIRA_TOKEN", "NEW_A"] };
+    await readyToImport({
+      preview: async () => ({ added: ["NEW_A"], replaced: ["JIRA_TOKEN"] }),
+      import: async () => {
+        calls.imported += 1;
+        return answer;
+      },
+    });
+    await click("Continue");
+    await click("Import");
+    expect($('[data-entry-plan="Replaces"]')?.textContent).toBe("Replaces 2JIRA_TOKENNEW_A");
+    expect($('[data-entry-plan="Adds"]')).toBeNull();
+    expect($("[data-entry-problem]")?.textContent).toBe("The secrets changed. Check the list.");
+    answer = null;
+    await click("Import");
+    expect(calls.imported).toBe(2);
+    expect($("[data-entry-problem]")).toBeNull();
+  });
+
+  it("hears Escape after a button pressed by keyboard was disabled or went away", async () => {
+    const never = () => new Promise<never>(() => {});
+    const press = async (label: string) => {
+      button(label).focus();
+      await click(label);
+      // what a browser does when the focused button is disabled
+      (document.activeElement as HTMLElement).blur();
+    };
+    const steps: (() => Promise<void>)[] = [
+      async () => {
+        await mount(INFO, { submit: never });
+        await type(input("[data-entry-value]"), VALUE);
+        await press("Save");
+      },
+      async () => {
+        await mount(EXPORT, { export: never });
+        await press("Export");
+      },
+      async () => {
+        await mount(IMPORT, { chooseFile: never });
+        await press("Choose file…");
+      },
+      async () => {
+        await readyToImport({ preview: never });
+        await press("Continue");
+      },
+      async () => {
+        await readyToImport({ import: never });
+        await click("Continue");
+        await press("Import");
+      },
+      () => mount(INFO, { info: () => Promise.reject(new Error("gone")) }),
+    ];
+    for (const [i, step] of steps.entries()) {
+      calls.cancel = 0;
+      await step();
+      expect(document.activeElement, String(i)).toBe(document.body);
+      await act(async () => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+      });
+      expect(calls.cancel, String(i)).toBe(1);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
+  it("shows the keyboard focus of the list of names, which scrolls", () => {
+    const css = readFileSync(resolve(DESKTOP, "src/secret-entry/secret-entry.css"), "utf8");
+    expect(css).toMatch(/\.names:focus-visible \{\s*outline: 2px solid var\(--focus\)/);
+    expect(css).not.toMatch(/\.names:focus[^{]*\{\s*outline: none/);
+  });
+
+  it("shows slow work at once, takes no second click, and Cancel and Escape do not wait for it", async () => {
+    const never = () => new Promise<never>(() => {});
+    let started = 0;
+    const slow = () => {
+      started += 1;
+      return never();
+    };
+    const steps: [string, string, () => Promise<void>][] = [
+      ["Export", "Exporting…", () => mount(EXPORT, { export: slow })],
+      ["Continue", "Checking…", () => readyToImport({ preview: slow })],
+      [
+        "Import",
+        "Importing…",
+        async () => {
+          await readyToImport({ import: slow });
+          await click("Continue");
+        },
+      ],
+    ];
+    for (const [label, says, open] of steps) {
+      calls.cancel = started = 0;
+      await open();
+      await click(label);
+      expect((button(says) as HTMLButtonElement).disabled).toBe(true);
+      await click(says);
+      expect(started, label).toBe(1);
+      await click("Cancel");
+      await escape();
+      expect(calls.cancel).toBe(2);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
+  it("opens one file dialog at a time", async () => {
+    let asked = 0;
+    await mount(IMPORT, {
+      chooseFile: () => {
+        asked += 1;
+        return new Promise(() => {});
+      },
+    });
+    await click("Choose file…");
+    await click("Choose file…");
+    expect(asked).toBe(1);
+    await escape();
+    expect(calls.cancel).toBe(1);
+  });
+
   it("says so, and offers Close, when the request is gone", async () => {
     await mount(INFO, {
       info: async () => {
         throw new Error("gone");
       },
     });
-    expect($("[role=alert]")?.textContent).toContain("no longer asking");
+    expect($("[role=alert]")?.textContent).toContain("no longer in use");
     await act(async () => button("Close").click());
     expect(calls.cancel).toBe(1);
   });
 });
 
 describe("the client", () => {
-  it("calls only the three commands of the entry plugin and the clipboard clear, and none returns a value", async () => {
+  it("calls only the commands of the entry plugin and the clipboard clear", async () => {
     const core = await import("@tauri-apps/api/core");
     const invoke = vi.mocked(core.invoke);
     invoke.mockClear();
     await tauriEntryClient.info();
     await tauriEntryClient.submit("A_KEY", VALUE);
     await tauriEntryClient.cancel();
+    await tauriEntryClient.export(["A_KEY"], "one", "two");
+    await tauriEntryClient.chooseFile();
+    await tauriEntryClient.preview("one");
+    await tauriEntryClient.import();
     await tauriEntryClient.clearClipboard();
     expect(invoke.mock.calls).toEqual([
       ["plugin:secret-entry|info"],
       ["plugin:secret-entry|submit", { name: "A_KEY", value: VALUE }],
       ["plugin:secret-entry|cancel"],
+      ["plugin:secret-entry|export", { names: ["A_KEY"], password: "one", repeated: "two" }],
+      ["plugin:secret-entry|choose_file"],
+      ["plugin:secret-entry|preview", { password: "one" }],
+      ["plugin:secret-entry|import"],
       ["plugin:clipboard-manager|clear"],
     ]);
   });

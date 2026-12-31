@@ -125,3 +125,5 @@ Chosen option: **A**, accepted 2026-11-24 with phase 2 built. The OpenCode half 
 - Amends A19 (`mcp_cli_probe` becomes `mcp_list`, the re-check gated by `restart_on_config_change`), the 2026-11-19 ADR "Hand Writer's MCP server to every agent backend through its adapter" (`deny_server`, `serverPrefix`), risk 10.1, `native-agent-spec.md` 8.1 item 6, and `opencode-backend-spec.md` 9.10 and 9.11.
 - Evidence: `SPECs/opencode-backend-spec.md` 4.13, `SPECs/native-agent-spec.md` 7.1, fixtures `features/opencode/fixtures/global-c*.json` and `src-tauri/src/agent/fixtures/k-k0*.json`.
 - Revisit when OpenCode changes its policy order or `GET /api/config`, or Claude defers or names MCP tools differently.
+
+**Note, 2026-12-31 (phase 18).** Writer still reads no harness config file. For a Writer server it now also reads each server's definition, not only its name, through the harness's own command or API (`claude mcp get`, OpenCode's `GET /api/config`), to give a server the desktop's MCP servers. See [give a server the desktop's MCP servers, and sign in to them from the desktop](2026-12-31-give-a-server-the-desktops-mcp-servers-and-sign-in-to-them-from-the-desktop.md).

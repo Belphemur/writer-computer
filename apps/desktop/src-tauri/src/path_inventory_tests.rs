@@ -106,6 +106,8 @@ const CONTENT: Table = &[
             ("agent/memory.rs", 1),
             ("attachments.rs", 1),
             ("git/forgejo.rs", 1),
+            // the encrypted export of the user's secrets, where they save it or choose it
+            ("secret_entry/transfer.rs", 1),
         ],
     ),
     (
@@ -136,7 +138,7 @@ const CONTENT: Table = &[
     (
         "the opened folder itself: its form off Unix, and its walk from `/`",
         &[
-            ("open_folder.rs", 18),
+            ("open_folder.rs", 19),
             ("pysandbox/nofollow.rs", 3),
             ("pysandbox/tree_walk.rs", 4),
         ],
