@@ -1,5 +1,7 @@
 # Gateway attachments: generated charts and drawings sent to the user
 
+**The user sending pictures and PDFs to the bot is phase 17** (2026-12-31, [ADR](../decisions/2026-12-31-take-images-in-a-servers-chats-from-the-matrix-room-and-from-the-desktop.md)). What follows is parked for the other direction only.
+
 Status: **parked future work** (2026-12-25). Not planned, no phase, no ADR. The gateway today sends
 text only; this idea covers the bot sending a **generated artifact** into the chat room — a chart as
 SVG, an Excalidraw drawing as PNG (or SVG) — and, separately, the user sending files the other way.
