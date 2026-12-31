@@ -311,6 +311,9 @@ fn install_desktop_ports<R: Runtime>(app: &AppHandle<R>, sessions: &AgentSession
 fn start_host_chats(host: &dyn Host, sessions: Arc<AgentSessions>, scope: &FeatureScope) {
     sessions.ports().set_cards(Arc::new(host_ports::Cards));
     let chats = scope.manage(HostChats::new(host.clone_host(), sessions, scope.spawner()));
+    // made as the server starts, not by its first chat: one that cannot be made is in the log then,
+    // and the image's check (`verify-container.sh`), which starts no chat, sees the real one
+    chats.launcher();
     let weak = Arc::downgrade(&chats);
     scope.on_stop(move || {
         if let Some(chats) = weak.upgrade() {

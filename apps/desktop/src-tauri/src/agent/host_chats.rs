@@ -517,7 +517,8 @@ impl HostChats {
         Ok(())
     }
 
-    fn launcher(&self) -> Option<Launcher> {
+    /// The `writer` launcher its chats are given. Blocking: file IO.
+    pub fn launcher(&self) -> Option<Launcher> {
         let app_data = self.host.app_data_dir()?;
         cli_launcher::given(self.host.spawn_identity().as_ref(), &app_data)
     }
