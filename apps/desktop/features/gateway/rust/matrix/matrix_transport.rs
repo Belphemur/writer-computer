@@ -32,8 +32,10 @@ use matrix_sdk::ruma::api::client::room::create_room::v3::{
 };
 use matrix_sdk::ruma::api::error::ErrorKind as RumaErrorKind;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
+use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{MessageType, SyncRoomMessageEvent};
+use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
 use matrix_sdk::ruma::events::{
     room::encryption::RoomEncryptionEventContent, AnyStrippedStateEvent, AnyToDeviceEvent,
     InitialStateEvent, SyncMessageLikeEvent,
@@ -1016,6 +1018,10 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     let SyncMessageLikeEvent::Original(original) = ev else {
                         return;
                     };
+                    // the choices the bot itself puts on a card
+                    if original.sender == room.own_user_id() {
+                        return;
+                    }
                     if !room_is_encrypted(&room).await
                         || !user_allowed(&inner.allowlist.lock(), original.sender.as_ref())
                     {
@@ -1039,6 +1045,29 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                 }
             },
         );
+    }
+    // a reaction taken back: only the id of what was removed, which the engine knows or does not
+    {
+        let inner = Arc::clone(inner);
+        client.add_event_handler(move |ev: SyncRoomRedactionEvent, room: Room| {
+            let inner = Arc::clone(&inner);
+            async move {
+                let _ticket = inner.handlers.enter();
+                let SyncRoomRedactionEvent::Original(original) = ev else {
+                    return;
+                };
+                if !user_allowed(&inner.allowlist.lock(), original.sender.as_ref()) {
+                    return;
+                }
+                let rules = room.clone_info().room_version_rules_or_default();
+                let removed = original.redacts(&rules.redaction).to_string();
+                inner.events.lock().push_back(TransportEvent::EventRemoved {
+                    room_id: room.room_id().to_string(),
+                    removed_event_id: removed,
+                    sender: original.sender.to_string(),
+                });
+            }
+        });
     }
     // membership
     {
@@ -1477,7 +1506,8 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
                     }
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
                     TransportEvent::Membership(m) => Some(m.room_id.as_str()),
-                    TransportEvent::Gap { room_id } => Some(room_id.as_str()),
+                    TransportEvent::Gap { room_id }
+                    | TransportEvent::EventRemoved { room_id, .. } => Some(room_id.as_str()),
                     TransportEvent::Invite(_) | TransportEvent::Ignored => None,
                 };
                 room.is_some() && pairing_room.as_deref() == room
@@ -2203,6 +2233,35 @@ impl GatewayTransport for MatrixTransport {
                     mapped
                 })?;
             Ok(sent.response.event_id.to_string())
+        })
+    }
+
+    fn send_reaction(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        key: &str,
+        txn_id: &str,
+    ) -> Result<(), TransportError> {
+        let inner = Arc::clone(&self.inner);
+        let room_id = room_id.to_string();
+        let key = key.to_string();
+        let event_id: Result<OwnedEventId, _> = event_id.parse();
+        let txn_id: OwnedTransactionId = txn_id.into();
+        self.bounded(async move {
+            let room = self.require_room(&room_id).await?;
+            let event_id =
+                event_id.map_err(|_| err(TransportErrorKind::Refused, "invalid event id"))?;
+            let content = ReactionEventContent::new(Annotation::new(event_id, key));
+            room.send(content)
+                .with_transaction_id(txn_id)
+                .await
+                .map_err(|e| {
+                    let mapped = map_sdk(&e);
+                    record_error(&inner, &mapped);
+                    mapped
+                })?;
+            Ok(())
         })
     }
 

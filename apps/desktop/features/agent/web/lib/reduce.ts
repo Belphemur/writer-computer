@@ -1176,7 +1176,11 @@ export const canSteer = (chat: Chat): boolean =>
 
 /** Stop has something to stop: a turn is busy, or a run of the chat goes on after it (a late run
  *  the call handed to Writer; `runs-in-flight`, from the session). */
-export const canStop = (chat: Chat): boolean => isBusy(chat) || (chat.runsInFlight ?? 0) > 0;
+export const canStop = (chat: Chat): boolean =>
+  isBusy(chat) ||
+  (chat.runsInFlight ?? 0) > 0 ||
+  // a followed chat has no session here: its transcript says that its host is in a turn
+  (chat.remoteFollowing === true && isRunning(chat.turns[chat.turns.length - 1]));
 
 export const isBusy = (chat: Chat): boolean =>
   chat.state === "running" ||

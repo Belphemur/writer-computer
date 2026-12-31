@@ -35,7 +35,7 @@ pub struct ReactionEvent {
     pub sender_device: Option<String>,
     pub device_verified: bool,
     pub encrypted: bool,
-    /// The reaction key (`✅`, `❌`, anything else is ignored).
+    /// The reaction key (what each means is `core::cards`).
     pub key: String,
 }
 
@@ -65,6 +65,12 @@ pub struct InviteEvent {
 pub enum TransportEvent {
     Message(MessageEvent),
     Reaction(ReactionEvent),
+    /// `sender` deleted an event of theirs in this room: what it was is not known here.
+    EventRemoved {
+        room_id: RoomId,
+        removed_event_id: EventId,
+        sender: String,
+    },
     Membership(MembershipEvent),
     Invite(InviteEvent),
     /// A photo, file, voice note or video (`body` is empty): the gateway only says it cannot
@@ -269,7 +275,17 @@ pub trait GatewayTransport: Send + Sync {
         txn_id: &str,
     ) -> Result<EventId, TransportError>;
 
-    /// Edit a message the bot sent (approval/question cards).
+    /// Put a reaction of the bot on a message. `txn_id` as in [`Self::send_message`]; one the bot has
+    /// there already is `Rejected`.
+    fn send_reaction(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        key: &str,
+        txn_id: &str,
+    ) -> Result<(), TransportError>;
+
+    /// Edit a message the bot sent (a card).
     fn edit_message(&self, room_id: &str, event_id: &str, body: &str)
         -> Result<(), TransportError>;
 

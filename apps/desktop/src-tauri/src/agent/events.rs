@@ -437,6 +437,15 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },
+    /// The card `card_id` was answered somewhere else than in a pane of this app: in the chat's
+    /// Matrix room, or on a desktop that follows a server's chat. Sent before the event that closes
+    /// the card by its kind, with the exact end, so every copy says how it ended and where. A pane
+    /// that answers a chat of its own never sees it.
+    CardAnswered {
+        card_id: String,
+        end: super::cards::CardEnd,
+        place: super::cards::CardPlace,
+    },
     /// Every "Allow for this chat" the chat holds now (addendum D7), in the order they were given:
     /// the whole list each time, so the latest event is the state (an empty list: none left).
     ChatSecretAllowances { allowances: Vec<ChatAllowance> },

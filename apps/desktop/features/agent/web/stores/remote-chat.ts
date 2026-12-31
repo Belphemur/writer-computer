@@ -29,6 +29,7 @@ import {
   takeUpTexts,
   useAgentStore,
 } from "./agent-store";
+import { cardEvent, cardList, dropCards, followCards } from "./remote-cards";
 import { reduceEvent } from "../lib/reduce";
 import { parseChatNote } from "../lib/chat-note";
 import { chatFromNote } from "../lib/chat-from-note";
@@ -213,8 +214,8 @@ function setChat(chatId: string, patch: (chat: Chat) => Chat) {
   });
 }
 
-/** Follower cards are muted and never answerable (spec §3.4): pending questions and permission
- *  rows in the transcript become cancelled summaries; no answer control is rendered. */
+/** The transcript of a followed chat has no answer controls: pending questions and permission rows
+ *  in it are cancelled summaries. Its open cards are the pinned ones (`remote-cards.ts`). */
 function muteFollowerCards(chat: Chat): Chat {
   let changed = false;
   const turns = chat.turns.map((turn) => {
@@ -245,7 +246,7 @@ function muteFollowerCards(chat: Chat): Chat {
   };
 }
 
-/** What the pane shows after these events: a follower's cards are muted and never answerable. */
+/** What the transcript shows after these events; the cards are kept apart (`remote-cards.ts`). */
 function folded(chat: Chat, events: readonly AgentEvent[]): Chat {
   const now = Date.now();
   let next = chat;
@@ -255,6 +256,7 @@ function folded(chat: Chat, events: readonly AgentEvent[]): Chat {
     pendingPermissions: [],
     secretRequest: null,
     secretRun: null,
+    cardWaits: {},
   });
 }
 
@@ -370,6 +372,8 @@ function onFollowEvent(session: Session, envelope: Envelope) {
     return;
   }
   session.cursor = { ...session.cursor, afterSeq: envelope.seq };
+  // at once, whatever the transcript waits for: a card holds the agent up
+  cardEvent(session.chatId, envelope.event);
   if (session.held) {
     session.held.push(envelope);
     return;
@@ -423,6 +427,7 @@ export function startFollow(
     failed: false,
   };
   sessions.set(chatId, session);
+  followCards(chatId, target);
   const handlers = {
     onSnapshot: (snapshot: FollowSnapshot) => {
       if (!isCurrent(session)) return;
@@ -444,6 +449,8 @@ export function startFollow(
         session.refreshAtTurnEnd = midTurn(snapshot.state);
         if (!noteInHand || snapshot.resync) void readNote(session);
       }
+      // (a gap in the events above started another subscription: its own snapshot has the list)
+      if (sessions.get(chatId) === session) cardList(chatId, snapshot.openCards);
       for (const envelope of early) onFollowEvent(session, envelope);
     },
     onEvent: (envelope: { chatId: string; seq: number; event: AgentEvent }) => {
@@ -463,6 +470,7 @@ export function startFollow(
         remoteFollowing: !session.failed,
       }));
       for (const envelope of snapshot.events) onFollowEvent(session, envelope);
+      if (sessions.get(chatId) === session) cardList(chatId, snapshot.openCards);
     },
   };
   void target
@@ -487,6 +495,7 @@ export function stopFollow(chatId: string, keepPending = false): void {
   const session = sessions.get(chatId);
   if (!session) return;
   sessions.delete(chatId);
+  if (!keepPending) dropCards(chatId);
   try {
     session.stop?.();
   } catch {
@@ -767,6 +776,21 @@ export async function routeRemoteChatAction(
     if (!isOwnershipRefusal(reason)) throw e;
     return { handled: true, reason };
   }
+}
+
+/** Stops the turn its host runs. What the pane shows follows from the host's events. */
+export async function stopRemoteChat(chatId: string): Promise<void> {
+  const target = sessions.get(chatId)?.target;
+  if (!target) return;
+  const was = useAgentStore.getState().chats[chatId]?.state ?? "ended";
+  setChat(chatId, (chat) => ({ ...chat, state: "cancelling", remoteError: null }));
+  try {
+    await target.action(chatId, "stop");
+  } catch (e) {
+    setChat(chatId, (chat) => ({ ...chat, remoteError: errorText(e) }));
+  }
+  // the turn's end comes as an event; "Stopping" never waits for one that may not come
+  setChat(chatId, (chat) => (chat.state === "cancelling" ? { ...chat, state: was } : chat));
 }
 
 /** Test seam: clear every session and pending token. */

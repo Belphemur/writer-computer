@@ -2,6 +2,7 @@
 import type { PermissionSuggestion } from "@features/agent/web/lib/events";
 import { describe, expect, it, vi } from "vite-plus/test";
 import writerCommands from "@shared/agent-tools/writer-commands.json";
+import permissionVectors from "@shared/permission-choices.json";
 import { contextRefLabel, estimateTokens } from "@features/agent/web/lib/context-text";
 import { createEventPump } from "@features/agent/web/lib/client";
 import type { AgentEvent, AgentEventEnvelope } from "@features/agent/web/lib/events";
@@ -74,6 +75,22 @@ describe("tool kinds", () => {
         (c) => c.persist,
       ),
     ).toEqual(["accept-edits"]);
+    // the host offers the same for a chat it runs (`permission_update.rs`)
+    for (const { name, suggestions, offered } of permissionVectors) {
+      const choices = permissionChoices(suggestions as never);
+      for (const [place, persist] of [
+        ["chat", "session"],
+        ["project", "project"],
+      ] as const) {
+        const choice = choices.find((c) => c.persist === persist);
+        const expected = offered[place];
+        expect(choice?.rule ?? null, `${name}: ${place}`).toEqual(
+          expected ? expected.shown.join(", ") || null : null,
+        );
+        expect(choice !== undefined, `${name}: ${place}`).toBe(expected !== null);
+        if (choice?.rules) expect(choice.rules).toEqual(expected?.rules);
+      }
+    }
     expect(permissionChoices([])).toEqual([]);
     expect(permissionChoices([{ type: "addRules", behavior: "deny", rules: [] }])).toEqual([]);
   });

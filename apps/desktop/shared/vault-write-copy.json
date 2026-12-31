@@ -3,6 +3,7 @@
   "allows": "The script can create, change and delete files in these paths of your vault. Writer applies them after the run; undo them in Changes.",
   "dialogClause": "WRITE to your vault in {paths} (create, change and delete files there)",
   "cardTitle": "Run writes to your vault",
+  "shellChatNote": "Programs the agent's shell starts in this chat can use these secrets too.",
   "rowPrefix": "vault:",
   "wholeVaultRow": "vault-all:",
   "wholeVaultText": "Reads your whole vault",

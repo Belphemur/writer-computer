@@ -1116,6 +1116,7 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
         events: Vec::new(),
         resync: true,
         stream: None,
+        open_cards: None,
     };
     crate::ipc::protocol::to_wire(&snapshot)
         .ok()

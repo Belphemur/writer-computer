@@ -2769,6 +2769,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chatId = get().activeChatId;
       const chat = chatId ? get().chats[chatId] : null;
       if (!chatId || !chat || !canStop(chat) || chat.state === "cancelling") return;
+      if (chat.ownershipRefused) return (await import("./remote-chat")).stopRemoteChat(chatId);
       // an idle chat whose run goes on has no turn to mark as cancelling: the cancel alone stops
       // the run, and the session's count says when it is gone
       endSends(chatId, "stopped");

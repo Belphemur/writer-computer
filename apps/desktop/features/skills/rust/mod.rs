@@ -24,6 +24,7 @@
 //! the page goes; Writer's own bundled skills follow their own features.
 
 mod bindings;
+mod card;
 mod claude_folder;
 mod cli;
 mod commands;
@@ -53,7 +54,9 @@ mod secrets;
 mod trust;
 mod write;
 
-use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, SKILL_SCRIPT, USER_SKILLS};
+use crate::agent::api::{
+    CARDS_OPEN, CARDS_STOPPED, CARD_ANSWER, CARD_VIEW, CHAT_ENDED, SKILL_SCRIPT, USER_SKILLS,
+};
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
 use crate::features::{lifecycle, points, Feature, Host, HostKind, InvokeHandler, TauriFeature};
@@ -167,6 +170,31 @@ impl Feature for Skills {
         points::extend(&*host, &CHAT_ENDED, ID, |ended| {
             review::global().close_chat(&ended.root, &ended.chat_id)
         });
+        // nor can one whose turn the user stopped
+        points::extend(&*host, &CARDS_STOPPED, ID, |stopped| {
+            review::global().close_chat(&stopped.root, &stopped.chat_id)
+        });
+        // a card shown where no code of this feature runs: a room, a desktop that follows a server
+        points::provide(&*host, &CARD_VIEW, ID, {
+            let (secrets, host) = (secrets::of(&host), Arc::clone(&host));
+            move |ask| {
+                let project = sessions_of(&*host)
+                    .and_then(|s| s.by_chat(&ask.chat_id))
+                    .map(|s| s.project_dir().to_path_buf());
+                card::look(review::global(), &*secrets, project.as_deref(), ask)
+            }
+        });
+        points::provide(&*host, &CARD_ANSWER, ID, {
+            let (allow, host) = (secrets::allowances_of(&host), Arc::clone(&host));
+            move |ask| {
+                Some(card::answer(
+                    review::global(),
+                    &*allow,
+                    &*sessions_of(&*host)?,
+                    ask,
+                ))
+            }
+        });
         // a `run_python` call that is a skill's script goes through `skill_run` (`script.rs`)
         points::provide(&*host, &SKILL_SCRIPT, ID, move |ask| {
             script::answer(for_script.as_deref(), home.as_deref(), ask)
@@ -200,6 +228,11 @@ impl Feature for Skills {
         let roots: Vec<PathBuf> = host.open_windows().into_iter().map(|(_, r)| r).collect();
         q.stop(&roots, &data_dir);
     }
+}
+
+/// The agent's chats, while the agent runs.
+fn sessions_of(host: &dyn Host) -> Option<Arc<crate::agent::session::AgentSessions>> {
+    crate::features::agent_sessions(&*host.features()?)
 }
 
 /// The state `T` of the started feature.

@@ -3,11 +3,9 @@
 //! feature glue; tests use a fake. The core never holds a second session state machine.
 
 use crate::agent::backend::AgentModel;
+use crate::agent::cards::{CardReply, ClosedCard, OpenCard};
 use crate::agent::chat_store::handoff_in_progress_message;
-use crate::agent::events::{
-    AgentEvent, PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnChangesSummary,
-    TurnFinishReason,
-};
+use crate::agent::events::{AgentEvent, TurnChangesSummary, TurnFinishReason};
 use crate::agent::session::{AGENT_UNAVAILABLE, OTHER_PROJECT};
 use crate::control::protocol::OwnershipRefusal;
 use crate::features::gateway::core::render::ChangeEntry;
@@ -40,32 +38,9 @@ pub enum AgentNotification {
         turn_id: String,
         files: Vec<ChangeEntry>,
     },
-    PermissionRequest {
-        request_id: String,
-        tool: String,
-        input: serde_json::Value,
-        description: Option<String>,
-        shell: bool,
-    },
-    PermissionResolved {
-        request_id: String,
-        allowed: bool,
-    },
-    QuestionRequest {
-        request_id: String,
-        questions: Vec<Question>,
-    },
-    QuestionResolved {
-        request_id: String,
-        answered: bool,
-    },
-    SecretRequest {
-        request_id: String,
-        names: Vec<String>,
-    },
-    SecretResolved {
-        request_id: String,
-    },
+    /// A card waits for the user, or what an open one shows changed.
+    CardOpened(OpenCard),
+    CardClosed(ClosedCard),
     Error {
         message: String,
     },
@@ -95,13 +70,9 @@ pub enum AgentNotification {
 
 pub type AgentSink = Arc<dyn Fn(AgentNotification) + Send + Sync>;
 
-/// Map one agent event to a gateway notification. `is_shell` comes from the chat's backend tool
-/// table (the one shared table, never a hardcoded name). Streaming deltas, tool rows and usage
-/// are dropped.
-pub fn notification_from_event(
-    ev: &AgentEvent,
-    is_shell: &dyn Fn(&str) -> bool,
-) -> Option<AgentNotification> {
+/// Map one agent event to a gateway notification. Streaming deltas, tool rows and usage are
+/// dropped; the cards have their own way (`HostAgent`), which asks the session.
+pub fn notification_from_event(ev: &AgentEvent) -> Option<AgentNotification> {
     match ev {
         AgentEvent::Text { text, .. } => Some(AgentNotification::Text { text: text.clone() }),
         AgentEvent::TurnFinished {
@@ -121,53 +92,6 @@ pub fn notification_from_event(
         AgentEvent::TurnChanges(summary) => Some(AgentNotification::TurnChanges {
             turn_id: summary.turn_id.clone(),
             files: change_entries(summary),
-        }),
-        AgentEvent::PermissionRequest {
-            request_id,
-            tool,
-            input,
-            description,
-            ..
-        } => Some(AgentNotification::PermissionRequest {
-            request_id: request_id.clone(),
-            tool: tool.clone(),
-            input: input.clone(),
-            description: description.clone(),
-            shell: is_shell(tool),
-        }),
-        AgentEvent::PermissionResolved {
-            request_id,
-            resolution,
-        } => Some(AgentNotification::PermissionResolved {
-            request_id: request_id.clone(),
-            allowed: *resolution == crate::agent::events::PermissionResolution::Allowed,
-        }),
-        AgentEvent::QuestionRequest {
-            request_id,
-            questions,
-            ..
-        } => Some(AgentNotification::QuestionRequest {
-            request_id: request_id.clone(),
-            questions: questions.clone(),
-        }),
-        AgentEvent::QuestionResolved {
-            request_id,
-            resolution,
-            ..
-        } => Some(AgentNotification::QuestionResolved {
-            request_id: request_id.clone(),
-            answered: *resolution == crate::agent::events::QuestionResolution::Answered,
-        }),
-        AgentEvent::SecretRequest {
-            request_id,
-            secrets,
-            ..
-        } => Some(AgentNotification::SecretRequest {
-            request_id: request_id.clone(),
-            names: secrets.iter().map(|s| s.name.clone()).collect(),
-        }),
-        AgentEvent::SecretResolved { request_id, .. } => Some(AgentNotification::SecretResolved {
-            request_id: request_id.clone(),
         }),
         AgentEvent::Error { message, .. } => Some(AgentNotification::Error {
             message: message.clone(),
@@ -320,6 +244,17 @@ pub struct ModelAsk {
 /// What a chat's agent is doing now. A waiting message is lost when the chat closes now.
 pub use crate::agent::host_chats::Turn as TurnState;
 
+pub use super::waiting::WaitingCard;
+
+/// Why an answer did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotAnswered {
+    /// The card is closed, or another answer was first.
+    Closed,
+    /// It could not be carried out: the card still waits.
+    Waits,
+}
+
 /// The agent operations the gateway uses. Implemented by the feature glue over
 /// `AgentSessions` and by the fake in the tests.
 pub trait AgentPort: Send + Sync {
@@ -365,32 +300,19 @@ pub trait AgentPort: Send + Sync {
     /// Cancel the running turn; whether there was one to stop.
     fn cancel(&self, chat_id: &str) -> Result<bool, String>;
 
-    /// Answer a permission request with Allow once or Deny.
-    fn permission(
+    /// Give the user's answer from the room to an open card. The card's end comes back as
+    /// [`AgentNotification::CardClosed`].
+    fn answer_card(
         &self,
         chat_id: &str,
-        request_id: &str,
-        decision: PermissionDecision,
-    ) -> Result<(), String>;
+        card_id: &str,
+        reply: &CardReply,
+    ) -> Result<(), NotAnswered>;
 
-    /// Answer an open question card (`None` declines/skips it).
-    fn answer_question(
-        &self,
-        chat_id: &str,
-        request_id: &str,
-        answers: Option<Vec<QuestionAnswer>>,
-    ) -> Result<(), String>;
-
-    /// One row of an open secret request was stored or granted in the host secret store: the
-    /// same agent-core path the desktop's secret card answers through.
-    fn finish_secret_row(
-        &self,
-        _chat_id: &str,
-        _request_id: &str,
-        _name: &str,
-        _outcome: SecretOutcome,
-    ) -> Result<(), String> {
-        Ok(())
+    /// The cards of the host's chats that wait for their user now, whoever started the chat.
+    /// Blocking.
+    fn waiting_cards(&self) -> Vec<WaitingCard> {
+        Vec::new()
     }
 
     /// Set or clear (`None`) the chat's model.
@@ -443,17 +365,13 @@ mod tests {
     }
 
     #[test]
-    fn maps_final_text_turn_end_changes_cards_and_secrets_only() {
-        let is_shell = |t: &str| t == "Bash";
+    fn maps_final_text_turn_end_and_changes_only() {
         assert_eq!(
-            notification_from_event(
-                &AgentEvent::Text {
-                    message_id: "m".into(),
-                    block_index: 0,
-                    text: "hello".into()
-                },
-                &is_shell
-            ),
+            notification_from_event(&AgentEvent::Text {
+                message_id: "m".into(),
+                block_index: 0,
+                text: "hello".into()
+            },),
             Some(AgentNotification::Text {
                 text: "hello".into()
             })
@@ -475,7 +393,7 @@ mod tests {
             bash: false,
         };
         assert_eq!(
-            notification_from_event(&AgentEvent::TurnChanges(changes), &is_shell),
+            notification_from_event(&AgentEvent::TurnChanges(changes)),
             Some(AgentNotification::TurnChanges {
                 turn_id: "t1".into(),
                 files: vec![ChangeEntry {
@@ -485,53 +403,14 @@ mod tests {
                 }]
             })
         );
-        let perm = AgentEvent::PermissionRequest {
-            request_id: "r1".into(),
-            tool_call_id: None,
-            tool: "Bash".into(),
-            display_name: None,
-            input: serde_json::json!({"command": "ls"}),
-            description: None,
-            decision_reason: None,
-            suggestions: vec![],
-            by: None,
-            foreign: false,
-        };
-        match notification_from_event(&perm, &is_shell) {
-            Some(AgentNotification::PermissionRequest { shell, tool, .. }) => {
-                assert!(shell);
-                assert_eq!(tool, "Bash");
-            }
-            other => panic!("expected permission request: {other:?}"),
-        }
         // streaming deltas and tool rows are dropped
         assert_eq!(
-            notification_from_event(
-                &AgentEvent::TextDelta {
-                    message_id: "m".into(),
-                    block_index: 0,
-                    text: "x".into()
-                },
-                &is_shell
-            ),
+            notification_from_event(&AgentEvent::TextDelta {
+                message_id: "m".into(),
+                block_index: 0,
+                text: "x".into()
+            },),
             None
-        );
-        let secret = AgentEvent::SecretRequest {
-            request_id: "s1".into(),
-            secrets: vec![SecretRow {
-                name: "github-token".into(),
-                reason: String::new(),
-                hint: None,
-                exists: false,
-                update: false,
-            }],
-        };
-        assert_eq!(
-            notification_from_event(&secret, &is_shell),
-            Some(AgentNotification::SecretRequest {
-                request_id: "s1".into(),
-                names: vec!["github-token".into()]
-            })
         );
     }
 }

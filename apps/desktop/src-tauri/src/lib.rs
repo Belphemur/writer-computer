@@ -90,6 +90,7 @@ pub mod url_value;
 pub mod vault_events;
 pub mod vault_ops;
 pub mod version;
+mod visible_chars;
 mod watcher;
 pub mod workspace;
 pub mod writer_cli;

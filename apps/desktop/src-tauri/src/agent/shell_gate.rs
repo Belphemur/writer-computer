@@ -1359,8 +1359,8 @@ impl ShellGate {
     ) -> Asked {
         match decision {
             Decision::Deny { reason, .. } => Asked::Reject(reason),
-            // the gateway policy puts every shell call on a card when approvals are on: a mode
-            // or a saved rule never answers it
+            // the gateway policy puts every shell call on a card when approvals are on, unless the
+            // user said not to ask again: a mode never answers it
             Decision::Allow | Decision::Ask if gateway => self.gateway_card(typed, resources),
             Decision::Allow => Asked::Once,
             Decision::Ask => {
@@ -1374,11 +1374,9 @@ impl ShellGate {
                 let applied = rewritten_resources_ok(&command, resources);
                 if !applied {
                     Asked::Reject(NOT_REWRITTEN.to_string())
-                } else if gateway {
-                    Asked::Card {
-                        command: Some(command),
-                    }
-                } else if rest == Rest::Allow || self.saved_rule_covers(&command, true) {
+                } else if (rest == Rest::Allow && !gateway)
+                    || self.saved_rule_covers(&command, true)
+                {
                     Asked::Once
                 } else {
                     Asked::Card {
@@ -1394,7 +1392,11 @@ impl ShellGate {
     /// command was never seen), the card shows what will run, and what the gate denies is refused.
     fn gateway_card(&self, typed: &str, resources: &[String]) -> Asked {
         if resources.iter().all(|r| typed.contains(r.trim())) {
-            return Asked::Card { command: None };
+            return if self.saved_rule_covers(typed, false) {
+                Asked::Once
+            } else {
+                Asked::Card { command: None }
+            };
         }
         for running in resources {
             if let Decision::Deny { reason, .. } = self.decide(running) {
@@ -1463,8 +1465,8 @@ impl ShellGate {
     }
 
     /// Is this gate a host chat's gateway policy (either approval setting)? A gateway gate asks
-    /// for the card on every shell call when approvals are on and refuses them all when off; a
-    /// mode, the chat's rules or a saved rule never answers a shell call on its behalf.
+    /// for the card on every shell call no rule of the user covers when approvals are on, and
+    /// refuses them all when off; a mode never answers a shell call on its behalf.
     pub fn is_gateway(&self) -> bool {
         matches!(
             self.source.data(&self.root).policy,
@@ -4683,6 +4685,45 @@ mod tests {
                 &serde_json::json!({"command": "ls"}),
             );
             assert!(!plain.contains("permissionDecision"), "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_rule_the_user_saved_answers_a_gateway_chat_after_every_hard_refusal() {
+        use crate::agent::session::SessionOrigin;
+        let card = Asked::Card { command: None };
+        for origin in [SessionOrigin::HostGateway, SessionOrigin::HostControl] {
+            let with = |approvals| {
+                policy_gate(origin, approvals)
+                    .with_saved(std::sync::Arc::new(|| vec!["git push *".into()]))
+                    .with_chat_rules(std::sync::Arc::new(|| {
+                        vec!["make *".into(), "printf *".into()]
+                    }))
+            };
+            let on = with(true);
+            assert_eq!(on.answer_ask("git push origin", &[]), Asked::Once);
+            assert_eq!(
+                on.answer_ask("make build", &["make build".into()]),
+                Asked::Once
+            );
+            // no rule: a card, also for what only reads and for a part of a line
+            assert_eq!(on.answer_ask("ls", &[]), card);
+            assert_eq!(on.answer_ask("make a && rm b", &["rm b".into()]), card);
+            // what will run is not what was typed: its rule is not read for it
+            assert_eq!(
+                on.answer_ask("make a", &["rm b".into()]),
+                Asked::Card {
+                    command: Some("rm b".into())
+                }
+            );
+            assert!(matches!(
+                on.answer_ask("printf x > .obsidian/app.json", &[]),
+                Asked::Reject(_)
+            ));
+            assert!(matches!(
+                with(false).answer_ask("make build", &[]),
+                Asked::Reject(_)
+            ));
         }
     }
 
