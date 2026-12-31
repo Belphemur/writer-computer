@@ -8,6 +8,7 @@ use super::core::agent::{
     notification_from_event, AgentNotification, AgentOpen, AgentPort, AgentSink, NotAnswered,
     TurnState, WaitingCard,
 };
+use super::core::cards::CardKey;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardPlace, CardReply, ALREADY_ANSWERED};
 use crate::agent::events::AgentEvent;
@@ -19,7 +20,7 @@ use crate::features::points::Points;
 use crate::serve::SERVE_LABEL;
 use crate::text_diff::DiffRowKind;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 /// The chats with a room, each with what its room hears.
@@ -308,32 +309,32 @@ impl AgentPort for HostAgent {
             .map(drop)
             .map_err(|e| {
                 if e.0 == ALREADY_ANSWERED {
-                    return NotAnswered::Closed;
+                    // the one who took the card first may still fail
+                    return match sessions.card_view(&self.label(chat_id), chat_id, card_id) {
+                        Some(_) => NotAnswered::Busy,
+                        None => NotAnswered::Closed,
+                    };
                 }
                 log::warn!(target: "gateway", "gateway: a card's answer could not be carried out");
                 NotAnswered::Waits
             })
     }
 
-    fn waiting_cards(&self) -> Vec<WaitingCard> {
+    fn waiting_cards(&self, shown: &BTreeSet<CardKey>) -> Vec<WaitingCard> {
         let Some(agent) = self.running() else {
             return Vec::new();
         };
         let sessions = agent.sessions();
         let hub = sessions.follow_hub();
-        let mut out = Vec::new();
-        for (session, cards) in sessions.waiting_chats() {
-            let title = crate::agent::chat_store::load(session.root_dir(), &session.chat_id)
-                .map(|(summary, _)| summary.title)
-                .unwrap_or_default();
-            out.extend(cards.into_iter().map(|card| WaitingCard {
-                chat_id: session.chat_id.clone(),
-                card_id: card.id,
-                chat: title.clone(),
-                followed: hub.subscriber_count(&session.chat_id) > 0,
-            }));
-        }
-        out
+        sessions
+            .waiting_cards(shown)
+            .into_iter()
+            .map(|(chat_id, card_id)| WaitingCard {
+                followed: hub.subscriber_count(&chat_id) > 0,
+                chat_id,
+                card_id,
+            })
+            .collect()
     }
 
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String> {

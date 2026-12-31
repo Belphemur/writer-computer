@@ -2,6 +2,7 @@
 //! synchronous port over the agent core's `AgentSessions`. The real implementation lives in the
 //! feature glue; tests use a fake. The core never holds a second session state machine.
 
+use super::cards::CardKey;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardReply, ClosedCard, OpenCard};
 use crate::agent::chat_store::handoff_in_progress_message;
@@ -9,6 +10,7 @@ use crate::agent::events::{AgentEvent, TurnChangesSummary, TurnFinishReason};
 use crate::agent::session::{AGENT_UNAVAILABLE, OTHER_PROJECT};
 use crate::control::protocol::OwnershipRefusal;
 use crate::features::gateway::core::render::ChangeEntry;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -251,6 +253,8 @@ pub use super::waiting::WaitingCard;
 pub enum NotAnswered {
     /// The card is closed, or another answer was first.
     Closed,
+    /// Another place answers it now. When that fails, the card waits again.
+    Busy,
     /// It could not be carried out: the card still waits.
     Waits,
 }
@@ -309,9 +313,9 @@ pub trait AgentPort: Send + Sync {
         reply: &CardReply,
     ) -> Result<(), NotAnswered>;
 
-    /// The cards of the host's chats that wait for their user now, whoever started the chat.
-    /// Blocking.
-    fn waiting_cards(&self) -> Vec<WaitingCard> {
+    /// The cards of the host's chats that wait for their user now, whoever started the chat, without
+    /// those of `shown` (a room has them). Blocking.
+    fn waiting_cards(&self, _shown: &BTreeSet<CardKey>) -> Vec<WaitingCard> {
         Vec::new()
     }
 

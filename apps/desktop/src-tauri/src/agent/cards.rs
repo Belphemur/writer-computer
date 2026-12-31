@@ -21,6 +21,7 @@ use super::permission_update::offered;
 use super::runner::Session;
 use super::session::{AgentSessions, EventLog};
 use crate::pysandbox::grants::{self, Folder, Mode};
+use crate::visible_chars::mark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -52,6 +53,35 @@ pub struct CardView {
     pub offers: Vec<CardOffer>,
     /// Names of secrets the card needs and the host does not have. Names only.
     pub wants: Vec<String>,
+}
+
+impl CardView {
+    /// The view as it leaves the core: what cannot be seen in any of its texts is marked, and said.
+    /// The one place for it; a text that is marked already stays as it is.
+    pub fn marked(mut self) -> CardView {
+        let mut hidden = false;
+        let mut see = |t: &mut String| {
+            if let (marked, true) = mark(t) {
+                *t = marked;
+                hidden = true;
+            }
+        };
+        see(&mut self.title);
+        for block in &mut self.blocks {
+            match block {
+                CardBlock::Text { text }
+                | CardBlock::AgentSays { text }
+                | CardBlock::Code { text, .. } => see(text),
+            }
+        }
+        for offer in &mut self.offers {
+            see(&mut offer.label);
+        }
+        if hidden {
+            self.blocks.insert(0, text(HIDDEN_TEXT));
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -360,6 +390,53 @@ pub fn opening(event: &AgentEvent) -> Option<(&'static CardKindSpec, &str)> {
         .find_map(|k| (k.opens)(event).map(|id| (k, id)))
 }
 
+/// The event that opened a card, for a list of the open ones: which card it is and what a place
+/// needs to ask it (a question's options). What the card shows is asked of the host (`CardView`), so
+/// the list stays small however long a script is.
+pub fn listed_opening(event: AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::PermissionRequest {
+            request_id,
+            tool_call_id,
+            tool,
+            display_name,
+            by,
+            foreign,
+            ..
+        } => AgentEvent::PermissionRequest {
+            request_id,
+            tool_call_id,
+            tool,
+            display_name,
+            input: Value::Null,
+            description: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            by,
+            foreign,
+        },
+        AgentEvent::SecretRunRequest {
+            request_id,
+            secrets,
+            online,
+            via_shell,
+            ..
+        } => AgentEvent::SecretRunRequest {
+            request_id,
+            secrets,
+            folders: Vec::new(),
+            online,
+            input: Value::Null,
+            via_shell,
+        },
+        AgentEvent::SecretRequest { request_id, .. } => AgentEvent::SecretRequest {
+            request_id,
+            secrets: Vec::new(),
+        },
+        other => other,
+    }
+}
+
 /// The card `event` closes by itself, whatever its kind.
 pub fn closing(event: &AgentEvent) -> Option<(&str, CardEnd)> {
     CARD_KINDS.iter().find_map(|k| (k.closes)(event))
@@ -372,6 +449,10 @@ struct Row {
     /// The event that opened it: what a follower that joins late is told again.
     event: AgentEvent,
     claim: Option<Claim>,
+    /// A call waits in it. Only a feature's card can be open without one.
+    waiting: bool,
+    /// Stop ended it and that was said.
+    stopped: bool,
 }
 
 struct Claim {
@@ -381,7 +462,8 @@ struct Claim {
 }
 
 /// The most cards kept for a chat. Only a feature's card needs the bound: it closes with no event
-/// of its own, so its row stays and says what became of it to whoever looks. The oldest goes first.
+/// of its own, so its row stays and says what became of it to whoever looks. One that Stop ended
+/// goes first, then the oldest no call waits in; one a call waits in never does.
 const MAX_OPEN: usize = 64;
 
 /// The open cards of one chat, in the order they opened.
@@ -396,14 +478,17 @@ impl OpenCards {
     pub fn observe(&mut self, event: AgentEvent) -> Option<AgentEvent> {
         if let Some((_, id)) = opening(&event) {
             match self.rows.iter_mut().find(|r| r.id == id) {
-                Some(row) => row.event = event.clone(),
+                Some(row) => {
+                    row.event = event.clone();
+                    row.waiting = true;
+                    row.stopped = false;
+                }
                 None => {
                     if self.rows.len() >= MAX_OPEN {
-                        let free = |r: &Row| r.claim.is_none();
-                        let review = |r: &Row| free(r) && waiting_command(&r.event).is_some();
                         let rows = &self.rows;
-                        let oldest = rows.iter().position(review);
-                        if let Some(at) = oldest.or_else(|| rows.iter().position(free)) {
+                        let free = |r: &Row| r.claim.is_none() && !r.waiting;
+                        let stopped = rows.iter().position(|r| free(r) && r.stopped);
+                        if let Some(at) = stopped.or_else(|| rows.iter().position(free)) {
                             self.rows.remove(at);
                         }
                     }
@@ -411,6 +496,8 @@ impl OpenCards {
                         id: id.to_string(),
                         event: event.clone(),
                         claim: None,
+                        waiting: true,
+                        stopped: false,
                     });
                 }
             }
@@ -443,8 +530,28 @@ impl OpenCards {
         }
         if closed.is_some() {
             self.rows.remove(at);
+        } else {
+            self.rows[at].waiting = false;
         }
         Some(event)
+    }
+
+    /// Stop ended every feature's card: those it was not said of yet.
+    pub fn stop(&mut self) -> Vec<String> {
+        self.rows
+            .iter_mut()
+            .filter(|r| !r.stopped && waiting_command(&r.event).is_some())
+            .map(|r| {
+                r.stopped = true;
+                r.id.clone()
+            })
+            .collect()
+    }
+
+    /// Whoever raised the card says it is over: its row has nothing left to tell.
+    pub fn forget(&mut self, id: &str) {
+        self.rows
+            .retain(|r| r.id != id || r.waiting || r.claim.is_some());
     }
 
     /// Takes the card for an answer from `place`: the event that opened it, or an error when it is
@@ -476,6 +583,8 @@ impl OpenCards {
         let mut out = Vec::new();
         if end.is_some() || claim.held.iter().any(|e| closing(e).is_some()) {
             self.rows.remove(at);
+        } else if !claim.held.is_empty() {
+            self.rows[at].waiting = false;
         }
         if let Some(end) = end {
             out.push(AgentEvent::CardAnswered {
@@ -566,18 +675,12 @@ fn offer(choice: CardChoice, label: &str) -> CardOffer {
 
 pub const HIDDEN_TEXT: &str = "It has hidden characters, marked like ⟨U+202E⟩.";
 
-/// A text the user has to read in full, with what cannot be seen in it marked and said.
-pub fn code(lang: &str, source: &str) -> Vec<CardBlock> {
-    let (shown, hidden) = crate::visible_chars::mark(source);
-    let mut out = Vec::new();
-    if hidden {
-        out.push(text(HIDDEN_TEXT));
-    }
-    out.push(CardBlock::Code {
+/// A text the user has to read in full.
+pub fn code(lang: &str, source: &str) -> CardBlock {
+    CardBlock::Code {
         lang: lang.into(),
-        text: shown,
-    });
-    out
+        text: source.into(),
+    }
 }
 
 /// One line per folder a card grants, with its mode.
@@ -643,7 +746,7 @@ fn permission_card(cx: &CardCx<'_>, e: &AgentEvent) -> Option<OpenCard> {
         Some(command) if shell => command.to_string(),
         _ => serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string()),
     };
-    blocks.extend(code("", &shown));
+    blocks.push(code("", &shown));
     let lasting = offered(suggestions, &|t| tools.is_shell(t));
     let mut offers = vec![offer(CardChoice::Yes, "allow once")];
     if lasting.chat.is_some() {
@@ -689,8 +792,17 @@ fn or_once(
     match lasting {
         Ok(()) => Ok(done),
         Err(_) => {
-            log::warn!(target: "agent", "agent: an approval could not be kept, allowed once");
-            once().map(|()| CardEnd::AllowedOnce)
+            let given = once();
+            log::warn!(
+                target: "agent",
+                "agent: {}",
+                if given.is_ok() {
+                    "an approval could not be kept, allowed once"
+                } else {
+                    "an approval was not taken: the card may be over"
+                }
+            );
+            given.map(|()| CardEnd::AllowedOnce)
         }
     }
 }
@@ -711,14 +823,13 @@ fn answer_permission(
     let tools = cx.session.backend().tools();
     let lasting = offered(suggestions, &|t| tools.is_shell(t));
     let give = |decision, persist: Option<PermissionPersist>| {
-        // the rule the card showed and no other of the request
+        // the rules the card showed, as it showed them, and no other of the request
         let rules = match persist {
             Some(PermissionPersist::Session) => lasting.chat.clone(),
             Some(_) => lasting.project.clone(),
             None => None,
         }
-        .map(|c| c.rules)
-        .filter(|r| !r.is_empty());
+        .map(|c| c.shown);
         cx.sessions
             .permission(
                 cx.label,
@@ -793,6 +904,7 @@ pub fn question_view(q: &Question, step: usize, of: usize) -> CardView {
         offers,
         wants: Vec::new(),
     }
+    .marked()
 }
 
 fn question_card(_: &CardCx<'_>, e: &AgentEvent) -> Option<OpenCard> {
@@ -815,11 +927,8 @@ fn question_card(_: &CardCx<'_>, e: &AgentEvent) -> Option<OpenCard> {
 }
 
 fn answers_text(answers: &[QuestionAnswer]) -> String {
-    answers
-        .iter()
-        .map(|a| a.answers.join(", "))
-        .collect::<Vec<_>>()
-        .join("; ")
+    let all: Vec<String> = answers.iter().map(|a| a.answers.join(", ")).collect();
+    mark(&all.join("; ")).0
 }
 
 /// The labels of the picked options, one entry per question: every question has one, a question that
@@ -940,9 +1049,9 @@ fn run_card(_: &CardCx<'_>, e: &AgentEvent) -> Option<OpenCard> {
         }
     }
     match input.get("code").and_then(Value::as_str) {
-        Some(source) => blocks.extend(code("python", source)),
+        Some(source) => blocks.push(code("python", source)),
         // nothing the user can read: what the call holds, whole
-        None => blocks.extend(code(
+        None => blocks.push(code(
             "json",
             &serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string()),
         )),

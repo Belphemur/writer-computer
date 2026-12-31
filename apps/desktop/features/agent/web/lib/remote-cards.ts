@@ -15,20 +15,32 @@ export type RemoteCard = {
   /** An answer is on its way. Only the host's word ends this: the event that closes the card, the
    *  list that comes with a new connection, or its answer that it did not take it. */
   pending: boolean;
+  /** The host took the answer from here: the event that closes the card is about it. */
+  taken: boolean;
+  /** Another answer came first, or the host's event was faster than its answer to this one: what is
+   *  said of the card when it turns out that the one from here did not count. */
+  first: string | null;
   problem: string | null;
   /** It was answered in another place: what the pane says of it until the turn ends. */
   closed: string | null;
 };
+
+/** No answer is on its way from here. */
+export const IDLE = { pending: false, taken: false, first: null } as const;
 
 const opened = (id: string, event: AgentEvent): RemoteCard => ({
   id,
   questions: event.type === "question-request" ? event.questions : null,
   by: ("by" in event && event.by) || null,
   view: null,
-  pending: false,
+  ...IDLE,
   problem: null,
   closed: null,
 });
+
+/** The cards that still wait for an answer. */
+export const waits = (cards: readonly RemoteCard[]): boolean =>
+  cards.some((c) => c.closed === null);
 
 /** The id of the card `event` opens. */
 function opens(event: AgentEvent): string | null {
@@ -74,17 +86,21 @@ export function foldCard(cards: readonly RemoteCard[], event: AgentEvent): reado
   }
   const over = closes(event);
   if (over !== null) {
-    const left = cards.filter((c) => c.id !== over || c.closed !== null);
+    const left = cards.filter((c) => c.id !== over || c.closed !== null || c.first !== null);
     return left.length === cards.length ? cards : left;
   }
   switch (event.type) {
     case "card-answered": {
       const card = cards.find((c) => c.id === event.cardId);
       if (!card) return cards;
-      // the user has just answered it here
-      if (card.pending && event.place.type === "device") return cards.filter((c) => c !== card);
-      const closed = answeredText(event.place);
-      return cards.map((c) => (c === card ? { ...c, pending: false, problem: null, closed } : c));
+      const said = answeredText(event.place);
+      if (card.pending && event.place.type === "device") {
+        // the user has just answered it here
+        if (card.taken) return cards.filter((c) => c !== card);
+        // this device or another one: the host's answer to this one tells
+        return cards.map((c) => (c === card ? { ...c, first: said } : c));
+      }
+      return cards.map((c) => (c === card ? { ...c, ...IDLE, problem: null, closed: said } : c));
     }
     case "turn-finished": {
       const left = cards.filter((c) => c.closed === null);
@@ -107,6 +123,6 @@ export function listedCards(
     const id = opens(event);
     if (id === null) return [];
     const known = cards.find((c) => c.id === id && c.closed === null);
-    return [known ? { ...known, view: null, pending: false, problem: null } : opened(id, event)];
+    return [known ? { ...known, view: null, ...IDLE, problem: null } : opened(id, event)];
   });
 }

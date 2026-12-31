@@ -85,9 +85,9 @@ fn file(f: &ReviewFile, out: &mut Vec<CardBlock>) {
                     format!("{sign}{}", r.text)
                 })
                 .collect();
-            out.extend(code("diff", &rows.join("\n")));
+            out.push(code("diff", &rows.join("\n")));
         }
-        None => out.extend(code(&language(&f.path), &f.text)),
+        None => out.push(code(&language(&f.path), &f.text)),
     }
 }
 
@@ -173,7 +173,7 @@ pub fn view(p: &Preview, missing: Vec<String>) -> CardView {
             .iter()
             .map(|a| serde_json::to_string(a).unwrap_or_default())
             .collect();
-        blocks.extend(code("", &args.join("\n")));
+        blocks.push(code("", &args.join("\n")));
     }
     if !p.reads.is_empty() {
         blocks.push(text(format!("Reads:\n{}", p.reads.join("\n"))));
@@ -192,7 +192,7 @@ pub fn view(p: &Preview, missing: Vec<String>) -> CardView {
     }
     if let Some(script) = &p.script {
         blocks.push(text("Made by a script:"));
-        blocks.extend(code("python", script));
+        blocks.push(code("python", script));
     }
     files(p, &mut blocks);
     if p.writes_data && !keep {

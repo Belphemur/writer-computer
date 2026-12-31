@@ -1411,7 +1411,7 @@ mod tests {
                             ControlFrame::Subscribe(Subscribe { id, topic, args }) => {
                                 assert_eq!(topic, "follow");
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 let after_seq = parsed.after_seq.unwrap_or(0);
                                 let snapshot = to_wire(&serde_json::json!({
                                     "chatId": parsed.chat_id,
@@ -1721,7 +1721,7 @@ mod tests {
                                 id: new_id, args, ..
                             }) => {
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 *gap_arg_server.lock().unwrap() = Some(parsed.after_seq);
                                 let snapshot = to_wire(&serde_json::json!({
                                     "chatId": "chat-1",
@@ -1901,7 +1901,7 @@ mod tests {
                             })))) => {
                                 assert_eq!(topic, "follow");
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 seen_server.lock().unwrap().push(parsed.chat_id);
                             }
                             Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
@@ -2203,7 +2203,7 @@ mod tests {
                             panic!("expected Subscribe");
                         };
                         let parsed: FollowSubscribeArgs =
-                            crate::ipc::protocol::from_value(args).unwrap();
+                            crate::ipc::protocol::from_wire(args).unwrap();
                         seen_server.lock().unwrap().push(parsed.chat_id);
                         protocol::write_frame(
                             &mut stream,
@@ -2228,7 +2228,7 @@ mod tests {
                         {
                             Ok(Ok(Some(ControlFrame::Subscribe(Subscribe { args, .. })))) => {
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 seen_server.lock().unwrap().push(parsed.chat_id);
                             }
                             Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
@@ -2364,7 +2364,7 @@ mod tests {
                         {
                             Ok(Ok(Some(ControlFrame::Subscribe(Subscribe { args, .. })))) => {
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 seen_server.lock().unwrap().push(parsed.chat_id);
                                 if conn_no == 1 {
                                     // drop the connection before the snapshot arrives
@@ -2646,7 +2646,7 @@ mod tests {
                 next_frame_or_ping(reader, writer).await
             {
                 assert_eq!(topic, "follow");
-                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
+                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_wire(args).unwrap();
                 seen.lock().unwrap().push((parsed.after_seq, parsed.stream));
                 return id;
             }
@@ -2668,7 +2668,7 @@ mod tests {
             if let Some(ControlFrame::Subscribe(Subscribe { args, .. })) =
                 next_frame_or_ping(reader, writer).await
             {
-                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
+                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_wire(args).unwrap();
                 seen.lock().unwrap().push((parsed.after_seq, parsed.stream));
             }
         }

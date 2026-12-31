@@ -64,6 +64,11 @@ pub struct InviteEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportEvent {
     Message(MessageEvent),
+    /// A message the bot itself sent, at its place in the room's timeline.
+    Echo {
+        room_id: RoomId,
+        event_id: EventId,
+    },
     Reaction(ReactionEvent),
     /// `sender` deleted an event of theirs in this room: what it was is not known here.
     EventRemoved {

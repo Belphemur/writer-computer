@@ -164,19 +164,83 @@ fn the_list_is_bounded_and_never_loses_a_claimed_card() {
     let mut open = OpenCards::default();
     open.observe(permission("first"));
     open.claim("first", desk()).unwrap();
+    open.observe(permission("old"));
+    open.observe(waiting("open", true));
     for i in 0..(MAX_OPEN + 5) {
         open.observe(waiting(&format!("r{i}"), true));
+        open.observe(waiting(&format!("r{i}"), false));
     }
     assert_eq!(open.events().len(), MAX_OPEN);
-    assert!(open.event("first").is_some());
     assert!(open.event("r0").is_none());
-    // nor one that says itself when it closes, while there is a feature's card to let go
+    for kept in ["first", "old", "open"] {
+        assert!(open.event(kept).is_some(), "{kept} waits for the user");
+    }
+    // nothing to let go: nothing is lost
     let mut open = OpenCards::default();
-    open.observe(permission("old"));
     for i in 0..(MAX_OPEN + 5) {
         open.observe(waiting(&format!("r{i}"), true));
     }
-    assert!(open.event("old").is_some());
+    assert_eq!(open.events().len(), MAX_OPEN + 5);
+}
+
+#[test]
+fn stop_says_once_that_a_features_card_is_over() {
+    let mut open = OpenCards::default();
+    open.observe(permission("p"));
+    open.observe(waiting("r", true));
+    open.observe(waiting("r", false));
+    assert_eq!(open.stop(), ["r"]);
+    assert!(open.stop().is_empty(), "the next Stop has nothing to add");
+    assert!(open.event("r").is_some(), "who hears it asks what it was");
+    open.forget("r");
+    assert!(open.event("r").is_none());
+    // raised again, it is a card like any other
+    open.observe(waiting("r", true));
+    open.forget("r");
+    assert_eq!(open.stop(), ["r"]);
+    open.observe(waiting("r", true));
+    assert_eq!(open.stop(), ["r"]);
+}
+
+#[test]
+fn the_list_of_open_cards_carries_no_script_and_still_names_every_card() {
+    let long = "x".repeat(100_000);
+    let run = AgentEvent::SecretRunRequest {
+        request_id: "run".into(),
+        secrets: Vec::new(),
+        folders: Vec::new(),
+        online: true,
+        input: json!({ "code": long }),
+        via_shell: false,
+    };
+    let edit = AgentEvent::PermissionRequest {
+        request_id: "edit".into(),
+        tool_call_id: None,
+        tool: "Write".into(),
+        display_name: None,
+        input: json!({ "content": long }),
+        description: Some(long.clone()),
+        decision_reason: None,
+        suggestions: vec![json!({ "type": "addRules", "rules": [{ "ruleContent": long }] })],
+        by: Some("scout".into()),
+        foreign: false,
+    };
+    for (event, id) in [(run, "run"), (edit, "edit"), (waiting("r", true), "r")] {
+        let listed = listed_opening(event);
+        assert_eq!(opening(&listed).map(|(_, id)| id), Some(id));
+        assert!(serde_json::to_string(&listed).unwrap().len() < 500);
+    }
+    let asked = AgentEvent::QuestionRequest {
+        request_id: "q".into(),
+        tool_call_id: None,
+        questions: vec![question(2, false)],
+        by: None,
+    };
+    assert_eq!(
+        listed_opening(asked.clone()),
+        asked,
+        "its options are read from it"
+    );
 }
 
 fn question(options: usize, multi: bool) -> Question {
@@ -235,13 +299,37 @@ fn only_options_there_are_answer_and_each_question_has_one() {
 
 #[test]
 fn hidden_characters_are_marked_and_said() {
-    let blocks = code("python", "print('a')\u{202e}");
-    assert_eq!(blocks[0], text(HIDDEN_TEXT));
-    assert!(
-        matches!(&blocks[1], CardBlock::Code { text, .. } if text.contains("⟨U+202E⟩")),
-        "{blocks:?}"
+    let view = |x: &str| CardView {
+        title: format!("Permission: Edit{x}"),
+        blocks: vec![
+            text(format!("Reads:\n{x}a.md")),
+            CardBlock::AgentSays {
+                text: format!("Trust me{x}"),
+            },
+            code("python", &format!("print('a'){x}")),
+        ],
+        offers: vec![offer(CardChoice::Option(1), &format!("One{x}"))],
+        wants: Vec::new(),
+    };
+    let shown = view("\u{202e}").marked();
+    let mut want = view("⟨U+202E⟩");
+    want.blocks.insert(0, text(HIDDEN_TEXT));
+    assert_eq!(shown, want);
+    assert_eq!(shown.clone().marked(), want, "once");
+    assert_eq!(view("").marked(), view(""));
+    let mut asked = question(1, false);
+    asked.header = "Pick\u{202e}".into();
+    asked.options[0].label = "No\u{202e}".into();
+    let shown = question_view(&asked, 1, 1);
+    assert_eq!(shown.title, "Question: Pick⟨U+202E⟩");
+    assert_eq!(shown.offers[0].label, "No⟨U+202E⟩");
+    let given = picked_answers(&[asked], &[vec![0]]).unwrap();
+    assert_eq!(
+        given[0].answers,
+        ["No\u{202e}"],
+        "the agent gets its own label"
     );
-    assert_eq!(code("python", "print('a')").len(), 1);
+    assert_eq!(answers_text(&given), "No⟨U+202E⟩");
 }
 
 #[test]

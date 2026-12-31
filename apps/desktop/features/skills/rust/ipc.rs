@@ -3509,7 +3509,7 @@ pub(crate) mod tests {
         assert_eq!(frame.len() - 4, target);
         let decoded_request: Request =
             protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
-        let decoded: WriteArgs = protocol::from_value(decoded_request.args).unwrap();
+        let decoded: WriteArgs = protocol::from_wire(decoded_request.args).unwrap();
         assert_eq!(decoded.body.map(|b| b.len()), Some(body_len));
     }
 
@@ -3552,7 +3552,7 @@ pub(crate) mod tests {
         let frame = protocol::encode_frame(&request).unwrap();
         let decoded_request: Request =
             protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
-        let decoded: WriteArgs = protocol::from_value(decoded_request.args).unwrap();
+        let decoded: WriteArgs = protocol::from_wire(decoded_request.args).unwrap();
         assert_eq!(decoded.files, Some(files.clone()));
         let needle = b"line with \"quotes\" and \n newlines";
         assert!(frame.windows(needle.len()).any(|w| w == needle));

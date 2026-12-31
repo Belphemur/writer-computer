@@ -10,7 +10,7 @@ import type {
 } from "@/lib/features/remote-chats";
 import { newestQuestion } from "@/lib/newest";
 import type { AgentEvent } from "../lib/events";
-import { changes, foldCard, listedCards, type RemoteCard } from "../lib/remote-cards";
+import { changes, foldCard, IDLE, listedCards, waits, type RemoteCard } from "../lib/remote-cards";
 
 type Target = Pick<AgentRemoteChat<RemoteFollowEvent>, "viewCard" | "answerCard" | "enterSecret">;
 
@@ -23,6 +23,11 @@ export const useRemoteCards = create<{
 export const selectRemoteCards =
   (chatId: string) => (s: { cards: Readonly<Record<string, readonly RemoteCard[]>> }) =>
     s.cards[chatId] ?? NONE;
+
+/** A card of the followed chat waits for the user, whether its turn goes on or not. */
+export const selectRemoteWaits =
+  (chatId: string) => (s: { cards: Readonly<Record<string, readonly RemoteCard[]>> }) =>
+    waits(selectRemoteCards(chatId)(s));
 
 /** Who runs each followed chat. */
 const targets = new Map<string, Target>();
@@ -54,7 +59,7 @@ async function look(chatId: string, cardId: string): Promise<void> {
   try {
     const view = await target.viewCard(chatId, cardId);
     if (isNewest() && targets.get(chatId) === target)
-      patch(chatId, cardId, (c) => (view ? { ...c, view, pending: false } : null));
+      patch(chatId, cardId, (c) => (view ? { ...c, view, ...IDLE } : null));
   } catch (e) {
     // (one that waits for its answer goes on waiting: the next connection brings the list)
     if (isNewest() && targets.get(chatId) === target)
@@ -85,7 +90,7 @@ export function cardEvent(chatId: string, event: AgentEvent) {
   setCards(chatId, foldCard(before, event));
   lookAtNew(chatId, before);
   const changed = changes(event);
-  if (changed !== null && before.some((c) => c.id === changed && c.closed === null))
+  if (changed !== null && before.some((c) => c.id === changed && !c.first && c.closed === null))
     void look(chatId, changed);
 }
 
@@ -118,13 +123,16 @@ export async function answerRemoteCard(
   try {
     const answered = await target.answerCard(chatId, cardId, reply);
     // the event that closes the card says how it ended
-    if (answered.state === "taken") return;
+    if (answered.state === "taken")
+      return patch(chatId, cardId, (c) => (c.first ? null : { ...c, taken: true }));
     if (answered.state !== "cancelled") problem = answered.message;
     known = answered.state !== "unknown";
   } catch (e) {
     problem = errorText(e);
   }
-  patch(chatId, cardId, (c) => ({ ...c, pending: !known, problem }));
+  patch(chatId, cardId, (c) =>
+    c.first ? { ...c, ...IDLE, closed: c.first } : { ...c, pending: !known, taken: false, problem },
+  );
   if (problem !== null) void look(chatId, cardId);
 }
 

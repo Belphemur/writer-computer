@@ -8,7 +8,7 @@ use super::agent::{
     self, AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, NotAnswered,
     OwnershipRequestResult, OWNERSHIP_ASK_TIMEOUT,
 };
-use super::cards::{refusal, CardKey, CardRef, Effect, RoomCards, Typed};
+use super::cards::{is_word, refusal, CardKey, CardRef, Effect, RoomCards, Typed};
 use super::commands::{self, Command, Parsed};
 use super::config::{self, keys, GatewayConfig, SettingsWriter};
 use super::outbox::{Outbox, Retry};
@@ -425,7 +425,10 @@ pub(crate) enum EngineAction {
         turn_id: String,
     },
     /// See which cards wait where nobody sees them.
-    LookForWaiting,
+    /// `shown`: the cards their user finds in a room.
+    LookForWaiting {
+        shown: BTreeSet<CardKey>,
+    },
     /// Ask a paired desktop owner to hand `chat_id` to the host (Matrix `/take`).
     TakeOverRequest {
         chat_id: String,
@@ -575,7 +578,9 @@ impl EngineIo {
             EngineAction::FetchExcerpt { chat_id, turn_id } => {
                 ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
             }
-            EngineAction::LookForWaiting => ActionResult::Waiting(self.agent.waiting_cards()),
+            EngineAction::LookForWaiting { shown } => {
+                ActionResult::Waiting(self.agent.waiting_cards(shown))
+            }
             // the ask can wait on a paired desktop for minutes: it runs off the pump (see
             // `apply_action`), and the answer comes back as an agent notification
             EngineAction::TakeOverRequest { .. } => ActionResult::OwnershipStarted,
@@ -742,11 +747,22 @@ fn mode_line(mode: &str, config: &GatewayConfig) -> String {
     format!("Mode: {mode}{edits}. {}", config.command_words())
 }
 
-/// A message that may be a secret's value: one word, as long as the shortest one the agent may use.
-fn looks_secret(text: &str) -> bool {
-    let text = text.trim();
-    text.len() >= crate::secret_consumers::rules().agent_min_value_bytes
-        && !text.contains(char::is_whitespace)
+/// A message that may hold a secret's value, while a card asks for one (`wanted`, the names): a word
+/// as long as the shortest value the agent may use, when it is the whole message or is no plain word.
+/// A value made of plain words is not seen.
+fn holds_secret(text: &str, wanted: &[String]) -> bool {
+    let min = crate::secret_consumers::rules().agent_min_value_bytes;
+    let mut words = text.split_whitespace();
+    let alone = words.next().is_some() && words.next().is_none();
+    text.split_whitespace().any(|word| {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let mut letters = bare.chars().skip(1);
+        let plain = bare
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
+            && !letters.any(char::is_uppercase);
+        word.len() >= min && (alone || !plain) && !wanted.iter().any(|name| name == bare)
+    })
 }
 
 /// One message as an outbox action.
@@ -1303,7 +1319,7 @@ impl Engine {
             | EngineAction::SettingStrings { .. }
             | EngineAction::AllowUser { .. }
             | EngineAction::FetchExcerpt { .. }
-            | EngineAction::LookForWaiting
+            | EngineAction::LookForWaiting { .. }
             | EngineAction::AdoptTakenOver { .. } => false,
         }
     }
@@ -1648,13 +1664,15 @@ impl Engine {
                 }
             }
             (EngineAction::React { .. }, _) => {}
-            (EngineAction::LookForWaiting, ActionResult::Waiting(mut cards)) => {
-                // a chat with a room shows its cards there
-                cards.retain(|c| self.state.active_room_of(&c.chat_id).is_none());
-                let lines = self.waiting.look(cards, now);
+            (EngineAction::LookForWaiting { .. }, ActionResult::Waiting(cards)) => {
+                let root = &self.root;
+                let title = |chat: &str| {
+                    chat_store::load(root, chat).map_or_else(|_| String::new(), |(s, _)| s.title)
+                };
+                let lines = self.waiting.look(cards, now, title);
                 self.tell_waiting(lines);
             }
-            (EngineAction::LookForWaiting, _) => {}
+            (EngineAction::LookForWaiting { .. }, _) => {}
             (action @ EngineAction::LeaveRoom { .. }, ActionResult::Leave(result)) => {
                 // a refused leave means the bot is not in the room any more
                 let left = !matches!(&result, Err(e) if e.kind != TransportErrorKind::Refused);
@@ -1754,7 +1772,7 @@ impl Engine {
                 log::warn!(target: "gateway", "gateway: a card answer was not taken by the agent");
                 if user {
                     let lost_at = now.saturating_add(ERROR_FLUSH_MS);
-                    let effects = self.cards.refused(&key, why == NotAnswered::Waits, lost_at);
+                    let effects = self.cards.refused(&key, why, lost_at);
                     self.carry_out(effects, None);
                 }
             }
@@ -2083,8 +2101,7 @@ impl Engine {
                 self.queue_leave(&room_id, LeaveHook::Notice { chat_id });
             }
             DeliverHook::Card { key } => {
-                let effects = self.cards.not_delivered(&key);
-                self.carry_out(effects, None);
+                self.cards.not_delivered(&key);
             }
             DeliverHook::Waiting { key } => {
                 self.waiting.settled(&key, None);
@@ -2720,6 +2737,7 @@ impl Engine {
         if self.mode == ConnectionMode::Idle {
             return false;
         }
+        self.cards.sync_begins();
         self.transport.status().logged_in
     }
 
@@ -2827,10 +2845,30 @@ impl Engine {
             && !self.state.users.is_empty()
         {
             self.last_look = now;
-            self.outbox.push(EngineAction::LookForWaiting);
+            let shown = self.cards_seen();
+            self.outbox.push(EngineAction::LookForWaiting { shown });
         }
         self.refresh_typing();
         self.log_counter_deltas();
+    }
+
+    /// The cards whose user is in the room that has them. One who left finds them there no more.
+    fn cards_seen(&self) -> BTreeSet<CardKey> {
+        self.cards
+            .in_rooms()
+            .filter(|((chat, _), room)| {
+                let user = self
+                    .state
+                    .chats
+                    .get(chat)
+                    .and_then(|b| b.user_id.as_deref());
+                !user.is_some_and(|user| {
+                    self.membership_left
+                        .contains(&(room.to_string(), user.to_string()))
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Show "typing" in the room of every chat whose turn runs, unless the turn waits for the
@@ -2882,6 +2920,7 @@ impl Engine {
     pub fn handle_transport_event(&mut self, event: TransportEvent, now: u64) {
         match event {
             TransportEvent::Message(m) => self.handle_message(m, now),
+            TransportEvent::Echo { event_id, .. } => self.cards.echoed(&event_id),
             TransportEvent::Attachment(m) => self.handle_attachment(m, now),
             TransportEvent::Reaction(r) => self.handle_reaction(r),
             TransportEvent::EventRemoved {
@@ -2899,6 +2938,7 @@ impl Engine {
             TransportEvent::Membership(m) => self.handle_membership(m),
             TransportEvent::Invite(i) => self.handle_invite(i, now),
             TransportEvent::Gap { room_id } => {
+                self.cards.echoes_skipped(&room_id);
                 if matches!(
                     self.room_kind(&room_id),
                     Some(RoomKind::Chat | RoomKind::Control)
@@ -3472,7 +3512,8 @@ impl Engine {
     fn handle_chat_message(&mut self, chat_id: &str, m: &MessageEvent, now: u64) {
         let parsed = commands::parse(&m.body);
         if matches!(parsed, Parsed::NotCommand) {
-            if self.cards.wants_value(chat_id) && looks_secret(&m.body) {
+            let wanted = self.cards.wanted(chat_id);
+            if !wanted.is_empty() && !is_word(&m.body) && holds_secret(&m.body, &wanted) {
                 self.deliver(&m.room_id, LOOKS_SECRET_LINE);
                 return;
             }
@@ -4583,12 +4624,14 @@ impl Engine {
                 let files = (!card.shell).then_some((self.root.as_path(), cwd));
                 let refused = (card.shell && !self.config.command_approvals)
                     || policy::touches_vault_config(&card.input, files);
-                match self.state.active_room_of(chat_id).map(str::to_string) {
-                    Some(room) if !refused => {
-                        let effects = self.cards.open(chat_id, &room, card);
-                        self.carry_out(effects, None);
-                    }
-                    _ => self.refuse_card(chat_id, &card.id),
+                if refused {
+                    self.refuse_card(chat_id, &card.id);
+                    return;
+                }
+                // with no room it waits for a desktop, and the control room says so
+                if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
+                    let effects = self.cards.open(chat_id, &room, card);
+                    self.carry_out(effects, None);
                 }
             }
             AgentNotification::CardClosed(card) => {

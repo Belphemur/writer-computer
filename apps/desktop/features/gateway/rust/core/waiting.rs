@@ -11,13 +11,11 @@ pub const LOOK_MS: u64 = 3_000;
 /// A desktop whose connection drops comes back within this: no line for that.
 pub const ALONE_MS: u64 = 10_000;
 
-/// A card that waits for its user in a chat with no room.
+/// A card that waits for its user and is in no room they read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingCard {
     pub chat_id: String,
     pub card_id: String,
-    /// The chat's title.
-    pub chat: String,
     /// A desktop shows the chat now.
     pub followed: bool,
 }
@@ -35,7 +33,9 @@ pub(crate) enum Line {
     },
 }
 
+#[derive(Default)]
 struct Row {
+    /// What was told; empty until then.
     text: String,
     alone_since: Option<u64>,
     told: bool,
@@ -57,28 +57,31 @@ fn over(row: &Row, line: CardRef) -> Line {
     }
 }
 
+fn needs_answer(title: &str) -> String {
+    let title = title.lines().next().unwrap_or_default().trim();
+    let chat = if title.is_empty() {
+        "A chat".to_string()
+    } else {
+        format!("\"{}\"", escape_md(title))
+    };
+    format!("{chat} needs an answer: open it in Writer.")
+}
+
 impl Waiting {
-    /// `cards` are all that wait now.
-    pub fn look(&mut self, cards: Vec<WaitingCard>, now: u64) -> Vec<Line> {
+    /// `cards` are all that wait now. `title` reads a chat's title: asked once for a card, and only
+    /// when there is something to say.
+    pub fn look(
+        &mut self,
+        cards: Vec<WaitingCard>,
+        now: u64,
+        title: impl Fn(&str) -> String,
+    ) -> Vec<Line> {
         let mut out = Vec::new();
         let mut here = Vec::new();
         for card in cards {
             let key = (card.chat_id, card.card_id);
             here.push(key.clone());
-            let row = self.rows.entry(key.clone()).or_insert_with(|| {
-                let title = card.chat.lines().next().unwrap_or_default().trim();
-                Row {
-                    text: format!(
-                        "\"{}\" needs an answer: open it in Writer.",
-                        escape_md(title)
-                    ),
-                    alone_since: None,
-                    told: false,
-                    sending: 0,
-                    lines: Vec::new(),
-                    over: false,
-                }
-            });
+            let row = self.rows.entry(key.clone()).or_default();
             if card.followed {
                 row.alone_since = None;
                 continue;
@@ -86,6 +89,7 @@ impl Waiting {
             let since = *row.alone_since.get_or_insert(now);
             if !row.told && now.saturating_sub(since) >= ALONE_MS {
                 row.told = true;
+                row.text = needs_answer(&title(&key.0));
                 out.push(Line::Tell {
                     key,
                     text: row.text.clone(),
@@ -140,7 +144,6 @@ mod tests {
         WaitingCard {
             chat_id: "c".into(),
             card_id: "k".into(),
-            chat: "Plans *for* spring".into(),
             followed,
         }
     }
@@ -155,13 +158,26 @@ mod tests {
     #[test]
     fn a_card_nobody_sees_gets_one_line_and_it_is_edited_at_the_end() {
         let key: CardKey = ("c".into(), "k".into());
-        let mut w = Waiting::default();
+        let reads = std::cell::Cell::new(0);
+        let title = |chat: &str| {
+            assert_eq!(chat, "c");
+            reads.set(reads.get() + 1);
+            "Plans *for* spring".to_string()
+        };
+        struct Titled<F>(Waiting, F);
+        impl<F: Fn(&str) -> String> Titled<F> {
+            fn look(&mut self, cards: Vec<WaitingCard>, now: u64) -> Vec<Line> {
+                self.0.look(cards, now, &self.1)
+            }
+        }
+        let mut w = Titled(Waiting::default(), title);
         assert!(w.look(vec![card(true)], 0).is_empty());
         // the last desktop went away: a short absence says nothing
         assert!(w.look(vec![card(false)], 1_000).is_empty());
         assert!(w.look(vec![card(true)], 5_000).is_empty());
         assert!(w.look(vec![card(false)], 6_000).is_empty());
         assert!(w.look(vec![card(false)], 6_000 + ALONE_MS - 1).is_empty());
+        assert_eq!(reads.get(), 0, "no note is read before there is a line");
         let out = w.look(vec![card(false)], 6_000 + ALONE_MS);
         let text = "\"Plans \\*for\\* spring\" needs an answer: open it in Writer.";
         assert_eq!(
@@ -171,8 +187,8 @@ mod tests {
                 text: text.into()
             }]
         );
-        w.sending(&key, 3);
-        assert_eq!(w.settled(&key, Some(line(1))), None);
+        w.0.sending(&key, 3);
+        assert_eq!(w.0.settled(&key, Some(line(1))), None);
         for followed in [false, true, false] {
             assert!(w.look(vec![card(followed)], 1_000_000).is_empty(), "once");
         }
@@ -183,16 +199,18 @@ mod tests {
         assert_eq!(w.look(Vec::new(), 1_000_001), [done(1)]);
         assert!(w.look(Vec::new(), 1_000_002).is_empty());
         // the lines of two other users were still on their way, and one never got there
-        assert_eq!(w.settled(&key, Some(line(2))), Some(done(2)));
-        assert_eq!(w.settled(&key, None), None);
-        assert!(w.rows.is_empty());
+        assert_eq!(w.0.settled(&key, Some(line(2))), Some(done(2)));
+        assert_eq!(w.0.settled(&key, None), None);
+        assert!(w.0.rows.is_empty());
+        assert_eq!(reads.get(), 1, "once for the card");
     }
 
     #[test]
     fn a_card_that_was_answered_in_time_says_nothing() {
         let mut w = Waiting::default();
-        assert!(w.look(vec![card(false)], 0).is_empty());
-        assert!(w.look(Vec::new(), ALONE_MS * 2).is_empty());
+        let title = |_: &str| -> String { panic!("no line, no title") };
+        assert!(w.look(vec![card(false)], 0, title).is_empty());
+        assert!(w.look(Vec::new(), ALONE_MS * 2, title).is_empty());
         assert!(w.rows.is_empty());
     }
 }

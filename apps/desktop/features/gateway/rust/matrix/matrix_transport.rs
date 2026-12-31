@@ -952,6 +952,15 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     let SyncRoomMessageEvent::Original(original) = ev else {
                         return;
                     };
+                    if original.sender == room.own_user_id() {
+                        if !is_edit_event(&SyncRoomMessageEvent::Original(original.clone())) {
+                            inner.events.lock().push_back(TransportEvent::Echo {
+                                room_id: room.room_id().to_string(),
+                                event_id: original.event_id.to_string(),
+                            });
+                        }
+                        return;
+                    }
                     // edits (`m.replace`) are ignored and counted, never run as a new turn or
                     // answer to an open question (issue #121 G16/M10, decision 7)
                     if is_edit_event(&SyncRoomMessageEvent::Original(original.clone())) {
@@ -1507,6 +1516,7 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
                     TransportEvent::Membership(m) => Some(m.room_id.as_str()),
                     TransportEvent::Gap { room_id }
+                    | TransportEvent::Echo { room_id, .. }
                     | TransportEvent::EventRemoved { room_id, .. } => Some(room_id.as_str()),
                     TransportEvent::Invite(_) | TransportEvent::Ignored => None,
                 };
@@ -3175,6 +3185,32 @@ mod tests {
         // the same for a leave: only the homeserver can say that the bot is not in the room
         api.fail(Some(("/leave", 404, html)));
         assert_eq!(t.leave_room(room).unwrap_err().kind, Network);
+    }
+
+    /// What a typed answer is held against: the bot's own encrypted message comes back in the room's
+    /// timeline and is reported at its place, once.
+    #[test]
+    fn a_message_of_the_bot_is_reported_when_it_is_in_the_timeline() {
+        let (api, dir) = (TestApi::start(), tempfile::tempdir().unwrap());
+        let t = logged_in(&api, dir.path());
+        let room = "!c:m.example";
+        let members = [api_tests::member(BOT)];
+        api.set_members(members.to_vec());
+        api.queue_sync(api_tests::joined_room(room, BOT, &members));
+        t.sync_once().unwrap();
+        let id = t.send_message(room, "Permission: Edit", "t").unwrap();
+        api.queue_sync(api.timeline(room, BOT, &id));
+        let echo = TransportEvent::Echo {
+            room_id: room.into(),
+            event_id: id.clone(),
+        };
+        assert_eq!(t.sync_once().unwrap(), [echo]);
+        // a closed card is an edit of its message, not a new one
+        t.edit_message(room, &id, "Permission: Edit").unwrap();
+        let edit = api.last_sent();
+        assert_ne!(edit, id);
+        api.queue_sync(api.timeline(room, BOT, &edit));
+        assert_eq!(t.sync_once().unwrap(), []);
     }
 
     #[test]

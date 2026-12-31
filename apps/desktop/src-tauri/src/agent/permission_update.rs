@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 
 /// What the backend is told to persist for an "Always allow" choice, rebuilt from the suggestions
 /// of the request (the backend's, or Writer's proposal, `bash_rules`), never from UI input: `rules`, the
-/// `ruleContent`s the user kept ticked, only selects among the rules those suggestions already
+/// rules the user kept ticked (each by its `ruleContent`, or as [`rule_text`] shows it, which is how
+/// a rule for a whole tool is named), only selects among the rules those suggestions already
 /// carry (`None` keeps all). `project` writes `<cwd>/.claude/settings.local.json` (verified).
 pub fn updated_permissions(
     suggestions: &[Value],
@@ -42,7 +43,8 @@ pub fn updated_permissions(
         .collect()
 }
 
-/// A rule a lasting answer saves: its patterns (what `updated_permissions` keeps by) and how it reads.
+/// A rule a lasting answer saves: its patterns, and how it reads, which is what `updated_permissions`
+/// keeps by.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct RuleChoice {
     pub rules: Vec<String>,
@@ -58,6 +60,16 @@ pub struct Offered {
     pub project: Option<RuleChoice>,
 }
 
+/// A rule as a card shows it: `Edit(docs/**)`, or the tool alone for a rule of the whole tool.
+fn rule_text(r: &Value) -> Option<String> {
+    let text = |key: &str| r.get(key).and_then(Value::as_str);
+    let tool = text("toolName")?;
+    Some(match text("ruleContent").filter(|c| !c.is_empty()) {
+        Some(content) => format!("{tool}({content})"),
+        None => tool.to_string(),
+    })
+}
+
 /// The rule of a suggestion.
 fn rule_choice(s: &Value) -> RuleChoice {
     let rules = s
@@ -65,22 +77,12 @@ fn rule_choice(s: &Value) -> RuleChoice {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let text = |r: &Value, key: &str| r.get(key).and_then(Value::as_str).map(str::to_string);
     RuleChoice {
         rules: rules
             .iter()
-            .filter_map(|r| text(r, "ruleContent"))
+            .filter_map(|r| Some(r.get("ruleContent")?.as_str()?.to_string()))
             .collect(),
-        shown: rules
-            .iter()
-            .filter_map(|r| {
-                let tool = text(r, "toolName")?;
-                Some(match text(r, "ruleContent").filter(|c| !c.is_empty()) {
-                    Some(content) => format!("{tool}({content})"),
-                    None => tool,
-                })
-            })
-            .collect(),
+        shown: rules.iter().filter_map(rule_text).collect(),
     }
 }
 
@@ -170,9 +172,10 @@ fn chosen_rules(s: &Value, rules: Option<&[String]>) -> Option<Value> {
             .and_then(Value::as_array)?
             .iter()
             .filter(|r| {
-                r.get("ruleContent")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| keep.iter().any(|k| k == c))
+                let content = r.get("ruleContent").and_then(Value::as_str);
+                let shown = rule_text(r);
+                keep.iter()
+                    .any(|k| content == Some(k) || shown.as_ref() == Some(k))
             })
             .cloned()
             .collect();
@@ -221,6 +224,16 @@ mod tests {
                 "{}",
                 v.name
             );
+            // and what is saved is what was shown, not another suggestion of the request
+            for (choice, persist) in [
+                (v.offered.chat, PermissionPersist::Session),
+                (v.offered.project, PermissionPersist::Project),
+            ] {
+                let Some(choice) = choice else { continue };
+                let saved = updated_permissions(&v.suggestions, Some(persist), Some(&choice.shown));
+                let shown: Vec<String> = saved.iter().flat_map(|s| rule_choice(s).shown).collect();
+                assert_eq!(shown, choice.shown, "{}", v.name);
+            }
         }
         let long = "x".repeat(crate::secret_consumers::rules().shell_rule_max_chars + 1);
         let rule = |proposal: &str, content: &str| {

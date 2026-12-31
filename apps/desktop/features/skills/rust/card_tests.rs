@@ -151,7 +151,7 @@ fn everything_the_call_would_write_or_run_is_shown() {
         ],
         ..run(&["KEY"], None)
     };
-    let v = view(&p, vec!["KEY".into()]);
+    let v = view(&p, vec!["KEY".into()]).marked();
     assert_eq!(v.title, "Run of skill tidy");
     assert_eq!(v.wants, ["KEY"]);
     let shown = all_text(&v);

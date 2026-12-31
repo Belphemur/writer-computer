@@ -29,6 +29,7 @@ struct FakeTransportState {
     status: TransportStatus,
     mode: ConnectionMode,
     events: VecDeque<TransportEvent>,
+    echoes: Vec<TransportEvent>,
     sent: Vec<(String, String)>,
     edits: Vec<(String, String, String)>,
     /// `(message, reaction)` of every reaction the bot put there, in order.
@@ -370,6 +371,11 @@ impl FakeTransport {
         self.inner.lock().events.push_back(event);
     }
 
+    /// The bot's own messages since the last sync: a homeserver puts them in the timeline.
+    pub fn take_echoes(&self) -> Vec<TransportEvent> {
+        std::mem::take(&mut self.inner.lock().echoes)
+    }
+
     fn park_op(&self, op: BlockedOp) {
         let gate = {
             let g = self.inner.lock();
@@ -462,8 +468,8 @@ impl GatewayTransport for FakeTransport {
         if g.mode == ConnectionMode::Idle {
             return Ok(Vec::new());
         }
-        let events: Vec<_> = g.events.drain(..).collect();
-        Ok(events)
+        let echoes = std::mem::take(&mut g.echoes);
+        Ok(echoes.into_iter().chain(g.events.drain(..)).collect())
     }
 
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<String, TransportError> {
@@ -620,6 +626,10 @@ impl GatewayTransport for FakeTransport {
         g.next_event += 1;
         let id = format!("$e{}", g.next_event);
         g.sent.push((room_id.to_string(), body.to_string()));
+        g.echoes.push(TransportEvent::Echo {
+            room_id: room_id.to_string(),
+            event_id: id.clone(),
+        });
         g.taken.insert(txn_id.to_string(), id.clone());
         if g.lose_answers > 0 {
             g.lose_answers -= 1;
@@ -1073,8 +1083,13 @@ impl AgentPort for FakeAgent {
         Ok(())
     }
 
-    fn waiting_cards(&self) -> Vec<super::agent::WaitingCard> {
-        self.inner.lock().waiting_cards.clone()
+    fn waiting_cards(
+        &self,
+        shown: &std::collections::BTreeSet<super::cards::CardKey>,
+    ) -> Vec<super::agent::WaitingCard> {
+        let mut all = self.inner.lock().waiting_cards.clone();
+        all.retain(|c| !shown.contains(&(c.chat_id.clone(), c.card_id.clone())));
+        all
     }
 
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String> {
@@ -1341,7 +1356,16 @@ impl Harness {
         self.drain(now);
     }
 
+    /// `event` comes after everything the bot has sent.
     pub fn push(&mut self, event: TransportEvent, now: u64) {
+        for echo in self.transport.take_echoes() {
+            self.engine.handle_transport_event(echo, now);
+        }
+        self.push_late(event, now);
+    }
+
+    /// `event` was sent before the bot's newest messages, and is read after they were posted.
+    pub fn push_late(&mut self, event: TransportEvent, now: u64) {
         self.engine.handle_transport_event(event, now);
         self.drain(now);
     }
@@ -1482,7 +1506,7 @@ pub fn ask(id: &str, tool: &str, input: serde_json::Value, shell: bool) -> Agent
     };
     let view = CardView {
         title: format!("Permission: {tool}"),
-        blocks: cards::code("", &shown),
+        blocks: vec![cards::code("", &shown)],
         offers: offers(&[(CardChoice::Yes, "allow once"), (CardChoice::No, "deny")]),
         wants: Vec::new(),
     };

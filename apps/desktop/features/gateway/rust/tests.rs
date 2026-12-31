@@ -2656,6 +2656,75 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     let _ = root;
 }
 
+/// A desktop has the card while the user taps in the room, and its answer fails: the room is told
+/// that the card is busy, not that it is over, and can answer it then.
+#[test]
+fn a_tap_during_another_places_answer_finds_the_card_open_again() {
+    use super::core::agent::{AgentPort, NotAnswered};
+    use crate::agent::cards::{CardChoice, CardClaim, CardPlace, CardReply};
+    use crate::agent::events::{AgentEvent, PermissionResolution};
+    use crate::features::host::Host;
+    use std::collections::BTreeSet;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    host.start_features(crate::features::Boot::none()).unwrap();
+    let agent = super::host_agent::HostAgent::new(host.clone_host(), host.points().unwrap());
+    let sessions = std::sync::Arc::clone(agent.running().expect("the agent is on").sessions());
+    let session = crate::agent::transport_tests::open_test_session(
+        &sessions,
+        crate::serve::SERVE_LABEL,
+        "chat",
+        &root,
+        Arc::new(|_| {}),
+    );
+    session.log.push(AgentEvent::PermissionRequest {
+        request_id: "p".into(),
+        tool_call_id: None,
+        tool: "Edit".into(),
+        display_name: None,
+        input: serde_json::json!({"file_path": "a.md"}),
+        description: None,
+        decision_reason: None,
+        suggestions: Vec::new(),
+        by: None,
+        foreign: false,
+    });
+    let waiting = |shown: &[(&str, &str)]| {
+        let shown: BTreeSet<_> = shown
+            .iter()
+            .map(|(c, k)| (c.to_string(), k.to_string()))
+            .collect();
+        agent.waiting_cards(&shown).len()
+    };
+    assert_eq!(waiting(&[]), 1);
+    assert_eq!(waiting(&[("chat", "p")]), 0, "its room has it");
+    let yes = CardReply::Chose(CardChoice::Yes);
+    let desk = CardPlace::Device {
+        name: "Desk".into(),
+    };
+    let claim = CardClaim::take(Arc::clone(&session.log), "p", desk).unwrap();
+    assert_eq!(agent.answer_card("chat", "p", &yes), Err(NotAnswered::Busy));
+    drop(claim);
+    // (this session has no program to take it: that it was tried is what counts)
+    assert_eq!(
+        agent.answer_card("chat", "p", &yes),
+        Err(NotAnswered::Waits)
+    );
+    session.log.push(AgentEvent::PermissionResolved {
+        request_id: "p".into(),
+        resolution: PermissionResolution::Denied,
+    });
+    assert_eq!(
+        agent.answer_card("chat", "p", &yes),
+        Err(NotAnswered::Closed)
+    );
+    assert_eq!(waiting(&[]), 0);
+}
+
 #[test]
 fn host_agent_writer_tools_run_through_the_host_app_link() {
     use super::core::agent::{AgentOpen, AgentPort};

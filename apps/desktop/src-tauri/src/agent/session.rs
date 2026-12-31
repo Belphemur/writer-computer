@@ -269,6 +269,16 @@ impl EventLog {
         self.inner.lock().cards.events()
     }
 
+    /// [`OpenCards::stop`].
+    pub(super) fn stop_cards(&self) -> Vec<String> {
+        self.inner.lock().cards.stop()
+    }
+
+    /// [`OpenCards::forget`].
+    fn forget_card(&self, id: &str) {
+        self.inner.lock().cards.forget(id);
+    }
+
     pub(crate) fn open_card(&self, id: &str) -> Option<AgentEvent> {
         self.inner.lock().cards.event(id)
     }
@@ -1695,14 +1705,18 @@ impl AgentSessions {
 
     fn shown(&self, session: &Session, event: &AgentEvent) -> Option<OpenCard> {
         let (kind, _) = cards::opening(event)?;
-        (kind.open)(
+        let card = (kind.open)(
             &CardCx {
                 sessions: self,
                 label: &session.label,
                 session,
             },
             event,
-        )
+        )?;
+        Some(OpenCard {
+            view: card.view.marked(),
+            ..card
+        })
     }
 
     /// What an open card shows. Blocking.
@@ -1776,7 +1790,32 @@ impl AgentSessions {
         let CardLook::Ended(end) = look else {
             return None;
         };
+        session.log.forget_card(card_id);
         ended(card_id, end)
+    }
+
+    /// The cards that wait for the user now, by chat and id, without those of `skip`. Only a
+    /// feature's card is asked about: its row outlives it. Blocking.
+    pub fn waiting_cards(
+        &self,
+        skip: &std::collections::BTreeSet<(String, String)>,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for session in self.shared.all() {
+            for event in session.log.open_cards() {
+                let Some((_, id)) = cards::opening(&event) else {
+                    continue;
+                };
+                let key = (session.chat_id.clone(), id.to_string());
+                if skip.contains(&key) {
+                    continue;
+                }
+                if !matches!(cards::look(&session, &event), Some(CardLook::Ended(_))) {
+                    out.push(key);
+                }
+            }
+        }
+        out
     }
 
     /// The chats with cards that wait for the user now, each with its cards. Blocking.

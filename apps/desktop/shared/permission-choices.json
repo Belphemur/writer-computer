@@ -146,6 +146,74 @@
     }
   },
   {
+    "name": "of two tools as a whole, the one that is shown",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "WebSearch"
+          }
+        ]
+      },
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "WebFetch"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": [],
+        "shown": ["WebSearch"]
+      },
+      "project": {
+        "rules": [],
+        "shown": ["WebSearch"]
+      }
+    }
+  },
+  {
+    "name": "of two tools with the same pattern, the one that is shown",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Read",
+            "ruleContent": "docs/**"
+          }
+        ]
+      },
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Edit",
+            "ruleContent": "docs/**"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": ["docs/**"],
+        "shown": ["Read(docs/**)"]
+      },
+      "project": {
+        "rules": ["docs/**"],
+        "shown": ["Read(docs/**)"]
+      }
+    }
+  },
+  {
     "name": "a deny is never offered",
     "suggestions": [
       {

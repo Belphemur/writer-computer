@@ -3990,15 +3990,13 @@ impl Session {
         let mut g = self.inner.lock();
         self.close_own_cards(&mut g, crate::ipc::STOPPED_TEXT);
         // a feature's card whose call went away before has no wait to end: it is said here
-        for event in self.log.open_cards() {
-            if let AgentEvent::CardWaiting { card_id, .. } = event {
-                self.log.push(AgentEvent::CardWaiting {
-                    card_id,
-                    waiting: false,
-                    command: None,
-                    tool_call_id: None,
-                });
-            }
+        for card_id in self.log.stop_cards() {
+            self.log.push(AgentEvent::CardWaiting {
+                card_id,
+                waiting: false,
+                command: None,
+                tool_call_id: None,
+            });
         }
         g.stops += 1;
         let queued = g.queue.len();

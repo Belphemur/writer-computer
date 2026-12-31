@@ -3,6 +3,7 @@
 //! each means, and the cards that are open. Pure: every step gives back what is to be done
 //! ([`Effect`]) and the engine does it. Nothing here asks what raised a card.
 
+use super::agent::NotAnswered;
 use super::render::{
     card_edit_body, escape_md, fits_message, safe_fence, split_whole, MAX_MESSAGE_BYTES, MAX_PARTS,
 };
@@ -12,7 +13,8 @@ use crate::agent::cards::{
     ClosedCard, OpenCard, MAX_OPTIONS,
 };
 use crate::agent::events::Question;
-use std::collections::BTreeMap;
+use crate::visible_chars::mark;
+use std::collections::{BTreeMap, VecDeque};
 
 /// A card up to this many characters is one message; a longer one goes ahead of its card in parts.
 pub const CARD_MAX_CHARS: usize = 8_000;
@@ -21,6 +23,12 @@ pub const TRUNCATED: &str = "truncated — deny or use the desktop";
 const PICK_FIRST: &str = "Pick a number first.";
 const PICK_NUMBER: &str = "Reply with the option numbers shown.";
 const WHICH_CARD: &str = "More than one card is open: react on the one you mean.";
+/// A word that was sent before the only cards it could be for were in the room.
+const HAD_CLOSED: &str = "That card had already closed.";
+/// Another place answers the card at this moment.
+const BUSY: &str = "This card is being answered elsewhere. Try again if it stays open.";
+/// The echoes kept for cards whose send has not come back yet.
+const ECHOES: usize = 256;
 /// What is said when an answer could not be carried out and the card still waits.
 pub const NOT_DONE: &str = "That could not be done. Try again, or answer in Writer.";
 
@@ -80,6 +88,11 @@ fn of_word(text: &str) -> Option<CardChoice> {
         .find(|f| f.words.contains(&word.as_str()))
         .map(|f| f.choice)
         .or_else(|| of_key(text.trim()))
+}
+
+/// Is this message nothing but the word of a card? No such word is a secret.
+pub(crate) fn is_word(text: &str) -> bool {
+    of_word(text).is_some()
 }
 
 fn emoji(choice: CardChoice) -> Option<&'static str> {
@@ -204,7 +217,7 @@ fn outcome(end: &CardEnd, place: Option<&CardPlace>) -> String {
 // ------------------------------------------------------------------------------- open cards
 
 /// A card by its chat and its own id.
-pub(crate) type CardKey = (String, String);
+pub type CardKey = (String, String);
 
 /// A posted card: its message, and the first line that stays when it closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +274,18 @@ enum Post {
         event_id: EventId,
         lost: Option<u64>,
     },
+    /// It could not be sent: the room does not show it, and it waits for an answer elsewhere.
+    Undelivered,
+}
+
+/// Whether the card's message is behind us in the room's timeline. A typed word answers only a card
+/// that was there when it was sent; the homeserver's own order says so, never a clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    No,
+    /// Not yet, and a sync began since it was sent: it is in that sync, or in what it left out.
+    Due,
+    Heard,
 }
 
 struct Pending {
@@ -273,6 +298,7 @@ struct Pending {
     picks: BTreeMap<u32, EventId>,
     shown: Shown,
     post: Post,
+    echo: Echo,
 }
 
 impl Pending {
@@ -297,7 +323,7 @@ impl Pending {
     fn at(&self) -> Option<&EventId> {
         match &self.post {
             Post::Open(event_id) | Post::Answering { event_id, .. } => Some(event_id),
-            Post::Sending { .. } => None,
+            Post::Sending { .. } | Post::Undelivered => None,
         }
     }
 
@@ -340,6 +366,8 @@ pub(crate) enum Typed {
 #[derive(Default)]
 pub(crate) struct RoomCards {
     cards: BTreeMap<CardKey, Pending>,
+    /// Messages of the bot that came by before their send was known to have worked.
+    echoes: VecDeque<EventId>,
 }
 
 impl RoomCards {
@@ -362,6 +390,7 @@ impl RoomCards {
                 offers: Vec::new(),
             },
             post: Post::Sending { ended: None },
+            echo: Echo::No,
         };
         p.shown = p.render();
         let post = p.post(&key);
@@ -404,6 +433,9 @@ impl RoomCards {
             Post::Sending { ended } => ended.take(),
             _ => None,
         };
+        if self.echoes.contains(&event_id) {
+            p.echo = Echo::Heard;
+        }
         p.post = Post::Open(event_id);
         if let Some(status) = ended {
             let edit = p.closing(&status);
@@ -422,15 +454,50 @@ impl RoomCards {
         out
     }
 
-    /// The card could not be sent: nobody can answer it in the room, and the agent is told no.
-    pub fn not_delivered(&mut self, key: &CardKey) -> Vec<Effect> {
-        match self.cards.remove(key) {
-            Some(Pending {
-                post: Post::Sending { ended: Some(_) },
-                ..
-            })
-            | None => Vec::new(),
-            Some(_) => vec![refusal(key.clone())],
+    /// The card could not be sent. It is not refused for that: a desktop can answer it, and the
+    /// control room says that the chat waits.
+    pub fn not_delivered(&mut self, key: &CardKey) {
+        let Some(p) = self.cards.get_mut(key) else {
+            return;
+        };
+        if matches!(p.post, Post::Sending { ended: Some(_) }) {
+            self.cards.remove(key);
+        } else {
+            p.post = Post::Undelivered;
+        }
+    }
+
+    /// A message of the bot came by in the timeline of its room.
+    pub fn echoed(&mut self, event_id: &str) {
+        if let Some(p) = self
+            .cards
+            .values_mut()
+            .find(|p| p.at().is_some_and(|at| at == event_id))
+        {
+            p.echo = Echo::Heard;
+            return;
+        }
+        if self.echoes.len() == ECHOES {
+            self.echoes.pop_front();
+        }
+        self.echoes.push_back(event_id.to_string());
+    }
+
+    /// A sync begins: the message of every card that is posted by now is in what it brings.
+    pub fn sync_begins(&mut self) {
+        for p in self.cards.values_mut() {
+            if p.echo == Echo::No && p.at().is_some() {
+                p.echo = Echo::Due;
+            }
+        }
+    }
+
+    /// The sync left out older messages of `room`: what was due and did not come is among them.
+    pub fn echoes_skipped(&mut self, room: &str) {
+        for p in self.cards.values_mut() {
+            if p.echo == Echo::Due && p.room == room {
+                p.echo = Echo::Heard;
+            }
         }
     }
 
@@ -510,10 +577,20 @@ impl RoomCards {
             .map(|((chat, _), _)| chat.as_str())
     }
 
-    /// A card of the chat asks for a secret's value.
-    pub fn wants_value(&self, chat_id: &str) -> bool {
+    /// The secrets that open cards of the chat ask for.
+    pub fn wanted(&self, chat_id: &str) -> Vec<String> {
         self.of_chat(chat_id)
-            .any(|(_, p)| !p.card.view.wants.is_empty())
+            .filter(|(_, p)| !matches!(p.post, Post::Sending { ended: Some(_) }))
+            .flat_map(|(_, p)| p.card.view.wants.iter().cloned())
+            .collect()
+    }
+
+    /// The cards that are in a room or on their way there, each with its room.
+    pub fn in_rooms(&self) -> impl Iterator<Item = (&CardKey, &str)> {
+        self.cards
+            .iter()
+            .filter(|(_, p)| !matches!(p.post, Post::Undelivered))
+            .map(|(k, p)| (k, p.room.as_str()))
     }
 
     /// The user's reaction `event_id` on a message. `None` when it answers nothing.
@@ -547,11 +624,12 @@ impl RoomCards {
             })
     }
 
-    /// What a message of the user means for the chat's cards.
+    /// What a message of the user means for the chat's cards: only one whose message came before it
+    /// in the room's timeline can be answered by it.
     pub fn typed(&mut self, chat_id: &str, text: &str) -> Typed {
         let open: Vec<CardKey> = self
             .of_chat(chat_id)
-            .filter(|(_, p)| matches!(p.post, Post::Open(_)))
+            .filter(|(_, p)| matches!(p.post, Post::Open(_)) && p.echo == Echo::Heard)
             .map(|(k, _)| k.clone())
             .collect();
         let say = |room: &str, text| {
@@ -563,6 +641,16 @@ impl RoomCards {
         let numbers = numbers(text);
         let word = of_word(text);
         match open.as_slice() {
+            // an answer, and no card it can be for: the one it was meant for is over
+            [] if word.is_some() || numbers.is_some() => {
+                let unseen = self
+                    .of_chat(chat_id)
+                    .find(|(_, p)| {
+                        !matches!(p.post, Post::Undelivered | Post::Sending { ended: Some(_) })
+                    })
+                    .map(|(_, p)| p.room.clone());
+                unseen.map_or(Typed::Message, |room| say(&room, HAD_CLOSED))
+            }
             [] => Typed::Message,
             [key] => {
                 let p = &self.cards[key];
@@ -641,7 +729,7 @@ impl RoomCards {
                 .collect()
         });
         let end = CardEnd::Answered {
-            text: labels.join(", "),
+            text: mark(&labels.join(", ")).0,
         };
         p.picked.push(picks);
         p.picks.clear();
@@ -653,6 +741,7 @@ impl RoomCards {
         p.step += 1;
         p.shown = p.render();
         p.post = Post::Sending { ended: None };
+        p.echo = Echo::No;
         out.push(p.post(key));
         out
     }
@@ -673,24 +762,28 @@ impl RoomCards {
         }]
     }
 
-    /// The agent did not take an answer. `waits`: the card is still open. Without that, the event
-    /// that closed it is on its way; `lost_at` is when to say it never came.
-    pub fn refused(&mut self, key: &CardKey, waits: bool, lost_at: u64) -> Vec<Effect> {
+    /// The agent did not take an answer. A card that is closed has the event that says so on its way;
+    /// `lost_at` is when to say it never came. Every other one takes the next answer.
+    pub fn refused(&mut self, key: &CardKey, why: NotAnswered, lost_at: u64) -> Vec<Effect> {
         let Some(p) = self.cards.get_mut(key) else {
             return Vec::new();
         };
         let Post::Answering { event_id, lost } = &mut p.post else {
             return Vec::new();
         };
-        if !waits {
-            *lost = Some(lost_at);
-            return Vec::new();
-        }
+        let text = match why {
+            NotAnswered::Closed => {
+                *lost = Some(lost_at);
+                return Vec::new();
+            }
+            NotAnswered::Busy => BUSY,
+            NotAnswered::Waits => NOT_DONE,
+        };
         p.post = Post::Open(event_id.clone());
         p.picked.truncate(p.step);
         vec![Effect::Say {
             room: p.room.clone(),
-            text: NOT_DONE,
+            text,
         }]
     }
 

@@ -25,7 +25,9 @@ fn posted(cards: &mut RoomCards, card: OpenCard) -> Vec<Effect> {
     let id = card.id.clone();
     let out = cards.open(CHAT, ROOM, card);
     assert!(matches!(out.as_slice(), [Effect::Post { .. }]), "{out:?}");
-    cards.delivered(&key(&id), format!("${id}"))
+    let out = cards.delivered(&key(&id), format!("${id}"));
+    cards.echoed(&format!("${id}"));
+    out
 }
 
 fn react(cards: &mut RoomCards, id: &str, emoji: &str) -> Option<Vec<Effect>> {
@@ -195,6 +197,106 @@ fn of_two_open_cards_a_word_says_which_and_a_reaction_knows() {
     );
 }
 
+/// The user answers `a` with "yes" twice, and `b` is posted before the second one is read.
+#[test]
+fn a_word_answers_only_a_card_that_came_before_it_in_the_room() {
+    let yes = |id: &str| Typed::Card(answer(id, CardReply::Chose(CardChoice::Yes)));
+    let late = || {
+        Typed::Card(vec![Effect::Say {
+            room: ROOM.into(),
+            text: HAD_CLOSED,
+        }])
+    };
+    let ask = |id: &str| card(id, CardKind::Permission, view(&kinds()[0].1));
+    let mut cards = RoomCards::default();
+    posted(&mut cards, ask("a"));
+    assert_eq!(cards.typed(CHAT, "yes"), yes("a"));
+    assert_eq!(cards.typed(CHAT, "yes"), late(), "it has its answer");
+    cards.closed(
+        CHAT,
+        &ClosedCard {
+            id: "a".into(),
+            end: CardEnd::Allowed,
+            place: Some(CardPlace::Room),
+        },
+    );
+    cards.open(CHAT, ROOM, ask("b"));
+    assert_eq!(cards.typed(CHAT, "yes"), late(), "on its way");
+    cards.delivered(&key("b"), "$b".into());
+    for word in ["yes", "✅", "1"] {
+        assert_eq!(cards.typed(CHAT, word), late(), "{word}");
+    }
+    assert_eq!(cards.typed(CHAT, "and add a table"), Typed::Message);
+    // a reaction names its card
+    cards.echoed("$other");
+    assert_eq!(cards.typed(CHAT, "yes"), late());
+    cards.echoed("$b");
+    assert_eq!(cards.typed(CHAT, "yes"), yes("b"));
+
+    // the timeline can be read before the send comes back
+    cards.open(CHAT, ROOM, ask("c"));
+    cards.echoed("$c");
+    cards.delivered(&key("c"), "$c".into());
+    assert_eq!(cards.typed(CHAT, "yes"), yes("c"));
+
+    // each question of a card is a message of its own
+    posted(
+        &mut cards,
+        questions("q", vec![question(2, false), question(2, false)]),
+    );
+    assert!(matches!(cards.typed(CHAT, "1"), Typed::Card(out) if out.len() == 2));
+    cards.delivered(&key("q"), "$q2".into());
+    assert_eq!(cards.typed(CHAT, "1"), late());
+    cards.echoed("$q2");
+    assert_eq!(
+        cards.typed(CHAT, "2"),
+        Typed::Card(answer("q", CardReply::Picked(vec![vec![0], vec![1]])))
+    );
+}
+
+#[test]
+fn a_sync_that_left_messages_out_had_the_cards_posted_before_it() {
+    let mut cards = RoomCards::default();
+    let ask = |id: &str| card(id, CardKind::Permission, view(&kinds()[0].1));
+    let post = |cards: &mut RoomCards, id: &str| {
+        cards.open(CHAT, ROOM, ask(id));
+        cards.delivered(&key(id), format!("${id}"));
+    };
+    let heard = |cards: &RoomCards, id: &str| cards.cards[&key(id)].echo == Echo::Heard;
+    post(&mut cards, "a");
+    cards.sync_begins();
+    post(&mut cards, "b");
+    cards.echoes_skipped("!other");
+    assert!(!heard(&cards, "a"));
+    cards.echoes_skipped(ROOM);
+    assert!(heard(&cards, "a"));
+    assert!(!heard(&cards, "b"), "it was posted while the sync ran");
+}
+
+#[test]
+fn a_card_that_is_over_asks_for_no_secret() {
+    let mut cards = RoomCards::default();
+    let asks = OpenCard {
+        view: CardView {
+            wants: vec!["KEY".into()],
+            ..view(&kinds()[2].1)
+        },
+        ..card("s", CardKind::Secret, CardView::default())
+    };
+    cards.open(CHAT, ROOM, asks);
+    assert_eq!(cards.wanted(CHAT), ["KEY"]);
+    // it ended while its message was on its way
+    cards.closed(
+        CHAT,
+        &ClosedCard {
+            id: "s".into(),
+            end: CardEnd::Gone,
+            place: None,
+        },
+    );
+    assert!(cards.wanted(CHAT).is_empty());
+}
+
 #[test]
 fn a_card_takes_one_answer_and_only_in_its_room() {
     let mut cards = RoomCards::default();
@@ -280,15 +382,24 @@ fn a_card_that_ended_on_its_way_closes_as_soon_as_it_appears() {
             ..gone
         },
     );
-    assert!(cards.not_delivered(&key("b")).is_empty());
+    cards.not_delivered(&key("b"));
+    assert!(cards.cards.is_empty());
 }
 
 #[test]
-fn a_card_that_cannot_be_sent_is_refused_and_a_closed_chat_gives_its_cards_back() {
+fn a_card_that_cannot_be_sent_still_waits_and_a_closed_chat_gives_its_cards_back() {
     let mut cards = RoomCards::default();
     let one = card("a", CardKind::Review, view(&kinds()[3].1));
     cards.open(CHAT, ROOM, one.clone());
-    assert_eq!(cards.not_delivered(&key("a")), [refusal(key("a"))]);
+    assert_eq!(cards.in_rooms().count(), 1);
+    cards.not_delivered(&key("a"));
+    assert_eq!(cards.in_rooms().count(), 0, "the room does not show it");
+    assert_eq!(cards.waiting_chats().count(), 1);
+    assert_eq!(cards.typed(CHAT, "yes"), Typed::Message);
+    // the chat's next room gets it
+    let (open, out) = cards.close_chat(CHAT);
+    assert_eq!(open, std::slice::from_ref(&one));
+    assert!(out.is_empty() && cards.cards.is_empty());
 
     posted(&mut cards, one.clone());
     let (open, out) = cards.close_chat(CHAT);
@@ -310,7 +421,7 @@ fn an_answer_that_was_not_taken_leaves_the_card_open_or_says_it_was_lost() {
         card("a", CardKind::Permission, view(&kinds()[0].1)),
     );
     react(&mut cards, "a", "✅").unwrap();
-    let out = cards.refused(&key("a"), true, 100);
+    let out = cards.refused(&key("a"), NotAnswered::Waits, 100);
     assert_eq!(
         out,
         [Effect::Say {
@@ -319,7 +430,17 @@ fn an_answer_that_was_not_taken_leaves_the_card_open_or_says_it_was_lost() {
         }]
     );
     react(&mut cards, "a", "✅").expect("it is open again");
-    assert!(cards.refused(&key("a"), false, 100).is_empty());
+    // another place has the card: that answer may still fail
+    let out = cards.refused(&key("a"), NotAnswered::Busy, 100);
+    assert!(
+        matches!(out.as_slice(), [Effect::Say { text: BUSY, .. }]),
+        "{out:?}"
+    );
+    assert!(cards.lost(1_000, "lost").is_empty(), "nothing is lost");
+    react(&mut cards, "a", "✅").expect("it is open again");
+    assert!(cards
+        .refused(&key("a"), NotAnswered::Closed, 100)
+        .is_empty());
     assert!(cards.lost(99, "lost").is_empty());
     let out = cards.lost(100, "lost");
     assert!(
@@ -385,7 +506,7 @@ fn a_long_card_is_shown_whole_ahead_of_it_and_its_title_stays() {
         CardKind::Run,
         CardView {
             title: "Python run uses the network".into(),
-            blocks: crate::agent::cards::code("python", &text),
+            blocks: vec![crate::agent::cards::code("python", &text)],
             ..view(&kinds()[1].1)
         },
     );

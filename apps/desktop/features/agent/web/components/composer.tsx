@@ -52,6 +52,7 @@ import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import { CHAT_OWNERSHIP_REFUSED_NOTICE } from "@features/agent/web/stores/agent-store";
+import { selectRemoteWaits, useRemoteCards } from "@features/agent/web/stores/remote-cards";
 import {
   SLASH_EMPTY_TEXT,
   SOURCE_LABEL,
@@ -246,7 +247,7 @@ export function Composer({
   const waitingForSummary = useBranchLoad(chatId)?.status === "loading";
   const busy = isBusy(chat);
   // a run of the chat that goes on after its turn is stopped by Stop too
-  const stoppable = canStop(chat);
+  const stoppable = canStop(chat, useRemoteCards(selectRemoteWaits(chatId)));
   const text = draft.text;
 
   /** What the pills of the draft are checked against: the attached refs (the active note's

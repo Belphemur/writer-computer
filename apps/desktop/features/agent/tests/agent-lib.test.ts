@@ -88,7 +88,9 @@ describe("tool kinds", () => {
           expected ? expected.shown.join(", ") || null : null,
         );
         expect(choice !== undefined, `${name}: ${place}`).toBe(expected !== null);
-        if (choice?.rules) expect(choice.rules).toEqual(expected?.rules);
+        // the rules to save: the ticked patterns, or what is shown, and never "all of them"
+        if (choice) expect([expected?.rules, expected?.shown]).toContainEqual(choice.rules);
+        if (expected?.rules.length === 0) expect(choice?.rules).toEqual(expected.shown);
       }
     }
     expect(permissionChoices([])).toEqual([]);

@@ -1428,7 +1428,7 @@ async fn session(
                 // frames, revocations and new client frames while a long call (up to 700 s)
                 // runs; its deadline and panic containment stay inside `dispatch_call`.
                 let unsub_id = if cmd == "follow.unsubscribe" {
-                    crate::ipc::protocol::from_value::<FollowUnsubscribeArgs>(args.clone())
+                    crate::ipc::protocol::from_wire::<FollowUnsubscribeArgs>(args.clone())
                         .ok()
                         .map(|a| a.id)
                 } else {
@@ -1465,7 +1465,7 @@ async fn session(
                     continue;
                 }
                 let chat_id =
-                    match crate::ipc::protocol::from_value::<FollowSubscribeArgs>(args.clone()) {
+                    match crate::ipc::protocol::from_wire::<FollowSubscribeArgs>(args.clone()) {
                         Ok(a) => a.chat_id,
                         Err(_) => {
                             let reply = ControlFrame::Reply(Reply {

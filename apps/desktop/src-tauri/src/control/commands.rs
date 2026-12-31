@@ -1674,7 +1674,7 @@ fn bound_follow_snapshot(mut snapshot: FollowSnapshot) -> Result<FollowSnapshot,
     if lo == 0 {
         snapshot.events.clear();
         if !fits(&snapshot) {
-            // the cards can still be read when the next one is shown; the stream cannot wait
+            // only questions beyond any use are this long; the stream cannot wait for them
             snapshot.open_cards = None;
         }
         if !fits(&snapshot) {
@@ -1763,7 +1763,7 @@ impl Rpc for FollowSubscribeCmd {
                     .map(|s| {
                         s.open_cards(crate::serve::SERVE_LABEL, &chat_id)
                             .into_iter()
-                            .map(|(event, _)| event)
+                            .map(|(event, _)| crate::agent::cards::listed_opening(event))
                             .collect()
                     })
                     .unwrap_or_default();

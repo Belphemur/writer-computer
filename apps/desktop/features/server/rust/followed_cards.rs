@@ -86,7 +86,7 @@ pub async fn server_chat_card_answer<R: Runtime>(
                 return Ok(refused(ALREADY_ANSWERED));
             };
             // one dialog for a card: a second press while it is open asks nothing
-            let key = OperationKey::Question(format!("card {card_id}"));
+            let key = dialog_key(&host_id, &chat_id, &card_id);
             let Some(held) = connections_of(&app)?.begin_question(vec![key])? else {
                 return Ok(CardAnswered::Cancelled);
             };
@@ -108,6 +108,11 @@ pub async fn server_chat_card_answer<R: Runtime>(
         })
     })
     .await
+}
+
+/// A card is known by its host, its chat and its id: a request id counts from one in every chat.
+fn dialog_key(host_id: &str, chat_id: &str, card_id: &str) -> OperationKey {
+    OperationKey::Question(format!("card {host_id} {chat_id} {card_id}"))
 }
 
 fn refused(message: impl Into<String>) -> CardAnswered {
@@ -176,6 +181,19 @@ mod tests {
             ],
             wants: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_same_card_id_in_another_chat_or_on_another_host_has_its_own_dialog() {
+        let keys: std::collections::HashSet<OperationKey> = [
+            ("h", "c", "1"),
+            ("h", "d", "1"),
+            ("i", "c", "1"),
+            ("h", "c", "2"),
+        ]
+        .map(|(h, c, k)| dialog_key(h, c, k))
+        .into();
+        assert_eq!(keys.len(), 4);
     }
 
     #[test]

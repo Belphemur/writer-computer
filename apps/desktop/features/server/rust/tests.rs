@@ -4562,7 +4562,7 @@ impl ControlStub {
                                         continue;
                                     }
                                     let parsed: crate::control::protocol::FollowSubscribeArgs =
-                                        crate::ipc::protocol::from_value(args).unwrap();
+                                        crate::ipc::protocol::from_wire(args).unwrap();
                                     subs_thread.lock().unwrap().push(parsed.chat_id.clone());
                                     let snapshot =
                                         crate::ipc::protocol::to_wire(&serde_json::json!({

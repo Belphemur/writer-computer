@@ -414,17 +414,7 @@ pub struct ChatCardReply {
 pub struct ChatCardAnswerArgs {
     pub chat_id: String,
     pub card_id: String,
-    #[serde(deserialize_with = "named_enum")]
     pub reply: crate::agent::cards::CardReply,
-}
-
-/// An enum of the wire's named shape (`{"chose": "yes"}`) in a command's arguments, which
-/// `ipc::protocol::from_value` would take only as `["chose", "yes"]`.
-fn named_enum<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    from: D,
-) -> Result<T, D::Error> {
-    let value = serde_json::Value::deserialize(from)?;
-    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]

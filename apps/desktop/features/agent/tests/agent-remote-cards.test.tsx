@@ -33,7 +33,7 @@ import {
   startFollow,
   stopFollow,
 } from "@features/agent/web/stores/remote-chat";
-import { useRemoteCards } from "@features/agent/web/stores/remote-cards";
+import { selectRemoteWaits, useRemoteCards } from "@features/agent/web/stores/remote-cards";
 import { PinnedStack } from "@features/agent/web/components/pinned-stack";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -272,6 +272,26 @@ describe("the cards of a followed chat", () => {
     expect(text()).toBe("Permission: Edit · Answered in the room");
   });
 
+  it("another desktop answers while an answer from here is on its way", async () => {
+    await says(KINDS[0]!.open);
+    await press("Allow once");
+    await says(answeredIn({ type: "device", name: "Studio" }), KINDS[0]!.close!);
+    expect(text()).toContain("Waiting for the server…");
+    view = null;
+    await answer({ state: "refused", message: "Already answered" });
+    expect(text()).toBe("Permission: Edit · Answered on Studio");
+    await says(TURN_ENDED);
+    expect(text()).toBe("");
+  });
+
+  it("the host's event comes before its answer: the card just closes", async () => {
+    await says(KINDS[0]!.open);
+    await press("Allow once");
+    await says(answeredIn(HERE), KINDS[0]!.close!);
+    await answer({ state: "taken" });
+    expect(cards()).toEqual([]);
+  });
+
   it("a second press sends nothing", async () => {
     await says(KINDS[0]!.open);
     const allow = button("Allow once")!;
@@ -387,6 +407,19 @@ describe("the cards of a followed chat", () => {
     expect(cards()).toEqual([]);
     act(() => stopFollow(RID));
     expect(useRemoteCards.getState().cards).toEqual({});
+  });
+
+  it("a card that outlives its turn can still be stopped", async () => {
+    await says(KINDS[0]!.open, TURN_ENDED);
+    const chat = useAgentStore.getState().chats[RID]!;
+    expect(canStop(chat)).toBe(false);
+    expect(selectRemoteWaits(RID)(useRemoteCards.getState())).toBe(true);
+    await act(async () => void (await useAgentStore.getState().stop()));
+    expect(target.action).toHaveBeenCalledWith(RID, "stop");
+    await says(KINDS[0]!.close!);
+    expect(selectRemoteWaits(RID)(useRemoteCards.getState())).toBe(false);
+    await act(async () => void (await useAgentStore.getState().stop()));
+    expect(target.action).toHaveBeenCalledTimes(1);
   });
 
   it("Stop is the host's, and never waits for an event", async () => {

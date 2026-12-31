@@ -1175,8 +1175,10 @@ export const canSteer = (chat: Chat): boolean =>
   chat.state === "running" || chat.state === "awaiting-permission";
 
 /** Stop has something to stop: a turn is busy, or a run of the chat goes on after it (a late run
- *  the call handed to Writer; `runs-in-flight`, from the session). */
-export const canStop = (chat: Chat): boolean =>
+ *  the call handed to Writer; `runs-in-flight`, from the session). `cardWaits`: a card of a followed
+ *  chat waits, which can outlive its turn (`selectRemoteWaits`). */
+export const canStop = (chat: Chat, cardWaits = false): boolean =>
+  cardWaits ||
   isBusy(chat) ||
   (chat.runsInFlight ?? 0) > 0 ||
   // a followed chat has no session here: its transcript says that its host is in a turn

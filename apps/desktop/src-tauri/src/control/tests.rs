@@ -286,7 +286,7 @@ fn the_card_vectors_are_read_as_cards() {
             panic!("{name}: not a call");
         };
         let args: protocol::ChatCardAnswerArgs =
-            crate::ipc::protocol::from_value(call.args).unwrap();
+            crate::ipc::protocol::from_wire(call.args).unwrap();
         assert_eq!((&*args.chat_id, &*args.card_id), ("chat-1", "card-1"));
         args.reply
     };
@@ -2383,7 +2383,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert_eq!(error.code, ControlErrorCode::InvalidArgs);
 
         // Args Debug prints <redacted>, not the sentinel
-        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_value(map_args(vec![
+        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_wire(map_args(vec![
             ("name", rmpv::Value::String("features.test.token".into())),
             ("value", rmpv::Value::String(sentinel.into())),
         ]))
@@ -2392,7 +2392,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert!(debug.contains("<redacted>"), "args Debug redacts");
         assert!(!debug.contains(sentinel), "args Debug leaks the sentinel");
         let cred_args: commands::CredentialsPutArgs =
-            crate::ipc::protocol::from_value(map_args(vec![
+            crate::ipc::protocol::from_wire(map_args(vec![
                 ("backend", rmpv::Value::String("claude".into())),
                 ("kind", rmpv::Value::String("oauth-token".into())),
                 ("value", rmpv::Value::String(sentinel.into())),
@@ -5120,7 +5120,10 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
             request_id: "p".into(),
             tool: "Edit".into(),
             display_name: None,
-            input: serde_json::json!({"file_path": "a.md"}),
+            // alone it is longer than a whole frame
+            input: serde_json::json!({
+                "content": "x".repeat(crate::control::MAX_CONTROL_FRAME_BYTES)
+            }),
             description: None,
             decision_reason: None,
             suggestions: Vec::new(),
@@ -5162,7 +5165,10 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
             snapshot.resync,
             "a trimmed snapshot asks the follower to resync"
         );
-        assert_eq!(snapshot.open_cards, Some(vec![card]));
+        assert_eq!(
+            snapshot.open_cards,
+            Some(vec![crate::agent::cards::listed_opening(card)])
+        );
         assert!(
             snapshot.events.len() < count,
             "the oldest events were dropped: {} of {count}",
