@@ -181,8 +181,10 @@ pub struct GateCtx<'a> {
     pub home: Option<PathBuf>,
     /// The app data folder (its `ipc/` holds the token).
     pub data_dir: Option<PathBuf>,
-    /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
-    pub protected_data_dir: bool,
+    /// Host mode: the folders no command may touch, read-only ones included: the data dir and what
+    /// else the server keeps from its agents (`agent_confinement::Rule::protected`). Empty on the
+    /// desktop.
+    pub protected: Vec<PathBuf>,
     /// Host mode: the folder of the `writer` launcher the agents enter and cannot write
     /// (`cli_launcher::folder`), recognised alongside the desktop `<data>/bin/writer` spelling.
     pub launcher_dir: Option<PathBuf>,
@@ -199,6 +201,13 @@ pub struct GateCtx<'a> {
     pub script_text: Option<&'a ScriptText<'a>>,
     /// The session's shell policy (`Normal` desktop, `Gateway` host chats).
     pub policy: ShellPolicy,
+}
+
+impl GateCtx<'_> {
+    /// Is this the gate of a server's agents?
+    fn on_host(&self) -> bool {
+        !self.protected.is_empty()
+    }
 }
 
 /// The Writer tool a refusal points at.
@@ -1065,6 +1074,10 @@ fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
         && (names_vault_config(command, ctx) || expands_to_vault_config(command, ctx))
 }
 
+/// What an agent reads when a file tool names a protected folder of the server.
+const PROTECTED_FILES_DENY: &str =
+    "This is the server's own folder (its settings and secrets); an agent cannot open it";
+
 const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
 
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
@@ -1128,8 +1141,8 @@ pub struct GateData {
     pub home: Option<PathBuf>,
     pub skills: Vec<SkillFolder>,
     pub network_on: bool,
-    /// Host mode: the whole data dir (`/data/writer`) is protected, read-only commands included.
-    pub protected_data_dir: bool,
+    /// Host mode: the folders no command may touch ([`GateCtx::protected`]).
+    pub protected: Vec<PathBuf>,
     /// Host mode: the folder of the `writer` launcher (`cli_launcher::folder`).
     pub launcher_dir: Option<PathBuf>,
     /// The configured `gateway.command-approvals` (host settings), read at each call.
@@ -1237,7 +1250,75 @@ impl std::fmt::Debug for ShellGate {
 /// The largest script read to name the packages its header lacks.
 const MAX_HEADER_BYTES: u64 = 256 * 1024;
 
+/// `path` with its links followed, as far as it exists.
+fn followed(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(there.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Each of `paths` and what it leads to: a protected folder may be a link itself.
+fn as_written_and_followed(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .flat_map(|p| [followed(p), p.clone()])
+        .collect()
+}
+
+/// Host mode: does `path` go through a link of `/proc` to a folder or an open file of a process
+/// (`/proc/self/root/data/writer`)? It is another name for every path there is, so none is compared:
+/// it is refused. The names may be globs.
+fn through_proc(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    parts
+        .next()
+        .is_some_and(|p| glob_segment_matches(p, "proc"))
+        && parts.any(|part| {
+            let links = ["root", "cwd", "fd", "map_files"];
+            links.iter().any(|link| glob_segment_matches(part, link))
+        })
+}
+
 impl ShellGate {
+    /// The folders and files the server keeps from its agents, for a backend's own permission rules
+    /// ([`GateCtx::protected`]: one list for the shell, the file tools and the confinement). Empty on
+    /// the desktop.
+    pub fn protected(&self) -> Vec<PathBuf> {
+        self.source.data(&self.root).protected
+    }
+
+    /// Why a file tool may not open `paths` (relative to `cwd`; `<folder>/*` is a whole folder), as
+    /// written or through a link: one is in a protected folder, or is a folder that holds one.
+    /// Reads the disk.
+    pub fn refuse_files(&self, cwd: &Path, paths: &[String]) -> Option<&'static str> {
+        let protected = as_written_and_followed(&self.protected());
+        if protected.is_empty() {
+            return None;
+        }
+        let reached = |path: &String| {
+            let (named, whole) = match path.strip_suffix("/*") {
+                Some(folder) => (if folder.is_empty() { "/" } else { folder }, true),
+                None => (path.as_str(), false),
+            };
+            let written = skills_run::lexical(&cwd.join(named));
+            if through_proc(&written.to_string_lossy()) {
+                return true;
+            }
+            [followed(&cwd.join(named)), written].iter().any(|p| {
+                protected
+                    .iter()
+                    .any(|kept| p.starts_with(kept) || (whole && kept.starts_with(p)))
+            })
+        };
+        paths.iter().any(reached).then(|| {
+            log::info!(target: "agent", "shell gate: deny by rule protected (a file tool)");
+            PROTECTED_FILES_DENY
+        })
+    }
+
     /// The decision on an edit tool's call in an unattended chat, whatever its permission mode: a
     /// file in the vault's configuration folders is refused. `paths` are the files the call names;
     /// one that names none cannot be checked and is refused as well.
@@ -1506,7 +1587,7 @@ impl ShellGate {
             cwd: self.cwd.clone(),
             home: data.home,
             data_dir: data.data_dir,
-            protected_data_dir: data.protected_data_dir,
+            protected: data.protected,
             launcher_dir: data.launcher_dir,
             skills: data.skills,
             python: self.python,
@@ -2165,20 +2246,18 @@ fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     if KEYCHAIN_CLI_DENIED.iter().any(|p| glob(p, &flat)) {
         return true;
     }
-    let mut forms: Vec<String> = data_dir_spellings(ctx)
-        .into_iter()
-        .map(|s| {
-            if ctx.protected_data_dir {
-                s.text
-            } else {
-                format!("{}/ipc", s.text)
-            }
-        })
-        .collect();
+    let mut forms: Vec<String> = if ctx.on_host() {
+        protected_spellings(ctx)
+    } else {
+        data_dir_spellings(ctx)
+            .into_iter()
+            .map(|s| format!("{}/ipc", s.text))
+            .collect()
+    };
     // a relative form, once the shell has moved somewhere the gate cannot follow. Desktop only:
     // on the host the data dir's leaf is the plain word `writer` (the CLI on PATH), so relative
-    // paths into the data dir are caught by `word_in_protected_data` instead.
-    if !ctx.protected_data_dir {
+    // paths into the data dir are caught by `word_in_protected` instead.
+    if !ctx.on_host() {
         if let Some(leaf) = data_dir_leaf(ctx) {
             forms.push(format!("{leaf}/ipc"));
         }
@@ -2200,10 +2279,10 @@ fn data_dir_leaf<'a>(ctx: &'a GateCtx) -> Option<&'a str> {
 /// word `writer`, so only the full data-dir path counts.
 fn names_data_dir(text: &str, ctx: &GateCtx) -> bool {
     let flat = fold(text);
-    data_dir_spellings(ctx)
-        .iter()
-        .any(|s| mentions_path(&flat, &fold(&s.text)))
-        || (!ctx.protected_data_dir
+    let names = |form: &str| mentions_path(&flat, &fold(form));
+    data_dir_spellings(ctx).iter().any(|s| names(&s.text))
+        || protected_spellings(ctx).iter().any(|s| names(s))
+        || (!ctx.on_host()
             && data_dir_leaf(ctx).is_some_and(|leaf| mentions_path(&flat, &fold(leaf))))
 }
 
@@ -2271,7 +2350,21 @@ struct Spelling {
 /// forms through the home folder (`~/rel`, `$HOME/rel`, `${HOME}/rel`). The secret rules refuse
 /// its `ipc/`, the Writer launcher is `<spelling>/bin/writer`.
 fn data_dir_spellings(ctx: &GateCtx) -> Vec<Spelling> {
-    let Some(data) = ctx.data_dir.as_ref().and_then(|d| d.to_str()) else {
+    ctx.data_dir
+        .as_deref()
+        .map(|d| spellings(d, ctx))
+        .unwrap_or_default()
+}
+
+/// Host mode: every protected folder in each way the line may write it.
+fn protected_spellings(ctx: &GateCtx) -> Vec<String> {
+    let all = ctx.protected.iter().flat_map(|p| spellings(p, ctx));
+    all.map(|s| s.text).collect()
+}
+
+/// A folder as it is and, below the home, in the home's spellings.
+fn spellings(folder: &Path, ctx: &GateCtx) -> Vec<Spelling> {
+    let Some(data) = folder.to_str() else {
         return Vec::new();
     };
     let mut forms = vec![Spelling {
@@ -2397,6 +2490,67 @@ fn is_interactive_keychain(seg: &Segment) -> bool {
         })
 }
 
+/// Host mode: the programs that talk to the server's secret store or open what it keeps: the bus,
+/// `pass` and GnuPG (`secret-tool` is refused everywhere, `KEYCHAIN_CLI_DENIED`).
+const HOST_SECRET_PROGRAMS: &[&str] = &[
+    "busctl",
+    "dbus-monitor",
+    "dbus-send",
+    "gdbus",
+    "gpg",
+    "gpg2",
+    "gpg-connect-agent",
+    "gpg-preset-passphrase",
+    "gpgconf",
+    "pass",
+    "ssh-add",
+    "ssh-agent",
+];
+
+/// Host mode: does the segment run one of [`HOST_SECRET_PROGRAMS`], itself or through a wrapper, a
+/// shell's `-c` or `find -exec`? A word that is only an argument (`grep pass notes/`) does not.
+fn runs_secret_program(seg: &Segment, ctx: &Cx) -> bool {
+    const HANDS_ON: &[&str] = &["xargs", "find", "parallel", "eval", "exec", "command"];
+    let p = program_index(seg);
+    let Some(program) = seg.words.get(p).filter(|_| ctx.on_host()) else {
+        return false;
+    };
+    let base = basename(program);
+    let secret = |w: &String| HOST_SECRET_PROGRAMS.contains(&basename(w));
+    let hands_on =
+        is_interpreter(base) || OPAQUE_WRAPPERS.contains(&base) || HANDS_ON.contains(&base);
+    // what `find` looks for is no program (`-name pass`): those come after one of these
+    let runs = |w: &String| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w.as_str());
+    let first = match base {
+        "find" => seg.words.iter().position(runs).unwrap_or(seg.words.len()),
+        _ => p + 1,
+    };
+    secret(program)
+        || (hands_on
+            && seg.words[first..]
+                .iter()
+                .any(|w| secret(w) || starts_secret_program(w, true)))
+}
+
+/// Is one of [`HOST_SECRET_PROGRAMS`] where a command starts in `text`: after `$(`, a backtick, a
+/// pipe, a separator, or at its beginning? `script`: the text is a command itself (`sh -c '…'`);
+/// else it counts only with a substitution in it, for its other commands are segments of their own
+/// and a `|` may be a pattern's (`grep 'user|pass'`).
+fn starts_secret_program(text: &str, script: bool) -> bool {
+    if !script && !text.contains("$(") && !text.contains(['`', '(']) {
+        return false;
+    }
+    let opens = |c: char| "(`|;&{\n".contains(c);
+    text.match_indices(opens)
+        .map(|(at, c)| at + c.len())
+        .chain(script.then_some(0))
+        .any(|at| {
+            let word = text[at..].trim_start_matches([' ', '\t', '\'', '"', '\\']);
+            let end = word.find(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;\\".contains(c));
+            HOST_SECRET_PROGRAMS.contains(&basename(&word[..end.unwrap_or(word.len())]))
+        })
+}
+
 /// The refusal of a word or line the gate cannot read that names the data folder.
 const DATA_FOLDER_LIVE: &str = "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`";
 
@@ -2416,7 +2570,13 @@ fn live_word_in_data_dir(
     cwd: Option<&Path>,
     ctx: &Cx,
 ) -> Option<DataWord> {
-    let leaf = fold(data_dir_leaf(ctx)?);
+    // on a server every protected folder's name, on the desktop the data folder's
+    let leaves: Vec<String> = if ctx.on_host() {
+        let names = ctx.protected.iter().filter_map(|p| p.file_name()?.to_str());
+        names.map(fold).collect()
+    } else {
+        vec![fold(data_dir_leaf(ctx)?)]
+    };
     let launcher = program_index(seg);
     let words = seg
         .words
@@ -2432,8 +2592,8 @@ fn live_word_in_data_dir(
         .chain(targets)
         .filter(|(_, live)| *live)
         .find_map(|(w, _)| {
-            if ctx.protected_data_dir {
-                if glob_reaches_data_dir(w, cwd, ctx) {
+            if ctx.on_host() {
+                if glob_reaches_protected(w, cwd, ctx) {
                     return Some(DataWord::Other);
                 }
                 if starts_inside_vault(w, cwd, ctx) {
@@ -2441,7 +2601,9 @@ fn live_word_in_data_dir(
                 }
             }
             let w = fold(w);
-            let end = data_leaf_end(&w, &leaf, ctx.protected_data_dir)?;
+            let end = leaves
+                .iter()
+                .find_map(|leaf| data_leaf_end(&w, leaf, ctx.on_host()))?;
             let rest = &w[end..];
             Some(if rest.starts_with("/ip") {
                 DataWord::Ipc
@@ -2451,14 +2613,15 @@ fn live_word_in_data_dir(
         })
 }
 
-/// Host mode: can a glob or brace of the word match the protected data dir or something in it
+/// Host mode: can a glob or brace of the word match a protected folder or something in it
 /// (`/data/wri*/x`, `/da*/writer`, `/data/{writer,x}/y`)? A part with a `$` or a backtick is not
 /// known and matches nothing here: that word asks.
-fn glob_reaches_data_dir(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
-    let Some(data) = ctx.data_dir.as_ref().and_then(|d| d.to_str()) else {
-        return false;
-    };
-    let data = fold(data);
+fn glob_reaches_protected(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
+    let folders: Vec<String> = ctx
+        .protected
+        .iter()
+        .map(|p| fold(&p.to_string_lossy()))
+        .collect();
     let value = word.split_once('=').map_or(word, |(_, v)| v);
     [word, value].iter().any(|w| {
         let mut budget = 64;
@@ -2477,10 +2640,12 @@ fn glob_reaches_data_dir(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
             .filter_map(|alt| resolve(&alt, cwd, ctx))
             .any(|path| {
                 let path = fold(&path.to_string_lossy());
-                let mut parts = path.split('/');
-                data.split('/').all(|name| {
-                    parts.next().is_some_and(|p| {
-                        p == name || (!p.contains(['$', '`']) && glob_segment_matches(p, name))
+                folders.iter().any(|folder| {
+                    let mut parts = path.split('/');
+                    folder.split('/').all(|name| {
+                        parts.next().is_some_and(|p| {
+                            p == name || (!p.contains(['$', '`']) && glob_segment_matches(p, name))
+                        })
                     })
                 })
             })
@@ -2526,19 +2691,22 @@ fn unresolved_relative(word: &str) -> bool {
     !word.starts_with('-')
 }
 
-/// Host mode: does a word, resolved from `cwd`, lead into the protected host data dir
-/// (`/data/writer`, read-only commands included)?
-fn word_in_protected_data(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
-    if !ctx.protected_data_dir {
+/// Host mode: does a word, resolved from `cwd`, lead into a protected folder (`/data/writer`,
+/// read-only commands included), as written or through a link? Reads the disk.
+fn word_in_protected(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
+    if !ctx.on_host() {
         return false;
     }
-    let Some(data) = &ctx.data_dir else {
-        return false;
-    };
+    let folded = |p: &Path| PathBuf::from(fold(&p.to_string_lossy()));
+    let kept = as_written_and_followed(&ctx.protected);
     let value = word.split_once('=').map_or(word, |(_, v)| v);
     [word, value].iter().any(|w| match resolve(w, cwd, ctx) {
         Some(p) => {
-            Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&data.to_string_lossy()))
+            through_proc(&p.to_string_lossy())
+                || [followed(&p), p].iter().any(|p| {
+                    let p = folded(p);
+                    kept.iter().any(|f| p.starts_with(folded(f)))
+                })
         }
         None => cwd.is_none() && unresolved_relative(w),
     })
@@ -3658,7 +3826,7 @@ fn names_program(text: &str, program: &str) -> bool {
 /// What a here-document body that runs commands (`$(...)`, backticks) is refused for: it names
 /// a secret, Python, a skill folder or a program a feature replaces. `None`: it only asks.
 fn body_refusal(body: &str, ctx: &Cx, secrets: &dyn Fn() -> Decision) -> Option<Decision> {
-    if touches_secrets(body, ctx) {
+    if touches_secrets(body, ctx) || (ctx.on_host() && starts_secret_program(body, false)) {
         return Some(secrets());
     }
     if names_gated(body, ctx) {
@@ -3699,7 +3867,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             None,
         )
     };
-    if touches_secrets(command, ctx) {
+    if touches_secrets(command, ctx) || (ctx.on_host() && starts_secret_program(command, false)) {
         return Verdict::new(secrets(), "secrets", None);
     }
     // for the questions asked of the text itself, not of the scanner's words
@@ -3772,7 +3940,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
                 // are still checked
                 word_in_ipc(w, at.as_deref(), ctx)
                     || (!(is_program && !w.contains('/'))
-                        && word_in_protected_data(w, at.as_deref(), ctx))
+                        && word_in_protected(w, at.as_deref(), ctx))
             });
         let program_live = seg
             .word_live
@@ -3781,6 +3949,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             .unwrap_or(false);
         if words_in_ipc
             || is_interactive_keychain(seg)
+            || runs_secret_program(seg, ctx)
             || (program_live && KEYCHAIN_WORDS.iter().any(|k| joined.contains(k)))
         {
             return Verdict::new(secrets(), "secrets", name);
@@ -3879,7 +4048,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
         let moved = is_cd(seg).then(|| after_cd(seg, at.as_deref(), ctx));
         if !replaced {
             // a command the gate did not replace has to be read-only, or the line asks
-            let readonly = if ctx.protected_data_dir && is_writer(seg, command, ctx) {
+            let readonly = if ctx.on_host() && is_writer(seg, command, ctx) {
                 // on the host a plain `writer ...` call is the CLI on PATH, the documented shell
                 // route, not an access to the data dir (the CLI checks its own arguments); a
                 // redirect or live expansion around it is not a plain call
@@ -3892,7 +4061,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
                     shell_readonly::is_read_only_with_home(
                         t,
                         Some(&ctx.root),
-                        if ctx.protected_data_dir {
+                        if ctx.on_host() {
                             ctx.home.as_deref()
                         } else {
                             None
@@ -3943,7 +4112,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     // on the host the plain `writer` CLI on PATH is the documented shell route, allowed as a
     // command of its own (the CLI checks its arguments; data-dir accesses were already denied)
     // even after a `cd` outside the vault (the PATH-vs-data-dir split does not depend on cwd)
-    let host_writer_cli = ctx.protected_data_dir
+    let host_writer_cli = ctx.on_host()
         && segments.iter().any(&plain_writer)
         && segments.iter().all(|s| {
             plain_writer(s)
@@ -3957,7 +4126,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
             || shell_readonly::is_read_only_with_home(
                 command,
                 Some(&ctx.root),
-                if ctx.protected_data_dir {
+                if ctx.on_host() {
                     ctx.home.as_deref()
                 } else {
                     None
@@ -4196,6 +4365,8 @@ mod tests {
         cwd: String,
         home: String,
         data_dir: String,
+        #[serde(default)]
+        protected: Vec<String>,
         skills: Vec<SkillJson>,
         network_on: bool,
         python: bool,
@@ -4319,7 +4490,7 @@ mod tests {
             cwd: case.cwd.clone().unwrap_or_else(|| v.ctx.cwd.clone()).into(),
             home: Some(v.ctx.home.clone().into()),
             data_dir: Some(v.ctx.data_dir.clone().into()),
-            protected_data_dir: false,
+            protected: Vec::new(),
             launcher_dir: v.ctx.launcher_dir.clone().map(PathBuf::from),
             skills: v
                 .ctx
@@ -4446,7 +4617,7 @@ mod tests {
     /// and the agent child's HOME. A read-only command inside `/data/writer` is denied; `~` is
     /// `/data/agents/home`.
     #[test]
-    fn the_host_vectors_pin_the_protected_data_dir_and_child_home() {
+    fn the_host_vectors_pin_the_protected_folders_and_child_home() {
         let raw = std::fs::read_to_string(FILE).unwrap();
         let v: HostVectors = serde_json::from_str(&raw).expect("host vectors parse");
         assert!(v.host_cases.len() >= 5);
@@ -4461,7 +4632,7 @@ mod tests {
                     .into(),
                 home: Some(v.host_ctx.home.clone().into()),
                 data_dir: Some(v.host_ctx.data_dir.clone().into()),
-                protected_data_dir: true,
+                protected: v.host_ctx.protected.iter().map(PathBuf::from).collect(),
                 launcher_dir: v.host_ctx.launcher_dir.clone().map(PathBuf::from),
                 skills: Vec::new(),
                 network_on: v.host_ctx.network_on,
@@ -4516,7 +4687,7 @@ mod tests {
                 GateData {
                     data_dir: Some(PathBuf::from("/data/writer")),
                     home: Some(PathBuf::from("/data/agents/home")),
-                    protected_data_dir: true,
+                    protected: vec![PathBuf::from("/data/writer")],
                     gateway_command_approvals: self.approvals,
                     ..GateData::default()
                 }
@@ -4559,6 +4730,85 @@ mod tests {
             );
             let secret = asks(&["cat /data/writer/secrets.json"]);
             assert!(matches!(gate.answer_ask(typed, &secret), Asked::Reject(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_tool_is_refused_in_a_protected_folder_as_written_and_through_a_link() {
+        struct Kept(PathBuf);
+        impl GateSource for Kept {
+            fn data(&self, _root: &Path) -> GateData {
+                GateData {
+                    protected: vec![self.0.clone()],
+                    ..GateData::default()
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let (vault, kept) = (data.join("vault"), data.join("writer"));
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::os::unix::fs::symlink(&kept, vault.join("linked")).unwrap();
+        let gate = |source: std::sync::Arc<dyn GateSource>| {
+            ShellGate::new(source, vault.clone(), vault.clone(), false, Vec::new())
+        };
+        let host = gate(std::sync::Arc::new(Kept(kept.clone())));
+        let refused = |g: &ShellGate, path: &str| {
+            let path = path.replace("{data}", data.to_str().unwrap());
+            g.refuse_files(&vault, &[path]).is_some()
+        };
+        let desktop = gate(std::sync::Arc::new(NoGateData));
+        for path in [
+            "{data}/writer",
+            "{data}/writer/secrets.json",
+            "{data}/writer/*",
+            "../writer/not-there-yet.json",
+            "{data}/vault/../writer/x",
+            "linked/secrets.json",
+            "linked/*",
+            "/proc/self/root/anything",
+            // a search from above would read it
+            "{data}/*",
+            "/*",
+        ] {
+            assert!(refused(&host, path), "{path}");
+            assert!(
+                !refused(&desktop, path),
+                "the desktop keeps nothing: {path}"
+            );
+        }
+        // the shell the same: also the first step of a `cd` there
+        let shell = |command: &str| {
+            let ctx = GateCtx {
+                root: vault.clone(),
+                cwd: vault.clone(),
+                home: None,
+                data_dir: Some(kept.clone()),
+                protected: vec![kept.clone()],
+                launcher_dir: None,
+                skills: Vec::new(),
+                network_on: false,
+                python: false,
+                denied: Vec::new(),
+                script_text: None,
+                policy: ShellPolicy::Normal,
+            };
+            describe(&decide(command, &ctx)).kind
+        };
+        for command in ["cat linked/secrets.json", "cd linked && cat secrets.json"] {
+            assert_eq!(shell(command), "deny", "{command}");
+        }
+        assert_eq!(shell("cat notes/linked.md"), "allow");
+        for path in [
+            "a.md",
+            "{data}/vault/*",
+            "{data}/writer-notes/a.md",
+            "{data}/a.md",
+            "*",
+        ] {
+            assert!(!refused(&host, path), "{path}");
         }
     }
 

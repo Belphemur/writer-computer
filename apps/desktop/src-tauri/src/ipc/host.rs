@@ -149,6 +149,8 @@ pub trait Host: Send + Sync + 'static {
     ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
         None
     }
+    /// The desktop keeps this server: its update is over and will not go back (`host.accept`).
+    fn accepted(&self) {}
     /// The workspace state of window `label`, for the host control channel's own-write marks.
     fn host_workspace_state(
         &self,

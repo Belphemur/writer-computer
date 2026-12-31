@@ -307,7 +307,7 @@ fn stays_in_sync_on_edit_rename_and_delete() {
         .unwrap();
 }
 
-/// On a host the agent runs as its own user and can swap an indexed note for a link into what only
+/// On a host the agent is kept from the server's folders, and can swap an indexed note for a link into what only
 /// Writer may read, before the watcher drops the row: the search reads nothing through it.
 #[cfg(unix)]
 #[test]

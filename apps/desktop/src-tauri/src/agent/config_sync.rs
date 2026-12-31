@@ -338,7 +338,7 @@ impl McpProbe for CliMcpProbe {
         timeout: Duration,
         spawner: &Spawner,
     ) -> Result<Vec<McpServerStatus>, String> {
-        let mut cmd = std::process::Command::new(&t.program);
+        let mut cmd = spawner.command(&t.program);
         cmd.args(["mcp", "list"])
             .current_dir(&t.cwd)
             .env_clear()

@@ -211,8 +211,8 @@ pub struct ServerSettings {
     /// settings (see [`shell_wrapper`]): `<files>/opencode/writer-shell`.
     pub shell_wrapper: PathBuf,
     /// Where the config, the config home, the wrapper and the plugin must live, and the modes that
-    /// let the server read them: the app data directory, or on a Writer server, where the program
-    /// runs as another user, the folder that user only reads.
+    /// let the server read them: the app data directory, or on a Writer server, whose agents
+    /// are kept from that one, the folder they only read.
     pub files: ChildFiles,
     /// The app data directory: the switches that say which tools are in force.
     pub app_data: PathBuf,
@@ -381,7 +381,7 @@ fn write_shell_wrapper(settings: &ServerSettings) -> Result<(), ServerError> {
         return Err(failed());
     };
     let text = shell_wrapper();
-    let wrapper_mode = settings.files.program_mode();
+    let wrapper_mode = 0o700;
     // already there, the same and executable: nothing to write
     #[cfg(unix)]
     {
@@ -745,7 +745,7 @@ impl OpencodeServer {
     }
 
     fn start(&self) -> Result<Connection, ServerError> {
-        let own = match self.inner.settings.files.for_another_user() {
+        let own = match self.inner.settings.files.for_a_servers_agent() {
             true => GlobalConfig::SkippedOnServer,
             false => GlobalConfig::Loaded,
         };
@@ -776,9 +776,9 @@ impl OpencodeServer {
             files
                 .make_folder(&inner.settings.folder())
                 .and_then(|()| files.make_folder(home))
-                // OpenCode makes its folder in its config home; a program of another user may not,
+                // OpenCode makes its folder in its config home; a server's agent may not write there,
                 // and finds it made
-                .and_then(|()| match files.for_another_user() {
+                .and_then(|()| match files.for_a_servers_agent() {
                     true => files.make_folder(&home.join(OPENCODE_CONFIG_FOLDER)),
                     false => Ok(()),
                 })
@@ -1125,7 +1125,7 @@ impl OpencodeServer {
         settings.files.make_folder(dir).map_err(|_| {
             ServerError::Failed("OpenCode's config folder could not be made".into())
         })?;
-        crate::plugins::write_atomic_mode(dir, name, text.as_bytes(), settings.files.file_mode())
+        crate::plugins::write_atomic_mode(dir, name, text.as_bytes(), 0o600)
             .map_err(|_| ServerError::Failed("OpenCode's config could not be written".into()))?;
         *inner.expect.lock() = Expectation::of(&doc);
         // a server that is up has read the old file
@@ -1736,8 +1736,6 @@ struct ChildProcess {
     child: Arc<Mutex<crate::features::scope::ScopedChild>>,
     pid: u32,
     exit: Arc<Mutex<Option<ExitInfo>>>,
-    /// The host spawn identity (children run as the agent uid; the host has no CAP_KILL).
-    identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
 
 impl Process for ChildProcess {
@@ -1760,11 +1758,7 @@ impl Process for ChildProcess {
             return;
         }
         #[cfg(unix)]
-        if let Err(e) = crate::spawn_identity::send_signal(
-            self.identity.as_deref(),
-            -(self.pid as i32),
-            libc::SIGTERM,
-        ) {
+        if let Err(e) = crate::spawn_identity::send_signal(-(self.pid as i32), libc::SIGTERM) {
             log::warn!(
                 target: "opencode",
                 "opencode: could not send SIGTERM to the server group: {e}"
@@ -1939,7 +1933,7 @@ impl Launcher for ProcessLauncher {
             spec.env.len()
         );
         let began = Instant::now();
-        let mut cmd = std::process::Command::new(&spec.program);
+        let mut cmd = self.spawner.command(&spec.program);
         cmd.args(SERVE_ARGS)
             .current_dir(&spec.root)
             .env_clear()
@@ -2023,7 +2017,6 @@ impl Launcher for ProcessLauncher {
             child,
             pid,
             exit,
-            identity: self.spawner.identity(),
         };
         // what a start that failed says, to the log and to the chat (stderr tail redacted)
         let fail = |reason: &str, exit: Option<ExitInfo>| {

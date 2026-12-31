@@ -16,17 +16,17 @@ pub struct DiskGateSource {
     /// Host mode: the host spawn identity; the gate resolves the child's `HOME` to
     /// `/data/agents/home` and knows the launcher in the agents' shared folder (SPECs/server-mode-spec.md §5.4).
     pub host_identity: Option<crate::spawn_identity::SpawnIdentity>,
-    /// Host mode: protect the whole `data_dir` as a protected path, read-only commands
-    /// included. Set on every host `ServeHost` (container and bare machine alike).
-    pub protect_data_dir: bool,
+    /// Host mode: the folders no command may touch, read-only ones included: the data dir on every
+    /// `ServeHost`, and what else its rule protects (`agent_confinement::Rule`).
+    pub protected: Vec<PathBuf>,
 }
 
 impl DiskGateSource {
     pub fn for_host(identity: crate::spawn_identity::SpawnIdentity) -> Self {
         Self {
             data_dir: Some(identity.data_dir.clone()),
+            protected: identity.rule.protected.clone(),
             host_identity: Some(identity),
-            protect_data_dir: true,
         }
     }
 
@@ -46,9 +46,9 @@ impl DiskGateSource {
     /// protected host path, while HOME and the launcher stay the desktop's.
     pub fn for_bare_host(data_dir: PathBuf) -> Self {
         Self {
+            protected: vec![data_dir.clone()],
             data_dir: Some(data_dir),
             host_identity: None,
-            protect_data_dir: true,
         }
     }
 }
@@ -65,7 +65,6 @@ impl GateSource for DiskGateSource {
             .as_ref()
             .map(|i| Some(i.home.clone()))
             .unwrap_or_else(crate::plugin_env::home_dir);
-        let protected_data_dir = self.protect_data_dir;
         let network_on = data_dir.as_deref().is_some_and(|d| {
             crate::pysandbox::app_run::online_refusal(
                 crate::pysandbox::settings_from_config(d).network,
@@ -121,7 +120,7 @@ impl GateSource for DiskGateSource {
                 }
             })
             .collect();
-        let gateway_command_approvals = protected_data_dir
+        let gateway_command_approvals = !self.protected.is_empty()
             && data_dir.as_deref().is_some_and(|dir| {
                 crate::config::read_global_bool(dir, crate::settings_snapshot::COMMAND_APPROVALS)
                     .unwrap_or(false)
@@ -131,7 +130,7 @@ impl GateSource for DiskGateSource {
             home,
             skills,
             network_on,
-            protected_data_dir,
+            protected: self.protected.clone(),
             launcher_dir: self
                 .host_identity
                 .as_ref()
@@ -147,8 +146,8 @@ mod tests {
     use super::*;
     use crate::agent::shell_gate::GateSource;
 
-    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server whose
-    /// scripts would be another user's, and with the feature switched off.
+    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server that
+    /// runs no script, and with the feature switched off.
     #[test]
     fn no_skill_is_named_where_skill_run_is_not_served() {
         let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -170,8 +169,7 @@ mod tests {
         {
             let _host = crate::features::HostGuard::host();
             assert!(named(), "a server serves it");
-            let mut other = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
-            other.uid = u32::MAX;
+            let other = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
             crate::pysandbox::on_host::note(data.path(), Some(&other));
             assert!(!named());
             crate::pysandbox::on_host::note(data.path(), None);
@@ -189,9 +187,9 @@ mod tests {
     /// cannot write, not the folder of their own programs.
     #[test]
     fn a_hosts_gate_knows_the_launcher_its_chats_are_given() {
-        use crate::spawn_identity::tests_support::identity_for_current_user;
+        use crate::spawn_identity::tests_support::host_identity;
         let dir = tempfile::tempdir().unwrap();
-        let id = identity_for_current_user(&dir.path().join("writer"));
+        let id = host_identity(&dir.path().join("writer"));
         let given = crate::agent::cli_launcher::dir_for(Some(&id), &id.data_dir);
         let got = DiskGateSource::for_host(id.clone()).data(dir.path());
         assert!(given.is_some());
@@ -207,10 +205,10 @@ mod tests {
         let source = DiskGateSource {
             data_dir: Some(data.path().to_path_buf()),
             host_identity: None,
-            protect_data_dir: false,
+            protected: Vec::new(),
         };
         let got = source.data(&root);
-        assert!(!got.protected_data_dir);
+        assert!(got.protected.is_empty());
         assert!(got.launcher_dir.is_none());
         assert_eq!(got.data_dir.as_deref(), Some(data.path()));
     }

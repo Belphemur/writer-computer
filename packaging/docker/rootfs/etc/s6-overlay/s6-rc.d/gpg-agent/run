@@ -1,0 +1,41 @@
+#!/bin/sh
+# Holds the key of the secrets, unlocked. Root's script and the user's program: the passphrase goes
+# from a file only root reads to the agent, on standard input, and into no argument or variable that
+# another process could see.
+. /usr/local/lib/writer-server/common.sh
+passphrase=$(cat "$STATE/passphrase")
+talk() { $AS_KEEPER gpg-connect-agent --no-autostart "$1" /bye 2>/dev/null; }
+
+$AS_KEEPER gpg-agent --daemon --quiet >/dev/null || refuse "the key of the secrets could not be opened: gpg-agent did not start"
+pid=$(talk 'getinfo pid' | sed -n 's/^D //p')
+[ -n "$pid" ] || refuse "the key of the secrets could not be opened: gpg-agent does not answer"
+trap 'kill "$pid" 2>/dev/null; exit 0' TERM INT
+
+fields() { $AS_KEEPER gpg --batch --with-colons --with-keygrip --list-secret-keys 2>/dev/null | awk -F: -v k="$1" '$1 == k { print $10 }'; }
+
+if [ -e "$UNFINISHED" ]; then
+  printf '%s\n' "$passphrase" | $AS_KEEPER gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 0 \
+    --quick-gen-key 'Writer server' default default never 2>/dev/null ||
+    refuse "a key for the secrets could not be made"
+  $AS_KEEPER pass init "$(fields fpr | head -n 1)" >/dev/null || refuse "a store for the secrets could not be made"
+  $AS_USER rm "$UNFINISHED"
+fi
+
+for grip in $(fields grp); do
+  printf '%s' "$passphrase" | $AS_KEEPER /usr/lib/gnupg/gpg-preset-passphrase --preset "$grip" ||
+    refuse "the key of the secrets could not be unlocked"
+done
+# a wrong passphrase was taken without a word: only a decryption tells
+sealed=$(echo ready | $AS_KEEPER gpg --batch --quiet --armor --trust-model always \
+  --recipient "$(head -n 1 "$SECRETS/store/.gpg-id")" --encrypt 2>/dev/null) ||
+  refuse "the key in the secrets folder is not the one of its store"
+opened=$(printf '%s\n' "$sealed" | $AS_KEEPER gpg --batch --quiet --pinentry-mode error --decrypt 2>/dev/null) || true
+[ "$opened" = ready ] || refuse "the passphrase does not open the secrets. Give the one they were made with"
+echo >&3
+exec 3>&-
+
+# it runs outside of s6, so this script is what s6 watches
+while kill -0 "$pid" 2>/dev/null; do
+  sleep 2 &
+  wait $!
+done

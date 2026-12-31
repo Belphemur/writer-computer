@@ -1,5 +1,7 @@
 # Host capability parity (Phase 12, issue #124)
 
+> Phase 12's reference. Its two users (uid 1001 and 1000), the group of the vault and `entrypoint.sh` went in phase 15: `phase-15-server-parity.md`, spec §5.1 and §5.4.
+
 Evidence for the phase that makes `writer serve` run the features the desktop runs. The decisions
 and the lanes are in the ADR
 `docs/decisions/2026-12-30-make-the-host-feature-plan-complete-opencode-agent-skills-git-and-the-data-features-on-a-server.md`;

@@ -8587,7 +8587,7 @@ impl super::shell_gate::GateSource for TestGate {
                 folders: Vec::new(),
             }],
             network_on: true,
-            protected_data_dir: false,
+            protected: Vec::new(),
             launcher_dir: None,
             gateway_command_approvals: false,
             policy: super::shell_gate::ShellPolicy::Normal,
@@ -9013,7 +9013,6 @@ fn a_version_probe_that_reads_nothing_uses_the_last_version_of_the_same_file() {
         if remembered {
             // what an earlier run of the app read from this same file
             super::route_memory::known_version(
-                None,
                 &h.app_data(),
                 "claude",
                 Some(&h.fake),
@@ -9051,7 +9050,7 @@ fn the_version_init_reports_is_remembered_for_the_program_file() {
     h.send(CHAT, "x");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let remembered =
-        || super::route_memory::known_version(None, &h.app_data(), "claude", Some(&h.fake), None);
+        || super::route_memory::known_version(&h.app_data(), "claude", Some(&h.fake), None);
     h.wait_until("init's version is remembered", || {
         remembered().as_deref() == Some("2.1.325")
     });
@@ -10530,7 +10529,7 @@ impl super::shell_gate::GateSource for GatewayTestGate {
         super::shell_gate::GateData {
             data_dir: Some(PathBuf::from("/data/writer")),
             home: Some(PathBuf::from("/data/agents/home")),
-            protected_data_dir: true,
+            protected: vec![PathBuf::from("/data/writer")],
             gateway_command_approvals: self.approvals,
             policy: super::shell_gate::ShellPolicy::Gateway {
                 command_approvals: self.approvals,

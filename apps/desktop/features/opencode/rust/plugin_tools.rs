@@ -366,7 +366,7 @@ pub fn ensure(dir: &Path, files: &ChildFiles, text: &str) -> Result<bool, String
     let file = dir.join(FILE_NAME);
     let right = std::fs::read_to_string(&file).is_ok_and(|now| now == text);
     if !right {
-        crate::plugins::write_atomic_mode(dir, FILE_NAME, text.as_bytes(), files.file_mode())
+        crate::plugins::write_atomic_mode(dir, FILE_NAME, text.as_bytes(), 0o600)
             .map_err(|_| "the plugin could not be written".to_string())?;
         changed = true;
     }

@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -547,7 +556,7 @@ describe("server image container verification", () => {
     const files = [
       ".github/actions/build-server-image/action.yml",
       "packaging/docker/verify-container.sh",
-      "packaging/docker/verify-vault-group-write.sh",
+      "packaging/docker/verify-vault-owner.sh",
     ];
     for (const file of files) {
       const lines: string[] = read(file).split("\n");
@@ -587,6 +596,87 @@ describe("server image container verification", () => {
     expect(docker.indexOf("UV_PYTHON_DOWNLOADS=never")).toBeGreaterThan(
       docker.indexOf("uv python install"),
     );
+  });
+
+  test("each file taken from a release has a checksum, one version, and Renovate's eye on it", () => {
+    const docker = read("packaging/docker/Dockerfile");
+    const fetched = docker.split("\n").filter((line: string) => /^ADD .*https?:/.test(line));
+    expect(fetched.length).toBeGreaterThan(0);
+    for (const line of fetched) expect(line).toMatch(/^ADD --checksum=sha256:[0-9a-f]{64} https:/);
+
+    const pattern =
+      /matchStrings: \[\s*("(?:[^"\\]|\\.)*")/.exec(read("renovate.json5"))?.[1] ?? '""';
+    const watched = [...docker.matchAll(new RegExp(JSON.parse(pattern) as string, "g"))];
+    expect(watched).toHaveLength(
+      fetched.filter((line: string) => line.includes("/releases/download/")).length,
+    );
+    // a release file moved by Renovate leaves its licence and its source behind: that is seen here
+    for (const project of new Set(watched.map((found) => found.groups?.depName ?? ""))) {
+      expect(project).toMatch(/.\/./);
+      const named = docker.matchAll(
+        new RegExp(`${project}/(?:releases/download/|tree/)?(v[\\d.]+)`, "g"),
+      );
+      const versions = [...named].map((found) => found[1]);
+      expect(versions.length, project).toBeGreaterThan(2);
+      expect(new Set(versions).size, `${project}: ${versions.join(", ")}`).toBe(1);
+    }
+  });
+
+  test("the sandbox's seccomp profile is Docker's own and one rule", () => {
+    type Rule = { names: string[]; action: string; comment?: string; args?: unknown };
+    const profile = JSON.parse(read("packaging/docker/seccomp.json")) as {
+      defaultAction: string;
+      syscalls: Rule[];
+    };
+    // everything Docker does not name stays refused
+    expect(profile.defaultAction).toBe("SCMP_ACT_ERRNO");
+    const ours = profile.syscalls.filter((rule) => rule.comment?.startsWith("Writer:"));
+    expect(ours).toHaveLength(1);
+    expect(profile.syscalls.at(-1)).toBe(ours[0]);
+    const calls = /SANDBOX_CALLS = (\[[^\]]*\])/.exec(
+      read("packaging/docker/make-seccomp.mjs"),
+    )?.[1];
+    expect(ours[0]?.names).toEqual(JSON.parse(calls ?? "[]"));
+    expect(ours[0]?.action).toBe("SCMP_ACT_ALLOW");
+    expect(ours[0]?.args).toBeUndefined();
+    // and Docker's part is what Docker published: the sum is of what the generator made
+    const sum = (made: unknown) => createHash("sha256").update(JSON.stringify(made)).digest("hex");
+    const recorded = read("packaging/docker/seccomp.json.sha256").trim();
+    expect(sum(profile)).toBe(recorded);
+    profile.syscalls[0]?.names.pop();
+    expect(sum(profile)).not.toBe(recorded);
+  });
+
+  test("no program of the server's user is started with the variables of docker run", () => {
+    const rootfs = join(ROOT, "packaging/docker/rootfs");
+    const code = (path: string) =>
+      readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line: string) => !/^\s*(#|$)/.test(line));
+    const scripts = (readdirSync(rootfs, { recursive: true }) as string[])
+      .map((path) => join(rootfs, path))
+      .filter((path) => statSync(path).isFile())
+      .filter((path) => readFileSync(path, "utf8").startsWith("#!/bin/sh"));
+    expect(scripts.length).toBeGreaterThan(8);
+    for (const path of scripts) {
+      const lines = code(path);
+      if (!lines.some((line: string) => /\$AS_|setpriv/.test(line))) continue;
+      // the one file that forgets the passphrase comes before everything else
+      expect(lines[0], path).toBe(". /usr/local/lib/writer-server/common.sh");
+    }
+    const common = code(join(rootfs, "usr/local/lib/writer-server/common.sh"));
+    const forgets = common.indexOf("unset WRITER_PASS_PASSPHRASE");
+    expect(forgets).toBeGreaterThan(-1);
+    expect(forgets).toBeLessThan(common.findIndex((line: string) => /setpriv|\$\(/.test(line)));
+    // the two that Docker or s6 start with a full environment clear it before they become the user
+    for (const name of [
+      "usr/local/lib/writer-server/health",
+      "etc/s6-overlay/s6-rc.d/writer/run",
+    ]) {
+      const text = code(join(rootfs, name)).join("\n");
+      expect(text, name).toMatch(/^exec env -i [\s\S]*\$AS_USER/m);
+      expect(text.slice(0, text.indexOf("exec env -i")), name).not.toContain("$AS_USER");
+    }
   });
 
   test("a pull request cannot merge an image change whose programs do not run", () => {
@@ -671,7 +761,7 @@ describe("server image container verification", () => {
       (step) => step.name === "Verify the image's runtime libraries and writer serve health",
     );
     const verifyIndex = stepIndex(
-      (step) => step.name === "Verify the container privilege boundary and vault contract",
+      (step) => step.name === "Verify the server's user, its secrets and the vault contract",
     );
     const pushIndex = stepIndex((step) => step.name === "Push the server image tags");
 

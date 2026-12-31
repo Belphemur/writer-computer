@@ -196,9 +196,10 @@ impl Exec {
     }
 
     /// Where a headless host looks for `git` and `git-lfs`: the folders of its own `PATH` and the
-    /// system's, each one only its owner may write, and that owner is this user or root. The agent
-    /// is another user of the machine and has a folder of programs there too (its home's `bin`, the
-    /// vault at `root`): a `git` it puts in one is never the one that runs.
+    /// system's, each one only its owner may write, and that owner is this user or root. The
+    /// agents have a folder of programs too, and the vault at `root`: the image keeps the first out
+    /// of the server's own `PATH` (`packaging/docker/rootfs`), and the second is skipped here, so a
+    /// `git` an agent puts in one is never the one that runs.
     fn host_dirs(&self, root: Option<&Path>) -> Vec<PathBuf> {
         let path = self.var("PATH").unwrap_or_default();
         let mut dirs: Vec<PathBuf> = std::env::split_paths(&path)

@@ -1,14 +1,14 @@
 //! What the headless host knows and runs about the agent CLIs (SPECs/server-mode-spec.md §5.3–5.4):
 //! detection with the host's directories, `agents.install`/`agents.update` through each vendor's
-//! official installer/updater as `writer-agent`, and the OpenCode `auth import` on stdin from the
-//! stored export. Everything runs with the host spawn identity (uid/gid 1000, caps cleared) and
+//! official installer/updater, and the OpenCode `auth import` on stdin from the stored export.
+//! Everything runs as an agent child does (`spawn_identity`: its folders, its confinement) and
 //! never logs credentials or output containing them.
 
 use crate::agent::api::BACKENDS;
 use crate::agent::backend::VersionPolicy;
 use crate::agent::binary::{self, AgentBinaryInfo, Program, CLAUDE};
 use crate::agent::env;
-use crate::agent::program_file::{self, ProgramFile};
+use crate::agent::program_file::ProgramFile;
 use crate::control::commands::{CREDENTIAL_CLAUDE_KEY, CREDENTIAL_OPENCODE_KEY};
 use crate::features::scope::Spawner;
 use crate::plugin_secrets::PluginSecrets;
@@ -25,17 +25,12 @@ pub const AUTH_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// (`AUTH_IMPORT_TIMEOUT`) plus the secret store write and its margin.
 pub const CREDENTIALS_PUT_TIMEOUT: Duration = Duration::from_secs(40);
 /// The `host.info` control deadline: `statuses` runs Claude's sign-in and version probes plus
-/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), after
-/// two looks per program as the agent (4 x `program_file::LOOK_WAIT` = 12 s), plus process-start
-/// and identity-read margin.
+/// OpenCode's version probe sequentially, each bounded by `binary::PROBE_TIMEOUT` (3 x 5 s), plus
+/// process-start and identity-read margin.
 pub const STATUS_CALL_TIMEOUT: Duration = Duration::from_secs(40);
-const _: () = assert!(
-    3 * binary::PROBE_TIMEOUT.as_secs() + 4 * program_file::LOOK_WAIT.as_secs() + 10
-        <= STATUS_CALL_TIMEOUT.as_secs()
-);
+const _: () = assert!(3 * binary::PROBE_TIMEOUT.as_secs() + 10 <= STATUS_CALL_TIMEOUT.as_secs());
 /// The `agents.install`/`agents.update` control deadline: the 10-minute installer
-/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s), the looks for
-/// the program (`program_file::LOOK_WAIT` each) and a possible OpenCode auth import
+/// (`INSTALL_TIMEOUT`), the post-install probes (3 x `binary::PROBE_TIMEOUT` = 15 s) and a possible OpenCode auth import
 /// (`AUTH_IMPORT_TIMEOUT` = 30 s), plus margin.
 pub const INSTALL_CALL_TIMEOUT: Duration = Duration::from_secs(700);
 
@@ -348,7 +343,7 @@ fn link_into_bin_dir(
     Ok(target)
 }
 
-/// The install/update command of a backend as `writer-agent` (or as the caller on a bare host).
+/// The install/update command of a backend, as an agent child.
 pub fn install_command(
     identity: Option<&SpawnIdentity>,
     backend: &str,
@@ -400,7 +395,7 @@ pub fn install_command(
     }
 }
 
-/// Run `agents.install`/`agents.update` as `writer-agent`, bounded to 10 minutes. Returns the
+/// Run `agents.install`/`agents.update` as an agent child, bounded to 10 minutes. Returns the
 /// installed version (probed after the run). Output is not logged (it can carry tokens).
 /// One host agent install/update at a time per backend (issue #120 A8): a second concurrent
 /// command is refused rather than racing the vendor installer into the same folder.
@@ -439,7 +434,7 @@ fn agent_command(
     identity: Option<&SpawnIdentity>,
     program: impl AsRef<std::ffi::OsStr>,
 ) -> std::process::Command {
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = SpawnIdentity::command(identity, std::path::Path::new(program.as_ref()));
     crate::host_env::apply(&mut cmd);
     cmd.env_clear().envs(env::child_env_with(
         identity,
@@ -480,7 +475,7 @@ pub fn install_or_update(
     let spec = install_command(identity, backend, update)?;
     let before_stamp = installed_binary(identity, backend)
         .as_deref()
-        .and_then(|p| ProgramFile::of(identity, p));
+        .and_then(ProgramFile::of);
     let spawner = host_spawner(identity);
     let mut cmd = agent_command(identity, &spec.program);
     cmd.args(&spec.args)
@@ -519,7 +514,7 @@ pub fn install_or_update(
         None => found,
     };
     if let Some(before) = before_stamp {
-        if ProgramFile::of(identity, &installed) == Some(before) {
+        if ProgramFile::of(&installed) == Some(before) {
             // The vendor updater exits 0 without touching the binary when it is already current:
             // success with the current version (the login import below still runs).
             log::info!(target: "serve", "agent update found {backend} already current");
@@ -609,8 +604,8 @@ pub fn import_opencode_auth(
 /// Take a backend's login off this host: the stored value, and for OpenCode everything it keeps
 /// in its own data folder too, because the import left its own copy there. That folder also holds
 /// OpenCode's sessions; the chats are in the vault and continue from their notes. The folder above
-/// it is `XDG_DATA_HOME` of every program an agent runs, and is not OpenCode's to clear. The files
-/// belong to the agents' user, so a child of that user removes them. No login stored is not an
+/// it is `XDG_DATA_HOME` of every program an agent runs, and is not OpenCode's to clear. An
+/// agent child removes them, so a link an agent left there leads to nothing of the server's. No login stored is not an
 /// error.
 ///
 /// Answers what is left for the user to do, if anything: on a server without agent folders
@@ -674,23 +669,13 @@ mod tests {
     const OPENCODE_MIN: &str =
         include_str!("../../../features/opencode/contract/VERSION").trim_ascii();
     use super::*;
-    use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, identity_for_current_user, skip_unless_host_ids,
-    };
+    use crate::spawn_identity::tests_support::{host_identity, host_identity_dirs};
     use std::os::unix::fs::PermissionsExt;
 
     fn host_identity_in(dir: &std::path::Path) -> SpawnIdentity {
         let data = dir.join("writer");
         std::fs::create_dir_all(&data).unwrap();
-        let id = SpawnIdentity::for_host_data_dir(&data);
-        host_identity_dirs(&id).unwrap();
-        id
-    }
-
-    fn current_identity_in(dir: &std::path::Path) -> SpawnIdentity {
-        let data = dir.join("writer");
-        std::fs::create_dir_all(&data).unwrap();
-        let id = identity_for_current_user(&data);
+        let id = host_identity(&data);
         host_identity_dirs(&id).unwrap();
         id
     }
@@ -748,8 +733,8 @@ mod tests {
             ("1.0.0", "Not supported: __MIN__ or newer"),
             ("99.0.0", "Not supported yet"),
         ] {
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             let opencode = id.bin_dir.join("opencode");
             crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{version}'\n"));
             let policy = VersionPolicy {
@@ -781,33 +766,29 @@ mod tests {
     }
 
     #[test]
-    fn claude_install_finds_the_host_program_and_runs_as_the_agent_uid() {
-        if !skip_unless_host_ids("claude_install_finds_the_host_program_and_runs_as_the_agent_uid")
-        {
-            return;
-        }
-        let tmp = host_test_tempdir();
+    fn claude_install_finds_the_host_program_and_runs_it() {
+        let tmp = tempfile::tempdir().unwrap();
         let id = host_identity_in(tmp.path());
         let log = tmp.path().join("install.log");
         let program = id.bin_dir.join("claude");
         crate::test_script::write_program(&program, &format!(
-                "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g) args=$*\" > '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
+                "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"args=$*\" > '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
                 log.display()
             ));
         let version = install_or_update(Some(&id), None, "claude", true).unwrap();
         assert_eq!(version, "2.1.325");
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains("uid=1000 gid=1000 args=install"), "{text}");
+        assert!(text.contains("args=install"), "{text}");
     }
 
     #[test]
     fn opencode_auth_import_feeds_the_export_on_stdin_only() {
-        let tmp = host_test_tempdir();
-        let id = current_identity_in(tmp.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
         let log = tmp.path().join("import.log");
         let program = id.bin_dir.join("opencode");
         crate::test_script::write_program(&program, &format!(
-                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"args=$* uid=$(id -u)\" > '{}'\n  cat >> '{}'\n  exit 0\nfi\necho '{}'\n",
+                "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"args=$*\" > '{}'\n  cat >> '{}'\n  exit 0\nfi\necho '{}'\n",
                 log.display(),
                 log.display(),
                 OPENCODE_MIN
@@ -818,10 +799,7 @@ mod tests {
         ));
         assert!(import_opencode_auth(Some(&id), &store, export).unwrap());
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            text.contains(&format!("args=auth import uid={}", id.uid)),
-            "{text}"
-        );
+        assert!(text.contains("args=auth import"), "{text}");
         assert!(text.contains(export), "stdin carries the export");
         assert_eq!(
             export,
@@ -850,8 +828,8 @@ mod tests {
 
     #[test]
     fn signing_out_of_opencode_leaves_the_data_of_other_programs() {
-        let tmp = host_test_tempdir();
-        let id = current_identity_in(tmp.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
         let data = id.agents_data_home();
         for file in ["opencode/auth.json", "opencode/storage/s", "gh/state"] {
             std::fs::create_dir_all(data.join(file).parent().unwrap()).unwrap();
@@ -872,8 +850,8 @@ mod tests {
             ("claude", "claude", ".local/bin", "2.1.325"),
             ("opencode", "opencode", ".opencode/bin", OPENCODE_MIN),
         ] {
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             let env_log = tmp.path().join(format!("{backend}.env"));
             let fake_curl = id.bin_dir.join("curl");
             // the vendors' official scripts ignore any install-dir override and write under the
@@ -904,42 +882,29 @@ mod tests {
         }
     }
 
-    /// P5-N1: the vendor installer leaves the agent's home closed to every other account (0700 on
-    /// the image, where the host is another uid). The host here cannot look inside it at all (0000);
-    /// only a helper that took the agent's identity can, which the fake shell stands for.
+    /// The vendor installer puts the program below the agents' home: it is found there and linked
+    /// where the agents' programs are.
     #[test]
-    fn an_install_below_a_home_the_host_cannot_read_is_found_and_linked() {
-        let tmp = host_test_tempdir();
-        let mut id = current_identity_in(tmp.path());
-        let home = id.home.display().to_string();
-        id.helper_shell = tmp.path().join("agent-sh");
-        std::fs::write(
-            &id.helper_shell,
-            format!("#!/bin/sh\nchmod 0700 '{home}'\n/bin/sh \"$@\"\nrc=$?\nchmod 0000 '{home}'\nexit $rc\n"),
-        )
-        .unwrap();
-        let fake_curl = id.bin_dir.join("curl");
-        std::fs::write(
-            &fake_curl,
-            "#!/bin/sh\ncat <<'INSTALL'\n#!/bin/bash\nchmod 0700 \"$HOME\"\nmkdir -p \"$HOME/.local/bin\"\nprintf '#!/bin/sh\\necho 2.1.325\\n' > \"$HOME/.local/bin/claude\"\nchmod 0755 \"$HOME/.local/bin/claude\"\nchmod 0000 \"$HOME\"\nINSTALL\n",
-        )
-        .unwrap();
-        for f in [&id.helper_shell, &fake_curl] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let installed = install_or_update(Some(&id), None, "claude", false);
-        let found = find_program(Some(&id), "claude");
-        let link = std::fs::read_link(id.bin_dir.join("claude"));
-        std::fs::set_permissions(&id.home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        installed.unwrap();
-        assert_eq!(found, Some(id.bin_dir.join("claude")));
-        assert_eq!(link.unwrap(), id.home.join(".local/bin/claude"));
+    fn an_install_below_the_agents_home_is_found_and_linked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
+        crate::test_script::write_program(
+            &id.bin_dir.join("curl"),
+            "#!/bin/sh\ncat <<'INSTALL'\n#!/bin/bash\nmkdir -p \"$HOME/.local/bin\"\nprintf '#!/bin/sh\\necho 2.1.325\\n' > \"$HOME/.local/bin/claude\"\nchmod 0755 \"$HOME/.local/bin/claude\"\nINSTALL\n",
+        );
+        install_or_update(Some(&id), None, "claude", false).unwrap();
+        let linked = id.bin_dir.join("claude");
+        assert_eq!(find_program(Some(&id), "claude"), Some(linked.clone()));
+        assert_eq!(
+            std::fs::read_link(linked).unwrap(),
+            id.home.join(".local/bin/claude")
+        );
     }
 
     #[test]
     fn installer_child_env_never_carries_the_host_claude_token() {
-        let tmp = host_test_tempdir();
-        let id = current_identity_in(tmp.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
         let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::plugin_secrets::MemoryBackend::default(),
         ));
@@ -992,8 +957,8 @@ SCRIPT
     /// logging a warning, never as a silent valid `false`.
     #[test]
     fn host_info_reports_an_unreadable_opencode_secret_store_as_unknown() {
-        let tmp = host_test_tempdir();
-        let id = current_identity_in(tmp.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
         let opencode = id.bin_dir.join("opencode");
         crate::test_script::write_program(
             &opencode,
@@ -1025,8 +990,8 @@ SCRIPT
         }
 
         // unreadable secret store: unknown, not "signed out", and a warning is logged
-        let tmp = host_test_tempdir();
-        let id = current_identity_in(tmp.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
         write_fake_claude(&id, true);
         let flaky = crate::plugin_secrets::Flaky::default();
         let store = PluginSecrets::new(Box::new(flaky.clone()));
@@ -1047,8 +1012,8 @@ SCRIPT
 
         // readable store with a token: authenticated probe -> true, logged-out probe -> false
         for (authenticated, expected) in [(true, Some(true)), (false, Some(false))] {
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             write_fake_claude(&id, authenticated);
             let store =
                 PluginSecrets::new(Box::new(crate::plugin_secrets::MemoryBackend::default()));
@@ -1086,8 +1051,8 @@ SCRIPT
             ),
         ] {
             // no-op: the updater exits 0 without touching the binary
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             let v1_path = id.bin_dir.join(vendor);
             crate::test_script::write_program(&v1_path, &format!(
                     "#!/bin/sh\nif [ \"$1\" = \"{install_arg}\" ]; then\n  exit 0\nfi\necho \"{v1}\"\n"
@@ -1096,8 +1061,8 @@ SCRIPT
             assert_eq!(version, v1.split_whitespace().next().unwrap(), "{backend}");
 
             // in-place update: the updater replaces the binary with v2
-            let tmp2 = host_test_tempdir();
-            let id2 = current_identity_in(tmp2.path());
+            let tmp2 = tempfile::tempdir().unwrap();
+            let id2 = host_identity_in(tmp2.path());
             let v1_path2 = id2.bin_dir.join(vendor);
             // the new version lies ready: the updater only moves it into place
             crate::test_script::write_program(
@@ -1188,8 +1153,8 @@ SCRIPT
 
     #[test]
     fn opencode_probes_and_detect_never_receive_the_claude_token() {
-        let tmp = host_test_tempdir();
-        let id = current_identity_in(tmp.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let id = host_identity_in(tmp.path());
         let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::plugin_secrets::MemoryBackend::default(),
         ));
@@ -1229,8 +1194,8 @@ SCRIPT
             "OpenCode's version probe never receives the Claude token"
         );
         // detect_one on its own (a fresh identity so the probe cache is cold) also injects nothing
-        let tmp2 = host_test_tempdir();
-        let id2 = current_identity_in(tmp2.path());
+        let tmp2 = tempfile::tempdir().unwrap();
+        let id2 = host_identity_in(tmp2.path());
         let log2 = tmp2.path().join("opencode.env");
         let opencode2 = id2.bin_dir.join("opencode");
         crate::test_script::write_program(&opencode2, &format!(
@@ -1255,8 +1220,8 @@ SCRIPT
     #[test]
     fn installer_failing_download_is_reported() {
         for backend in ["claude", "opencode"] {
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             crate::test_script::write_program(&fake_curl, "#!/bin/sh\nexit 22\n");
             let err = install_or_update(Some(&id), None, backend, false).unwrap_err();
@@ -1291,8 +1256,8 @@ SCRIPT
             ),
             (&format!("echo 'no: {long}' >&2"), "no: xxxx"),
         ] {
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             // on this script's own streams: what curl writes to stdout is the script bash runs
             crate::test_script::write_program(
@@ -1310,8 +1275,8 @@ SCRIPT
     #[test]
     fn installer_exiting_zero_without_a_binary_is_a_clear_error() {
         for backend in ["claude", "opencode"] {
-            let tmp = host_test_tempdir();
-            let id = current_identity_in(tmp.path());
+            let tmp = tempfile::tempdir().unwrap();
+            let id = host_identity_in(tmp.path());
             let fake_curl = id.bin_dir.join("curl");
             crate::test_script::write_program(
                 &fake_curl,

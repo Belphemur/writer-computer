@@ -830,6 +830,7 @@ export type HostCheck = {
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,
 	/**  As [`HostInfo`] has them. */
+	confinement?: string | null,
 	safeMode: boolean,
 	crashDisabled: string[],
 };
@@ -855,6 +856,11 @@ export type HostInfo = {
 	agents?: HostAgent[],
 	gateway?: GatewayStatusData,
 	pairedDevices?: number,
+	/**
+	 *  How the agents here are kept from the secrets, in words to show
+	 *  (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
+	 */
+	confinement?: string | null,
 	/**  Something the user should know about this host, in words to show. */
 	warning?: string | null,
 	/**
@@ -1089,6 +1095,16 @@ export type RetryCause = "rate-limit" | "overloaded" | "network" | "provider";
 export type RunShape = {
 	/**  The vault folder on the Docker machine, or the vault volume's name. */
 	vaultSource: string,
+	/**
+	 *  The folder on the Docker machine, or the volume, that holds the encrypted secrets and their
+	 *  key (`/data/pass`); absent when they are in the data volume.
+	 */
+	secretsSource?: string | null,
+	/**
+	 *  The file on the Docker machine with the SSH deploy key of the vault's Git remote, when the user
+	 *  keeps the key there and not in the server's secrets.
+	 */
+	gitKey?: string | null,
 	bind: string,
 	port: number,
 	image: string,
@@ -1176,6 +1192,8 @@ export type StartServerInput = {
 	vaultPath?: string | null,
 	vaultVolume?: string | null,
 	dataVolume?: string | null,
+	/**  A folder on the Docker machine or a volume; blank: in the data volume. */
+	secretsSource?: string | null,
 	port: number,
 	bind: string,
 	address?: string | null,

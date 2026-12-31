@@ -113,8 +113,7 @@ pub fn ensure(data_dir: &Path, links: &[UserSkillLink]) -> Result<Option<UserSki
             fs::create_dir_all(&parent).map_err(|e| format!("create the skills folder: {e}"))?
         }
     }
-    // the agent of a server is another user than Writer (SPECs/server-mode-spec.md 5.1): it reads
-    // the folder whatever this process's umask is, as it reads the bundle's
+    // whatever this process's umask is, as for the bundle's folder
     set_mode(&parent, 0o755).map_err(|e| format!("open the skills folder: {e}"))?;
     let name = format!("{FOLDER_PREFIX}{}-{}", run_id(), fingerprint(&links));
     let target = parent.join(&name);
@@ -244,8 +243,8 @@ mod tests {
         assert_eq!(fs::read_dir(&src).unwrap().count(), 2);
     }
 
-    /// A server's umask is 0002 and its agent another user: what is made here has its modes
-    /// whatever the umask is, and a skill's own files keep theirs (nothing is set through a link).
+    /// What is made here has its modes whatever the umask is, and a skill's own files keep theirs
+    /// (nothing is set through a link).
     #[test]
     fn the_folder_is_readable_by_all_and_writable_by_its_owner_only() {
         use std::os::unix::fs::PermissionsExt;

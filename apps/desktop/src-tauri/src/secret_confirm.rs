@@ -45,7 +45,12 @@ impl Confirm for AnsweredByUser {
 const TITLE: &str = "Writer secrets";
 
 fn ask(confirm: &dyn Confirm, message: String) -> Result<(), String> {
-    if confirm.confirm(TITLE, &message, ALLOW) {
+    ask_to(confirm, ALLOW, message)
+}
+
+/// [`ask`] with a confirming button that says what it does.
+fn ask_to(confirm: &dyn Confirm, yes: &str, message: String) -> Result<(), String> {
+    if confirm.confirm(TITLE, &message, yes) {
         Ok(())
     } else {
         Err(DECLINED.into())
@@ -123,6 +128,17 @@ pub fn save_from_card(
     )?;
     store.user_save_granted(id, value, consumer, project)?;
     Ok(existed)
+}
+
+/// An import that replaces the values of `names`: they cannot be brought back. One that replaces
+/// none has nothing to ask.
+pub fn replace_values(confirm: &dyn Confirm, names: &[String]) -> Result<(), String> {
+    let message = match names {
+        [] => return Ok(()),
+        [one] => format!("Replace the value of {}?", quoted(one)),
+        more => format!("Replace the values of {} secrets?", more.len()),
+    };
+    ask_to(confirm, "Replace", message)
 }
 
 /// The "Grant" of a request card for a secret that already exists, for the chat's `project`.
@@ -486,6 +502,17 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_str(include_str!("../../shared/vault-write-copy.json")).unwrap();
         assert_eq!(raw["rowPrefix"], crate::pysandbox::grants::VAULT_PREFIX);
+    }
+
+    #[test]
+    fn an_import_asks_only_about_what_it_replaces() {
+        let (no, yes) = (fake(false), fake(true));
+        replace_values(&no, &[]).unwrap();
+        assert!(no.asked.lock().is_empty());
+        assert_eq!(replace_values(&no, &["A".into()]).unwrap_err(), DECLINED);
+        replace_values(&yes, &["A".into(), "B".into()]).unwrap();
+        assert_eq!(no.asked.lock()[0], "Replace the value of \"A\"?");
+        assert_eq!(yes.asked.lock()[0], "Replace the values of 2 secrets?");
     }
 
     #[test]

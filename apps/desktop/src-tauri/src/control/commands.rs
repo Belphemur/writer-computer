@@ -2,7 +2,7 @@
 //! commands adapted by `ipc::registry::Adapted<T>` over the one `Call`/`Ctx` context, never the
 //! local IPC/CLI registry.
 //!
-//! Rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list` /
+//! Rows implemented here: `host.info`, `host.accept`, `vault.info`, `logs.tail`, `devices.list` /
 //! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
 //! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
@@ -51,7 +51,11 @@ pub struct ControlHost {
     data_dir: PathBuf,
     vault: PathBuf,
     ask_hub: Arc<std::sync::OnceLock<Arc<crate::control::server::AskHub>>>,
+    /// What this server does when a desktop says that it keeps it (`host.accept`).
+    on_accepted: Arc<std::sync::OnceLock<OnAccepted>>,
 }
+
+type OnAccepted = Box<dyn Fn() + Send + Sync>;
 
 impl ControlHost {
     /// [`ControlHost::over`] for the tests of the gateway and the server feature, which pass no names.
@@ -71,6 +75,7 @@ impl ControlHost {
             data_dir,
             vault,
             ask_hub: Arc::new(std::sync::OnceLock::new()),
+            on_accepted: Arc::default(),
         }
     }
 
@@ -83,6 +88,11 @@ impl ControlHost {
 
     pub fn set_ask_hub(&self, hub: Arc<crate::control::server::AskHub>) {
         let _ = self.ask_hub.set(hub);
+    }
+
+    /// `then` runs at each `host.accept`, never because a desktop connected.
+    pub fn when_accepted(&self, then: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_accepted.set(Box::new(then));
     }
 
     pub fn data_dir_path(&self) -> &Path {
@@ -155,6 +165,12 @@ impl IpcHost for ControlHost {
 
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.clone())
+    }
+
+    fn accepted(&self) {
+        if let Some(then) = self.on_accepted.get() {
+            then();
+        }
     }
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
@@ -271,8 +287,9 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 33] = [
+static TABLE: [&'static dyn Endpoint; 34] = [
     &HOST_INFO,
+    &HOST_ACCEPT,
     &VAULT_INFO,
     &LOGS_TAIL,
     &DEVICES_LIST,
@@ -344,6 +361,10 @@ pub struct HostInfo {
     pub gateway: GatewayStatus,
     #[serde(default)]
     pub paired_devices: usize,
+    /// How the agents here are kept from the secrets, in words to show
+    /// (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
+    #[serde(default)]
+    pub confinement: Option<String>,
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -382,7 +403,7 @@ impl Rpc for HostInfoCmd {
             }
             let recovery = ctx.host.feature_recovery();
             blocking(move || {
-                let identity = identity::load(&data_dir).map_err(|e| {
+                let identity = identity::load_public(&data_dir).map_err(|e| {
                     IpcError::new(
                         ErrorCode::Internal,
                         format!("the control identity is unavailable ({e})"),
@@ -424,6 +445,10 @@ impl Rpc for HostInfoCmd {
                     safe_mode: recovery.safe_mode,
                     crash_disabled: recovery.crash_disabled,
                     agents: agent_status,
+                    confinement: Some(host.spawn_identity().map_or_else(
+                        || crate::agent_confinement::Confinement::None.label(None),
+                        |identity| identity.rule.label(),
+                    )),
                     gateway,
                     paired_devices: paired.len(),
                     warning: crate::local_time::zone_warning(),
@@ -447,6 +472,30 @@ static HOST_INFO: Adapted<HostInfoCmd> = Adapted::new(
         tools: &[],
     },
 );
+
+// ----- host.accept -----
+
+/// The last word of an update: the desktop has checked the new server and will not go back to the old
+/// one. The server may then remove what only the old one needs (`serve/secret_move.rs`, `Removal`).
+pub struct HostAcceptCmd;
+
+impl Rpc for HostAcceptCmd {
+    type Args = NoArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "host.accept"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            ctx.host.accepted();
+            Ok(EmptyReply {})
+        })
+    }
+}
+
+static HOST_ACCEPT: Adapted<HostAcceptCmd> = Adapted::new(HostAcceptCmd, DEFAULT_DESCRIPTOR);
 
 // ----- vault.info -----
 
@@ -2148,7 +2197,7 @@ impl Rpc for OwnershipTakeCmd {
                 let replaced = devices::replaced_ids(&data_dir, &requester)
                     .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 let host_device = host_device_id(&data_dir)?;
-                let host_name = identity::load(&data_dir).ok().map(|i| i.name);
+                let host_name = identity::load_public(&data_dir).ok().map(|i| i.name);
                 let feature_host = host.feature_host();
                 let sessions = host.control_chat_sessions();
                 let outcome = crate::agent::handoff::host_take_over(

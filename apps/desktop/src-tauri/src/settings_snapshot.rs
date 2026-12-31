@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 /// The path of the copy, in the environment of a host's agent child.
 pub const SNAPSHOT_ENV: &str = "WRITER_HOST_SETTINGS";
 pub const SNAPSHOT_FILE: &str = "host-settings.json";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const UNREADABLE: &str = "the Writer server's settings cannot be read, so nothing was run";
 
 /// May a chat with nobody at the screen run a shell command after an approval (`agent::gate_source`)?
@@ -38,8 +38,10 @@ pub const COMMAND_APPROVALS: &str = "gateway.command-approvals";
 pub struct HostFacts {
     /// The host's private folder, which no command may touch.
     pub data_dir: PathBuf,
-    /// Do its agents run as a user of their own (`SpawnIdentity::for_host_data_dir`)?
-    pub own_user: bool,
+    /// The folder of its agents' own folders, on a server that has one (`SpawnIdentity::new`).
+    pub agents: Option<PathBuf>,
+    /// What else no command may touch.
+    pub protected: Vec<PathBuf>,
     /// This host runs no script (`pysandbox::on_host`): its children offer and send to none.
     pub no_scripts: bool,
 }
@@ -70,7 +72,7 @@ pub fn write(dir: &Path, host: HostFacts, settings: &Settings) -> Result<(), Str
     };
     serde_json::to_vec(&snapshot)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| crate::plugins::write_atomic_mode(dir, SNAPSHOT_FILE, &bytes, 0o640))
+        .and_then(|bytes| crate::plugins::write_atomic_mode(dir, SNAPSHOT_FILE, &bytes, 0o600))
         .map_err(|e| {
             let _ = std::fs::remove_file(dir.join(SNAPSHOT_FILE));
             format!("the settings for the agents could not be written ({e})")

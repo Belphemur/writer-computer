@@ -14,6 +14,9 @@ vi.mock("@/lib/theme", () => ({
 }));
 
 import { MENU_EVENT_HANDLERS } from "../src/hooks/use-menu-events";
+import { workspaceListeners } from "../src/lib/features/workspace-events";
+import { SECRET_ENTRY_DONE, tauriSecretsClient } from "../src/lib/secrets-client";
+import { setSecretsClient, useSecretsStore } from "../src/stores/secrets-store";
 import { useEditorStore } from "../src/stores/editor-store";
 import { useWorkspaceStore } from "../src/stores/workspace-store";
 
@@ -54,6 +57,36 @@ describe("menu-events", () => {
       .tabs.filter((tab) => tab.location.kind === "settings");
     expect(settingsTabs).toHaveLength(1);
     expect(secondId).toBe(firstId);
+  });
+
+  // Settings > Secrets is not mounted here: the window stored something after the user left it.
+  test("a finished secret entry reaches running plugins and the list with Settings closed", async () => {
+    const entry = { id: "JIRA_TOKEN", consumers: ["plugins"] };
+    setSecretsClient({
+      ...tauriSecretsClient,
+      listEntries: async () => ({ entries: [entry], consumers: [] }),
+    });
+    const onSecretsChanged = vi.fn();
+    const off = workspaceListeners.add("t.secrets", {
+      owner: "t",
+      id: "t.secrets",
+      onSecretsChanged,
+    });
+    try {
+      for (const payload of [
+        { name: "JIRA_TOKEN", replaced: true },
+        { added: [], replaced: ["JIRA_TOKEN"] },
+      ]) {
+        onSecretsChanged.mockClear();
+        useSecretsStore.setState({ ids: [] });
+        MENU_EVENT_HANDLERS[SECRET_ENTRY_DONE]!(payload);
+        await vi.waitFor(() => expect(useSecretsStore.getState().ids).toEqual(["JIRA_TOKEN"]));
+        expect(onSecretsChanged).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      off();
+      setSecretsClient(tauriSecretsClient);
+    }
   });
 
   test("menu:open-preferences is ignored in compact file mode", () => {

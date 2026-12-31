@@ -344,6 +344,8 @@ impl Servers {
                 mcp: None,
                 skills: &[],
                 skills_denied: &[],
+                // no chat runs on this one: a chat's start writes its own
+                protected: &[],
                 found: &config::discover(root),
             });
             server.apply_config(&text).map_err(|e| e.to_string())?;

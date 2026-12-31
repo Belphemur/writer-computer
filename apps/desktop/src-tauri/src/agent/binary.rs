@@ -10,7 +10,7 @@
 //! Claude's own `claude auth status --json` (local, prints JSON, exit 1 when signed out, never
 //! starts a login or opens a browser), same env and timeout; no other backend has one.
 
-use super::program_file::{self, ProgramFile};
+use super::program_file::ProgramFile;
 use crate::features::scope::Spawner;
 use crate::plugin_env;
 use crate::process_run::{self, RunOptions};
@@ -145,8 +145,7 @@ pub fn locate_program(
     locate_program_as(None, program, override_path, app, login, home)
 }
 
-/// [`locate_program`] as `identity` sees the folders (`program_file`), with its extra directories
-/// (the host's `/data/agents/bin`, SPECs/server-mode-spec.md §5.3) searched before the known
+/// [`locate_program`] with the extra directories of `identity` (the host's `/data/agents/bin`, SPECs/server-mode-spec.md §5.3) searched before the known
 /// install folders.
 fn locate_program_as(
     identity: Option<&SpawnIdentity>,
@@ -160,7 +159,7 @@ fn locate_program_as(
     if let Some(o) = override_path.map(str::trim).filter(|o| !o.is_empty()) {
         let found = Path::new(o)
             .is_absolute()
-            .then(|| program_file::which_in(identity, o, &[]))
+            .then(|| plugin_env::which_in(o, &[]).ok().flatten())
             .flatten();
         let searched = if found.is_some() {
             vec![]
@@ -204,7 +203,7 @@ fn locate_program_as(
                 || !d.exists()
         });
     }
-    let hit = program_file::which_in(identity, program.name, &dirs);
+    let hit = plugin_env::which_in(program.name, &dirs).ok().flatten();
     let Some(hit) = hit else {
         return (
             None,
@@ -301,8 +300,7 @@ fn probe_version_within(
     retry_after: Duration,
     injected: &[(String, String)],
 ) -> Option<String> {
-    let key = ProgramFile::of(spawner.identity().as_deref(), program)
-        .map(|file| (program.to_path_buf(), file));
+    let key = ProgramFile::of(program).map(|file| (program.to_path_buf(), file));
     if let Some(k) = &key {
         match PROBES.lock().as_ref().and_then(|m| m.get(k)) {
             Some(Probed::Answered(v)) => return v.clone(),
@@ -396,7 +394,7 @@ fn capture_command(
     max_out: u64,
     injected: &[(String, String)],
 ) -> (Command, RunOptions) {
-    let mut cmd = Command::new(program);
+    let mut cmd = spawner.command(program);
     cmd.args(args)
         .env_clear()
         .envs(super::env::current_with(

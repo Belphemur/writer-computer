@@ -227,7 +227,11 @@ impl GatewayRuntime {
             .ok_or_else(|| "the host identity is missing".to_string())?;
         let host_name = self.host_name();
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
-        let transport = Arc::new(MatrixTransport::new(&data_dir, host_name)?);
+        let transport = Arc::new(MatrixTransport::over(
+            &data_dir,
+            host_name,
+            host.encrypted_secrets(),
+        )?);
         let host_agent = {
             let inner = self.inner.lock();
             inner

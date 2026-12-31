@@ -1,6 +1,7 @@
 //! Plugin secrets (`app.secretStorage`) in the operating system's credential store:
 //! macOS Keychain, Windows Credential Manager, Linux Secret Service (via the `keyring`
-//! crate). Nothing is ever written to disk by Writer.
+//! crate). Nothing is ever written to disk by Writer. A server's image answers the Secret Service
+//! itself, over `pass`; a server started elsewhere keeps a file (`serve::secrets`).
 //!
 //! Layout: ONE credential (account `secrets:v2`) holds a JSON document
 //! `{"version":2,"secrets":{"<id>":"<value>"}}`. One item means one access, so a rebuilt
@@ -37,6 +38,8 @@ pub(crate) const DOC_ACCOUNT: &str = "secrets:v2";
 const DOC_VERSION: u32 = 2;
 pub(crate) const MAX_SECRET_BYTES: usize = 2048;
 const MAX_SECRETS: usize = 256;
+/// A server's own secret is not a token somebody typed: a Matrix session has no size of ours.
+pub(crate) const MAX_HOST_ENTRY_BYTES: usize = 64 * 1024;
 #[cfg(windows)]
 const MAX_DOC_BYTES: usize = 1280;
 #[cfg(not(windows))]
@@ -85,7 +88,7 @@ impl MemoryBackend {
     }
 }
 
-/// A [`MemoryBackend`] that can fail (a denied or locked keychain) and counts reads.
+/// A [`MemoryBackend`] that can fail (a denied or locked keychain) and counts reads and writes.
 #[cfg(test)]
 #[derive(Default, Clone)]
 pub(crate) struct Flaky {
@@ -95,6 +98,7 @@ pub(crate) struct Flaky {
     /// Fails set alone with this message while set: what is stored can still be read.
     pub fail_set: std::sync::Arc<Mutex<Option<String>>>,
     pub gets: std::sync::Arc<Mutex<usize>>,
+    pub sets: std::sync::Arc<Mutex<usize>>,
 }
 
 #[cfg(test)]
@@ -107,6 +111,7 @@ impl SecretBackend for Flaky {
         }
     }
     fn set(&self, a: &str, v: &str) -> Result<(), String> {
+        *self.sets.lock() += 1;
         let refused = self.fail.lock().clone();
         match refused.or_else(|| self.fail_set.lock().clone()) {
             Some(m) => Err(m),
@@ -130,8 +135,30 @@ pub fn os_backend(service: String) -> Box<dyn SecretBackend> {
         let _ = service;
         Box::new(MemoryBackend::default())
     }
-    #[cfg(not(feature = "e2e"))]
+    // a unit test never reaches a real keychain or bus: its store does not answer
+    #[cfg(all(test, not(feature = "e2e")))]
+    {
+        let _ = service;
+        Box::new(Unanswering)
+    }
+    #[cfg(not(any(test, feature = "e2e")))]
     Box::new(KeyringBackend::new(service))
+}
+
+#[cfg(all(test, not(feature = "e2e")))]
+struct Unanswering;
+
+#[cfg(all(test, not(feature = "e2e")))]
+impl SecretBackend for Unanswering {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("no credential store in a test".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("no credential store in a test".into())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("no credential store in a test".into())
+    }
 }
 
 /// The e2e build must not run as the release app (it would share its data and identity).
@@ -146,13 +173,13 @@ pub fn check_e2e_identifier(identifier: &str) -> Result<(), String> {
 }
 
 /// The OS credential store through `keyring`.
-// compiled in the e2e build too (never built there: `os_backend` hands out memory)
-#[cfg_attr(feature = "e2e", allow(dead_code))]
+// compiled in the e2e and the test build too (never built there: `os_backend` hands out another)
+#[cfg_attr(any(test, feature = "e2e"), allow(dead_code))]
 struct KeyringBackend {
     service: String,
 }
 
-#[cfg_attr(feature = "e2e", allow(dead_code))]
+#[cfg_attr(any(test, feature = "e2e"), allow(dead_code))]
 impl KeyringBackend {
     fn new(service: String) -> Self {
         Self { service }
@@ -391,8 +418,10 @@ struct State {
     skill_runs: SkillRuns,
     /// `shell_rules`: per project (canonical path), the "Always allow" rules of the user for the
     /// agent's shell commands (`ruleContent`s, matched by `bash_rules::covered_by`). Writer's own,
-    /// on both backends: in the document, not in a file the agent's shell could write, so the
-    /// agent cannot allow itself. The gate runs first, so a rule never beats a deny or a rewrite.
+    /// on both backends: in the document, not in a file the agent's shell could write. An agent that
+    /// reaches the credential store could still allow itself: the shell gate refuses the programs
+    /// that do, and a server's agents are confined away from it (`agent_confinement`). The gate runs
+    /// first, so a rule never beats a deny or a rewrite.
     shell_rules: Lists,
     /// `skill_trust_seeded`: the skills that were switched on when no-secret trust shipped were
     /// trusted, once (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a
@@ -476,6 +505,56 @@ pub struct Lookup {
     pub refused: Vec<String>,
 }
 
+/// What an import does to the store, by name, sorted. Names only.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportPlan {
+    pub added: Vec<String>,
+    pub replaced: Vec<String>,
+    /// Who may read each replaced secret: they get its new value. Never leaves Rust.
+    #[serde(skip)]
+    readers: BTreeMap<String, Readers>,
+}
+
+/// The consumers a secret is granted to, and the projects the agent is limited to.
+type Readers = (Vec<String>, Option<Vec<String>>);
+
+/// How an import ended. Only `Done` wrote anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Import {
+    Done(ImportPlan),
+    /// It would now do more than the person was shown: this.
+    Changed(ImportPlan),
+    /// The person closed the window before the write began.
+    Cancelled,
+}
+
+impl ImportPlan {
+    fn of(state: &State, secrets: &SecretValues) -> Self {
+        let (replaced, added): (Vec<String>, Vec<String>) = secrets
+            .0
+            .keys()
+            .cloned()
+            .partition(|id| state.secrets.contains_key(id));
+        let readers = |id: &String| {
+            let projects = state.agent_projects.get(id).cloned();
+            (id.clone(), (state.grants(id), projects))
+        };
+        Self {
+            readers: replaced.iter().map(readers).collect(),
+            added,
+            replaced,
+        }
+    }
+
+    /// Does the person's look at `shown` cover this plan? Every secret it replaces was replaced
+    /// there too, and is read by the same ones: not by a plugin that made the name, or deleted it
+    /// and made it again, since. A replaced secret that is new by now needs no second look.
+    pub fn covered_by(&self, shown: &ImportPlan) -> bool {
+        let mut readers = self.readers.iter();
+        readers.all(|(id, who)| shown.readers.get(id) == Some(who))
+    }
+}
+
 fn check_id(id: &str) -> Result<(), String> {
     let max = secret_consumers::rules().id_max_length;
     if id.is_empty() || id.len() > max || id.chars().any(|c| c.is_control()) {
@@ -484,6 +563,34 @@ fn check_id(id: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn check_value(value: &str) -> Result<(), String> {
+    if value.len() > MAX_SECRET_BYTES {
+        return Err(format!(
+            "EINVAL: a secret is limited to {MAX_SECRET_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// May `secrets` leave this store or enter it in an export: each within the store's own limits, and
+/// none a built-in feature's own (`features.server.host-tokens` holds the keys of every paired
+/// server)? The one rule of both ways (`secret_export`,
+/// [`PluginSecrets::import_secrets`]).
+pub(crate) fn check_portable(secrets: &SecretValues) -> Result<(), String> {
+    if secrets.0.len() > MAX_SECRETS {
+        return Err(too_many_secrets());
+    }
+    secrets.0.iter().try_for_each(|(id, value)| {
+        check_plugin_id(id)?;
+        check_id(id)?;
+        check_value(value)
+    })
+}
+
+fn too_many_secrets() -> String {
+    format!("EINVAL: at most {MAX_SECRETS} secrets")
 }
 
 fn check_plugin_id(id: &str) -> Result<(), String> {
@@ -582,6 +689,15 @@ impl State {
         self.secrets.contains_key(id)
             && plugin_visible(id)
             && self.granted_in(id, consumer, project)
+    }
+
+    /// The user's own write of `id`: a new secret starts with every consumer off, a replaced one
+    /// keeps what may read it.
+    fn put_by_user(&mut self, id: &str, value: &str) {
+        if !self.secrets.contains_key(id) {
+            self.access.insert(id.to_string(), Vec::new());
+        }
+        self.secrets.insert(id.to_string(), value.to_string());
     }
 
     /// The allowances of the skills that declare secret `id`: gone with the secret or the agent's
@@ -1197,6 +1313,24 @@ impl PluginSecrets {
         self.remove(key, Who::Feature)
     }
 
+    /// A secret a server has for itself (`host_secret.rs`): an entry of the store of its own, beside
+    /// the document of the user's secrets, so neither the limits of that document nor a write of it
+    /// ever touches this one.
+    pub(crate) fn host_entry(&self, account: &str) -> Result<Option<String>, String> {
+        self.backend.get(account)
+    }
+
+    pub(crate) fn set_host_entry(&self, account: &str, value: &str) -> Result<(), String> {
+        if value.len() > MAX_HOST_ENTRY_BYTES {
+            return Err(format!("EINVAL: limited to {MAX_HOST_ENTRY_BYTES} bytes"));
+        }
+        self.backend.set(account, value)
+    }
+
+    pub(crate) fn delete_host_entry(&self, account: &str) -> Result<(), String> {
+        self.backend.delete(account)
+    }
+
     /// A host agent's asked secret (`id` is the agent's requested name, never a feature key):
     /// stored and granted to the agent consumer for `project` in one write, through the desktop
     /// path's consumer validation and project scoping. The host has no native dialog; the control
@@ -1261,6 +1395,60 @@ impl PluginSecrets {
         })
     }
 
+    /// The values of `names` for an export the user asked for (`secret_export`). A name that is not
+    /// there, or is a feature's own, refuses the whole of it: an export never holds less than what
+    /// was chosen without saying so.
+    pub fn values_to_export(&self, names: &[String]) -> Result<SecretValues, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        let mut out = SecretValues::default();
+        for name in names {
+            check_plugin_id(name)?;
+            let value = st
+                .secrets
+                .get(name)
+                .ok_or_else(|| format!("ENOENT: \"{name}\" is no longer stored"))?;
+            out.0.insert(name.clone(), value.clone());
+        }
+        Ok(out)
+    }
+
+    /// What [`PluginSecrets::import_secrets`] would do now. Writes nothing.
+    pub fn import_plan(&self, secrets: &SecretValues) -> Result<ImportPlan, String> {
+        let mut g = self.cache.lock();
+        Ok(ImportPlan::of(self.loaded(&mut g)?, secrets))
+    }
+
+    /// Stores every one of `secrets` in one write, or none: each replaces the value of its name. A
+    /// replaced one keeps its grants, a new one starts with none. `agreed` is the plan the person
+    /// said yes to: one it does not cover is not written ([`ImportPlan::covered_by`]). `wanted` is
+    /// asked last, right before the write.
+    pub fn import_secrets(
+        &self,
+        secrets: &SecretValues,
+        agreed: &ImportPlan,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Import, String> {
+        check_portable(secrets)?;
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let plan = ImportPlan::of(&next, secrets);
+        if !plan.covered_by(agreed) {
+            return Ok(Import::Changed(plan));
+        }
+        for (id, value) in &secrets.0 {
+            next.put_by_user(id, value);
+        }
+        if !plan.added.is_empty() && next.secrets.len() > MAX_SECRETS {
+            return Err(too_many_secrets());
+        }
+        if !wanted() {
+            return Ok(Import::Cancelled);
+        }
+        self.commit(&mut g, next)?;
+        Ok(Import::Done(plan))
+    }
+
     /// Which of `keys` (full feature keys) hold a value. Names only, never values.
     pub fn feature_keys_set(&self, keys: &[String]) -> Result<Vec<String>, String> {
         let mut g = self.cache.lock();
@@ -1286,11 +1474,7 @@ impl PluginSecrets {
         also: impl FnOnce(&mut State) -> Result<(), String>,
     ) -> Result<(), String> {
         check_id(id)?;
-        if value.len() > MAX_SECRET_BYTES {
-            return Err(format!(
-                "EINVAL: a secret is limited to {MAX_SECRET_BYTES} bytes"
-            ));
-        }
+        check_value(value)?;
         let mut g = self.cache.lock();
         // Never writes unless the full document was read first: no partial overwrite.
         let mut next = self.loaded(&mut g)?.clone();
@@ -1299,13 +1483,13 @@ impl PluginSecrets {
             return Err("EACCES: this secret is not granted to plugins".into());
         }
         if !exists && next.secrets.len() >= MAX_SECRETS {
-            return Err(format!("EINVAL: at most {MAX_SECRETS} secrets"));
+            return Err(too_many_secrets());
         }
-        if !exists && who == Who::User {
-            // a secret added by hand starts with every consumer off
-            next.access.insert(id.to_string(), Vec::new());
+        if who == Who::User {
+            next.put_by_user(id, value);
+        } else {
+            next.secrets.insert(id.to_string(), value.to_string());
         }
-        next.secrets.insert(id.to_string(), value.to_string());
         also(&mut next)?;
         self.commit(&mut g, next)
     }
@@ -2203,6 +2387,143 @@ mod tests {
             .unwrap()
             .contains_key("JIRA_TOKEN"));
         assert_eq!(s.load_granted("agent").unwrap()["JIRA_TOKEN"], SENTINEL);
+    }
+
+    fn to_import(pairs: &[(&str, &str)]) -> SecretValues {
+        SecretValues(
+            pairs
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    /// ADR 2026-12-31: an import always replaces, in one write; a replaced secret keeps who may
+    /// read it, a new one starts with nobody (no entry at all would mean Plugins).
+    #[test]
+    fn an_import_replaces_and_adds_in_one_write_and_grants_nothing() {
+        let (s, f) = secrets();
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, Some("/v/P"))
+            .unwrap();
+        s.set("plug", "p").unwrap();
+        s.user_set("KEPT", "stays-1234").unwrap();
+        s.approve("/v/P", &[]).unwrap();
+        let before = doc(&f);
+        let writes = *f.sets.lock();
+        let file = to_import(&[("JIRA_TOKEN", "new-value-1"), ("plug", "q"), ("NEW", "n")]);
+        let plan = s.import_plan(&file).unwrap();
+        assert_eq!(plan.replaced, ["JIRA_TOKEN", "plug"]);
+        assert_eq!(plan.added, ["NEW"]);
+        assert_eq!((doc(&f), *f.sets.lock()), (before.clone(), writes));
+        let import = |wanted: bool| s.import_secrets(&file, &plan, &|| wanted).unwrap();
+        assert_eq!(import(false), Import::Cancelled);
+        assert_eq!((doc(&f), *f.sets.lock()), (before.clone(), writes));
+        assert_eq!(import(true), Import::Done(plan.clone()));
+        assert_eq!(*f.sets.lock(), writes + 1, "one write");
+        let mut want = before;
+        for (name, value) in &file.0 {
+            want["secrets"][name] = value.as_str().into();
+        }
+        want["access"]["NEW"] = serde_json::json!([]);
+        assert_eq!(doc(&f), want, "nothing else changed");
+        assert_eq!(s.load_granted("plugins").unwrap().len(), 1, "plug alone");
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_whole_changes_nothing() {
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.feature_set("features.server.host-tokens", "keys")
+            .unwrap();
+        let before = doc(&f);
+        let big = "x".repeat(MAX_SECRET_BYTES);
+        let full: Vec<(String, String)> = (0..MAX_DOC_BYTES / MAX_SECRET_BYTES + 1)
+            .map(|i| (format!("BIG_{i}"), big.clone()))
+            .collect();
+        let many: Vec<(String, String)> = (0..MAX_SECRETS)
+            .map(|i| (format!("N{i}"), "v".into()))
+            .collect();
+        for (why, bad) in [
+            ("a full store", SecretValues(full.into_iter().collect())),
+            ("too many", SecretValues(many.into_iter().collect())),
+            (
+                "a feature's own",
+                to_import(&[("A", "1"), ("features.server.host-tokens", "stolen")]),
+            ),
+            ("too long", to_import(&[("A", &format!("{big}x"))])),
+            ("no name", to_import(&[("A", "1"), ("", "v")])),
+        ] {
+            let plan = s.import_plan(&bad).unwrap();
+            assert!(s.import_secrets(&bad, &plan, &|| true).is_err(), "{why}");
+            assert_eq!(doc(&f), before, "{why}");
+            assert_eq!(s.list_ids().unwrap(), ["JIRA_TOKEN"], "{why}");
+        }
+        *f.fail_set.lock() = Some("keychain locked".into());
+        let file = to_import(&[("JIRA_TOKEN", "other")]);
+        let plan = s.import_plan(&file).unwrap();
+        let refused = s.import_secrets(&file, &plan, &|| true);
+        assert_eq!(refused.unwrap_err(), "keychain locked");
+        assert_eq!(doc(&f), before);
+        assert_eq!(s.load_granted("plugins").unwrap().len(), 0);
+    }
+
+    /// What the person saw covers a plan that replaces the same secrets for the same readers, or
+    /// fewer of them; anything else is shown again and writes nothing.
+    #[test]
+    fn a_plan_covers_the_same_secrets_with_the_same_readers_only() {
+        type Change = fn(&PluginSecrets);
+        let changes: [(&str, bool, Change); 6] = [
+            ("nothing", true, |_| {}),
+            ("another secret", true, |s| s.set("else", "x").unwrap()),
+            ("a replaced one is gone", true, |s| {
+                s.user_delete("hand").unwrap()
+            }),
+            ("a plugin made the new one", false, |s| {
+                s.set("new", "x").unwrap()
+            }),
+            ("a plugin made a replaced one again", false, |s| {
+                s.user_delete("hand").unwrap();
+                s.set("hand", "x").unwrap();
+            }),
+            ("a replaced one was granted", false, |s| {
+                s.set_access("hand", &PLUGINS, true).unwrap()
+            }),
+        ];
+        for (why, covered, change) in changes {
+            let (s, f) = secrets();
+            s.user_set("hand", "typed").unwrap();
+            s.user_set("KEPT", "stays-1234").unwrap();
+            let file = to_import(&[("hand", "1"), ("new", "2")]);
+            let shown = s.import_plan(&file).unwrap();
+            change(&s);
+            let (now, before) = (s.import_plan(&file).unwrap(), doc(&f));
+            let import = s.import_secrets(&file, &shown, &|| true).unwrap();
+            if covered {
+                assert_eq!(import, Import::Done(now), "{why}");
+            } else {
+                assert_eq!(import, Import::Changed(now), "{why}");
+                assert_eq!(doc(&f), before, "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_reads_the_chosen_names_and_never_a_features_secret() {
+        let (s, _) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.set("plug", "p").unwrap();
+        s.feature_set("features.server.host-tokens", "keys")
+            .unwrap();
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let got = s.values_to_export(&names(&["JIRA_TOKEN"])).unwrap();
+        assert_eq!(got.0.len(), 1);
+        assert_eq!(got.0["JIRA_TOKEN"], SENTINEL);
+        assert!(!format!("{got:?}").contains(SENTINEL));
+        for bad in ["features.server.host-tokens", "GONE"] {
+            assert!(s.values_to_export(&names(&["plug", bad])).is_err(), "{bad}");
+        }
+        let gone = s.values_to_export(&names(&["GONE"])).unwrap_err();
+        assert!(gone.contains("GONE"));
     }
 
     /// Turning Plugins off leaves the agent's scope alone; only the agent's own toggle moves it.

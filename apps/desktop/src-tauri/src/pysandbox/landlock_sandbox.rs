@@ -46,6 +46,9 @@ const SYSTEM_READS: &[&str] = &[
 /// The one device a script may write.
 const WRITABLE_DEVICES: &[&str] = &["/dev/null"];
 
+/// The name of this sandbox (`policy::Landlock`).
+pub const NAME: &str = "landlock";
+
 /// What to enforce on a child: the whole of the rules, as data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -55,6 +58,9 @@ pub struct Plan {
     pub read_write: Vec<PathBuf>,
     /// `socket()` fails (a seccomp filter): nothing can open a network or unix socket.
     pub deny_network: bool,
+    /// No abstract socket of a process outside, and no signal to one (ABI 6, Linux 6.12): a server's
+    /// agents (`agent_confinement`). Only where [`kernel_scopes`].
+    pub scoped: bool,
 }
 
 impl Plan {
@@ -87,6 +93,7 @@ impl Plan {
             read,
             read_write,
             deny_network: !policy.network,
+            scoped: false,
         }
     }
 }
@@ -96,7 +103,7 @@ mod enforce {
     use super::Plan;
     use landlock::{
         Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreated, RulesetCreatedAttr, RulesetStatus, ABI,
+        RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
     };
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -132,6 +139,20 @@ mod enforce {
             .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))
     }
 
+    /// What [`super::Plan::scoped`] asks for.
+    fn scopes() -> landlock::BitFlags<Scope> {
+        Scope::AbstractUnixSocket | Scope::Signal
+    }
+
+    /// Can this kernel keep a child from abstract sockets and other processes ([`super::Plan::scoped`])?
+    pub fn kernel_scopes() -> bool {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .scope(scopes())
+            .and_then(|r| r.create())
+            .is_ok()
+    }
+
     /// Can this kernel create a ruleset with every file system right of ABI 3 (Linux 6.2), and
     /// does it really enforce it? A kernel can accept the ruleset and still not enforce it (the
     /// LSM off in `lsm=`, a container), so a `/bin/true` child is confined for real once, with
@@ -155,11 +176,11 @@ mod enforce {
     /// only has to restrict itself.
     fn build(plan: &Plan) -> Result<RulesetCreated, String> {
         let err = |e: landlock::RulesetError| e.to_string();
-        let mut created = Ruleset::default()
-            .handle_access(fs_rights())
-            .map_err(err)?
-            .create()
-            .map_err(err)?;
+        let mut asked = Ruleset::default().handle_access(fs_rights()).map_err(err)?;
+        if plan.scoped {
+            asked = asked.scope(scopes()).map_err(err)?;
+        }
+        let mut created = asked.create().map_err(err)?;
         let reads = plan
             .read
             .iter()
@@ -252,12 +273,15 @@ mod enforce {
     pub fn check() -> Result<(), String> {
         Err("Landlock is Linux only".into())
     }
+    pub fn kernel_scopes() -> bool {
+        false
+    }
     pub fn confine(_: &mut Command, _: &Plan) -> Result<(), String> {
         Err("Landlock is Linux only".into())
     }
 }
 
-pub use enforce::{check, confine};
+pub use enforce::{check, confine, kernel_scopes};
 
 #[cfg(test)]
 mod tests {
@@ -339,8 +363,7 @@ mod tests {
         // Skip only where the kernel lacks Landlock; once it has it, Writer's own rules must be
         // enforced in full, so a rule that is only partly enforced fails here instead of skipping.
         if enforce::kernel_has_abi().is_err() {
-            eprintln!("skipped: Landlock is not available on this kernel");
-            return;
+            return crate::agent_confinement::tests_support::skip("no Landlock in this kernel");
         }
         check().unwrap();
         let work = tempfile::tempdir().unwrap().keep();
