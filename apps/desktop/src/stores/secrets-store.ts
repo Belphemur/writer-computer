@@ -32,7 +32,8 @@ interface SecretsState {
   /** Opens it to export secrets to an encrypted file, or to import one. */
   openExport: () => Promise<boolean>;
   openImport: () => Promise<boolean>;
-  /** The window stored something: the plugin host and this list read it again. */
+  /** The window stored something: the plugin host and this list read it again. Called for the whole
+   *  main window by `use-menu-events`, so Settings can be closed meanwhile. */
   entered: () => Promise<void>;
   /** The agent's use of `id` now covers every project. Resolves true on success. */
   widenAgent: (id: string) => Promise<boolean>;
@@ -47,7 +48,8 @@ export function setSecretsClient(next: SecretsClient): void {
   client = next;
 }
 
-/** Hears that the secret-entry window stored a value; returns the unsubscribe. */
+/** Hears that the secret-entry window stored something, for a page's own list; returns the
+ *  unsubscribe. */
 export const onSecretEntryDone = (cb: () => void) => client.onEntryDone(cb);
 
 export const useSecretsStore = create<SecretsState>((set, get) => {

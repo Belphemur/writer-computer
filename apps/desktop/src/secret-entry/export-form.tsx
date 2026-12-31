@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { EXPORT_PASSWORD_MIN_CHARS, secretErrorText } from "@/lib/secrets-client";
-import type { EntryFormProps } from "./client";
+import { emptyClipboard, type EntryFormProps } from "./client";
 import { EntryFrame, messageOf, useWork } from "./entry-frame";
 import { SecretField } from "./secret-field";
 
@@ -77,7 +77,7 @@ export function ExportForm({ client, info, onCancel }: EntryFormProps) {
         value={repeated}
         onType={setRepeated}
         onEnter={save}
-        onPasted={() => void client.clearClipboard().catch(() => {})}
+        onPasted={emptyClipboard(client)}
         data-entry-repeated
       />
       <p className="note">

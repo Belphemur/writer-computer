@@ -6,10 +6,12 @@ import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
 import { getWorkspaceChromeMode } from "@/lib/compact-mode";
 import { CLOSE_REQUESTED_EVENT } from "@/lib/close-window";
 import {
+  SECRET_ENTRY_DONE,
   SECRET_ENTRY_FAILED,
   secretEntryFailedText,
   type SecretEntryFailed,
 } from "@/lib/secrets-client";
+import { useSecretsStore } from "@/stores/secrets-store";
 import { saveAndDestroyWindow } from "@/stores/window-close";
 
 // Native menu items that drive in-app navigation emit a Tauri event from the
@@ -23,6 +25,9 @@ export const MENU_EVENT_HANDLERS: Record<string, (payload?: unknown) => void> = 
   "menu:open-preferences": openPreferences,
   // Every close of this window off macOS: Rust prevents the close and asks for this.
   [CLOSE_REQUESTED_EVENT]: () => void saveAndDestroyWindow(),
+  // The secret-entry window this one opened stored something: running plugins read what they may see
+  // again, whether or not Settings is still open.
+  [SECRET_ENTRY_DONE]: () => void useSecretsStore.getState().entered(),
   // The secret-entry window this one opened was cancelled while it worked, and the work failed.
   [SECRET_ENTRY_FAILED]: (payload) =>
     showEditorNotice(secretEntryFailedText(payload as SecretEntryFailed), { sticky: true }),

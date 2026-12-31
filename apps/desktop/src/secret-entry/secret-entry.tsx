@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useState, type ComponentType } from "react";
 import type { SecretEntryTask } from "@/lib/secrets-client";
 import type { EntryClient, EntryFormProps, EntryInfo } from "./client";
 import { ExportForm } from "./export-form";
@@ -33,13 +33,23 @@ export function SecretEntry({ client }: { client: EntryClient }) {
 
   // Never waits for work under way: the window closes at once, and the window that opened it hears
   // from Writer how it ended.
-  const cancel = () => void client.cancel().catch(() => {});
+  const cancel = useCallback(() => void client.cancel().catch(() => {}), [client]);
+
+  // Heard on the document, in every step: a button that is disabled while it works, or goes away with
+  // its step, leaves the focus on nothing.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") cancel();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [cancel]);
 
   if (gone) {
     return (
       <main className="entry">
         <p className="problem" role="alert">
-          This window is no longer asking for a value.
+          This window is no longer in use.
         </p>
         <div className="actions">
           <button type="button" onClick={cancel}>

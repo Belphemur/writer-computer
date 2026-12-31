@@ -136,14 +136,6 @@ impl Password {
         }
         Ok(password)
     }
-
-    /// 256 random bits, for a file that is made in memory, sent with this over one protected
-    /// connection and never kept ("Send secrets…" to a server): nobody types or sees it, and the
-    /// file is like any other.
-    #[cfg_attr(not(test), allow(dead_code))] // `secrets.import`, phase 16's server lane, is its user
-    pub fn one_time() -> Result<Self, Error> {
-        Ok(Self(STANDARD.encode(random::<32>()?)))
-    }
 }
 
 impl std::fmt::Debug for Password {
@@ -297,7 +289,7 @@ fn unverified<'a>(line: &'a [u8], second: &[u8]) -> Option<Unverified<'a>> {
     })
 }
 
-fn random<const N: usize>() -> Result<[u8; N], Error> {
+fn random() -> Result<[u8; 16], Error> {
     Generate::try_generate().map_err(|_| Error::NoRandomness)
 }
 
@@ -307,7 +299,12 @@ fn derive(password: &Password, salt: &[u8; 16], params: Params) -> Option<Key<Ae
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock();
     #[cfg(test)]
-    tests::DERIVED.set(tests::DERIVED.get() + 1);
+    {
+        tests::DERIVED.set(tests::DERIVED.get() + 1);
+        if let Some(meanwhile) = MEANWHILE.take() {
+            meanwhile();
+        }
+    }
     let mut key = Key::<Aes256SivAead>::default();
     Argon2::new(Algorithm::Argon2id, KDF_VERSION, params)
         .hash_password_into(password.0.as_bytes(), salt, &mut key)
@@ -343,6 +340,13 @@ fn decrypt(
     Aes256SivAead::new(key)
         .decrypt(&Nonce::from(*nonce), payload)
         .ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, while the next key of this thread is being derived.
+    pub(crate) static MEANWHILE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// [`seal`] at the least cost Argon2 takes with 4 lanes: a file is read with the cost it says, so a
@@ -691,18 +695,6 @@ mod tests {
             Error::PasswordsDiffer
         );
         assert!(Error::PasswordTooShort.to_string().contains("12"));
-    }
-
-    /// What "Send secrets…" to a server uses: the same file, a password nobody typed.
-    #[test]
-    fn a_one_time_password_makes_a_file_like_any_other() {
-        let (a, b) = (Password::one_time().unwrap(), Password::one_time().unwrap());
-        assert_ne!(a.0, b.0);
-        assert_eq!(STANDARD.decode(&a.0).unwrap().len(), 32);
-        let secrets = values(&[("A", "1")]);
-        let file = cheap(&secrets, &a.0);
-        assert_eq!(opened(&file, &a.0).unwrap(), secrets.0);
-        assert_eq!(opened(&file, &b.0).unwrap_err(), DAMAGED);
     }
 
     #[test]

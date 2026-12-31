@@ -325,7 +325,7 @@ pub async fn secrets_list_ids(app: tauri::AppHandle) -> Result<Vec<String>, AppE
 /// Opens the secret-entry window for a secret of Settings > Secrets (a new one or a replaced
 /// value): the value is typed THERE, in a Writer window that never loads the plugin host, and goes
 /// to the store from that window. This command takes a name and returns nothing; the main window
-/// hears `secret-entry:done` (a name and a flag) when the value is stored. The name follows
+/// hears `secret-entry:done` (its name, never the value) when the value is stored. The name follows
 /// Obsidian's rule (lowercase letters, digits and dashes) or an environment-variable name
 /// (`JIRA_TOKEN`); the one rule is `shared/secret-rules.json`, mirrored by
 /// `isValidSettingsSecretName` in the frontend.

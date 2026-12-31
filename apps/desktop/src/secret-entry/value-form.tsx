@@ -6,7 +6,7 @@ import {
   secretErrorText,
   sentSecretErrorText,
 } from "@/lib/secrets-client";
-import type { EntryFormProps, EntryInfo } from "./client";
+import { emptyClipboard, type EntryFormProps, type EntryInfo } from "./client";
 import { EntryFrame, messageOf, useWork } from "./entry-frame";
 import { SecretField } from "./secret-field";
 
@@ -75,10 +75,7 @@ export function ValueForm({ client, info, onCancel }: EntryFormProps) {
       work={work}
       action={info.replaces ? "Replace" : "Save"}
       onAction={() => void save()}
-      onCancel={() => {
-        setValue("");
-        onCancel();
-      }}
+      onCancel={onCancel}
     >
       {info.name === null && (
         <label>
@@ -108,7 +105,7 @@ export function ValueForm({ client, info, onCancel }: EntryFormProps) {
           value={value}
           onType={setValue}
           onEnter={() => void save()}
-          onPasted={() => void client.clearClipboard().catch(() => {})}
+          onPasted={emptyClipboard(client)}
           data-entry-value
         />
       )}

@@ -483,16 +483,48 @@ pub struct Lookup {
 pub struct ImportPlan {
     pub added: Vec<String>,
     pub replaced: Vec<String>,
+    /// Who may read each replaced secret: they get its new value. Never leaves Rust.
+    #[serde(skip)]
+    readers: BTreeMap<String, Readers>,
+}
+
+/// The consumers a secret is granted to, and the projects the agent is limited to.
+type Readers = (Vec<String>, Option<Vec<String>>);
+
+/// How an import ended. Only `Done` wrote anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Import {
+    Done(ImportPlan),
+    /// It would now do more than the person was shown: this.
+    Changed(ImportPlan),
+    /// The person closed the window before the write began.
+    Cancelled,
 }
 
 impl ImportPlan {
     fn of(state: &State, secrets: &SecretValues) -> Self {
-        let (replaced, added) = secrets
+        let (replaced, added): (Vec<String>, Vec<String>) = secrets
             .0
             .keys()
             .cloned()
             .partition(|id| state.secrets.contains_key(id));
-        Self { added, replaced }
+        let readers = |id: &String| {
+            let projects = state.agent_projects.get(id).cloned();
+            (id.clone(), (state.grants(id), projects))
+        };
+        Self {
+            readers: replaced.iter().map(readers).collect(),
+            added,
+            replaced,
+        }
+    }
+
+    /// Does the person's look at `shown` cover this plan? Every secret it replaces was replaced
+    /// there too, and is read by the same ones: not by a plugin that made the name, or deleted it
+    /// and made it again, since. A replaced secret that is new by now needs no second look.
+    pub fn covered_by(&self, shown: &ImportPlan) -> bool {
+        let mut readers = self.readers.iter();
+        readers.all(|(id, who)| shown.readers.get(id) == Some(who))
     }
 }
 
@@ -517,7 +549,8 @@ fn check_value(value: &str) -> Result<(), String> {
 
 /// May `secrets` leave this store or enter it in an export: each within the store's own limits, and
 /// none a built-in feature's own (`features.server.host-tokens` holds the keys of every paired
-/// server)? The one rule of both ways (`secret_export`, [`PluginSecrets::import`]).
+/// server)? The one rule of both ways (`secret_export`,
+/// [`PluginSecrets::import_secrets`]).
 pub(crate) fn check_portable(secrets: &SecretValues) -> Result<(), String> {
     if secrets.0.len() > MAX_SECRETS {
         return Err(too_many_secrets());
@@ -1335,7 +1368,7 @@ impl PluginSecrets {
         Ok(out)
     }
 
-    /// What [`PluginSecrets::import`] would do now. Writes nothing.
+    /// What [`PluginSecrets::import_secrets`] would do now. Writes nothing.
     pub fn import_plan(&self, secrets: &SecretValues) -> Result<ImportPlan, String> {
         let mut g = self.cache.lock();
         Ok(ImportPlan::of(self.loaded(&mut g)?, secrets))
@@ -1343,19 +1376,20 @@ impl PluginSecrets {
 
     /// Stores every one of `secrets` in one write, or none: each replaces the value of its name. A
     /// replaced one keeps its grants, a new one starts with none. `agreed` is the plan the person
-    /// said yes to: a name that came since (a plugin's own, say, with its grant) is not replaced
-    /// under it, and refuses the whole. Returns what it did.
-    pub fn import(
+    /// said yes to: one it does not cover is not written ([`ImportPlan::covered_by`]). `wanted` is
+    /// asked last, right before the write.
+    pub fn import_secrets(
         &self,
         secrets: &SecretValues,
         agreed: &ImportPlan,
-    ) -> Result<ImportPlan, String> {
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Import, String> {
         check_portable(secrets)?;
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
         let plan = ImportPlan::of(&next, secrets);
-        if plan.replaced.iter().any(|n| !agreed.replaced.contains(n)) {
-            return Err("The secrets changed. Try again.".into());
+        if !plan.covered_by(agreed) {
+            return Ok(Import::Changed(plan));
         }
         for (id, value) in &secrets.0 {
             next.put_by_user(id, value);
@@ -1363,8 +1397,11 @@ impl PluginSecrets {
         if !plan.added.is_empty() && next.secrets.len() > MAX_SECRETS {
             return Err(too_many_secrets());
         }
+        if !wanted() {
+            return Ok(Import::Cancelled);
+        }
         self.commit(&mut g, next)?;
-        Ok(plan)
+        Ok(Import::Done(plan))
     }
 
     /// Which of `keys` (full feature keys) hold a value. Names only, never values.
@@ -2333,7 +2370,10 @@ mod tests {
         assert_eq!(plan.replaced, ["JIRA_TOKEN", "plug"]);
         assert_eq!(plan.added, ["NEW"]);
         assert_eq!((doc(&f), *f.sets.lock()), (before.clone(), writes));
-        assert_eq!(s.import(&file, &plan).unwrap(), plan);
+        let import = |wanted: bool| s.import_secrets(&file, &plan, &|| wanted).unwrap();
+        assert_eq!(import(false), Import::Cancelled);
+        assert_eq!((doc(&f), *f.sets.lock()), (before.clone(), writes));
+        assert_eq!(import(true), Import::Done(plan.clone()));
         assert_eq!(*f.sets.lock(), writes + 1, "one write");
         let mut want = before;
         for (name, value) in &file.0 {
@@ -2369,16 +2409,57 @@ mod tests {
             ("no name", to_import(&[("A", "1"), ("", "v")])),
         ] {
             let plan = s.import_plan(&bad).unwrap();
-            assert!(s.import(&bad, &plan).is_err(), "{why}");
+            assert!(s.import_secrets(&bad, &plan, &|| true).is_err(), "{why}");
             assert_eq!(doc(&f), before, "{why}");
             assert_eq!(s.list_ids().unwrap(), ["JIRA_TOKEN"], "{why}");
         }
         *f.fail_set.lock() = Some("keychain locked".into());
         let file = to_import(&[("JIRA_TOKEN", "other")]);
         let plan = s.import_plan(&file).unwrap();
-        assert_eq!(s.import(&file, &plan).unwrap_err(), "keychain locked");
+        let refused = s.import_secrets(&file, &plan, &|| true);
+        assert_eq!(refused.unwrap_err(), "keychain locked");
         assert_eq!(doc(&f), before);
         assert_eq!(s.load_granted("plugins").unwrap().len(), 0);
+    }
+
+    /// What the person saw covers a plan that replaces the same secrets for the same readers, or
+    /// fewer of them; anything else is shown again and writes nothing.
+    #[test]
+    fn a_plan_covers_the_same_secrets_with_the_same_readers_only() {
+        type Change = fn(&PluginSecrets);
+        let changes: [(&str, bool, Change); 6] = [
+            ("nothing", true, |_| {}),
+            ("another secret", true, |s| s.set("else", "x").unwrap()),
+            ("a replaced one is gone", true, |s| {
+                s.user_delete("hand").unwrap()
+            }),
+            ("a plugin made the new one", false, |s| {
+                s.set("new", "x").unwrap()
+            }),
+            ("a plugin made a replaced one again", false, |s| {
+                s.user_delete("hand").unwrap();
+                s.set("hand", "x").unwrap();
+            }),
+            ("a replaced one was granted", false, |s| {
+                s.set_access("hand", &PLUGINS, true).unwrap()
+            }),
+        ];
+        for (why, covered, change) in changes {
+            let (s, f) = secrets();
+            s.user_set("hand", "typed").unwrap();
+            s.user_set("KEPT", "stays-1234").unwrap();
+            let file = to_import(&[("hand", "1"), ("new", "2")]);
+            let shown = s.import_plan(&file).unwrap();
+            change(&s);
+            let (now, before) = (s.import_plan(&file).unwrap(), doc(&f));
+            let import = s.import_secrets(&file, &shown, &|| true).unwrap();
+            if covered {
+                assert_eq!(import, Import::Done(now), "{why}");
+            } else {
+                assert_eq!(import, Import::Changed(now), "{why}");
+                assert_eq!(doc(&f), before, "{why}");
+            }
+        }
     }
 
     #[test]

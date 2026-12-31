@@ -1,8 +1,7 @@
-import { useCallback, useEffect } from "react";
+import { useEffect } from "react";
 import { detectPlatform } from "@/lib/platform";
 import { confirmAction } from "@/lib/tauri";
 import { secretStoreLabelForPlatform } from "@/lib/platform-labels";
-import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
 import { useSecretsStore } from "@/stores/secrets-store";
 import { isValidSettingsSecretName } from "@/lib/secrets-client";
 import { AddSecret } from "./add-secret";
@@ -30,7 +29,6 @@ export function SecretsSection() {
   const enter = useSecretsStore((s) => s.enter);
   const openExport = useSecretsStore((s) => s.openExport);
   const openImport = useSecretsStore((s) => s.openImport);
-  const entered = useSecretsStore((s) => s.entered);
   const widenAgent = useSecretsStore((s) => s.widenAgent);
   const remove = useSecretsStore((s) => s.remove);
   const store = secretStoreLabelForPlatform(detectPlatform());
@@ -38,9 +36,6 @@ export function SecretsSection() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
-
-  // the entry window stored something: read the list again (the window told only names)
-  useSecretEntryDone(useCallback(() => void entered(), [entered]));
 
   async function onDelete(id: string) {
     const ok = await confirmAction(

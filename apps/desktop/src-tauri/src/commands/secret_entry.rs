@@ -7,14 +7,14 @@
 //! one also checks the calling window's label against the request it was opened for. The page the
 //! window loads (`secret-entry.html`) imports no plugin host (a test pins its import graph). The
 //! value moves from that page to where the request sends it (the keyring, or the server it is for) in
-//! `submit` and goes nowhere else; the window that asked hears `secret-entry:done` with a name and a
-//! flag, or `secret-entry:failed` with a name and a reason when the save fails after its window was
+//! `submit` and goes nowhere else; the window that asked hears `secret-entry:done` (names, never a
+//! value: `DONE_EVENT`), or `secret-entry:failed` with a name and a reason when the save fails after its window was
 //! cancelled.
 
 use super::blocking;
 use super::confirm::ConfirmPort;
 use crate::error::AppError;
-use crate::plugin_secrets::{ImportPlan, PluginSecrets};
+use crate::plugin_secrets::{Import, ImportPlan, PluginSecrets};
 use crate::secret_entry::{
     Ctx, Entries, FileDialogs, Info, Purpose, Request, Saved, Task, DONE_EVENT, FAILED_EVENT,
     LABEL_PREFIX, PAGE,
@@ -56,12 +56,13 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
     let label = Entries::new_label();
     let height = height(request.purpose.task());
     let opener = app.get_webview_window(&request.opener);
-    for stale in app.state::<Entries>().register(label.clone(), request) {
+    let entries = app.state::<Entries>();
+    for stale in entries.register(label.clone(), request) {
         if let Some(w) = app.get_webview_window(&stale) {
             let _ = w.destroy();
         }
     }
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PAGE.into()))
+    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PAGE.into()))
         .title("Writer secret")
         .inner_size(WIDTH, height)
         .resizable(false)
@@ -69,18 +70,15 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
         .maximizable(false)
         .center()
         .focused(true);
-    if let Some(parent) = opener.as_ref() {
-        builder = builder
-            .parent(parent)
-            .map_err(|e| AppError::Io(e.to_string()))?;
-    }
-    let window = match builder.build() {
-        Ok(w) => w,
-        Err(e) => {
-            app.state::<Entries>().cancel(&label);
-            return Err(AppError::Io(e.to_string()));
-        }
+    let built = match opener.as_ref() {
+        Some(parent) => builder.parent(parent).and_then(|b| b.build()),
+        None => builder.build(),
     };
+    // a request that stayed with no window would look like one that is being opened, for good
+    let window = built.map_err(|e| {
+        entries.cancel(&label);
+        AppError::Io(e.to_string())
+    })?;
     // closing the window by any means is a cancel (`Entries::cancel`)
     let handle = app.clone();
     let closing = label.clone();
@@ -89,23 +87,27 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
             handle.state::<Entries>().cancel(&closing);
         }
     });
+    // another request of the opener took its place while it was made, and found no window to close
+    if !entries.is_open(&label) {
+        let _ = window.destroy();
+    }
     Ok(())
 }
 
-/// Opens the window for an export or an import (`purpose`) that `opener` asks for. A second click
-/// shows the one it has open, with what was typed in it.
+/// Opens the window for an export or an import (`purpose`) that `opener` asks for. One it has open
+/// already, for whatever it was opened, is shown again with what was typed in it, never replaced:
+/// the opener also runs community plugins, which could ask too. One that is being opened comes.
 pub fn open_transfer<R: Runtime>(
     app: &AppHandle<R>,
     purpose: Purpose,
     opener: String,
 ) -> Result<(), AppError> {
-    let there = app
-        .state::<Entries>()
-        .open_for(&opener, purpose.task())
-        .and_then(|label| app.get_webview_window(&label));
-    match there {
+    let Some(label) = app.state::<Entries>().open_for(&opener) else {
+        return open(app, Request::transfer(purpose, opener));
+    };
+    match app.get_webview_window(&label) {
         Some(window) => window.set_focus().map_err(|e| AppError::Io(e.to_string())),
-        None => open(app, Request::transfer(purpose, opener)),
+        None => Ok(()),
     }
 }
 
@@ -273,19 +275,27 @@ async fn preview<R: Runtime>(
 }
 
 /// Imports what the preview showed, after the native confirmation when it replaces something. The
-/// window closes, and the one that asked reads its secrets again.
+/// window closes, and the one that asked reads its secrets again. A plan in the answer: the secrets
+/// changed since, nothing was written, and this is what the page has to show now.
 #[tauri::command]
-async fn import<R: Runtime>(webview: tauri::Webview<R>, app: AppHandle<R>) -> Result<(), AppError> {
+async fn import<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+) -> Result<Option<ImportPlan>, AppError> {
     let label = webview.label().to_string();
     let closing = label.clone();
     let imported = with_ctx(app.clone(), move |entries, ctx| entries.import(&label, ctx)).await?;
-    if let Some(done) = imported {
-        let (added, replaced) = (done.plan.added.len(), done.plan.replaced.len());
-        log::info!("secret entry: imported secrets (added={added}, replaced={replaced})");
-        let _ = app.emit_to(done.opener.as_str(), DONE_EVENT, &done.plan);
-        close(&app, &closing);
+    match imported {
+        (Import::Done(plan), opener) => {
+            let (added, replaced) = (plan.added.len(), plan.replaced.len());
+            log::info!("secret entry: imported secrets (added={added}, replaced={replaced})");
+            let _ = app.emit_to(opener.as_str(), DONE_EVENT, &plan);
+            close(&app, &closing);
+            Ok(None)
+        }
+        (Import::Changed(plan), _) => Ok(Some(plan)),
+        (Import::Cancelled, _) => Ok(None),
     }
-    Ok(())
 }
 
 /// The window's Cancel: nothing is stored, unless a save is already under way.
@@ -322,9 +332,92 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 #[cfg(test)]
 mod tests {
     use super::super::secret_entry_manifest::{COMMANDS, PLUGIN};
-    use super::Task;
+    use super::{open, open_transfer, Entries, Purpose, Request, Task};
+    use crate::plugin_secrets::ImportPlan;
     use serde_json::Value;
     use std::path::Path;
+
+    /// An app of the mock runtime with the windows' state, and how many windows it has.
+    fn app() -> tauri::App<tauri::test::MockRuntime> {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(Entries::default());
+        app
+    }
+
+    fn windows(app: &tauri::App<tauri::test::MockRuntime>) -> usize {
+        use tauri::Manager;
+        app.webview_windows().len()
+    }
+
+    /// A second click while the first one's window is still being made: it comes, and no other.
+    #[test]
+    fn a_window_that_is_being_opened_is_not_opened_twice() {
+        use tauri::Manager;
+        let app = app();
+        let first = Request::transfer(Purpose::Export, "main".into());
+        app.state::<Entries>()
+            .register("secret-entry-a".into(), first);
+        for purpose in [Purpose::Export, Purpose::Import] {
+            open_transfer(app.handle(), purpose, "main".into()).unwrap();
+        }
+        assert_eq!(windows(&app), 0);
+        assert!(app.state::<Entries>().is_open("secret-entry-a"));
+        // another window's click is its own
+        open_transfer(app.handle(), Purpose::Export, "w-2".into()).unwrap();
+        assert_eq!(windows(&app), 1);
+    }
+
+    /// Its request is over by the time the window is there (another one of the opener took its place):
+    /// nobody else knows of it, so it closes itself.
+    #[test]
+    fn a_window_whose_request_ended_while_it_was_made_does_not_stay() {
+        use tauri::Manager;
+        let app = app();
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = made.clone();
+        app.handle()
+            .plugin(
+                tauri::plugin::Builder::<_, ()>::new("ends-it")
+                    .on_webview_ready(move |webview| {
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        webview.state::<Entries>().cancel(webview.label());
+                    })
+                    .build(),
+            )
+            .unwrap();
+        // the app ends with its last window, and this is the only one
+        let mut passes = 0;
+        app.run_return(move |app, event| match event {
+            tauri::RunEvent::Ready => {
+                open_transfer(app, Purpose::Export, "main".into()).unwrap();
+            }
+            tauri::RunEvent::MainEventsCleared => {
+                passes += 1;
+                assert!(passes < 5, "the window stayed");
+            }
+            _ => {}
+        });
+        assert!(made.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A plugin in the opener can ask for an export or an import too: a form the person has open
+    /// stays, with what they typed.
+    #[test]
+    fn an_export_or_an_import_never_takes_the_place_of_an_open_form() {
+        use tauri::Manager;
+        let app = app();
+        let mut value = Request::transfer(Purpose::Settings, "main".into());
+        value.name = Some("JIRA_TOKEN".into());
+        open(app.handle(), value).unwrap();
+        let label = app.webview_windows().into_keys().next().unwrap();
+        for purpose in [Purpose::Export, Purpose::Import] {
+            open_transfer(app.handle(), purpose, "main".into()).unwrap();
+        }
+        assert_eq!(windows(&app), 1);
+        assert!(app.webview_windows().contains_key(&label));
+        assert!(app.state::<Entries>().is_open(&label));
+    }
 
     fn capability(rel: &str) -> Value {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -535,18 +628,26 @@ mod tests {
     #[test]
     fn the_info_the_window_is_sent_has_exactly_the_fields_of_its_typescript_type() {
         let ts = read("src/secret-entry/client.ts");
-        let body = ts
-            .split("export interface EntryInfo {")
-            .nth(1)
-            .and_then(|r| r.split("\n}").next())
-            .unwrap();
-        let mut ts_keys: Vec<String> = body
-            .lines()
-            .filter(|l| l.starts_with("  ") && !l.trim_start().starts_with(['/', '*']))
-            .filter_map(|l| l.trim().split(':').next())
-            .map(str::to_string)
-            .collect();
-        ts_keys.sort();
+        let ts_keys = |interface: &str| -> Vec<String> {
+            let body = ts
+                .split(&format!("export interface {interface} {{"))
+                .nth(1)
+                .and_then(|r| r.split("\n}").next())
+                .unwrap();
+            let mut keys: Vec<String> = body
+                .lines()
+                .filter(|l| l.starts_with("  ") && !l.trim_start().starts_with(['/', '*']))
+                .filter_map(|l| l.trim().split(':').next())
+                .map(str::to_string)
+                .collect();
+            keys.sort();
+            keys
+        };
+        let keys_of = |value: Value| -> Vec<String> {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
         let info = crate::secret_entry::Info {
             task: Task::Save,
             names: Vec::new(),
@@ -560,29 +661,28 @@ mod tests {
             server_address: None,
             replaces: false,
         };
-        let mut rust_keys: Vec<String> = serde_json::to_value(&info)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        rust_keys.sort();
-        assert_eq!(rust_keys, ts_keys);
-        // and what the opener hears: a name and a flag
+        assert_eq!(
+            keys_of(serde_json::to_value(&info).unwrap()),
+            ts_keys("EntryInfo")
+        );
+        // what an import does: names, and nothing of who may read them
+        let plan = serde_json::to_value(ImportPlan::default()).unwrap();
+        assert_eq!(keys_of(plan), ts_keys("ImportPlan"));
+        // the tasks, which pick the page's form
+        let shared = read("src/lib/secrets-client.ts");
+        let tasks = shared
+            .lines()
+            .find_map(|l| l.strip_prefix("export type SecretEntryTask = "));
+        let rust = [Task::Save, Task::Export, Task::Import]
+            .map(|task| serde_json::to_string(&task).unwrap());
+        assert_eq!(tasks.unwrap(), format!("{};", rust.join(" | ")));
+        // and what the opener hears of a saved value: a name and a flag
         let saved = serde_json::to_value(crate::secret_entry::Saved {
             name: "X".into(),
             replaced: false,
         })
         .unwrap();
-        let mut keys: Vec<&str> = saved
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort();
-        assert_eq!(keys, ["name", "replaced"]);
+        assert_eq!(keys_of(saved), ["name", "replaced"]);
         let failed = serde_json::to_value(crate::secret_entry::Failed {
             task: Task::Import,
             name: None,

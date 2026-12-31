@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { secretErrorText } from "@/lib/secrets-client";
-import type { EntryFormProps, ImportPlan } from "./client";
+import { emptyClipboard, type EntryFormProps, type ImportPlan } from "./client";
 import { EntryFrame, messageOf, useWork } from "./entry-frame";
 import { SecretField } from "./secret-field";
 
@@ -38,6 +38,13 @@ export function ImportForm({ client, onCancel }: EntryFormProps) {
     field.current?.focus();
   }
 
+  async function importAll() {
+    const changed = await client.import();
+    if (!changed) return;
+    setPlan(changed);
+    work.setProblem("The secrets changed. Check the list.");
+  }
+
   if (plan) {
     const parts = [
       ["Replaces", plan.replaced],
@@ -48,7 +55,7 @@ export function ImportForm({ client, onCancel }: EntryFormProps) {
         title="Import secrets"
         work={work}
         action="Import"
-        onAction={() => void work.run("Importing…", () => client.import(), textOf)}
+        onAction={() => void work.run("Importing…", importAll, textOf)}
         onCancel={onCancel}
       >
         <div className="names" tabIndex={0} ref={focusWhenShown}>
@@ -98,7 +105,7 @@ export function ImportForm({ client, onCancel }: EntryFormProps) {
         value={password}
         onType={setPassword}
         onEnter={() => void check()}
-        onPasted={() => void client.clearClipboard().catch(() => {})}
+        onPasted={emptyClipboard(client)}
         data-entry-password
       />
     </EntryFrame>

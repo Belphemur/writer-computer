@@ -48,13 +48,18 @@ export interface EntryClient {
   chooseFile(): Promise<string | null>;
   /** Opens the chosen file and says what importing it would do. Writes nothing. */
   preview(password: string): Promise<ImportPlan>;
-  /** Imports what the preview showed; the window closes itself. */
-  import(): Promise<void>;
+  /** Imports what the preview showed; the window closes itself. A plan: the secrets changed since,
+   *  nothing was written, and this is what an import would do now. */
+  import(): Promise<ImportPlan | null>;
   /** Empties the clipboard after a paste into the value field took what it held, so a secret
    *  copied from a password manager does not stay there for the main window (and a plugin in
    *  it) to read. The window's only clipboard permission (`clipboard-manager:allow-clear`). */
   clearClipboard(): Promise<void>;
 }
+
+/** For a field's `onPasted`: what was pasted does not stay in the clipboard. */
+export const emptyClipboard = (client: EntryClient) => () =>
+  void client.clearClipboard().catch(() => {});
 
 /** What each form of the window gets. */
 export interface EntryFormProps {

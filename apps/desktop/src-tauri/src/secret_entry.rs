@@ -34,7 +34,8 @@ pub const LABEL_PREFIX: &str = "secret-entry-";
 /// The page the window loads (its own entry point, `secret-entry.html`).
 pub const PAGE: &str = "secret-entry.html";
 
-/// The event the opener hears when a value was stored: a name and a flag, never the value.
+/// The event the opener hears when something was stored: the name and a flag of a value ([`Saved`]), or
+/// the names of an import (`ImportPlan`). Never a value.
 pub const DONE_EVENT: &str = "secret-entry:done";
 
 /// The event the opener hears when a save failed after its window was cancelled: nobody else is
@@ -190,9 +191,9 @@ struct Open {
     busy: bool,
     /// The window was cancelled or closed during the work.
     cancelled: bool,
-    /// The file an import chose, and with its password once a preview opened it.
+    /// The file an import chose, and what the page was shown of it once its password opened it.
     file: Option<Arc<[u8]>>,
-    sealed: Option<transfer::Sealed>,
+    previewed: Option<transfer::Previewed>,
 }
 
 /// The windows that are open and what each was opened for.
@@ -213,7 +214,7 @@ fn cancel_in(open: &mut HashMap<String, Open>, label: &str) {
 }
 
 /// The message a window shows when the request is gone (answered, or not its own).
-const GONE: &str = "This window is no longer asking for a value";
+const GONE: &str = "This window is no longer in use";
 
 impl Entries {
     pub fn new_label() -> String {
@@ -239,19 +240,17 @@ impl Entries {
                 busy: false,
                 cancelled: false,
                 file: None,
-                sealed: None,
+                previewed: None,
             },
         );
         stale
     }
 
-    /// The window `opener` has open for `task`, if any: a second click shows it again.
-    pub fn open_for(&self, opener: &str, task: Task) -> Option<String> {
+    /// The window `opener` has open or is opening, if any.
+    pub fn open_for(&self, opener: &str) -> Option<String> {
         let open = self.open.lock();
         open.iter()
-            .find(|(_, o)| {
-                !o.cancelled && o.request.opener == opener && o.request.purpose.task() == task
-            })
+            .find(|(_, o)| !o.cancelled && o.request.opener == opener)
             .map(|(label, _)| label.clone())
     }
 
@@ -422,7 +421,7 @@ impl Entries {
         cancel_in(&mut self.open.lock(), label);
     }
 
-    #[cfg(test)]
+    /// Is the window `label` still asked for something?
     pub fn is_open(&self, label: &str) -> bool {
         let open = self.open.lock();
         open.get(label).is_some_and(|entry| !entry.cancelled)

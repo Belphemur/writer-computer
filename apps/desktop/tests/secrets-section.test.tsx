@@ -220,15 +220,10 @@ describe("Settings > Secrets", () => {
     expect(container.innerHTML).not.toContain(">v1<");
   });
 
-  it("reads the list again when the entry window says a value was stored", async () => {
+  it("leaves the entry window's answer to the main window, which outlives this page", async () => {
     await mount();
-    expect(doneCb).not.toBeNull();
-    store.set("gamma", "g1");
-    access.set("gamma", []);
-    await act(async () => {
-      doneCb!();
-    });
-    await vi.waitFor(() => expect(container.querySelector('[data-secret="gamma"]')).not.toBeNull());
+    // `use-menu-events` calls `entered()` (tests/menu-events.test.ts): a second owner would do it twice
+    expect(doneCb).toBeNull();
   });
 
   it("replaces a value in the entry window and shows no field for it", async () => {

@@ -13,7 +13,12 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => undefined) })
 
 import codes from "@shared/secret-errors.json";
 import { SecretEntry } from "../src/secret-entry/secret-entry";
-import { tauriEntryClient, type EntryClient, type EntryInfo } from "../src/secret-entry/client";
+import {
+  tauriEntryClient,
+  type EntryClient,
+  type EntryInfo,
+  type ImportPlan,
+} from "../src/secret-entry/client";
 import { NEVER_SEES } from "../src/lib/secret-copy";
 import { importsOf, resolveSpec, sourceFiles, staticGraph, DESKTOP } from "./helpers/import-graph";
 
@@ -191,6 +196,7 @@ describe("the window", () => {
       },
       import: async () => {
         calls.imported += 1;
+        return null;
       },
       ...over,
     };
@@ -513,6 +519,80 @@ describe("the window", () => {
     expect((button("Import") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("shows what an import would do now when the secrets changed since the preview", async () => {
+    let answer: ImportPlan | null = { added: [], replaced: ["JIRA_TOKEN", "NEW_A"] };
+    await readyToImport({
+      preview: async () => ({ added: ["NEW_A"], replaced: ["JIRA_TOKEN"] }),
+      import: async () => {
+        calls.imported += 1;
+        return answer;
+      },
+    });
+    await click("Continue");
+    await click("Import");
+    expect($('[data-entry-plan="Replaces"]')?.textContent).toBe("Replaces 2JIRA_TOKENNEW_A");
+    expect($('[data-entry-plan="Adds"]')).toBeNull();
+    expect($("[data-entry-problem]")?.textContent).toBe("The secrets changed. Check the list.");
+    answer = null;
+    await click("Import");
+    expect(calls.imported).toBe(2);
+    expect($("[data-entry-problem]")).toBeNull();
+  });
+
+  it("hears Escape after a button pressed by keyboard was disabled or went away", async () => {
+    const never = () => new Promise<never>(() => {});
+    const press = async (label: string) => {
+      button(label).focus();
+      await click(label);
+      // what a browser does when the focused button is disabled
+      (document.activeElement as HTMLElement).blur();
+    };
+    const steps: (() => Promise<void>)[] = [
+      async () => {
+        await mount(INFO, { submit: never });
+        await type(input("[data-entry-value]"), VALUE);
+        await press("Save");
+      },
+      async () => {
+        await mount(EXPORT, { export: never });
+        await press("Export");
+      },
+      async () => {
+        await mount(IMPORT, { chooseFile: never });
+        await press("Choose file…");
+      },
+      async () => {
+        await readyToImport({ preview: never });
+        await press("Continue");
+      },
+      async () => {
+        await readyToImport({ import: never });
+        await click("Continue");
+        await press("Import");
+      },
+      () => mount(INFO, { info: () => Promise.reject(new Error("gone")) }),
+    ];
+    for (const [i, step] of steps.entries()) {
+      calls.cancel = 0;
+      await step();
+      expect(document.activeElement, String(i)).toBe(document.body);
+      await act(async () => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+      });
+      expect(calls.cancel, String(i)).toBe(1);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
+  it("shows the keyboard focus of the list of names, which scrolls", () => {
+    const css = readFileSync(resolve(DESKTOP, "src/secret-entry/secret-entry.css"), "utf8");
+    expect(css).toMatch(/\.names:focus-visible \{\s*outline: 2px solid var\(--focus\)/);
+    expect(css).not.toMatch(/\.names:focus[^{]*\{\s*outline: none/);
+  });
+
   it("shows slow work at once, takes no second click, and Cancel and Escape do not wait for it", async () => {
     const never = () => new Promise<never>(() => {});
     let started = 0;
@@ -568,7 +648,7 @@ describe("the window", () => {
         throw new Error("gone");
       },
     });
-    expect($("[role=alert]")?.textContent).toContain("no longer asking");
+    expect($("[role=alert]")?.textContent).toContain("no longer in use");
     await act(async () => button("Close").click());
     expect(calls.cancel).toBe(1);
   });

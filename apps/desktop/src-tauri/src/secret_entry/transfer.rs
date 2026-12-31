@@ -7,12 +7,11 @@
 //! opens it itself. The system's file dialogs are the [`FileDialogs`] seam.
 
 use super::{contained, Ctx, Entries, Failed, Open, Purpose, Task, GONE};
-use crate::plugin_secrets::{ImportPlan, PluginSecrets};
+use crate::plugin_secrets::{Import, ImportPlan, PluginSecrets, SecretValues};
 use crate::secret_confirm::{self, Confirm};
 use crate::secret_export::{self, Password};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The system's file dialogs, over the window. `None`: the person cancelled it. Each blocks until
 /// it is answered.
@@ -24,8 +23,29 @@ pub trait FileDialogs {
 /// An export and the password that opens it. It never prints.
 #[derive(Clone)]
 pub struct Sealed {
-    pub file: Arc<[u8]>,
-    pub password: Password,
+    file: Arc<[u8]>,
+    password: Password,
+    /// What is in it, once this computer opened it: its key is derived once for a window. It goes
+    /// with the window, as the password does.
+    opened: Arc<OnceLock<SecretValues>>,
+}
+
+impl Sealed {
+    fn open(&self) -> Result<&SecretValues, secret_export::Error> {
+        if let Some(secrets) = self.opened.get() {
+            return Ok(secrets);
+        }
+        let secrets = secret_export::open(&self.file, &self.password)?;
+        Ok(self.opened.get_or_init(|| secrets))
+    }
+}
+
+/// A file that opened, and what the page was shown that importing it does: what the person's yes
+/// covers.
+#[derive(Clone)]
+pub struct Previewed {
+    sealed: Sealed,
+    shown: ImportPlan,
 }
 
 /// Where the secrets of an import go.
@@ -34,9 +54,14 @@ trait Destination {
     fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String>;
     /// Asks the person before `plan` is applied, when it needs their yes.
     fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String>;
-    /// Stores every secret, or none. Refuses to replace what `agreed`, the plan of
-    /// [`Destination::confirm`], did not name.
-    fn apply(&self, sealed: &Sealed, agreed: &ImportPlan) -> Result<ImportPlan, String>;
+    /// Stores every secret, or none: nothing when `agreed`, the plan of [`Destination::confirm`],
+    /// does not cover it any more, or when it is not `wanted`, asked right before the write.
+    fn apply(
+        &self,
+        sealed: &Sealed,
+        agreed: &ImportPlan,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Import, String>;
 }
 
 /// This computer's keychain.
@@ -44,17 +69,20 @@ struct ThisComputer<'a>(&'a PluginSecrets);
 
 impl Destination for ThisComputer<'_> {
     fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String> {
-        self.0
-            .import_plan(&secret_export::open(&sealed.file, &sealed.password)?)
+        self.0.import_plan(sealed.open()?)
     }
 
     fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String> {
         secret_confirm::replace_values(confirm, &plan.replaced)
     }
 
-    fn apply(&self, sealed: &Sealed, agreed: &ImportPlan) -> Result<ImportPlan, String> {
-        let secrets = secret_export::open(&sealed.file, &sealed.password)?;
-        self.0.import(&secrets, agreed)
+    fn apply(
+        &self,
+        sealed: &Sealed,
+        agreed: &ImportPlan,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Import, String> {
+        self.0.import_secrets(sealed.open()?, agreed, wanted)
     }
 }
 
@@ -64,12 +92,6 @@ fn destination<'a>(purpose: &Purpose, ctx: &Ctx<'a>) -> Result<Box<dyn Destinati
         Purpose::Import => Ok(Box::new(ThisComputer(ctx.store))),
         _ => Err(GONE.into()),
     }
-}
-
-/// An import that is done: who asked, and what it did.
-pub struct Imported {
-    pub opener: String,
-    pub plan: ImportPlan,
 }
 
 impl Open {
@@ -91,7 +113,8 @@ impl Entries {
 
     /// Writes `names` with their values to an encrypted file, where the person says. The password
     /// and the names are judged before they are asked where. `None`: they cancelled that dialog,
-    /// or closed the window meanwhile, and nothing was written. Returns how many went out.
+    /// or closed the window before the write began, and nothing was written. Returns how many went
+    /// out.
     pub fn export(
         &self,
         label: &str,
@@ -115,7 +138,12 @@ impl Entries {
             }
             // the values as they are now, not as they were when the dialog opened
             let secrets = ctx.store.values_to_export(names)?;
-            write_file(&path, &secret_export::seal(&secrets, &password)?)?;
+            let file = secret_export::seal(&secrets, &password)?;
+            // asked again: making the key takes its time
+            if self.was_closed(label) {
+                return Ok(None);
+            }
+            write_file(&path, &file)?;
             Ok(Some(secrets.0.len()))
         });
         let settled = self.settle(label, exported, ctx, |message| {
@@ -139,7 +167,7 @@ impl Entries {
         self.end(label, false, |open| {
             if let Ok(Some((_, file))) = &mut chosen {
                 open.file = Some(file.clone());
-                open.sealed = None;
+                open.previewed = None;
             }
         })?;
         Ok(chosen?.map(|(name, _)| name))
@@ -155,43 +183,59 @@ impl Entries {
         let (purpose, sealed) = self.begin(label, |open| {
             let purpose = open.asked_to(Task::Import)?;
             let file = open.file.clone().ok_or(NO_FILE)?;
-            let password = Password::typed(password);
-            Ok((purpose, Sealed { file, password }))
+            let sealed = Sealed {
+                file,
+                password: Password::typed(password),
+                opened: Arc::default(),
+            };
+            Ok((purpose, sealed))
         })?;
         let plan = contained(NOT_IMPORTED, || {
             destination(&purpose, ctx)?.preview(&sealed)
         });
         self.end(label, false, |open| {
-            open.sealed = plan.is_ok().then_some(sealed);
+            let shown = plan.as_ref().ok().cloned();
+            open.previewed = shown.map(|shown| Previewed { sealed, shown });
         })?;
         plan
     }
 
-    /// Imports the file a preview opened, after the person's yes when it replaces something. What is
-    /// new and what is replaced is worked out again now. `None`: the window was closed while the
-    /// question was up, and nothing was written.
-    pub fn import(&self, label: &str, ctx: &Ctx<'_>) -> Result<Option<Imported>, String> {
-        let (purpose, sealed) = self.begin(label, |open| {
-            let purpose = open.asked_to(Task::Import)?;
-            Ok((purpose, open.sealed.clone().ok_or(NO_FILE)?))
+    /// Imports the file a preview opened, after the person's yes when it replaces something, and says
+    /// how it ended and who asked. What it does is worked out again now: when the page was shown less,
+    /// nothing is asked or written, and the page gets the new plan to show.
+    pub fn import(&self, label: &str, ctx: &Ctx<'_>) -> Result<(Import, String), String> {
+        let (purpose, opener, previewed) = self.begin(label, |open| {
+            let previewed = open.previewed.clone().ok_or(NO_FILE)?;
+            let opener = open.request.opener.clone();
+            Ok((open.asked_to(Task::Import)?, opener, previewed))
         })?;
-        let imported = contained(NOT_IMPORTED, || {
+        let Previewed { sealed, shown } = previewed;
+        let import = contained(NOT_IMPORTED, || {
             let to = destination(&purpose, ctx)?;
             let plan = to.preview(&sealed)?;
+            if self.was_closed(label) {
+                return Ok(Import::Cancelled);
+            }
+            if !plan.covered_by(&shown) {
+                return Ok(Import::Changed(plan));
+            }
             let answer = to.confirm(&plan, ctx.confirm);
             if self.was_closed(label) {
-                return Ok(None);
+                return Ok(Import::Cancelled);
             }
             answer?;
-            to.apply(&sealed, &plan).map(Some)
+            to.apply(&sealed, &plan, &|| !self.was_closed(label))
         });
-        let settled = self.settle(label, imported, ctx, |message| {
-            failed(Task::Import, message)
-        })?;
-        Ok(settled.map(|(plan, request)| Imported {
-            opener: request.opener,
-            plan,
-        }))
+        if let Ok(Import::Changed(plan)) = import {
+            let shown = plan.clone();
+            self.end(label, false, |open| {
+                open.previewed = Some(Previewed { sealed, shown });
+            })?;
+            return Ok((Import::Changed(plan), opener));
+        }
+        let done = import.map(|import| matches!(import, Import::Done(_)).then_some(import));
+        let settled = self.settle(label, done, ctx, |message| failed(Task::Import, message))?;
+        Ok((settled.map_or(Import::Cancelled, |(done, _)| done), opener))
     }
 }
 
@@ -218,14 +262,10 @@ fn write_file(path: &Path, file: &str) -> Result<(), String> {
     })
 }
 
-/// The name and the bytes of the export at `path`, no more of them than one can have.
+/// The name and the bytes of the export at `path`, no more of them than one can have. No error
+/// carries the path.
 fn read_file(path: &Path) -> Result<(String, Arc<[u8]>), String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| {
-            file.take(secret_export::MAX_FILE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-        })
+    let bytes = crate::open_folder::read_picked(path, secret_export::MAX_FILE_BYTES as u64)
         .map_err(|e| format!("Writer could not read the file: {e}"))?;
     secret_export::check(&bytes)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();

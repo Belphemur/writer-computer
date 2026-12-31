@@ -29,7 +29,7 @@ export function useWork() {
 }
 
 /** What every form of the window has: a title, what went wrong, Cancel and one confirming button.
- *  Cancel and Escape never wait for work under way. */
+ *  Cancel never waits for work under way (nor does Escape, which the window itself hears). */
 export function EntryFrame({
   title,
   work,
@@ -49,14 +49,7 @@ export function EntryFrame({
   children: ReactNode;
 }) {
   return (
-    // focusable, so Escape is heard after a click beside the fields
-    <main
-      className="entry"
-      tabIndex={-1}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") onCancel();
-      }}
-    >
+    <main className="entry">
       <h1>{title}</h1>
       {children}
       {work.problem && (

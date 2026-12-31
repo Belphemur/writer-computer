@@ -7,8 +7,8 @@ import codes from "@shared/secret-errors.json";
 import rules from "@shared/secret-rules.json";
 import { errorMessage } from "@/lib/error-message";
 
-/** The event the secret-entry window's opener hears when a value was stored (`secret_entry.rs`
- *  `DONE_EVENT`): a name and a flag. */
+/** The event the secret-entry window's opener hears when something was stored (`secret_entry.rs`
+ *  `DONE_EVENT`): the name and a flag of a value, or the names of an import. Never a value. */
 export const SECRET_ENTRY_DONE = "secret-entry:done";
 
 /** What the secret-entry window does (Rust `Task`). */
@@ -131,7 +131,7 @@ export interface SecretsClient {
   /** Opens the same window to export secrets to an encrypted file: the names, the password and the
    *  file are chosen there. */
   openExport(): Promise<void>;
-  /** Opens it to import such a file; `onEntryDone` hears when the secrets are stored. */
+  /** Opens it to import such a file; `SECRET_ENTRY_DONE` says when the secrets are stored. */
   openImport(): Promise<void>;
   /** Makes the agent's use of `id` cover every project (asks in a native dialog). */
   widenAgent(id: string): Promise<void>;

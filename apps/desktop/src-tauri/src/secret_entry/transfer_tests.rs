@@ -18,7 +18,7 @@ type During = Box<dyn Fn(&World) + Send + Sync>;
 struct World {
     store: PluginSecrets,
     kc: Flaky,
-    entries: Entries,
+    entries: Arc<Entries>,
     dir: tempfile::TempDir,
     yes: bool,
     /// The file name the file dialogs answer with; `None` cancels them.
@@ -35,7 +35,7 @@ impl World {
         World {
             store: PluginSecrets::new(Box::new(kc.clone())),
             kc,
-            entries: Entries::default(),
+            entries: Arc::default(),
             dir: tempfile::tempdir().unwrap(),
             yes: true,
             path: Mutex::new(Some("mine.writer-secrets".into())),
@@ -94,8 +94,32 @@ impl World {
         self.with(|ctx| self.entries.preview(W, password, ctx))
     }
 
-    fn import(&self) -> Result<Option<Imported>, String> {
-        self.with(|ctx| self.entries.import(W, ctx))
+    fn import(&self) -> Result<Import, String> {
+        let (import, opener) = self.with(|ctx| self.entries.import(W, ctx))?;
+        assert_eq!(opener, "main");
+        Ok(import)
+    }
+
+    /// What an import that went through did.
+    fn imported(&self) -> ImportPlan {
+        match self.import() {
+            Ok(Import::Done(plan)) => plan,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The new plan of an import that was refused because the secrets changed.
+    fn changed(&self) -> ImportPlan {
+        match self.import() {
+            Ok(Import::Changed(plan)) => plan,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The window is closed while the next key is derived.
+    fn closes_while_a_key_is_made(&self) {
+        let entries = self.entries.clone();
+        secret_export::MEANWHILE.set(Some(Box::new(move || entries.cancel(W))));
     }
 
     fn file(&self) -> PathBuf {
@@ -104,6 +128,11 @@ impl World {
 
     fn document(&self) -> String {
         self.kc.inner.documents().concat()
+    }
+
+    fn values(&self) -> std::collections::BTreeMap<String, String> {
+        let names = self.store.list_ids().unwrap();
+        self.store.values_to_export(&names).unwrap().0
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -284,7 +313,7 @@ fn a_window_closed_while_a_dialog_is_up_writes_nothing() {
         w.previewed();
         w.while_a_dialog_is_up(|w| w.entries.cancel(W));
         let before = w.document();
-        assert!(w.import().unwrap().is_none());
+        assert_eq!(w.import().unwrap(), Import::Cancelled);
         assert_eq!(w.asked.lock().len(), 1);
         assert_eq!(w.document(), before);
         assert!(w.told.lock().is_empty() && !w.entries.is_open(W));
@@ -305,8 +334,7 @@ fn an_import_previews_asks_and_replaces_in_one_write() {
     assert_eq!(plan.added, ["NEW_A"]);
     assert_eq!(w.document(), before, "a preview writes nothing");
     assert!(w.asked.lock().is_empty());
-    let done = w.import().unwrap().unwrap();
-    assert_eq!((done.opener.as_str(), &done.plan), ("main", &plan));
+    assert_eq!(w.imported(), plan);
     assert_eq!(*w.asked.lock(), ["Replace the values of 2 secrets?"]);
     assert_eq!(*w.kc.sets.lock(), writes + 1);
     assert!(!w.entries.is_open(W));
@@ -330,7 +358,7 @@ fn an_import_of_new_secrets_only_asks_nothing() {
     let w = World::with_secrets();
     w.has_export_of(&[("NEW_A", "from-the-file")]);
     assert!(w.previewed().replaced.is_empty());
-    assert_eq!(w.import().unwrap().unwrap().plan.added, ["NEW_A"]);
+    assert_eq!(w.imported().added, ["NEW_A"]);
     assert!(w.asked.lock().is_empty());
 }
 
@@ -341,12 +369,12 @@ fn a_declined_import_changes_nothing_and_can_be_tried_again() {
     w.has_export_of(&[("OTHER", "from-the-file")]);
     w.previewed();
     let before = w.document();
-    let declined = w.import().err().unwrap();
+    let declined = w.import().unwrap_err();
     assert_eq!(declined, secret_confirm::DECLINED);
     assert_eq!(w.document(), before);
     assert!(w.entries.is_open(W) && w.told.lock().is_empty());
     w.yes = true;
-    assert_eq!(w.import().unwrap().unwrap().plan.replaced, ["OTHER"]);
+    assert_eq!(w.imported().replaced, ["OTHER"]);
 }
 
 /// Deleted between the preview and the yes: the yes still imports it, as a new one.
@@ -356,12 +384,11 @@ fn what_is_new_is_worked_out_again_when_the_person_says_yes() {
     w.has_export_of(&[("OTHER", "from-the-file")]);
     assert_eq!(w.previewed().replaced, ["OTHER"]);
     w.while_a_dialog_is_up(|w| w.store.user_delete("OTHER").unwrap());
-    let done = w.import().unwrap().unwrap();
-    assert_eq!(done.plan.added, ["OTHER"]);
+    assert_eq!(w.imported().added, ["OTHER"]);
 }
 
 /// The other way round: a name that came while the question was up was not in it, so its value and
-/// its reader are not joined. The next click asks about it too.
+/// its reader are not joined. The page is given the new plan, and the next click asks about it too.
 #[test]
 fn a_secret_that_came_while_the_person_was_asked_is_not_replaced() {
     let w = World::with_secrets();
@@ -370,16 +397,14 @@ fn a_secret_that_came_while_the_person_was_asked_is_not_replaced() {
         ("late-key", "from-the-file-2"),
     ]);
     assert_eq!(w.previewed().added, ["late-key"]);
+    let before = w.values();
     w.while_a_dialog_is_up(|w| w.store.set("late-key", "a-plugins").unwrap());
-    let refused = w.import().err().unwrap();
-    assert_eq!(refused, "The secrets changed. Try again.");
-    let names = ["late-key".to_string(), "OTHER".to_string()];
-    let values = w.store.values_to_export(&names).unwrap().0;
+    assert_eq!(w.changed().replaced, ["OTHER", "late-key"]);
+    let values = w.values();
     assert_eq!(values["late-key"], "a-plugins");
-    assert_eq!(values["OTHER"], "other-value", "nothing of it");
-    assert!(w.entries.is_open(W));
-    let done = w.import().unwrap().unwrap();
-    assert_eq!(done.plan.replaced, ["OTHER", "late-key"]);
+    assert_eq!(values["OTHER"], before["OTHER"], "nothing of it");
+    assert!(w.entries.is_open(W) && w.told.lock().is_empty());
+    assert_eq!(w.imported().replaced, ["OTHER", "late-key"]);
     assert_eq!(
         *w.asked.lock(),
         [
@@ -389,16 +414,48 @@ fn a_secret_that_came_while_the_person_was_asked_is_not_replaced() {
     );
 }
 
-/// All of it was new in the preview, and is not when Import is pressed: now it asks.
+/// The page still says "Adds late-key, no access" when Import is pressed, and a plugin made the
+/// name since: nothing is asked, as a count would not say it, and nothing is written.
 #[test]
-fn a_secret_that_came_after_the_preview_is_asked_about() {
+fn a_secret_that_came_after_the_preview_is_shown_before_it_is_asked_about() {
     let mut w = World::with_secrets();
-    w.yes = false;
-    w.has_export_of(&[("late-key", "from-the-file")]);
-    assert!(w.previewed().replaced.is_empty());
+    w.has_export_of(&[
+        ("OTHER", "from-the-file-1"),
+        ("late-key", "from-the-file-2"),
+    ]);
+    let shown = w.previewed();
+    assert_eq!(
+        (shown.added, shown.replaced),
+        (vec!["late-key".into()], vec!["OTHER".into()])
+    );
     w.store.set("late-key", "a-plugins").unwrap();
-    assert_eq!(w.import().err().unwrap(), secret_confirm::DECLINED);
-    assert_eq!(*w.asked.lock(), ["Replace the value of \"late-key\"?"]);
+    let before = w.document();
+    let now = w.changed();
+    assert_eq!(now.replaced, ["OTHER", "late-key"]);
+    assert!(now.added.is_empty());
+    assert!(w.asked.lock().is_empty());
+    assert_eq!(w.document(), before);
+    // shown now: the next press asks, and a no is a no
+    w.yes = false;
+    assert_eq!(w.import().unwrap_err(), secret_confirm::DECLINED);
+    assert_eq!(*w.asked.lock(), ["Replace the values of 2 secrets?"]);
+    assert_eq!(w.document(), before);
+}
+
+/// Deleted and made again by a plugin while the question was up: the name is the same, but the
+/// plugin reads it now.
+#[test]
+fn a_secret_a_plugin_made_again_while_the_person_was_asked_is_not_replaced() {
+    let w = World::new();
+    w.store.user_set("hand-made", SENTINEL).unwrap();
+    w.has_export_of(&[("hand-made", "from-the-file")]);
+    assert_eq!(w.previewed().replaced, ["hand-made"]);
+    w.while_a_dialog_is_up(|w| {
+        w.store.user_delete("hand-made").unwrap();
+        w.store.set("hand-made", "a-plugins").unwrap();
+    });
+    assert_eq!(w.changed().replaced, ["hand-made"]);
+    assert_eq!(w.values()["hand-made"], "a-plugins");
 }
 
 #[test]
@@ -423,7 +480,7 @@ fn a_wrong_password_or_file_is_refused_and_the_window_goes_on_asking() {
         "Wrong password or damaged file"
     );
     // nothing was opened, so there is nothing to import
-    assert_eq!(w.import().err().unwrap(), NO_FILE);
+    assert_eq!(w.import().unwrap_err(), NO_FILE);
     // a cancelled dialog keeps the file chosen before
     *w.path.lock() = None;
     assert_eq!(w.entries.choose_file(W, &w).unwrap(), None);
@@ -481,11 +538,11 @@ fn a_locked_keychain_keeps_the_window_and_what_was_there() {
     w.previewed();
     let before = w.document();
     *w.kc.fail_set.lock() = Some("keychain locked".into());
-    assert_eq!(w.import().err().unwrap(), "keychain locked");
+    assert_eq!(w.import().unwrap_err(), "keychain locked");
     assert_eq!(w.document(), before);
     assert!(w.entries.is_open(W));
     *w.kc.fail_set.lock() = None;
-    w.import().unwrap().unwrap();
+    w.imported();
 }
 
 /// Each window does what it was opened for, and no other window does it for it.
@@ -513,18 +570,131 @@ fn a_window_does_only_what_it_was_opened_for() {
     assert_eq!(w.document(), before);
 }
 
-/// A second click on Export… or Import… shows the window that is there.
+/// A click on Export… or Import… shows the window that is there.
 #[test]
-fn the_window_an_opener_has_open_for_a_task_is_found_again() {
+fn the_window_an_opener_has_open_is_found_again() {
     let w = World::new();
-    assert_eq!(w.entries.open_for("main", Task::Export), None);
+    assert_eq!(w.entries.open_for("main"), None);
     w.open(Purpose::Export);
-    let found = |opener, task| w.entries.open_for(opener, task);
-    assert_eq!(found("main", Task::Export).as_deref(), Some(W));
-    assert_eq!(found("main", Task::Import), None);
-    assert_eq!(found("w-2", Task::Export), None);
+    assert_eq!(w.entries.open_for("main").as_deref(), Some(W));
+    assert_eq!(w.entries.open_for("w-2"), None);
     w.entries.cancel(W);
-    assert_eq!(found("main", Task::Export), None);
+    assert_eq!(w.entries.open_for("main"), None);
+}
+
+/// The key of an import is derived for the preview and not again: the import reads what it opened.
+#[test]
+fn one_import_derives_one_key() {
+    let w = World::with_secrets();
+    w.has_export_of(&[("OTHER", "from-the-file")]);
+    w.previewed();
+    let again = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = again.clone();
+    secret_export::MEANWHILE.set(Some(Box::new(move || seen.set(true))));
+    w.imported();
+    assert!(!again.get());
+    secret_export::MEANWHILE.take();
+}
+
+/// Making the key takes its time, and the write comes after it: a window closed meanwhile writes
+/// nothing.
+#[test]
+fn a_window_closed_while_the_file_is_encrypted_writes_nothing() {
+    let w = World::with_secrets();
+    w.open(Purpose::Export);
+    w.closes_while_a_key_is_made();
+    assert_eq!(w.export(&["OTHER"], PASSWORD, PASSWORD).unwrap(), None);
+    assert!(w.files().is_empty() && w.told.lock().is_empty());
+    assert!(!w.entries.is_open(W));
+}
+
+/// The keychain can take its time too: closed while an import looks at what is there, it asks
+/// nothing, and it writes nothing where there is nothing to ask.
+#[test]
+fn a_window_closed_while_the_import_is_prepared_asks_and_writes_nothing() {
+    /// Closes the window when the store is read.
+    struct Closing(Flaky, Arc<Entries>);
+    impl crate::plugin_secrets::SecretBackend for Closing {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            self.1.cancel(W);
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, value: &str) -> Result<(), String> {
+            self.0.set(account, value)
+        }
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.0.delete(account)
+        }
+    }
+    for name in ["OTHER", "NEW_A"] {
+        let w = World::with_secrets();
+        w.has_export_of(&[(name, "from-the-file")]);
+        w.previewed();
+        let before = w.document();
+        let store = PluginSecrets::new(Box::new(Closing(w.kc.clone(), w.entries.clone())));
+        let import = w.with(|ctx| {
+            let ctx = Ctx {
+                store: &store,
+                ..*ctx
+            };
+            w.entries.import(W, &ctx).unwrap().0
+        });
+        assert_eq!(import, Import::Cancelled, "{name}");
+        assert!(w.asked.lock().is_empty() && w.told.lock().is_empty());
+        assert_eq!(w.document(), before);
+    }
+}
+
+/// A pipe somebody put where the file was is refused at once: nobody writes in it.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_refused_and_not_waited_on() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("mine.writer-secrets");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a path we own
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tell.send(read_file(&pipe).map(|(name, _)| name)));
+    let read = told.recv_timeout(std::time::Duration::from_secs(5));
+    let error = read.expect("it waits for a writer").unwrap_err();
+    assert_eq!(error, "Writer could not read the file: not a regular file");
+}
+
+/// The person's own link to a file is followed.
+#[cfg(unix)]
+#[test]
+fn a_link_the_person_picks_leads_to_its_file() {
+    let w = World::with_secrets();
+    w.has_export_of(&[("OTHER", "from-the-file")]);
+    std::os::unix::fs::symlink(w.file(), w.dir.path().join("link")).unwrap();
+    assert_eq!(read_file(&w.dir.path().join("link")).unwrap().0, "link");
+}
+
+/// No value and no password reaches the log or a file beside the export, and the export holds
+/// neither as it is.
+#[test]
+fn an_export_and_an_import_leave_no_value_in_the_log_or_beside_the_file() {
+    let lines = crate::git::log_tests::logged(|| {
+        log::warn!("this log is read");
+        let w = World::with_secrets();
+        w.open(Purpose::Export);
+        w.export(&["JIRA_TOKEN"], PASSWORD, PASSWORD).unwrap();
+        w.open(Purpose::Import);
+        w.entries.choose_file(W, &w).unwrap();
+        assert!(w.preview("another password").is_err());
+        w.preview(PASSWORD).unwrap();
+        w.imported();
+        assert_eq!(w.files(), [w.file()]);
+        let file = std::fs::read_to_string(w.file()).unwrap();
+        assert!(!file.contains(SENTINEL) && !file.contains(PASSWORD));
+    });
+    let log = serde_json::to_string(&lines).unwrap();
+    assert!(log.contains("this log is read"));
+    for hidden in [SENTINEL, PASSWORD, "another password", "JIRA_TOKEN"] {
+        assert!(!log.contains(hidden), "{hidden}");
+    }
 }
 
 /// Only a person in this window exports or imports: no `writer` command, tool, socket command, room
@@ -542,7 +712,7 @@ fn nothing_but_this_window_exports_or_imports() {
     let flow = "secret_entry/transfer.rs";
     assert_eq!(naming(&["secret_export::"]), [flow]);
     assert_eq!(
-        naming(&["values_to_export(", "import_plan("]),
+        naming(&["values_to_export(", "import_plan(", "import_secrets("]),
         ["plugin_secrets.rs", flow]
     );
     assert_eq!(
