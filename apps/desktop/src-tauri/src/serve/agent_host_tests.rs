@@ -370,6 +370,20 @@ fn a_chat_of_the_host_starts_with_the_bundle_the_guidance_and_the_agents_own_fol
     );
 }
 
+/// The image's check runs the launcher and starts no chat, so it is made with the feature.
+#[test]
+fn the_launcher_is_there_before_the_first_chat() {
+    let s = Served::over(true, |_| {});
+    let identity = FeatureHost::spawn_identity(&s.host).unwrap();
+    let folder = crate::agent::cli_launcher::folder(Some(&identity), &s.data);
+    assert!(folder.starts_with(&identity.shared_dir));
+    let launcher = folder.join(crate::agent::cli_launcher::LAUNCHER_NAME);
+    assert_eq!(
+        std::fs::read_link(launcher).unwrap(),
+        std::env::current_exe().unwrap()
+    );
+}
+
 /// The agent's settings are in the host's schema: what is not set is the schema's default, and a
 /// list written as one line in the config file is a list, before and after the host writes the
 /// file itself, in the host and in what its agents read.

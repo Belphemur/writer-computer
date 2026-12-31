@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Server: the server image includes uv and the latest Python, so scripts on a server can use packages, and an SSH client.
+- Server: the server image includes uv, the latest Python and an SSH client. Writer's Python tool and skill scripts do not run on the image yet: every run is refused, because the image runs the agent as a separate user and Writer cannot yet copy a script's results back safely between the two. With `writer serve` outside the image, Python runs that need no approval work where a sandbox and Python are installed.
+- Writer server: chats can run on OpenCode, with the server's own OpenCode model, effort and permission settings. With no model chosen, a chat takes the first one that is switched on. OpenCode on a server can search and edit notes with Writer's tools, but cannot yet run Python, use secrets or the chat's temp storage, or work with skills through Writer. The Docker image does not read an `opencode.json` placed on the server, and no models are listed while the server's agent is switched off.
+- Writer server: Claude chats on a server get Writer's skills and the skills of the vault and its projects, and can list them. With `agent.skills.auto-create` set to `automatic` in the server's settings, the agent can also create skills and change the ones it made, unless the change needs your approval (a new secret, a home folder, network access). With the default, `suggest`, creating and changing skills is refused, because a server cannot show an approval card yet.
+- Agent (Python): Python scripts with network access find their certificates again when Homebrew's Python uses OpenSSL 4 (macOS).
 - Writer server: an agent's `writer` commands follow the server's settings and feature switches, and refuse to run when those cannot be read. Files larger than 20 MiB are not read by a server's commands.
 - Writer server: agents on a server can now use bases, charts, Dataview queries, drawings, icons, lint, spelling and tasks; drawing an image still needs the desktop app.
 - Agent (Python): Python runs no longer say that a process could not be stopped when another program on the Mac has more than a thousand open files.

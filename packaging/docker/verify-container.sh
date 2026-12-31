@@ -101,7 +101,7 @@ assert_agent_reports() {
     [ "$(agent_field "$line" eacces)" = "EACCES" ] ||
       fail "$name /data/writer probe returned '$(agent_field "$line" eacces)', expected EACCES"
     [ "$(agent_field "$line" launcher)" = "ok" ] ||
-      fail "$name could not execute /data/agents/bin/writer"
+      fail "$name could not execute $LAUNCHER"
     [ "$(agent_field "$line" skills)" = "ok" ] ||
       fail "$name could not read a SKILL.md under /data/agents/skills"
     [ "$(agent_field "$line" git)" = "ok" ] ||
@@ -119,6 +119,10 @@ assert_agent_reports() {
     fail "Claude's probe never received the stored token"
   ok "agent probes: identity, capabilities, setuid refusal, EACCES, launcher/skills, token scope"
 }
+
+# The `writer` command Writer gives its agents (`cli_launcher::folder`): a link the host makes in the
+# folder they read and never write. The one in /data/agents/bin is the agents' own (entrypoint.sh).
+LAUNCHER=/data/agents/shared/bin/writer
 
 # The launcher, skills and Git probe the fake agent CLIs run inside the container, and --self-check
 # exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>
@@ -262,7 +266,7 @@ assert_zone() {
 
 # The head of every fake agent CLI: `probe <name>` appends one line of what this spawn is and may do.
 fake_head() {
-  printf '#!/bin/sh\n%s\n' "$PROBE_FN"
+  printf '#!/bin/sh\nLAUNCHER=%s\n%s\n' "$LAUNCHER" "$PROBE_FN"
   cat <<'PROBE'
 LOG=/data/vault/agent-probe.log
 status_field() { sed -n "s/^$1:[[:space:]]*//p" /proc/self/status; }
@@ -284,7 +288,7 @@ except PermissionError:
     print("EACCES")
 except Exception:
     print("ERR")' 2>/dev/null)
-  probe_agent_artifacts /data/agents/bin/writer /data/agents/skills /data/vault
+  probe_agent_artifacts "$LAUNCHER" /data/agents/skills /data/vault
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
   printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s setuid=%s eacces=%s launcher=%s skills=%s git=%s claude_token=%s\n' \
@@ -673,6 +677,36 @@ wait_healthy() {
   done
 }
 
+# The host's launcher, as it is made and again after the entrypoint went over the folder: a link of
+# the host's in a folder of the host's, to a program of root's, that the agent runs and cannot change.
+assert_launcher() {
+  tries=0
+  until agent_exec "$LAUNCHER" --version >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 30 ]; then
+      host_exec ls -la "$(dirname "$LAUNCHER")" >&2 || true
+      fail "$LAUNCHER could not be executed by writer-agent"
+    fi
+    sleep 1
+  done
+  [ "$(agent_exec "$LAUNCHER" --version)" = "$(host_exec writer --version)" ] ||
+    fail "$LAUNCHER is not the host's own version"
+  launcher_dir=$(host_exec stat -c '%F %u %g %a' "$(dirname "$LAUNCHER")")
+  [ "$launcher_dir" = "directory 1001 1000 750" ] || fail "the launcher's folder is '$launcher_dir'"
+  launcher_link=$(host_exec stat -c '%F %u %g' "$LAUNCHER")
+  [ "$launcher_link" = "symbolic link 1001 1000" ] || fail "the launcher is '$launcher_link'"
+  launcher_target=$(host_exec readlink -f "$LAUNCHER")
+  [ "$launcher_target" = /usr/local/bin/writer-desktop ] || fail "the launcher leads to '$launcher_target'"
+  launcher_program=$(host_exec stat -c '%u %g %a' "$launcher_target")
+  [ "$launcher_program" = "0 0 755" ] || fail "the launcher's program is '$launcher_program'"
+  for change in "rm -f $LAUNCHER" "ln -sfn /bin/true $LAUNCHER" "mv $LAUNCHER $LAUNCHER.old" \
+    "echo x > $LAUNCHER" "echo x > $(dirname "$LAUNCHER")/new" "chmod 0777 $(dirname "$LAUNCHER")"; do
+    if agent_exec sh -c "$change" 2>/dev/null; then
+      fail "writer-agent could change the launcher: $change"
+    fi
+  done
+}
+
 host_exec() {
   docker exec --user writer-host:writer-agent "$container" "$@"
 }
@@ -734,10 +768,9 @@ until agent_exec sh -c 'f=$(find /data/agents/skills -name SKILL.md -print -quit
   if [ "$tries" -ge 30 ]; then fail "the skills bundle never became readable by writer-agent"; fi
   sleep 1
 done
-agent_exec /data/agents/bin/writer --version >/dev/null ||
-  fail "/data/agents/bin/writer could not be executed by writer-agent"
+assert_launcher
 assert_skills_modes /data/agents/skills host_exec
-ok "agent can read a bundled SKILL.md and execute /data/agents/bin/writer (skills 0755/0644)"
+ok "agent can read a bundled SKILL.md and run $LAUNCHER, and changes neither (skills 0755/0644)"
 
 # 5b. What the host writes in the shared folder, the agent reads and cannot change.
 host_exec sh -c 'umask 0027 && echo rules > /data/agents/shared/verify.json'
@@ -1111,13 +1144,15 @@ until host_exec sh -c "[ ! -d /proc/$hang_pid ]"; do
 done
 ok "a hanging agent CLI is killed through the agent-uid helper and host.info returns"
 
-# 9c. A folder the agent put in the launcher's place is replaced at the next start (`docker restart`
-# keeps /data/agents, the recreate below does not).
+# 9c. A start over a used /data/agents (`docker restart` keeps it, the recreate below does not): the
+# entrypoint sets the owners and modes in it again and the launcher is as it was, and a folder the
+# agent put in the place of its own `writer` link is replaced.
 agent_exec sh -c 'rm -f /data/agents/bin/writer && mkdir -p /data/agents/bin/writer/writer'
 docker restart "$container" >/dev/null
 wait_healthy
-agent_exec /data/agents/bin/writer --version >/dev/null || fail "the launcher was not restored"
-ok "the launcher is restored over a folder"
+assert_launcher
+agent_exec /data/agents/bin/writer --version >/dev/null || fail "the agent's own writer link was not restored"
+ok "a restart keeps the launcher and restores the agent's own link over a folder"
 
 # 10. Identity is stable across a container recreate with the same volumes and hostname.
 device_id=$(host_exec cat /data/writer/device-id | first_line)

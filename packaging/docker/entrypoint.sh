@@ -78,8 +78,9 @@ find /data/agents/skills -type f -exec chmod 0644 {} +
 install -d -o writer-host -g writer-agent -m 0750 /data/agents/shared
 chown -R writer-host:writer-agent /data/agents/shared
 chmod -R u=rwX,g=rX,o= /data/agents/shared
-# bin belongs to writer-agent, which may have put a folder in the launcher's place: `ln -sfn` would
-# link inside it. `rm -rf` never follows a link.
+# The agent's own `writer`, for a shell Writer did not start; the launcher Writer gives its agents is
+# the host's, in shared/bin (`cli_launcher::folder`). bin belongs to writer-agent, which may have put
+# a folder in the link's place: `ln -sfn` would link inside it. `rm -rf` never follows a link.
 rm -rf /data/agents/bin/writer
 ln -sfn /usr/local/bin/writer /data/agents/bin/writer
 chown -h writer-agent:writer-agent /data/agents/bin/writer
