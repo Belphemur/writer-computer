@@ -26,6 +26,8 @@ struct State {
     to_device: Vec<(String, String, String)>,
     /// Sync answers waiting for the bot.
     syncs: VecDeque<Value>,
+    /// `(event id, event type, content)` of every message sent to a room.
+    sent: Vec<(String, String, Value)>,
     members: Vec<Value>,
     lose_create: bool,
     slow_syncs: std::time::Duration,
@@ -113,6 +115,21 @@ impl TestApi {
 
     pub fn queue_sync(&self, answer: Value) {
         self.state.lock().syncs.push_back(answer);
+    }
+
+    pub fn last_sent(&self) -> String {
+        self.state.lock().sent.last().unwrap().0.clone()
+    }
+
+    /// A sync answer with the message `id` that `sender` sent to `room`, as it was sent.
+    pub fn timeline(&self, room: &str, sender: &str, id: &str) -> Value {
+        let state = self.state.lock();
+        let (_, kind, content) = state.sent.iter().find(|(at, ..)| at == id).unwrap();
+        json!({"rooms": {"join": {room: {"timeline": {
+            "events": [{"type": kind, "sender": sender, "content": content, "event_id": id,
+                "origin_server_ts": 2}],
+            "limited": false, "prev_batch": "p",
+        }}}}})
     }
 
     pub fn set_members(&self, members: Vec<Value>) {
@@ -303,7 +320,10 @@ fn reply(
         }
         json!({"chunk": members})
     } else if has("send") {
-        json!({"event_id": format!("$sent{}", s.requests.len())})
+        let id = format!("$sent{}", s.requests.len());
+        let kind = parts[parts.len() - 2].to_string();
+        s.sent.push((id.clone(), kind, body.clone()));
+        json!({"event_id": id})
     } else if has("createRoom") {
         if s.lose_create {
             return None;

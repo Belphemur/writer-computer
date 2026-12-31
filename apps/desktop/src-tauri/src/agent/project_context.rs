@@ -2192,7 +2192,8 @@ mod tests {
         audit_dir(d.path(), "Projects/P", mode, old).unwrap()
     }
 
-    /// On a host the agent can make this link, and the prompt is built by the host's own user.
+    /// On a host the agent can make this link, and the prompt is built by the host, which reads
+    /// more than the agent may.
     #[cfg(unix)]
     #[test]
     fn instructions_that_lead_out_of_the_vault_are_named_and_never_read() {

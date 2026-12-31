@@ -330,6 +330,10 @@ impl Folder {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultCopy {
+    /// The title of a card of a run that writes to the vault.
+    pub card_title: String,
+    /// What "Allow for this chat" reaches on the shell route, when the run uses secrets.
+    pub shell_chat_note: String,
     /// The row of a run that reads the whole vault and can send data out, as a [`Folder`] key.
     pub whole_vault_row: String,
     /// What the card and the dialog say for it.

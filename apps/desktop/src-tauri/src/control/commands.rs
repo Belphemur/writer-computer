@@ -2,7 +2,7 @@
 //! commands adapted by `ipc::registry::Adapted<T>` over the one `Call`/`Ctx` context, never the
 //! local IPC/CLI registry.
 //!
-//! Rows implemented here: `host.info`, `vault.info`, `logs.tail`, `devices.list` /
+//! Rows implemented here: `host.info`, `host.accept`, `vault.info`, `logs.tail`, `devices.list` /
 //! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
 //! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
@@ -16,10 +16,11 @@
 use super::devices;
 use super::identity;
 use super::protocol::{
-    ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView,
-    ControlArgs, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs,
-    GitSetupArgs, HostGitStatus, OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs,
-    OwnershipTakeCancelArgs, OwnershipTakeCancelReply, OwnershipTakeReply,
+    ChatActionArgs, ChatActionReply, ChatCardAnswerArgs, ChatCardAnswerReply, ChatCardArgs,
+    ChatCardReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView, ControlArgs, FollowSnapshot,
+    FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs, GitSetupArgs, HostGitStatus,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
+    OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -50,7 +51,11 @@ pub struct ControlHost {
     data_dir: PathBuf,
     vault: PathBuf,
     ask_hub: Arc<std::sync::OnceLock<Arc<crate::control::server::AskHub>>>,
+    /// What this server does when a desktop says that it keeps it (`host.accept`).
+    on_accepted: Arc<std::sync::OnceLock<OnAccepted>>,
 }
+
+type OnAccepted = Box<dyn Fn() + Send + Sync>;
 
 impl ControlHost {
     /// [`ControlHost::over`] for the tests of the gateway and the server feature, which pass no names.
@@ -70,6 +75,7 @@ impl ControlHost {
             data_dir,
             vault,
             ask_hub: Arc::new(std::sync::OnceLock::new()),
+            on_accepted: Arc::default(),
         }
     }
 
@@ -82,6 +88,11 @@ impl ControlHost {
 
     pub fn set_ask_hub(&self, hub: Arc<crate::control::server::AskHub>) {
         let _ = self.ask_hub.set(hub);
+    }
+
+    /// `then` runs at each `host.accept`, never because a desktop connected.
+    pub fn when_accepted(&self, then: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_accepted.set(Box::new(then));
     }
 
     pub fn data_dir_path(&self) -> &Path {
@@ -154,6 +165,12 @@ impl IpcHost for ControlHost {
 
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.clone())
+    }
+
+    fn accepted(&self) {
+        if let Some(then) = self.on_accepted.get() {
+            then();
+        }
     }
 
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
@@ -270,8 +287,9 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 31] = [
+static TABLE: [&'static dyn Endpoint; 34] = [
     &HOST_INFO,
+    &HOST_ACCEPT,
     &VAULT_INFO,
     &LOGS_TAIL,
     &DEVICES_LIST,
@@ -299,6 +317,8 @@ static TABLE: [&'static dyn Endpoint; 31] = [
     &FOLLOW_UNSUBSCRIBE,
     &CHAT_READ,
     &CHAT_ACTION,
+    &CHAT_CARD_VIEW,
+    &CHAT_CARD_ANSWER,
     &OWNERSHIP_TAKE,
     &OWNERSHIP_TAKE_CANCEL,
     &OWNERSHIP_GIVE,
@@ -341,6 +361,10 @@ pub struct HostInfo {
     pub gateway: GatewayStatus,
     #[serde(default)]
     pub paired_devices: usize,
+    /// How the agents here are kept from the secrets, in words to show
+    /// (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
+    #[serde(default)]
+    pub confinement: Option<String>,
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -379,7 +403,7 @@ impl Rpc for HostInfoCmd {
             }
             let recovery = ctx.host.feature_recovery();
             blocking(move || {
-                let identity = identity::load(&data_dir).map_err(|e| {
+                let identity = identity::load_public(&data_dir).map_err(|e| {
                     IpcError::new(
                         ErrorCode::Internal,
                         format!("the control identity is unavailable ({e})"),
@@ -421,6 +445,10 @@ impl Rpc for HostInfoCmd {
                     safe_mode: recovery.safe_mode,
                     crash_disabled: recovery.crash_disabled,
                     agents: agent_status,
+                    confinement: Some(host.spawn_identity().map_or_else(
+                        || crate::agent_confinement::Confinement::None.label(None),
+                        |identity| identity.rule.label(),
+                    )),
                     gateway,
                     paired_devices: paired.len(),
                     warning: crate::local_time::zone_warning(),
@@ -444,6 +472,30 @@ static HOST_INFO: Adapted<HostInfoCmd> = Adapted::new(
         tools: &[],
     },
 );
+
+// ----- host.accept -----
+
+/// The last word of an update: the desktop has checked the new server and will not go back to the old
+/// one. The server may then remove what only the old one needs (`serve/secret_move.rs`, `Removal`).
+pub struct HostAcceptCmd;
+
+impl Rpc for HostAcceptCmd {
+    type Args = NoArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "host.accept"
+    }
+
+    fn call(&self, ctx: Call, _args: NoArgs) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            ctx.host.accepted();
+            Ok(EmptyReply {})
+        })
+    }
+}
+
+static HOST_ACCEPT: Adapted<HostAcceptCmd> = Adapted::new(HostAcceptCmd, DEFAULT_DESCRIPTOR);
 
 // ----- vault.info -----
 
@@ -1671,6 +1723,10 @@ fn bound_follow_snapshot(mut snapshot: FollowSnapshot) -> Result<FollowSnapshot,
     if lo == 0 {
         snapshot.events.clear();
         if !fits(&snapshot) {
+            // only questions beyond any use are this long; the stream cannot wait for them
+            snapshot.open_cards = None;
+        }
+        if !fits(&snapshot) {
             return Err(IpcError::new(
                 ErrorCode::TooLarge,
                 "the follow snapshot is too large",
@@ -1752,6 +1808,14 @@ impl Rpc for FollowSubscribeCmd {
                     let last = events.last().map(|e| e.seq).unwrap_or(after);
                     (events, last)
                 };
+                let open_cards = sessions
+                    .map(|s| {
+                        s.open_cards(crate::serve::SERVE_LABEL, &chat_id)
+                            .into_iter()
+                            .map(|(event, _)| crate::agent::cards::listed_opening(event))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 bound_follow_snapshot(FollowSnapshot {
                     chat_id,
                     owner_device_id: host_device,
@@ -1763,6 +1827,7 @@ impl Rpc for FollowSubscribeCmd {
                     events,
                     resync,
                     stream,
+                    open_cards: Some(open_cards),
                 })
             })
             .await
@@ -1881,6 +1946,9 @@ impl Rpc for ChatActionCmd {
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             use crate::agent::chat_store::ChatAction;
+            if args.action == "stop" {
+                return stop_chat(&ctx, args.chat_id).await;
+            }
             let action = match args.action.as_str() {
                 "rename" => ChatAction::Rename,
                 "pin" => ChatAction::Pin,
@@ -1939,8 +2007,143 @@ impl Rpc for ChatActionCmd {
     }
 }
 
+/// `chat.action` "stop": the chat's running turn ends, and every card it waits on closes. A chat
+/// with nothing to stop is left as it is.
+async fn stop_chat(ctx: &Call, chat_id: String) -> Result<ChatActionReply, IpcError> {
+    let data_dir = call_data_dir(ctx)?;
+    let root = call_vault_root(ctx)?;
+    let feature_host = ctx.host.feature_host();
+    blocking(move || {
+        let host_device = host_device_id(&data_dir)?;
+        let (summary, _) = load_host_owned_chat(&root, &chat_id, &host_device)?;
+        let chats = feature_host
+            .and_then(|host| host.features())
+            .and_then(|features| crate::features::host_chats(&features));
+        if let Some(chats) = chats {
+            chats
+                .stop_turn(crate::serve::SERVE_LABEL, &chat_id)
+                .map_err(|_| {
+                    IpcError::new(ErrorCode::Unavailable, "The turn could not be stopped.")
+                })?;
+        }
+        Ok(ChatActionReply {
+            summary: Some(summary),
+        })
+    })
+    .await
+}
+
 static CHAT_ACTION: Adapted<ChatActionCmd> = Adapted::new(
     ChatActionCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+/// The chats of this host, for a command about one of their cards.
+fn card_sessions(
+    ctx: &Call,
+) -> Result<std::sync::Arc<crate::agent::session::AgentSessions>, IpcError> {
+    ctx.host.control_chat_sessions().ok_or_else(card_answered)
+}
+
+fn card_answered() -> IpcError {
+    IpcError::new(ErrorCode::Conflict, crate::agent::cards::ALREADY_ANSWERED)
+}
+
+pub struct ChatCardViewCmd;
+
+impl Rpc for ChatCardViewCmd {
+    type Args = ChatCardArgs;
+    type Reply = ChatCardReply;
+
+    fn name(&self) -> &'static str {
+        "chat.card.view"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatCardArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let sessions = card_sessions(&ctx)?;
+            blocking(move || {
+                let view =
+                    sessions.card_view(crate::serve::SERVE_LABEL, &args.chat_id, &args.card_id);
+                Ok(ChatCardReply { view })
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_CARD_VIEW: Adapted<ChatCardViewCmd> = Adapted::new(
+    ChatCardViewCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct ChatCardAnswerCmd;
+
+impl Rpc for ChatCardAnswerCmd {
+    type Args = ChatCardAnswerArgs;
+    type Reply = ChatCardAnswerReply;
+
+    fn name(&self) -> &'static str {
+        "chat.card.answer"
+    }
+
+    /// The desktop is told what became of its answer by the chat's events, like every other place:
+    /// one whose connection is lost here loses nothing.
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatCardAnswerArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let device = call_device_id(&ctx);
+            let sessions = card_sessions(&ctx)?;
+            blocking(move || {
+                if sessions.by_chat(&args.chat_id).is_none() {
+                    return Err(card_answered());
+                }
+                let place = crate::agent::cards::CardPlace::Device {
+                    name: super::devices::name_of(&data_dir, &device),
+                };
+                sessions
+                    .answer_card(
+                        crate::serve::SERVE_LABEL,
+                        &args.chat_id,
+                        &args.card_id,
+                        &args.reply,
+                        place,
+                    )
+                    .map(|end| ChatCardAnswerReply { end })
+                    .map_err(|e| {
+                        if e.0 == crate::agent::cards::ALREADY_ANSWERED {
+                            return card_answered();
+                        }
+                        // why is the host's to know: it can name a file
+                        log::warn!(target: "control", "control: a card's answer could not be carried out");
+                        IpcError::new(ErrorCode::Unavailable, "That could not be done. Try again.")
+                    })
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_CARD_ANSWER: Adapted<ChatCardAnswerCmd> = Adapted::new(
+    ChatCardAnswerCmd,
     CommandDescriptor {
         vault: VaultRule::MustBeOpen,
         timeout: DEFAULT_CALL_TIMEOUT,
@@ -1994,7 +2197,7 @@ impl Rpc for OwnershipTakeCmd {
                 let replaced = devices::replaced_ids(&data_dir, &requester)
                     .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
                 let host_device = host_device_id(&data_dir)?;
-                let host_name = identity::load(&data_dir).ok().map(|i| i.name);
+                let host_name = identity::load_public(&data_dir).ok().map(|i| i.name);
                 let feature_host = host.feature_host();
                 let sessions = host.control_chat_sessions();
                 let outcome = crate::agent::handoff::host_take_over(

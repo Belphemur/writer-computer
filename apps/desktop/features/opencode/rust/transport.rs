@@ -100,6 +100,10 @@ pub trait Policy: Send + Sync {
     fn is_shell(&self, _action: &str) -> bool {
         false
     }
+    /// Do the resources of a request for `action` name files or folders?
+    fn opens_files(&self, _action: &str) -> bool {
+        false
+    }
     /// The text of Writer's OpenCode config file for this launch (spec section 8), `Ok(None)`
     /// when the policy does not own the file (the transport then leaves it as it is). Written
     /// before the server starts and again at every start: a change is a location reload. An
@@ -2092,14 +2096,7 @@ impl TInner {
         let (Some(id), Some(action)) = (d["id"].as_str(), d["action"].as_str()) else {
             return Step::Card { about: None };
         };
-        let resources: Vec<String> = d["resources"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|r| r.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let resources = resources_of(d);
         let st = self.st.lock();
         let Some(session) = d["sessionID"].as_str() else {
             return Step::Card { about: None };
@@ -2122,18 +2119,13 @@ impl TInner {
             });
         let mode = st.mode.unwrap_or(AgentPermissionMode::Manual);
         let call = d["source"]["id"].as_str();
-        let here = ev
-            .location
-            .as_ref()
-            .map(|l| Path::new(&l.directory))
-            .filter(|dir| dir.is_absolute());
         let ask = Ask {
             from,
             mode,
             action,
             resources: &resources,
             root: &self.root,
-            cwd: here.unwrap_or(&self.cwd),
+            cwd: self.asked_in(ev),
             memory: st.memory.as_deref(),
             via: call.and_then(|call| st.map.as_ref()?.call_name(call)),
             input: call.and_then(|call| st.map.as_ref()?.call_input(call)),
@@ -2172,6 +2164,37 @@ impl TInner {
         }
     }
 
+    /// The refusal of a request to open one of the server's own folders (`ShellGate::refuse_files`),
+    /// whoever asks and whatever the mode: the config file denies them by name, this is what a link
+    /// or a folder above one leads to. Looked at off the lock and off the event task.
+    async fn refuse_protected(&self, ev: &WireEvent) -> Option<Reply> {
+        let d = &ev.data;
+        let id = d["id"].as_str()?.to_string();
+        d["action"]
+            .as_str()
+            .filter(|a| self.policy.opens_files(a))?;
+        let gate = self.st.lock().gate.clone()?;
+        let resources = resources_of(d);
+        let cwd = self.asked_in(ev).to_path_buf();
+        let refused = tokio::task::spawn_blocking(move || gate.refuse_files(&cwd, &resources))
+            .await
+            // a check that died is a refusal, never a pass
+            .unwrap_or(Some("Writer could not check this path"));
+        refused.map(|message| Reply::Reject {
+            id,
+            message: message.into(),
+        })
+    }
+
+    /// The folder a request's relative resources are read from.
+    fn asked_in<'a>(&'a self, ev: &'a WireEvent) -> &'a Path {
+        ev.location
+            .as_ref()
+            .map(|l| Path::new(&l.directory))
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or(&self.cwd)
+    }
+
     /// What Writer answers to a permission request itself, else the card. A shell request
     /// is answered from the gate's one decision (`ShellGate::answer_ask`), asked off the lock and
     /// off the event task (it reads the disk): a deny is a reject with its reason whatever a mode
@@ -2179,6 +2202,9 @@ impl TInner {
     /// rule covers runs; anything else is the card, which shows the rewritten line when the
     /// plugin rewrote the command.
     async fn permission_reply(&self, ev: &WireEvent) -> Answer {
+        if let Some(refusal) = self.refuse_protected(ev).await {
+            return Answer::Reply(refusal);
+        }
         let answered = match self.permission_step(ev) {
             Step::Card { about } => return Answer::Card { about },
             Step::Reply(r) => Some(r),
@@ -2326,6 +2352,12 @@ impl TInner {
             }
         }
     }
+}
+
+/// What a permission request names.
+fn resources_of(request: &Value) -> Vec<String> {
+    let all = request["resources"].as_array().into_iter().flatten();
+    all.filter_map(|r| r.as_str().map(String::from)).collect()
 }
 
 /// `*` matches any run of characters; everything else is literal (the one matcher, shared).

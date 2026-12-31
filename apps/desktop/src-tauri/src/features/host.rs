@@ -216,14 +216,19 @@ pub trait Host: Send + Sync + Any {
     fn secrets(&self) -> Option<&PluginSecrets> {
         None
     }
+    /// The secret store of a server that keeps its own secrets encrypted too (`host_secret`); `None`
+    /// where they are private files.
+    fn encrypted_secrets(&self) -> Option<Arc<PluginSecrets>> {
+        None
+    }
     /// Where the host keeps Writer's skill bundle (`managed_skills::ensure_bundle`); None when
     /// the host has no such folder (a bare test app).
     fn skills_bundle_home(&self) -> Option<PathBuf> {
         None
     }
     /// The host's spawn identity for agent children (SPECs/server-mode-spec.md §5.3–5.4):
-    /// `None` on the desktop (children run as the user, unchanged); `Some` on the headless host
-    /// (uid/gid 1000, capability sets cleared, agent-owned dirs and env overrides).
+    /// `None` on the desktop (children run as the user starts them); `Some` on a server that has
+    /// folders for its agents: those, their environment and what keeps them from its secrets.
     fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
         None
     }

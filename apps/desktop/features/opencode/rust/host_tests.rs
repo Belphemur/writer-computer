@@ -18,7 +18,7 @@ use crate::features::lifecycle;
 use crate::serve::feature_tests::{wait_for, Served};
 use crate::serve::SERVE_LABEL;
 use crate::settings_snapshot::SNAPSHOT_ENV;
-use crate::spawn_identity::tests_support::identity_for_current_user;
+use crate::spawn_identity::tests_support::host_identity;
 use crate::test_script::{write_program, Gate, HANG};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -248,15 +248,10 @@ fn a_model_list_starts_it_as_an_agent_of_the_host_and_the_vaults_close_ends_it()
                     identity.shared_dir.join("bin").to_str().unwrap()
                 );
                 assert!(!s.data.join("opencode").join("writer-shell").exists());
-                assert_eq!((mode(&folder), mode(&config)), (0o750, 0o640));
-                assert_eq!(mode(&wrapper), 0o750);
             }
-            None => {
-                assert_eq!(folder, s.data.join("opencode"));
-                assert_eq!(mode(&config), 0o600);
-                assert_eq!(mode(&wrapper), 0o700);
-            }
+            None => assert_eq!(folder, s.data.join("opencode")),
         }
+        assert_eq!((mode(&config), mode(&wrapper)), (0o600, 0o700));
         close(&s);
         wait_for("the program ends", || !program.runs());
     }
@@ -310,8 +305,7 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     is_an_agent_of(&s, &env);
     let config = PathBuf::from(var(&env, "OPENCODE_CONFIG").unwrap());
     let plugin = config.with_extension("tools");
-    assert_eq!(mode(&plugin), 0o750);
-    assert_eq!(mode(&plugin.join("server.js")), 0o640);
+    assert_eq!(mode(&plugin.join("server.js")), 0o600);
     assert!(!plugin.join("tool-key").exists(), "no route, no key to it");
     let config = std::fs::read_to_string(config).unwrap();
     let config: Value = serde_json::from_str(&config).unwrap();
@@ -326,19 +320,7 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     let ours: Vec<_> = skills.iter().filter(|p| p.starts_with(&bundle)).collect();
     assert!(!ours.is_empty(), "{skills:?} below {}", bundle.display());
     let skill = ours.iter().map(|p| p.join("writer-bases/SKILL.md"));
-    let skill = skill.into_iter().find(|p| p.is_file()).expect("a skill");
-    // the agent is another user: every folder down to it lets them in, by the way it is named and
-    // by the way it really is
-    for path in [skill.clone(), skill.canonicalize().unwrap()] {
-        let home = [bundle.clone(), bundle.canonicalize().unwrap()];
-        let below = path
-            .ancestors()
-            .take_while(|p| !home.contains(&p.to_path_buf()));
-        for (i, p) in below.enumerate() {
-            let needs = if i == 0 { 0o004 } else { 0o005 };
-            assert_eq!(mode(p) & needs, needs, "{}", p.display());
-        }
-    }
+    assert!(skill.into_iter().any(|p| p.is_file()), "a skill");
     // it is told of Writer's tools as a chat of the desktop is, and only of ones it is served
     let told = server.find("PUT", "/instructions/entries/writer")[0].body["value"].to_string();
     assert!(
@@ -479,7 +461,7 @@ fn switching_opencode_off_ends_its_program() {
 fn a_program_with_no_launcher_still_knows_whose_it_is() {
     let mut bin = PathBuf::new();
     let (s, program) = served_over(true, |data| {
-        bin = cli_launcher::folder(Some(&identity_for_current_user(data)), data);
+        bin = cli_launcher::folder(Some(&host_identity(data)), data);
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join(LAUNCHER_NAME), "someone's").unwrap();
     });

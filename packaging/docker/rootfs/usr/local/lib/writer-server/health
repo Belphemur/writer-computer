@@ -1,0 +1,4 @@
+#!/bin/sh
+# Docker's health check: the variables Docker gives it are dropped before it becomes the user.
+. /usr/local/lib/writer-server/common.sh
+exec env -i PATH="$PATH" HOME=/data/writer $AS_USER writer serve health --data-dir /data/writer

@@ -5,9 +5,10 @@
 //! fake transport and fake agent.
 
 use super::agent::{
-    self, AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, OwnershipRequestResult,
-    OWNERSHIP_ASK_TIMEOUT,
+    self, AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, NotAnswered,
+    OwnershipRequestResult, OWNERSHIP_ASK_TIMEOUT,
 };
+use super::cards::{is_word, refusal, CardKey, CardRef, Effect, RoomCards, Typed};
 use super::commands::{self, Command, Parsed};
 use super::config::{self, keys, GatewayConfig, SettingsWriter};
 use super::outbox::{Outbox, Retry};
@@ -15,21 +16,21 @@ use super::policy::{
     self, WindowCounter, PAIRING_ROOM_MAX_MS, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS,
     PAIR_JOINS_PER_SENDER, PAIR_JOIN_WINDOW_MS, USER_TURNS_PER_MINUTE, USER_TURN_WINDOW_MS,
 };
-use super::render::{self, ChangesBlock, MAX_MESSAGE_BYTES, TOO_LONG_SHELL};
+use super::render::{self, ChangesBlock, MAX_MESSAGE_BYTES};
 use super::store::{self, ChatBinding, GatewayState, PairTrust, PairedDevice};
 use super::transport::{
     ConnectionMode, EventId, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo, LoginRequest,
     MessageEvent, ReactionEvent, RoomId, TransportError, TransportErrorKind, TransportEvent,
     TransportStatus,
 };
+use super::waiting::{Line, Waiting, LOOK_MS};
 use crate::agent::backend::{self, AgentModel};
+use crate::agent::cards::{CardChoice, CardEnd, CardReply, OpenCard};
 use crate::agent::chat_store::{
     self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, Whereabouts,
     WindowWrites,
 };
-use crate::agent::events::{
-    PermissionDecision, Question, QuestionAnswer, SecretOutcome, TurnFinishReason,
-};
+use crate::agent::events::TurnFinishReason;
 use crate::control::protocol::OwnershipRefusal;
 pub use crate::control::protocol::{GatewayStatusData, SasInfo};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -62,18 +63,11 @@ const EARLY_MESSAGES_MAX: usize = 10;
 /// The line after an answer the agent was no longer waiting for.
 const ANSWER_LOST_LINE: &str =
     "The agent is no longer waiting for this answer. Send your message again.";
+/// A value sent to the room by mistake: it is neither given to the agent nor repeated.
+const LOOKS_SECRET_LINE: &str = "Not sent to the agent: that looks like a secret. Enter it in \
+     Writer, and delete your message here.";
 /// How a chat or model with nothing chosen reads in a `Current:` line.
 const AGENT_DEFAULT: &str = "agent default";
-
-/// What the closing edit of a card says.
-mod closed {
-    pub const ALLOWED: &str = "Allowed";
-    pub const DENIED: &str = "Denied";
-    pub const ANSWERED: &str = "Answered";
-    pub const SKIPPED: &str = "Skipped";
-    pub const TIMED_OUT: &str = "Timed out";
-    pub const GONE: &str = "No longer waiting";
-}
 
 /// The short class-level line kept for `gateway.status` (never a Matrix body, path or secret).
 fn short_error(detail: &str) -> String {
@@ -130,39 +124,6 @@ impl From<Option<&str>> for Reader {
     }
 }
 
-/// A posted card: where it is, whose, and its text for the closing edit.
-#[derive(Debug, Clone)]
-pub(crate) struct CardRef {
-    room: String,
-    to: Reader,
-    event_id: EventId,
-    body: String,
-}
-
-struct PendingApproval {
-    chat_id: String,
-    card: CardRef,
-    approvable: bool,
-    /// A shell card stays subject to `gateway.command-approvals`: turning the setting off denies
-    /// it and closes it (and an Allow reaction then refuses) — fail closed.
-    shell: bool,
-    expires_at: u64,
-}
-
-struct PendingQuestion {
-    chat_id: String,
-    card: CardRef,
-    questions: Vec<Question>,
-    expires_at: u64,
-}
-
-/// A request whose card is queued or being sent. When it is settled before the card is posted
-/// (G20), `closed` says how, and the card is closed as soon as it appears.
-struct Undelivered {
-    chat_id: String,
-    closed: Option<&'static str>,
-}
-
 struct PendingTurn {
     chat_id: String,
     room_id: String,
@@ -174,15 +135,6 @@ struct PendingTurn {
     /// The excerpt read is queued on the outbox; the tick will not flush before it lands.
     excerpt_pending: bool,
     flush_at: u64,
-}
-
-/// One open secret request of a chat: the request id and the names still to be answered.
-struct PendingSecret {
-    chat_id: String,
-    request_id: String,
-    names: Vec<String>,
-    /// The chat's canonical project path (the agent consumer's grant scope).
-    project: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,21 +183,8 @@ pub(crate) enum DeliverHook {
         room_id: String,
     },
     /// The last part is the card; the parts before it are the full request (GW-N23).
-    ApprovalCard {
-        chat_id: String,
-        request_id: String,
-        body: String,
-        approvable: bool,
-        shell: bool,
-        /// The agent stops waiting here even when the card was never delivered.
-        expires_at: u64,
-    },
-    QuestionCard {
-        chat_id: String,
-        request_id: String,
-        body: String,
-        questions: Vec<Question>,
-        expires_at: u64,
+    Card {
+        key: CardKey,
     },
     /// The answer of a finished turn: until it is settled a restart says where it is.
     Answer {
@@ -254,6 +193,10 @@ pub(crate) enum DeliverHook {
     /// The line about what the last run of the host did not finish.
     Restarted {
         chat_id: String,
+    },
+    /// The control room's line about a card nobody sees.
+    Waiting {
+        key: CardKey,
     },
     /// The one line that says another message was given up.
     GivenUp,
@@ -372,6 +315,17 @@ pub(crate) enum EngineAction {
         to: Reader,
         event_id: String,
         body: String,
+        /// The card takes no answer any more.
+        closes: bool,
+        attempts: u32,
+    },
+    /// Put one of its reactions on a card. In the outbox's second queue (`Outbox::react`).
+    React {
+        room: String,
+        to: Reader,
+        event_id: String,
+        emoji: &'static str,
+        txn: String,
         attempts: u32,
     },
     CreateRoom {
@@ -424,24 +378,11 @@ pub(crate) enum EngineAction {
         to: Reader,
         on: bool,
     },
-    Permission {
-        chat_id: String,
-        request_id: String,
-        decision: PermissionDecision,
-        /// The card the user answered: told again when the answer does not arrive.
-        card: Option<CardRef>,
-    },
-    AnswerQuestion {
-        chat_id: String,
-        request_id: String,
-        answers: Option<Vec<QuestionAnswer>>,
-        card: Option<CardRef>,
-    },
-    FinishSecretRow {
-        chat_id: String,
-        request_id: String,
-        name: String,
-        outcome: SecretOutcome,
+    AnswerCard {
+        key: CardKey,
+        reply: CardReply,
+        /// The user answered in the room; the gateway itself otherwise.
+        user: bool,
     },
     CancelAgent {
         chat_id: String,
@@ -483,6 +424,11 @@ pub(crate) enum EngineAction {
         chat_id: String,
         turn_id: String,
     },
+    /// See which cards wait where nobody sees them.
+    /// `shown`: the cards their user finds in a room.
+    LookForWaiting {
+        shown: BTreeSet<CardKey>,
+    },
     /// Ask a paired desktop owner to hand `chat_id` to the host (Matrix `/take`).
     TakeOverRequest {
         chat_id: String,
@@ -523,10 +469,13 @@ pub(crate) enum ActionResult {
     Edit(Result<(), TransportError>),
     Leave(Result<(), TransportError>),
     Agent(Result<(), String>),
+    Card(Result<(), NotAnswered>),
+    React(Result<(), TransportError>),
     Setting(Result<(), String>),
     /// The user is on the host's allowlist, or was taken off it meanwhile (`false`).
     Allowed(Result<bool, String>),
     Excerpt(Option<Vec<String>>),
+    Waiting(Vec<agent::WaitingCard>),
     Membership(Result<bool, TransportError>),
     OwnershipStarted,
     /// Why not in words fit for a log line (`ChatStoreError::save_reason`), never a path.
@@ -549,6 +498,13 @@ impl EngineIo {
                 body,
                 ..
             } => ActionResult::Edit(self.transport.edit_message(room, event_id, body)),
+            EngineAction::React {
+                room,
+                event_id,
+                emoji,
+                txn,
+                ..
+            } => ActionResult::React(self.transport.send_reaction(room, event_id, emoji, txn)),
             EngineAction::CreateRoom { name, invite, .. } => {
                 ActionResult::Room(self.transport.create_encrypted_room(name, invite))
             }
@@ -579,31 +535,9 @@ impl EngineIo {
                 self.transport.set_typing(room, *on);
                 ActionResult::Unit
             }
-            EngineAction::Permission {
-                chat_id,
-                request_id,
-                decision,
-                ..
-            } => ActionResult::Agent(self.agent.permission(chat_id, request_id, *decision)),
-            EngineAction::AnswerQuestion {
-                chat_id,
-                request_id,
-                answers,
-                ..
-            } => ActionResult::Agent(self.agent.answer_question(
-                chat_id,
-                request_id,
-                answers.clone(),
-            )),
-            EngineAction::FinishSecretRow {
-                chat_id,
-                request_id,
-                name,
-                outcome,
-            } => ActionResult::Agent(
-                self.agent
-                    .finish_secret_row(chat_id, request_id, name, *outcome),
-            ),
+            EngineAction::AnswerCard { key, reply, .. } => {
+                ActionResult::Card(self.agent.answer_card(&key.0, &key.1, reply))
+            }
             EngineAction::CancelAgent { chat_id, .. } => {
                 ActionResult::Stopped(self.agent.cancel(chat_id))
             }
@@ -643,6 +577,9 @@ impl EngineIo {
             },
             EngineAction::FetchExcerpt { chat_id, turn_id } => {
                 ActionResult::Excerpt(self.agent.changes_excerpt(chat_id, turn_id))
+            }
+            EngineAction::LookForWaiting { shown } => {
+                ActionResult::Waiting(self.agent.waiting_cards(shown))
             }
             // the ask can wait on a paired desktop for minutes: it runs off the pump (see
             // `apply_action`), and the answer comes back as an agent notification
@@ -741,10 +678,11 @@ pub struct Engine {
     turn_rate: WindowCounter,
     /// An album is many events: its room gets one "only text" line, not one per photo.
     attachment_lines: WindowCounter,
-    pending_approvals: HashMap<String, PendingApproval>,
-    card_approvals: HashMap<(String, String), String>,
-    pending_questions: HashMap<String, PendingQuestion>,
-    pending_secrets: HashMap<String, PendingSecret>,
+    /// The open cards of the chats, in their rooms.
+    cards: RoomCards,
+    /// The cards of chats with no room.
+    waiting: Waiting,
+    last_look: u64,
     /// Pending archive/delete notices by chat: the chat's active room is not reusable until the
     /// notice finishes (a new `/open` room binds beside it).
     pending_notices: HashMap<String, PendingNotice>,
@@ -764,8 +702,6 @@ pub struct Engine {
     /// Chats whose waiting message was given back, and when the room is told. Not at once: a
     /// take-over that ends now says it in its own line ([`Self::forget_chat`]).
     given_back: HashMap<String, u64>,
-    /// The requests whose card is not posted yet, by request id.
-    undelivered: HashMap<String, Undelivered>,
     pending_turns: HashMap<String, VecDeque<PendingTurn>>,
     /// Rooms that show "typing", and to whom (`refresh_typing`).
     typing: BTreeMap<RoomId, Reader>,
@@ -809,6 +745,24 @@ fn room_name(chat_id: &str) -> String {
 fn mode_line(mode: &str, config: &GatewayConfig) -> String {
     let edits = config::permission_mode_words(mode).map_or(String::new(), |w| format!(" — {w}"));
     format!("Mode: {mode}{edits}. {}", config.command_words())
+}
+
+/// A message that may hold a secret's value, while a card asks for one (`wanted`, the names): a word
+/// as long as the shortest value the agent may use, when it is the whole message or is no plain word.
+/// A value made of plain words is not seen.
+fn holds_secret(text: &str, wanted: &[String]) -> bool {
+    let min = crate::secret_consumers::rules().agent_min_value_bytes;
+    let mut words = text.split_whitespace();
+    let alone = words.next().is_some() && words.next().is_none();
+    text.split_whitespace().any(|word| {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let mut letters = bare.chars().skip(1);
+        let plain = bare
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
+            && !letters.any(char::is_uppercase);
+        word.len() >= min && (alone || !plain) && !wanted.iter().any(|name| name == bare)
+    })
 }
 
 /// One message as an outbox action.
@@ -875,7 +829,8 @@ impl Engine {
                     room: room.clone(),
                     to: to.clone(),
                     event_id: event_id.clone(),
-                    body: closed::GONE.to_string(),
+                    body: CardEnd::Gone.text(),
+                    closes: true,
                     attempts: 0,
                 });
             }
@@ -919,10 +874,7 @@ impl Engine {
             turn_rate: WindowCounter::default(),
             attachment_lines: WindowCounter::default(),
             spawner: crate::features::scope::Spawner::detached(),
-            pending_approvals: HashMap::new(),
-            card_approvals: HashMap::new(),
-            pending_questions: HashMap::new(),
-            pending_secrets: HashMap::new(),
+            cards: RoomCards::default(),
             pending_notices: HashMap::new(),
             membership_left: HashSet::new(),
             seen_events: HashSet::new(),
@@ -931,7 +883,6 @@ impl Engine {
             turn_error: HashMap::new(),
             error_pending: HashMap::new(),
             given_back: HashMap::new(),
-            undelivered: HashMap::new(),
             pending_turns: HashMap::new(),
             typing: BTreeMap::new(),
             opened: HashMap::new(),
@@ -947,6 +898,8 @@ impl Engine {
             settings_error: None,
             pairing_error: None,
             last_reconcile: 0,
+            waiting: Waiting::default(),
+            last_look: 0,
             synced: false,
             #[cfg(test)]
             reconcile_calls: 0,
@@ -1042,11 +995,10 @@ impl Engine {
     /// nothing pending is `false` (no worker, no timers).
     pub fn wants_worker(&mut self, now: u64) -> bool {
         // without a session nothing can sync: persisted pending state (pairing leave, notices,
-        // turns) stays armed for a later login but never spins the worker or reads pairing.json.
-        // An open card is the exception: its timeout answers the agent
+        // turns) stays armed for a later login but never spins the worker or reads pairing.json
         if !self.transport.status().logged_in {
             self.outbox.set_paused(true);
-            return self.outbox.has_ready() || self.next_card_expiry().is_some();
+            return self.outbox.has_ready();
         }
         let desired = self.desired_mode(now);
         self.apply_mode(desired);
@@ -1054,23 +1006,6 @@ impl Engine {
             || desired != ConnectionMode::Idle
             || self.has_live_state()
             || !self.outbox.is_empty()
-    }
-
-    /// Logged out, the worker only waits for the next card to expire: when that is.
-    pub fn quiet_until(&self) -> Option<u64> {
-        if self.transport.status().logged_in {
-            return None;
-        }
-        self.next_card_expiry()
-    }
-
-    fn next_card_expiry(&self) -> Option<u64> {
-        self.pending_approvals
-            .values()
-            .map(|p| p.expires_at)
-            .chain(self.pending_questions.values().map(|p| p.expires_at))
-            .chain(self.outbox.card_deadlines())
-            .min()
     }
 
     /// The one masked failure: only the class goes to status and logs, never a Matrix body,
@@ -1353,6 +1288,7 @@ impl Engine {
         match action {
             EngineAction::Deliver { to, .. }
             | EngineAction::EditCard { to, .. }
+            | EngineAction::React { to, .. }
             | EngineAction::SetTyping { to, .. }
             | EngineAction::TakeOverRequest { to, .. } => match to {
                 Reader::User(user) => !self.config.allowed(user),
@@ -1374,9 +1310,7 @@ impl Engine {
             | EngineAction::DeclineInvite { .. }
             | EngineAction::ForgetPairingDevice { .. }
             | EngineAction::SetRoomTag { .. }
-            | EngineAction::Permission { .. }
-            | EngineAction::AnswerQuestion { .. }
-            | EngineAction::FinishSecretRow { .. }
+            | EngineAction::AnswerCard { .. }
             | EngineAction::CancelAgent { .. }
             | EngineAction::SendAgent { .. }
             | EngineAction::CloseChat { .. }
@@ -1385,6 +1319,7 @@ impl Engine {
             | EngineAction::SettingStrings { .. }
             | EngineAction::AllowUser { .. }
             | EngineAction::FetchExcerpt { .. }
+            | EngineAction::LookForWaiting { .. }
             | EngineAction::AdoptTakenOver { .. } => false,
         }
     }
@@ -1393,7 +1328,12 @@ impl Engine {
     fn withdraw(&mut self, action: EngineAction) {
         match action {
             EngineAction::Deliver { hook, .. } => self.settle_message(hook),
-            EngineAction::EditCard { room, event_id, .. } => self.card_edited(&room, &event_id),
+            EngineAction::EditCard {
+                room,
+                event_id,
+                closes: true,
+                ..
+            } => self.card_edited(&room, &event_id),
             EngineAction::JoinRoom {
                 hook: JoinHook::Control {
                     room_id, sender, ..
@@ -1443,101 +1383,96 @@ impl Engine {
         self.state.user_of_room(room).into()
     }
 
-    /// `card` is the card the user answered, `None` when the gateway answered by itself.
-    fn queue_permission(
-        &mut self,
-        chat_id: &str,
-        request_id: &str,
-        decision: PermissionDecision,
-        card: Option<CardRef>,
-    ) {
-        match decision {
-            PermissionDecision::Allow => self.counters.approvals_allowed += 1,
-            PermissionDecision::Deny => self.counters.approvals_denied += 1,
-        }
-        self.outbox.push(EngineAction::Permission {
-            chat_id: chat_id.to_string(),
-            request_id: request_id.to_string(),
-            decision,
-            card,
-        });
-    }
-
-    fn queue_answer_question(
-        &mut self,
-        chat_id: &str,
-        request_id: &str,
-        answers: Option<Vec<QuestionAnswer>>,
-        card: Option<CardRef>,
-    ) {
-        self.outbox.push(EngineAction::AnswerQuestion {
-            chat_id: chat_id.to_string(),
-            request_id: request_id.to_string(),
-            answers,
-            card,
-        });
-    }
-
-    fn deny(&mut self, chat_id: &str, request_id: &str) {
-        self.queue_permission(chat_id, request_id, PermissionDecision::Deny, None);
-    }
-
-    fn skip(&mut self, chat_id: &str, request_id: &str) {
-        self.queue_answer_question(chat_id, request_id, None, None);
-    }
-
-    /// Take a posted approval card out of play and close it with `status`.
-    fn close_approval(&mut self, request_id: &str, status: &str) -> Option<PendingApproval> {
-        let p = self.pending_approvals.remove(request_id)?;
-        self.card_approvals
-            .remove(&(p.card.room.clone(), p.card.event_id.clone()));
-        self.close_card(&p.card, status);
-        Some(p)
-    }
-
-    /// [`Self::close_approval`] for a question card.
-    fn close_question(&mut self, request_id: &str, status: &str) -> Option<PendingQuestion> {
-        let p = self.pending_questions.remove(request_id)?;
-        self.close_card(&p.card, status);
-        Some(p)
-    }
-
-    /// Answer the agent for a card that will never be posted.
-    fn settle_card(&mut self, hook: DeliverHook) {
-        let (chat_id, request_id, approval) = match hook {
-            DeliverHook::ApprovalCard {
-                chat_id,
-                request_id,
-                ..
-            } => (chat_id, request_id, true),
-            DeliverHook::QuestionCard {
-                chat_id,
-                request_id,
-                ..
-            } => (chat_id, request_id, false),
-            _ => return,
-        };
-        let settled = self
-            .undelivered
-            .remove(&request_id)
-            .is_some_and(|u| u.closed.is_some());
-        if settled {
-            return;
-        }
-        if approval {
-            self.deny(&chat_id, &request_id);
-        } else {
-            self.skip(&chat_id, &request_id);
+    /// Do what a step of a card asks for. `to` is who the card's room is for, when it was fixed
+    /// with the card's message.
+    fn carry_out(&mut self, effects: Vec<Effect>, to: Option<&Reader>) {
+        for effect in effects {
+            let reader =
+                |this: &Self, room: &str| to.cloned().unwrap_or_else(|| this.reader_of(room));
+            match effect {
+                Effect::Post { key, room, parts } => {
+                    let to = reader(self, &room);
+                    let hook = DeliverHook::Card { key };
+                    self.outbox.push(message(&room, to, parts, hook));
+                }
+                Effect::Posted { chat_id, card } => self.card_posted(&chat_id, &card),
+                Effect::React { card, emojis } => {
+                    let to = reader(self, &card.room);
+                    self.outbox.react(&card, &to, &emojis);
+                }
+                Effect::Edit { card, body, closes } => {
+                    if closes {
+                        self.outbox.drop_reactions(&card);
+                    }
+                    let to = reader(self, &card.room);
+                    self.outbox.push(EngineAction::EditCard {
+                        room: card.room,
+                        to,
+                        event_id: card.event_id,
+                        body,
+                        closes,
+                        attempts: 0,
+                    });
+                }
+                Effect::Answer { key, reply, user } => {
+                    match &reply {
+                        CardReply::Picked(_) => self.counters.questions_answered += 1,
+                        CardReply::Chose(CardChoice::No | CardChoice::Mute) => {
+                            self.counters.approvals_denied += 1
+                        }
+                        CardReply::Chose(_) => self.counters.approvals_allowed += 1,
+                    }
+                    self.outbox
+                        .push(EngineAction::AnswerCard { key, reply, user });
+                }
+                Effect::Say { room, text } => {
+                    let to = reader(self, &room);
+                    self.queue_for(&room, to, text, DeliverHook::Plain);
+                }
+            }
         }
     }
 
-    /// The user's answer did not reach the agent: correct the card and say so.
-    fn answer_lost(&mut self, card: Option<CardRef>) {
-        log::warn!(target: "gateway", "gateway: a card answer was not taken by the agent");
-        if let Some(card) = card {
-            self.close_card(&card, closed::GONE);
-            self.queue_for(&card.room, card.to, ANSWER_LOST_LINE, DeliverHook::Plain);
+    /// Send or change the control room's lines about cards nobody sees.
+    fn tell_waiting(&mut self, lines: impl IntoIterator<Item = Line>) {
+        for line in lines {
+            match line {
+                Line::Tell { key, text } => {
+                    let rooms: Vec<(String, Reader)> = self
+                        .state
+                        .users
+                        .iter()
+                        .filter(|(user, _)| self.config.allowed(user))
+                        .map(|(user, room)| (room.clone(), Reader::User(user.clone())))
+                        .collect();
+                    self.waiting.sending(&key, rooms.len());
+                    for (room, to) in rooms {
+                        let hook = DeliverHook::Waiting { key: key.clone() };
+                        self.outbox
+                            .push(message(&room, to, vec![text.clone()], hook));
+                    }
+                }
+                Line::Edit { line, text } => {
+                    let to = self.reader_of(&line.room);
+                    self.outbox.push(EngineAction::EditCard {
+                        room: line.room,
+                        to,
+                        event_id: line.event_id,
+                        body: text,
+                        closes: false,
+                        attempts: 0,
+                    });
+                }
+            }
         }
+    }
+
+    /// The gateway's own no to a card it shows nobody.
+    fn refuse_card(&mut self, chat_id: &str, card_id: &str) {
+        self.carry_out(
+            vec![refusal((chat_id.to_string(), card_id.to_string()))],
+            None,
+        );
     }
 
     fn queue_leave(&mut self, room: &str, hook: LeaveHook) {
@@ -1639,77 +1574,6 @@ impl Engine {
         });
     }
 
-    fn close_card(&mut self, card: &CardRef, status: &str) {
-        self.outbox.push(EngineAction::EditCard {
-            room: card.room.clone(),
-            to: card.to.clone(),
-            event_id: card.event_id.clone(),
-            body: render::card_edit_body(&card.body, status),
-            attempts: 0,
-        });
-    }
-
-    fn queue_finish_secret_row(
-        &mut self,
-        chat_id: &str,
-        request_id: &str,
-        name: &str,
-        outcome: SecretOutcome,
-    ) {
-        self.outbox.push(EngineAction::FinishSecretRow {
-            chat_id: chat_id.to_string(),
-            request_id: request_id.to_string(),
-            name: name.to_string(),
-            outcome,
-        });
-    }
-
-    /// The names the agent asked for on this host and that are still unanswered (names only).
-    pub fn pending_secret_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .pending_secrets
-            .values()
-            .flat_map(|p| p.names.iter().cloned())
-            .collect();
-        names.sort();
-        names.dedup();
-        names
-    }
-
-    /// Every pending request of a chat that asked for `name`: `(chat_id, request_id, project)`
-    /// in deterministic order (sorted by chat id then request id). All of them must be answered
-    /// by the one host secret entry.
-    pub fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
-        let mut targets: Vec<(String, String, Option<String>)> = self
-            .pending_secrets
-            .values()
-            .filter(|p| p.names.iter().any(|n| n == name))
-            .map(|p| {
-                (
-                    p.chat_id.clone(),
-                    p.request_id.clone(),
-                    Some(p.project.clone()),
-                )
-            })
-            .collect();
-        targets.sort();
-        targets.dedup();
-        targets
-    }
-
-    /// Queue the answer of every pending secret row for `name`: true when at least one pending
-    /// request asked for it. The caller stores the value first, then pumps the actions.
-    pub fn request_answer_secret(&mut self, name: &str) -> bool {
-        let targets = self.pending_secret_targets(name);
-        if targets.is_empty() {
-            return false;
-        }
-        for (chat_id, request_id, _) in targets {
-            self.queue_finish_secret_row(&chat_id, &request_id, name, SecretOutcome::Saved);
-        }
-        true
-    }
-
     fn log_counter_deltas(&mut self) {
         let cur = &self.counters;
         let prev = &self.logged_counters;
@@ -1779,10 +1643,36 @@ impl Engine {
                     Ok(()) => Some(action),
                     Err(e) => self.room_action_failed("card edit", action, &e, now),
                 };
-                if let Some(EngineAction::EditCard { room, event_id, .. }) = settled {
+                if let Some(EngineAction::EditCard {
+                    room,
+                    event_id,
+                    closes: true,
+                    ..
+                }) = settled
+                {
                     self.card_edited(&room, &event_id);
                 }
             }
+            (action @ EngineAction::React { .. }, ActionResult::React(Err(e))) => {
+                // the card works without it: tried again later, or left out, and never said
+                let final_no = matches!(
+                    e.kind,
+                    TransportErrorKind::Refused | TransportErrorKind::Rejected
+                );
+                if !final_no {
+                    self.outbox.retry_reaction(action, now);
+                }
+            }
+            (EngineAction::React { .. }, _) => {}
+            (EngineAction::LookForWaiting { .. }, ActionResult::Waiting(cards)) => {
+                let root = &self.root;
+                let title = |chat: &str| {
+                    chat_store::load(root, chat).map_or_else(|_| String::new(), |(s, _)| s.title)
+                };
+                let lines = self.waiting.look(cards, now, title);
+                self.tell_waiting(lines);
+            }
+            (EngineAction::LookForWaiting { .. }, _) => {}
             (action @ EngineAction::LeaveRoom { .. }, ActionResult::Leave(result)) => {
                 // a refused leave means the bot is not in the room any more
                 let left = !matches!(&result, Err(e) if e.kind != TransportErrorKind::Refused);
@@ -1878,35 +1768,15 @@ impl Engine {
             (EngineAction::JoinRoom { room, hook, .. }, ActionResult::Joined(Ok(messages))) => {
                 self.apply_join_result(room, hook, Ok(messages), now)
             }
-            (
-                EngineAction::Permission { card, .. } | EngineAction::AnswerQuestion { card, .. },
-                ActionResult::Agent(Err(_)),
-            ) => self.answer_lost(card),
-            (
-                EngineAction::FinishSecretRow {
-                    chat_id,
-                    request_id,
-                    name,
-                    ..
-                },
-                ActionResult::Agent(result),
-            ) => {
-                if result.is_ok() {
-                    if let Some(p) = self.pending_secrets.get_mut(&request_id) {
-                        p.names.retain(|n| n != &name);
-                    }
-                    if self
-                        .pending_secrets
-                        .get(&request_id)
-                        .is_some_and(|p| p.names.is_empty())
-                    {
-                        self.pending_secrets.remove(&request_id);
-                    }
-                } else {
-                    log::warn!(target: "gateway", "gateway: secret answer failed");
+            (EngineAction::AnswerCard { key, user, .. }, ActionResult::Card(Err(why))) => {
+                log::warn!(target: "gateway", "gateway: a card answer was not taken by the agent");
+                if user {
+                    let lost_at = now.saturating_add(ERROR_FLUSH_MS);
+                    let effects = self.cards.refused(&key, why, lost_at);
+                    self.carry_out(effects, None);
                 }
-                let _ = chat_id;
             }
+            (EngineAction::AnswerCard { .. }, _) => {}
             (
                 EngineAction::CancelAgent {
                     reply: Some(room), ..
@@ -2034,9 +1904,6 @@ impl Engine {
             (EngineAction::CheckJoined { .. }, _) => {}
             (EngineAction::CreateRoom { .. }, _) => {}
             (EngineAction::JoinRoom { .. }, _) => {}
-            (EngineAction::Permission { .. }, _) => {}
-            (EngineAction::AnswerQuestion { .. }, _) => {}
-            (EngineAction::FinishSecretRow { .. }, _) => {}
             (EngineAction::SetModel { .. }, _) => {}
             (EngineAction::FetchExcerpt { .. }, _) => {}
             (
@@ -2155,7 +2022,7 @@ impl Engine {
                 };
                 parts.pop_front();
                 if parts.is_empty() {
-                    self.delivered(room, to, hook, event_id, now);
+                    self.delivered(&room, to, hook, event_id);
                 } else {
                     self.outbox
                         .push_front(message(&room, to, parts.into(), hook));
@@ -2177,14 +2044,7 @@ impl Engine {
     }
 
     /// Every part of a message is in the room; `event_id` is the last one's.
-    fn delivered(
-        &mut self,
-        room: String,
-        to: Reader,
-        hook: DeliverHook,
-        event_id: EventId,
-        now: u64,
-    ) {
+    fn delivered(&mut self, room: &str, to: Reader, hook: DeliverHook, event_id: EventId) {
         if !matches!(hook, DeliverHook::Failure | DeliverHook::GivenUp) {
             self.clear_error();
         }
@@ -2195,74 +2055,17 @@ impl Engine {
             | DeliverHook::Answer { .. }
             | DeliverHook::Restarted { .. }
             | DeliverHook::Notice { .. }) => self.settle_message(hook),
-            DeliverHook::ApprovalCard {
-                chat_id,
-                request_id,
-                body,
-                approvable,
-                shell,
-                ..
-            } => {
-                let settled = self.undelivered.remove(&request_id).and_then(|u| u.closed);
-                let card = CardRef {
-                    room,
-                    to,
-                    event_id,
-                    body,
-                };
-                if let Some(status) = settled {
-                    // the request resolved before its card was sent (G20): close it
-                    self.close_card(&card, status);
-                } else if shell && !self.config.command_approvals {
-                    // the switch went off while the card was in flight: deny and close it
-                    self.deny(&chat_id, &request_id);
-                    self.close_card(&card, closed::DENIED);
-                } else {
-                    self.card_posted(&chat_id, &card);
-                    self.card_approvals.insert(
-                        (card.room.clone(), card.event_id.clone()),
-                        request_id.clone(),
-                    );
-                    self.pending_approvals.insert(
-                        request_id,
-                        PendingApproval {
-                            chat_id,
-                            card,
-                            approvable,
-                            shell,
-                            expires_at: now.saturating_add(self.config.approval_timeout_ms()),
-                        },
-                    );
-                }
+            DeliverHook::Card { key } => {
+                let effects = self.cards.delivered(&key, event_id);
+                self.carry_out(effects, Some(&to));
             }
-            DeliverHook::QuestionCard {
-                chat_id,
-                request_id,
-                body,
-                questions,
-                ..
-            } => {
-                let settled = self.undelivered.remove(&request_id).and_then(|u| u.closed);
-                let card = CardRef {
-                    room,
-                    to,
+            DeliverHook::Waiting { key } => {
+                let line = CardRef {
+                    room: room.to_string(),
                     event_id,
-                    body,
                 };
-                if let Some(status) = settled {
-                    self.close_card(&card, status);
-                } else {
-                    self.card_posted(&chat_id, &card);
-                    self.pending_questions.insert(
-                        request_id,
-                        PendingQuestion {
-                            chat_id,
-                            card,
-                            questions,
-                            expires_at: now.saturating_add(self.config.approval_timeout_ms()),
-                        },
-                    );
-                }
+                let edit = self.waiting.settled(&key, Some(line));
+                self.tell_waiting(edit);
             }
         }
     }
@@ -2270,7 +2073,11 @@ impl Engine {
     /// A message was given up. `refused`: the room takes nothing, so no line is tried either.
     fn not_delivered(&mut self, room: String, to: Reader, hook: DeliverHook, refused: bool) {
         self.counters.sends_failed += 1;
-        let line = !refused && !matches!(hook, DeliverHook::GivenUp | DeliverHook::Notice { .. });
+        let silent = matches!(
+            hook,
+            DeliverHook::GivenUp | DeliverHook::Notice { .. } | DeliverHook::Waiting { .. }
+        );
+        let line = !refused && !silent;
         self.settle_message(hook);
         if line {
             self.outbox.push_front(message(
@@ -2293,8 +2100,11 @@ impl Engine {
             DeliverHook::Notice { chat_id, room_id } => {
                 self.queue_leave(&room_id, LeaveHook::Notice { chat_id });
             }
-            card @ (DeliverHook::ApprovalCard { .. } | DeliverHook::QuestionCard { .. }) => {
-                self.settle_card(card);
+            DeliverHook::Card { key } => {
+                self.cards.not_delivered(&key);
+            }
+            DeliverHook::Waiting { key } => {
+                self.waiting.settled(&key, None);
             }
         }
     }
@@ -2434,11 +2244,16 @@ impl Engine {
                             .map(|old| (old.to_string(), self.reader_of(old)));
                         // an answer that is finished belongs to the old room
                         self.flush_all_turns(&chat_id);
-                        // a card in the old room could not be answered from the new one
-                        self.close_chat_cards(&chat_id);
+                        // a card in the old room could not be answered from the new one: it is asked
+                        // again there
+                        let cards = self.close_chat_cards(&chat_id);
                         self.state.bind_chat(&chat_id, &room, user);
                         self.save_state();
                         self.ensure_agent_open(&chat_id, &meta);
+                        for card in cards {
+                            let effects = self.cards.open(&chat_id, &room, card);
+                            self.carry_out(effects, None);
+                        }
                         self.queue_deliver(&control_room, &format!("https://matrix.to/#/{room}"));
                         if let Some((old, to)) = old {
                             let line = "This chat moved to a new room.";
@@ -2608,17 +2423,8 @@ impl Engine {
         // fail closed: turning command approvals off revokes every pending shell card (its Allow
         // reaction can no longer run a shell command)
         if !self.config.command_approvals {
-            let shell_ids: Vec<String> = self
-                .pending_approvals
-                .iter()
-                .filter(|(_, p)| p.shell)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in shell_ids {
-                if let Some(p) = self.close_approval(&id, closed::DENIED) {
-                    self.deny(&p.chat_id, &id);
-                }
-            }
+            let effects = self.cards.refuse_shell();
+            self.carry_out(effects, None);
         }
         if !self.state.chats.is_empty() || devices_out {
             self.save_state();
@@ -2931,6 +2737,7 @@ impl Engine {
         if self.mode == ConnectionMode::Idle {
             return false;
         }
+        self.cards.sync_begins();
         self.transport.status().logged_in
     }
 
@@ -2963,8 +2770,8 @@ impl Engine {
         ok
     }
 
-    /// Time-driven work: pairing-room/code timeout, approval/question timeouts, pending turn
-    /// flush, and the note reconcile (archive/delete).
+    /// Time-driven work: pairing-room/code timeout, pending turn flush, and the note reconcile
+    /// (archive/delete). No card ends by time.
     pub fn tick(&mut self, now: u64) {
         let _ = self.sync_mode(now);
         if self.mode == ConnectionMode::Idle {
@@ -3012,34 +2819,9 @@ impl Engine {
                 self.request_pairing_leave(&room);
             }
         }
-        // approval timeouts resolve as Deny
-        let expired: Vec<String> = self
-            .pending_approvals
-            .iter()
-            .filter(|(_, p)| now >= p.expires_at)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            if let Some(p) = self.close_approval(&id, closed::TIMED_OUT) {
-                self.deny(&p.chat_id, &id);
-            }
-        }
-        // question timeouts resolve as skipped/denied
-        let expired: Vec<String> = self
-            .pending_questions
-            .iter()
-            .filter(|(_, p)| now >= p.expires_at)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            if let Some(p) = self.close_question(&id, closed::TIMED_OUT) {
-                self.skip(&p.chat_id, &id);
-            }
-        }
-        // a card that never reached the room answers its agent at the same deadline
-        for hook in self.outbox.take_cards(|_, expires_at| now >= expires_at) {
-            self.settle_card(hook);
-        }
+        // an answer the agent did not take, with no word since of how its card ended
+        let effects = self.cards.lost(now, ANSWER_LOST_LINE);
+        self.carry_out(effects, None);
         // pending turns whose TurnChanges did not arrive in time
         let due: Vec<String> = self
             .pending_turns
@@ -3058,8 +2840,35 @@ impl Engine {
             self.last_reconcile = now;
             self.reconcile_chats(now);
         }
+        if now.saturating_sub(self.last_look) >= LOOK_MS
+            && !self.away()
+            && !self.state.users.is_empty()
+        {
+            self.last_look = now;
+            let shown = self.cards_seen();
+            self.outbox.push(EngineAction::LookForWaiting { shown });
+        }
         self.refresh_typing();
         self.log_counter_deltas();
+    }
+
+    /// The cards whose user is in the room that has them. One who left finds them there no more.
+    fn cards_seen(&self) -> BTreeSet<CardKey> {
+        self.cards
+            .in_rooms()
+            .filter(|((chat, _), room)| {
+                let user = self
+                    .state
+                    .chats
+                    .get(chat)
+                    .and_then(|b| b.user_id.as_deref());
+                !user.is_some_and(|user| {
+                    self.membership_left
+                        .contains(&(room.to_string(), user.to_string()))
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Show "typing" in the room of every chat whose turn runs, unless the turn waits for the
@@ -3070,13 +2879,7 @@ impl Engine {
             self.typing.clear();
             return;
         }
-        let waiting: HashSet<&str> = self
-            .pending_approvals
-            .values()
-            .map(|p| p.chat_id.as_str())
-            .chain(self.pending_questions.values().map(|p| p.chat_id.as_str()))
-            .chain(self.pending_secrets.values().map(|p| p.chat_id.as_str()))
-            .collect();
+        let waiting: HashSet<&str> = self.cards.waiting_chats().collect();
         let on: BTreeMap<RoomId, Reader> = self
             .state
             .chats
@@ -3117,11 +2920,25 @@ impl Engine {
     pub fn handle_transport_event(&mut self, event: TransportEvent, now: u64) {
         match event {
             TransportEvent::Message(m) => self.handle_message(m, now),
+            TransportEvent::Echo { event_id, .. } => self.cards.echoed(&event_id),
             TransportEvent::Attachment(m) => self.handle_attachment(m, now),
-            TransportEvent::Reaction(r) => self.handle_reaction(r, now),
+            TransportEvent::Reaction(r) => self.handle_reaction(r),
+            TransportEvent::EventRemoved {
+                room_id,
+                removed_event_id,
+                sender,
+            } => {
+                let taken = self
+                    .card_user(&room_id, &sender)
+                    .is_some_and(|chat| self.cards.removed(&chat, &room_id, &removed_event_id));
+                if !taken {
+                    self.counters.ignored += 1;
+                }
+            }
             TransportEvent::Membership(m) => self.handle_membership(m),
             TransportEvent::Invite(i) => self.handle_invite(i, now),
             TransportEvent::Gap { room_id } => {
+                self.cards.echoes_skipped(&room_id);
                 if matches!(
                     self.room_kind(&room_id),
                     Some(RoomKind::Chat | RoomKind::Control)
@@ -3548,70 +3365,35 @@ impl Engine {
         }
     }
 
-    fn handle_reaction(&mut self, r: ReactionEvent, now: u64) {
-        // Reactions are Matrix plaintext (never encrypted) and carry no device proof. The owner
-        // ruling (issue #121 G1) keeps them as the approval gesture: inside a bound chat room a
-        // reaction from an allowlisted user id is honoured, for a pending card targeted at that
-        // event id in that room, and only ✅/❌; nothing in the body is parsed as data. A chat no
-        // longer owned by this host (handoff) never resolves a stale card.
-        let Some(chat_id) = self.state.chat_of_room(&r.room_id).map(str::to_string) else {
-            self.counters.ignored += 1;
-            return;
-        };
+    /// The chat of a room whose cards `sender` may answer with a reaction. Reactions are Matrix
+    /// plaintext (never encrypted) and carry no device proof. The owner ruling (issue #121 G1,
+    /// ADR 2026-12-31) keeps them as the answer to every card: inside a bound chat room, from the
+    /// chat's own user, who is on the allowlist. A chat no longer owned by this host (handoff) never
+    /// resolves a stale card.
+    fn card_user(&mut self, room_id: &str, sender: &str) -> Option<String> {
+        let chat_id = self.state.chat_of_room(room_id).map(str::to_string)?;
         // a note that cannot be read right now does not lose the answer: the card is still ours
         // (a handoff closes it)
         if self.ownership(&chat_id) == Ownership::NotOurs {
-            self.counters.ignored += 1;
-            return;
+            return None;
         }
-        if !self.config.allowed(&r.sender) {
+        if !self.config.allowed(sender) {
             self.counters.unverified += 1;
-            self.counters.ignored += 1;
-            return;
+            return None;
         }
-        // a reaction only counts from the chat's own bound user
-        let bound_user = self
-            .state
-            .chats
-            .get(&chat_id)
-            .and_then(|b| b.user_id.as_deref());
-        if bound_user != Some(r.sender.as_str()) {
-            self.counters.ignored += 1;
-            return;
+        let user = self.state.chats.get(&chat_id)?.user_id.as_deref();
+        (user == Some(sender)).then_some(chat_id)
+    }
+
+    fn handle_reaction(&mut self, r: ReactionEvent) {
+        let effects = self.card_user(&r.room_id, &r.sender).and_then(|chat| {
+            self.cards
+                .reacted(&chat, &r.room_id, &r.target_event_id, &r.key, &r.event_id)
+        });
+        match effects {
+            Some(effects) => self.carry_out(effects, None),
+            None => self.counters.ignored += 1,
         }
-        let Some(decision) = policy::approval_reaction(&r.key) else {
-            self.counters.ignored += 1;
-            return;
-        };
-        let key = (r.room_id.clone(), r.target_event_id.clone());
-        let Some(request_id) = self.card_approvals.get(&key).cloned() else {
-            self.counters.ignored += 1;
-            return;
-        };
-        let Some(pending) = self.pending_approvals.get(&request_id) else {
-            self.card_approvals.remove(&key);
-            return;
-        };
-        if pending.chat_id != chat_id || pending.card.room != r.room_id {
-            self.counters.ignored += 1;
-            return;
-        }
-        if decision == PermissionDecision::Allow
-            && (!pending.approvable || (pending.shell && !self.config.command_approvals))
-        {
-            // truncated cards take no approve reaction; a shell card whose policy was turned off
-            // is never allowed by a stale reaction
-            self.counters.ignored += 1;
-            return;
-        }
-        let status = match decision {
-            PermissionDecision::Allow => closed::ALLOWED,
-            PermissionDecision::Deny => closed::DENIED,
-        };
-        if let Some(p) = self.close_approval(&request_id, status) {
-            self.queue_permission(&chat_id, &request_id, decision, Some(p.card));
-        }
-        let _ = now;
     }
 
     // ---- chat room ---------------------------------------------------------------------
@@ -3730,9 +3512,14 @@ impl Engine {
     fn handle_chat_message(&mut self, chat_id: &str, m: &MessageEvent, now: u64) {
         let parsed = commands::parse(&m.body);
         if matches!(parsed, Parsed::NotCommand) {
-            // an open question card takes a plain reply as the answer
-            if self.pending_question_for_chat(chat_id).is_some() {
-                self.answer_pending_question(chat_id, &m.room_id, &m.body);
+            let wanted = self.cards.wanted(chat_id);
+            if !wanted.is_empty() && !is_word(&m.body) && holds_secret(&m.body, &wanted) {
+                self.deliver(&m.room_id, LOOKS_SECRET_LINE);
+                return;
+            }
+            // a word of an open card is its answer
+            if let Typed::Card(effects) = self.cards.typed(chat_id, &m.body) {
+                self.carry_out(effects, None);
                 return;
             }
             if !self.turn_rate_ok(m, now) {
@@ -3884,52 +3671,11 @@ impl Engine {
         }
     }
 
-    fn pending_question_for_chat(&self, chat_id: &str) -> Option<String> {
-        self.pending_questions
-            .iter()
-            .find(|(_, p)| p.chat_id == chat_id)
-            .map(|(id, _)| id.clone())
-    }
-
-    fn answer_pending_question(&mut self, chat_id: &str, room_id: &str, body: &str) {
-        let Some((request_id, pending)) = self
-            .pending_questions
-            .iter()
-            .find(|(_, p)| p.chat_id == chat_id)
-            .map(|(id, p)| (id.clone(), p.questions.clone()))
-        else {
-            return;
-        };
-        let picks = match commands::parse_answers(&pending, body) {
-            Ok(p) => p,
-            Err(_) => {
-                self.deliver(room_id, "Reply with the option numbers shown.");
-                return;
-            }
-        };
-        let answers: Vec<QuestionAnswer> = picks
-            .iter()
-            .map(|(qi, opts)| QuestionAnswer {
-                question: pending[*qi].question.clone(),
-                answers: opts
-                    .iter()
-                    .filter_map(|oi| pending[*qi].options.get(*oi).map(|o| o.label.clone()))
-                    .collect(),
-            })
-            .collect();
-        let Some(p) = self.close_question(&request_id, closed::ANSWERED) else {
-            return;
-        };
-        self.queue_answer_question(&p.chat_id, &request_id, Some(answers), Some(p.card));
-        self.counters.questions_answered += 1;
-    }
-
-    /// Drop a chat's transient gateway state: deny pending approvals, skip pending questions,
-    /// forget requested secrets, queued turns, turn text/error and any pending error post (G4).
+    /// Drop a chat's transient gateway state: its cards in the room, queued turns, turn text/error and
+    /// any pending error post (G4). What stops the chat closes its cards for the agent.
     /// One cleanup path for `/stop`, archive/delete notices and handoff (`forget_chat`).
     fn reset_chat_state(&mut self, chat_id: &str) {
         self.close_chat_cards(chat_id);
-        self.pending_secrets.retain(|_, p| p.chat_id != chat_id);
         self.pending_turns.remove(chat_id);
         self.turn_text.remove(chat_id);
         self.turn_error.remove(chat_id);
@@ -3939,42 +3685,16 @@ impl Engine {
         self.note_unsent_answer(chat_id);
     }
 
-    /// Answer and close every card of a chat, posted or on its way: denied and skipped.
-    fn close_chat_cards(&mut self, chat_id: &str) {
-        let approvals: Vec<String> = self
-            .pending_approvals
-            .iter()
-            .filter(|(_, p)| p.chat_id == chat_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in approvals {
-            if let Some(p) = self.close_approval(&id, closed::DENIED) {
-                // answer the backend permission before/with the turn cancel so the backend
-                // never keeps waiting on a card the gateway already closed
-                self.deny(&p.chat_id, &id);
-            }
+    /// Close every card of a chat in its room; one still waiting to be sent is never posted, one
+    /// being sent right now is closed as soon as it appears. The cards, for the chat's next room.
+    fn close_chat_cards(&mut self, chat_id: &str) -> Vec<OpenCard> {
+        let unsent = self.outbox.take_cards(|(chat, _)| chat == chat_id);
+        let (cards, effects) = self.cards.close_chat(chat_id);
+        self.carry_out(effects, None);
+        for key in unsent {
+            self.cards.withdrawn(&key);
         }
-        let questions: Vec<String> = self
-            .pending_questions
-            .iter()
-            .filter(|(_, p)| p.chat_id == chat_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in questions {
-            if let Some(p) = self.close_question(&id, closed::SKIPPED) {
-                self.skip(&p.chat_id, &id);
-            }
-        }
-        // a card still waiting to be sent is answered and never posted; one being sent right now
-        // is closed as soon as it appears
-        for hook in self.outbox.take_cards(|chat, _| chat == chat_id) {
-            self.settle_card(hook);
-        }
-        for u in self.undelivered.values_mut() {
-            if u.chat_id == chat_id {
-                u.closed.get_or_insert(closed::GONE);
-            }
-        }
+        cards
     }
 
     /// Queue the one notice; once it is delivered the bot leaves the room and the binding moves.
@@ -4752,15 +4472,8 @@ impl Engine {
                 (Ownership::NotOurs, _) => return,
                 // no card is posted on a note that cannot be read, but the agent is answered:
                 // it would wait for ever
-                (
-                    Ownership::Unreadable,
-                    AgentNotification::PermissionRequest { request_id, .. },
-                ) => {
-                    self.deny(chat_id, request_id);
-                    return;
-                }
-                (Ownership::Unreadable, AgentNotification::QuestionRequest { request_id, .. }) => {
-                    self.skip(chat_id, request_id);
+                (Ownership::Unreadable, AgentNotification::CardOpened(card)) => {
+                    self.refuse_card(chat_id, &card.id);
                     return;
                 }
                 (Ownership::Ours | Ownership::Unreadable, _) => {}
@@ -4901,152 +4614,36 @@ impl Engine {
                     }
                 }
             }
-            AgentNotification::PermissionRequest {
-                request_id,
-                tool,
-                input,
-                description,
-                shell,
-            } => {
-                if self.pending_approvals.contains_key(&request_id)
-                    || self.undelivered.contains_key(&request_id)
-                {
-                    return;
-                }
+            AgentNotification::CardOpened(card) => {
                 // The shell gate normally denies these before any request is raised; if one
                 // reaches the engine with approvals off it is denied with no card.
                 let cwd = self
                     .opened
                     .get(chat_id)
                     .map_or(self.root.as_path(), Path::new);
-                let files = (!shell).then_some((self.root.as_path(), cwd));
-                if (shell && !self.config.command_approvals)
-                    || policy::touches_vault_config(&input, files)
-                {
-                    self.deny(chat_id, &request_id);
+                let files = (!card.shell).then_some((self.root.as_path(), cwd));
+                let refused = (card.shell && !self.config.command_approvals)
+                    || policy::touches_vault_config(&card.input, files);
+                if refused {
+                    self.refuse_card(chat_id, &card.id);
                     return;
                 }
-                let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
-                    self.deny(chat_id, &request_id);
-                    return;
-                };
-                match render::approval_card(&tool, description.as_deref(), &input, shell) {
-                    render::ApprovalOutcome::TooLongShell => {
-                        self.deliver(&room, TOO_LONG_SHELL);
-                        self.deny(chat_id, &request_id);
-                    }
-                    render::ApprovalOutcome::Card(card) => {
-                        self.undelivered.insert(
-                            request_id.clone(),
-                            Undelivered {
-                                chat_id: chat_id.to_string(),
-                                closed: None,
-                            },
-                        );
-                        let mut parts = card.lead;
-                        parts.push(card.body.clone());
-                        self.outbox.push(message(
-                            &room,
-                            self.reader_of(&room),
-                            parts,
-                            DeliverHook::ApprovalCard {
-                                chat_id: chat_id.to_string(),
-                                request_id,
-                                body: card.body,
-                                approvable: card.approvable,
-                                shell,
-                                expires_at: now.saturating_add(self.config.approval_timeout_ms()),
-                            },
-                        ));
-                    }
-                }
-            }
-            AgentNotification::PermissionResolved {
-                request_id,
-                allowed,
-            } => {
-                let status = if allowed {
-                    closed::ALLOWED
-                } else {
-                    closed::DENIED
-                };
-                if self.close_approval(&request_id, status).is_none() {
-                    if let Some(u) = self.undelivered.get_mut(&request_id) {
-                        u.closed = Some(status);
-                    }
-                }
-            }
-            AgentNotification::QuestionRequest {
-                request_id,
-                questions,
-            } => {
-                if self.pending_questions.contains_key(&request_id)
-                    || self.undelivered.contains_key(&request_id)
-                {
-                    return;
-                }
-                let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) else {
-                    self.skip(chat_id, &request_id);
-                    return;
-                };
-                self.undelivered.insert(
-                    request_id.clone(),
-                    Undelivered {
-                        chat_id: chat_id.to_string(),
-                        closed: None,
-                    },
-                );
-                let body = render::question_card(&questions);
-                self.outbox.push(message(
-                    &room,
-                    self.reader_of(&room),
-                    vec![body.clone()],
-                    DeliverHook::QuestionCard {
-                        chat_id: chat_id.to_string(),
-                        request_id,
-                        body,
-                        questions,
-                        expires_at: now.saturating_add(self.config.approval_timeout_ms()),
-                    },
-                ));
-            }
-            AgentNotification::QuestionResolved {
-                request_id,
-                answered,
-            } => {
-                let status = if answered {
-                    closed::ANSWERED
-                } else {
-                    closed::SKIPPED
-                };
-                if self.close_question(&request_id, status).is_none() {
-                    if let Some(u) = self.undelivered.get_mut(&request_id) {
-                        u.closed = Some(status);
-                    }
-                }
-            }
-            AgentNotification::SecretRequest { request_id, names } => {
-                let project = self
-                    .opened
-                    .get(chat_id)
-                    .cloned()
-                    .unwrap_or_else(|| self.root.to_string_lossy().into_owned());
-                self.pending_secrets.insert(
-                    request_id.clone(),
-                    PendingSecret {
-                        chat_id: chat_id.to_string(),
-                        request_id,
-                        names: names.clone(),
-                        project,
-                    },
-                );
+                // with no room it waits for a desktop, and the control room says so
                 if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
-                    let line = render::secret_request_text(&names);
-                    self.deliver(&room, &line);
+                    let effects = self.cards.open(chat_id, &room, card);
+                    self.carry_out(effects, None);
                 }
             }
-            AgentNotification::SecretResolved { request_id } => {
-                self.pending_secrets.remove(&request_id);
+            AgentNotification::CardClosed(card) => {
+                // one that is over before it was sent is not sent
+                let unsent = self
+                    .outbox
+                    .take_cards(|(chat, id)| chat == chat_id && *id == card.id);
+                for key in &unsent {
+                    self.cards.withdrawn(key);
+                }
+                let effects = self.cards.closed(chat_id, &card);
+                self.carry_out(effects, None);
             }
             AgentNotification::OwnershipAnswered {
                 room_id,
@@ -5237,14 +4834,12 @@ impl Engine {
         self.log_counter_deltas();
     }
 
-    /// Are there pending turns/approvals/questions or a pairing room still active? Used by the
+    /// Are there pending turns or a pairing room still active? Used by the
     /// feature glue to decide whether the worker must keep ticking.
     pub fn has_live_state(&self) -> bool {
         self.pairing_live.is_some()
             || !self.pairing_leaves.is_empty()
             || !self.pending_turns.is_empty()
-            || !self.pending_approvals.is_empty()
-            || !self.pending_questions.is_empty()
             || !self.pending_notices.is_empty()
     }
 }

@@ -146,11 +146,10 @@ fn the_composed_host_has_the_agents_shared_folder() {
         let (data, vault) = (dir.path().join("writer"), dir.path().join("vault"));
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&vault).unwrap();
-        let identity = container
-            .then(|| crate::spawn_identity::tests_support::identity_for_current_user(&data));
+        let identity =
+            container.then(|| crate::spawn_identity::tests_support::host_identity(&data));
         let settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
-        let host = ServeHost::with_spawn_identity_for_tests(data, vault, settings, None, identity)
-            .unwrap();
+        let host = ServeHost::with_agents(data, vault, settings, None, identity).unwrap();
         host.start_features(crate::features::Boot::none()).unwrap();
         let shared = dir.path().join("agents/shared");
         assert_eq!(
@@ -158,7 +157,7 @@ fn the_composed_host_has_the_agents_shared_folder() {
             container.then(|| shared.clone())
         );
         let mode = std::fs::metadata(&shared).map(|m| m.permissions().mode() & 0o7777);
-        assert_eq!(mode.ok(), container.then_some(0o750));
+        assert_eq!(mode.ok(), container.then_some(0o700));
         crate::features::lifecycle::exit_until(&host, Instant::now() + Duration::from_secs(20));
     }
 }

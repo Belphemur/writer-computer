@@ -148,11 +148,8 @@ pub struct HostChat {
 
 /// What a caller hears of a chat it sends messages to.
 pub enum ChatNews<'a> {
-    /// An event of the chat, after its note took it. `is_shell`: is this tool the backend's shell?
-    Event {
-        event: &'a AgentEvent,
-        is_shell: &'a dyn Fn(&str) -> bool,
-    },
+    /// An event of the chat, after its note took it.
+    Event { event: &'a AgentEvent },
     /// The chat is not being saved (`Some`, said once), or it is again.
     Saving(Option<&'a ChatStoreError>),
 }
@@ -491,6 +488,11 @@ impl HostChats {
         writer.set_report(Arc::new(move |chat_id, failed| {
             told.tell(chat_id, ChatNews::Saving(failed));
         }));
+    }
+
+    /// `sink` hears the chat from now on, also when somebody else sends its messages.
+    pub fn set_sink(&self, chat_id: &str, sink: ChatSink) {
+        self.told.sinks.lock().insert(chat_id.to_string(), sink);
     }
 
     /// Write what the chat's note still waits for, now: who reads the note next sees a finished turn
@@ -849,7 +851,6 @@ impl HostChats {
         let chat_id = chat_id.to_string();
         let writer = Arc::clone(writer);
         let told = Arc::clone(&self.told);
-        let sessions = Arc::downgrade(&self.sessions);
         Arc::new(move |env| {
             // the note's fold sees every event (session id, messages, turns) before anybody else
             let lookup = |message_id: &str| {
@@ -870,19 +871,7 @@ impl HostChats {
                 }
                 _ => {}
             }
-            let is_shell = |tool: &str| {
-                sessions
-                    .upgrade()
-                    .and_then(|s| s.by_chat(&chat_id))
-                    .is_some_and(|s| s.backend().tools().is_shell(tool))
-            };
-            told.tell(
-                &chat_id,
-                ChatNews::Event {
-                    event: &env.event,
-                    is_shell: &is_shell,
-                },
-            );
+            told.tell(&chat_id, ChatNews::Event { event: &env.event });
         })
     }
 

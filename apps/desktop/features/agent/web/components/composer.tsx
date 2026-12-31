@@ -54,6 +54,7 @@ import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { useModelRefusal } from "@features/agent/web/hooks/use-enabled-agent-models";
 import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import { CHAT_OWNERSHIP_REFUSED_NOTICE } from "@features/agent/web/stores/agent-store";
+import { selectRemoteWaits, useRemoteCards } from "@features/agent/web/stores/remote-cards";
 import {
   SLASH_EMPTY_TEXT,
   SOURCE_LABEL,
@@ -254,7 +255,7 @@ export function Composer({
   const waitingForSummary = useBranchLoad(chatId)?.status === "loading";
   const busy = isBusy(chat);
   // a run of the chat that goes on after its turn is stopped by Stop too
-  const stoppable = canStop(chat);
+  const stoppable = canStop(chat, useRemoteCards(selectRemoteWaits(chatId)));
   const text = draft.text;
   // the picture stays in the draft: another model takes it
   const cannotRead = useModelRefusal(chatId, draft.mentions);

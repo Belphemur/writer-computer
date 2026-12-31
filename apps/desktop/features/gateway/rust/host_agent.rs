@@ -5,10 +5,13 @@
 //! switched off it is not there, and switched on again it is another one.
 
 use super::core::agent::{
-    notification_from_event, AgentNotification, AgentOpen, AgentPort, AgentSink, TurnState,
+    notification_from_event, AgentNotification, AgentOpen, AgentPort, AgentSink, NotAnswered,
+    TurnState, WaitingCard,
 };
+use super::core::cards::CardKey;
 use crate::agent::backend::AgentModel;
-use crate::agent::events::{PermissionDecision, QuestionAnswer};
+use crate::agent::cards::{CardPlace, CardReply, ALREADY_ANSWERED};
+use crate::agent::events::AgentEvent;
 use crate::agent::host_chats::{ChatNews, ChatSink, HostChats, HostMessage};
 use crate::agent::host_settings::host_permission_mode;
 use crate::agent::session::{AgentSessions, SessionOrigin, AGENT_UNAVAILABLE};
@@ -17,8 +20,8 @@ use crate::features::points::Points;
 use crate::serve::SERVE_LABEL;
 use crate::text_diff::DiffRowKind;
 use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Weak};
 
 /// The chats with a room, each with what its room hears.
 pub struct HostAgent {
@@ -66,15 +69,6 @@ impl HostAgent {
             .map_or_else(|| SERVE_LABEL.to_string(), |o| o.label)
     }
 
-    /// `f` on the store of a chat of this gateway, with the chat's window label.
-    fn with_session(
-        &self,
-        chat_id: &str,
-        f: impl FnOnce(&AgentSessions, &str) -> Result<(), crate::agent::session::Rejected>,
-    ) -> Result<(), String> {
-        f(self.agent()?.sessions(), &self.label(chat_id)).map_err(|e| e.0)
-    }
-
     /// The gateway stops: the chats with a room end, their notes whole; every other chat of the host
     /// goes on.
     pub fn shutdown(&self) {
@@ -118,26 +112,70 @@ impl HostAgent {
     }
 }
 
-/// What the room of a chat hears of it.
-fn room_sink(sink: AgentSink) -> ChatSink {
+/// What the room of a chat hears of it. Its cards come from the session, as every other place that
+/// shows them has them.
+fn room_sink(
+    sink: AgentSink,
+    sessions: Weak<AgentSessions>,
+    label: String,
+    chat: String,
+) -> ChatSink {
     Arc::new(move |news| {
-        let told = match news {
-            ChatNews::Event { event, is_shell } => notification_from_event(event, is_shell),
-            ChatNews::Saving(failed) => Some(AgentNotification::Saving {
-                problem: failed.map(|e| e.save_reason().to_string()),
-            }),
+        let event = match news {
+            ChatNews::Event { event } => event,
+            ChatNews::Saving(failed) => {
+                sink(AgentNotification::Saving {
+                    problem: failed.map(|e| e.save_reason().to_string()),
+                });
+                return;
+            }
         };
-        if let Some(n) = told {
+        if let Some(n) = notification_from_event(event) {
             sink(n);
+            return;
+        }
+        let Some(sessions) = sessions.upgrade() else {
+            return;
+        };
+        if let AgentEvent::SecretRowStored { request_id, .. } = event {
+            // the card shows only what is still wanted: the room has it again
+            let open = sessions.open_cards(&label, &chat);
+            if let Some((_, card)) = open.into_iter().find(|(_, c)| c.id == *request_id) {
+                sink(AgentNotification::CardOpened(card));
+            }
+        } else if let Some(card) = sessions.card_opened(&chat, event) {
+            sink(AgentNotification::CardOpened(card));
+        } else if let Some(closed) = sessions.card_closed(&chat, event) {
+            sink(AgentNotification::CardClosed(closed));
         }
     })
 }
 
 impl AgentPort for HostAgent {
     fn open(&self, request: AgentOpen, sink: AgentSink) {
+        let (label, chat) = (request.label.clone(), request.chat_id.clone());
         self.opens
             .lock()
-            .insert(request.chat_id.clone(), (request, sink));
+            .insert(chat.clone(), (request, Arc::clone(&sink)));
+        // a chat that runs already (a desktop started it): its room hears it from now on, and has
+        // the cards that wait
+        let Some(agent) = self.running() else {
+            return;
+        };
+        let sessions = agent.sessions();
+        if sessions.by_chat(&chat).is_none() {
+            return;
+        }
+        let hears = room_sink(
+            Arc::clone(&sink),
+            Arc::downgrade(sessions),
+            label.clone(),
+            chat.clone(),
+        );
+        agent.set_sink(&chat, hears);
+        for (_, card) in sessions.open_cards(&label, &chat) {
+            sink(AgentNotification::CardOpened(card));
+        }
     }
 
     fn is_open(&self, chat_id: &str) -> bool {
@@ -222,7 +260,12 @@ impl AgentPort for HostAgent {
             .send(
                 &open,
                 SessionOrigin::HostGateway,
-                Some(room_sink(sink)),
+                Some(room_sink(
+                    sink,
+                    Arc::downgrade(agent.sessions()),
+                    open.label.clone(),
+                    chat_id.to_string(),
+                )),
                 HostMessage::text(text),
             )
             .map_err(|e| e.to_string())?;
@@ -246,38 +289,54 @@ impl AgentPort for HostAgent {
         self.agent()?.stop_turn(&self.label(chat_id), chat_id)
     }
 
-    fn permission(
+    fn answer_card(
         &self,
         chat_id: &str,
-        request_id: &str,
-        decision: PermissionDecision,
-    ) -> Result<(), String> {
-        self.with_session(chat_id, |s, label| {
-            s.permission(label, chat_id, request_id, decision, None, None, None)
-        })
+        card_id: &str,
+        reply: &CardReply,
+    ) -> Result<(), NotAnswered> {
+        let agent = self.agent().map_err(|_| NotAnswered::Closed)?;
+        let sessions = agent.sessions();
+        if sessions.by_chat(chat_id).is_none() {
+            return Err(NotAnswered::Closed);
+        }
+        sessions
+            .answer_card(
+                &self.label(chat_id),
+                chat_id,
+                card_id,
+                reply,
+                CardPlace::Room,
+            )
+            .map(drop)
+            .map_err(|e| {
+                if e.0 == ALREADY_ANSWERED {
+                    // the one who took the card first may still fail
+                    return match sessions.card_view(&self.label(chat_id), chat_id, card_id) {
+                        Some(_) => NotAnswered::Busy,
+                        None => NotAnswered::Closed,
+                    };
+                }
+                log::warn!(target: "gateway", "gateway: a card's answer could not be carried out");
+                NotAnswered::Waits
+            })
     }
 
-    fn answer_question(
-        &self,
-        chat_id: &str,
-        request_id: &str,
-        answers: Option<Vec<QuestionAnswer>>,
-    ) -> Result<(), String> {
-        self.with_session(chat_id, |s, label| {
-            s.answer_question(label, chat_id, request_id, answers)
-        })
-    }
-
-    fn finish_secret_row(
-        &self,
-        chat_id: &str,
-        request_id: &str,
-        name: &str,
-        outcome: crate::agent::events::SecretOutcome,
-    ) -> Result<(), String> {
-        self.with_session(chat_id, |s, label| {
-            s.finish_secret_row(label, chat_id, request_id, name, outcome)
-        })
+    fn waiting_cards(&self, shown: &BTreeSet<CardKey>) -> Vec<WaitingCard> {
+        let Some(agent) = self.running() else {
+            return Vec::new();
+        };
+        let sessions = agent.sessions();
+        let hub = sessions.follow_hub();
+        sessions
+            .waiting_cards(shown)
+            .into_iter()
+            .map(|(chat_id, card_id)| WaitingCard {
+                followed: hub.subscriber_count(&chat_id) > 0,
+                chat_id,
+                card_id,
+            })
+            .collect()
     }
 
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String> {

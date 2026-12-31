@@ -2,8 +2,8 @@
 //! Tauri-free.
 //!
 //! A path that was checked (`vault_ops::confine`) can be another file by the time it is opened: on a
-//! host the agent runs as its own user, writes in the vault, and can swap a file or a folder above
-//! it for a link into what only Writer may read. So the file operations of the vault name a file by
+//! host the agent is kept from the server's own folders, but writes in the vault, and can swap a file
+//! or a folder above it for a link into what only Writer may read. So the file operations of the vault name a file by
 //! the folder that holds it, reached one step at a time from `/` with no link followed
 //! ([`pysandbox::nofollow`](crate::pysandbox)), and everything after that happens in that very
 //! folder, wherever its path leads by then. A path must therefore come with its links resolved, as
@@ -401,7 +401,7 @@ mod imp {
     }
 }
 
-/// Off Unix a folder is its path: Writer runs no agent under another user there.
+/// Off Unix a folder is its path: there is no server there, so nothing Writer reads is closed to its agent.
 #[cfg(not(unix))]
 mod imp {
     use super::*;

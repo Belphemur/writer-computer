@@ -6,6 +6,7 @@ pub mod agents;
 pub mod cli;
 pub mod health;
 pub mod host;
+pub mod secret_move;
 pub mod secrets;
 
 pub use host::{ServeHost, ServeIpcHost};

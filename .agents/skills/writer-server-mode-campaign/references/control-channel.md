@@ -105,8 +105,8 @@ Rules for `apps/desktop/src-tauri/src/control/*` (`protocol`, `tls`, `identity`,
   `pairing::verify_and_consume`, `devices::load_doc`, `FileBackend::load` — a symlinked
   `control`/`tls` dir must fail closed without reading the external target. Write paths already
   refuse symlinked folders; reads must match.
-- Modes: dirs 0700, files 0600 (`identity.json`, `pairing.json`, `devices.json`, `secrets.json`,
-  `key.pem`), cert 0644; atomic temp+rename; corrupt file errors without overwriting.
+- Modes: dirs 0700, files 0600 (`identity.json`, `pairing.json`, `devices.json`, and on a server with
+  `--secret-store file` `secrets.json` and `key.pem`; with `keyring` both are in the store), cert 0644; atomic temp+rename; corrupt file errors without overwriting.
 
 ## Serve wiring
 

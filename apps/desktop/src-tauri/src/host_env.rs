@@ -349,7 +349,49 @@ mod tests {
         why: &'static str,
     }
 
+    /// What makes the command of a child: the last two put a server's confinement in front of it.
+    const MAKES_A_COMMAND: &[&str] = &[
+        "Command::new(",
+        "SpawnIdentity::command(",
+        "spawner.command(",
+    ];
+
+    /// Where the programs of an agent are started: never by a plain `Command::new`, which would
+    /// leave a server's confinement out (`agent_confinement`).
+    const STARTS_AGENTS: &[&str] = &[
+        "agent/",
+        "plugin_proc.rs",
+        "serve/",
+        "features/agent/",
+        "features/gateway/",
+        "features/opencode/",
+    ];
+
     const ELSEWHERE: &[Exempt] = &[
+        Exempt {
+            file: "agent_confinement.rs",
+            call: "Command::new(program)",
+            cfg: None,
+            why: "makes the command; the callers of `SpawnIdentity::command` clean it",
+        },
+        Exempt {
+            file: "agent_confinement.rs",
+            call: "Command::new(tool)",
+            cfg: None,
+            why: "makes the command; the callers of `SpawnIdentity::command` clean it",
+        },
+        Exempt {
+            file: "spawn_identity.rs",
+            call: "Command::new(program)",
+            cfg: None,
+            why: "makes the command; the callers of `SpawnIdentity::command` clean it",
+        },
+        Exempt {
+            file: "features/scope.rs",
+            call: "SpawnIdentity::command(",
+            cfg: None,
+            why: "`Spawner::command`, whose callers clean it",
+        },
         Exempt {
             file: "pysandbox/run.rs",
             call: "Command::new(&wrapped.program)",
@@ -358,19 +400,19 @@ mod tests {
         },
         Exempt {
             file: "agent/binary.rs",
-            call: "Command::new(program)",
+            call: "spawner.command(program)",
             cfg: None,
             why: "env_clear + `agent::env::current`, which reads `host_env::vars`",
         },
         Exempt {
             file: "agent/config_sync.rs",
-            call: "Command::new(&t.program)",
+            call: "spawner.command(&t.program)",
             cfg: None,
             why: "env_clear + the probe target's env, from `agent::env::current`",
         },
         Exempt {
             file: "features/opencode/rust/server.rs",
-            call: "Command::new(&spec.program)",
+            call: "spawner.command(&spec.program)",
             cfg: None,
             why: "env_clear + the launch spec's env, from `agent::env::current`",
         },
@@ -520,7 +562,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         let mut bad = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            if !line.contains("Command::new(") {
+            if !MAKES_A_COMMAND.iter().any(|c| line.contains(c)) {
                 continue;
             }
             if lines[i..lines.len().min(i + 10)]
@@ -563,6 +605,20 @@ mod tests {
         assert!(
             unused.is_empty(),
             "no longer spawns, drop from ELSEWHERE: {unused:?}"
+        );
+    }
+
+    #[test]
+    fn an_agents_program_is_started_through_the_servers_confinement() {
+        let plain: Vec<_> = production_files()
+            .iter()
+            .filter(|(rel, _)| STARTS_AGENTS.iter().any(|s| rel.starts_with(s)))
+            .filter(|(_, text)| text.contains("Command::new("))
+            .map(|(rel, _)| rel)
+            .collect();
+        assert!(
+            plain.is_empty(),
+            "use `Spawner::command` or `SpawnIdentity::command`: {plain:?}"
         );
     }
 

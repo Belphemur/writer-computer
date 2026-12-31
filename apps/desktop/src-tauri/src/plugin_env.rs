@@ -180,6 +180,16 @@ pub(crate) fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Set by a server whose agents have folders of their own: its own home is its data folder. In the
+/// image the account's home is the agents', and a program or a setting looked for there would be one
+/// an agent put there.
+static SERVER_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes `home` what [`home_dir`] answers in this process, once.
+pub fn use_home(home: &Path) {
+    let _ = SERVER_HOME.set(home.to_path_buf());
+}
+
 /// The user's home: the account database's (`getpwuid`), never `$HOME` of the process, which a
 /// caller that starts Writer (`HOME=/tmp/x writer`) chooses. Tests honour `$HOME` (they point it
 /// at a temporary folder); `USERPROFILE` is the fallback where there is no account database.
@@ -187,6 +197,9 @@ pub fn home_dir() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(home) = TEST_HOME.with_borrow(Clone::clone) {
         return Some(home);
+    }
+    if let Some(home) = SERVER_HOME.get() {
+        return Some(home.clone());
     }
     #[cfg(unix)]
     let account = account().map(|a| a.home);

@@ -62,7 +62,6 @@ pub const KEEP_FLOOR: Duration = Duration::from_secs(20);
 pub const SAID_NO: &str = "the user chose not to keep them; don't retry";
 pub const NO_ANSWER: &str = "nobody answered in time; ask the user before running it again";
 pub const CHAT_ENDED: &str = "the chat ended before an answer; don't retry";
-pub const NO_CARD: &str = "a Writer server cannot ask the user to keep them; don't retry";
 pub const STOPPED: &str = "the turn was stopped before an answer; don't retry";
 pub const STOPPED_AFTER_ANSWER: &str =
     "the turn was stopped; the changes were not kept; don't retry";
@@ -178,8 +177,6 @@ pub(crate) async fn ask(
                 CHAT_ENDED
             } else if text == crate::ipc::STOPPED_TEXT {
                 STOPPED
-            } else if text == crate::ipc::NO_CARDS_TEXT {
-                NO_CARD
             } else {
                 SAID_NO
             };

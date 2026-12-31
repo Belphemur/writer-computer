@@ -105,10 +105,10 @@ fn host_status_rows_copy_the_backends_version_policy_and_wording() {
         ),
         ("99.0.0", "Not supported yet".to_string()),
     ] {
-        let tmp = crate::spawn_identity::tests_support::host_test_tempdir();
+        let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("writer");
         std::fs::create_dir_all(&data).unwrap();
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        let id = crate::spawn_identity::tests_support::host_identity(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         let opencode = id.bin_dir.join("opencode");
         crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{version}'\n"));

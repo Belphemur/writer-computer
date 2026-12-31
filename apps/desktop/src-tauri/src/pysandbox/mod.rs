@@ -35,7 +35,7 @@ mod deps;
 mod engine;
 mod envs;
 pub mod grants;
-mod landlock_sandbox;
+pub(crate) mod landlock_sandbox;
 mod layer;
 pub mod on_host;
 mod policy;

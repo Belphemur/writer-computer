@@ -66,6 +66,10 @@ export const TONE_CLASS: Record<HostTrouble["tone"], string> = {
   danger: "text-[var(--danger)]",
 };
 
+/** `Agents: confined (bubblewrap)`, in the server's own words; null for one that does not say. */
+export const confinementSummary = (confinement: string | null | undefined): string | null =>
+  confinement ? `Agents: ${confinement}` : null;
+
 /** `Gateway: not configured` for `unconfigured`/absent, else `Gateway: <state>` (spec §6.10). */
 export function gatewaySummary(gateway: { state?: string | null } | undefined): string {
   const state = gateway?.state?.trim();

@@ -463,7 +463,6 @@ pub async fn agent_answer_secret<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     let label = webview.label().to_string();
-    let consumers = crate::features::live_secret_consumers(&app);
     blocking(move || {
         let sessions = sessions(&app)?;
         match answer {
@@ -474,39 +473,9 @@ pub async fn agent_answer_secret<R: Runtime>(
                 .mute_secret_asks(&label, &chat_id, &request_id)
                 .map_err(AppError::from),
             SecretAnswer::Grant => {
-                let name = sessions
-                    .grantable_secret_row(
-                        &label,
-                        &chat_id,
-                        &request_id,
-                        &name.ok_or_else(|| AppError::Refused("which secret?".into()))?,
-                    )
-                    .map_err(AppError::from)?;
-                let consumer = consumers
-                    .iter()
-                    .find(|c| c.id == crate::secret_consumers::AGENT)
-                    .ok_or_else(|| AppError::Io("the agent cannot use secrets right now".into()))?;
-                let store = app.state::<crate::plugin_secrets::PluginSecrets>();
-                let confirm = &*app.state::<crate::commands::confirm::ConfirmPort>().0;
-                let io = |e: String| AppError::Io(e);
-                if !store.list_ids().map_err(io)?.contains(&name) {
-                    return Err(AppError::Io("no such secret".into()));
-                }
-                let project = sessions
-                    .project_of(&label, &chat_id)
-                    .map_err(AppError::from)?
-                    .to_string_lossy()
-                    .into_owned();
-                crate::secret_confirm::grant_from_card(
-                    &store,
-                    confirm,
-                    &name,
-                    consumer,
-                    Some(&project),
-                )
-                .map_err(io)?;
+                let name = name.ok_or_else(|| AppError::Refused("which secret?".into()))?;
                 sessions
-                    .finish_secret_row(&label, &chat_id, &request_id, &name, SecretOutcome::Granted)
+                    .grant_secret_row(&label, &chat_id, &request_id, &name)
                     .map_err(AppError::from)
             }
         }

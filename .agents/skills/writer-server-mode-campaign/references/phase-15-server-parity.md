@@ -51,6 +51,12 @@ opens a real bus or keychain. Shell: `verify-container.sh` rewritten.
 restart and in no plain file; **a volume made by the last released image is updated, and the old image
 runs on it again when the update fails**; a failing start stops the container with its reason.
 
+**As built (2026-12-31).** The agents are confined, bubblewrap else Landlock
+([decision](../../../../docs/decisions/2026-12-31-confine-a-servers-agents-so-they-cannot-reach-the-secret-store-or-the-protected-folders.md)),
+which answers the maintainer's question below on every kernel from 6.12. `/data/agents/shared`,
+`child_readable_dir` and the settings copy stay: a confined agent cannot read the data folder, so lane 2
+keeps the copy too. The container proof has not been run: only the services with a stand-in for `writer`.
+
 **Open.** Which of the six capabilities s6 can do without; whether `keyring` finds a restarted bridge in
 the same process; the `finish` script that stops the container; whether the Matrix store's passphrase
 can be changed; NFS and SMB vaults. For the maintainer: the vault owner as the default user. **To answer

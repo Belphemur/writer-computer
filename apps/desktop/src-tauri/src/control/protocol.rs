@@ -155,7 +155,6 @@ pub struct ConfigView {
     pub default_model: String,
     pub default_model_backend: String,
     pub command_approvals: bool,
-    pub approval_timeout: u64,
     /// The host's `agent.permission-mode` in force. `None` only from a host older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
@@ -183,7 +182,9 @@ pub struct ConfigSet {
     pub default_model_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_approvals: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// No card ends by time any more: taken from a desktop older than that, and ignored.
+    #[serde(default, skip_serializing)]
+    #[specta(skip)]
     pub approval_timeout: Option<u64>,
     /// One of the `agent.permission-mode` options of the agent settings schema. A host older
     /// than the field refuses the whole call, so it is sent only when it changes.
@@ -338,6 +339,11 @@ pub struct FollowSnapshot {
     /// the next). Absent when the chat has no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+    /// The cards that wait for the user now, each as the event that opened it. It is read after
+    /// `events`: a card a follower shows that is not in it is over. Absent from a host older than the
+    /// field, and when it does not fit in a frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_cards: Option<Vec<crate::agent::events::AgentEvent>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -384,6 +390,37 @@ pub struct ChatActionArgs {
 pub struct ChatActionReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<crate::agent::events::ChatSummary>,
+}
+
+/// `chat.card.view`: what an open card shows.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatCardArgs {
+    pub chat_id: String,
+    pub card_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCardReply {
+    /// `None`: the card waits for nobody any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::agent::cards::CardView>,
+}
+
+/// `chat.card.answer`: the user's answer to an open card, from the paired desktop that sends it.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatCardAnswerArgs {
+    pub chat_id: String,
+    pub card_id: String,
+    pub reply: crate::agent::cards::CardReply,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCardAnswerReply {
+    pub end: crate::agent::cards::CardEnd,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]

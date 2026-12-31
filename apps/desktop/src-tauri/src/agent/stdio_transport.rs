@@ -1121,6 +1121,11 @@ impl StdioTransport {
         // the route is the shell (no argv rule stands in for it)
         let withheld = in_band.is_some() && !(hooks && !server_failed);
         let in_band = in_band.filter(|_| hooks && !server_failed);
+        let protected = launch
+            .shell_gate
+            .as_ref()
+            .map(super::shell_gate::ShellGate::protected)
+            .unwrap_or_default();
         let args = build_args(&ClaudeSpawn {
             session,
             settings: &settings,
@@ -1131,6 +1136,7 @@ impl StdioTransport {
             mcp: launch.mcp.as_ref(),
             skills: &skills,
             denied_skills: &launch.denied_skills,
+            protected: &protected,
             gated: gate.is_some(),
         })
         .map_err(SpawnError::Invalid)?;

@@ -1,0 +1,16 @@
+#!/bin/sh
+# The server itself, with the variables that `environment` names and what it has to find.
+. /usr/local/lib/writer-server/common.sh
+if [ -s "$STATE/passphrase-file" ]; then set -- --protect "$(cat "$STATE/passphrase-file")"; else set --; fi
+# the server gets the open file: its user cannot open it, and so no agent can
+if [ -e "$GIT_KEY" ]; then
+  ( : < "$GIT_KEY" ) 2>/dev/null || refuse "the mounted deploy key cannot be read"
+  exec 4< "$GIT_KEY"
+  set -- "$@" --git-key-fd 4
+fi
+exec env -i PATH="$PATH" HOME=/data/writer XDG_DATA_HOME=/data/writer/.local/share \
+  DBUS_SESSION_BUS_ADDRESS="$(cat "$STATE/bus")" \
+  /command/s6-envdir "$STATE/env" \
+  $AS_USER sh -c 'umask 022; exec "$@"' sh \
+  writer serve --vault /data/vault --data-dir /data/writer --listen 0.0.0.0:8443 --secret-store keyring \
+  --agents-dir /data/agents --protect "$SECRETS" --protect "$PRIVATE" --protect /run/user --protect /run/s6 "$@"

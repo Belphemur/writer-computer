@@ -60,6 +60,14 @@ pub struct HostRecord {
 pub struct RunShape {
     /// The vault folder on the Docker machine, or the vault volume's name.
     pub vault_source: String,
+    /// The folder on the Docker machine, or the volume, that holds the encrypted secrets and their
+    /// key (`/data/pass`); absent when they are in the data volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_source: Option<String>,
+    /// The file on the Docker machine with the SSH deploy key of the vault's Git remote, when the user
+    /// keeps the key there and not in the server's secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_key: Option<String>,
     pub bind: String,
     pub port: u16,
     pub image: String,
@@ -100,17 +108,26 @@ impl HostRecord {
             Some(shape) => shape.vault_source.as_str(),
             None => self.legacy_vault_volume.as_deref()?,
         };
-        let source = source.trim();
-        (!source.is_empty() && !source.starts_with('/')).then_some(source)
+        volume_name(source)
     }
 
-    /// The volumes its setup named, each once: the data, then the vault when it is no folder.
+    /// The volume of the secrets, when they have one of their own.
+    pub fn secrets_volume(&self) -> Option<&str> {
+        volume_name(self.run_shape.as_ref()?.secrets_source.as_deref()?)
+    }
+
+    /// The volumes its setup named, each once: the data, then the vault and the secrets when they are
+    /// no folder.
     pub fn volumes(&self) -> Vec<&str> {
         let mut volumes: Vec<&str> = Vec::new();
-        for volume in [self.data_volume.as_deref(), self.vault_volume()]
-            .into_iter()
-            .flatten()
-            .map(|v| v.trim())
+        for volume in [
+            self.data_volume.as_deref(),
+            self.vault_volume(),
+            self.secrets_volume(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim())
         {
             if !volume.is_empty() && !volumes.contains(&volume) {
                 volumes.push(volume);
@@ -124,6 +141,12 @@ impl HostRecord {
         self.container_name() == Some(container.trim())
             && normalized_context(self.context.as_deref()) == normalized_context(context)
     }
+}
+
+/// The mount source `source` when it names a volume rather than a folder.
+fn volume_name(source: &str) -> Option<&str> {
+    let source = source.trim();
+    (!source.is_empty() && !source.starts_with('/')).then_some(source)
 }
 
 /// A Docker context as records are compared by it: blank and `"default"` fold to None.
@@ -795,6 +818,8 @@ mod tests {
             setup: Some(setup.into()),
             run_shape: Some(RunShape {
                 vault_source: "writer-vault".into(),
+                secrets_source: None,
+                git_key: None,
                 bind: "127.0.0.1".into(),
                 port: 8443,
                 image: "example.test/writer:1".into(),
